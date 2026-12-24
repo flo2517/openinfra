@@ -45,6 +45,16 @@ fn is_memory_backed(f_type: i64) -> bool {
     f_type == TMPFS_MAGIC || f_type == RAMFS_MAGIC
 }
 
+/// The keys a secret directory may be named by: a workload's UUID, or a database's key, which is
+/// the prefix `pgdb-` and a UUID. A tenant's workload id is always a plain UUID, so no tenant can
+/// name a database's directory (DP10).
+pub fn is_secret_key(id: &str) -> bool {
+    if let Some(rest) = id.strip_prefix("pgdb-") {
+        return Uuid::parse_str(rest).is_ok();
+    }
+    Uuid::parse_str(id).is_ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct SecretStore {
     base: PathBuf,
@@ -84,8 +94,11 @@ impl SecretStore {
     ) -> Result<PathBuf, ExecutorError> {
         // The id becomes a path component: it must be a UUID (the same gate
         // the executor applies), never a path.
-        Uuid::parse_str(workload_id)
-            .map_err(|_| ExecutorError::InvalidRequest("workload_id must be a UUID".to_string()))?;
+        if !is_secret_key(workload_id) {
+            return Err(ExecutorError::InvalidRequest(
+                "workload_id must be a UUID".to_string(),
+            ));
+        }
         validate_secrets(secrets).map_err(|reason| {
             ExecutorError::InvalidRequest(format!("the spec's secrets are refused: {reason}"))
         })?;
@@ -157,7 +170,7 @@ impl SecretStore {
     /// is fixed when the workload starts. The same memory-backed check as the
     /// initial write applies. Values are never formatted into the error.
     pub fn rotate(&self, workload_id: &str, name: &str, value: &[u8]) -> Result<(), ExecutorError> {
-        if Uuid::parse_str(workload_id).is_err() {
+        if !is_secret_key(workload_id) {
             return Err(ExecutorError::InvalidRequest(
                 "workload_id must be a UUID".to_string(),
             ));
@@ -200,7 +213,7 @@ impl SecretStore {
     /// Overwrites each file with zeros, removes it, and removes the workload's
     /// directory. Idempotent: a missing directory is success.
     pub fn erase(&self, workload_id: &str) -> Result<(), ExecutorError> {
-        if Uuid::parse_str(workload_id).is_err() {
+        if !is_secret_key(workload_id) {
             return Err(ExecutorError::InvalidRequest(
                 "workload_id must be a UUID".to_string(),
             ));
@@ -562,5 +575,22 @@ mod rotation_tests {
             b"via-lease"
         );
         assert_eq!(mount.write_atomic(8, "db-password", b"x"), Err(Failed));
+    }
+}
+
+#[cfg(test)]
+mod key_space_tests {
+    use super::is_secret_key;
+
+    #[test]
+    fn a_database_key_is_not_a_workload_id_and_the_plain_uuid_is_still_a_key() {
+        let uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert!(is_secret_key(uuid));
+        assert!(is_secret_key(&format!("pgdb-{uuid}")));
+        assert!(!is_secret_key(&format!("pgdb-{uuid}/../x")));
+        assert!(!is_secret_key("pgdb-not-a-uuid"));
+        assert!(!is_secret_key(".."));
+        // A tenant's workload id must be a plain UUID: the database form does not parse as one.
+        assert!(uuid::Uuid::parse_str(&format!("pgdb-{uuid}")).is_err());
     }
 }

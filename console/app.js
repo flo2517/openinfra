@@ -11,7 +11,12 @@ import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
+import { readNetwork } from './src/mesh.js';
+import { readBucket } from './src/bucket.js';
+import { readQueue, queueIdHashOf } from './src/queue.js';
 import { gpuLabel } from './src/gpu-label.js';
+import { createReadGuard } from './src/read-guard.js';
+import { meshRowCells } from './src/mesh-row.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -20,7 +25,7 @@ const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
 const RUNTIME_RECHECK_MS = 30_000;
-const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button')];
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button'), document.querySelector('#bucket-form button'), document.querySelector('#queue-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -65,6 +70,20 @@ function clearFigures() {
   summary.textContent = '';
   document.getElementById('deploy-call').textContent = '';
   document.getElementById('deploy-errors').hidden = true;
+  // CR16: the private network view is a chain figure too; it is cleared with the rest.
+  document.getElementById('mesh-body').replaceChildren();
+  // A read still in flight when the gate closes must not leave its view blank without a reason.
+  document.getElementById('mesh-status').textContent = 'Runtime non vérifié : aucun réseau lu.';
+  // CR16: the bucket pointer view, the same rule.
+  const bucketDetail = document.getElementById('bucket-detail');
+  bucketDetail.hidden = true;
+  for (const dd of bucketDetail.querySelectorAll('dd')) dd.textContent = '';
+  document.getElementById('bucket-status').textContent = 'Runtime non vérifié : aucun pointeur lu.';
+  // CR16: the queue record view, the same rule.
+  const queueDetail = document.getElementById('queue-detail');
+  queueDetail.hidden = true;
+  for (const dd of queueDetail.querySelectorAll('dd')) dd.textContent = '';
+  document.getElementById('queue-status').textContent = 'Runtime non vérifié : aucune file lue.';
 }
 
 async function main() {
@@ -144,6 +163,9 @@ async function main() {
     onCleared: () => clearFigures(),
   });
   wireLeaseDetail(connection, () => last, gate);
+  wireMeshView(connection, gate);
+  wireBucketView(connection, gate);
+  wireQueueView(connection, gate);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -250,6 +272,201 @@ function wireLeaseDetail(connection, lastHead, gate) {
     } catch (error) {
       status.textContent = 'Lecture du bail impossible : ' + visibleText(error.message);
       detail.hidden = true;
+    }
+  });
+}
+
+// wireMeshView reads one tenant's private network: its slots and each lease's
+// membership (ADR-065). Read-only: nothing is signed. Figures come from the block the
+// page pins, and nothing is shown after the gate closes. Everything is textContent.
+function wireMeshView(connection, gate) {
+  const form = document.getElementById('mesh-form');
+  const status = document.getElementById('mesh-status');
+  const body = document.getElementById('mesh-body');
+  const guard = createReadGuard();
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = guard.begin();
+    body.replaceChildren();
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucun réseau lu.';
+      return;
+    }
+    let tenant;
+    let tag;
+    try {
+      const data = new FormData(form);
+      tenant = hexBytes(data.get('tenant'));
+      tag = hexBytes(data.get('tag'));
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (!guard.isLatest(mine)) return;
+      const runtime = await checkRuntime(rpc);
+      if (!guard.isLatest(mine)) return;
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun réseau lu.';
+        return;
+      }
+      const network = await readNetwork(rpc, tenant, tag);
+      if (!guard.isLatest(mine)) return;
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun réseau lu.';
+        return;
+      }
+      if (network.empty) {
+        status.textContent = 'Aucun réseau pour ce compte et cette étiquette.';
+        return;
+      }
+      status.textContent = `${network.slots.length} créneau(x), ${network.members.length} bail(s) occupant un créneau. Lu au bloc finalisé.`;
+      for (const member of network.members) appendMeshRow(body, member);
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Lecture du réseau impossible : ' + visibleText(error.message);
+    }
+  });
+}
+
+function appendMeshRow(body, member) {
+  const row = document.createElement('tr');
+  for (const value of meshRowCells(member)) {
+    const cell = document.createElement('td');
+    cell.textContent = value;
+    row.append(cell);
+  }
+  body.append(row);
+}
+
+// hexBytes reads a hex string of exactly 32 bytes (0x optional), or throws.
+function hexBytes(value) {
+  const text = String(value ?? '').trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{64}$/.test(text)) throw new Error('32 octets en hexadécimal attendus');
+  return Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
+}
+
+// wireBucketView reads one bucket pointer: where a manifest is held and by whom
+// (ADR-066). Read-only, at the finalized block, gated, textContent only. A record
+// that does not decode is reported as an unknown shape, never shown in part.
+function wireBucketView(connection, gate) {
+  const form = document.getElementById('bucket-form');
+  const status = document.getElementById('bucket-status');
+  const detail = document.getElementById('bucket-detail');
+  const guard = createReadGuard();
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = guard.begin();
+    detail.hidden = true;
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
+      return;
+    }
+    let owner;
+    let bucket;
+    try {
+      const data = new FormData(form);
+      owner = hexBytes(data.get('owner'));
+      bucket = hexBytes(data.get('bucket'));
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (!guard.isLatest(mine)) return;
+      const runtime = await checkRuntime(rpc);
+      if (!guard.isLatest(mine)) return;
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
+        return;
+      }
+      const pointer = await readBucket(rpc, owner, bucket);
+      if (!guard.isLatest(mine)) return;
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
+        return;
+      }
+      if (!pointer) {
+        status.textContent = 'Aucun pointeur pour ce bucket.';
+        return;
+      }
+      document.getElementById('bucket-sequence').textContent = pointer.sequence.toString();
+      document.getElementById('bucket-manifest').textContent = visibleText(pointer.manifestId);
+      document.getElementById('bucket-blob').textContent = visibleText(pointer.blobId);
+      document.getElementById('bucket-holders').textContent = pointer.holders.map(visibleText).join(', ') || '(aucun)';
+      document.getElementById('bucket-updated').textContent = String(pointer.updatedAt);
+      document.getElementById('bucket-deposit').textContent = pointer.deposit.toString();
+      detail.hidden = false;
+      status.textContent = 'Pointeur lu au bloc finalisé.';
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
+}
+
+// wireQueueView reads one queue record: the commitment an owner published, its
+// version and whether it is retired (ADR-060). Read-only, at the finalized block,
+// gated, textContent only. A record that does not decode is never shown in part.
+function wireQueueView(connection, gate) {
+  const form = document.getElementById('queue-form');
+  const status = document.getElementById('queue-status');
+  const detail = document.getElementById('queue-detail');
+  const guard = createReadGuard();
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = guard.begin();
+    detail.hidden = true;
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucune file lue.';
+      return;
+    }
+    let owner;
+    let queue;
+    try {
+      const data = new FormData(form);
+      owner = hexBytes(data.get('owner'));
+      queue = hexBytes(data.get('queue'));
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (!guard.isLatest(mine)) return;
+      const runtime = await checkRuntime(rpc);
+      if (!guard.isLatest(mine)) return;
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucune file lue.';
+        return;
+      }
+      // The field is the raw queue id given to tenantctl; the page derives the hash the chain keys on.
+      const record = await readQueue(rpc, owner, queueIdHashOf(owner, queue));
+      if (!guard.isLatest(mine)) return;
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucune file lue.';
+        return;
+      }
+      if (!record) {
+        status.textContent = 'Aucune file pour ce propriétaire et cet identifiant.';
+        return;
+      }
+      document.getElementById('queue-commitment').textContent = visibleText(record.commitment);
+      document.getElementById('queue-version').textContent = String(record.version);
+      document.getElementById('queue-retired').textContent = record.retired ? 'oui' : 'non';
+      detail.hidden = false;
+      status.textContent = 'File lue au bloc finalisé.';
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
     }
   });
 }

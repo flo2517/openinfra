@@ -46,9 +46,6 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	if facts.Consumer == ([32]byte{}) {
 		facts.Consumer = d.Account
 	}
-	if facts.Published == "" {
-		facts.Published = "127.0.0.1:443"
-	}
 	reader := &fakeLeases{facts: facts, found: true}
 	clk := &storeClock{t: time.Unix(1, 0)}
 	store, err := OpenRevisionStore(filepath.Join(t.TempDir(), "rev.log"), clk.now)
@@ -61,18 +58,19 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.SetServedConsumer(facts.Consumer)
 	return c, reader, d, store, key
 }
 
 func activeFacts() LeaseFacts {
-	return LeaseFacts{Active: true, Published: "127.0.0.1:443"}
+	return LeaseFacts{Active: true}
 }
 
 func TestAnAuthenticDeclarationOpensTheRoute(t *testing.T) {
 	c, _, d, store, _ := callerFixture(t, activeFacts())
 	dec, err := c.Decide(context.Background(), d, 100)
-	if err != nil || !dec.Open || dec.Endpoint != "127.0.0.1:443" {
-		t.Fatalf("decision = %+v, %v; want open at the published endpoint", dec, err)
+	if err != nil || !dec.Open || dec.Port != 443 {
+		t.Fatalf("decision = %+v, %v; want open on the declared port", dec, err)
 	}
 	if last, ok := store.Last(7, callerGateway); !ok || last != 3 {
 		t.Fatal("the revision was not recorded for this pair")
@@ -81,7 +79,7 @@ func TestAnAuthenticDeclarationOpensTheRoute(t *testing.T) {
 
 // A key that is not the lease's consumer is refused before anything is recorded.
 func TestAKeyThatIsNotTheConsumerChangesNothing(t *testing.T) {
-	c, _, d, store, _ := callerFixture(t, LeaseFacts{Active: true, Published: "127.0.0.1:443", Consumer: [32]byte{0xAA}})
+	c, _, d, store, _ := callerFixture(t, LeaseFacts{Active: true, Consumer: [32]byte{0xAA}})
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("want refusal, got %v", err)
 	}
@@ -159,7 +157,7 @@ func TestAnOlderRevisionIsRefused(t *testing.T) {
 }
 
 func TestAnInactiveLeaseClosesTheRoute(t *testing.T) {
-	c, _, d, _, _ := callerFixture(t, LeaseFacts{Active: false, Published: "127.0.0.1:443"})
+	c, _, d, _, _ := callerFixture(t, LeaseFacts{Active: false})
 	if dec, err := c.Decide(context.Background(), d, 100); err != nil || dec.Open {
 		t.Fatalf("an inactive lease opened: %+v, %v", dec, err)
 	}
@@ -180,14 +178,6 @@ func TestAnExpiryFurtherThanOneDayIsRefused(t *testing.T) {
 	c, _, _, _, _ := callerFixture(t, activeFacts())
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("an expiry beyond one day was accepted: %v", err)
-	}
-}
-
-// GR1: a declared port that is not the published port is refused.
-func TestAPortThatIsNotThePublishedOneIsRefused(t *testing.T) {
-	c, _, d, _, _ := callerFixture(t, LeaseFacts{Active: true, Published: "127.0.0.1:8443"})
-	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
-		t.Fatalf("a port other than the published one was accepted: %v", err)
 	}
 }
 
@@ -221,34 +211,19 @@ func TestADeclarationForAnotherChainOpensAndRecordsNothing(t *testing.T) {
 }
 
 // A newer revision that is then refused still reports Recorded, so the old route
-// closes (GR6): here the port is not the published one.
+// closes (GR6): here the newer expiry is more than a day ahead.
 func TestARecordedRevisionClosesTheOldRouteEvenWhenRefused(t *testing.T) {
-	c, reader, d, _, key := callerFixture(t, activeFacts())
+	c, _, d, _, key := callerFixture(t, activeFacts())
 	ctx := context.Background()
 	if dec, _ := c.Decide(ctx, d, 100); !dec.Open {
 		t.Fatal("setup: the first declaration should open")
 	}
 	newer := ingressDraft()
 	newer.Revision = 4
-	newer.Port = 8443
+	newer.Expiry = 100 + MaxIngressExpiryBlocks + 10
 	signed, _ := Sign(key, newer)
-	reader.facts.Published = "127.0.0.1:443"
 	dec, err := c.Decide(ctx, signed, 100)
 	if err == nil || dec.Open || !dec.Recorded {
 		t.Fatalf("refused newer revision: %+v, %v; want closed and Recorded", dec, err)
-	}
-}
-
-// Review: a published port outside 1 to 65535 must not wrap to a declared port.
-func TestAPublishedPortOutsideTheRangeIsRefused(t *testing.T) {
-	draft := ingressDraft()
-	draft.Port = 1
-	d, err := Sign(ingressKey(t), draft)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, _, _, _, _ := callerFixture(t, LeaseFacts{Active: true, Published: "127.0.0.1:65537"})
-	if dec, err := c.Decide(context.Background(), d, 100); err == nil || dec.Open {
-		t.Fatalf("port 65537 wrapped to port 1 and opened: %+v, %v", dec, err)
 	}
 }

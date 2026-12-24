@@ -43,6 +43,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tenant_network::name_of as tenant_network_name;
+#[cfg(any(test, feature = "test-support"))]
+pub use tenant_network::policy_for_tests;
 pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -2021,7 +2023,8 @@ pub struct DockerExecutor {
     /// ADR-054: the GPU refs this Agent may assign. Empty unless passthrough
     /// is enabled and the inventory enumerated devices.
     gpu_devices: Vec<String>,
-    operation_lock: Mutex<()>,
+    /// Shared with the database write gate (DP27): one lock orders every stop, start and gate step.
+    operation_lock: std::sync::Arc<Mutex<()>>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
     /// #146: per-workload usage accumulators between `usage_summary` calls.
@@ -2110,7 +2113,7 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2136,7 +2139,7 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2164,7 +2167,7 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped {
+        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
             return Ok(());
         }
         // A stop is final: the Agent never starts this workload again on its
@@ -2178,6 +2181,7 @@ impl DockerExecutor {
             // that no longer exists may have left.
             self.erase_secrets(workload_id);
             self.drop_workload_volumes(workload_id).await;
+            self.state.clear_gate_stop(workload_id)?;
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record)?;
             return Ok(());
@@ -2201,8 +2205,31 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await;
-        record.phase = WorkloadPhase::Stopped;
+        // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
+        // recorded first, so a crash after this point still leaves the record to be finished on the
+        // next pass; only then is the volume left alone.
+        let retained = agent_core::local_state::is_database_record_id(workload_id)
+            && self
+                .state
+                .retain_volume_until(
+                    workload_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or(0)
+                        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+                )?
+                .is_some();
+        if !retained {
+            self.drop_workload_volumes(workload_id).await;
+        }
+        // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
+        self.state.clear_gate_stop(workload_id)?;
+        record.phase = if retained {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
@@ -2982,6 +3009,14 @@ impl DockerExecutor {
             // A stop that has not finished stays a stop: the lease pass
             // completes it (ADR-079).
             if record.phase == WorkloadPhase::Stopping {
+                continue;
+            }
+            // DP34: a write-gate pause stays a pause: the gate starts it again on its own, from its
+            // kept mark. A retained volume stays retained: its deadline is not renewed by a restart.
+            if matches!(
+                record.phase,
+                WorkloadPhase::Fenced | WorkloadPhase::Retained
+            ) {
                 continue;
             }
             let Some(container_id) = record.container_id.as_deref() else {
@@ -3816,6 +3851,14 @@ impl DockerExecutor {
 
     fn tenant_of_workload(&self, workload_id: &str) -> Option<[u8; 32]> {
         tenant_on_its_network(&self.state.workload(workload_id).ok()?)
+    }
+}
+
+impl DockerExecutor {
+    /// DP27: the operation lock, for the database write gate. A gate step takes it, so a tenant's stop
+    /// or a lease end cannot interleave with the gate's read and write of the same record.
+    pub fn operation_lock(&self) -> std::sync::Arc<Mutex<()>> {
+        std::sync::Arc::clone(&self.operation_lock)
     }
 }
 
@@ -5992,6 +6035,33 @@ mod tests {
         Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
             .await
             .expect("delete");
+    }
+
+    /// DP34: a gate pause and a retained volume survive an Agent restart with their phase.
+    #[tokio::test]
+    async fn recovery_keeps_a_gate_pause_and_a_retained_volume() {
+        for paused_as in [WorkloadPhase::Fenced, WorkloadPhase::Retained] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let request = volume_request("/data");
+            {
+                let executor = executor(engine.clone(), directory.path(), 1);
+                executor.deploy(request.clone()).await.expect("deploy");
+                let mut record = executor
+                    .state
+                    .workload(&request.workload_id)
+                    .expect("record");
+                engine.observations.lock().expect("observations").clear();
+                record.phase = paused_as;
+                executor.state.store_workload(&record).expect("store");
+            }
+            let restarted = executor(engine.clone(), directory.path(), 1);
+            restarted.recover().await.expect("recover");
+            assert_eq!(phase(&restarted, &request.workload_id), paused_as);
+            Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
+                .await
+                .ok();
+        }
     }
 
     #[tokio::test]
@@ -8957,6 +9027,59 @@ mod tests {
         assert!(third.ram_mb_seconds > 0, "no memory measured");
     }
 
+    /// DP9: a record's secrets are wiped when its lease ends, not only on an explicit stop. The
+    /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
+    /// the database's wipe too.
+    #[tokio::test]
+    async fn lease_end_stops_the_container_and_wipes_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        request.secrets = vec![secret("db-password", "CANARY-LEASE-END")];
+        executor.deploy(request).await.expect("deploy with secrets");
+        let secrets_dir = {
+            let created = engine.created.lock().expect("created lock");
+            created[0]
+                .secrets_dir
+                .clone()
+                .expect("the secret directory is mounted")
+        };
+        assert!(secrets_dir.exists());
+        let lease_end = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record")
+            .lease_end
+            .expect("lease_end persisted");
+
+        let after = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+        let stopped = executor
+            .enforce_lease_expiry(after)
+            .await
+            .expect("enforce_lease_expiry");
+
+        assert_eq!(stopped, vec![workload_id.to_string()]);
+        assert!(
+            !secrets_dir.exists(),
+            "the secret directory must be wiped at lease end"
+        );
+        let record = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+    }
+
     #[tokio::test]
     async fn docker_integration_applies_mandatory_controls() {
         let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
@@ -10757,6 +10880,8 @@ mod image_pinning_tests {
             };
             for (index, _) in text.match_indices("@sha256:") {
                 let head = &text[..index];
+                // `${VAR:-repo}@sha256:...` is a default value: the name starts after its `:-`.
+                let head = head.rsplit(":-").next().unwrap_or(head);
                 let start = head
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
                     .map_or(0, |at| at + 1);

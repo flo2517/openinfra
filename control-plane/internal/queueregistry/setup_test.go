@@ -14,6 +14,7 @@ import (
 type setupFixture struct {
 	owner    *compositesig.PrivateKey
 	chain    *fakeChain
+	nonce    [32]byte
 	queueID  []byte
 	policy   tenantclient.QueuePolicy
 	replicas [32]byte
@@ -31,7 +32,9 @@ func newSetupFixture(t *testing.T, version uint32) *setupFixture {
 	var acct [32]byte
 	copy(acct[:], pub[:32])
 	producer, _ := compositesig.GenerateKey(compositesig.Composite65)
-	f := &setupFixture{owner: owner, queueID: []byte("orders"), version: version}
+	f := &setupFixture{owner: owner, nonce: [32]byte{7}, version: version}
+	id := tenantclient.QueueIDFromNonce(acct, f.nonce)
+	f.queueID = id[:]
 	f.policy = tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
 		Owner: acct, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{{2}}}
 	f.replicas, err = tenantclient.ReplicaSetCommitment([][32]byte{{9}, {8}})
@@ -46,7 +49,7 @@ func newSetupFixture(t *testing.T, version uint32) *setupFixture {
 		tenantclient.QueueIDHash(acct, f.queueID): {Found: true, Version: version,
 			Commitment: tenantclient.QueueCommitment(f.queueID, acct, f.replicas, ph)},
 	}}
-	f.bundle, err = NewBundle(owner, f.queueID, version, f.policy, f.replicas)
+	f.bundle, err = NewBundle(owner, f.nonce, version, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +77,7 @@ func TestInstallIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := NewBundle(f.owner, f.queueID, 1, f.policy, f.replicas) // new signature, same content
+	again, err := NewBundle(f.owner, f.nonce, 1, f.policy, f.replicas) // new signature, same content
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,14 +94,14 @@ func TestInstallIsIdempotent(t *testing.T) {
 func TestInstallRefusesAnotherVersionThanTheChain(t *testing.T) {
 	f := newSetupFixture(t, 3)
 	s := NewStore()
-	older, err := NewBundle(f.owner, f.queueID, 2, f.policy, f.replicas)
+	older, err := NewBundle(f.owner, f.nonce, 2, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Install(f.chain, older); !errors.Is(err, ErrPolicyVersion) {
 		t.Fatalf("an older policy than the chain's must be refused, got %v", err)
 	}
-	newer, err := NewBundle(f.owner, f.queueID, 4, f.policy, f.replicas)
+	newer, err := NewBundle(f.owner, f.nonce, 4, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +123,7 @@ func TestStoreRefusesAnOlderInstalledVersion(t *testing.T) {
 	rec := f.chain.records[id]
 	rec.Version = 1
 	f.chain.records[id] = rec
-	older, err := NewBundle(f.owner, f.queueID, 1, f.policy, f.replicas)
+	older, err := NewBundle(f.owner, f.nonce, 1, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +151,7 @@ func TestTamperedPolicyFailsTheSignature(t *testing.T) {
 func TestBundleFromAnotherAccountFails(t *testing.T) {
 	f := newSetupFixture(t, 1)
 	stranger, _ := compositesig.GenerateKey(compositesig.Composite65)
-	if _, err := NewBundle(stranger, f.queueID, 1, f.policy, f.replicas); err == nil {
+	if _, err := NewBundle(stranger, f.nonce, 1, f.policy, f.replicas); err == nil {
 		t.Fatal("a wallet that is not the owner must not sign a bundle")
 	}
 	b := *f.bundle
@@ -177,26 +180,41 @@ func TestBundleFileRoundTrip(t *testing.T) {
 	}
 }
 
-// Queue ids belong to an owner. A second owner registering the same raw id on
-// chain must not replace the installed admission, even at a higher version.
-func TestStoreRefusesAnotherOwnerWithTheSameQueueID(t *testing.T) {
+// The queue id is derived from the owner and the nonce, so a bundle that names
+// another owner's id, even signed by a wallet that holds the other owner's key,
+// is refused, and a second owner's bundle gets its own id.
+func TestBundleRefusesAnotherOwnersQueueID(t *testing.T) {
 	f := newSetupFixture(t, 1)
 	s := NewStore()
 	if _, err := s.Install(f.chain, f.bundle); err != nil {
 		t.Fatal(err)
 	}
-	other := newSetupFixture(t, 2) // another owner, same raw queue id "orders"
-	for id, rec := range other.chain.records {
-		f.chain.records[id] = rec
-	}
-	second, err := NewBundle(other.owner, other.queueID, 2, other.policy, other.replicas)
+	other := newSetupFixture(t, 1)
+	// A bundle for the other owner's policy that carries this owner's id.
+	core, err := bundleCore(f.queueID, 1, other.policy, other.replicas, other.nonce)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Install(f.chain, second); !errors.Is(err, ErrOtherOwner) {
-		t.Fatalf("want an other-owner refusal, got %v", err)
+	sig, err := other.owner.Sign(SetupContext, core)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, _ := s.Admitted(f.queueID); got.Policy.Owner != f.policy.Owner || got.Version != 1 {
-		t.Fatalf("the first owner's admission must stay, got owner %x version %d", got.Policy.Owner, got.Version)
+	forged := &Bundle{QueueID: f.queueID, Nonce: other.nonce, Version: 1, OwnerKey: other.owner.PublicKey(),
+		Policy: other.policy, ReplicaSet: other.replicas, Signature: sig}
+	if err := forged.Verify(); err == nil {
+		t.Fatal("a bundle carrying another owner's queue id must fail verification")
+	}
+	if _, err := s.Install(f.chain, forged); err == nil {
+		t.Fatal("a forged bundle must not install")
+	}
+	if got, _ := s.Admitted(f.queueID); got.Policy.Owner != f.policy.Owner {
+		t.Fatal("the first owner's admission must stay")
+	}
+	// The other owner's own bundle installs under its own id.
+	for id, rec := range other.chain.records {
+		f.chain.records[id] = rec
+	}
+	if _, err := s.Install(f.chain, other.bundle); err != nil {
+		t.Fatalf("the other owner's own bundle must install: %v", err)
 	}
 }

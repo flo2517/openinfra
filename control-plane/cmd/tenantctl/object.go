@@ -11,6 +11,8 @@ package main
 //	tenantctl object rm     --name N
 //	tenantctl object audit  --name N
 //	tenantctl object repair --name N --nodes ...
+//	tenantctl object repair --all --nodes ... [--every 1h [--grace 24h]] [--bucket N --wallet F]
+//	                                                check every object and restore lost copies, once or until stopped
 //	tenantctl object prune                          ask again for unconfirmed deletions
 //	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
 //	tenantctl object grant-key --key storage.key    make the ML-DSA half of the grant key and print the id the node operators list
@@ -45,6 +47,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/storagedirectory"
 	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -57,6 +60,8 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object rm     --index <file> --root <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name> [--root <file>]
    or: tenantctl object repair --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
+   or: tenantctl object repair --all --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... [--every <duration> [--grace <duration>]] [--bucket <name> --wallet <file>]
+   or: tenantctl object nodes  --key <file> --chain <json-rpc> (--mailboxes <url[,url]> [--mailbox-ca <file[,file]>] | --chain-spec <file>)
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
    or: tenantctl object grant-key --key <file>
@@ -66,16 +71,24 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object pull      --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> (--account <hex> | --wallet <file>) [--discard]
    or: tenantctl object buckets   --root <file> --key <file> --chain <json-rpc> --nodes ... (--account <hex> | --wallet <file>)
    or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
-   or: tenantctl object status    --index <file> [--root <file>]`
+   or: tenantctl object status    --index <file> [--root <file>]
+   or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
+   or: tenantctl object rm-name --key <file> --chain <json-rpc> --nodes ... --name <name> [--name <name>]...`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
+	prefix, startAfter                              string
 	bucket, wallet, account                         string
 	replace, trustRPC, discard                      bool
 	reader, lease                                   string
 	names                                           nameList
 	ttl                                             time.Duration
 	ttlSet                                          bool
+	all                                             bool
+	every, grace                                    time.Duration
+
+	mailboxes, mailboxCA, chainSpec string
+	allowHTTP, allowPrivate         bool
 }
 
 // nameList is --name, which `grant` takes once per object. The other commands
@@ -91,15 +104,17 @@ func (n *nameList) Set(value string) error {
 
 // objectRequired names the flags each command cannot run without.
 var objectRequired = map[string][]string{
-	"key":    {"key"},
-	"put":    {"index", "root", "key", "chain", "nodes", "name", "file"},
-	"get":    {"index", "root", "key", "chain", "name", "out"},
-	"ls":     {"index"},
-	"rm":     {"index", "root", "key", "chain", "name"},
-	"prune":  {"index", "root", "key", "chain"},
-	"seal":   {"index", "root"},
-	"audit":  {"index", "key", "chain", "name"},
-	"repair": {"index", "root", "key", "chain", "nodes", "name"},
+	"key":   {"key"},
+	"put":   {"index", "root", "key", "chain", "nodes", "name", "file"},
+	"get":   {"index", "root", "key", "chain", "name", "out"},
+	"ls":    {"index"},
+	"rm":    {"index", "root", "key", "chain", "name"},
+	"prune": {"index", "root", "key", "chain"},
+	"seal":  {"index", "root"},
+	"audit": {"index", "key", "chain", "name"},
+	// --name, or --all (checked below).
+	"repair": {"index", "root", "key", "chain", "nodes"},
+	"nodes":  {"key", "chain"},
 
 	"grant-key": {"key"},
 	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
@@ -110,6 +125,9 @@ var objectRequired = map[string][]string{
 	"buckets":   {"root", "key", "chain", "nodes"},
 	"unpublish": {"index", "root", "key", "chain", "wallet"},
 	"status":    {"index"},
+	// ADR-068 Amendment 2.
+	"names":   {"key", "chain", "nodes", "prefix"},
+	"rm-name": {"key", "chain", "nodes", "name"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -144,6 +162,12 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.bucket, "bucket", "", "the published bucket's name; it never goes on chain")
 	flags.StringVar(&f.wallet, "wallet", "", "the wallet that signs the bucket's pointer (and pays for it)")
 	flags.BoolVar(&f.discard, "discard", false, "let `pull` drop changes that were not published")
+	flags.StringVar(&f.prefix, "prefix", "", "`names`: observation/<lease>/, optionally with more of the name")
+	flags.StringVar(&f.startAfter, "start-after", "", "`names`: only names after this one")
+	flags.BoolVar(&f.all, "all", false, "`repair`: every object of the index")
+	flags.DurationVar(&f.every, "every", 0, "`repair --all`: run again after this long, until stopped")
+	flags.DurationVar(&f.grace, "grace", defaultRepairGrace, "`repair --all --every`: how long an object that still has two copies may stay short before it is copied again")
+	f.directoryFlags(flags)
 	genesis := genesisFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -167,6 +191,15 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 				"deployments/object-storage.md)", command)
 		}
 		return fmt.Errorf("missing required flag: --%s", name)
+	}
+
+	if command == "repair" {
+		if err := checkRepairFlags(flags, f); err != nil {
+			return err
+		}
+	}
+	if err := checkDirectoryFlags(command, f); err != nil {
+		return err
 	}
 
 	if command == "keygen" {
@@ -224,7 +257,9 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
-		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" {
+		config.AllowPrivateAddresses = f.allowPrivate
+		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" ||
+			command == "repair" && f.bucket != "" {
 			if chain, err = bucketChainFor(ctx, endpoints[0], f, *genesis, stderr); err != nil {
 				return err
 			}
@@ -245,6 +280,14 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 		nodes = append(nodes, address)
 	}
+	var directory *storagedirectory.Directory
+	if f.asksMailboxes() {
+		var err error
+		if directory, err = directoryFor(ctx, rpc, f, *genesis); err != nil {
+			return err
+		}
+		config.Locator = directory
+	}
 	store, err := tenantobjects.Open(config)
 	if err != nil {
 		return err
@@ -261,6 +304,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	switch command {
+	case "names":
+		return listNames(ctx, store, nodes, f.prefix, f.startAfter, stdout, stderr)
+	case "rm-name":
+		return removeNames(ctx, store, nodes, f.names, stdout)
 	case "grant":
 		return writeGrant(ctx, store, rpc, key, f, *genesis, stdout)
 	case "status":
@@ -391,8 +438,16 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		if failed > 0 {
 			return fmt.Errorf("%d of %d holders failed the audit; `tenantctl object repair` restores the copies", failed, len(results))
 		}
+	case "nodes":
+		return findNodes(ctx, store, directory, f.allowPrivate, stdout, stderr)
 	case "repair":
+		if f.all {
+			return repairAll(ctx, store, chain, nodes, f, stdout, stderr)
+		}
 		result, err := store.Repair(ctx, f.name, nodes)
+		for _, move := range result.Moved {
+			fmt.Fprintf(stdout, "moved\t%q\t%s -> %s\n", f.name, move.From, move.To)
+		}
 		warn(result.Failures, "node")
 		if err != nil {
 			return err

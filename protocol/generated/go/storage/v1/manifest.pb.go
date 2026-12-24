@@ -31,9 +31,12 @@ type BucketManifest struct {
 	BucketName string `protobuf:"bytes,2,opt,name=bucket_name,json=bucketName,proto3" json:"bucket_name,omitempty"`
 	// 32 bytes. A reader requires it to match the pointer that named the
 	// manifest, as it does the sequence.
-	BucketId      []byte                 `protobuf:"bytes,3,opt,name=bucket_id,json=bucketId,proto3" json:"bucket_id,omitempty"`
-	Sequence      uint64                 `protobuf:"varint,4,opt,name=sequence,proto3" json:"sequence,omitempty"`
-	Entries       []*BucketManifestEntry `protobuf:"bytes,5,rep,name=entries,proto3" json:"entries,omitempty"`
+	BucketId []byte                 `protobuf:"bytes,3,opt,name=bucket_id,json=bucketId,proto3" json:"bucket_id,omitempty"`
+	Sequence uint64                 `protobuf:"varint,4,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Entries  []*BucketManifestEntry `protobuf:"bytes,5,rep,name=entries,proto3" json:"entries,omitempty"`
+	// The holders whose address was taken from a storage record (ADR-068
+	// Amendment 3), so that no record that is not newer replaces it.
+	Recorded      []*RecordedHolder `protobuf:"bytes,6,rep,name=recorded,proto3" json:"recorded,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -103,6 +106,67 @@ func (x *BucketManifest) GetEntries() []*BucketManifestEntry {
 	return nil
 }
 
+func (x *BucketManifest) GetRecorded() []*RecordedHolder {
+	if x != nil {
+		return x.Recorded
+	}
+	return nil
+}
+
+type RecordedHolder struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As in BucketManifestEntry.holders.
+	Holder string `protobuf:"bytes,1,opt,name=holder,proto3" json:"holder,omitempty"`
+	// The record's signed_at, in Unix seconds.
+	SignedAt      uint64 `protobuf:"varint,2,opt,name=signed_at,json=signedAt,proto3" json:"signed_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecordedHolder) Reset() {
+	*x = RecordedHolder{}
+	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecordedHolder) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecordedHolder) ProtoMessage() {}
+
+func (x *RecordedHolder) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecordedHolder.ProtoReflect.Descriptor instead.
+func (*RecordedHolder) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_manifest_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *RecordedHolder) GetHolder() string {
+	if x != nil {
+		return x.Holder
+	}
+	return ""
+}
+
+func (x *RecordedHolder) GetSignedAt() uint64 {
+	if x != nil {
+		return x.SignedAt
+	}
+	return 0
+}
+
 type BucketManifestEntry struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -122,7 +186,7 @@ type BucketManifestEntry struct {
 
 func (x *BucketManifestEntry) Reset() {
 	*x = BucketManifestEntry{}
-	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[1]
+	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -134,7 +198,7 @@ func (x *BucketManifestEntry) String() string {
 func (*BucketManifestEntry) ProtoMessage() {}
 
 func (x *BucketManifestEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[1]
+	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -147,7 +211,7 @@ func (x *BucketManifestEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketManifestEntry.ProtoReflect.Descriptor instead.
 func (*BucketManifestEntry) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_manifest_proto_rawDescGZIP(), []int{1}
+	return file_openinfra_storage_v1_manifest_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *BucketManifestEntry) GetName() string {
@@ -203,14 +267,18 @@ var File_openinfra_storage_v1_manifest_proto protoreflect.FileDescriptor
 
 const file_openinfra_storage_v1_manifest_proto_rawDesc = "" +
 	"\n" +
-	"#openinfra/storage/v1/manifest.proto\x12\x14openinfra.storage.v1\"\xc9\x01\n" +
+	"#openinfra/storage/v1/manifest.proto\x12\x14openinfra.storage.v1\"\x8b\x02\n" +
 	"\x0eBucketManifest\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12\x1f\n" +
 	"\vbucket_name\x18\x02 \x01(\tR\n" +
 	"bucketName\x12\x1b\n" +
 	"\tbucket_id\x18\x03 \x01(\fR\bbucketId\x12\x1a\n" +
 	"\bsequence\x18\x04 \x01(\x04R\bsequence\x12C\n" +
-	"\aentries\x18\x05 \x03(\v2).openinfra.storage.v1.BucketManifestEntryR\aentries\"\xde\x01\n" +
+	"\aentries\x18\x05 \x03(\v2).openinfra.storage.v1.BucketManifestEntryR\aentries\x12@\n" +
+	"\brecorded\x18\x06 \x03(\v2$.openinfra.storage.v1.RecordedHolderR\brecorded\"E\n" +
+	"\x0eRecordedHolder\x12\x16\n" +
+	"\x06holder\x18\x01 \x01(\tR\x06holder\x12\x1b\n" +
+	"\tsigned_at\x18\x02 \x01(\x04R\bsignedAt\"\xde\x01\n" +
 	"\x13BucketManifestEntry\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\tobject_id\x18\x02 \x01(\fR\bobjectId\x12\x17\n" +
@@ -234,18 +302,20 @@ func file_openinfra_storage_v1_manifest_proto_rawDescGZIP() []byte {
 	return file_openinfra_storage_v1_manifest_proto_rawDescData
 }
 
-var file_openinfra_storage_v1_manifest_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_openinfra_storage_v1_manifest_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_openinfra_storage_v1_manifest_proto_goTypes = []any{
 	(*BucketManifest)(nil),      // 0: openinfra.storage.v1.BucketManifest
-	(*BucketManifestEntry)(nil), // 1: openinfra.storage.v1.BucketManifestEntry
+	(*RecordedHolder)(nil),      // 1: openinfra.storage.v1.RecordedHolder
+	(*BucketManifestEntry)(nil), // 2: openinfra.storage.v1.BucketManifestEntry
 }
 var file_openinfra_storage_v1_manifest_proto_depIdxs = []int32{
-	1, // 0: openinfra.storage.v1.BucketManifest.entries:type_name -> openinfra.storage.v1.BucketManifestEntry
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	2, // 0: openinfra.storage.v1.BucketManifest.entries:type_name -> openinfra.storage.v1.BucketManifestEntry
+	1, // 1: openinfra.storage.v1.BucketManifest.recorded:type_name -> openinfra.storage.v1.RecordedHolder
+	2, // [2:2] is the sub-list for method output_type
+	2, // [2:2] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_storage_v1_manifest_proto_init() }
@@ -259,7 +329,7 @@ func file_openinfra_storage_v1_manifest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_storage_v1_manifest_proto_rawDesc), len(file_openinfra_storage_v1_manifest_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

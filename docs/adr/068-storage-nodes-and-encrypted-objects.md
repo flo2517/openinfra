@@ -261,7 +261,9 @@ read that image's layers. Giving it the storage key or the index would give it e
      `pallet-lease::Leases`). The grant's chain must be that chain, the lease must be Created or Active on
      the finalized head, the newest block the source knows must be before its end, and its provider must be
      the reader's key. That compares the lease's provider account with the key: an Agent's account is its
-     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. The provider's
+     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. Once an
+     Agent has rotated its key (ADR-049 Amendment 6), the node compares the reader with the account's
+     present key on the finalized chain: a rotation ends the grants that name the old key. The provider's
      status is not looked at. An answer is reused for 6 seconds, a failed read for 1. The node refuses
      when it has no chain source (`chain_mode = off`), when the read fails and when the source is not
      ready (another runtime version, finality too far behind). A node's operator who wants to serve grants
@@ -298,3 +300,151 @@ An expired grant, one too far ahead, another reader's key, a blob outside the gr
 signature with either half wrong, a tenant without `grant_key_id`, an exhausted allowance, a lease that is
 over or another provider's, and a node that cannot read the chain are refused;
 a grant never allows a write or a delete; Go and Rust agree on the signed grant through shared vectors.
+
+## Amendment 2: a write grant for an Agent that stores a tenant's logs (Proposed)
+
+Refs #343 (the sink of [ADR-053](053-tenant-logs-metrics-alarms.md) Amendment 4), #58.
+
+### Context
+
+The Agent seals observation batches under the tenant's observation key and has to store them on storage
+nodes. A node takes a write only from a tenant key it lists, which the Agent does not hold. The tenant's
+object index is on the tenant's machine (§5), so the tenant also cannot name what the Agent wrote, and the
+logs matter most when the provider is gone.
+
+### Decision
+
+1. **The grant.** The tenant signs, with the composite of its storage key and an ML-DSA-65 key (context
+   `openinfra/storage-write-grant/v1`), a fixed layout with little-endian integers: `"OIWG"`, version 1,
+   genesis [32], lease u64, agent [32] (the provider account key the writes come from), streams u8
+   (stdout 1, stderr 2, metrics 4), maximum bytes per day u64 and in total u64, expiry as a finalized
+   height u64, node count u8 (at most 3), node accounts [32] each. No trailing bytes.
+2. **Scope.** A node takes a grant only from a tenant it lists with the matching `grant_key_id`, only when
+   the grant names that node's account and no account twice, and only over a connection authenticated with
+   the agent key it names. That key is the account's present key on the finalized chain. It covers `observation/<lease>/<stream>/<segment>/<leaf>` of an allowed stream,
+   where the leaf is `<20 digits>.sealed` or `head-<20 digits>-<20 digits or none>.head`. It gives no
+   right to read, delete or replace.
+3. **Lease and expiry.** At each put the node reads the lease on the finalized chain: its provider is the
+   agent, and the finalized height is below both the grant's expiry and the lease's recorded end plus
+   1,200 blocks. A node that cannot read the chain refuses, and the writer retries.
+4. **Names and limits.** Names and counts are per storage key and lease, and the bytes also count against
+   that key's quota on the node. A day is a fixed window of 28,800 finalized blocks, so up to twice the
+   day limit can be written across a boundary. The name is on disk before the put is acknowledged, and the
+   counts are read back from the names, so a restart resets neither. The name is on disk before its bytes
+   are put in place, so the node holds no granted bytes without a name. A write counts what it takes on
+   disk, its bytes and its leaf cache in whole 4 KiB blocks, as the quota does. The names a node keeps for
+   one storage key are bounded, and their journals count against its quota. The same bytes under a held name
+   succeed, with the height of the first acceptance, and are not counted again. Other bytes are refused.
+5. **Finding the logs again.** With its storage key, the tenant lists its names under a prefix that starts
+   with `observation/<lease>/`: at most 1,000 per page with a start-after cursor, ten pages a minute. Each
+   entry has the blob id, the size, the finalized height of acceptance and whether the node still holds
+   the blob. An entry stays when its blob is deleted. Contents are read with `GetBlob`, as for any blob.
+6. **What the reader does.** It asks every node its grant names and takes the union. The same name with
+   different bytes on two nodes is a fork, and both are kept. A batch found on one node only is accepted
+   if its signature verifies. The writer also stores a signed head at a fixed pace, with or without
+   activity, so that silence is a stored fact.
+
+### What it does not give
+
+- **A listing cannot prove completeness.** A node can leave entries out; the chain of batches, the signed
+  heads and the union over nodes limit this and do not remove it.
+- **No retention** is promised (§7).
+- A grant cannot be withdrawn before it expires. An operator ends all of a tenant's by removing its
+  `grant_key_id`.
+- A node now depends on its chain source to take logs: while it cannot be read, they wait on the Agent,
+  whose buffer is bounded.
+
+### Tests required
+
+A name outside the lease, the streams or the grammar, another writer's key, an unlisted or altered grant,
+a grant that does not name the node, a day or total limit, an expiry, a lease past its margin and a chain
+that cannot be read are refused; the same bytes succeed once and other bytes conflict; the names and
+counts survive a restart; a listing pages, is rate limited and keeps the entry of a deleted blob.
+The bytes of a grant, its verdicts and the name forms are fixed in `sdk/vectors/storage-write-grant.json`,
+which the node and the writer are both held to.
+
+## Amendment 3: finding storage nodes by signed records (Accepted 2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs)
+
+The decision: a provider that wants its storage node to be found signs its address and puts it in
+mailboxes, off chain, as ADR-013 amendment 1 does for the Agent's address. There is no DHT, no search by
+place or latency (#56 stays behind ADR-020), no runtime change and no automatic placement: the tenant
+still chooses its nodes.
+
+### Why
+
+§3 leaves a tenant to learn `<account>@<host>:<port>` out of band, so `put` and `repair` work only with
+nodes someone told it about, and a node whose address changes looks lost although it is fine.
+
+### The record
+
+All integers are big-endian. The Ed25519 signature covers the domain followed by the body.
+
+| Part | Encoding |
+|---|---|
+| domain (signed, not sent) | `openinfra-storage-record-v1\0` |
+| format_version | u32, 1 |
+| chain_genesis | 32 bytes |
+| provider_account | 32 bytes |
+| provider_public_key | 32 bytes, the key that signs |
+| signed_at | u64, unix seconds, at most 60 s ahead of the reader's clock |
+| address | u32 length, then 1 to 256 bytes of printable ASCII, `host:port` |
+| signature | 64 bytes |
+
+At most 1024 bytes, no trailing bytes, valid for 86,400 s, ordered by `signed_at`. It carries no
+capacity, price or place: all would be the provider's own claim. It names the account as well as the key,
+and a reader refuses a record whose key is not the account's **present** key in finalized state, so a
+record signed with a rotated key is worth nothing. The provider must be Verified or Active. The address
+follows ADR-013 amendment §5: public unicast only, outside the development switch.
+
+### Mailboxes
+
+`PUT` and `GET /storage-records/{account}`, admitted as endpoint records are (30 PUT a minute per source,
+at most 4096 records, in memory), and only when the mailbox runs with `--storage-records`.
+`GET /storage-records?after={account}&limit={1..256}` lists them in account order, with `next` while there
+are more, and `complete: false` while the mailbox has not been able to take records for the whole warm-up
+or is full. A missing record is a 404 only once the mailbox could have taken that account's record, under
+its present key, for the warm-up, and a 503 before. A source gets at most 120 reads a minute. A mailbox
+cannot forge or change a record. It can withhold one or serve an older valid one.
+
+### The node
+
+It publishes only when `storage.enabled` is set **and** `storage.advertised_address` is. The default
+publishes nothing. **A published address is public for good**: anyone can read it and keep it, and
+expiry does not take it back. The operator's documentation says so where the setting is described. The
+Agent does not start with an address to publish that no tenant would dial (private, loopback,
+link-local), unless `storage.allow_private_address`, for a test network, is set.
+
+### The tenant
+
+- A command, run by the tenant, asks each mailbox, verifies each record as above, applies the address
+  rules of ADR-013 §5 **before** it dials (one lookup, the checked address is the one dialled, nothing is
+  followed elsewhere), and probes a bounded number of nodes at a time with a short timeout, using the
+  tenant's storage key. It prints those that accept the tenant.
+- A provider can sign a third party's address. A run therefore contacts each `ip:port` **once**, however
+  many accounts name it, and at most 256 addresses in all. It says when it stops at that limit. An
+  address looked up for a moved holder that does not answer is not tried again for a day, which is as
+  long as a record lasts.
+- When mailboxes disagree, do not answer or say their list is incomplete, the command says so. It never
+  shows a short list as a whole one.
+- A holder that does not answer at its indexed address is looked up by account. The index takes the new
+  address only after the node there has answered with the account's key **and** proved it still holds the
+  copy. **The index keeps the record's `signed_at` beside the address it took from it, and publishes it
+  with the list (ADR-074)**, so that no record that is not newer replaces that address, here or on another
+  of the tenant's machines.
+- A moved address is the command's change to the index, not the tenant's: it never stops a later
+  publication, and never causes one by itself, so a node that keeps moving costs no fee. The next
+  publication made for another reason carries it; until then another machine finds the node the same way.
+
+### What it costs
+
+- An operator who publishes makes `key -> address` public. A tenant that probes shows each node its IP
+  address and storage public key.
+- Only Verified or Active providers are listed. Both take a governance decision, which is what bounds
+  flooding; a Verified provider has not necessarily posted a bond. Three accounts are still not three
+  independent operators.
+
+### Slices
+
+1. The record (Go and Rust, one shared vector) and the mailbox routes.
+2. The node's publication, off by default, and its documentation.
+3. The tenant's command and the lookup of a moved holder, with an end-to-end step.

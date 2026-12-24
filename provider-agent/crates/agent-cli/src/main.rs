@@ -7,6 +7,7 @@ mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
+mod lease_records;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
@@ -114,7 +115,12 @@ enum Commands {
     },
     Join,
     Heartbeat,
-    Start,
+    Start {
+        /// ADR-069 Amendment 3: publish the signed lease endpoint records. Needs
+        /// agent.lease_records in config.yaml too; off otherwise.
+        #[arg(long)]
+        lease_records: bool,
+    },
     /// ADR-053 Amendment 4: prints (or writes) the provider's key statement, the
     /// composite key bound to the chain's genesis and signed by it. It reads only
     /// the local identity, so it needs no chain.
@@ -471,6 +477,67 @@ async fn handle_activate() -> Result<()> {
     }
 }
 
+/// The `host:port` the storage record carries. An address that no tenant would
+/// dial is refused: published, it would serve nobody and show the inside of the
+/// operator's network for good.
+fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<String> {
+    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
+        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    anyhow::ensure!(
+        allow_private || agent_core::lease_endpoint_record::is_public(&address),
+        "storage.advertised_address: {address} is not a public address, so no tenant would use it; \
+         set storage.allow_private_address only on a test network"
+    );
+    Ok(address)
+}
+
+/// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
+/// address and keeps it in the mailboxes. Nothing is published without it.
+async fn publish_storage_address(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let Some(advertised) = config.storage.advertised_address.as_deref() else {
+        return Ok(());
+    };
+    let address = storage_address(advertised, config.storage.allow_private_address)?;
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        tracing::error!(
+            "storage.advertised_address is set, but publishing it needs a chain (chain_mode) and mailboxes: it is NOT published"
+        );
+        return Ok(());
+    };
+    let account = identity_manager.account().await?;
+    info!(
+        %address,
+        "storage node: this address is published; it is public for good"
+    );
+    let state_path = PathBuf::from(format!(
+        "{}-storage-signed-at",
+        config.executor.state_path.display()
+    ));
+    endpoint_publish::spawn_storage(
+        settings,
+        identity_manager.ed25519_seed(),
+        account,
+        address,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
+}
+
 /// `agent-cli account`: prints the chain account (bare 64-char hex, the
 /// form `controlplane-admin fund-account` and the dev funding script take).
 /// Purely local -- the identity key is read, its public half printed; no
@@ -514,6 +581,7 @@ async fn handle_rotate_key() -> Result<()> {
         hex::encode(identity.account().await?),
         identity.get_public_key().await?
     );
+    println!("Start the Agent again: it signs and publishes its records under this key from its next start.");
     // Whoever had the old key may have had this one too.
     agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
         |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
@@ -966,7 +1034,7 @@ async fn start_image_layers_mirror(
     Ok(Some((task, records)))
 }
 
-async fn handle_start(dev: bool) -> Result<()> {
+async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
     // on one that no other account can write.
     let config = if dev {
@@ -1036,6 +1104,34 @@ async fn handle_start(dev: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // ADR-075 Amendment 2: the epoch timer reads the finalized epoch of every managed database this
+    // Agent holds. Behind OPENINFRA_AGENT_MANAGED_DATABASES, off by default: with the switch off nothing
+    // is read.
+    if let Some(verifier) = chain_verifier.clone() {
+        let switch = agent_pgdb::epoch_source::managed_databases_switch(
+            std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if switch {
+            match verifier.signing_genesis_hash().await {
+                Ok(genesis) => {
+                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                        true,
+                        verifier,
+                        genesis,
+                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+                        local_state.clone(),
+                        std::time::Duration::from_secs(5),
+                    );
+                    info!("the managed database epoch timer is on");
+                }
+                Err(error) => {
+                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
+                }
+            }
+        }
+    }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
@@ -1303,10 +1399,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     // the only authority; the Control Plane's push is ignored from here on.
     let mut published_mailboxes = None;
     if let Some(verifier) = chain_verifier.clone() {
-        let chain_spec = agent_chain::configured_chain_spec(&config.chain).unwrap_or_else(|error| {
-            tracing::error!(%error, "the chain spec file could not be read; the network's published mailbox list is NOT used");
-            None
-        });
+        // RR18: an unreadable file or a wrong pin stops the start, like a malformed
+        // list: the Agent would otherwise run and publish nowhere.
+        let chain_spec = agent_chain::configured_chain_spec(&config.chain)?;
         published_mailboxes = chain_spec
             .as_ref()
             .and_then(|spec| spec.endpoint_mailboxes().cloned());
@@ -1570,22 +1665,6 @@ async fn handle_start(dev: bool) -> Result<()> {
             );
         }
     }
-    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
-    // nothing more.
-    if config.chain.exhausted_stop_secs > 0 {
-        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            tokio::spawn(
-                agent_api::escrowwatch::EscrowWatch::new(
-                    Arc::clone(verifier),
-                    Arc::clone(&local_state),
-                    Arc::clone(&executor),
-                    account,
-                    Duration::from_secs(config.chain.exhausted_stop_secs),
-                )
-                .run(),
-            );
-        }
-    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1595,6 +1674,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     // keeps the push path as the only deploy trigger; the encryption-key
     // publication above still runs in verify mode -- eligibility is the
     // chain's decision, not the mode's).
+    // ADR-039 Amendment 2 (issue #213): the snapshot cadence, read before the
+    // emitter exists so a bad interval stops the start rather than the emitter.
+    let emitter_settings = snapshot_emission_settings(&config)?;
     // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
     // Agent's own chain, once it has joined. Before join there is no provider id
     // to sign for. Each attestation names a lease that is on chain, so without a
@@ -1606,7 +1688,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain_verifier.clone(),
     ) {
         (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
-            agent_api::providerevents::ProviderEventEmitter::new(
+            agent_api::providerevents::ProviderEventEmitter::with_settings(
                 identity_manager.clone(),
                 provider_id,
                 Arc::new(event_emit::ControlPlaneSubmitter {
@@ -1621,18 +1703,53 @@ async fn handle_start(dev: bool) -> Result<()> {
                     dev,
                     state: Arc::clone(&local_state),
                 }),
+                emitter_settings,
             ),
         )),
         _ => None,
     };
 
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more. The warning is also a signed NOTICE when attestation is on
+    // (ADR-039 Amendment 5).
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            let mut watch = agent_api::escrowwatch::EscrowWatch::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                Arc::clone(&executor),
+                account,
+                Duration::from_secs(config.chain.exhausted_stop_secs),
+            );
+            if let Some(emitter) = provider_events.as_ref() {
+                watch =
+                    watch
+                        .with_notices(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
+                        )
+                        .with_stops(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::StopSink>
+                        );
+            }
+            tokio::spawn(watch.run());
+        }
+    }
+
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
-                Arc::clone(verifier),
-                identity_manager.clone(),
-                account,
-            ));
+            // ADR-039 Amendment 6: an abandonment is written to the signed log
+            // when attestation is on.
+            let abandon_submitter = Arc::new(
+                agent_chain::abandon::AbandonSubmitter::with_timing_and_sink(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    account,
+                    agent_chain::submit::SubmitTiming::default(),
+                    provider_events.as_ref().map(|emitter| {
+                        Arc::clone(emitter) as Arc<dyn agent_chain::abandon::AbandonedSink>
+                    }),
+                ),
+            );
             // The delivery component: the Agent's X-Wing seed opens the
             // envelopes; the operator-configured mailboxes (config) are
             // polled IN ADDITION to each lease's on-chain delivery locators
@@ -1798,8 +1915,22 @@ async fn handle_start(dev: bool) -> Result<()> {
 
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
+    if !config.storage.enabled && config.storage.advertised_address.is_some() {
+        warn!("storage.advertised_address is set but storage.enabled is not: nothing is published");
+    }
     if config.storage.enabled {
+        // Checked before the node serves: a published address is for good.
+        if let Some(advertised) = config.storage.advertised_address.as_deref() {
+            storage_address(advertised, config.storage.allow_private_address)?;
+        }
         storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
+        publish_storage_address(
+            &config,
+            &identity_manager,
+            chain_verifier.clone(),
+            published_mailboxes.as_ref(),
+        )
+        .await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
@@ -1810,6 +1941,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     let function_sweep_chain = chain_verifier.clone();
     // The endpoint-record publisher's inputs, taken before the server state moves them.
     let publisher_chain = chain_verifier.clone();
+    let lease_chain = chain_verifier.clone();
+    let lease_records_on = config.agent.lease_records;
+    let lease_endpoint = config.agent.advertised_endpoint.clone();
+    let lease_key_path = config.security.key_path.clone();
+    let lease_state_path = config.executor.state_path.clone();
     let publisher_endpoint = config.agent.advertised_endpoint.clone();
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
@@ -1852,6 +1988,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             Ok(None) => {}
             Err(error) => warn!(error = %format!("{error:#}"), "the endpoint mailboxes are malformed; the endpoint publisher is off in dev mode"),
         }
+        if lease_records_flag || lease_records_on {
+            warn!("lease records are NOT published on the --dev plaintext listener: they need TLS");
+        }
         tonic::transport::Server::builder()
             .add_service(service)
             .serve(addr)
@@ -1891,6 +2030,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                     // converted; anything else is refused here, at start, not signed.
                     let record_endpoint = agent_core::endpoint_publisher::record_endpoint(&publisher_endpoint)
                         .map_err(|error| anyhow::anyhow!("endpoint publisher: {error}; the Agent does not start"))?;
+                    // HT4: a published list turns this on without a setting.
+                    info!(
+                        endpoint = %record_endpoint,
+                        "endpoint publisher: this address is public; anyone who knows this provider's key can read it from the mailboxes"
+                    );
                     let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
                     let state_path = PathBuf::from(format!(
                         "{}-endpoint-signed-at",
@@ -1917,6 +2061,50 @@ async fn handle_start(dev: bool) -> Result<()> {
                     "endpoint mailboxes are configured, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
                 ),
             }
+        }
+        // ADR-069 Amendment 3: the signed lease endpoint records. Off unless the config key
+        // and --lease-records are both set. They need a chain, and an advertised endpoint.
+        match (lease_records_on, lease_records_flag) {
+            (false, false) => {}
+            (true, false) | (false, true) => error!(
+                "lease records are NOT published: both agent.lease_records in config.yaml and --lease-records are needed"
+            ),
+            (true, true) => match (lease_chain, lease_records::Settings::load(published_mailboxes.as_ref())) {
+                (Some(_), Ok(Some(_))) if chain_account.is_none() => error!("lease records are NOT published: the provider account is not known"),
+                (_, Err(error)) => error!(error = %format!("{error:#}"), "lease records are NOT published: the mailbox list is malformed"),
+                (_, Ok(None)) => error!("lease records are NOT published: the chain spec publishes no mailbox"),
+                (None, Ok(Some(_))) => error!("lease records are NOT published: they need a chain (chain_mode)"),
+                (Some(chain), Ok(Some(settings))) => {
+                    match agent_core::endpoint_publisher::record_endpoint(&lease_endpoint) {
+                        Err(error) => error!(%error, "lease records are NOT published: the advertised endpoint is refused"),
+                        Ok(host_port) => {
+                            let seed = Ed25519IdentityManager::new(lease_key_path.clone())?.ed25519_seed();
+                            let pin = endpoint_publish::tls_key_pin(
+                                std::str::from_utf8(&certificate)
+                                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+                            )?;
+                            let store_path = PathBuf::from(format!(
+                                "{}-lease-signed-at",
+                                lease_state_path.display()
+                            ));
+                            let inputs = lease_records::Inputs {
+                                account: chain_account.unwrap_or_default(),
+                                seed,
+                                key_fingerprint: pin,
+                                host_port,
+                                store_path,
+                            };
+                            let local = Arc::clone(&local_state);
+                            lease_records::spawn(
+                                settings,
+                                inputs,
+                                chain,
+                                Box::new(move || lease_records::local_lease_ids(&local)),
+                            )?;
+                        }
+                    }
+                }
+            },
         }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
@@ -3243,6 +3431,7 @@ async fn workload_bandwidth_usage(
     agent_executor::collect_workload_bandwidth(state, &engine)
         .await
         .into_iter()
+        .filter(|(workload_id, _)| !agent_core::local_state::is_database_record_id(workload_id))
         .filter_map(|(workload_id, reading)| {
             let window_started_at = match reading
                 .window_started_at
@@ -3292,6 +3481,9 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
+        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // workload of that id, so it is left out of the heartbeat instead of confusing its view.
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
             workload_id: record.workload_id,
             phase: map_workload_phase(record.phase) as i32,
@@ -3317,6 +3509,10 @@ fn map_workload_phase(
         WorkloadPhase::Stopped => Wire::Stopped,
         WorkloadPhase::Failed => Wire::Failed,
         WorkloadPhase::Lost => Wire::Lost,
+        // A retained database volume is an ended database: the Control Plane sees it as stopped.
+        WorkloadPhase::Retained => Wire::Stopped,
+        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
 
@@ -4015,9 +4211,34 @@ fn spawn_secret_sync(
     Ok(())
 }
 
+/// Whether the log output gets colour codes. Colour only on a terminal: a log
+/// redirected to a file keeps each `field=value` pair whole, which the end-to-end
+/// suites grep for. `NO_COLOR` (no-color.org) turns colour off as well.
+fn log_colour_enabled(stdout_is_terminal: bool, no_color_set: bool) -> bool {
+    stdout_is_terminal && !no_color_set
+}
+
+#[cfg(test)]
+mod log_colour_tests {
+    use super::log_colour_enabled;
+
+    #[test]
+    fn colour_only_on_a_terminal_and_without_no_color() {
+        assert!(log_colour_enabled(true, false));
+        assert!(!log_colour_enabled(false, false));
+        assert!(!log_colour_enabled(true, true));
+        assert!(!log_colour_enabled(false, true));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let colour = log_colour_enabled(
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        no_color,
+    );
+    tracing_subscriber::fmt().with_ansi(colour).init();
     // Must run before any TLS config is built (mtls::build_server_config,
     // or handle_join/handle_heartbeat's ClientTlsConfig) -- see
     // mtls::install_default_crypto_provider's doc comment for why this
@@ -4035,7 +4256,7 @@ async fn main() -> Result<()> {
         Commands::ProviderKeyStatement { genesis_hex, out } => {
             handle_provider_key_statement(&genesis_hex, out.as_deref())?
         }
-        Commands::Start => handle_start(cli.dev).await?,
+        Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
         Commands::Bond { amount } => handle_bond(amount).await?,
@@ -4063,6 +4284,28 @@ fn provider_events_enabled() -> bool {
     )
 }
 
+/// The emitter's settings from the Agent config. Snapshots are emitted only
+/// when `provider_snapshot_emission` is set, so by default the emitter behaves
+/// as before. An invalid interval is an error, not a silent default.
+fn snapshot_emission_settings(
+    config: &AgentConfig,
+) -> Result<agent_api::providerevents::EmitterSettings> {
+    let snapshot_policy = if config.agent.provider_snapshot_emission {
+        Some(
+            agent_core::provider_snapshot::SnapshotPolicy::new(
+                config.agent.provider_snapshot_interval,
+            )
+            .map_err(|e| anyhow::anyhow!("provider_snapshot_interval: {e}"))?,
+        )
+    } else {
+        None
+    };
+    Ok(agent_api::providerevents::EmitterSettings {
+        snapshot_policy,
+        ..Default::default()
+    })
+}
+
 /// Only the exact value "true" turns the flag on.
 fn provider_events_flag(value: Option<&str>) -> bool {
     value == Some("true")
@@ -4079,6 +4322,23 @@ mod provider_events_flag_tests {
         assert!(!provider_events_flag(Some("1")));
         assert!(!provider_events_flag(Some("TRUE")));
         assert!(provider_events_flag(Some("true")));
+    }
+}
+
+#[cfg(test)]
+mod storage_address_tests {
+    use super::storage_address;
+
+    #[test]
+    fn a_private_storage_address_is_published_only_on_a_test_network() {
+        assert_eq!(
+            storage_address("https://Node.Example.org:50060/", false).unwrap(),
+            "node.example.org:50060"
+        );
+        for private in ["127.0.0.1:50060", "192.168.1.10:50060", "localhost:50060"] {
+            assert!(storage_address(private, false).is_err(), "{private}");
+            assert_eq!(storage_address(private, true).unwrap(), private);
+        }
     }
 }
 

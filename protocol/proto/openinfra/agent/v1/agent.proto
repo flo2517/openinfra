@@ -261,6 +261,10 @@ message DatabaseBlock {
   // accepted. Today the refusal comes from the database gate (field 19 is refused by default and
   // no admission is wired); the explicit refusal of this field is kept for when that gate lifts.
   string reuse_lease_id = 12;
+  // ADR-075 Amendment 2: the tenant's random 32-byte group id, drawn once when the group is created
+  // and kept by the tenant. The resource id of the database's epoch record is derived from it.
+  // Empty, short or all-zero is refused. Covered by the lease's commitment through the signed spec.
+  bytes group_id = 13;
 }
 
 // The layers of one image, named by the digest of its manifest. The manifest

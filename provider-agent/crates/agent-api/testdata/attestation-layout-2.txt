@@ -2,3 +2,7 @@
 {"commitment_status":"not verified","container_id":"c1","layout":2,"state":"RUNNING"}
 {"layout":2,"state":"STOPPED","stop_reason":"CONTROL_PLANE_REQUESTED"}
 {"layout":2,"state":"STOPPED","stop_reason":"LEASE_COMPLETED"}
+{"layout":2,"state":"STOPPED","stop_reason":"PROVIDER_STATEMENT"}
+{"layout":2,"state":"STOPPED","stop_reason":"ABANDONED"}
+{"cause":"ESCROW_EXHAUSTED","layout":2,"planned_stop_unix":1700000000,"state":"NOTICE"}
+{"cause":"LEASE_END","layout":2,"planned_stop_block":123456,"state":"NOTICE"}

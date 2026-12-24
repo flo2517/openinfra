@@ -1,0 +1,255 @@
+//! ADR-068 Amendment 2: the write grant, by which a tenant lets one Agent store
+//! a lease's observation objects, up to a limit per day and in total.
+//!
+//! The body is a fixed layout, little-endian: `"OIWG"`, version 1, genesis
+//! [32], lease u64, agent [32], streams u8, max day bytes u64, max total bytes
+//! u64, expiry finalized height u64, node count u8, node accounts [32] each.
+//! The tenant signs it with the composite of its storage key and an ML-DSA-65
+//! key, whose BLAKE2b-256 the operator lists, as for a read grant.
+
+use std::collections::HashMap;
+
+use agent_core::composite::{self, ParamSet};
+use thiserror::Error;
+
+use crate::storagev1::WriteGrant;
+use crate::store::TenantKey;
+
+/// The composite signature's surface context.
+pub const CONTEXT: &str = "openinfra/storage-write-grant/v1";
+/// The most storage nodes a grant names: the replication factor.
+pub const MAX_NODES: usize = 3;
+/// A day, in finalized blocks of 3 seconds. Days are fixed windows of the
+/// chain's height, so up to twice the day limit can cross a boundary.
+pub const DAY_BLOCKS: u64 = 28_800;
+/// How long after its lease's recorded end a grant still takes writes.
+pub const END_MARGIN_BLOCKS: u64 = 1_200;
+
+const MAGIC: &[u8; 4] = b"OIWG";
+const VERSION: u8 = 1;
+const STREAMS: [(&str, u8); 3] = [("stdout", 1), ("stderr", 2), ("metrics", 4)];
+const SEGMENT_HEX: usize = 32;
+const COUNTER_DIGITS: usize = 20;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum WriteError {
+    #[error("the write grant is malformed")]
+    Malformed,
+    #[error("the write grant is for another writer")]
+    OtherWriter,
+    #[error("the write grant does not name this node")]
+    OtherNode,
+    #[error("this node accepts no grant of this tenant under this key")]
+    UnknownKey,
+    #[error("the signature of the write grant does not verify")]
+    BadSignature,
+    #[error("the name is not one this grant covers")]
+    Name,
+}
+
+impl WriteError {
+    /// Whether no honest writer presents such a grant: the node closes the
+    /// connection that did.
+    pub fn is_forged(&self) -> bool {
+        matches!(
+            self,
+            Self::Malformed | Self::OtherWriter | Self::UnknownKey | Self::BadSignature
+        )
+    }
+}
+
+/// The terms of a grant that verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terms {
+    /// Whose namespace and quota the writes go to.
+    pub tenant: TenantKey,
+    pub genesis: [u8; 32],
+    pub lease: u64,
+    /// The account of the Agent the writes come from. That its present key
+    /// opened the connection is checked against the chain.
+    pub agent: [u8; 32],
+    pub streams: u8,
+    pub max_day_bytes: u64,
+    pub max_total_bytes: u64,
+    pub expiry_height: u64,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], WriteError> {
+        let (head, rest) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(WriteError::Malformed)?;
+        let head = *head;
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> Result<u8, WriteError> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    fn number(&mut self) -> Result<u64, WriteError> {
+        Ok(u64::from_le_bytes(self.take()?))
+    }
+}
+
+/// Checks that `grant` lets an Agent write on the node `node`, an account.
+/// `keys` holds, per tenant that may grant, the short id of its composite key.
+/// The writer, the lease, the expiry and the name are the caller's to check.
+pub fn check(
+    grant: &WriteGrant,
+    node: &[u8; 32],
+    keys: &HashMap<TenantKey, [u8; 32]>,
+) -> Result<Terms, WriteError> {
+    let parameters = ParamSet::Composite65;
+    if grant.public_key.len() != parameters.public_key_size()
+        || grant.signature.len() != parameters.signature_size()
+    {
+        return Err(WriteError::Malformed);
+    }
+    let tenant: TenantKey = grant.public_key[..32]
+        .try_into()
+        .map_err(|_| WriteError::Malformed)?;
+    let mut body = Reader(&grant.body);
+    if &body.take::<4>()? != MAGIC || body.byte()? != VERSION {
+        return Err(WriteError::Malformed);
+    }
+    let genesis = body.take()?;
+    let lease = body.number()?;
+    let agent: [u8; 32] = body.take()?;
+    let streams = body.byte()?;
+    let max_day_bytes = body.number()?;
+    let max_total_bytes = body.number()?;
+    let expiry_height = body.number()?;
+    let count = usize::from(body.byte()?);
+    if count > MAX_NODES || streams == 0 || streams & !0b111 != 0 {
+        return Err(WriteError::Malformed);
+    }
+    let mut nodes: Vec<[u8; 32]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let named = body.take()?;
+        // Distinct, so at most one is the lease's own provider.
+        if nodes.contains(&named) {
+            return Err(WriteError::Malformed);
+        }
+        nodes.push(named);
+    }
+    if !body.0.is_empty() {
+        return Err(WriteError::Malformed);
+    }
+    // The cheap refusals come before the signatures.
+    if keys.get(&tenant) != Some(&composite::short_id(&grant.public_key)) {
+        return Err(WriteError::UnknownKey);
+    }
+    if !nodes.contains(node) {
+        return Err(WriteError::OtherNode);
+    }
+    composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
+        .map_err(|_| WriteError::BadSignature)?;
+    Ok(Terms {
+        tenant,
+        genesis,
+        lease,
+        agent,
+        streams,
+        max_day_bytes,
+        max_total_bytes,
+        expiry_height,
+    })
+}
+
+/// A number written the one way the writer writes it.
+pub(crate) fn lease_of(prefix: &str) -> Option<(u64, &str)> {
+    let (lease, rest) = prefix.strip_prefix("observation/")?.split_once('/')?;
+    let number: u64 = lease.parse().ok()?;
+    (number.to_string() == lease).then_some((number, rest))
+}
+
+fn digits(text: &str) -> bool {
+    text.len() == COUNTER_DIGITS && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Checks that `name` is an object the grant covers:
+/// `observation/<lease>/<stream>/<segment>/<leaf>`, where the leaf is a batch,
+/// `<20 digits>.sealed`, or a head, `head-<20 digits>-<20 digits|none>.head`.
+pub fn check_name(terms: &Terms, name: &str) -> Result<(), WriteError> {
+    let allowed = || -> Option<bool> {
+        let (lease, rest) = lease_of(name)?;
+        let mut parts = rest.split('/');
+        let (stream, segment, leaf) = (parts.next()?, parts.next()?, parts.next()?);
+        let bit = STREAMS.iter().find(|(known, _)| *known == stream)?.1;
+        let segment_ok = segment.len() == SEGMENT_HEX
+            && segment
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let leaf_ok = match leaf.strip_suffix(".sealed") {
+            Some(sequence) => digits(sequence),
+            None => leaf
+                .strip_prefix("head-")
+                .and_then(|leaf| leaf.strip_suffix(".head"))
+                .and_then(|leaf| leaf.split_once('-'))
+                .is_some_and(|(height, cover)| {
+                    digits(height) && (cover == "none" || digits(cover))
+                }),
+        };
+        Some(
+            parts.next().is_none()
+                && lease == terms.lease
+                && terms.streams & bit != 0
+                && segment_ok
+                && leaf_ok,
+        )
+    };
+    match allowed() {
+        Some(true) => Ok(()),
+        _ => Err(WriteError::Name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms() -> Terms {
+        Terms {
+            tenant: [0; 32],
+            genesis: [0; 32],
+            lease: 42,
+            agent: [0; 32],
+            streams: 0b001,
+            max_day_bytes: 0,
+            max_total_bytes: 0,
+            expiry_height: 0,
+        }
+    }
+
+    #[test]
+    fn only_the_writer_s_own_names_are_covered() {
+        let segment = "01".repeat(16);
+        let n = "00000000000000000007";
+        for leaf in [
+            format!("{n}.sealed"),
+            format!("head-{n}-{n}.head"),
+            format!("head-{n}-none.head"),
+        ] {
+            let name = format!("observation/42/stdout/{segment}/{leaf}");
+            assert_eq!(check_name(&terms(), &name), Ok(()), "{name}");
+        }
+        for name in [
+            format!("observation/43/stdout/{segment}/{n}.sealed"),
+            format!("observation/042/stdout/{segment}/{n}.sealed"),
+            format!("observation/42/stderr/{segment}/{n}.sealed"),
+            format!("observation/42/stdout/{segment}/7.sealed"),
+            format!("observation/42/stdout/{segment}/{n}.sealed/x"),
+            format!("observation/42/stdout/../{n}.sealed"),
+            format!("observation/42/stdout/{n}.sealed"),
+            format!("observation/42/stdout/{segment}/head-{n}.head"),
+            format!("observation/42/stdout/{segment}/ {n}.sealed"),
+        ] {
+            assert_eq!(check_name(&terms(), &name), Err(WriteError::Name), "{name}");
+        }
+    }
+}
