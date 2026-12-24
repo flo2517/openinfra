@@ -204,7 +204,11 @@ diff each reported `WorkloadStatusSummary` against its own `workloads` table row
 using the **existing** workload state machine (`WORKLOAD_STATE_*` in `control_plane.proto`) — e.g.
 Control Plane believed `DEPLOYING`, Agent reports `Running` → advance to `RUNNING`; Control Plane
 believed `RUNNING`, Agent reports `Lost`/`Failed` → mark `FAILED` and let the **existing**
-orchestrator retry/failure-reporting path take over. No new orchestration logic is introduced here
+orchestrator retry/failure-reporting path take over; Control Plane believed `FAILED` on such a report
+alone, Agent reports `Running` → back to `RUNNING` (added 2026-12-24), at the earliest three minutes
+after the failure, only while the lease is `Active` in finalized storage, and never once a stop was
+requested or the lease given back. With an overlay it goes back to `DEPLOYING`, so that the
+orchestrator attaches it first (ADR-010). No new orchestration logic is introduced here
 — this reuses the state machine and transition logic that already exists for every other state
 change; it is only newly *fed* by the Agent's own report instead of solely by the orchestrator's own
 actions. Because this reconciliation completes before `ReportHeartbeat` returns its response, and

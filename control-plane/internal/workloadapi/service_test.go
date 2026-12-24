@@ -96,7 +96,7 @@ func (r *memoryRepository) ReconcileFromAgent(_ context.Context, workloadID, pro
 	}
 	matched := false
 	for _, state := range fromStates {
-		if w.State == state {
+		if w.State == state && (state != "FAILED" || runsAgain(w)) {
 			matched = true
 			break
 		}
@@ -450,10 +450,13 @@ func TestReconcileWorkloadStatusAdvancesDeployingToRunning(t *testing.T) {
 // Agent only knows that the container runs.
 func TestReconcileLeavesRunningToTheOrchestratorWithAnOverlay(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(&scriptedLeaseChecker{active: true})
 	service.RequireOverlay()
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "DEPLOYING")
+	seeded := repository.byID[workloadID]
+	seeded.LeaseID = "42"
+	repository.byID[workloadID] = seeded
 
 	for _, step := range []struct {
 		phase controlplanev1.AgentWorkloadPhase
@@ -746,10 +749,15 @@ func TestSubmitGPUWorkloadNeedsOnChainScheduling(t *testing.T) {
 	}
 }
 
+// runsAgain mirrors runsAgainSQL, without its delay.
+func runsAgain(w Workload) bool {
+	return w.State == "FAILED" && strings.HasPrefix(w.ErrorCode, "AGENT_REPORTED_") && w.StopRequestID == ""
+}
+
 // DeployingLease mirrors the Postgres lookup for the in-memory repository.
 func (r *memoryRepository) DeployingLease(_ context.Context, workloadID, providerID string) (uint64, bool, error) {
 	w, ok := r.byID[workloadID]
-	if !ok || w.ProviderID != providerID || w.State != "DEPLOYING" || w.LeaseID == "" {
+	if !ok || w.ProviderID != providerID || (w.State != "DEPLOYING" && !runsAgain(w)) || w.LeaseID == "" {
 		return 0, false, nil
 	}
 	leaseID, err := strconv.ParseUint(w.LeaseID, 10, 64)
