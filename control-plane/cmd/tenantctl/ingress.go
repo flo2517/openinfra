@@ -38,7 +38,7 @@ type ingressFile struct {
 
 func runIngress(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl ingress declare|show|withdraw ...")
+		return errors.New("usage: tenantctl ingress declare|show|withdraw|publish|slots|unpublish ...")
 	}
 	switch args[0] {
 	case "declare":
@@ -47,8 +47,14 @@ func runIngress(args []string) error {
 		return runIngressDeclare(args[1:], true)
 	case "show":
 		return runIngressShow(args[1:])
+	case "publish":
+		return runIngressPublish(args[1:])
+	case "slots":
+		return runIngressSlots(args[1:])
+	case "unpublish":
+		return runIngressUnpublish(args[1:])
 	}
-	return fmt.Errorf("unknown ingress subcommand %q (declare, show or withdraw)", args[0])
+	return fmt.Errorf("unknown ingress subcommand %q (declare, show, withdraw, publish, slots or unpublish)", args[0])
 }
 
 // runIngressDeclare signs a declaration and posts it to the gateway's intake. A withdrawal
@@ -196,7 +202,14 @@ func readIngressFile(path string) (gateway.IngressDeclaration, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return zero, fmt.Errorf("declaration file: %w", err)
 	}
+	return declarationFromFile(f)
+}
+
+// declarationFromFile converts the file form of a declaration back to the signed record.
+func declarationFromFile(f ingressFile) (gateway.IngressDeclaration, error) {
+	var zero gateway.IngressDeclaration
 	var d gateway.IngressDeclaration
+	var err error
 	d.Label, d.Lease, d.Port, d.Revision, d.Expiry = f.Label, f.Lease, f.Port, f.Revision, f.Expiry
 	if d.Genesis, err = ingressHex32(f.Genesis); err != nil {
 		return zero, err
@@ -222,13 +235,17 @@ func readIngressFile(path string) (gateway.IngressDeclaration, error) {
 }
 
 func encodeIngressFile(d gateway.IngressDeclaration) ([]byte, error) {
-	f := ingressFile{
+	return json.MarshalIndent(ingressFileOf(d), "", "  ")
+}
+
+// ingressFileOf is the file form of a signed declaration.
+func ingressFileOf(d gateway.IngressDeclaration) ingressFile {
+	return ingressFile{
 		Label: d.Label, Suffix: hex.EncodeToString(d.Suffix[:]), Lease: d.Lease, Port: d.Port,
 		Genesis: hex.EncodeToString(d.Genesis[:]), Account: hex.EncodeToString(d.Account[:]),
 		Gateway: hex.EncodeToString(d.Gateway[:]), Revision: d.Revision, Expiry: d.Expiry,
 		CompositeKey: hex.EncodeToString(d.CompositeKey), Signature: hex.EncodeToString(d.Signature),
 	}
-	return json.MarshalIndent(f, "", "  ")
 }
 
 func ingressHex32(s string) ([32]byte, error) {
