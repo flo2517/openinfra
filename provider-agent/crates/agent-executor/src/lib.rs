@@ -8526,6 +8526,37 @@ mod tests {
         );
     }
 
+    /// The start limit also ends a pull on the gRPC path: nobody holds a call open, so each ask of the Control
+    /// Plane is answered busy until the pull is given up at the limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_older_than_the_start_limit_is_given_up_on_the_grpc_path_too() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let req = request_with_image(Uuid::new_v4(), '3');
+        engine.trickle_pulls_of(&req.image, 1024 * 1024, 1024 * 1024 * 1024 * 1024);
+        let started = tokio::time::Instant::now();
+        let error = loop {
+            let finish = Arc::clone(&executor).begin_deploy(req.clone()).await;
+            match finish.await {
+                Ok(_) => panic!("a pull that never ends is not started"),
+                Err(error) if error.downcast_ref::<agent_api::BusyRefusal>().is_some() => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            format!("{error:#}").contains("longer than a lease may wait to start"),
+            "{error:#}"
+        );
+        let took = started.elapsed();
+        assert!(
+            took >= START_LIMIT_PULL && took < START_LIMIT_PULL + Duration::from_secs(60),
+            "given up at the start limit on the gRPC path: {took:?}"
+        );
+    }
+
     /// CP16: an engine stall or time limit comes out named for the deployment and as given up; any other text
     /// is left as it is.
     #[test]
@@ -8553,6 +8584,121 @@ mod tests {
             ExecutorError::Engine(text) => assert_eq!(text, "pulling image x: connection reset"),
             other => panic!("unchanged: {other:?}"),
         }
+    }
+
+    /// CP14 (4): the Docker measurements, run only on a real Docker in CI (.github/workflows/agent-pull-measure.yml).
+    /// OPENINFRA_MEASURE_IMAGE: an image of several layers, small to download and large once extracted.
+    /// OPENINFRA_MEASURE_ROOT: Docker's data root, on a small disk. OPENINFRA_MEASURE_CUT_SECS: when each pull is cut.
+    fn measure_settings() -> (String, std::path::PathBuf, Duration) {
+        let image = std::env::var("OPENINFRA_MEASURE_IMAGE").expect("OPENINFRA_MEASURE_IMAGE");
+        let root = std::path::PathBuf::from(
+            std::env::var("OPENINFRA_MEASURE_ROOT").expect("OPENINFRA_MEASURE_ROOT"),
+        );
+        let cut = Duration::from_secs(
+            std::env::var("OPENINFRA_MEASURE_CUT_SECS")
+                .expect("OPENINFRA_MEASURE_CUT_SECS")
+                .parse()
+                .expect("a number of seconds"),
+        );
+        (image, root, cut)
+    }
+
+    /// One pull, cut at `cut_after`, with what it did counted from Docker's own events.
+    #[derive(Default, Debug)]
+    struct CutPull {
+        completed: usize,
+        kept: usize,
+        moved: u64,
+    }
+
+    async fn cut_pull_counted(engine: &BollardEngine, image: &str, cut_after: Duration) -> CutPull {
+        use futures_util::StreamExt as _;
+        let options = CreateImageOptions {
+            from_image: image.to_string(),
+            ..Default::default()
+        };
+        let mut stream = engine.docker.create_image(Some(options), None, None);
+        let deadline = tokio::time::Instant::now() + cut_after;
+        let mut count = CutPull::default();
+        let mut bytes: HashMap<String, u64> = HashMap::new();
+        loop {
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Err(_) | Ok(None) | Ok(Some(Err(_))) => break,
+                Ok(Some(Ok(info))) => {
+                    match info.status.as_deref() {
+                        Some("Pull complete") => count.completed += 1,
+                        Some("Already exists") => count.kept += 1,
+                        _ => {}
+                    }
+                    if let (Some(id), Some(detail)) = (info.id.clone(), info.progress_detail) {
+                        if let Some(current) = detail.current {
+                            let seen = bytes.entry(id).or_insert(0);
+                            *seen = (*seen).max(current.max(0) as u64);
+                        }
+                    }
+                }
+            }
+        }
+        count.moved = bytes.values().sum();
+        count
+    }
+
+    /// Ten pulls cut in the middle of their extraction: the Docker disk must come back to within 128 MiB.
+    #[tokio::test]
+    #[ignore = "needs a real Docker and a small data root: see .github/workflows/agent-pull-measure.yml"]
+    async fn measure_cut_pulls_return_the_disk() {
+        let (image, root, cut) = measure_settings();
+        let engine = BollardEngine::connect().expect("docker");
+        let before = disk_space_at(&root).expect("the data root is visible").free;
+        let mut worst = 0u64;
+        for round in 1..=10 {
+            let count = cut_pull_counted(&engine, &image, cut).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let free = disk_space_at(&root).expect("the data root is visible").free;
+            let loss = before.saturating_sub(free);
+            worst = worst.max(loss);
+            eprintln!(
+                "CP14 measure: cut {round}: {} layers completed, {} MiB moved, disk loss {} MiB",
+                count.completed,
+                count.moved >> 20,
+                loss >> 20
+            );
+        }
+        eprintln!(
+            "CP14 measure: worst disk loss after cut pulls {} MiB",
+            worst >> 20
+        );
+        assert!(
+            worst <= 128 << 20,
+            "cut pulls left {} MiB on the disk",
+            worst >> 20
+        );
+    }
+
+    /// A pull cut after some layers finished, then pulled again: the finished layers must be kept, so the second
+    /// pull reports them as already there and moves no bytes for them.
+    #[tokio::test]
+    #[ignore = "needs a real Docker and a small data root: see .github/workflows/agent-pull-measure.yml"]
+    async fn measure_a_second_try_keeps_the_finished_layers() {
+        let (image, _root, cut) = measure_settings();
+        let engine = BollardEngine::connect().expect("docker");
+        let first = cut_pull_counted(&engine, &image, cut).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let second = cut_pull_counted(&engine, &image, cut).await;
+        eprintln!(
+            "CP14 measure: first try completed {} layers and moved {} MiB; second try kept {} layers and moved {} MiB, completed {}",
+            first.completed,
+            first.moved >> 20,
+            second.kept,
+            second.moved >> 20,
+            second.completed
+        );
+        assert!(
+            second.kept >= first.completed,
+            "the finished layers of a cut pull are kept: the first try completed {}, the second kept {}",
+            first.completed,
+            second.kept
+        );
     }
 
     /// CP14: the layers of a pull that announce more than the limit are refused for good, before the disk
