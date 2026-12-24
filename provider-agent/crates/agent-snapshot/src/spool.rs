@@ -29,6 +29,26 @@ impl FileSpool {
 }
 
 impl ReturnSpool for FileSpool {
+    fn leases(&self) -> Result<Vec<u64>, String> {
+        let entries =
+            fs::read_dir(&self.dir).map_err(|e| format!("the return spool directory: {e}"))?;
+        let mut leases = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("the return spool directory: {e}"))?;
+            let name = entry.file_name();
+            let lease = name
+                .to_string_lossy()
+                .strip_prefix("lease-")
+                .and_then(|rest| rest.strip_suffix(".entry"))
+                .and_then(|id| id.parse::<u64>().ok());
+            if let Some(lease) = lease {
+                leases.push(lease);
+            }
+        }
+        leases.sort_unstable();
+        Ok(leases)
+    }
+
     fn load(&self, lease_id: u64) -> Result<Option<Vec<u8>>, String> {
         match fs::read(self.path(lease_id)) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -54,7 +74,15 @@ impl ReturnSpool for FileSpool {
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
         fs::rename(&tmp, &path)
-            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))
+            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
+        // The rename itself is durable only once the directory is synced.
+        #[cfg(unix)]
+        {
+            fs::File::open(&self.dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
+        }
+        Ok(())
     }
 
     fn clear(&self, lease_id: u64) -> Result<(), String> {
@@ -132,6 +160,17 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["lease-3.entry".to_owned()]);
+    }
+
+    #[test]
+    fn the_held_leases_are_listed_and_temporary_files_are_not() {
+        let dir = Dir::new("listing");
+        let spool = FileSpool::open(&dir.0).unwrap();
+        spool.store(9, b"nine").unwrap();
+        spool.store(2, b"two").unwrap();
+        fs::write(dir.0.join("lease-5.entry.tmp"), b"half written").unwrap();
+        fs::write(dir.0.join("notes.txt"), b"not an entry").unwrap();
+        assert_eq!(spool.leases().unwrap(), vec![2, 9]);
     }
 
     #[test]

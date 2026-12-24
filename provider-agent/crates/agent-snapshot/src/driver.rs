@@ -13,18 +13,32 @@ use crate::order_loop::{
 use crate::return_record::{self, Identity, Storage};
 use agent_core::composite::CompositeKeyPair;
 use sha2::{Digest, Sha256};
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
+
+/// Why the mailbox did not take a return entry. `Refused` is for good: sending the same bytes
+/// again will not help (for example, a key rotated since the record was signed). `Later` is a
+/// wait: a full store, a rate limit, or a mailbox that cannot be reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutError {
+    Refused(String),
+    Later(String),
+}
 
 /// Where a signed return record and its sealed manifest go: the lease's mailboxes.
 pub trait ReturnRoute: Sync {
-    fn put(&self, lease_id: u64, entry: &[u8]) -> Result<(), String>;
+    fn put(&self, lease_id: u64, entry: &[u8]) -> Result<(), PutError>;
+    /// The entry the mailbox holds at this lease and sequence, if any. A refused send is checked
+    /// against it: an entry the mailbox already holds was taken, and only its answer was lost.
+    fn held(&self, lease_id: u64, sequence: u64) -> Result<Option<Vec<u8>>, String>;
 }
 
 /// Holds a signed return entry until a mailbox takes it. The entry carries the signed record
 /// and the sealed manifest, never the DEK, so it may be kept on disk. It is stored before the
 /// route is tried, so a refused or interrupted send is sent again instead of lost.
 pub trait ReturnSpool: Sync {
+    fn leases(&self) -> Result<Vec<u64>, String>;
     fn load(&self, lease_id: u64) -> Result<Option<Vec<u8>>, String>;
     fn store(&self, lease_id: u64, entry: &[u8]) -> Result<(), String>;
     fn clear(&self, lease_id: u64) -> Result<(), String>;
@@ -43,6 +57,20 @@ pub trait PassRunner: Sync {
     /// runs, so a volume that cannot fit spends no sequence and no order interval.
     fn fits_inline(&self, lease_id: u64) -> bool;
     fn run(&self, lease_id: u64) -> Result<ReturnedPass, String>;
+}
+
+/// The mailbox keeps a return record this many blocks past its lease's end. The same window as
+/// the mailbox's retention (ADR-057 Amendment 8).
+pub const MAILBOX_RETENTION_BLOCKS: u64 = 201_600;
+
+/// A held entry waits at least this long between sends, doubling after each wait up to the cap.
+const RESEND_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const RESEND_BACKOFF_CAP: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    attempts: u32,
+    next: Instant,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -69,6 +97,7 @@ pub struct Driver<'a> {
     queue: TenantQueue,
     intervals: OrderIntervals,
     stop: StopSignal,
+    backoff: BTreeMap<u64, Backoff>,
 }
 
 impl<'a> Driver<'a> {
@@ -100,6 +129,7 @@ impl<'a> Driver<'a> {
             queue: TenantQueue::default(),
             intervals: OrderIntervals::default(),
             stop: StopSignal::default(),
+            backoff: BTreeMap::new(),
         })
     }
 
@@ -113,12 +143,13 @@ impl<'a> Driver<'a> {
         self.stop.clone()
     }
 
-    /// One round. A held entry is sent again first, with no pass, sequence or interval spent.
-    /// Otherwise serves the lease the tenant queue picks among `ready` (tenant account, lease
-    /// id) when the head is fresh, the loop is not stopped, the lease has not ended at the
-    /// tracked finalized head, its order interval has passed, and its volume fits inline.
-    /// Returns the lease served, or `None` when nothing ran. The interval is recorded when a
-    /// pass starts, so a failed pass waits its interval too.
+    /// One round. At most one held entry is sent again, and a failed send does not end the
+    /// round: a new pass may still run for another lease. A held entry, once it is due, comes
+    /// before any new pass for its lease. Serves the lease the tenant queue picks among `ready`
+    /// (tenant account, lease id) when the head is fresh, the loop is not stopped, the lease has
+    /// not ended at the tracked finalized head, its order interval has passed, and its volume fits
+    /// inline. Returns the lease served, or `None` when nothing ran. The interval is recorded when
+    /// a pass starts, so a failed pass waits its interval too.
     pub fn round(
         &mut self,
         ready: &[([u8; 32], u64)],
@@ -132,35 +163,22 @@ impl<'a> Driver<'a> {
         if self.stop.stopped() || !fresh {
             return Ok(None);
         }
-        let mut resend = Vec::new();
-        for &(tenant, lease) in ready {
-            if self.spool.load(lease)?.is_none() {
-                continue;
+        let held = self.held_leases(finalized, lease_end);
+        if let Some(lease) = held.iter().copied().find(|lease| self.due(*lease, now)) {
+            if let Some(entry) = self.load_held(lease) {
+                if self.resend(lease, &entry, now) {
+                    return Ok(Some(lease));
+                }
             }
-            if finalized >= lease_end(lease) {
-                // The lease has ended, and no mailbox takes an entry after that.
-                self.spool.clear(lease)?;
-                continue;
-            }
-            resend.push((tenant, lease));
-        }
-        if let Some(lease) = self.queue.next(&resend) {
-            let entry = self
-                .spool
-                .load(lease)?
-                .ok_or_else(|| format!("the held entry for lease {lease} went missing"))?;
-            self.route
-                .put(lease, &entry)
-                .map_err(|e| format!("{e}; the entry is held and will be sent again"))?;
-            self.spool.clear(lease)?;
-            return Ok(Some(lease));
         }
         let eligible: Vec<([u8; 32], u64)> = ready
             .iter()
             .copied()
             .filter(|&(_, lease)| {
-                self.intervals
-                    .may_order(lease, now, self.settings.min_order_interval)
+                !held.contains(&lease)
+                    && self
+                        .intervals
+                        .may_order(lease, now, self.settings.min_order_interval)
                     && pass_may_continue(&self.stop, fresh, finalized, lease_end(lease))
                     && self.runner.fits_inline(lease)
             })
@@ -179,11 +197,153 @@ impl<'a> Driver<'a> {
         self.spool
             .store(lease, &entry)
             .map_err(|e| format!("the entry was not held, so this pass's output is lost: {e}"))?;
-        self.route
-            .put(lease, &entry)
-            .map_err(|e| format!("{e}; the entry is held and will be sent again"))?;
-        self.spool.clear(lease)?;
+        self.try_send(lease, &entry, now);
         Ok(Some(lease))
+    }
+
+    /// The leases with a held entry, lowest first. An entry past the mailbox's retention is
+    /// dropped here: no mailbox takes it after that. An unreadable entry is skipped with a log
+    /// line, so it does not end the round.
+    fn held_leases(&mut self, finalized: u64, lease_end: &dyn Fn(u64) -> u64) -> Vec<u64> {
+        let leases = match self.spool.leases() {
+            Ok(leases) => leases,
+            Err(e) => {
+                tracing::warn!(error = %e, "held return entries could not be listed; none sent this round");
+                return Vec::new();
+            }
+        };
+        let mut held = Vec::new();
+        for lease in leases {
+            match self.spool.load(lease) {
+                Ok(Some(_)) => {
+                    if finalized >= lease_end(lease).saturating_add(MAILBOX_RETENTION_BLOCKS) {
+                        tracing::warn!(
+                            lease,
+                            "a held return entry is dropped: the mailbox no longer takes it"
+                        );
+                        self.drop_held(lease);
+                    } else {
+                        held.push(lease);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(lease, error = %e, "a held return entry is unreadable; skipped this round");
+                }
+            }
+        }
+        held
+    }
+
+    fn due(&self, lease: u64, now: Instant) -> bool {
+        self.backoff.get(&lease).is_none_or(|b| now >= b.next)
+    }
+
+    fn load_held(&self, lease: u64) -> Option<Vec<u8>> {
+        match self.spool.load(lease) {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!(lease, error = %e, "a held return entry is unreadable; skipped this round");
+                None
+            }
+        }
+    }
+
+    /// Sends a held entry again. Returns whether the entry is taken (and cleared).
+    fn resend(&mut self, lease: u64, entry: &[u8], now: Instant) -> bool {
+        match return_record::decode_entry(entry) {
+            Ok((record, _)) => {
+                self.try_send_checked(lease, entry, record.fields.identity.order_sequence, now)
+            }
+            Err(e) => {
+                tracing::warn!(lease, error = %e, "a held return entry is not a valid entry; dropped");
+                self.drop_held(lease);
+                false
+            }
+        }
+    }
+
+    /// Sends a new entry once. A taken entry is cleared; a waiting one is kept with a backoff; a
+    /// refused one is cleared, unless the mailbox holds it already.
+    fn try_send(&mut self, lease: u64, entry: &[u8], now: Instant) {
+        match return_record::decode_entry(entry) {
+            Ok((record, _)) => {
+                self.try_send_checked(lease, entry, record.fields.identity.order_sequence, now);
+            }
+            Err(e) => {
+                tracing::warn!(lease, error = %e, "a new return entry does not decode; dropped");
+                self.drop_held(lease);
+            }
+        }
+    }
+
+    fn try_send_checked(&mut self, lease: u64, entry: &[u8], sequence: u64, now: Instant) -> bool {
+        match self.route.put(lease, entry) {
+            Ok(()) => {
+                self.taken(lease);
+                true
+            }
+            Err(PutError::Later(e)) => {
+                self.wait(lease, now, &e);
+                false
+            }
+            Err(PutError::Refused(e)) => match self.route.held(lease, sequence) {
+                Ok(Some(bytes)) if bytes == entry => {
+                    // Taken before, and only the answer was lost.
+                    self.taken(lease);
+                    true
+                }
+                Ok(_) => {
+                    tracing::warn!(lease, reason = %e, "a return entry is refused for good; dropped");
+                    self.drop_held(lease);
+                    false
+                }
+                Err(check) => {
+                    self.wait(
+                        lease,
+                        now,
+                        &format!("{e}; checking the mailbox failed: {check}"),
+                    );
+                    false
+                }
+            },
+        }
+    }
+
+    /// The entry is with the mailbox, so it is no longer held.
+    fn taken(&mut self, lease: u64) {
+        if let Err(e) = self.spool.clear(lease) {
+            tracing::warn!(lease, error = %e, "a sent return entry could not be cleared; it is sent again");
+        }
+        self.backoff.remove(&lease);
+    }
+
+    fn drop_held(&mut self, lease: u64) {
+        if let Err(e) = self.spool.clear(lease) {
+            tracing::warn!(lease, error = %e, "a dropped return entry could not be removed");
+        }
+        self.backoff.remove(&lease);
+    }
+
+    /// The entry waits: the next send of this lease is after a doubling wait, up to the cap.
+    fn wait(&mut self, lease: u64, now: Instant, reason: &str) {
+        let attempts = self.backoff.get(&lease).map_or(0, |b| b.attempts) + 1;
+        let factor = 1u32 << (attempts - 1).min(10);
+        let wait = RESEND_BACKOFF_BASE
+            .saturating_mul(factor)
+            .min(RESEND_BACKOFF_CAP);
+        self.backoff.insert(
+            lease,
+            Backoff {
+                attempts,
+                next: now + wait,
+            },
+        );
+        tracing::warn!(
+            lease,
+            reason,
+            "a return entry is held; it is sent again after {wait:?}"
+        );
     }
 
     /// Seals the manifest, signs the record that names it, and encodes the entry for the route.
@@ -275,35 +435,61 @@ mod tests {
     #[derive(Default)]
     struct Route {
         puts: Mutex<Vec<(u64, Vec<u8>)>>,
-        refuse: bool,
+        /// Every send fails with this error, or only the sends to `refuse_only` when it is set.
+        refuse: Option<PutError>,
+        refuse_only: Option<u64>,
+        /// What the mailbox holds, as the check after a refused send sees it.
+        holds: Mutex<Option<Vec<u8>>>,
+        attempts: AtomicUsize,
     }
 
     impl ReturnRoute for Route {
-        fn put(&self, lease_id: u64, entry: &[u8]) -> Result<(), String> {
-            if self.refuse {
-                return Err("the mailbox refused the record".into());
+        fn put(&self, lease_id: u64, entry: &[u8]) -> Result<(), PutError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.refuse {
+                if self.refuse_only.is_none_or(|only| only == lease_id) {
+                    return Err(error.clone());
+                }
             }
             self.puts.lock().unwrap().push((lease_id, entry.to_vec()));
             Ok(())
         }
+
+        fn held(&self, _lease_id: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.holds.lock().unwrap().clone())
+        }
     }
 
     /// A spool that lives as long as the test holds it, like the directory a restart reopens.
+    /// A lease in `broken` is listed, but its entry cannot be read.
     #[derive(Default)]
-    struct MemSpool(Mutex<BTreeMap<u64, Vec<u8>>>);
+    struct MemSpool {
+        entries: Mutex<BTreeMap<u64, Vec<u8>>>,
+        broken: Mutex<Vec<u64>>,
+    }
 
     impl ReturnSpool for MemSpool {
+        fn leases(&self) -> Result<Vec<u64>, String> {
+            Ok(self.entries.lock().unwrap().keys().copied().collect())
+        }
+
         fn load(&self, lease_id: u64) -> Result<Option<Vec<u8>>, String> {
-            Ok(self.0.lock().unwrap().get(&lease_id).cloned())
+            if self.broken.lock().unwrap().contains(&lease_id) {
+                return Err("the file cannot be read".into());
+            }
+            Ok(self.entries.lock().unwrap().get(&lease_id).cloned())
         }
 
         fn store(&self, lease_id: u64, entry: &[u8]) -> Result<(), String> {
-            self.0.lock().unwrap().insert(lease_id, entry.to_vec());
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(lease_id, entry.to_vec());
             Ok(())
         }
 
         fn clear(&self, lease_id: u64) -> Result<(), String> {
-            self.0.lock().unwrap().remove(&lease_id);
+            self.entries.lock().unwrap().remove(&lease_id);
             Ok(())
         }
     }
@@ -523,9 +709,9 @@ mod tests {
     }
 
     #[test]
-    fn a_route_that_refuses_holds_the_entry_and_starts_no_new_pass() {
+    fn a_full_route_holds_the_entry_and_starts_no_new_pass_for_it() {
         let route = Route {
-            refuse: true,
+            refuse: Some(PutError::Later("the store is full".into())),
             ..Route::default()
         };
         let spool = MemSpool::default();
@@ -533,24 +719,21 @@ mod tests {
         let k = key();
         let t0 = Instant::now();
         let mut d = fresh(&route, &spool, &runner, &k, Duration::ZERO, t0);
-        let err = d.round(&[(TENANT_A, 1)], &end_far, t0).unwrap_err();
-        assert!(
-            err.contains("refused") && err.contains("sent again"),
-            "{err}"
-        );
+        assert_eq!(d.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(), Some(1));
         assert!(spool.load(1).unwrap().is_some(), "the entry is held");
         assert_eq!(runner.runs.load(Ordering::SeqCst), 1);
-        // The next round sends the held entry and runs no new pass.
-        let later = t0 + Duration::from_secs(1);
-        assert!(d.round(&[(TENANT_A, 1)], &end_far, later).is_err());
+        // Inside the backoff the held entry is not sent, and no new pass starts for its lease.
+        let soon = t0 + Duration::from_secs(1);
+        assert_eq!(d.round(&[(TENANT_A, 1)], &end_far, soon).unwrap(), None);
         assert_eq!(runner.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(route.attempts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn a_held_entry_is_sent_before_any_new_pass_and_is_cleared_once_taken() {
         // Simulates a restart: a new driver, the same spool, and a route that takes the entry.
         let refusing = Route {
-            refuse: true,
+            refuse: Some(PutError::Later("the store is full".into())),
             ..Route::default()
         };
         let spool = MemSpool::default();
@@ -558,7 +741,10 @@ mod tests {
         let k = key();
         let t0 = Instant::now();
         let mut first = fresh(&refusing, &spool, &runner, &k, Duration::ZERO, t0);
-        assert!(first.round(&[(TENANT_A, 1)], &end_far, t0).is_err());
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
         drop(first);
 
         let accepting = Route::default();
@@ -578,9 +764,9 @@ mod tests {
     }
 
     #[test]
-    fn a_held_entry_for_a_lease_that_has_ended_is_dropped() {
+    fn a_held_entry_of_an_ended_lease_is_sent_within_the_retention_window() {
         let refusing = Route {
-            refuse: true,
+            refuse: Some(PutError::Later("the store is full".into())),
             ..Route::default()
         };
         let spool = MemSpool::default();
@@ -588,21 +774,161 @@ mod tests {
         let k = key();
         let t0 = Instant::now();
         let mut first = fresh(&refusing, &spool, &runner, &k, Duration::ZERO, t0);
-        assert!(first.round(&[(TENANT_A, 1)], &end_far, t0).is_err());
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
+        drop(first);
+
+        // The lease ended at block 11, the head is 11: the mailbox still takes the entry.
+        let accepting = Route::default();
+        let mut later_driver = fresh(&accepting, &spool, &runner, &k, Duration::ZERO, t0);
+        let later = t0 + Duration::from_secs(1);
+        let ended_at_head = |_: u64| 11;
+        assert_eq!(
+            later_driver.round(&[], &ended_at_head, later).unwrap(),
+            Some(1)
+        );
+        assert_eq!(accepting.puts.lock().unwrap().len(), 1);
+        assert!(spool.load(1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_held_entry_is_dropped_only_after_the_mailbox_retention_window() {
+        let refusing = Route {
+            refuse: Some(PutError::Later("the store is full".into())),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut first = fresh(&refusing, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
         drop(first);
 
         let accepting = Route::default();
         let mut later_driver = fresh(&accepting, &spool, &runner, &k, Duration::ZERO, t0);
         let later = t0 + Duration::from_secs(1);
         let ended_at_head = |_: u64| 11;
+        // Past the retention window: the mailbox no longer takes it, so the entry is dropped.
+        later_driver.observe_head(11 + MAILBOX_RETENTION_BLOCKS, later);
         assert_eq!(
-            later_driver
-                .round(&[(TENANT_A, 1)], &ended_at_head, later)
-                .unwrap(),
+            later_driver.round(&[], &ended_at_head, later).unwrap(),
             None
         );
         assert!(accepting.puts.lock().unwrap().is_empty());
-        assert!(spool.load(1).unwrap().is_none(), "dropped with the lease");
+        assert!(
+            spool.load(1).unwrap().is_none(),
+            "dropped at the window's end"
+        );
+    }
+
+    #[test]
+    fn a_refused_entry_the_mailbox_does_not_hold_is_dropped() {
+        let route = Route {
+            refuse: Some(PutError::Refused("the key was rotated".into())),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut d = fresh(&route, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(d.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(), Some(1));
+        assert!(
+            spool.load(1).unwrap().is_none(),
+            "refused for good, so not held"
+        );
+    }
+
+    #[test]
+    fn a_refused_send_the_mailbox_already_holds_was_taken() {
+        // The entry was taken before the Agent stopped and only the answer was lost. The
+        // mailbox answers 409 now; the check finds the same entry, so it is cleared.
+        let refusing = Route {
+            refuse: Some(PutError::Later("the store is full".into())),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut first = fresh(&refusing, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
+        drop(first);
+        let held_entry = spool.load(1).unwrap().unwrap();
+
+        let answering_409 = Route {
+            refuse: Some(PutError::Refused("the entry is already held".into())),
+            holds: Mutex::new(Some(held_entry)),
+            ..Route::default()
+        };
+        let mut restarted = fresh(&answering_409, &spool, &runner, &k, Duration::ZERO, t0);
+        let later = t0 + Duration::from_secs(1);
+        assert_eq!(restarted.round(&[], &end_far, later).unwrap(), Some(1));
+        assert!(spool.load(1).unwrap().is_none(), "taken, so cleared");
+    }
+
+    #[test]
+    fn a_held_entry_that_keeps_failing_does_not_stop_another_lease() {
+        // Lease 1's entry is held and the mailbox keeps refusing it. Its resend waits, and when it
+        // is due again it fails again; the round still serves lease 2.
+        let refusing_one = Route {
+            refuse: Some(PutError::Later("the store is full".into())),
+            refuse_only: Some(1),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut first = fresh(&refusing_one, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
+        drop(first);
+
+        let mut second = fresh(&refusing_one, &spool, &runner, &k, Duration::ZERO, t0);
+        // Inside the round period, so the head is still fresh.
+        let later = t0 + Duration::from_secs(30);
+        let ready = [(TENANT_A, 1), (TENANT_B, 2)];
+        assert_eq!(second.round(&ready, &end_far, later).unwrap(), Some(2));
+        assert!(spool.load(1).unwrap().is_some(), "lease 1 is still held");
+        assert_eq!(
+            refusing_one.puts.lock().unwrap().len(),
+            1,
+            "only lease 2 was taken"
+        );
+        assert_eq!(
+            refusing_one.attempts.load(Ordering::SeqCst),
+            3,
+            "1 first send, 1 resend, 1 lease 2"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_held_entry_does_not_end_the_round() {
+        let route = Route::default();
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        spool.store(1, b"damaged").unwrap();
+        spool.broken.lock().unwrap().push(1);
+        let mut d = fresh(&route, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(
+            d.round(&[(TENANT_B, 2)], &end_far, t0).unwrap(),
+            Some(2),
+            "lease 2 is served although lease 1's file cannot be read"
+        );
     }
 
     #[test]
