@@ -557,8 +557,9 @@ pub mod rules;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
 pub use rules::{check_start_files, hba_conf, init_sql, server_command};
 
-#[cfg(test)]
 pub mod ca;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

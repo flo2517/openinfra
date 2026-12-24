@@ -177,7 +177,7 @@ mod tests {
         );
         let span = leaf.validity().not_after.timestamp() - leaf.validity().not_before.timestamp();
         assert!(
-            span <= 11 * 60 && span >= 10 * 60,
+            (10 * 60..=11 * 60).contains(&span),
             "ten minutes plus the clock margin, got {span}s"
         );
         let eku = leaf
