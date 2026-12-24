@@ -45,7 +45,9 @@ func TestRegistrarLockIsFreeWhileAnAdmissionWaitsForFinality(t *testing.T) {
 		done <- err
 	}()
 	time.Sleep(300 * time.Millisecond)
-	if !registrar.mu.TryLock() {
+	probe, stop := context.WithCancel(context.Background())
+	stop()
+	if err := registrar.mu.acquire(probe); err != nil {
 		t.Fatal("the registrar lock is still held while the call waits for finality")
 	}
 	registrar.mu.Unlock()

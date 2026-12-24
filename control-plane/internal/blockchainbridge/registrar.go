@@ -563,14 +563,6 @@ const (
 	// or surface a stale number in the error message; the runtime's
 	// own gate remains authoritative.
 	minProviderStake = uint64(1_000)
-
-	// lockPollInterval bounds how often the context-aware registrar
-	// lock re-checks r.mu while another registration holds it. The
-	// lock is held for seconds at a time (submission + finality
-	// polling), so a 25ms poll is negligible overhead; it exists only
-	// so a cancelled request can stop waiting instead of parking on
-	// sync.Mutex.Lock() forever.
-	lockPollInterval = 25 * time.Millisecond
 )
 
 // ErrActivationBondRequired reports that a provider cannot complete the
@@ -624,7 +616,7 @@ type Registrar struct {
 	// ResolveIdentity (keyrotation.go).
 	actsFor      *[ed25519.PublicKeySize]byte
 	pollInterval time.Duration
-	mu           sync.Mutex
+	mu           fairLock
 	// inflight holds, per call key, the transaction this Registrar submitted that is not final yet
 	// (CP-21, NL3). Guarded by mu.
 	inflight map[string]inflightSubmission
@@ -637,29 +629,10 @@ type Registrar struct {
 	composite *compositesig.PrivateKey
 }
 
-// lock acquires r.mu, giving up with ctx.Err() if ctx is done first.
-//
-// A plain r.mu.Lock() has no context-aware form, and that turned out to be
-// load-bearing for a real failure mode: one registration stuck waiting on
-// chain finality (a dead client's request context cancels, but the holder
-// keeps the mutex until its own wait ends) made every LATER registration
-// block on the mutex with no cancellation point at all -- an Agent retry
-// loop whose requests each died on their client-side deadline while their
-// server-side handlers parked forever on Lock(), leaving no log line and no
-// state change to explain why (the "subsequent attempts leave no trace"
-// bug). TryLock + a short poll keeps sync.Mutex's semantics (and the
-// zero-value Registrar working) while letting a cancelled caller leave.
+// lock takes the account's FIFO lock, giving up with ctx.Err() if ctx ends
+// first (see fairLock). It returns ErrRegistrarBusy when the line is full.
 func (r *Registrar) lock(ctx context.Context) error {
-	for {
-		if r.mu.TryLock() {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(lockPollInterval):
-		}
-	}
+	return r.mu.acquire(ctx)
 }
 
 type FinalizedLease struct {

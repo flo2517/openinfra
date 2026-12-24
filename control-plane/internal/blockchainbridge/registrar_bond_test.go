@@ -477,7 +477,7 @@ func TestRegistrarLockRespectsContext(t *testing.T) {
 	// No t.Cleanup here: the test deliberately unlocks mid-body, and a
 	// second unlock would panic. Each test owns its own Registrar, so a
 	// t.Fatalf mid-body cannot corrupt another test's mutex.
-	registrar.mu.Lock()
+	registrar.mu.acquireBlocking()
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()

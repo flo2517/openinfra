@@ -251,7 +251,9 @@ func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDi
 // to submit a directly-signed extrinsic this package has no named wrapper
 // for yet), factored out so it isn't duplicated per call.
 func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
-	r.mu.Lock()
+	if err := r.lock(ctx); err != nil {
+		return err
+	}
 	defer r.mu.Unlock()
 
 	version, genesis, err := r.signingChain(ctx)
@@ -301,7 +303,9 @@ type pendingSubmission struct {
 
 func (r *Registrar) submitPending(ctx context.Context, call []byte) (pendingSubmission, error) {
 	var none pendingSubmission
-	r.mu.Lock()
+	if err := r.lock(ctx); err != nil {
+		return none, err
+	}
 	defer r.mu.Unlock()
 
 	version, genesis, err := r.signingChain(ctx)
