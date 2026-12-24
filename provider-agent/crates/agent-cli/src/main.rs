@@ -2071,11 +2071,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-    let holding = if config.executor.vm_enabled {
-        Vec::new()
-    } else {
-        agent_executor::vm::vms_holding_capacity(&local_state)?
-    };
+    // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
+    let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
     let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
         || !holding.is_empty()
     {
@@ -3867,7 +3864,8 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        inventory.virtualization_capable,
+        // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        inventory.virtualization_capable && config.executor.vm_enabled,
     );
     // Offer GPUs only if this Agent would actually pass them through.
     if !config.executor.gpu_passthrough {
@@ -4655,7 +4653,8 @@ fn resource_capability(
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        virtualization_capable: inventory.virtualization_capable,
+        // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        virtualization_capable: inventory.virtualization_capable && config.executor.vm_enabled,
         // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
         // Sent only as enumerated by the Agent; a discovery error is logged and
         // sent as zero devices (fail closed), never as a guess.
