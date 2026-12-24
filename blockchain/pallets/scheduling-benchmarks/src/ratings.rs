@@ -27,7 +27,8 @@ mod suite {
     use super::RatingsBench as Pallet;
 
     const DIMENSION: ScoreDimension = ScoreDimension::Compute;
-    const ROUND: u64 = 1;
+    /// Late enough for `close_round` to have an old round to clear.
+    const ROUND: u64 = 50;
 
     /// The whole active set, the round's seed and its fixed validator list:
     /// the committee draw runs over all of it. Returns the set.
@@ -133,6 +134,17 @@ mod suite {
             },
         );
         pallet_network_validator::LatestClosedRound::<T>::insert(provider, DIMENSION, ROUND);
+    }
+
+    /// The committee and submitters of a closed round, at their bound.
+    fn stored_committee<T: Config>(provider: &T::AccountId, round: u64, set: &[T::AccountId]) {
+        let members: BoundedVec<
+            T::AccountId,
+            <T as pallet_network_validator::Config>::MaxSubmissionsPerRound,
+        > = submitters::<T>(set).try_into().expect("at the bound");
+        let key = (provider, round, DIMENSION);
+        pallet_network_validator::RoundCommittee::<T>::insert(key, members.clone());
+        pallet_network_validator::RoundSubmitters::<T>::insert(key, members);
     }
 
     /// Fills the disputer's list to one short of the cap, plus `last`: the
@@ -346,7 +358,8 @@ mod suite {
     fn close_round() {
         let set = seed_set::<T>();
         let provider = provider::<T>();
-        set_round::<T>(ROUND + 1);
+        // Two rounds on, a round closes without its whole committee.
+        set_round::<T>(ROUND + 2);
         evidence::<T>(&provider, &set);
         for validator in submitters::<T>(&set) {
             pallet_network_validator::ValidatorHolds::<T>::insert(
@@ -355,6 +368,19 @@ mod suite {
             );
         }
         pallet_network_validator::LatestClosedRound::<T>::insert(&provider, DIMENSION, 0);
+        let old = ROUND - pallet_network_validator::Pallet::<T>::clearing_lag();
+        stored_committee::<T>(&provider, old, &set);
+        pallet_network_validator::Rounds::<T>::insert(
+            (&provider, old, DIMENSION),
+            RoundResult {
+                score_bps: 9_000,
+                previous_score_bps: 5_000,
+                submissions: 1,
+                committee_target: 1,
+                closed_at: 0u32.into(),
+                status: RoundStatus::Final,
+            },
+        );
         let caller = set[0].clone();
 
         #[extrinsic_call]
@@ -368,6 +394,11 @@ mod suite {
         assert!(pallet_network_validator::Rounds::<T>::contains_key((
             &provider, ROUND, DIMENSION
         )));
+        assert!(
+            !pallet_network_validator::RoundCommittee::<T>::contains_key((
+                &provider, old, DIMENSION
+            ))
+        );
     }
 
     /// No stored committee (a round closed before committees were kept), so
@@ -450,5 +481,35 @@ mod suite {
             &provider,
             (ROUND, DIMENSION)
         ));
+    }
+
+    /// A closed round past its dispute window: the arm that removes two entries.
+    #[benchmark]
+    fn clear_round() {
+        let set = seed_set::<T>();
+        let provider = provider::<T>();
+        set_round::<T>(ROUND + 1);
+        closed_round::<T>(&provider, &set, RoundStatus::Final, 0);
+        stored_committee::<T>(&provider, ROUND, &set);
+        let closed_at = frame_system::Pallet::<T>::block_number();
+        let window = <T as pallet_network_validator::Config>::DisputeWindow::get();
+        frame_system::Pallet::<T>::set_block_number(
+            closed_at.saturating_add(window).saturating_add(1u32.into()),
+        );
+        let caller: T::AccountId = account("caller", 0, 0);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(caller),
+            provider.clone(),
+            ROUND,
+            DIMENSION,
+        );
+
+        assert!(
+            !pallet_network_validator::RoundSubmitters::<T>::contains_key((
+                &provider, ROUND, DIMENSION
+            ))
+        );
     }
 }

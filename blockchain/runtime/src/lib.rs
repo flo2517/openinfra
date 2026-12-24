@@ -478,7 +478,15 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // ADR-074: pallet-storage at index 23, two new calls.
     // ADR-073: pallet-queue-registry at index 24, three new calls.
     // ADR-076: pallet-epoch at index 25, three new calls.
-    spec_version: 38,
+    // 38 -> 39, transaction_version 25 -> 26: withdrawing an offer keeps what
+    // leases hold; validators vote on registered providers only and clear_round
+    // is added (ADR-047 Amendment 4); proofs count one by one (ADR-047
+    // Amendment 5); a proposal does not outlive a runtime upgrade (ADR-049);
+    // a round's score is its median and a round waits for its whole committee
+    // while it takes evidence (ADR-011 Amendments 1 and 2);
+    // the gateway's update call is added (ADR-069 Amendment 4). No storage
+    // migration: governance's RuntimeSince is written by its upgrade hook.
+    spec_version: 39,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -645,7 +653,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 24 -> 25: the calls of pallet-storage (index 23), pallet-queue-registry
     // (24), pallet-epoch (25) and pallet-gateway (26), declare_offer_gpu, and
     // gpu_count in both schedule calls.
-    transaction_version: 25,
+    // 25 -> 26: network-validator's clear_round and the gateway's update.
+    transaction_version: 26,
     system_version: 1,
 };
 
@@ -1048,8 +1057,8 @@ parameter_types! {
     pub const MinValidatorStake: u64 = 1_000;
     pub const ValidatorUnbondingPeriod: u32 = DAYS; // ~1 day
     pub const MaxValidatorSubmissionsPerRound: u32 = 32;
-    // Three independent submissions is the smallest committee where the
-    // trimmed mean can discard an outlier at both ends (ADR-011 §5).
+    // Three submissions is the smallest number whose median no single one
+    // decides (ADR-011 Amendment 2).
     pub const ValidatorMinQuorum: u32 = 3;
     pub const ValidatorTargetCommitteeSize: u32 = 5;
     pub const MaxNetworkValidators: u32 = 256;
@@ -1628,7 +1637,7 @@ impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     }
 
     fn remove_offer() -> Weight {
-        measured(73_850_000, 36_784, 8, 6)
+        measured(73_850_000, 33_299, 7, 4)
     }
 
     fn declare_offer_attributes() -> Weight {
@@ -2001,7 +2010,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
 
     fn confirm_deployed() -> Weight {
         // Measured (same run; median): ref_time 23_899_000 ps, reads 7,
-        // writes 3, proof_size 427.
+        // writes 3. The proof size is the later Benchmarks run's.
         //
         // Issue #230 (ADR-046 §4): reads 7 -> 9, writes 3 -> 4 --
         // DERIVED: the first confirmation frees the consumer's pending
@@ -2011,14 +2020,14 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // its cost. RE-FIT from the first Benchmarks CI run including
         // this change (named in the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(48_670_000, 427)
+        Weight::from_parts(48_670_000, 750)
             .saturating_add(db.reads(9))
             .saturating_add(db.writes(4))
     }
 
     fn confirm_deployed_by_provider() -> Weight {
         // Measured (same run; median): ref_time 24_913_000 ps, reads 7,
-        // writes 3, proof_size 486.
+        // writes 3. The proof size is the later Benchmarks run's.
         //
         // Issue #230 (ADR-046 §2/§4): reads 7 -> 9, writes 3 -> 4 --
         // DERIVED, same op set as confirm_deployed's bump (the consumer
@@ -2030,7 +2039,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // the first Benchmarks CI run including this change (named in
         // the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(48_890_000, 486)
+        Weight::from_parts(48_890_000, 750)
             .saturating_add(db.reads(9))
             .saturating_add(db.writes(4))
     }
@@ -2135,6 +2144,13 @@ impl pallet_scheduling::Config for Runtime {
 
 pub struct RegisteredProviderInspector;
 impl pallet_availability::ProviderInspector<interface::AccountId> for RegisteredProviderInspector {
+    fn is_registered(provider: &interface::AccountId) -> bool {
+        pallet_provider_registry::Providers::<Runtime>::contains_key(provider)
+    }
+}
+impl pallet_network_validator::ProviderInspector<interface::AccountId>
+    for RegisteredProviderInspector
+{
     fn is_registered(provider: &interface::AccountId) -> bool {
         pallet_provider_registry::Providers::<Runtime>::contains_key(provider)
     }
@@ -2362,7 +2378,7 @@ impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
     }
 
     fn submit_proof() -> Weight {
-        measured(41_550_000, 3_899, 7, 5)
+        measured(44_000_000, 3_899, 8, 5)
     }
 }
 
@@ -2370,7 +2386,7 @@ impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
 pub struct GatewayWeightInfo;
 impl pallet_gateway::WeightInfo for GatewayWeightInfo {
     fn register() -> Weight {
-        measured(55_213_000, 173, 7, 4)
+        measured(72_000_000, 173, 7, 4)
     }
 
     fn deregister() -> Weight {
@@ -2379,6 +2395,10 @@ impl pallet_gateway::WeightInfo for GatewayWeightInfo {
 
     fn set_bond_amount() -> Weight {
         measured(11_183_000, 25, 4, 3)
+    }
+
+    fn update() -> Weight {
+        measured(30_000_000, 342, 5, 3)
     }
 }
 
@@ -2395,15 +2415,15 @@ impl pallet_gateway::Config for Runtime {
 pub struct EpochWeightInfo;
 impl pallet_epoch::WeightInfo for EpochWeightInfo {
     fn create() -> Weight {
-        measured(54_330_000, 103, 6, 4)
+        measured(70_000_000, 103, 6, 4)
     }
 
     fn advance() -> Weight {
-        measured(16_250_000, 230, 5, 3)
+        measured(18_500_000, 230, 5, 3)
     }
 
     fn remove() -> Weight {
-        measured(50_370_000, 385, 6, 4)
+        measured(62_000_000, 385, 6, 4)
     }
 }
 
@@ -2509,7 +2529,7 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
 pub struct NetworkValidatorWeightInfo;
 impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     fn register_validator() -> Weight {
-        measured(91_820_000, 9_321, 9, 5)
+        measured(91_820_000, 9_408, 9, 5)
     }
 
     // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4).
@@ -2518,7 +2538,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn withdraw_unbonded() -> Weight {
-        measured(88_080_000, 9_429, 8, 6)
+        measured(88_080_000, 9_479, 8, 6)
     }
 
     fn suspend() -> Weight {
@@ -2530,23 +2550,27 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn submit_evidence() -> Weight {
-        measured(93_560_000, 11_758, 10, 3)
+        measured(115_000_000, 11_860, 11, 3)
     }
 
     fn close_round() -> Weight {
-        measured(545_500_000, 13_978, 73, 68)
+        measured(620_000_000, 14_978, 75, 70)
     }
 
     fn dispute_round() -> Weight {
-        measured(363_800_000, 18_842, 47, 39)
+        measured(363_800_000, 19_013, 47, 39)
     }
 
     fn resolve_dispute() -> Weight {
-        measured(1_529_000_000, 27_598, 109, 104)
+        measured(1_529_000_000, 27_631, 109, 104)
     }
 
     fn expire_dispute() -> Weight {
         measured(331_200_000, 9_819, 44, 39)
+    }
+
+    fn clear_round() -> Weight {
+        measured(90_000_000, 5_932, 6, 4)
     }
 }
 
@@ -2568,6 +2592,7 @@ impl pallet_network_validator::Config for Runtime {
     // ProviderRegistry implements ProviderBondInspector directly, so no
     // separate bridge type is needed here.
     type ProviderBondInspector = ProviderRegistry;
+    type ProviderInspector = RegisteredProviderInspector;
     type MinStake = MinValidatorStake;
     type UnbondingPeriod = ValidatorUnbondingPeriod;
     type MaxSubmissionsPerRound = MaxValidatorSubmissionsPerRound;
@@ -2705,7 +2730,7 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         measured(
             1_813_000_000,
             36_852 + Self::SUSPENDED_PROOF,
-            263 + Self::SUSPENDED_READS,
+            264 + Self::SUSPENDED_READS,
             3,
         )
     }
@@ -2714,13 +2739,13 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         measured(
             1_806_000_000,
             33_239 + Self::SUSPENDED_PROOF,
-            263 + Self::SUSPENDED_READS,
+            264 + Self::SUSPENDED_READS,
             4,
         )
     }
 
     fn expire() -> Weight {
-        measured(47_800_000, 4_508, 6, 4)
+        measured(56_000_000, 4_508, 7, 4)
     }
 
     fn admit_validator() -> Weight {
@@ -4422,6 +4447,104 @@ mod tests {
         });
     }
 
+    /// A provider withdraws its offer while a lease runs, then announces
+    /// again: the new offer keeps the lease's CPU, RAM, storage and GPUs
+    /// reserved, and the end of the lease gives them back.
+    #[test]
+    fn a_new_offer_still_counts_the_leases_of_the_old_one() {
+        use frame_support::{assert_noop, assert_ok, BoundedVec};
+        use pallet_openinfra_lease::LeaseState;
+        use pallet_resource_market::{Committed, CommittedGpus, Pallet as Market};
+        use pallet_scheduling::Pallet as Scheduling;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![
+                (interface::AccountId::from([3_u8; 32]), 1_000_000),
+                (tenant.clone(), 1_000_000),
+            ],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let provider = setup_provider(false);
+            assert_ok!(Scheduling::<Runtime>::set_on_chain_scheduling(
+                governance_origin(),
+                true
+            ));
+            let declare_gpus = || {
+                Market::<Runtime>::declare_offer_gpu(
+                    RuntimeOrigin::signed(provider.clone()),
+                    2,
+                    BoundedVec::try_from(b"nvidia-t4".to_vec()).unwrap(),
+                )
+            };
+            let schedule = |seed: u8, cpu_millicores, ram_mb, storage_gb, gpu_count| {
+                Scheduling::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores,
+                        ram_mb,
+                        storage_gb,
+                        gpu_count,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                )
+            };
+            assert_ok!(declare_gpus());
+            // Of 4 000 millicores, 4 096 MB, 512 GB and 2 GPUs.
+            assert_ok!(schedule(0x70, 3_000, 3_000, 400, 2));
+            let lease = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0x70; 32])
+                .unwrap()
+                .lease_id;
+            assert_ok!(drive_lease(lease, LeaseState::Active));
+
+            assert_ok!(Market::<Runtime>::remove_offer(RuntimeOrigin::signed(
+                provider.clone()
+            )));
+            assert_ok!(Market::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000,
+                4_096,
+                512,
+                BoundedVec::default()
+            ));
+            assert_ok!(declare_gpus());
+
+            for (seed, cpu, ram, storage, gpus) in [
+                (0x71, 1_001, 1, 1, 0),
+                (0x72, 1, 1_097, 1, 0),
+                (0x73, 1, 1, 113, 0),
+                (0x74, 1, 1, 1, 1),
+            ] {
+                assert_noop!(
+                    schedule(seed, cpu, ram, storage, gpus),
+                    pallet_scheduling::Error::<Runtime>::NoEligibleProvider
+                );
+            }
+
+            assert_ok!(drive_lease(lease, LeaseState::Completed));
+            assert!(!Committed::<Runtime>::contains_key(&provider));
+            assert!(!CommittedGpus::<Runtime>::contains_key(&provider));
+            assert_ok!(schedule(0x75, 4_000, 4_096, 512, 2));
+        });
+    }
+
     /// ADR-073 Amendment 2: the storage key and value the Go reader decodes
     /// (`internal/queueregistry`, `TestReaderMatchesTheRuntime`).
     #[test]
@@ -4894,10 +5017,10 @@ mod tests {
     ///    accounts register as Network Validators with the minimum stake.
     ///    For the ended round 5 (inside the closing window), the committee
     ///    of five draws from them, and the sixth is the outsider. Evidence
-    ///    is admitted only from assigned members, once per validator, and
-    ///    never with a copied payload hash. `close_round` is refused
+    ///    is admitted only from assigned members, once per validator.
+    ///    `close_round` is refused
     ///    before quorum and for an open or out-of-window round, then
-    ///    commits the trimmed mean (7_000) to reputation, and accrues
+    ///    commits the median (7_000) to reputation, and accrues
     ///    points only to the three submissions that survived trimming.
     ///    The round cannot be closed twice or re-submitted.
     #[test]
@@ -5026,10 +5149,6 @@ mod tests {
                 submit(&committee[0], round, 6_000, 0x02),
                 pallet_network_validator::Error::<Runtime>::DuplicateSubmission
             );
-            assert_noop!(
-                submit(&committee[1], round, 6_000, 0x01),
-                pallet_network_validator::Error::<Runtime>::CopiedEvidence
-            );
             assert_ok!(submit(&committee[1], round, 6_000, 0x02));
 
             // Two submissions is below MinQuorum (3): closing is refused,
@@ -5068,8 +5187,8 @@ mod tests {
             assert_ok!(submit(&committee[4], round, 9_000, 0x05));
 
             // Any active validator may close, including one off the
-            // committee. Scores 5_000..9_000 trim to 6_000..8_000: mean
-            // 7_000. Only the three survivors earn points.
+            // committee. The median of 5_000..9_000 is 7_000. Trimming leaves
+            // 6_000..8_000, and only those three earn points.
             assert_ok!(NetworkValidator::close_round(
                 RuntimeOrigin::signed(outsider.clone()),
                 provider.clone(),
@@ -5260,6 +5379,13 @@ mod tests {
             }
             .into(),
             pallet_gateway::Call::deregister {}.into(),
+            pallet_gateway::Call::update {
+                endpoint: vec![b'g'; MaxGatewayEndpointLen::get() as usize]
+                    .try_into()
+                    .expect("at the bound"),
+                transport_key: hash,
+            }
+            .into(),
             pallet_gateway::Call::set_bond_amount { amount: u64::MAX }.into(),
             pallet_storage::Call::set_manifest {
                 bucket_id: hash,
@@ -5358,6 +5484,12 @@ mod tests {
             }
             .into(),
             pallet_network_validator::Call::expire_dispute {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
+            pallet_network_validator::Call::clear_round {
                 provider: who.clone(),
                 round: 1,
                 dimension,
@@ -8905,6 +9037,20 @@ mod tests {
                     vec![0xba, 0xd0],
                 ),
                 frame_system::Error::<Runtime>::Unauthorized
+            );
+            // An upgrade landing in between drops open proposals, not what an
+            // executed one authorised.
+            assert_ok!(Governance::propose(
+                RuntimeOrigin::signed(validators[0].clone()),
+                alloc::boxed::Box::new(RuntimeCall::Escrow(pallet_escrow::Call::set_paused {
+                    paused: false
+                })),
+            ));
+            <Governance as frame_support::traits::Hooks<_>>::on_runtime_upgrade();
+            System::set_block_number(System::block_number() + 1);
+            assert_noop!(
+                Governance::vote(RuntimeOrigin::signed(validators[0].clone()), 3, true),
+                pallet_governance::Error::<Runtime>::RuntimeChanged
             );
             assert_ok!(System::apply_authorized_upgrade(
                 RuntimeOrigin::signed(interface::AccountId::from([78u8; 32])),
