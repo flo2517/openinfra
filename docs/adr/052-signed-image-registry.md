@@ -411,9 +411,15 @@ downloads gives its place up. One of the places is kept for a tenant proven on t
 been Running for ten minutes on a lease confirmed on chain, read from the stored records, so a workload started and
 stopped at once proves nothing. A proven tenant holds one pull of that place at a time. A tenant that is not proven,
 or has no tenant (the gRPC path), may take the other places.
-A pull that moves bytes has no time limit while nobody waits for its place; while someone waits, it is given up
-after 30 minutes, the Control Plane's own wait limit. Every pull is bounded in size: it is refused once it has moved
-10 GiB, compressed, which bounds its disk use.
+No pull has a total time limit while it moves bytes and nobody waits for its place. A pull that someone waits for
+is ended busy, not counted, after 10 minutes (the Control Plane gives up its own wait at 30). Only one such cut, or
+one slow cut, is taken per 30 seconds across all pulls, the oldest first, so one waiter ends one pull. No pull may run
+longer than 90 minutes: the chain drops an unstarted lease 4096 blocks after scheduling, which is at least 102
+minutes at the fastest legal block cadence. Each pull is bounded in size: it is refused once it has moved 10 GiB,
+compressed; that refusal is final, since the same image is never smaller. The Docker disk keeps a floor of the larger
+of 10 GiB and 10 percent of the disk: a pull does not start unless the disk keeps that floor plus 10 GiB, and a pull
+that brings the disk under the floor is ended busy, the newest first. An Agent that cannot see the disk keeps the
+180 s limit on each pull. The give-up texts are one shared vector (protocol/testvectors/pull_given_up.json).
 
 The order of operations for a deploy is now:
 
@@ -421,8 +427,8 @@ The order of operations for a deploy is now:
    the workload's record. The reservation holds the workload's place while its image comes in. A
    workload that cannot pull now, or whose pull is already in flight, is refused as busy before
    anything is reserved or written (see 3).
-2. Outside the lock: the image pull (`prepare_image`), bounded by a deadline (240 s; the pull's own
-   180 s timeout sits inside it). A Stop of the workload cancels this pull.
+2. Outside the lock: the image pull (`prepare_image`), with no total deadline while it moves bytes (see the
+   limits above). A Stop of the workload cancels this pull.
 3. Limits: at most 4 pulls in flight on an Agent, and at most 2 of them for one tenant (the tenant
    key is the tenant account, or none for a workload without a tenant). A workload refused by a
    limit is refused as busy (`BusyRefusal`, sent to the Control Plane as `ResourceExhausted`). Nothing
@@ -452,8 +458,8 @@ Clarifications the limits do not cover:
 
 - A pull that makes no progress is given up. Progress is a rise of the downloaded bytes of the layers
   while any layer downloads: 30 s without one is the limit (PQ3b, PQ11). After the last layer has
-  left the download phase, Docker's verify and extract get 120 s of silence. The 240 s deadline still
-  bounds the whole pull. The 30 s rule was read in Docker's source for the containerd image store and
+  left the download phase, Docker's verify and extract get 120 s of silence. The total limits are those
+  above: 10 minutes with a waiter, 90 minutes without one. The 30 s rule was read in Docker's source for the containerd image store and
   in the classic store's event rule; it is not yet measured on every image store (open point below).
   The same 30 s limit covers the wait for the first event: a registry that sends no
   status within 30 s of the request is given up at 30 s, before Docker's own timeout (about 70 s on a
