@@ -21,6 +21,7 @@ import {
   equal,
   free,
   bond,
+  round,
 } from './actions.mjs';
 
 // What people do on the chain at each version. Old records are used, never only read.
@@ -248,5 +249,112 @@ export const life = {
         .sort(),
       ['77 Created', '78 Active'],
     );
+  },
+  async 43(api) {
+    const nv = api.tx.networkValidator;
+    const status = async () => (await api.query.networkValidator.validators(K.any.address)).unwrap().status.type;
+    const carried = async () => (await api.query.networkValidator.carriedSuspensions.entries()).length;
+    await step('43: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[42] ?? state.get().left[38])),
+    );
+    await step('43: governance suspends a new validator', async () => {
+      await send(api, K.any, nv.registerValidator(1000));
+      await execute(api, await govern(api, 'the validator is suspended', nv.suspend(K.any.address)));
+      equal('its status', await status(), 'Suspended');
+    });
+    await step('43: it leaves, its suspension stays', async () => {
+      await send(api, K.any, nv.requestExit());
+      equal('its status', await status(), 'Exiting');
+      equal('suspensions kept', await carried(), 1);
+    });
+    await step('43: governance ends the suspension', async () => {
+      await execute(api, await govern(api, 'the suspension ends', nv.reinstate(K.any.address)));
+      equal('its status', await status(), 'Exiting');
+      equal('suspensions kept', await carried(), 0);
+    });
+  },
+  async 45(api) {
+    const nv = api.tx.networkValidator;
+    const ended = async (lease) => {
+      const end = await api.query.lease.leaseEnds(lease);
+      return end.isSome ? end.unwrap().reason.type : null;
+    };
+    const stakes = async () =>
+      Promise.all(
+        [K.g1, K.g2, K.g3, K.g4].map(async (g) =>
+          (await api.query.networkValidator.validators(g.address)).unwrap().stake.toNumber(),
+        ),
+      );
+    const lost = (was, now) => was.map((stake, i) => stake - now[i]);
+    const slash = api.consts.networkValidator.slashAmount?.toNumber() ?? 250;
+    await step('45: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[44] ?? state.get().left[42] ?? state.get().left[38])),
+    );
+    await step('45: a lease that ended before has no reason, the others say why', async () => {
+      equal('ended under an older version', await ended(id('settled')), null);
+      await act(api, 't1', api.tx.lease.requestCompletion(id('long2')));
+      equal('stopped by its tenant', await ended(id('long2')), 'TenantStopped');
+      await settle(api, 'long', true);
+      equal('closed by its provider', await ended(id('long')), 'ProviderClosed');
+      await act(api, 't1', api.tx.scheduling.cancelUnstartedLease(id('pending')));
+      equal('cancelled', await ended(id('pending')), 'CancelledBeforeStart');
+      await act(api, 't1', api.tx.lease.disputeLease(78, h('why')));
+      await execute(api, await govern(api, 'the lease dispute ends', api.tx.lease.resolveLeaseDispute(78)));
+      equal('ruled', await ended(78), 'GovernanceRuling');
+    });
+    await step('45: a lease that never started is closed by its tenant', async () => {
+      const { start, end } = (await api.query.lease.leases(77)).unwrap();
+      if ((await height(api)) - start.toNumber() < 4000)
+        await send(api, K.any, api.tx.lease.closeUnstartedLease(77), { expect: 'lease.UnstartedTimeoutNotElapsed' });
+      await act(api, 't1', api.tx.lease.closeUnstartedLease(77));
+      equal('its state', await leaseState(api, 77), 'Created');
+      equal('it ends now', (await api.query.lease.leases(77)).unwrap().end.toNumber() < end.toNumber(), true);
+      equal('its reason', await ended(77), 'CancelledBeforeStart');
+      await act(api, 'p1', api.tx.lease.activateLease(77), { expect: 'lease.LeaseEnded' });
+    });
+    await step('45: a round disputed under an older version is ruled without a score', async () => {
+      const r = state.get().badRounds[0];
+      const counted = (await api.query.networkValidator.roundSubmitters(K.p2.address, r, DIM)).length;
+      const was = await stakes();
+      await execute(api, await govern(api, 'the old round falls', nv.resolveDispute(K.p2.address, r, DIM, true, null)));
+      const paid = lost(was, await stakes());
+      log(`  ${counted} counted, slashed ${paid}`);
+      equal('slashed', paid.filter((x) => x > 0).length, counted);
+    });
+    await step('45: a round with a silent seat', async () => {
+      const r = await until(
+        'room in the round',
+        async () => {
+          const b = await height(api);
+          return b % 100 < 70 ? Math.floor(b / 100) : null;
+        },
+        400,
+      );
+      const scores = [9000, 8600, 3000];
+      await Promise.all(
+        [K.g1, K.g2, K.g3].map((g, i) =>
+          send(api, g, nv.submitEvidence(K.p3.address, r, 'Compute', scores[i], 10, h(`45${r}${i}`))),
+        ),
+      );
+      await until('the round to be closable', async () => (await round(api)) >= r + 2, 900);
+      await send(api, K.g1, nv.closeRound(K.p3.address, r, 'Compute'));
+      const closed = (await api.query.networkValidator.rounds(K.p3.address, r, 'Compute')).unwrap();
+      const four = [...scores, closed.previousScoreBps.toNumber()].sort((a, b) => a - b);
+      log(`  the four seats: ${four}`);
+      equal('its score', closed.scoreBps.toNumber(), Math.floor((four[1] + four[2]) / 2));
+      state.put({ round45: r });
+    });
+    await step('45: its ruling costs only the one far from the score', async () => {
+      const r = state.get().round45;
+      await send(api, K.p3, nv.disputeRound(K.p3.address, r, 'Compute'));
+      const was = await stakes();
+      await execute(
+        api,
+        await govern(api, 'the score is 8800', nv.resolveDispute(K.p3.address, r, 'Compute', true, 8800)),
+      );
+      const paid = lost(was, await stakes());
+      log(`  slashed ${paid}, the runtime says ${slash}`);
+      equal('slashed', paid.map((x) => x > 0), [false, false, true, false]);
+    });
   },
 };

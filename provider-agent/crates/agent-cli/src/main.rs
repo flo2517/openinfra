@@ -19,6 +19,7 @@ mod mtls;
 mod network_mailboxes;
 mod network_policy;
 mod pki;
+mod probe_image;
 mod storage;
 mod storage_challenge;
 mod tenant_listener;
@@ -1748,6 +1749,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     inventory_offer(&config, &inventory),
                     Arc::clone(&local_state),
                     config.executor.state_path.clone(),
+                    probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -3568,6 +3570,12 @@ async fn handle_join(dev: bool) -> Result<()> {
         info!("chain_mode off: the join publishes no offer (ADR-044 Amendment 8)");
     } else if !agent_core::pause::takes_work(&config.executor.state_path) {
         info!("paused by the operator: the join publishes no offer");
+    } else if let Err(error) = probe_image::ensure(&config.executor.isolation_probe_image).await {
+        warn!(
+            %error,
+            "the join publishes no offer: this host cannot start a workload yet; the verify/pull-mode \
+             daemon publishes it once it can"
+        );
     } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {

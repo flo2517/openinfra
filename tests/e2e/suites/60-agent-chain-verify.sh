@@ -247,9 +247,13 @@ register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload
 # on this log line is therefore "between local RUNNING and the confirmation"
 # by construction -- and strictly before the marker can exist: finality needs
 # at least one block, the kill lands within the log poll's bound.
-wait_until 180 1 "agent A enqueued the deploy confirmation (executor succeeded, local RUNNING persisted)" \
-  grep -q "deploy confirmation enqueued" "$agent_a_dir/start.log" \
-  || { cat "$agent_a_dir/start.log" >&2 || true; fail "agent A never enqueued a confirmation (the verified deploy did not succeed?)"; }
+if ! wait_until 180 1 "agent A to start the container and enqueue its deploy confirmation" \
+  grep -q "deploy confirmation enqueued" "$agent_a_dir/start.log"; then
+  cat "$agent_a_dir/start.log" >&2 || true
+  refusal="$(registry_refusal "$workload_id")"
+  [[ -z "$refusal" ]] || fail "a registry refused an image pull (an anonymous pull limit, not a product fault), so agent A started no container; last Control Plane line: $refusal"
+  fail "agent A never enqueued a confirmation (the verified deploy did not succeed?)"
+fi
 
 # --- row 4: the literal kill, the restart, the exactly-once confirmation -----
 # Both scheduling flags must be on (see row 4 above, #281). The off-chain

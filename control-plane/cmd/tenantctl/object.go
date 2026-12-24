@@ -75,6 +75,7 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
    or: tenantctl object commit    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --wallet <file> --max-deposit <units> [--replace]
    or: tenantctl object uncommit  --key <file> --chain <json-rpc> --nodes ... --wallet <file>
+   or: tenantctl object claim     --chain <json-rpc> --wallet <file> [--nodes ...]
    or: tenantctl object status    --index <file> [--root <file>]
    or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
    or: tenantctl object rm-name --key <file> --chain <json-rpc> --nodes ... --name <name> [--name <name>]...`
@@ -127,6 +128,7 @@ var objectRequired = map[string][]string{
 	// ADR-080.
 	"commit":   {"index", "root", "key", "chain", "nodes", "wallet", "max-deposit"},
 	"uncommit": {"key", "chain", "nodes", "wallet"},
+	"claim":    {"chain", "wallet"},
 	// ADR-074.
 	"keygen":    {"root", "out"},
 	"publish":   {"index", "root", "key", "chain", "nodes", "bucket", "wallet"},
@@ -270,7 +272,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
 		config.AllowPrivateAddresses = f.allowPrivate
 		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" ||
-			command == "commit" || command == "uncommit" ||
+			command == "commit" || command == "uncommit" || command == "claim" ||
 			command == "repair" && f.bucket != "" {
 			if chain, err = bucketChainFor(ctx, endpoints[0], f, *genesis, stderr); err != nil {
 				return err
@@ -291,6 +293,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		nodes = append(nodes, address)
+	}
+	// A claim names accounts and reads nothing of the objects.
+	if command == "claim" {
+		return claimObjects(ctx, chain, nodes, stdout)
 	}
 	var directory *storagedirectory.Directory
 	if f.asksMailboxes() {

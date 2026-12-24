@@ -15,6 +15,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/networkvalidator"
 	"github.com/openinfra/network/internal/storagevalidator"
+	"github.com/openinfra/network/pkg/storagechallenge"
 )
 
 // startStorageChallenge turns the blob challenge of ADR-080 on when the
@@ -67,6 +68,16 @@ func startStorageChallenge(ctx context.Context, chain *blockchainbridge.RPCClien
 	head, err := chain.FinalizedHead(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if marker := storagechallenge.ChainMarker; marker != "" {
+		_, found, err := chain.Storage(ctx, "0x"+hex.EncodeToString([]byte(marker)), head)
+		if err != nil {
+			return nil, fmt.Errorf("check that the chain has fast-challenges: %w", err)
+		}
+		if !found {
+			return nil, errors.New("this validator is built with the fastchallenges tag, for a test chain whose runtime " +
+				"has `fast-challenges`; this chain has not, so it does not start")
+		}
 	}
 	recorded, _, err := chain.ServiceAddressAt(ctx, head, registrar.Account())
 	if err != nil {

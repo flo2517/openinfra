@@ -617,6 +617,18 @@ fn unstarted_restartable(record: &WorkloadRecord) -> bool {
         && !agent_core::local_state::is_database_record_id(&record.workload_id)
 }
 
+/// The error says whose image it is: a tenant whose deployment fails on it never named it.
+fn named_probe_pull(error: ExecutorError) -> ExecutorError {
+    match error {
+        ExecutorError::Engine(text)
+        | ExecutorError::PullStalled { text, .. }
+        | ExecutorError::PullTimedOut { text, .. } => ExecutorError::Engine(format!(
+            "the image of the Agent's own isolation probe is missing on this host: {text}"
+        )),
+        other => other,
+    }
+}
+
 /// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
 /// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
@@ -1191,6 +1203,24 @@ impl BollardEngine {
         self
     }
 
+    /// Makes sure the image of the isolation probe is on the Docker host. It is pulled only when it
+    /// is missing, so a host that has it needs no registry.
+    pub async fn ensure_probe_image(&self) -> Result<(), ExecutorError> {
+        match self.docker.inspect_image(&self.probe_image).await {
+            Ok(_) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => self.pull_probe_image().await,
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        }
+    }
+
+    async fn pull_probe_image(&self) -> Result<(), ExecutorError> {
+        self.pull_image(&self.probe_image)
+            .await
+            .map_err(named_probe_pull)
+    }
+
     /// Issue #154: pulls `image` (any reference bollard's `from_image`
     /// accepts -- `repo`, `repo:tag`, or `repo@sha256:digest`) into the
     /// local Docker daemon. No total time limit: a pull that keeps moving
@@ -1726,7 +1756,7 @@ impl BollardEngine {
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {
-                self.pull_image(&self.probe_image).await?;
+                self.pull_probe_image().await?;
                 self.create_checked(options, config, Writes::Unlimited)
                     .await?
                     .map_err(engine_error)?
@@ -9574,6 +9604,28 @@ mod tests {
     /// CP16: an engine stall or time limit comes out named for the deployment and as given up; any other text
     /// is left as it is.
     #[test]
+    fn every_failed_pull_of_the_probe_image_says_it_is_the_agents_own() {
+        let failures = [
+            ExecutorError::Engine("toomanyrequests".to_string()),
+            ExecutorError::PullStalled {
+                silence: "30s".to_string(),
+                text: "no progress for 30s".to_string(),
+            },
+            ExecutorError::PullTimedOut {
+                limit: "180s".to_string(),
+                text: "timed out after 180s".to_string(),
+            },
+        ];
+        for failure in failures {
+            let reason = failure.to_string();
+            let named = named_probe_pull(failure).to_string();
+            assert!(named.contains("the Agent's own isolation probe"), "{named}");
+            let detail = reason.rsplit(": ").next().unwrap_or(&reason);
+            assert!(named.contains(detail), "{named} lost {reason}");
+        }
+    }
+
+    #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
         let stall = ExecutorError::PullStalled {
             silence: "30s".to_string(),
@@ -17136,6 +17188,67 @@ mod tests {
         engine.docker =
             Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
         engine
+    }
+
+    /// A Docker that has the probe image or not, and refuses every pull. Counts the pulls.
+    async fn docker_refusing_pulls(
+        has_image: bool,
+    ) -> (BollardEngine, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&pulls);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).await.expect("read");
+                    assert!(read > 0, "request cut short");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let (status, body) = if request.starts_with(b"POST") {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        "500 Internal Server Error",
+                        r#"{"message":"toomanyrequests"}"#,
+                    )
+                } else if has_image {
+                    ("200 OK", r#"{"Id":"sha256:probe"}"#)
+                } else {
+                    ("404 Not Found", r#"{"message":"No such image"}"#)
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.expect("write");
+            }
+        });
+        let mut engine = BollardEngine::connect().expect("engine");
+        engine.docker =
+            Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
+        (engine, pulls)
+    }
+
+    #[tokio::test]
+    async fn the_probe_image_is_pulled_only_when_it_is_missing() {
+        let (engine, pulls) = docker_refusing_pulls(true).await;
+        engine.ensure_probe_image().await.expect("already there");
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (engine, pulls) = docker_refusing_pulls(false).await;
+        let error = engine.ensure_probe_image().await.expect_err("refused");
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let text = error.to_string();
+        assert!(
+            text.contains("own isolation probe") && text.contains("toomanyrequests"),
+            "{text}"
+        );
     }
 
     /// A Docker that refuses a start when `start_fails`, and reports the container's

@@ -2,6 +2,7 @@
 // the checks of the block that runs the migrations. Steps are the operator's own commands.
 import { execFileSync } from 'child_process';
 import fs from 'fs';
+import path from 'path';
 import { blake2AsHex } from '@polkadot/util-crypto';
 import { connect, PORT, K, W, send, state, log, until, find } from './lib.mjs';
 import { dump, readable, money, burned, itemNames, nameKey, report } from './check.mjs';
@@ -9,6 +10,18 @@ import { spec } from './actions.mjs';
 const [wasm, tools] = process.argv.slice(2);
 let api = await connect();
 const from = spec(api);
+// Calls whose arguments a version changes. A proposal that carries one, opened before, can't be read after: it must be
+// executed or expired first.
+const CHANGED = { 45: ['networkValidator.resolveDispute'] };
+async function refuseUnreadableProposals() {
+  const to = Number(path.basename(wasm, '.wasm'));
+  const changed = Object.entries(CHANGED).flatMap(([v, calls]) => (from < v && v <= to ? calls : []));
+  for (const [key, value] of await api.query.governance.proposals.entries()) {
+    const call = api.createType('Call', value.unwrap().call.toU8a(true));
+    if (changed.includes(`${call.section}.${call.method}`))
+      throw new Error(`proposal ${key.args[0]} (${call.section}.${call.method}) can't be read under version ${to}: end it first`);
+  }
+}
 const tool = (who, ...args) =>
   execFileSync(`${tools}/networkvalidator`, args, {
     env: {
@@ -35,6 +48,7 @@ const retry = async (what, fn, s = 200) =>
     throw new Error(`${e.message}: ${retry.last}`);
   });
 try {
+  await refuseUnreadableProposals();
   // A proposal nobody finishes: the upgrade makes it outdated.
   const left = find(
     await send(api, K.g4, api.tx.governance.propose(api.tx.escrow.setPaused(false))),

@@ -108,7 +108,7 @@ for _ in $(seq 60); do
   if [[ "$state" == "WORKLOAD_STATE_RUNNING" && "$lease_id" =~ ^[0-9]+$ ]]; then break; fi
   if [[ "$error_code" == "AGENT_DEPLOY_FAILED" ]]; then
     # The Control Plane's own log has the Agent's error text; the workload API does not.
-    refusal="$("${compose[@]}" logs --no-color --tail 2000 control-plane 2>/dev/null | grep -F "toomanyrequests" | tail -n 1 || true)"
+    refusal="$(registry_refusal "$workload_id")"
     if [[ -n "$refusal" ]]; then
       fail "the registry refused the Agent's image pull (an anonymous pull rate limit, not a product fault): the workload $workload_id stays $state with AGENT_DEPLOY_FAILED on lease $lease_id; last Control Plane line: $refusal"
     fi

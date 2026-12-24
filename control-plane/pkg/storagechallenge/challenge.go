@@ -287,13 +287,10 @@ func Deadline(n int) time.Duration {
 	return deadlinePerMiB * time.Duration((n+leavesPerMiB-1)/leavesPerMiB)
 }
 
-// A window is WindowRounds rounds, and a node with a commitment is challenged
-// in one window out of ChallengeOneIn, on average (ADR-080 §3). Both are
-// pallet-storage's.
-const (
-	WindowRounds   = 3
-	ChallengeOneIn = 12
-)
+// WindowRounds is the rounds of one challenge window, pallet-storage's. A node
+// with a commitment is challenged in one window out of ChallengeOneIn, on
+// average (ADR-080 §3): see onein.go.
+const WindowRounds = 3
 
 // drawLabel is the 27 bytes the pallet hashes first.
 const drawLabel = "openinfra-storage-window-v1"

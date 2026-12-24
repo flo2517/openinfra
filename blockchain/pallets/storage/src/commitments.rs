@@ -5,13 +5,27 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::{Blake2_256, StorageHasher};
 use scale_info::TypeInfo;
 
+/// Written at every block by a runtime built with `fast-challenges`, and by no
+/// other: the Agent and the validator built for that clock refuse a chain
+/// without it.
+pub const FAST_CHALLENGES_KEY: &[u8] = b":openinfra:fast-challenges";
 /// Consecutive rounds that make one challenge window.
 pub const WINDOW_ROUNDS: u64 = 3;
-/// A node is challenged in one window out of this many, on average.
-pub const CHALLENGE_ONE_IN: u64 = 12;
+/// A node is challenged in one window out of this many, on average. 1 with
+/// the test-only `fast-challenges` feature.
+pub const CHALLENGE_ONE_IN: u64 = if cfg!(feature = "fast-challenges") {
+    1
+} else {
+    12
+};
 /// Rounds in a day: 28,800 blocks of 100-block rounds. A multiple of
-/// [`WINDOW_ROUNDS`], so a window never spans two days.
-pub const DAY_ROUNDS: u64 = 288;
+/// [`WINDOW_ROUNDS`], so a window never spans two days. 6 with the test-only
+/// `fast-challenges` feature.
+pub const DAY_ROUNDS: u64 = if cfg!(feature = "fast-challenges") {
+    6
+} else {
+    288
+};
 /// Fewest submissions for a round to count for or against a day.
 pub const MIN_SUBMISSIONS: u32 = 4;
 /// A round passes above this score, in basis points, and fails below it.
@@ -139,7 +153,11 @@ pub struct DayRecord {
 }
 
 // One bit per round, and one per window.
-const _: () = assert!(DAY_ROUNDS == 36 * 8 && DAY_ROUNDS / WINDOW_ROUNDS == 12 * 8);
+const _: () = assert!(
+    DAY_ROUNDS <= 36 * 8
+        && DAY_ROUNDS.is_multiple_of(WINDOW_ROUNDS)
+        && DAY_ROUNDS / WINDOW_ROUNDS <= 12 * 8
+);
 
 impl Default for DayRecord {
     fn default() -> Self {

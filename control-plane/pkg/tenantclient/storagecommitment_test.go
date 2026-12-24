@@ -29,13 +29,17 @@ func TestACommitmentCallAndItsRecords(t *testing.T) {
 			} else {
 				record = append(record, 0)
 			}
-			got, ended, err := decodeAccepted(record)
-			if err != nil || *got != terms || ended != ending {
-				t.Fatalf("previous %v ending %v: %+v %v %v", previous, ending, got, ended, err)
+			got, endsAt, ended, err := decodeAccepted(record)
+			want := uint64(0)
+			if ending {
+				want = 6
+			}
+			if err != nil || *got != terms || ended != ending || endsAt != want {
+				t.Fatalf("previous %v ending %v: %+v %v %v %v", previous, ending, got, endsAt, ended, err)
 			}
 		}
 	}
-	if _, _, err := decodeAccepted(stored); err == nil {
+	if _, _, _, err := decodeAccepted(stored); err == nil {
 		t.Fatal("a short record decoded")
 	}
 
