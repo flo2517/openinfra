@@ -331,6 +331,7 @@ pub async fn install_challenges(
 
 /// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
 /// is on. A failed chain or slot read keeps the existing lines; nothing is removed on a failure.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     config: IngressConfig,
     verifier: Arc<dyn ChainVerifier>,
