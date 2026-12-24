@@ -737,18 +737,32 @@ impl CloudHypervisorEngine {
         let name_path = name_file(root, &key);
         // VH13: the key is 32 bits of a hash, and a workload id is the tenant's choice, so another
         // name can hash to a key a live VM holds. That VM's records are not ours to remove.
-        if let Ok(held_by) = std::fs::read_to_string(&name_path) {
-            if held_by != spec.name {
+        // VH29: a name or slot record that cannot be read is not a record that is absent: the create
+        // stops, and nothing held by the key is touched.
+        match std::fs::read_to_string(&name_path) {
+            Ok(held_by) if held_by != spec.name => {
                 return Err(ExecutorError::InvalidRequest(format!(
                     "the VM key {key} is held by another workload; the create is refused"
                 )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ExecutorError::Engine(format!(
+                    "cannot read the name of VM key {key}: {error}"
+                )))
             }
         }
         // VH12: a record of this same name is an earlier create that did not finish (an Agent killed
         // between spawn and record). Its VMM may still run as the slot's uid, so as remove() does, the
         // processes of that uid are stopped and the tap detached before the slot is given out again.
-        if let Ok(text) = std::fs::read_to_string(&slot_path) {
-            if let Ok(old_slot) = text.trim().parse::<u32>() {
+        match std::fs::read_to_string(&slot_path) {
+            Ok(text) => {
+                let old_slot = text.trim().parse::<u32>().map_err(|error| {
+                    ExecutorError::Engine(format!(
+                        "the slot record of VM key {key} is not a number: {error}"
+                    ))
+                })?;
                 if let Some((uid, _)) = self.owner_for(Some(old_slot))? {
                     kill_processes_of_uid(uid).await?;
                 }
@@ -756,22 +770,34 @@ impl CloudHypervisorEngine {
                     warn!(%key, %error, "failed to detach the tap of an earlier create of this VM");
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ExecutorError::Engine(format!(
+                    "cannot read the slot record of VM key {key}: {error}"
+                )))
+            }
         }
         // A slot or name file a crashed create left for this same name holds nothing the VM uses.
-        let _ = std::fs::remove_file(&slot_path);
+        // VH31: the name goes before the slot, so no state has a slot with no name left by this path.
         let _ = std::fs::remove_file(&name_path);
+        let _ = std::fs::remove_file(&slot_path);
         let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
         use std::io::Write as _;
-        let recorded = super::disk::create_new_no_follow(&slot_path)
-            .and_then(|mut file| file.write_all(slot.to_string().as_bytes()));
+        // VH31: synced, so a power cut leaves a whole record or none.
+        let recorded = super::disk::create_new_no_follow(&slot_path).and_then(|mut file| {
+            file.write_all(slot.to_string().as_bytes())?;
+            file.sync_all()
+        });
         if let Err(error) = recorded {
             let _ = std::fs::remove_file(&slot_path);
             return Err(ExecutorError::Engine(format!(
                 "recording the VM slot: {error}"
             )));
         }
-        let named = super::disk::create_new_no_follow(&name_path)
-            .and_then(|mut file| file.write_all(spec.name.as_bytes()));
+        let named = super::disk::create_new_no_follow(&name_path).and_then(|mut file| {
+            file.write_all(spec.name.as_bytes())?;
+            file.sync_all()
+        });
         if let Err(error) = named {
             let _ = std::fs::remove_file(&slot_path);
             return Err(ExecutorError::Engine(format!(
@@ -884,12 +910,12 @@ impl CloudHypervisorEngine {
         }
         match std::fs::remove_dir_all(folder) {
             Ok(()) => {
-                let _ = std::fs::remove_file(&slot_path);
                 let _ = std::fs::remove_file(name_file(root, &name));
+                let _ = std::fs::remove_file(&slot_path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _ = std::fs::remove_file(&slot_path);
                 let _ = std::fs::remove_file(name_file(root, &name));
+                let _ = std::fs::remove_file(&slot_path);
             }
             Err(error) => warn!(
                 %name,
@@ -1417,9 +1443,17 @@ impl VmEngine for CloudHypervisorEngine {
                         kill_processes_of_uid(uid).await?;
                     }
                 }
+                // VH31: no slot record. With the folder still there, the VM's processes cannot be
+                // found, so nothing is removed. With the folder gone the teardown went as far as the
+                // slot, and the name is the last thing it left: it goes now.
                 Err(error)
                     if error.kind() == std::io::ErrorKind::NotFound
-                        && !name_file(&self.sockets_dir, handle).exists() => {}
+                        && !self.sockets_dir.join(handle).exists() =>
+                {
+                    let _ = std::fs::remove_file(name_file(&self.sockets_dir, handle));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    && !name_file(&self.sockets_dir, handle).exists() => {}
                 Err(error) => {
                     return Err(ExecutorError::Engine(format!(
                         "cannot read the slot of VM {handle}, so its processes cannot be found: {error}"
@@ -2246,6 +2280,33 @@ mod tests {
             .rate_limit(&handle, 5)
             .await
             .expect("limit after a restart");
+    }
+
+    // VH31: a teardown that stopped after the slot, with the folder gone and the name left, finishes
+    // on a later remove: the name goes, and the answer is Ok.
+    #[tokio::test]
+    async fn a_remove_finishes_a_teardown_that_stopped_after_the_slot() {
+        let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let engine = with_a_network(engine);
+        let handle = engine.create(&spec()).await.expect("create");
+        let folder = engine
+            .socket_path(&spec().name)
+            .parent()
+            .expect("folder")
+            .to_path_buf();
+        std::fs::remove_dir_all(&folder).expect("folder removed");
+        std::fs::remove_file(super::super::network::slot_file(
+            &engine.sockets_dir,
+            &handle,
+        ))
+        .expect("slot removed");
+        assert!(name_file(&engine.sockets_dir, &handle).exists());
+
+        engine
+            .remove(&handle)
+            .await
+            .expect("remove finishes the teardown");
+        assert!(!name_file(&engine.sockets_dir, &handle).exists());
     }
 
     // Low (engine.remove): a slot record that is gone while the VM's name stays is an error, and

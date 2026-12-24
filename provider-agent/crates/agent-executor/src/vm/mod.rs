@@ -461,6 +461,14 @@ impl VmExecutor {
             self.disown_stale_handle(&mut record)?;
         }
 
+        // VH30: a repeated deploy does not cancel a stop in progress, as the container path refuses.
+        if record.phase == WorkloadPhase::Stopping {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} is being stopped",
+                record.workload_id
+            )));
+        }
+
         if reservation == Reservation::Existing
             && record.phase == WorkloadPhase::Stopped
             && record.vm_handle.is_none()
@@ -870,10 +878,17 @@ impl VmExecutor {
                 continue;
             }
             if let Err(error) = self.disown_stale_handle(&mut record) {
-                // A damaged record must not stop the Agent from starting (VH22): it stays Stopping.
-                warn!(workload_id = %record.workload_id, %error, "a recorded VM handle is damaged; it is left for a later pass");
-                record.phase = WorkloadPhase::Stopping;
-                self.state.store_workload(&record)?;
+                // VH29: a handle that cannot be checked now is not a stop anybody asked for, so nothing
+                // is stopped or removed here (the VM and its disk stay). A running or starting VM is
+                // Lost until its lease ends; any other phase keeps its own.
+                warn!(workload_id = %record.workload_id, %error, "a recorded VM handle cannot be checked; nothing is removed");
+                if matches!(
+                    record.phase,
+                    WorkloadPhase::Running | WorkloadPhase::Starting
+                ) {
+                    record.phase = WorkloadPhase::Lost;
+                    self.state.store_workload(&record)?;
+                }
                 continue;
             }
             let Some(handle) = record.vm_handle.clone() else {
@@ -2246,6 +2261,46 @@ mod tests {
         assert_eq!(
             phase_of(&vm_executor, &request.workload_id),
             WorkloadPhase::Failed
+        );
+    }
+
+    // VH29: a name record that cannot be read during recover, and readable again before the lease
+    // pass, does not get the VM stopped and removed. Without the fix the recover set Stopping, and
+    // the pass stopped the VM and removed its disk.
+    #[tokio::test]
+    async fn an_unreadable_name_at_recovery_does_not_stop_and_remove_a_running_vm() {
+        let (_d, _c, engine, vm_executor, handle, request) = running_vm().await;
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        let name_path = cloud_hypervisor::name_file(&root, &handle);
+        let _ = std::fs::remove_file(&name_path);
+        std::fs::create_dir_all(&name_path).expect("unreadable name");
+
+        vm_executor.recover().await.expect("recover");
+        std::fs::remove_dir_all(&name_path).expect("name back");
+        std::fs::write(&name_path, format!("openinfra-{}", request.workload_id)).expect("name");
+
+        vm_executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert_ne!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Stopped
+        );
+    }
+
+    // VH30: a repeated deploy of a record being stopped is refused, and no VM is started or kept.
+    #[tokio::test]
+    async fn a_repeated_deploy_of_a_stopping_record_is_refused() {
+        let (_d, _c, engine, vm_executor, _handle, request) = running_vm().await;
+        set_phase(&vm_executor, &request.workload_id, WorkloadPhase::Stopping);
+        engine.started.lock().expect("started").clear();
+        assert!(vm_executor.deploy(request.clone()).await.is_err());
+        assert!(engine.started.lock().expect("started").is_empty());
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Stopping
         );
     }
 
