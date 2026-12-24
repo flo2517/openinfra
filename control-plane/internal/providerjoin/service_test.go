@@ -112,6 +112,30 @@ func newMemoryRepository() *memoryRepository {
 	}
 }
 
+func (r *memoryRepository) PruneExpiredChallenges(_ context.Context, now time.Time) error {
+	for id, challenge := range r.byID {
+		if challenge.ExpiresAt.Before(now) {
+			delete(r.byID, id)
+			delete(r.byBeginID, challenge.BeginRequestID)
+		}
+	}
+	return nil
+}
+
+func (r *memoryRepository) CountPendingChallenges(_ context.Context, publicKey []byte, now time.Time) (int, int, error) {
+	total, forKey := 0, 0
+	for _, challenge := range r.byID {
+		if challenge.ExpiresAt.Before(now) {
+			continue
+		}
+		total++
+		if bytes.Equal(challenge.PublicKey, publicKey) {
+			forKey++
+		}
+	}
+	return total, forKey, nil
+}
+
 func (r *memoryRepository) CreateOrGetChallenge(_ context.Context, candidate Challenge) (Challenge, error) {
 	if stored, ok := r.byBeginID[candidate.BeginRequestID]; ok {
 		if stored.RequestHash != candidate.RequestHash {

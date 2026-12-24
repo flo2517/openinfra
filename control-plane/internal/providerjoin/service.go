@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/url"
 	"strconv"
 	"time"
@@ -102,6 +103,11 @@ type ProviderIdentity struct {
 
 type Repository interface {
 	CreateOrGetChallenge(context.Context, Challenge) (Challenge, error)
+	// PruneExpiredChallenges deletes the unconsumed challenges that expired before now.
+	PruneExpiredChallenges(ctx context.Context, now time.Time) error
+	// CountPendingChallenges counts the unconsumed, unexpired challenges: all of them,
+	// and those for publicKey.
+	CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (total, forKey int, err error)
 	GetChallenge(context.Context, string) (Challenge, error)
 	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
 	// nothing, for a revoked provider.
@@ -249,6 +255,13 @@ func NewService(repository Repository, heartbeats HeartbeatStore, registrar Prov
 	}
 }
 
+// Caps on the join challenges that are still open. A legitimate join needs one
+// challenge at a time, so these are far above normal use.
+const (
+	maxPendingChallenges       = 1024
+	maxPendingChallengesPerKey = 3
+)
+
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
 	if err := validateBeginJoin(request); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -257,6 +270,20 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, status.Error(codes.Internal, "challenge generation failed")
+	}
+	// Challenges that expired unused are removed first, so the caps below count only live ones.
+	// Each challenge a caller starts is stored until it expires: without these caps, one caller
+	// (or a few keys) could fill the table with challenges nobody completes.
+	now := s.now().UTC()
+	if err := s.repository.PruneExpiredChallenges(ctx, now); err != nil {
+		return nil, repositoryError(err)
+	}
+	total, forKey, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	if forKey >= maxPendingChallengesPerKey || total >= maxPendingChallenges {
+		return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges, retry after they expire")
 	}
 	challenge := Challenge{
 		ChallengeID:     uuid.NewString(),
@@ -267,7 +294,7 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		AgentVersion:    request.AgentVersion,
 		AgentEndpoint:   request.AgentEndpoint,
 		Nonce:           nonce,
-		ExpiresAt:       s.now().UTC().Add(s.challengeTTL),
+		ExpiresAt:       now.Add(s.challengeTTL),
 
 		CompositePublicKey: bytes.Clone(request.CompositePublicKey),
 	}
@@ -673,8 +700,26 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		if port, err := strconv.ParseUint(endpoint.Port(), 10, 16); err != nil || port == 0 {
 			return errors.New("agent_endpoint must have a port from 1 to 65535")
 		}
+		// An address literal must be a public one: a provider must not steer the
+		// Control Plane or its validators at this host's own private or loopback services.
+		// Host names are not resolved here; that is a known limit.
+		if ip := net.ParseIP(endpoint.Hostname()); ip != nil && internalAddress(ip) {
+			return errors.New("agent_endpoint must not be a private, loopback or link-local address")
+		}
 	}
 	return nil
+}
+
+// internalAddress reports whether ip is not a public unicast address.
+func internalAddress(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
+		return true
+	}
+	// Shared address space (RFC 6598) is carrier-internal, not public.
+	return ip.To4() != nil && ip.To4()[0] == 100 && ip.To4()[1]&0xc0 == 64
 }
 
 // validateCompositePublicKey checks the optional ADR-050 composite identity

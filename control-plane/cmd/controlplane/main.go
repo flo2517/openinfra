@@ -104,7 +104,7 @@ func run() error {
 	if substrateRPCURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
-	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{})
+	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{Timeout: blockchainbridge.ChainRPCTimeout})
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,111 @@
+package providerjoin
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
+)
+
+func joinBegin(t *testing.T, service *Service, publicKey []byte, endpoint string) error {
+	t.Helper()
+	_, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId:       uuid.NewString(),
+		PublicKey:       publicKey,
+		ProtocolVersion: "1",
+		AgentVersion:    "0.1.0",
+		AgentEndpoint:   endpoint,
+	})
+	return err
+}
+
+func newFreshKey(t *testing.T) []byte {
+	t.Helper()
+	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return publicKey
+}
+
+// an agent endpoint given as an address literal must be public.
+func TestAgentEndpointRefusesInternalAddressLiterals(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	for _, endpoint := range []string{
+		"https://10.0.0.5:443",
+		"https://192.168.1.9:443",
+		"https://172.16.4.1:443",
+		"https://127.0.0.1:443",
+		"https://0.0.0.0:443",
+		"https://169.254.10.10:443",
+		"https://100.64.1.2:443",
+		"https://[fd00::1]:443",
+		"https://[::1]:443",
+	} {
+		if err := joinBegin(t, service, newFreshKey(t), endpoint); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: want InvalidArgument, got %v", endpoint, err)
+		}
+	}
+	for _, endpoint := range []string{"https://203.0.113.10:443", "https://[2001:db8::1]:443", "https://agent:50052"} {
+		if err := joinBegin(t, service, newFreshKey(t), endpoint); err != nil {
+			t.Errorf("%s: a public or named endpoint must be accepted: %v", endpoint, err)
+		}
+	}
+}
+
+// open challenges are capped per key and in total, and expired ones are cleared.
+func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
+	repository := newMemoryRepository()
+	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	clock := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return clock }
+
+	key := newFreshKey(t)
+	for i := 0; i < maxPendingChallengesPerKey; i++ {
+		if err := joinBegin(t, service, key, ""); err != nil {
+			t.Fatalf("begin %d within the per-key cap: %v", i+1, err)
+		}
+	}
+	if err := joinBegin(t, service, key, ""); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("one more for the same key: want ResourceExhausted, got %v", err)
+	}
+	// Another key is not limited by this one's count.
+	if err := joinBegin(t, service, newFreshKey(t), ""); err != nil {
+		t.Fatalf("a different key must still join: %v", err)
+	}
+
+	// After the challenges expire they stop counting, and the pruning removes them.
+	clock = clock.Add(defaultChallengeTTL + time.Second)
+	if err := joinBegin(t, service, key, ""); err != nil {
+		t.Fatalf("after the open challenges expired: %v", err)
+	}
+	total, forKey, err := repository.CountPendingChallenges(context.Background(), key, clock)
+	if err != nil || total != 1 || forKey != 1 {
+		t.Fatalf("after pruning, want 1 open challenge for the key, got total=%d forKey=%d err=%v", total, forKey, err)
+	}
+	if got := len(repository.byID); got != 1 {
+		t.Fatalf("expired challenges must be deleted, %d remain", got)
+	}
+}
+
+// The total cap refuses a new key when the table is full of open challenges.
+func TestBeginJoinCapsOpenChallengesInTotal(t *testing.T) {
+	repository := newMemoryRepository()
+	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	for i := 0; i < maxPendingChallenges; i++ {
+		if err := joinBegin(t, service, newFreshKey(t), ""); err != nil {
+			t.Fatalf("begin %d: %v", i+1, err)
+		}
+	}
+	if err := joinBegin(t, service, newFreshKey(t), ""); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("a new key with the table full: want ResourceExhausted, got %v", err)
+	}
+}
