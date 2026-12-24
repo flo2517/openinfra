@@ -249,6 +249,73 @@ pub fn answered_frame(id: u64, answer: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
+/// The relay's ask for the provider's key statement (statement-wire.md, section 4). The relay has
+/// verified the gateway's signature; the Agent serves the statement for a lease it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementRequest {
+    pub id: u64,
+    pub lease: u64,
+    pub gateway: [u8; 32],
+    pub expires: u64,
+}
+
+#[derive(Deserialize)]
+struct StatementWire {
+    id: u64,
+    #[serde(default)]
+    lease: u64,
+    gateway: String,
+    #[serde(default)]
+    expires: u64,
+}
+
+/// The JSON of one statement request. `None` for any other op, or a gateway that is not 32 bytes.
+pub fn parse_statement(json: &[u8]) -> Option<StatementRequest> {
+    #[derive(Deserialize)]
+    struct Op {
+        op: String,
+    }
+    if serde_json::from_slice::<Op>(json).ok()?.op != "statement" {
+        return None;
+    }
+    let wire: StatementWire = serde_json::from_slice(json).ok()?;
+    let gateway: [u8; 32] = hex::decode(&wire.gateway).ok()?.try_into().ok()?;
+    Some(StatementRequest {
+        id: wire.id,
+        lease: wire.lease,
+        gateway,
+        expires: wire.expires,
+    })
+}
+
+/// The largest statement reply the relay reads: the 5,389-byte statement in hex and its JSON.
+pub const STATEMENT_REPLY_MAX: usize = 12 * 1024;
+
+#[derive(Serialize)]
+struct StatementMessage {
+    op: &'static str,
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statement: Option<String>,
+}
+
+/// The frame that answers a statement request: `ok` with the statement in hex, or `ok: false`.
+/// It is longer than the relay frame limit, so it is framed here, under STATEMENT_REPLY_MAX.
+pub fn statement_frame(id: u64, statement: Option<&[u8]>) -> Vec<u8> {
+    let message = StatementMessage {
+        op: "statement",
+        id,
+        ok: statement.is_some(),
+        statement: statement.map(hex::encode),
+    };
+    let body = serde_json::to_vec(&message).expect("a statement reply always serialises");
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +448,34 @@ mod shared_vector_tests {
         let check = parse_check(&check[4..]).expect("the relay's check is read");
         assert_eq!((check.id, check.lease), (1, 9));
         assert_eq!(check.container_addr, v["container"].as_str().unwrap());
+    }
+
+    #[test]
+    fn a_statement_request_parses_and_its_reply_is_length_framed() {
+        let json = serde_json::json!({
+            "op": "statement", "id": 4, "lease": 9,
+            "gateway": hex::encode([3u8; 32]), "expires": 130,
+        })
+        .to_string();
+        let req = parse_statement(json.as_bytes()).expect("a statement request");
+        assert_eq!(
+            (req.id, req.lease, req.gateway, req.expires),
+            (4, 9, [3; 32], 130)
+        );
+        assert!(
+            parse_statement(br#"{"op":"answer","id":4}"#).is_none(),
+            "another op is not a statement"
+        );
+        let statement = vec![0xab; 5389];
+        let reply = statement_frame(4, Some(&statement));
+        let length = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
+        assert_eq!(length, reply.len() - 4);
+        assert!(
+            reply.len() - 4 <= STATEMENT_REPLY_MAX,
+            "the reply fits its cap"
+        );
+        let refused: serde_json::Value =
+            serde_json::from_slice(&statement_frame(5, None)[4..]).unwrap();
+        assert_eq!(refused["ok"], false);
     }
 }
