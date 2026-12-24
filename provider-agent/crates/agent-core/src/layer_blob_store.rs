@@ -49,6 +49,28 @@ impl Identity {
 }
 
 /// The blob folder the mirror serves from, with the hash result kept per digest.
+/// IL2: the blob folder holds layers of private images, so it is made owner-only and checked. A
+/// folder that already exists with a wider mode is refused, never silently changed.
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the image layers folder {} has mode {mode:04o}: other accounts can read the layers under it. Set it with `chmod 700 {}`",
+                path.display(),
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct FolderBlobStore {
     root: PathBuf,
@@ -269,5 +291,30 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
             .expect("chmod");
         assert!(FolderBlobStore::new(dir.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod il2_private_dir_tests {
+    use super::create_private_dir;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_new_folder_is_owner_only_and_a_wider_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("layers");
+        create_private_dir(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+
+        let wide = dir.path().join("wide");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = create_private_dir(&wide).expect_err("a wider folder is refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::metadata(&wide).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
     }
 }

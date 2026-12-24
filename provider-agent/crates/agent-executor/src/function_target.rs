@@ -289,7 +289,9 @@ impl DockerFunctionPull {
 
     /// Pulls and checks the lease's serving reference, and returns it. Its errors are not yet
     /// classified: `pull` does that.
-    async fn pull_reference(
+    /// Pulls the digest's reference from this lease's copy through the mirror, and returns it.
+    /// Used by the function path and by an ordinary deploy with image layers (ADR-077).
+    pub async fn pull_reference(
         &self,
         tenant: agent_core::TenantAccount,
         lease_id: u64,

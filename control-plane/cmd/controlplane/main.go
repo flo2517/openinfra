@@ -375,8 +375,8 @@ func run() error {
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
-		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", 52000)
-		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", 52179)
+		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", wireguard.DefaultFirstPort)
+		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", wireguard.DefaultLastPort)
 		overlay, overlayErr := wireguard.NewManager(wireguard.NewCommandBackend(interfaceName), firstPort, lastPort)
 		if overlayErr != nil {
 			return fmt.Errorf("configure WireGuard overlay: %w", overlayErr)

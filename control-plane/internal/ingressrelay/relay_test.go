@@ -1,0 +1,493 @@
+package ingressrelay
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type vectorFile struct {
+	Inputs struct {
+		GenesisHex         string `json:"genesis_hex"`
+		GatewayAccountHex  string `json:"gateway_account_hex"`
+		ProviderAccountHex string `json:"provider_account_hex"`
+		TransportPublicHex string `json:"transport_public_hex"`
+		Lease              uint64 `json:"lease"`
+		HostPort           string `json:"host_port"`
+		ContainerPort      uint16 `json:"container_port"`
+		DeclarationDigest  string `json:"declaration_digest_hex"`
+		NonceHex           string `json:"nonce_hex"`
+	} `json:"inputs"`
+	OpeningHex   string `json:"opening_hex"`
+	MessageHex   string `json:"message_hex"`
+	SignatureHex string `json:"signature_hex"`
+	Refusals     []struct {
+		Name         string `json:"name"`
+		MessageHex   string `json:"message_hex"`
+		SignatureHex string `json:"signature_hex"`
+		RefusedBy    string `json:"refused_by"`
+	} `json:"refusals"`
+	MalformedOpenings []struct {
+		Name       string `json:"name"`
+		OpeningHex string `json:"opening_hex"`
+	} `json:"malformed_openings"`
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func hex32Of(t *testing.T, s string) [32]byte {
+	t.Helper()
+	var out [32]byte
+	copy(out[:], mustHex(t, s))
+	return out
+}
+
+func loadVectors(t *testing.T) vectorFile {
+	t.Helper()
+	raw, err := os.ReadFile("../../../docs/adr/069-amendment-5-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v vectorFile
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// The shared vectors: the layout the amendment states, byte for byte, and the signature.
+func TestTheVectorsReproduceTheMessageAndTheSignature(t *testing.T) {
+	v := loadVectors(t)
+	in := v.Inputs
+	nonce := hex32Of(t, in.NonceHex)
+	msg, err := Message(hex32Of(t, in.GenesisHex), hex32Of(t, in.GatewayAccountHex), hex32Of(t, in.ProviderAccountHex),
+		in.Lease, in.HostPort, in.ContainerPort, hex32Of(t, in.DeclarationDigest), nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(msg) != v.MessageHex {
+		t.Fatalf("message bytes differ from the vectors")
+	}
+	if !VerifyGateway(ed25519.PublicKey(mustHex(t, in.TransportPublicHex)), msg, mustHex(t, v.SignatureHex)) {
+		t.Fatal("the vector signature does not verify")
+	}
+	o, err := ParseOpening(mustHex(t, v.OpeningHex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Lease != in.Lease || o.Gateway != hex32Of(t, in.GatewayAccountHex) || o.Digest != hex32Of(t, in.DeclarationDigest) {
+		t.Fatalf("the opening parses to other fields: %+v", o)
+	}
+}
+
+func TestEveryRefusalVectorIsRefused(t *testing.T) {
+	v := loadVectors(t)
+	pub := ed25519.PublicKey(mustHex(t, v.Inputs.TransportPublicHex))
+	for _, r := range v.Refusals {
+		msg := mustHex(t, r.MessageHex)
+		sig := mustHex(t, r.SignatureHex)
+		if r.RefusedBy == "format" {
+			// A format refusal: the message's host_port length must not match, or be out of bounds.
+			if err := checkHostPortField(msg); err == nil {
+				t.Errorf("%s: a malformed host_port was accepted", r.Name)
+			}
+			continue
+		}
+		if VerifyGateway(pub, msg, sig) {
+			t.Errorf("%s: a refused signature verified", r.Name)
+		}
+	}
+	for _, m := range v.MalformedOpenings {
+		if _, err := ParseOpening(mustHex(t, m.OpeningHex)); err == nil {
+			t.Errorf("%s: the opening was parsed", m.Name)
+		}
+	}
+}
+
+// checkHostPortField reads the u16 length after the lease and checks it against the bytes that follow the
+// fixed part, as the message layout states.
+func checkHostPortField(msg []byte) error {
+	fixed := len(Domain) + 32 + 32 + 32 + 8
+	if len(msg) < fixed+2 {
+		return ErrMalformed
+	}
+	n := int(msg[fixed]) | int(msg[fixed+1])<<8
+	if n == 0 || n > MaxHostPort || fixed+2+n+2+32+32 != len(msg) {
+		return ErrMalformed
+	}
+	return nil
+}
+
+// ---- a running relay with a container that counts what it receives ----
+
+type container struct {
+	ln       net.Listener
+	accepted atomic.Int64
+	received atomic.Int64
+}
+
+func startEcho(t *testing.T) *container {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &container{ln: ln}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.accepted.Add(1)
+			go func(cn net.Conn) {
+				defer cn.Close()
+				buf := make([]byte, 4096)
+				for {
+					n, err := cn.Read(buf)
+					if n > 0 {
+						c.received.Add(int64(n))
+						cn.Write(buf[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return c
+}
+
+type allow struct{ ok bool }
+
+func (a allow) Check(context.Context, uint64, string, string) (bool, error) { return a.ok, nil }
+
+type harness struct {
+	relay    *Relay
+	addr     string
+	key      ed25519.PrivateKey
+	pub      ed25519.PublicKey
+	gateway  [32]byte
+	provider [32]byte
+	genesis  [32]byte
+	digest   [32]byte
+	cont     *container
+}
+
+func newHarness(t *testing.T, checker Checker) *harness {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{key: priv, pub: pub, cont: startEcho(t)}
+	rand.Read(h.gateway[:])
+	rand.Read(h.provider[:])
+	rand.Read(h.genesis[:])
+	rand.Read(h.digest[:])
+	lim := DefaultLimits()
+	h.relay = New(lim, checker)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.addr = ln.Addr().String()
+	go h.relay.Serve(context.Background(), ln)
+	t.Cleanup(func() { ln.Close(); h.relay.CloseAll() })
+	if err := h.relay.SetLine(h.line(1)); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func (h *harness) line(lease uint64) Line {
+	return Line{
+		Lease: lease, HostPort: "192.0.2.10:40001", Container: h.cont.ln.Addr().String(), ContainerID: "c1",
+		ContainerPort: 8080, Genesis: h.genesis, Provider: h.provider, Gateway: h.gateway,
+		GatewayKey: h.pub, Digest: h.digest,
+	}
+}
+
+func (h *harness) opening(lease uint64, gw, digest [32]byte) []byte {
+	b := []byte{OpeningKind}
+	b = append(b, byte(lease), byte(lease>>8), byte(lease>>16), byte(lease>>24), byte(lease>>32), byte(lease>>40), byte(lease>>48), byte(lease>>56))
+	b = append(b, gw[:]...)
+	b = append(b, digest[:]...)
+	return b
+}
+
+// dialAndHandshake opens a connection, reads the relay's nonce and signs it for hostPort and C.
+func (h *harness) dialAndHandshake(t *testing.T, lease uint64, hostPort string, cport uint16) (net.Conn, error) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", h.addr, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.Write(h.opening(lease, h.gateway, h.digest)); err != nil {
+		c.Close()
+		return nil, err
+	}
+	nonce := make([]byte, NonceSize)
+	if _, err := io.ReadFull(c, nonce); err != nil {
+		c.Close()
+		return nil, err
+	}
+	var n32 [32]byte
+	copy(n32[:], nonce)
+	msg, _ := Message(h.genesis, h.gateway, h.provider, lease, hostPort, cport, h.digest, n32)
+	if _, err := c.Write(ed25519.Sign(h.key, msg)); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func echoRoundTrip(t *testing.T, c net.Conn, payload string) {
+	t.Helper()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte(payload)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("echo %q, want %q", got, payload)
+	}
+}
+
+func isClosed(c net.Conn) bool {
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	_, err := c.Read(buf)
+	return err != nil && !isTimeout(err)
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+func TestAVerifiedOpeningForwardsTheBytesOnce(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	echoRoundTrip(t, c, "hello, tenant")
+	if h.cont.received.Load() != int64(len("hello, tenant")) {
+		t.Fatalf("the container received %d bytes", h.cont.received.Load())
+	}
+}
+
+func TestAnUnknownDigestGetsNoNonceAndNoConnection(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	c, _ := net.DialTimeout("tcp", h.addr, 2*time.Second)
+	defer c.Close()
+	var other [32]byte
+	other[0] = 1
+	c.Write(h.opening(1, h.gateway, other))
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	nonce := make([]byte, NonceSize)
+	if n, _ := io.ReadFull(c, nonce); n == NonceSize {
+		t.Fatal("a nonce was sent for an unknown digest")
+	}
+	if h.cont.accepted.Load() != 0 {
+		t.Fatal("the container was contacted for an unknown digest")
+	}
+}
+
+func TestAWrongSignatureForwardsNothing(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	c, err := h.dialAndHandshake(t, 1, "192.0.2.99:40001", 8080) // signed for another address
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte("secret"))
+	if !isClosed(c) {
+		t.Fatal("a connection with a wrong signature stayed open")
+	}
+	if h.cont.accepted.Load() != 0 || h.cont.received.Load() != 0 {
+		t.Fatal("the container was reached with a wrong signature")
+	}
+}
+
+func TestAFailedContainerCheckForwardsNothing(t *testing.T) {
+	h := newHarness(t, allow{ok: false})
+	c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte("secret"))
+	if !isClosed(c) {
+		t.Fatal("a connection that failed the container check stayed open")
+	}
+	if h.cont.received.Load() != 0 {
+		t.Fatalf("%d bytes reached the container before the check passed", h.cont.received.Load())
+	}
+}
+
+func TestAProofIsClosedBecauseTheRelayDoesNotAnswerProofsYet(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	c, _ := net.DialTimeout("tcp", h.addr, 2*time.Second)
+	defer c.Close()
+	b := h.opening(1, h.gateway, h.digest)
+	b[0] = ProofKind
+	c.Write(b)
+	if !isClosed(c) {
+		t.Fatal("a proof was answered")
+	}
+}
+
+func TestRemovingALineClosesItsOpenConnections(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	echoRoundTrip(t, c, "before")
+	h.relay.RemoveLine(1)
+	if !isClosed(c) {
+		t.Fatal("an open connection survived the removal of its line")
+	}
+}
+
+func TestOneGatewayCannotTakeEveryPlaceOfALease(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	var open []net.Conn
+	defer func() {
+		for _, c := range open {
+			c.Close()
+		}
+	}()
+	for i := 0; i < 16; i++ {
+		c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, c)
+		echoRoundTrip(t, c, "x")
+	}
+	extra, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extra.Close()
+	extra.Write([]byte("x"))
+	if !isClosed(extra) {
+		t.Fatal("a seventeenth connection from one gateway was admitted")
+	}
+}
+
+// ---- the Agent's side of the local socket ----
+
+// fakeAgent is the Agent's end of the link: it sends the table, and answers checks.
+func fakeAgent(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	return a, b
+}
+
+func TestTheAgentLinkSetsTheLineAndAnswersTheCheck(t *testing.T) {
+	cont := startEcho(t)
+	relaySide, agentSide := fakeAgent(t)
+	r := Attach(relaySide, DefaultLimits())
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	go r.Serve(context.Background(), ln)
+	defer ln.Close()
+
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	var gw, prov, gen, dig [32]byte
+	rand.Read(gw[:])
+	rand.Read(prov[:])
+	rand.Read(gen[:])
+	rand.Read(dig[:])
+	line := Line{Lease: 9, HostPort: "192.0.2.10:40009", Container: cont.ln.Addr().String(), ContainerID: "cX",
+		ContainerPort: 8080, Genesis: gen, Provider: prov, Gateway: gw, GatewayKey: pub, Digest: dig}
+	go func() {
+		WriteSet(agentSide, line)
+		for {
+			id, lease, cid, addr, err := ReadCheck(agentSide)
+			if err != nil {
+				return
+			}
+			ok := lease == 9 && cid == "cX" && addr == line.Container
+			WriteChecked(agentSide, id, ok)
+		}
+	}()
+	// the set must arrive before the connection; retry briefly
+	var c net.Conn
+	var err error
+	for i := 0; i < 50; i++ {
+		c, err = dialWith(ln.Addr().String(), gw, dig, 9, gen, prov, "192.0.2.10:40009", 8080, priv)
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	echoRoundTrip(t, c, "through the agent")
+	// losing the Agent closes everything
+	agentSide.Close()
+	if !isClosed(c) {
+		t.Fatal("the connection survived the loss of the Agent")
+	}
+}
+
+func dialWith(addr string, gw, dig [32]byte, lease uint64, gen, prov [32]byte, hp string, cp uint16, priv ed25519.PrivateKey) (net.Conn, error) {
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	b := []byte{OpeningKind}
+	var u8 [8]byte
+	for i := 0; i < 8; i++ {
+		u8[i] = byte(lease >> (8 * i))
+	}
+	b = append(b, u8[:]...)
+	b = append(b, gw[:]...)
+	b = append(b, dig[:]...)
+	if _, err := c.Write(b); err != nil {
+		c.Close()
+		return nil, err
+	}
+	nonce := make([]byte, NonceSize)
+	if _, err := io.ReadFull(c, nonce); err != nil {
+		c.Close()
+		return nil, err
+	}
+	var n32 [32]byte
+	copy(n32[:], nonce)
+	msg, _ := Message(gen, gw, prov, lease, hp, cp, dig, n32)
+	if _, err := c.Write(ed25519.Sign(priv, msg)); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
