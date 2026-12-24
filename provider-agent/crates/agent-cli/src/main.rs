@@ -1562,13 +1562,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         config.security.key_path.clone(),
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
-<<<<<<< HEAD
-=======
     // DP96: a test build with the short retention runs only on an empty state folder, or one it marked itself.
     if agent_core::local_state::SHORT_RETENTION_BUILD {
         refuse_foreign_state_folder(&config.executor.state_path)?;
     }
->>>>>>> origin/main
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
     if chain_verifier.is_some() {
         local_state.expect_chain();
@@ -2163,16 +2160,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-<<<<<<< HEAD
     // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
     let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
-=======
-    let holding = if config.executor.vm_enabled {
-        Vec::new()
-    } else {
-        agent_executor::vm::vms_holding_capacity(&local_state)?
-    };
->>>>>>> origin/main
     let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
         || !holding.is_empty()
     {
