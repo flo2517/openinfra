@@ -547,6 +547,12 @@ async fn create_database(
         },
     ];
     secrets.extend(tenant_files);
+    // DP52: the access file is written at create, as the start check requires it. Without it no database
+    // starts, so it is part of what create makes.
+    secrets.push(SecretFile {
+        name: HBA_FILE_NAME.to_string(),
+        value: rules::hba_conf(&spec.database, &spec.username)?.into_bytes(),
+    });
     let secrets_dir = store
         .materialize_with(
             &database_secret_key(spec.workload_id),
