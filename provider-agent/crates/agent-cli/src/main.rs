@@ -1022,6 +1022,8 @@ async fn start_image_layers_mirror(
 }
 
 async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
+    // DP43: one board for the epoch timer and the database admission, so both see the same epoch.
+    let epoch_board = Arc::new(agent_pgdb::epoch_source::EpochBoard::new());
     // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
     // on one that no other account can write.
     let config = if dev {
@@ -1107,7 +1109,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         true,
                         verifier,
                         genesis,
-                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+                        Arc::clone(&epoch_board),
                         local_state.clone(),
                         std::time::Duration::from_secs(5),
                     );
@@ -1774,6 +1776,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             &local_state,
                             account,
                             pause_gate.clone(),
+                            Arc::clone(&epoch_board),
                         )
                         .await?;
                         handler = handler.with_database_admission(admission);
@@ -5220,6 +5223,7 @@ async fn managed_database_admission(
     local_state: &Arc<LocalState>,
     account: [u8; 32],
     pause_gate: agent_core::gate::Gate,
+    board: Arc<agent_pgdb::epoch_source::EpochBoard>,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
@@ -5241,7 +5245,7 @@ async fn managed_database_admission(
         store: agent_executor::SecretStore::new(settings.secrets_dir.clone()),
         chain: Some(chain),
         genesis,
-        board: Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+        board,
         operations,
         // The writer the chain reads is "0x" and lowercase hex (agent-pgdb epoch_source.rs); `me` must match it.
         me: format!(
