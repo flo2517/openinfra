@@ -455,6 +455,14 @@ impl SpecDeliveryHandler {
                 block.memory_mb, scheduled.ram
             ));
         }
+        agent_chain::chain_records::compare_with_lease(
+            &self.local_state,
+            // The watcher only delivers leases of this provider.
+            &lease.provider,
+            lease_id,
+            lease,
+        )
+        .map_err(|error| format!("local state read failed: {error}"))?;
         let records = self
             .local_state
             .workloads_for_lease(&lease_id.to_string())
@@ -677,6 +685,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             let binding = agent_core::local_state::RotationBinding {
                 tsi_public_key: request.tsi_public_key.clone(),
                 secret_names: request.secrets.iter().map(|s| s.name.clone()).collect(),
+                commitment: Some(lease.resource_hash),
             };
             self.local_state
                 .store_rotation_binding(&lease_id.to_string(), &binding)
@@ -728,6 +737,14 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .read_confirmation(lease_id)
             .await
             .map_err(|error| format!("chain read failed: {error}"))?;
+        agent_chain::chain_records::compare_with_lease(
+            &self.local_state,
+            // The watcher only delivers leases of this provider.
+            &lease.provider,
+            lease_id,
+            &lease,
+        )
+        .map_err(|error| format!("local state read failed: {error}"))?;
         // DP14: a database recorded under this lease is not one of the lease's workloads.
         let records: Vec<_> = self
             .local_state
@@ -823,6 +840,9 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         if let Some(block) = request.database.as_ref() {
             check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
         }
+        self.local_state
+            .expect_workload(&request.workload_id, &request.lease_id, lease.resource_hash)
+            .map_err(|error| format!("the lease's commitment is not kept: {error}"))?;
         // DP19: only a database this call created is withdrawn when the deploy fails; one placed by an
         // earlier delivery of the same spec is left alone.
         let database_created_here = decide_database_block(
@@ -2407,6 +2427,7 @@ mod tests {
             deploys: std::sync::Mutex::new(Vec::new()),
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let state = Arc::clone(&handler.local_state);
         let handler: &dyn VerifiedSpecHandler = &handler;
         let with_secrets = |secrets: Vec<SecretFile>| {
             let request = DeployRequest {
@@ -2445,6 +2466,9 @@ mod tests {
         assert_eq!(deploys.len(), 1);
         assert_eq!(deploys[0].secrets.len(), 1);
         assert_eq!(deploys[0].secrets[0].value, canary);
+        // It cannot be restarted, but its record can be compared with its lease.
+        let kept = state.kept_commitment("tenant-wl-s", "4294967303");
+        assert_eq!(kept.expect("read"), Some([0x33; 32]));
     }
 
     #[tokio::test]

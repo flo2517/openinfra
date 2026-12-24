@@ -1,18 +1,20 @@
 //! Which of the Agent's stored records are about leases of the chain it serves.
 //!
 //! Lease numbers start again on every new chain, and the Agent's state outlives
-//! a chain: a testnet that starts over, or `make dev-clean`. A record that
-//! names its chain (`WorkloadRecord::chain`) is sorted by its genesis. An older
-//! record names none, and is compared with the finalized lease of its number:
+//! a chain: a testnet that starts over, or `make dev-clean`. The genesis hash is
+//! not enough to tell: a chain that starts over from the same chain spec has the
+//! same one. So a record is compared with the finalized lease of its number:
 //!
 //! - its commitment is that lease's: the record is this chain's. The commitment
 //!   covers a random salt, so two chains cannot share one;
 //! - the lease has another provider, tenant or commitment: the record is not;
-//! - no such lease, and the record's workload is over: it is not this chain's
-//!   either, since the runtime never removes a lease;
-//! - nothing else decides. A running workload is never stopped because a lease
-//!   cannot be found: the node may be behind. The record is kept as before, and
-//!   so still holds its lease number, but the log says so.
+//! - there is no such lease and the node is up to date: the record is not, since
+//!   the runtime never removes a lease;
+//! - nothing decides (the node is behind, or the record is too old to compare):
+//!   it is kept as before, and so still holds its lease number.
+//!
+//! What still runs is compared at the start, and what is over when a lease of
+//! its number comes up ([`compare_with_lease`]).
 //!
 //! No lease of this chain sees a record of another one. Its workload is left
 //! alone until the operator confirms the change of chain
@@ -24,19 +26,17 @@ use crate::codec::Lease;
 use crate::verifier::{ChainError, ChainVerifier};
 use agent_core::chain_change;
 use agent_core::local_state::{LocalState, LocalStateError, RecordChain, WorkloadRecord};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::{Path, PathBuf};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 const RETRY_EVERY: Duration = Duration::from_secs(5);
-/// How often leases that did not exist at the last look are read again.
+/// How often what is not settled is looked at again.
 const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(10);
 /// How often an unanswered change of chain is said again.
 const SAY_AGAIN_EVERY: Duration = Duration::from_secs(600);
-/// Reads of one such pass: each is a proof the light client fetches.
-const READS_PER_PASS: usize = 32;
 /// Startup waits no longer than this for the first try.
 const FIRST_TRY: Duration = Duration::from_secs(10);
 
@@ -51,11 +51,11 @@ pub enum SortError {
 /// `None`: the lease does not decide.
 fn chain_of(
     record: &WorkloadRecord,
+    commitment: Option<[u8; 32]>,
     lease: &Lease,
     account: &[u8; 32],
     genesis: [u8; 32],
 ) -> Option<RecordChain> {
-    let commitment = record.verified_deploy.map(|deploy| deploy.commitment);
     if &lease.provider != account
         || record.tenant.is_some_and(|tenant| tenant != lease.consumer)
         || commitment.is_some_and(|commitment| commitment != lease.resource_hash)
@@ -65,83 +65,125 @@ fn chain_of(
     commitment.map(|_| RecordChain::Genesis(genesis))
 }
 
-/// Sorts the records that name no chain and are not in `undecidable`, and returns those whose lease does not exist. The
-/// lease of a record in `undecidable` exists and cannot tell.
-async fn sort_unnamed(
+fn settle(
+    state: &LocalState,
+    record: &WorkloadRecord,
+    chain: RecordChain,
+) -> Result<(), LocalStateError> {
+    if record.chain == Some(chain) {
+        return Ok(());
+    }
+    state.settle_workload_chain(&record.workload_id, chain)?;
+    if matches!(chain, RecordChain::NotOn(_)) {
+        say_set_aside(record);
+    }
+    Ok(())
+}
+
+fn say_set_aside(record: &WorkloadRecord) {
+    warn!(
+        workload_id = %record.workload_id,
+        lease_id = %record.lease_id,
+        "a stored workload is not the one of its lease number on this chain: it is from another \
+         chain, or from this one before it started over. Its record is kept and no longer holds \
+         the lease number"
+    );
+}
+
+/// What the finalized lease of the record's number says of it.
+fn settle_with_lease(
+    state: &LocalState,
+    record: &WorkloadRecord,
+    lease: &Lease,
+    account: &[u8; 32],
+    genesis: [u8; 32],
+) -> Result<(), LocalStateError> {
+    let commitment = state.lease_commitment(record)?;
+    if let Some(chain) = chain_of(record, commitment, lease, account, genesis) {
+        return settle(state, record, chain);
+    }
+    // An old Agent's record, with no commitment. Its lease was missing only for
+    // a while if the same tenant holds it.
+    if record.tenant == Some(lease.consumer) && state.take_back(&record.workload_id)? {
+        info!(
+            workload_id = %record.workload_id,
+            lease_id = %record.lease_id,
+            "the lease of a stored workload was found after all: the record holds its number again"
+        );
+    }
+    Ok(())
+}
+
+/// Compares the records under this lease's number with the finalized lease,
+/// before anything concludes from them that it is already deployed.
+pub fn compare_with_lease(
+    state: &LocalState,
+    account: &[u8; 32],
+    lease_id: u64,
+    lease: &Lease,
+) -> Result<(), LocalStateError> {
+    let Some(genesis) = state.genesis() else {
+        return Ok(());
+    };
+    for record in state.workloads_for_lease(&lease_id.to_string())? {
+        settle_with_lease(state, &record, lease, account, genesis)?;
+    }
+    Ok(())
+}
+
+/// Compares these records with their finalized leases. Another chain's own, by
+/// its genesis, needs no comparison. Returns whether the node was up to date: a
+/// missing lease decided nothing otherwise.
+async fn compare(
     verifier: &dyn ChainVerifier,
     account: &[u8; 32],
     state: &LocalState,
     genesis: [u8; 32],
     records: Vec<WorkloadRecord>,
-    undecidable: &mut BTreeSet<String>,
-) -> Result<BTreeSet<String>, SortError> {
+) -> Result<bool, SortError> {
     let mut leases = BTreeMap::new();
-    let mut absent = BTreeSet::new();
     // A node that is behind also finds no lease.
     let up_to_date = verifier.readiness().await.is_ok();
     for record in records {
-        let sorted = match record.chain {
-            Some(RecordChain::Genesis(_)) => true,
-            Some(RecordChain::NotOn(checked)) => checked == genesis,
-            None => false,
-        };
-        if sorted || undecidable.contains(&record.workload_id) {
+        if matches!(record.chain, Some(RecordChain::Genesis(own)) if own != genesis) {
             continue;
         }
         let Ok(lease_id) = record.lease_id.parse::<u64>() else {
-            undecidable.insert(record.workload_id);
             continue;
         };
-        if let std::collections::btree_map::Entry::Vacant(slot) = leases.entry(lease_id) {
+        if let Entry::Vacant(slot) = leases.entry(lease_id) {
             slot.insert(verifier.read_lease(lease_id).await?);
         }
-        let chain = match leases.get(&lease_id) {
-            Some(Some(lease)) => chain_of(&record, lease, account, genesis),
-            _ if up_to_date && !record.holds_slot() => Some(RecordChain::NotOn(genesis)),
-            _ => {
-                absent.insert(record.workload_id);
-                continue;
+        match leases.get(&lease_id) {
+            Some(Some(lease)) => settle_with_lease(state, &record, lease, account, genesis)?,
+            _ if up_to_date && record.chain != Some(RecordChain::NotOn(genesis)) => {
+                state.set_aside_missing(&record.workload_id, genesis)?;
+                say_set_aside(&record);
             }
-        };
-        match chain {
-            Some(chain) => {
-                state.settle_workload_chain(&record.workload_id, chain)?;
-                if chain == RecordChain::NotOn(genesis) {
-                    warn!(
-                        workload_id = %record.workload_id,
-                        lease_id,
-                        "a stored workload is not the one of this lease on this chain: it is \
-                         from another chain. Its record is kept and no longer holds the lease \
-                         number"
-                    );
-                }
-            }
-            None => {
-                undecidable.insert(record.workload_id);
-            }
+            _ => {}
         }
     }
-    Ok(absent)
+    Ok(up_to_date)
 }
 
-/// Sorts every record, then binds the store to the chain. Nothing reads a lease
-/// number from the store before that.
+/// Compares what may still run, and every record that was never compared here,
+/// then binds the store to the chain. Nothing reads a lease number from the
+/// store before that. Returns the genesis, and whether the node was up to date.
 async fn bind(
     verifier: &dyn ChainVerifier,
     account: &[u8; 32],
     state: &LocalState,
-    undecidable: &mut BTreeSet<String>,
-) -> Result<([u8; 32], BTreeSet<String>), SortError> {
+) -> Result<([u8; 32], bool), SortError> {
     let genesis = verifier.signing_genesis_hash().await?;
-    let absent = sort_unnamed(
-        verifier,
-        account,
-        state,
-        genesis,
-        state.workloads()?,
-        undecidable,
-    )
-    .await?;
+    let mut records = state.workloads()?;
+    records.retain(|record| {
+        let compared = matches!(
+            record.chain,
+            Some(RecordChain::Genesis(chain) | RecordChain::NotOn(chain)) if chain == genesis
+        );
+        !(record.phase.is_over() && compared)
+    });
+    let up_to_date = compare(verifier, account, state, genesis, records).await?;
     let found = state.bind_chain(genesis)?;
     let genesis_hex = hex::encode(genesis);
     if !found.workloads.is_empty() || found.other_entries > 0 {
@@ -165,7 +207,26 @@ async fn bind(
         );
     }
     info!(genesis = %genesis_hex, "the Agent's records are bound to their chain");
-    Ok((genesis, absent))
+    Ok((genesis, up_to_date))
+}
+
+/// What may still run and is not known to be of this chain: a node that has
+/// caught up may now tell, or tell otherwise. `all`: what is named after this
+/// chain too, since a chain started over from the same spec has the same name.
+fn unsettled(state: &LocalState, all: bool) -> Result<Vec<WorkloadRecord>, LocalStateError> {
+    let mut records = state.workloads()?;
+    let mut failed = None;
+    records.retain(|record| {
+        let confirmed = state.stop_is_confirmed(record).unwrap_or_else(|error| {
+            failed = Some(error);
+            true
+        });
+        !record.phase.is_over() && (all || !state.is_named(record)) && !confirmed
+    });
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(records),
+    }
 }
 
 /// Asks the operator to confirm a change of chain, and takes the answer. Returns
@@ -221,10 +282,10 @@ fn ask_operator(
         error!(
             %genesis,
             workloads = ?change.workloads,
-            "THIS AGENT IS ON ANOTHER CHAIN than the one its workloads were leased on. Nothing \
-             was stopped, and no new work is taken. If chain.chain_spec_path is wrong, put the \
-             right file back and restart. If the chain really changed, run: agent-cli \
-             confirm-chain --genesis-hex {genesis}"
+            "THIS AGENT IS ON ANOTHER CHAIN than the one its workloads were leased on, or that \
+             chain started over. Nothing was stopped, and no new work is taken. If \
+             chain.chain_spec_path is wrong, put the right file back and restart. If the chain \
+             really changed, run: agent-cli confirm-chain --genesis-hex {genesis}"
         );
     }
     Ok(true)
@@ -247,21 +308,16 @@ pub async fn start(
     operator: OperatorChoice,
 ) {
     state.expect_chain();
-    let mut undecidable = BTreeSet::new();
-    let first = tokio::time::timeout(
-        FIRST_TRY,
-        bind(&*verifier, &account, &state, &mut undecidable),
-    )
-    .await;
+    let first = tokio::time::timeout(FIRST_TRY, bind(&*verifier, &account, &state)).await;
     tokio::spawn(async move {
         let mut bound = first.ok().and_then(Result::ok);
-        let (genesis, absent) = loop {
-            if let Some(bound) = bound.take() {
+        let (genesis, mut up_to_date) = loop {
+            if let Some(bound) = bound {
                 break bound;
             }
             tokio::time::sleep(RETRY_EVERY).await;
-            match bind(&*verifier, &account, &state, &mut undecidable).await {
-                Ok(found) => bound = Some(found),
+            match bind(&*verifier, &account, &state).await {
+                Ok(done) => bound = Some(done),
                 Err(SortError::State(error)) => {
                     error!(%error, "the Agent's records could not be bound to their chain; no lease is handled until they are");
                 }
@@ -269,53 +325,35 @@ pub async fn start(
                 Err(SortError::Chain(_)) => {}
             }
         };
-        let mut absent: VecDeque<_> = absent.into_iter().collect();
         let mut said: Option<Instant> = None;
         loop {
             let say_it = said.is_none_or(|at| at.elapsed() >= SAY_AGAIN_EVERY);
-            let asking = match ask_operator(
+            match ask_operator(
                 &state,
                 &operator.state_path,
                 operator.without_asking,
                 say_it,
             ) {
-                Ok(asking) => asking,
-                Err(error) => {
-                    error!(%error, "a change of chain could not be looked at");
-                    true
-                }
-            };
-            if say_it && asking {
-                said = Some(Instant::now());
-            }
-            if absent.is_empty() && !asking {
-                return;
+                Ok(true) if say_it => said = Some(Instant::now()),
+                Ok(true) => {}
+                Ok(false) => said = None,
+                Err(error) => error!(%error, "a change of chain could not be looked at"),
             }
             tokio::time::sleep(LOOK_AGAIN_EVERY).await;
-            // A lease that did not exist may be scheduled later under the number
-            // an old record holds.
-            let round: Vec<_> = absent.drain(..absent.len().min(READS_PER_PASS)).collect();
-            if round.is_empty() {
+            let again = match unsettled(&state, !up_to_date) {
+                Ok(records) => records,
+                Err(error) => {
+                    error!(%error, "the Agent's records could not be read");
+                    continue;
+                }
+            };
+            if again.is_empty() {
                 continue;
             }
-            let records = round
-                .iter()
-                .filter_map(|id| state.workload(id).ok())
-                .collect();
-            match sort_unnamed(
-                &*verifier,
-                &account,
-                &state,
-                genesis,
-                records,
-                &mut undecidable,
-            )
-            .await
-            {
-                Ok(still) => absent.extend(still),
+            match compare(&*verifier, &account, &state, genesis, again).await {
+                Ok(now) => up_to_date |= now,
                 Err(error) => {
-                    warn!(%error, "records of an unknown chain not read again");
-                    absent.extend(round);
+                    warn!(%error, "workloads of an unknown chain not compared again");
                 }
             }
         }
@@ -412,28 +450,30 @@ mod tests {
             over,
         ]);
 
-        let mut undecidable = BTreeSet::new();
-        let (genesis, absent) = bind(&chain, &ACCOUNT, &state, &mut undecidable)
-            .await
-            .expect("bind");
+        let genesis = bind(&chain, &ACCOUNT, &state).await.expect("bind");
 
-        assert_eq!(genesis, GENESIS);
+        assert_eq!(genesis, (GENESIS, true));
         assert_eq!(
             chain_of_record(&state, "proven"),
             Some(RecordChain::Genesis(GENESIS))
         );
-        for other in ["other-spec", "other-tenant", "other-provider", "over"] {
+        for other in [
+            "other-spec",
+            "other-tenant",
+            "other-provider",
+            "no-lease",
+            "over",
+        ] {
             assert_eq!(
                 chain_of_record(&state, other),
                 Some(RecordChain::NotOn(GENESIS))
             );
         }
-        for unknown in ["too-old", "over-here", "no-lease"] {
+        for unknown in ["too-old", "over-here"] {
             assert_eq!(chain_of_record(&state, unknown), None, "{unknown}");
         }
-        assert_eq!(absent, BTreeSet::from(["no-lease".to_string()]));
         // What is not proven to be foreign still holds its lease number.
-        for (lease_id, holders) in [("1", 1), ("2", 0), ("3", 2), ("4", 0), ("6", 1), ("7", 0)] {
+        for (lease_id, holders) in [("1", 1), ("2", 0), ("3", 2), ("4", 0), ("6", 0), ("7", 0)] {
             assert_eq!(
                 state.workloads_for_lease(lease_id).expect("scan").len(),
                 holders,
@@ -448,12 +488,15 @@ mod tests {
         chain.not_ready.store(true, Ordering::SeqCst);
         let mut over = record("over", 7, None);
         over.phase = WorkloadPhase::Stopped;
-        let (state, _dir) = old_state(&[over]);
-        let (_, absent) = bind(&chain, &ACCOUNT, &state, &mut BTreeSet::new())
-            .await
-            .expect("bind");
+        let (state, _dir) = old_state(&[over, record("runs", 8, Some([0x33; 32]))]);
+        bind(&chain, &ACCOUNT, &state).await.expect("bind");
         assert_eq!(chain_of_record(&state, "over"), None);
-        assert_eq!(absent.len(), 1, "looked at again");
+        assert_eq!(chain_of_record(&state, "runs"), None);
+        assert_eq!(
+            unsettled(&state, false).expect("read").len(),
+            1,
+            "looked at again"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -474,23 +517,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_old_record_gives_its_number_up_when_another_lease_takes_it() {
+    async fn an_old_record_gives_its_number_up_and_the_operator_is_asked() {
         let chain = Arc::new(TestChain::new());
         let (state, dir) = old_state(&[record("old", 1, Some([0x55; 32]))]);
         let verifier: Arc<dyn ChainVerifier> = chain.clone();
         start(verifier, ACCOUNT, Arc::clone(&state), operator(&dir)).await;
         assert!(!state.awaits_chain(), "bound before start returns");
-        assert_eq!(state.workloads_for_lease("1").expect("scan").len(), 1);
-
-        // The new chain schedules its lease 1 on this provider.
-        chain.with_lease(1, &chain.lease(ACCOUNT, LeaseState::Created));
-        tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+        // This chain has no lease 1 yet: the record is not one of its own.
         assert!(state.workloads_for_lease("1").expect("scan").is_empty());
         let old = state.workload("old").expect("kept");
         assert!(state.is_from_another_chain(&old));
         // It still runs, so the operator is asked before anything else.
         assert!(state.check_new_work().is_err());
-        assert!(!state.chain_is_confirmed().expect("read"));
+        assert!(!state.stop_is_confirmed(&old).expect("read"));
         let path = operator(&dir).state_path;
         assert!(chain_change::confirm(&path, [0xbb; 32]).is_err());
         tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
@@ -498,7 +537,7 @@ mod tests {
 
         chain_change::confirm(&path, GENESIS).expect("the chain the Agent is on");
         tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
-        assert!(state.chain_is_confirmed().expect("read"));
+        assert!(state.stop_is_confirmed(&old).expect("read"));
         state.check_new_work().expect("new work is taken");
         assert!(matches!(
             chain_change::confirm(&path, GENESIS),
@@ -525,9 +564,7 @@ mod tests {
         let chain = TestChain::new();
         chain.with_lease(1, &chain.lease(ACCOUNT, LeaseState::Active));
         let state = LocalState::open_bounded(dir.path()).expect("reopen state");
-        bind(&chain, &ACCOUNT, &state, &mut BTreeSet::new())
-            .await
-            .expect("bind");
+        bind(&chain, &ACCOUNT, &state).await.expect("bind");
         assert_eq!(
             chain_of_record(&state, "w1"),
             Some(RecordChain::Genesis(GENESIS))
@@ -546,6 +583,139 @@ mod tests {
         let verifier: Arc<dyn ChainVerifier> = chain.clone();
         start(verifier, ACCOUNT, Arc::clone(&state), choice).await;
         tokio::time::sleep(LOOK_AGAIN_EVERY).await;
-        assert!(state.chain_is_confirmed().expect("read"));
+        let old = state.workload("old").expect("kept");
+        assert!(state.stop_is_confirmed(&old).expect("read"));
+    }
+
+    /// `make dev-clean`, or a testnet started again from the same file: the
+    /// genesis is the same and only the leases differ.
+    #[tokio::test]
+    async fn a_chain_started_over_from_the_same_spec_is_another_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut over = record("over", 1, None);
+        {
+            let state = LocalState::open(dir.path()).expect("open state");
+            state.bind_chain(GENESIS).expect("bind");
+            let deploy = record("over", 1, Some([0x55; 32])).verified_deploy;
+            state.reserve_workload(&over, 8).expect("reserve");
+            state
+                .set_verified_deploy("over", "container-over", deploy.expect("deploy"))
+                .expect("commitment");
+            // A stop clears the deploy it could restart from.
+            over.phase = WorkloadPhase::Stopped;
+            state.store_workload(&over).expect("stop");
+            state
+                .reserve_workload(&record("runs", 2, Some([0x55; 32])), 8)
+                .expect("reserve");
+        }
+        let chain = TestChain::new();
+        let lease = chain.lease(ACCOUNT, LeaseState::Created);
+        let state = LocalState::open_bounded(dir.path()).expect("reopen state");
+        bind(&chain, &ACCOUNT, &state).await.expect("bind");
+
+        // Lease 2 does not exist here: the operator is asked about its workload.
+        let change = state.chain_change().expect("read").expect("a change");
+        assert_eq!(
+            change.workloads,
+            vec![("runs".to_string(), "2".to_string())]
+        );
+        // Lease 1 comes up again, for another workload.
+        assert_eq!(state.workloads_for_lease("1").expect("scan").len(), 1);
+        compare_with_lease(&state, &ACCOUNT, 1, &lease).expect("compare");
+        assert!(state.workloads_for_lease("1").expect("scan").is_empty());
+    }
+
+    /// A node that called itself up to date too early raises the question, and
+    /// takes it back.
+    #[tokio::test(start_paused = true)]
+    async fn the_question_goes_away_when_the_lease_is_found_after_all() {
+        let chain = Arc::new(TestChain::new());
+        let (state, dir) = old_state(&[record("w1", 1, Some([0x33; 32]))]);
+        let verifier: Arc<dyn ChainVerifier> = chain.clone();
+        start(verifier, ACCOUNT, Arc::clone(&state), operator(&dir)).await;
+        assert!(state.check_new_work().is_err());
+        chain.with_lease(1, &chain.lease(ACCOUNT, LeaseState::Active));
+        tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+        state.check_new_work().expect("nothing to ask");
+        assert_eq!(
+            chain_of_record(&state, "w1"),
+            Some(RecordChain::Genesis(GENESIS))
+        );
+    }
+
+    /// The same genesis, and a workload that still runs: a missing lease says
+    /// nothing before the node is up to date, and another lease of the same
+    /// number says it all.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_restart_from_the_same_spec_a_missing_lease_waits_for_the_node() {
+        for other_lease in [false, true] {
+            let mut own = record("runs", 1, Some([0x55; 32]));
+            own.chain = Some(RecordChain::Genesis(GENESIS));
+            let (state, dir) = old_state(&[own]);
+            let chain = Arc::new(TestChain::new());
+            chain.not_ready.store(true, Ordering::SeqCst);
+            if other_lease {
+                chain.with_lease(1, &chain.lease(ACCOUNT, LeaseState::Active));
+            }
+            let verifier: Arc<dyn ChainVerifier> = chain.clone();
+            start(verifier, ACCOUNT, Arc::clone(&state), operator(&dir)).await;
+            tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+            assert_eq!(state.check_new_work().is_err(), other_lease);
+
+            chain.not_ready.store(false, Ordering::SeqCst);
+            tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+            assert!(state.check_new_work().is_err(), "asked once it is");
+            assert!(state.workloads_for_lease("1").expect("scan").is_empty());
+        }
+    }
+
+    /// A pushed or secret-bearing workload of an older Agent has no commitment.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_was_missing_for_a_while_takes_its_workload_back() {
+        for (consumer, comes_back) in [([0x22; 32], true), ([0x44; 32], false)] {
+            for before in [None, Some(RecordChain::Genesis(GENESIS))] {
+                let mut own = record("runs", 1, None);
+                own.tenant = Some([0x22; 32]);
+                own.chain = before;
+                let (state, dir) = old_state(&[own]);
+                let chain = Arc::new(TestChain::new());
+                let verifier: Arc<dyn ChainVerifier> = chain.clone();
+                start(verifier, ACCOUNT, Arc::clone(&state), operator(&dir)).await;
+                tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+                assert!(state.check_new_work().is_err());
+
+                let mut lease = chain.lease(ACCOUNT, LeaseState::Active);
+                lease.consumer = consumer;
+                chain.with_lease(1, &lease);
+                tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+                assert_eq!(state.check_new_work().is_ok(), comes_back);
+                if comes_back {
+                    assert_eq!(chain_of_record(&state, "runs"), before);
+                }
+            }
+        }
+    }
+
+    /// The operator's answer and the end of a workload are not undone.
+    #[tokio::test]
+    async fn a_stopped_workload_is_not_taken_back() {
+        let mut own = record("runs", 1, None);
+        own.tenant = Some([0x22; 32]);
+        let mut over = record("over", 2, None);
+        over.tenant = own.tenant;
+        let (state, _dir) = old_state(&[own, over]);
+        let chain = TestChain::new();
+        bind(&chain, &ACCOUNT, &state).await.expect("bind");
+        state.confirm_chain(GENESIS).expect("confirm");
+        let mut over = state.workload("over").expect("record");
+        over.phase = WorkloadPhase::Stopped;
+        state.store_workload(&over).expect("store");
+
+        for lease_id in [1, 2] {
+            let lease = chain.lease(ACCOUNT, LeaseState::Active);
+            compare_with_lease(&state, &ACCOUNT, lease_id, &lease).expect("compare");
+            let holds = state.workloads_for_lease(&lease_id.to_string());
+            assert!(holds.expect("scan").is_empty());
+        }
     }
 }

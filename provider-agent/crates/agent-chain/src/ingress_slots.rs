@@ -714,6 +714,63 @@ pub(crate) mod tests {
         assert!(parse_declaration(&version).is_err());
     }
 
+    /// The declaration the tenant tool (tenantctl ingress publish) writes, opened by the Agent's
+    /// own key and read with the Agent's reader, the way the Agent reads a slot.
+    #[test]
+    fn a_declaration_the_tenant_tool_publishes_is_read_by_the_agent() {
+        let v = vector("ingress-tenant-go.json");
+        let consumer = hex32(&v, "consumer");
+        let genesis = hex32(&v, "genesis");
+        let lease = v["lease"].as_u64().unwrap();
+        let slot = v["slot"].as_u64().unwrap() as u8;
+        let revision = v["revision"].as_u64().unwrap();
+        let frame = hex::decode(v["frame"].as_str().unwrap()).unwrap();
+        let agent_private = hybridkem::PrivateKey::from_seed(
+            &hex::decode(v["agent_private"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("tenant-slot-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floors.json");
+        let _ = std::fs::remove_file(&path);
+        let mut floors = SlotFloors::open(&path).unwrap();
+
+        let outcome = read_slot(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &agent_private,
+            &mut floors,
+        )
+        .unwrap();
+        let ReadOutcome::Declared(got) = outcome else {
+            panic!("a current declaration was read as withdrawn");
+        };
+        assert_eq!(got.declaration.label, "shop");
+        assert_eq!(got.declaration.lease, lease);
+        assert_eq!(got.declaration.revision, revision);
+        assert_eq!(got.declaration.port, 8080);
+        assert_eq!(floors.gateway_floor(lease, &got.declaration.gateway), revision);
+        // The same copy read again (a restart) is still current: it is the gateway's newest.
+        let again = read_slot(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &agent_private,
+            &mut floors,
+        );
+        assert!(matches!(again, Ok(ReadOutcome::Declared(_))));
+    }
+
     #[test]
     fn a_sealed_declaration_is_read_once_then_again_after_a_restart() {
         let (d, frame, private) = sealed_frame(4_000_000_000);
