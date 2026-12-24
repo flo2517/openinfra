@@ -69,13 +69,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/vm"
           cp ubuntu-24.04-minimal-cloudimg-amd64.img disk.qcow2
-          sudo rm -f api.sock serial.log
-          sudo ./cloud-hypervisor --api-socket path=api.sock &
-          sleep 1
-          ch_pid=$!
-          sudo chmod 666 api.sock || true
-          sudo ./cloud-hypervisor --help >/dev/null
-          echo "booting with firmware hypervisor-fw"
+          sudo rm -f serial.log ch.out vm.pid
           sudo ./cloud-hypervisor \
             --kernel hypervisor-fw \
             --disk path=disk.qcow2,image_type=qcow2,backing_files=off \
@@ -83,17 +77,17 @@ jobs:
             --serial file=serial.log --console off \
             --api-socket path=api2.sock > ch.out 2>&1 &
           echo $! > vm.pid
-          for i in $(seq 1 150); do
-            if grep -q BOOT-OK serial.log 2>/dev/null; then echo "marker seen after $((i*2)) s"; break; fi
+          for i in $(seq 1 90); do
+            if sudo grep -q BOOT-OK serial.log 2>/dev/null; then echo "marker seen after $((i*2)) s"; break; fi
             sleep 2
           done
-          echo "--- serial (tail)"; tail -c 2000 serial.log || true
-          echo "--- cloud-hypervisor output"; tail -c 1500 ch.out || true
-          grep -q BOOT-OK serial.log
+          echo "--- serial (tail)"; sudo tail -c 2000 serial.log || true
+          echo "--- cloud-hypervisor output"; sudo tail -c 1500 ch.out || true
+          sudo grep -q BOOT-OK serial.log
       - name: Stop the VM and check nothing is left behind
         if: always()
         run: |
           cd "$RUNNER_TEMP/vm"
           if [ -f vm.pid ]; then sudo kill "$(cat vm.pid)" 2>/dev/null || true; fi
           sleep 2
-          pgrep -a cloud-hypervisor || echo "no cloud-hypervisor process left"
+          sudo pgrep -af cloud-hypervisor || echo "no cloud-hypervisor process left"
