@@ -13,8 +13,9 @@ import (
 )
 
 // ReplicaEntry is one provider's line in a replica list: its node key, the certificate that
-// names that key, and where the node is reached. Only the certificate is trusted; the URL is
-// not (a node at a wrong URL cannot sign for a key its certificate does not name).
+// names that key, and where the node is reached. Only the certificate is trusted; the URL is not
+// (a node at a wrong URL cannot sign for a key its certificate does not name). The URL is matched
+// to its provider, never to a position (QG62).
 type ReplicaEntry struct {
 	Provider [32]byte
 	Key      [32]byte
@@ -22,57 +23,76 @@ type ReplicaEntry struct {
 	URL      string
 }
 
-// StaleEntry names a provider whose line in the list does not check out (its node key or address
-// changed, or its certificate ended). The send goes on without it if the rest still reach W.
-type StaleEntry struct {
-	Provider [32]byte
-	Err      error
+// Resolved is the result of resolving a replica list: the five replicas (R is never lowered, QG62),
+// the snapshot they were checked against, and the number of replicas that can vote now.
+type Resolved struct {
+	Replicas []SignedReplica
+	Snapshot Snapshot
+	Usable   int
 }
 
-// ResolveReplicas checks a replica list against the chain's commitment (QG53). The providers must
-// recompute the commitment the queue was registered with, and there must be exactly one entry per
-// provider: a list that fails these is refused whole. Each entry's certificate must name its node
-// key and chain and verify under the provider's present key at the finalized head (QG27). An entry
-// that fails is reported as stale and left out; the list is refused only when fewer than W entries
-// still check out.
-func ResolveReplicas(ctx context.Context, genesis [32]byte, commitment [32]byte, entries []ReplicaEntry,
-	keys KeyReader, now time.Time, w int) ([]SignedReplica, []StaleEntry, error) {
-	accounts := make([][32]byte, 0, len(entries))
-	for _, e := range entries {
-		accounts = append(accounts, e.Provider)
-	}
-	_, presentKeys, err := keys.KeysAtFinalized(ctx, accounts)
-	if err != nil {
-		return nil, nil, fmt.Errorf("finalized keys not readable: %w", err)
+// ResolveReplicas checks a replica list against the queue's registry record (QG61). The providers
+// must recompute the replica set commitment, the queue commitment must recompute from the owner,
+// the queue id, the policy and that replica set, and it must equal the record the chain keeps at
+// the same finalized head the keys are read at. The record must be registered and not retired.
+// The list must have exactly one entry per provider.
+//
+// An entry whose certificate fails under its provider's present key is kept as an unavailable
+// replica, with its reason. A send goes on while at least W replicas are usable; fewer is refused
+// and names every unusable entry.
+func ResolveReplicas(ctx context.Context, genesis [32]byte, queueID []byte, policy tenantclient.QueuePolicy,
+	entries []ReplicaEntry, reader SnapshotReader, now time.Time, w int) (Resolved, error) {
+	if err := policy.Validate(); err != nil {
+		return Resolved{}, err
 	}
 	providers := make([][32]byte, 0, len(entries))
 	for _, e := range entries {
 		providers = append(providers, e.Provider)
 	}
-	got, err := tenantclient.ReplicaSetCommitment(providers)
+	replicaSet, err := tenantclient.ReplicaSetCommitment(providers)
 	if err != nil {
-		return nil, nil, err
-	}
-	if got != commitment {
-		return nil, nil, errors.New("the replica list does not recompute the on-chain commitment (QG53)")
+		return Resolved{}, err
 	}
 	if len(entries) != SignedReplicas {
-		return nil, nil, fmt.Errorf("the replica list has %d entries, the profile needs %d", len(entries), SignedReplicas)
+		return Resolved{}, fmt.Errorf("the replica list has %d entries, the profile needs %d", len(entries), SignedReplicas)
 	}
+	policyHash, err := tenantclient.PolicyHash(policy)
+	if err != nil {
+		return Resolved{}, err
+	}
+	commitment := tenantclient.QueueCommitment(queueID, policy.Owner, replicaSet, policyHash)
+
+	accounts := append([][32]byte(nil), providers...)
+	snap, err := reader.Read(ctx, accounts, policy.Owner, tenantclient.QueueIDHash(policy.Owner, queueID))
+	if err != nil {
+		return Resolved{}, fmt.Errorf("finalized read not available: %w", err)
+	}
+	switch {
+	case !snap.Record.Found:
+		return Resolved{}, errors.New("the queue is not registered on the finalized chain (QG61)")
+	case snap.Record.Retired:
+		return Resolved{}, errors.New("the queue is retired on the finalized chain (QG61)")
+	case snap.Record.Commitment != commitment:
+		return Resolved{}, errors.New("the replica list, policy or queue does not recompute the chain's commitment (QG61)")
+	}
+
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Provider[:], entries[j].Provider[:]) < 0 })
-	var out []SignedReplica
-	var stale []StaleEntry
+	out := make([]SignedReplica, 0, len(entries))
+	usable := 0
 	for _, e := range entries {
-		if err := checkEntry(genesis, e, presentKeys, now); err != nil {
-			stale = append(stale, StaleEntry{Provider: e.Provider, Err: err})
-			continue
+		r := SignedReplica{Name: fmt.Sprintf("%x", e.Provider[:]), Key: e.Key, Provider: e.Provider, Cert: e.Cert}
+		if err := checkEntry(genesis, e, snap.Keys, now); err != nil {
+			r.Unavailable = fmt.Errorf("provider %x: %w", e.Provider[:4], err)
+		} else {
+			usable++
 		}
-		out = append(out, SignedReplica{Name: fmt.Sprintf("p%x", e.Provider[:4]), Key: e.Key, Provider: e.Provider, Cert: e.Cert})
+		out = append(out, r)
 	}
-	if len(out) < w {
-		return nil, stale, fmt.Errorf("only %d of %d entries check out, need %d: stale entries %v", len(out), len(entries), w, staleNames(stale))
+	res := Resolved{Replicas: out, Snapshot: snap, Usable: usable}
+	if usable < w {
+		return res, fmt.Errorf("only %d of %d replicas can vote, need %d: %v", usable, len(entries), w, unavailableNames(out))
 	}
-	return out, stale, nil
+	return res, nil
 }
 
 func checkEntry(genesis [32]byte, e ReplicaEntry, present map[[32]byte][32]byte, now time.Time) error {
@@ -86,10 +106,12 @@ func checkEntry(genesis [32]byte, e ReplicaEntry, present map[[32]byte][32]byte,
 	return queuereplica.Verify(e.Cert, genesis, e.Provider, key, now)
 }
 
-func staleNames(s []StaleEntry) []string {
-	out := make([]string, 0, len(s))
-	for _, e := range s {
-		out = append(out, fmt.Sprintf("provider %x: %v", e.Provider[:4], e.Err))
+func unavailableNames(rs []SignedReplica) []string {
+	var out []string
+	for _, r := range rs {
+		if r.Unavailable != nil {
+			out = append(out, r.Unavailable.Error())
+		}
 	}
 	return out
 }

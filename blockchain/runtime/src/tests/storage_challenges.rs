@@ -72,6 +72,15 @@ fn day(node: &interface::AccountId, round: u64) -> DayRecord {
     pallet_storage::Days::<Runtime>::get(node, day_of(round)).unwrap_or_default()
 }
 
+/// The repository owner's amounts (ADR-080, 2026-12-24). A change here is a
+/// decision of theirs.
+#[test]
+fn the_owners_amounts_are_the_runtimes() {
+    assert_eq!(CommitmentDeposit::get(), 10);
+    assert_eq!(CommitmentSpanDeposit::get(), 3);
+    assert_eq!(StorageRetentionDays::get(), 90);
+}
+
 #[test]
 fn a_storage_day_is_as_long_as_it_says() {
     assert_eq!(DAY_ROUNDS * ValidatorRoundLength::get(), 28_800);
@@ -90,6 +99,11 @@ fn a_failed_challenge_window_costs_the_day_and_not_the_bond() {
         chain(&accounts).execute_with(|| {
             validators.iter().for_each(register);
             register_provider(&node);
+            assert_ok!(ProviderRegistry::bond_stake(
+                signed(&node),
+                MinProviderStake::get()
+            ));
+            let held = Balances::reserved_balance(&node);
             commit(&tenant, &node);
             assert_eq!(
                 Balances::balance_on_hold(
@@ -136,6 +150,13 @@ fn a_failed_challenge_window_costs_the_day_and_not_the_bond() {
                     breach,
                     Err(pallet_provider_slashing::Error::<Runtime>::RoundNotEligible.into())
                 );
+                // The node's stake is untouched.
+                assert_eq!(
+                    pallet_provider_registry::ProviderBonds::<Runtime>::get(&node)
+                        .map(|bond| bond.stake),
+                    Some(MinProviderStake::get())
+                );
+                assert_eq!(Balances::reserved_balance(&node), held);
             } else {
                 assert_ok!(breach);
             }

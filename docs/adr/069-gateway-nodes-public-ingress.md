@@ -672,8 +672,10 @@ P, the container id and address, C, the genesis, the provider account, the host_
 gateway account, its transport key and the block it was read at, the declaration's digest and expiry, and the lease's end.
 The Agent removes a line as soon as any of these changes.
 
-The socket between the Agent and the relay is the new border. Its directory is mode 0700, the socket is owned by the
-Agent, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with bounded messages.
+The socket between the Agent and the relay is the new border. The relay runs as a user of its own, neither root nor the
+Agent's. The socket's directory is owned by the Agent with the relay's group and is mode 0710, the socket is owned by the
+Agent with that group and is mode 0660, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with
+bounded messages.
 
 A relay that is taken over can do only this: ask for an endpoint proof of a (lease, P) that the Agent's table holds
 (never of text it chooses), and open connections only to the addresses and ports of the table. A firewall rule for the

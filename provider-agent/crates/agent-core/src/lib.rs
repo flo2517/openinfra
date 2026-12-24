@@ -599,7 +599,8 @@ impl ControlPlaneSettings {
 }
 
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
-/// mode. `off` is today's behaviour and the default; `verify` is Phase A's
+/// mode. `off` is the default: no offer and no new workload (ADR-044 Amendment
+/// 8), while storage, the join and the one-shot commands work; `verify` is Phase A's
 /// verified-push mode (slice 2 wires it into the deploy path); `pull` is
 /// Phase B (ADR-044 §4, issue #228): verify's checks and confirmations PLUS
 /// the finalized-chain watch loop and the fail-closed abandon path

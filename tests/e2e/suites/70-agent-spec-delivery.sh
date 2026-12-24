@@ -119,7 +119,7 @@ ensure_shared_binaries
 # when run alone -- exactly how #281's fresh-stack re-run runs it.
 ensure_chainverify_tool
 
-chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 
 # --- prerequisite 1: the delivery runtime is deployed -----------------------
 # tenantctl encodes schedule_workload WITH the delivery argument (ADR-045
@@ -177,12 +177,12 @@ fi
 # --- the chain spec (suite 60's pattern: the dev stack's own chain) ----------
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id (see the helper's message)"
 chain_spec_path="$test_dir/chain-spec-dev.json"
-export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
   || fail "chain spec export for openinfra-dev failed (needs the running node image + the dev sudo key from make dev-up)"
 log "chain spec exported (openinfra-dev, boot peer $peer_id)"
 
 # --- the mailbox: the suite's delivery channel (ADR-045 §4) ------------------
-mailbox_port=28081
+mailbox_port=$((28081 + ${OPENINFRA_PORT_OFFSET:-0}))
 mailbox_log="$test_dir/mailbox.log"
 ( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
   >"$mailbox_log" 2>&1 &
@@ -203,7 +203,7 @@ log "mailbox listening on 127.0.0.1:${mailbox_port}"
 
 # --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
 agent_dir="$(mktemp -d)"
-agent_port=50130
+agent_port=$((50130 + ${OPENINFRA_PORT_OFFSET:-0}))
 # Placement zone (suite 60's approach): the chain picks any Active candidate
 # with capacity, and stopped Compose providers stay on chain. Without a zone the
 # tenant's lease can land on another provider, and this pull Agent only discovers
@@ -266,7 +266,7 @@ log "the Agent's encryption key is published (set_encryption_key, ADR-045 §3)"
 agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
   || fail "could not derive the pull agent's chain account (agent-cli account in $agent_dir)"
 [[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "the pull agent's chain account is not 64-hex: '$agent_chain_account'"
-wait_until 180 5 "the pull agent's on-chain resource offer (the Control Plane's resourcemarket reconciler announces it on its 30s tick -- without it the agent is not a scheduling candidate and row 1 reverts NoEligibleProvider)" \
+wait_until_reporting 180 5 "the pull agent's on-chain resource offer (the Control Plane's resourcemarket reconciler announces it on its 30s tick -- without it the agent is not a scheduling candidate and row 1 reverts NoEligibleProvider)" --fatal 3 -- \
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
   || fail "the pull agent's on-chain resource offer never landed within 180s (account $agent_chain_account) -- check the Control Plane's resourcemarket reconciler (docker compose logs control-plane); row 1's submission would revert NoEligibleProvider without it"
 log "the pull agent's on-chain resource offer is present (the candidate fact row 1's submission needs)"
@@ -275,6 +275,12 @@ log "the pull agent's on-chain resource offer is present (the candidate fact row
 deployed_from_spec() {
   grep "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" | grep -qF "$1"
 }
+
+# The alpine digest is used by rows 2 and E3, in both runs, so it is taken here,
+# before either row branch. Taken only inside the rotation run, it was unbound
+# for row 2 of a normal run (set -u), which failed the suite at line 875.
+docker pull -q docker.io/library/alpine:3.20 >/dev/null
+alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
 
 if [[ -n "$rotate_key" ]]; then
   # The offer is two calls (the second declares the zone): wait for both.
@@ -366,10 +372,6 @@ PY
   before_container() { [[ "$(docker ps --filter "name=openinfra-${before_workload}" --format '{{.ID}}' | wc -l)" == "1" ]]; }
   before_container || fail "rotation: no running container for lease $before_lease"
   echo "row E1  spec sealed to the replaced encryption key: PASS (lease $before_lease, opened after the rotation, container running)"
-
-  # Row E3 uses the alpine image too, so its digest is taken before the row.
-  docker pull -q docker.io/library/alpine:3.20 >/dev/null
-  alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
 
   # Row E3 (ADR-045 test 9, erasure): once the replaced seed is erased, a spec
   # sealed to it is refused, and a spec sealed to the new key still opens. The

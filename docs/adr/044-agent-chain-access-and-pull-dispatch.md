@@ -24,6 +24,9 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
+**Amendment 8 (Accepted, 2026-12-24)** says what `chain_mode: off` does: no offer and no new workload (see
+"Amendment 8" below).
+
 **Amendment 7 (Accepted, 2026-12-24)** adds `remove_offer` to the Agent's write set, signed only while the operator
 has paused the Agent (see "Amendment 7" below).
 
@@ -678,3 +681,39 @@ A provider that dies without warning withdraws nothing. Its offer stays, and the
 - An Agent that starts paused withdraws its offer once, never announces it, and offers again once resumed.
 - A paused Agent reports nothing free and unchanged totals.
 - The call index matches the pallet source.
+
+## Amendment 8 — `chain_mode: off` takes no new work (Accepted, 2026-12-24)
+
+Accepted by the coordinator under the repository owner's delegation for technical decisions (2026-12-21).
+
+Since ADR-045 Amendment 2 only the provider's own Agent activates its lease. An Agent in `off` never does, so a
+workload placed on it could not reach `RUNNING`: it failed with `LEASE_NOT_ACTIVE` after minutes of tries. Yet such an
+Agent still published an offer at its join and accepted deployments. `off` is also what a config without a `chain`
+section means, so an upgraded install could be in it without its operator choosing it.
+
+### The rule
+
+1. **No offer.** In `off` neither the join nor `agent-cli resume` publishes one, and the heartbeat reports nothing
+   free, with unchanged totals, as during a pause (Amendment 7 rule 5).
+2. **A left offer goes.** An Agent that starts in `off` withdraws the offer that an earlier join or mode left, with the
+   `remove_offer` call of Amendment 7. This is the one thing the daemon uses the chain for in `off`: it reads its own
+   offer in finalized state, signs at most that call, and drops the connection. It tries again until the chain
+   answers. With no `chain_spec_path` it cannot, and logs what to set.
+3. **No new workload.** A deployment is refused with `chain_mode_off`, and the refusal says what to change:
+   `chain.chain_mode: pull` and `chain.chain_spec_path`, then a restart.
+4. **What runs goes on.** `off` stays the documented rollback of §8. Workloads that run when the mode changes keep
+   running until their lease ends or they are stopped. The Agent answers a repeated deployment of one of them as before.
+   Once the Agent has seen one stop, it does not start it again.
+5. **The rest stays.** Joining, storage and the one-shot commands (`register`, `bond`, `activate`, `account`, `pause`)
+   work in `off`. The Agent does not refuse to start.
+6. **Back to `verify` or `pull`.** The Agent's own loop publishes the offer once the provider is `Active`.
+
+This replaces "today's behaviour" as the meaning of `off` in §8, and required test 9 with the tests below.
+
+### Tests required (additions)
+
+- In `off` a new deployment is refused by name before the executor, and a workload that already runs is answered.
+- An Agent that starts in `off` withdraws a standing offer once the chain answers, submits nothing else, and submits
+  nothing when there is no offer.
+- An Agent in `off` reports nothing free and unchanged totals.
+- `make dev-up` moves its Agent from `off` to `pull`, and the offer is then published.

@@ -31,7 +31,7 @@ var runtimeNames = sync.OnceValue(func() map[string]palletNames {
 
 // RuntimeNamesSpec is the runtime spec_version the embedded names were
 // generated for. A call index means a different call on another version.
-const RuntimeNamesSpec = 43
+const RuntimeNamesSpec = 44
 
 // CallNameAt is "Pallet.call" for a call's two index bytes on a chain at spec
 // version spec. On any other version it returns the bare indices and says why,

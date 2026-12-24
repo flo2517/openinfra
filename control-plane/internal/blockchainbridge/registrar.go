@@ -521,9 +521,10 @@ const (
 	// 40 -> 41: storage for ended governance proposals (ADR-049 Amendment 7). No call changes.
 	// spec_version 41 -> 42, transaction_version 26 -> 27: submit_proof is removed (ADR-047 Amendment 6).
 	// The bridge never signed it.
-	// spec_version 42 -> 43, transaction_version 27 -> 28: storage commitments and the validators' service
+	// spec_version 42 -> 43: a validator's suspension follows its account (ADR-018 Amendment 1). No call changes.
+	// spec_version 43 -> 44, transaction_version 27 -> 28: storage commitments and the validators' service
 	// addresses (ADR-080). The bridge signs none of their calls.
-	supportedSpecVersion        = 43
+	supportedSpecVersion        = 44
 	supportedTransactionVersion = 28
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

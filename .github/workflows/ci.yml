@@ -138,7 +138,17 @@ jobs:
           #     directory boundary (specversion_drift_test.go), so a runtime
           #     version bump with no Go change must still re-run this job.
           #   - tests/e2e/tools/chainverify/**: tested by a step below.
-          if grep -qE "^(control-plane|protocol|tests/e2e/tools/chainverify)/" "${CHANGED_FILE}" ||
+          #   - Makefile and deployments/**: the Go tests read the dev stack's
+          #     Makefile, Compose file and funding scripts directly (the
+          #     fundersigner tests). #1303 changed only the Makefile, and this
+          #     job then skipped every step and reported green, so main broke.
+          #   - blockchain/pallets/scheduling/src/** and
+          #     provider-agent/crates/agent-chain/** and agent-core/testdata/**:
+          #     the Go tests read these sources and fixtures across the
+          #     directory boundary (onchainscheduling_test, roundseed_test and
+          #     the cross-language vector tests).
+          if grep -qE "^(control-plane|protocol|tests/e2e/tools/chainverify|deployments|blockchain/pallets/scheduling/src|provider-agent/crates/agent-chain|provider-agent/crates/agent-core/testdata)/" "${CHANGED_FILE}" ||
+             grep -qxF "Makefile" "${CHANGED_FILE}" ||
              grep -qxF "blockchain/runtime/src/lib.rs" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
@@ -291,7 +301,7 @@ jobs:
           #     red on main (issue #291's review, 2026-12-09).
           # tests/e2e and deployments: provider-agent's pinned-image test reads those
           # files (every digest-pinned reference in them must be accepted).
-          if grep -qE "^(provider-agent|protocol|blockchain/runtime|tests/e2e|deployments)/" "${CHANGED_FILE}"; then
+          if grep -qE "^(provider-agent|protocol|blockchain/runtime|tests/e2e|deployments|control-plane/internal/(callerauth|challengeframe|gateway|networkvalidator|storagerecord|tenantcall)/testdata|docs/adr/vectors|sdk/vectors)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -412,6 +422,33 @@ jobs:
           OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
             docker_integration_notices_a_container_that_stops_by_itself -- --nocapture | tee exits.log
           grep -q '^noticed after ' exits.log
+          # The address the ingress relay gets for a lease, reached from the host.
+          OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
+            docker_integration_finds_a_leases_container -- --nocapture | tee found.log
+          grep -q '^reached: ' found.log
+      - name: Set up Go, for the ingress relay
+        if: steps.guard.outputs.run == 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: control-plane/go.sum
+      - name: A request through the ingress relay to a container (ADR-069 Amendment 5)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        run: |
+          set -euo pipefail
+          # The relay runs as a user of its own, so it has to be able to reach the binary.
+          relay="$(mktemp -d)"
+          chmod 755 "$relay"
+          (cd ../control-plane && go build -o "$relay/ingressrelay" ./cmd/ingressrelay)
+          docker pull -q nginxinc/nginx-unprivileged:1.27-alpine
+          # Built as this user, run as root (the test hands the socket folder to the relay's user).
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            OPENINFRA_TEST_INGRESSRELAY="$relay/ingressrelay" OPENINFRA_TEST_RELAY_UID=65534 \
+            OPENINFRA_TEST_HTTP_IMAGE=nginxinc/nginx-unprivileged:1.27-alpine \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_the_relay_serves -- --nocapture | tee served.log
+          grep -q '^served: ' served.log
       - name: Test the snapshot pause against the Docker daemon (ADR-057)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -721,7 +758,7 @@ jobs:
           # parity vectors (ADR-038 §7, issue #50) are read by this
           # workspace's pallet-scheduling tests too, so a vectors-only
           # change must run this job as well as the control-plane one.
-          if grep -qE "^(blockchain|sdk/metadata|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
+          if grep -qE "^(blockchain|sdk/metadata|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata|sdk/vectors)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0

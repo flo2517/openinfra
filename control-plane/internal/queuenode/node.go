@@ -253,6 +253,9 @@ func New(cfg Config) (*Node, error) {
 		if cfg.Now != nil {
 			now = cfg.Now()
 		}
+		if !now.Before(time.Unix(int64(cfg.Certificate.NotAfter), 0)) {
+			return nil, errors.New("queuenode: the replica certificate has expired; renew it before the node starts")
+		}
 		if left := time.Unix(int64(cfg.Certificate.NotAfter), 0).Sub(now); left < 48*time.Hour {
 			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
 		}
@@ -523,6 +526,10 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry) {
 	if n.cfg.Signer == nil || n.cfg.Certificate == nil {
 		// Without the certificate the node does not know which provider it signs for (QG47).
+		return
+	}
+	if uint64(n.cfg.Now().Unix()) >= n.cfg.Certificate.NotAfter {
+		// The certificate has ended while the node runs: it stops voting (the start check refuses an expired one).
 		return
 	}
 	hash, err := queueentry.EntryHash(e)

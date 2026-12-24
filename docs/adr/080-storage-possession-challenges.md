@@ -315,10 +315,15 @@ The tenant's `repair`, which reads every copy in full, stays the only way to fin
 | Commitment deposit | 10 per node, held from the tenant and returned with the record | `CommitmentDeposit` |
 | Span deposit | 3 per change of size, returned after 90 days. At 1 unit it was under the fee of about 2 that pruning costs | `CommitmentSpanDeposit` |
 | Penalty on the bond | None at first (§6) | the exclusion of §6 |
-| Time to claim a day | 90 days. After that the node loses the pay and the money returns to the tenant | `StorageRetentionDays`; ADR-081 builds the claim |
+| Time to claim a day | 90 days. After that the node loses the pay and the money returns to the tenant | the chain keeps a day's record 90 days (`StorageRetentionDays`); ADR-081 builds the claim and the refund |
 | Validators before anything is paid | At least 5, run by 5 different people | a condition for turning payment on; the chain cannot tell who runs a validator |
 
 A tenant has 16 held per node when its commitment starts: 10, and 3 for each of the two spans paid ahead.
+
+**What the chain enforces today:** the two deposits and the exclusion from slashing. Payment is not built, so
+nothing enforces the claim or the validator condition yet. Anyone who bonds can register a validator, and
+one person can register five: a round counts for a day with at least 4 ratings, whoever they come from.
+ADR-081 has to say what stops payment when the validators are not five different people.
 
 ## Open points
 

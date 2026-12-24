@@ -63,6 +63,10 @@
 //! be disputed, or is under dispute, its stake cannot be withdrawn
 //! ([`ValidatorHolds`]).
 //!
+//! **A suspension follows the account** (ADR-018 Amendment 1). A suspended
+//! validator may leave with its bond; if it registers again it is still
+//! suspended, until governance reinstates it ([`CarriedSuspensions`]).
+//!
 //! **Reputation follows the highest-numbered closed round** of a (provider,
 //! dimension), tracked in [`LatestClosedRound`]: closing or settling an
 //! older round never overwrites a newer round's score.
@@ -479,6 +483,14 @@ pub mod pallet {
         ValidatorRecord<BalanceOf<T>, BlockNumberFor<T>>,
         OptionQuery,
     >;
+
+    /// Accounts whose suspension has to outlast their [`Validators`] record
+    /// (ADR-018 Amendment 1): each asked to exit while suspended, or was
+    /// suspended while exiting. [`Pallet::register_validator`] turns the entry
+    /// back into the `Suspended` status, and [`Pallet::reinstate`] ends it.
+    #[pallet::storage]
+    pub type CarriedSuspensions<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
 
     /// Enumerable set of currently-`Active` validators, kept in step with
     /// [`Validators`] on every status transition. `Validators` is a
@@ -1002,7 +1014,9 @@ pub mod pallet {
         /// Register the caller as a Network Validator, reserving `stake`
         /// from its free balance. Fails below `MinStake` or if already
         /// registered -- re-registration after exit requires
-        /// `withdraw_unbonded` to have cleared the previous record first.
+        /// `withdraw_unbonded` to have cleared the previous record first. An
+        /// account that left while suspended registers as `Suspended`, until
+        /// [`Pallet::reinstate`].
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::register_validator())]
         pub fn register_validator(origin: OriginFor<T>, stake: BalanceOf<T>) -> DispatchResult {
@@ -1028,28 +1042,39 @@ pub mod pallet {
                 !T::ProviderBondInspector::has_open_bond(&who),
                 Error::<T>::CallerIsBondedProvider
             );
-            Self::join_active_set(&who)?;
+            let suspended = CarriedSuspensions::<T>::take(&who).is_some();
+            if !suspended {
+                Self::join_active_set(&who)?;
+            }
             T::Currency::reserve(&who, stake).map_err(|_| Error::<T>::InsufficientFreeBalance)?;
             let now = frame_system::Pallet::<T>::block_number();
             Validators::<T>::insert(
                 &who,
                 ValidatorRecord {
-                    status: ValidatorStatus::Active,
+                    status: if suspended {
+                        ValidatorStatus::Suspended
+                    } else {
+                        ValidatorStatus::Active
+                    },
                     stake,
                     registered_at: now,
                 },
             );
             Self::deposit_event(Event::ValidatorRegistered {
-                validator: who,
+                validator: who.clone(),
                 stake,
             });
+            if suspended {
+                Self::deposit_event(Event::ValidatorSuspended { validator: who });
+            }
             Ok(())
         }
 
         /// Begin unbonding. The stake stays reserved (and the validator
         /// stays ineligible for new committee assignments -- enforced by
         /// callers checking `is_active`, which is false while `Exiting`)
-        /// until `UnbondingPeriod` has elapsed.
+        /// until `UnbondingPeriod` has elapsed. A suspended validator may
+        /// leave too; its suspension stays with the account.
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::request_exit().saturating_add(T::Departure::weight()))]
         pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
@@ -1063,6 +1088,9 @@ pub mod pallet {
                         !matches!(record.status, ValidatorStatus::Exiting { .. }),
                         Error::<T>::AlreadyExiting
                     );
+                    if matches!(record.status, ValidatorStatus::Suspended) {
+                        CarriedSuspensions::<T>::insert(&who, ());
+                    }
                     let now = frame_system::Pallet::<T>::block_number();
                     let available_at = now
                         .checked_add(&T::UnbondingPeriod::get())
@@ -1117,18 +1145,24 @@ pub mod pallet {
         }
 
         /// Force-suspend a validator (dispute resolution / detected
-        /// misbehavior). `SuspensionOrigin`-gated; not self-service.
+        /// misbehavior). `SuspensionOrigin`-gated; not self-service. One that
+        /// is already exiting still leaves, and is suspended if it registers
+        /// again.
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::suspend())]
         pub fn suspend(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
             Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
                 let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
-                ensure!(
-                    matches!(record.status, ValidatorStatus::Active),
-                    Error::<T>::NotActive
-                );
-                record.status = ValidatorStatus::Suspended;
+                match record.status {
+                    ValidatorStatus::Active => record.status = ValidatorStatus::Suspended,
+                    ValidatorStatus::Exiting { .. }
+                        if !CarriedSuspensions::<T>::contains_key(&validator) =>
+                    {
+                        CarriedSuspensions::<T>::insert(&validator, ())
+                    }
+                    _ => return Err(Error::<T>::NotActive.into()),
+                }
                 Ok(())
             })?;
             Self::leave_active_set(&validator);
@@ -1136,22 +1170,24 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Reinstate a previously suspended validator.
-        /// `SuspensionOrigin`-gated.
+        /// Reinstate a previously suspended validator, or end the suspension of
+        /// one that is exiting or has left. `SuspensionOrigin`-gated.
         #[pallet::call_index(4)]
         #[pallet::weight(T::WeightInfo::reinstate())]
         pub fn reinstate(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
-            Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
-                let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
-                ensure!(
-                    matches!(record.status, ValidatorStatus::Suspended),
-                    Error::<T>::NotSuspended
-                );
-                record.status = ValidatorStatus::Active;
-                Ok(())
-            })?;
-            Self::join_active_set(&validator)?;
+            if CarriedSuspensions::<T>::take(&validator).is_none() {
+                Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
+                    let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
+                    ensure!(
+                        matches!(record.status, ValidatorStatus::Suspended),
+                        Error::<T>::NotSuspended
+                    );
+                    record.status = ValidatorStatus::Active;
+                    Ok(())
+                })?;
+                Self::join_active_set(&validator)?;
+            }
             Self::deposit_event(Event::ValidatorReinstated { validator });
             Ok(())
         }
@@ -1411,8 +1447,11 @@ pub mod pallet {
             ensure!(now <= deadline, Error::<T>::DisputeWindowClosed);
             // Rounds closed before committees were stored are recomputed. A
             // suspended validator is stopped: its old seat gives it nothing.
-            let suspended = Validators::<T>::get(&who)
-                .is_some_and(|record| matches!(record.status, ValidatorStatus::Suspended));
+            let suspended = Validators::<T>::get(&who).is_some_and(|record| match record.status {
+                ValidatorStatus::Active => false,
+                ValidatorStatus::Suspended => true,
+                ValidatorStatus::Exiting { .. } => CarriedSuspensions::<T>::contains_key(&who),
+            });
             ensure!(!suspended, Error::<T>::NotEntitledToDispute);
             let entitled = who == provider
                 || match RoundCommittee::<T>::get((&provider, round, dimension)) {
@@ -1915,6 +1954,10 @@ pub mod pallet {
                     record.stake.is_zero() && matches!(record.status, ValidatorStatus::Active);
                 if force_suspended {
                     record.status = ValidatorStatus::Suspended;
+                } else if record.stake.is_zero()
+                    && matches!(record.status, ValidatorStatus::Exiting { .. })
+                {
+                    CarriedSuspensions::<T>::insert(validator, ());
                 }
                 Validators::<T>::insert(validator, record);
                 if force_suspended {

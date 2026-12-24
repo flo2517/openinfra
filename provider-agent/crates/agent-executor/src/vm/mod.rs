@@ -630,6 +630,16 @@ impl VmExecutor {
     }
 
     pub async fn stop(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        self.stop_vm(workload_id, false).await
+    }
+
+    /// `stop` for a lease whose term is over: a VM that runs is marked first
+    /// (ADR-039 Amendment 7).
+    pub async fn stop_at_term(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        self.stop_vm(workload_id, true).await
+    }
+
+    async fn stop_vm(&self, workload_id: &str, at_term: bool) -> Result<(), ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         let mut record = match self.state.workload(workload_id) {
             Ok(record) => record,
@@ -654,6 +664,15 @@ impl VmExecutor {
             self.state.store_workload(&record)?;
             return Ok(());
         };
+        // Only a VM seen running now stopped because the term ended.
+        if at_term
+            && record.phase == WorkloadPhase::Running
+            && matches!(self.engine.inspect(&handle).await, Ok(seen) if seen.running)
+        {
+            if let Err(error) = self.state.mark_term_end(&record) {
+                warn!(%workload_id, %error, "the end of the term is not marked: this stop gets no signed entry");
+            }
+        }
         // A failed VM too: its disk goes with the stop.
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
@@ -1134,7 +1153,7 @@ impl VmExecutor {
             let ended = if foreign {
                 self.remove_kept(&record.workload_id).await
             } else {
-                self.stop(&record.workload_id).await
+                self.stop_at_term(&record.workload_id).await
             };
             match ended {
                 Ok(()) => {
@@ -1299,6 +1318,10 @@ impl Executor for VmExecutor {
 
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()> {
         self.stop(workload_id).await.map_err(Into::into)
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.stop_at_term(workload_id).await.map_err(Into::into)
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<bool> {
@@ -2667,6 +2690,11 @@ mod tests {
         let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
         request.lease_end = 1_700_000_000;
         vm_executor.deploy(request.clone()).await.expect("deploy");
+        let state = &vm_executor.state;
+        state.enable_term_end_marks();
+        let mut record = state.workload(&request.workload_id).expect("record");
+        record.lease_id = "7".to_string();
+        state.store_workload(&record).expect("store");
 
         let stopped = vm_executor
             .enforce_lease_expiry(UNIX_EPOCH + std::time::Duration::from_secs(1_700_001_000))
@@ -2674,6 +2702,11 @@ mod tests {
             .expect("enforce lease expiry");
 
         assert_eq!(stopped, vec![request.workload_id.clone()]);
+        // It ran until its term ended (ADR-039 Amendment 7).
+        assert_eq!(
+            state.term_ends().expect("marks"),
+            vec![(request.workload_id.clone(), 7)]
+        );
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
     }
 

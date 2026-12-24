@@ -3,6 +3,7 @@ pub mod container_stats;
 pub mod function_target;
 pub mod gpu_assignment;
 pub mod isolation;
+mod lease_containers;
 pub mod observation_logs;
 mod rate_limit;
 pub mod secret_store;
@@ -31,6 +32,7 @@ use bollard::network::{CreateNetworkOptions, ListNetworksOptions};
 use bollard::Docker;
 use futures_util::StreamExt;
 use gpu_assignment::{GpuAssignmentError, GpuAssignments};
+pub use lease_containers::LeaseContainers;
 pub use rate_limit::{CommandRunner, RateLimiter, SystemCommandRunner};
 pub use secret_store::{SecretStore, SECRETS_MOUNT_PATH};
 pub use security_group::SecurityGroupEnforcer;
@@ -227,6 +229,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn disk_space(&self) -> Option<DiskSpace> {
         None
     }
+    /// IL35: the folder of Docker's data root, the disk its unpacked layers go to. None when this
+    /// engine cannot say.
+    async fn docker_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -252,6 +259,12 @@ pub trait ContainerEngine: Send + Sync {
         futures_util::stream::pending().boxed()
     }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Removes a container believed never to have started, without forcing: Docker refuses while it
+    /// runs, so a start still under way keeps its container (#1307, UC1). The default forces, as `remove`
+    /// does; the Docker engine overrides it.
+    async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.remove(container_id).await
+    }
     /// Removes a container and leaves its volumes on the host.
     async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
@@ -555,25 +568,45 @@ impl PullProgress {
     }
 }
 
-/// CP16: the Agent's stall and time-limit texts name the workload and say the place is given up, so the Control
-/// Plane counts them as given up. The engine's own texts name the image; this one names the deployment.
-fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
-    if let ExecutorError::Engine(text) = &error {
-        if let Some(named) = stall_named(workload_id, text) {
-            return ExecutorError::Engine(named);
-        }
-    }
-    error
+/// #1298: a record killed between the create and the start of its container. It is an ordinary workload's (not a
+/// VM's, and not a database's: DP62), in a phase that comes before the start, and it names a container.
+fn unstarted_restartable(record: &WorkloadRecord) -> bool {
+    matches!(
+        record.phase,
+        WorkloadPhase::Starting | WorkloadPhase::Provisioning
+    ) && record.container_id.is_some()
+        && record.vm_handle.is_none()
+        && !agent_core::local_state::is_database_record_id(&record.workload_id)
 }
 
-fn stall_named(workload_id: &str, text: &str) -> Option<String> {
-    if let Some(rest) = text.strip_prefix("no progress for ") {
-        let silence = rest.split(' ').next()?;
-        return Some(stalled_pull_message(workload_id, silence));
+/// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
+/// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
+fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
+    match error {
+        ExecutorError::PullStalled { silence, .. } => {
+            ExecutorError::Engine(stalled_pull_message(workload_id, &silence))
+        }
+        ExecutorError::PullTimedOut { limit, .. } => {
+            ExecutorError::Engine(timed_out_pull_message(workload_id, &limit))
+        }
+        other => other,
     }
-    let rest = text.strip_prefix("timed out after ")?;
-    let limit = rest.split(' ').next()?;
-    Some(timed_out_pull_message(workload_id, limit))
+}
+
+/// CP29: only two ends cannot get better on this provider, so only they are final: an image too large for it
+/// (CP28 (c), InvalidRequest, never smaller) and a pull too long for its lease to start. Every other end is one
+/// counted try of ten: a slow, too-long or abandoned pull, or a stall, can come from other tenants or a passing fault.
+fn final_end(state: &PullCancel, error: &ExecutorError) -> bool {
+    matches!(state, PullCancel::StartLimit) || matches!(error, ExecutorError::InvalidRequest(_))
+}
+
+/// What a refused pull tells the Control Plane. Only a final end sets gave_up, through GaveUpRefusal.
+fn pull_refusal(state: &PullCancel, error: ExecutorError) -> anyhow::Error {
+    if final_end(state, &error) {
+        agent_api::GaveUpRefusal(error.to_string()).into()
+    } else {
+        error.into()
+    }
 }
 
 fn stalled_pull_message(workload_id: &str, silence: &str) -> String {
@@ -629,9 +662,10 @@ where
     );
     match tokio::time::timeout(IMAGE_PULL_TIMEOUT_NO_DISK, pull).await {
         Ok(result) => result,
-        Err(_) => Err(ExecutorError::Engine(format!(
-            "timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"
-        ))),
+        Err(_) => Err(ExecutorError::PullTimedOut {
+            limit: format!("{IMAGE_PULL_TIMEOUT_NO_DISK:?}"),
+            text: format!("timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"),
+        }),
     }
 }
 
@@ -1152,10 +1186,13 @@ impl BollardEngine {
                             last_status = %progress.last_status,
                             "image pull made no progress; failing it"
                         );
-                        return Err(ExecutorError::Engine(format!(
-                            "no progress for {silence:?} pulling image {image} (last status: {})",
-                            progress.last_status
-                        )));
+                        return Err(ExecutorError::PullStalled {
+                            silence: format!("{silence:?}"),
+                            text: format!(
+                                "no progress for {silence:?} pulling image {image} (last status: {})",
+                                progress.last_status
+                            ),
+                        });
                     }
                     Ok(None) => return Ok(()),
                     Ok(Some(event)) => {
@@ -1900,6 +1937,58 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
     }
 }
 
+impl BollardEngine {
+    /// IL44: asks Docker about this container's own mount at `probe`, and the volume behind it.
+    async fn probe_is_docker_volume_now(&self, probe: &std::path::Path, docker_root: &str) -> bool {
+        let Some(probe) = probe.to_str() else {
+            return false;
+        };
+        let id = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|id| id.trim().to_string());
+        let Some(id) = id else {
+            return false;
+        };
+        let Ok(inspect) = self.docker.inspect_container(&id, None).await else {
+            return false;
+        };
+        // IL46: the answer must be this container, not another one that the name happens to match.
+        if !container_id_matches(&id, inspect.id.as_deref().unwrap_or("")) {
+            return false;
+        }
+        let mounts: Vec<ProbeMount> = inspect
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| ProbeMount {
+                destination: m.destination.unwrap_or_default(),
+                is_volume: matches!(m.typ, Some(bollard::service::MountPointTypeEnum::VOLUME)),
+                name: m.name,
+            })
+            .collect();
+        let name = mounts
+            .iter()
+            .find(|m| trim_path(&m.destination) == trim_path(probe))
+            .and_then(|m| m.name.clone());
+        let volume = match name {
+            Some(name) => self
+                .docker
+                .inspect_volume(&name)
+                .await
+                .ok()
+                .map(|v| ProbeVolume {
+                    driver: v.driver,
+                    options: v.options.len(),
+                    mountpoint: v.mountpoint,
+                }),
+            None => None,
+        };
+        probe_is_docker_volume(probe, docker_root, &mounts, volume.as_ref())
+    }
+}
+
 #[async_trait]
 impl ContainerEngine for BollardEngine {
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
@@ -1907,30 +1996,73 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn disk_space(&self) -> Option<DiskSpace> {
-        let cached = self.disk_root.lock().expect("disk root lock").clone();
-        let root = match cached {
-            Some(root) => root,
-            None => {
-                let root = self
-                    .docker
-                    .info()
-                    .await
-                    .ok()
-                    .and_then(|info| info.docker_root_dir)
-                    .map(std::path::PathBuf::from);
-                let Some(root) = root else {
-                    DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
-                    return None;
-                };
-                *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
-                root
-            }
-        };
+        let root = self.docker_root().await?;
         let space = disk_space_at(&root);
         if space.is_none() {
             DISK_UNREADABLE_WARNING.call_once(|| warn!(root = %root.display(), "this Agent cannot read the free space of Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
         }
         space
+    }
+
+    async fn docker_root(&self) -> Option<std::path::PathBuf> {
+        let cached = self.disk_root.lock().expect("disk root lock").clone();
+        if let Some(root) = cached {
+            return Some(root);
+        }
+        let docker_says = self
+            .docker
+            .info()
+            .await
+            .ok()
+            .and_then(|info| info.docker_root_dir)
+            .map(std::path::PathBuf::from);
+        // IL43: an operator may point the Agent at a probe folder on Docker's disk (an empty named
+        // volume is enough) instead of mounting Docker's data root. The probe must sit on the same
+        // disk as Docker's root: when Docker's root can be read here, the two are compared and a
+        // mismatch refuses the probe.
+        let root = match std::env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE")
+            .map(std::path::PathBuf::from)
+        {
+            Some(probe) => {
+                match (
+                    device_of(&probe),
+                    docker_says.as_deref().and_then(device_of),
+                ) {
+                    (Some(probe_dev), Some(docker_dev)) if probe_dev != docker_dev => {
+                        warn!(probe = %probe.display(), "OPENINFRA_AGENT_DOCKER_DISK_PROBE is on another disk than Docker's root: image layers cannot check Docker's disk from it");
+                        return None;
+                    }
+                    (Some(_), None) => {
+                        // IL44: Docker's root cannot be read here, so Docker is asked instead.
+                        let verified = match docker_says.as_deref().and_then(|p| p.to_str()) {
+                            Some(root) => self.probe_is_docker_volume_now(&probe, root).await,
+                            None => false,
+                        };
+                        // IL46: not confirmed means the disk is unknown, nothing is cached, and the next
+                        // call asks Docker again.
+                        if !verified {
+                            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, and Docker does not confirm the probe folder as a local volume under it: the disk is unknown until it does"));
+                        }
+                        confirmed_probe_root(verified, &probe)?;
+                    }
+                    (None, _) => {
+                        warn!(probe = %probe.display(), "OPENINFRA_AGENT_DOCKER_DISK_PROBE cannot be read");
+                        return None;
+                    }
+                    _ => {}
+                }
+                probe
+            }
+            None => {
+                let Some(root) = docker_says else {
+                    DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
+                    return None;
+                };
+                root
+            }
+        };
+        *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
+        Some(root)
     }
 
     fn pull_bytes(&self, image: &str) -> Option<u64> {
@@ -2343,6 +2475,21 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
+    async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.docker
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: false,
+                    // As `remove`: its anonymous volumes go with it; named ones stay.
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(container_error)
+    }
+
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let label = format!("{WORKLOAD_ID_LABEL}={workload_id}");
         // One that stays does not keep the others.
@@ -2719,6 +2866,12 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// CP16: an image pull made no progress for `silence`. Named for its deployment; one counted try of ten.
+    #[error("{text}")]
+    PullStalled { silence: String, text: String },
+    /// CP16: an image pull ran past its time limit. Named for its deployment; one counted try of ten.
+    #[error("{text}")]
+    PullTimedOut { limit: String, text: String },
     /// The engine has no container or VM for this handle.
     #[error("no such container or VM: {0}")]
     NotFound(String),
@@ -2752,6 +2905,20 @@ pub struct ImageLayerRecords {
     /// ADR-077 LS3/LS8: the finalized-lease liveness answer the function fetch and the sweep
     /// read. `None` when the Agent has no chain source.
     pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
+}
+
+/// An ordinary pull's hold on Docker's disk, given back when the pull ends (IL34).
+struct DockerRoomHold {
+    records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    bytes: u64,
+}
+
+impl Drop for DockerRoomHold {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.records.write() {
+            guard.release_ordinary_docker(self.bytes);
+        }
+    }
 }
 
 /// Told when a workload's container runs and when the workload ends. Both calls run on the
@@ -2833,6 +3000,81 @@ pub struct DiskSpace {
 }
 
 /// The space of the disk that holds `path`, from statvfs; None when it cannot be read.
+/// IL44: one mount of this Agent's own container, as Docker reports it.
+#[derive(Debug, Clone)]
+pub struct ProbeMount {
+    pub destination: String,
+    pub is_volume: bool,
+    pub name: Option<String>,
+}
+
+/// IL44: one volume, as Docker reports it.
+#[derive(Debug, Clone)]
+pub struct ProbeVolume {
+    pub driver: String,
+    pub options: usize,
+    pub mountpoint: String,
+}
+
+/// IL46: a probe is used as the disk's root only when Docker confirmed it; otherwise the disk is unknown.
+pub fn confirmed_probe_root(verified: bool, probe: &std::path::Path) -> Option<std::path::PathBuf> {
+    verified.then(|| probe.to_path_buf())
+}
+
+/// IL46: the name read for this container is its own id: at least 12 hex digits, the start of the
+/// full id that Docker answered with.
+pub fn container_id_matches(name: &str, full_id: &str) -> bool {
+    name.len() >= 12
+        && name.bytes().all(|b| b.is_ascii_hexdigit())
+        && !full_id.is_empty()
+        && full_id
+            .to_ascii_lowercase()
+            .starts_with(&name.to_ascii_lowercase())
+}
+
+fn trim_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// IL44: Docker's word on the probe. Accepted only when this container mounts a named volume at the
+/// probe path, that volume is a local volume with no driver options, and its mount point is under
+/// the root folder Docker reports. Anything else, or no answer from Docker, is refused.
+pub fn probe_is_docker_volume(
+    probe: &str,
+    docker_root: &str,
+    mounts: &[ProbeMount],
+    volume: Option<&ProbeVolume>,
+) -> bool {
+    let probe = trim_path(probe);
+    let root = trim_path(docker_root);
+    if root == "/" {
+        return false;
+    }
+    let Some(mount) = mounts.iter().find(|m| trim_path(&m.destination) == probe) else {
+        return false;
+    };
+    if !mount.is_volume || mount.name.is_none() {
+        return false;
+    }
+    let Some(volume) = volume else {
+        return false;
+    };
+    volume.driver == "local"
+        && volume.options == 0
+        && volume.mountpoint.starts_with(&format!("{root}/"))
+}
+
+/// IL43: the device a path sits on, or None when it cannot be read.
+fn device_of(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
 fn disk_space_at(path: &std::path::Path) -> Option<DiskSpace> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -2857,7 +3099,7 @@ const DISK_FLOOR_HARD_MIN: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The free space a disk of `total` bytes keeps: the provider's OPENINFRA_AGENT_DISK_FLOOR when set (bytes, never
 /// under DISK_FLOOR_HARD_MIN), otherwise the default of `disk_floor`.
-fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
+pub fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
     match setting {
         Some(bytes) => bytes.max(DISK_FLOOR_HARD_MIN),
         None => disk_floor(total),
@@ -2865,7 +3107,7 @@ fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
 }
 
 /// A positive number of bytes from OPENINFRA_AGENT_DISK_FLOOR; anything else keeps the default.
-fn disk_floor_setting() -> Option<u64> {
+pub fn disk_floor_setting() -> Option<u64> {
     std::env::var("OPENINFRA_AGENT_DISK_FLOOR")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -2937,6 +3179,8 @@ enum PullCancel {
     Abandoned,
     /// CP2b: moved under MIN_PULL_RATE while others waited, after RATE_FLOOR_AGE.
     Slow,
+    /// START_LIMIT_PULL: the pull ran longer than a lease may wait to start.
+    StartLimit,
     /// CP13: someone waited and the pull ran CONTENDED_PULL_LIMIT. Busy, not counted.
     Contended,
     /// CP14: the Docker disk is under its floor. Busy, not counted.
@@ -3337,6 +3581,55 @@ impl DockerExecutor {
         })
     }
 
+    /// The stop of a workload, then the release of its network and layers. `at_term`: because its
+    /// lease's term is over.
+    async fn stop_and_release(&self, workload_id: &str, at_term: bool) -> Result<()> {
+        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
+        self.cancel_pull(workload_id);
+        let _guard = self.operation_lock.lock().await;
+        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
+        self.cancel_pull(workload_id);
+        if at_term {
+            self.mark_term_end(workload_id).await;
+        }
+        let result = self.stop_locked(workload_id).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
+        }
+        result
+    }
+
+    /// ADR-039 Amendment 7: marks a workload stopped at its term's end, only when Docker says its
+    /// container runs now. One that crashed or was stopped before did not stop because the term
+    /// ended, and in doubt nothing is marked. A managed database's own record is never marked.
+    async fn mark_term_end(&self, workload_id: &str) {
+        let Ok(record) = self.state.workload(workload_id) else {
+            return;
+        };
+        if record.phase != WorkloadPhase::Running
+            || agent_core::local_state::is_database_record_id(workload_id)
+        {
+            return;
+        }
+        let Some(container_id) = record.container_id.as_deref() else {
+            return;
+        };
+        if !matches!(self.engine.inspect(container_id).await, Ok(seen) if seen.running) {
+            return;
+        }
+        if let Err(error) = self.state.mark_term_end(&record) {
+            warn!(%workload_id, %error, "the end of the term is not marked: this stop gets no signed entry");
+        }
+    }
+
     /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
     async fn stop_locked(&self, workload_id: &str) -> Result<()> {
         // ADR-028 §4: Stop is idempotent for a workload_id already
@@ -3508,6 +3801,26 @@ impl DockerExecutor {
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
         self
+    }
+
+    /// IL35, IL42: tells the layer room where Docker unpacks, and that disk's floor, so its room is
+    /// checked on that disk. Returns false when Docker does not say or its disk cannot be read: the
+    /// Agent then refuses to start with the layers on, rather than check the wrong disk.
+    pub async fn publish_docker_root(&self) -> bool {
+        let Some(layers) = self.image_layers.as_ref() else {
+            return true;
+        };
+        let Some(root) = self.engine.docker_root().await else {
+            return false;
+        };
+        let Ok((_, total)) = agent_core::layer_fetch::filesystem_space(&root) else {
+            return false;
+        };
+        let floor = disk_floor_for(self.disk_floor_setting, total);
+        if let Ok(mut guard) = layers.records.write() {
+            guard.set_docker_root(root, floor);
+        }
+        true
     }
 
     /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
@@ -3877,6 +4190,18 @@ impl DockerExecutor {
         }
     }
 
+    /// #1298: whether a record's container never started, so that the Agent was killed between its create and its
+    /// start. Only an ordinary container record qualifies (see `unstarted_restartable`). Docker not answering is no.
+    async fn killed_before_start(&self, record: &WorkloadRecord) -> bool {
+        if !unstarted_restartable(record) {
+            return false;
+        }
+        let Some(container_id) = record.container_id.as_deref() else {
+            return false;
+        };
+        matches!(self.engine.never_started(container_id).await, Ok(true))
+    }
+
     /// A container that failed to start, or to stay up, while its lease runs.
     /// One that never started is empty and goes, with its own volumes. Any
     /// other is left stopped and kept with them: a retry starts it again, and a
@@ -3890,7 +4215,7 @@ impl DockerExecutor {
             Ok(true) => {
                 // Not `discard_container`: that also drops what an earlier
                 // container of this workload left.
-                match self.engine.remove(&container_id).await {
+                match self.engine.remove_unless_running(&container_id).await {
                     Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
                     Err(error) => {
                         warn!(%container_id, %error, "failed to remove a container that never started");
@@ -4351,15 +4676,21 @@ impl DockerExecutor {
         ))
     }
 
-    async fn recover(&self) -> Result<(), ExecutorError> {
-        // DP56: the containers of managed databases. Their records are left to the database's start loop.
-        let database_containers: std::collections::HashSet<String> = self
+    /// DP63: the containers that a managed database's record names. Their tenant records and their exits
+    /// belong to the database's start loop, not to the tenant's pass.
+    fn database_container_ids(&self) -> Result<std::collections::HashSet<String>, LocalStateError> {
+        Ok(self
             .state
             .workloads()?
             .into_iter()
             .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
             .filter_map(|r| r.container_id)
-            .collect();
+            .collect())
+    }
+
+    async fn recover(&self) -> Result<(), ExecutorError> {
+        // DP56: the containers of managed databases. Their records are left to the database's start loop.
+        let database_containers = self.database_container_ids()?;
         for mut record in self.state.workloads()? {
             // A stopped workload's container is already gone: there is
             // nothing to inspect, and it must not come back as Lost.
@@ -4369,6 +4700,53 @@ impl DockerExecutor {
             // A stop that has not finished stays a stop: the lease pass
             // completes it (ADR-079).
             if record.phase == WorkloadPhase::Stopping {
+                continue;
+            }
+            // DP61: a tenant record whose container is a managed database's gets its security groups back on an
+            // Agent restart, as the database's start does (DP61b: the Agent may have stopped between its start
+            // and its groups, so Starting counts too). A container that is down or cannot be read is left to the
+            // database's start loop (DP61a). A failure stops the container and leaves the record Starting, so the
+            // start loop starts it again with its groups (DP61c); Failed only when the container still runs.
+            if !agent_core::local_state::is_database_record_id(&record.workload_id)
+                && matches!(
+                    record.phase,
+                    WorkloadPhase::Running | WorkloadPhase::Starting
+                )
+                && record.security_group_rules.is_some()
+                && record
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|c| database_containers.contains(c))
+            {
+                let container_id = record.container_id.clone().unwrap_or_default();
+                match self.engine.inspect(&container_id).await {
+                    Ok(observation) if observation.running => {}
+                    _ => continue,
+                }
+                record.security_groups_applied = false;
+                match self
+                    .apply_security_groups_or_fail(&mut record, &container_id)
+                    .await
+                {
+                    Ok(()) => {
+                        self.apply_rate_limit_if_needed(&mut record, &container_id)
+                            .await;
+                        record.phase = WorkloadPhase::Running;
+                    }
+                    Err(error) => {
+                        let still_running = matches!(
+                            self.engine.inspect(&container_id).await,
+                            Ok(observation) if observation.running
+                        );
+                        warn!(workload_id = %record.workload_id, %error, still_running, "a managed database's groups are not back after a restart");
+                        record.phase = if still_running {
+                            WorkloadPhase::Failed
+                        } else {
+                            WorkloadPhase::Starting
+                        };
+                    }
+                }
+                self.save_workload(&record)?;
                 continue;
             }
             // DP56: a managed database that is down is started again by its start loop, which starts only
@@ -4407,6 +4785,16 @@ impl DockerExecutor {
                             record.phase = WorkloadPhase::Running;
                         }
                     } else {
+                        // #1298: killed between the create and the start of its container. Nothing ran, so the
+                        // empty container is removed, with its volumes kept, and the deployment is tried again.
+                        if self.killed_before_start(&record).await {
+                            self.abandon_failed_start(&mut record).await;
+                            // The container is gone, so its secrets are not needed again: erased as on
+                            // every other failure before a run (UC2). The retry sends them again.
+                            if record.container_id.is_none() {
+                                self.erase_secrets(&record.workload_id);
+                            }
+                        }
                         record.phase = WorkloadPhase::Failed;
                     }
                 }
@@ -4564,10 +4952,15 @@ impl DockerExecutor {
     /// Returns the workloads marked.
     async fn note_exits(&self, container_id: Option<&str>) -> Result<Vec<String>> {
         let mut marked = Vec::new();
+        let database_containers = self.database_container_ids()?;
         for seen in self.state.workloads()? {
             let Some(container) = watched_container(&seen) else {
                 continue;
             };
+            // DP63: a managed database's container is its start loop's to restart.
+            if database_containers.contains(container) {
+                continue;
+            }
             if container_id.is_some_and(|only| only != container)
                 || self.phase_without_container(container).await.is_none()
             {
@@ -4584,6 +4977,9 @@ impl DockerExecutor {
             let Some(container) = watched_container(&record) else {
                 continue;
             };
+            if database_containers.contains(container) {
+                continue;
+            }
             let Some(phase) = self.phase_without_container(container).await else {
                 continue;
             };
@@ -4606,10 +5002,15 @@ impl DockerExecutor {
     /// that are no longer lost.
     async fn recheck_lost(&self) -> Result<Vec<String>> {
         let mut found = Vec::new();
+        let database_containers = self.database_container_ids()?;
         for seen in self.state.workloads()? {
             let Some(container) = lost_container(&seen) else {
                 continue;
             };
+            // DP63: a managed database's container is its start loop's to restart.
+            if database_containers.contains(container) {
+                continue;
+            }
             if self.engine.inspect(container).await.is_err() {
                 continue;
             }
@@ -4733,7 +5134,12 @@ impl DockerExecutor {
             let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            match Executor::stop(self, &record.workload_id).await {
+            let ended = if foreign {
+                Executor::stop(self, &record.workload_id).await
+            } else {
+                self.stop_at_term(&record.workload_id).await
+            };
+            match ended {
                 Ok(()) => {
                     if foreign {
                         warn!(
@@ -5354,11 +5760,10 @@ impl DockerExecutor {
             return Ok(false);
         };
         // DP62: a container that a database record names is a database's, whichever record asks for it.
-        let database_container = self.state.workloads()?.iter().any(|other| {
-            agent_core::local_state::is_database_record_id(&other.workload_id)
-                && other.container_id.as_deref() == Some(container_id.as_str())
-        });
-        if database_container {
+        if self
+            .database_container_ids()?
+            .contains(container_id.as_str())
+        {
             return Ok(false);
         }
         match self.engine.inspect(&container_id).await {
@@ -5586,7 +5991,7 @@ impl DockerExecutor {
                 }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
-                return Err(error.into());
+                return Err(pull_refusal(&state.borrow(), error));
             }
         }
         let _guard = self.operation_lock.lock().await;
@@ -5619,7 +6024,10 @@ impl DockerExecutor {
         }
         let age = now.duration_since(started);
         if age >= START_LIMIT_PULL {
-            return Some((PullCancel::Slow, lease_start_limit_message(workload_id)));
+            return Some((
+                PullCancel::StartLimit,
+                lease_start_limit_message(workload_id),
+            ));
         }
         // CP7: while extracting, nothing downloads: no rate applies, and the samples start again after it.
         // CP2b: while others wait, the rate of the last RATE_WINDOW decides.
@@ -6106,18 +6514,50 @@ impl DockerExecutor {
         let started = tokio::time::Instant::now();
         let mut samples: Vec<(tokio::time::Instant, u64)> = Vec::new();
         // CP14: before the pull starts, the disk must keep its floor and room for this pull. A short disk is busy.
+        // IL34: the layers' holds on the disk count too, and this pull holds its own size while it
+        // runs, so a layer fetch and an ordinary pull cannot both count the same free room.
+        let layer_records = self
+            .image_layers
+            .as_ref()
+            .map(|layers| Arc::clone(&layers.records));
+        let mut room_hold: Option<DockerRoomHold> = None;
         if let Some(space) = self.engine.disk_space().await {
-            if space.free
-                < disk_floor_for(self.disk_floor_setting, space.total) + self.max_pull_bytes
-            {
+            let floor = disk_floor_for(self.disk_floor_setting, space.total);
+            let short = |held: u64| space.free < floor + self.max_pull_bytes + held;
+            let mut layer_held = 0u64;
+            let refused = match layer_records.as_ref() {
+                Some(records) => {
+                    let mut guard = records.write().expect("image layers records lock");
+                    // IL40: ordinary pulls check the layers' holds only; they hold their own size
+                    // against the layers' checks, not against each other.
+                    let held = guard
+                        .downloading_bytes()
+                        .saturating_add(guard.layer_docker_held());
+                    layer_held = held;
+                    if short(held) {
+                        true
+                    } else {
+                        guard.reserve_ordinary_docker(self.max_pull_bytes);
+                        room_hold = Some(DockerRoomHold {
+                            records: Arc::clone(records),
+                            bytes: self.max_pull_bytes,
+                        });
+                        false
+                    }
+                }
+                None => short(0),
+            };
+            if refused {
                 if !DISK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull; the provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
+                    warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, layer_held, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull and the image layers' holds; the holds are counted in layer_held (bytes). The provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
                 }
                 self.set_pull_state(workload_id, PullCancel::LowDisk);
                 self.pulls.lock().expect("pulls lock").remove(workload_id);
                 return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
             }
         }
+        // Given back when this pull ends, however it ends (the hold is dropped on every path below).
+        let _room_hold = room_hold;
         DISK_REFUSAL_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
@@ -6230,7 +6670,17 @@ impl DockerExecutor {
             .apply_security_groups_or_fail(&mut record, container_id)
             .await
         {
-            record.phase = WorkloadPhase::Failed;
+            // DP61c: the container was stopped, so nothing runs without its groups; the record stays Starting and
+            // the start loop tries again with its groups. Failed only when the container still runs.
+            let still_running = matches!(
+                self.engine.inspect(container_id).await,
+                Ok(observation) if observation.running
+            );
+            record.phase = if still_running {
+                WorkloadPhase::Failed
+            } else {
+                WorkloadPhase::Starting
+            };
             let _ = self.save_workload(&record);
             return Err(error.to_string());
         }
@@ -6280,10 +6730,13 @@ impl Executor for DockerExecutor {
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        matches!(
-            error.downcast_ref::<ExecutorError>(),
-            Some(ExecutorError::InvalidRequest(_))
-        )
+        // CP31: a final pull end (an image too large, a start limit) is GaveUpRefusal on the pull path, and it is
+        // refused for good on the mailbox path as well.
+        error.is::<agent_api::GaveUpRefusal>()
+            || matches!(
+                error.downcast_ref::<ExecutorError>(),
+                Some(ExecutorError::InvalidRequest(_))
+            )
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
@@ -6321,24 +6774,11 @@ impl Executor for DockerExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
-        self.cancel_pull(workload_id);
-        let _guard = self.operation_lock.lock().await;
-        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
-        self.cancel_pull(workload_id);
-        let result = self.stop_locked(workload_id).await;
-        // KC16: the network and the image layers are released only once the stop has finished. A
-        // failed stop may leave the container running, so its network and its layers stay until a
-        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
-        // container (the record still names it) is not finished either.
-        if result.is_ok() && self.stop_finished(workload_id) {
-            if let Some(account) = self.tenant_of_workload(workload_id) {
-                self.release_tenant_network(account).await;
-            }
-            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-            self.release_image_layers(workload_id).await;
-        }
-        result
+        self.stop_and_release(workload_id, false).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.stop_and_release(workload_id, true).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -6738,6 +7178,11 @@ impl Executor for RoutingExecutor {
         self.executor_for(runtime)?.stop(workload_id).await
     }
 
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?.stop_at_term(workload_id).await
+    }
+
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?
@@ -6923,6 +7368,9 @@ mod tests {
         volume_sizes: StdMutex<Vec<Option<i64>>>,
         // Set to make start() fail.
         fail_start: std::sync::atomic::AtomicBool,
+        // #1298: set to make start() wait forever, as a kill would, and the containers whose start was entered.
+        hang_starts: std::sync::atomic::AtomicBool,
+        entered_starts: StdMutex<Vec<String>>,
         // The containers whose current interface carries rules, and a ceiling.
         ruled: StdMutex<std::collections::HashSet<String>>,
         limited: StdMutex<std::collections::HashSet<String>>,
@@ -7138,6 +7586,13 @@ mod tests {
                 return Err(ExecutorError::Engine("start failed".to_string()));
             }
             self.exists(container_id)?;
+            if is_set(&self.hang_starts) {
+                self.entered_starts
+                    .lock()
+                    .expect("entered starts lock")
+                    .push(container_id.to_string());
+                std::future::pending::<()>().await;
+            }
             // A start gives the container a new interface: nothing is on it.
             self.ruled.lock().expect("ruled lock").remove(container_id);
             self.limited
@@ -7203,6 +7658,21 @@ mod tests {
                 .get(container_id)
                 .cloned()
                 .ok_or_else(|| ExecutorError::NotFound(container_id.to_string()))
+        }
+
+        async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+            let running = self
+                .observations
+                .lock()
+                .expect("observations lock")
+                .get(container_id)
+                .is_some_and(|observation| observation.running);
+            if running {
+                return Err(ExecutorError::Engine(
+                    "cannot remove a running container".to_string(),
+                ));
+            }
+            self.remove(container_id).await
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -7402,72 +7872,8 @@ mod tests {
         }
     }
 
-    /// Issue #283: opens the sled-backed `LocalState` at `path`, waiting
-    /// bounded on sled's *asynchronous* release of the database-file lock.
-    ///
-    /// sled's drop path never joins its global write threadpool: the last
-    /// `Arc<File>` -- and with it the exclusive `fs2` lock on the db file
-    /// -- can still be held by a queued `write_to_log` task for a sliver
-    /// after the final `Db` handle is dropped. A restart-shaped test that
-    /// drops one `LocalState` and immediately reopens the same directory
-    /// can therefore meet sled's non-blocking `try_lock_exclusive` still
-    /// holding `WouldBlock` under CI load -- the #283 flake class, observed
-    /// in CI (run 48224883320, job "Provider Agent / Rust") on the
-    /// byte-identical agent-core twin test
-    /// `local_state::tests::workload_mapping_survives_reopen_and_enforces_conflicts`
-    /// (`could not acquire lock on "/tmp/.tmp3aetrc/db": WouldBlock`); the
-    /// same drop-then-reopen shape exists in this crate's restart tests.
-    ///
-    /// The retry engages only for that exact contention error and is
-    /// bounded by a hard deadline, so no assertion is weakened: every
-    /// other storage error -- and a lock that is genuinely never released
-    /// -- still fails the test loudly. (sled's own `testing` feature makes
-    /// the same trade for the same reason: it blocks on `lock_exclusive`
-    /// instead of `try_lock_exclusive` "because during testing there are
-    /// many filesystem race condition[s] ... causing locks to be held for
-    /// long periods of time".) The brief `thread::sleep` only ever blocks
-    /// the current test thread while that contention window is open; these
-    /// tests drive `FakeEngine`s and have no runtime-timing sensitivity.
-    ///
-    /// This helper deliberately mirrors the canonical, regression-tested
-    /// twin in agent-core's `local_state.rs` test module: `cfg(test)` items
-    /// do not cross crate boundaries, and promoting test-only logic into
-    /// agent-core's production API was rejected (production opens
-    /// `LocalState` once per process and `flock` is per-fd, so a
-    /// same-process drop->reopen is the only shape that can hit the race).
-    /// agent-core's `open_local_state_waits_out_a_briefly_held_db_lock`
-    /// guards the shared mechanism; keep the two matchers byte-identical.
     pub(crate) fn open_local_state(path: &std::path::Path) -> Arc<LocalState> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match LocalState::open(path) {
-                Ok(state) => return Arc::new(state),
-                Err(err) if is_sled_db_lock_contention(&err) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock at {} still held after 10s: {err}",
-                        path.display()
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => panic!("open local state at {}: {err}", path.display()),
-            }
-        }
-    }
-
-    /// The contention signal sled surfaces through `LocalStateError`:
-    /// its failed `try_lock_exclusive` is an `io::Error` whose Display
-    /// reads `could not acquire lock on "<path>": ... WouldBlock ...`
-    /// (wrapped by sled as `IO error: ...`, then by `LocalStateError` as
-    /// `local state storage failed: ...`). agent-executor deliberately
-    /// does not depend on sled directly -- adding one would rewrite the
-    /// workspace Cargo.lock, which is out of #283's scope -- so the
-    /// signal is matched on the error text. Should sled ever reword it,
-    /// the retry simply never engages and the test behaves exactly as
-    /// before; it can never fail silently.
-    fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-        matches!(err, LocalStateError::Storage(_))
-            && err.to_string().contains("could not acquire lock")
+        Arc::new(LocalState::open(path).expect("open local state"))
     }
 
     fn executor(engine: Arc<FakeEngine>, path: &std::path::Path, max: usize) -> DockerExecutor {
@@ -8422,6 +8828,75 @@ mod tests {
         );
     }
 
+    /// IL40: an ordinary pull's hold does not make another ordinary pull wait. With 25 GiB free and a
+    /// 10 GiB floor, two 10 GiB pulls both start: the first holds its size, the second still fits.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_pull_does_not_wait_for_another_ordinary_pulls_hold() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let records = Arc::new(std::sync::RwLock::new(
+            agent_core::lease_layers::LeaseLayers::new(),
+        ));
+        let executor =
+            executor(engine.clone(), directory.path(), 8).with_image_layers(ImageLayerRecords {
+                records: Arc::clone(&records),
+                mirror: "127.0.0.1:5055".to_string(),
+                blob_dir: directory.path().join("blobs"),
+                disk_limit_bytes: 1 << 40,
+                liveness: None,
+            });
+        engine.set_disk(25 * GIB, 100 * GIB);
+        records.write().unwrap().reserve_ordinary_docker(8 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '3');
+        executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(2)))
+            .await
+            .expect("an ordinary pull starts while another ordinary pull holds its size");
+        assert!(engine.pulls_started.lock().unwrap().contains(&req.image));
+        records.write().unwrap().release_ordinary_docker(8 * GIB);
+        assert_eq!(records.read().unwrap().docker_held(), 0);
+    }
+
+    /// IL34: a layer fetch's hold on Docker's disk counts against an ordinary pull's room too. With
+    /// 25 GiB free the pull would start (floor 10 GiB, one pull 10 GiB), but 8 GiB held by a layer
+    /// fetch leaves it short: busy, and nothing is pulled.
+    #[tokio::test(start_paused = true)]
+    async fn a_layer_hold_on_docker_disk_makes_an_ordinary_pull_wait() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let records = Arc::new(std::sync::RwLock::new(
+            agent_core::lease_layers::LeaseLayers::new(),
+        ));
+        let executor =
+            executor(engine.clone(), directory.path(), 8).with_image_layers(ImageLayerRecords {
+                records: Arc::clone(&records),
+                mirror: "127.0.0.1:5055".to_string(),
+                blob_dir: directory.path().join("blobs"),
+                disk_limit_bytes: 1 << 40,
+                liveness: None,
+            });
+        engine.set_disk(25 * GIB, 100 * GIB);
+        records.write().unwrap().reserve_docker(8 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '2');
+        let error = executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("the pull waits for the layers' hold");
+        assert!(
+            error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "busy, not refused for good: {error:#}"
+        );
+        assert!(
+            !engine.pulls_started.lock().unwrap().contains(&req.image),
+            "no pull started while the layers hold the disk"
+        );
+        // Given back: the same pull starts (its own hold ends with it).
+        records.write().unwrap().release_docker(8 * GIB);
+        assert_eq!(records.read().unwrap().docker_held(), 0);
+    }
+
     /// CP14: a pull the Agent started with a short disk is refused busy, and nothing is pulled.
     #[tokio::test(start_paused = true)]
     async fn a_pull_is_not_started_when_the_docker_disk_is_under_its_floor() {
@@ -8781,29 +9256,130 @@ mod tests {
     /// is left as it is.
     #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
-        let stall = ExecutorError::Engine(
-            "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)"
-                .to_string(),
-        );
+        let stall = ExecutorError::PullStalled {
+            silence: "30s".to_string(),
+            text: "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)".to_string(),
+        };
         match named_give_up("w1", stall) {
-            ExecutorError::Engine(text) => {
-                assert_eq!(text, stalled_pull_message("w1", "30s"));
-                assert!(text.contains("given up"), "{text}");
-            }
-            other => panic!("a stall stays an engine error: {other:?}"),
+            ExecutorError::Engine(text) => assert_eq!(text, stalled_pull_message("w1", "30s")),
+            other => panic!("a stall is a counted end: {other:?}"),
         }
-        let limit = ExecutorError::Engine(
-            "timed out after 180s pulling image registry.example/app:1".to_string(),
-        );
+        let limit = ExecutorError::PullTimedOut {
+            limit: "180s".to_string(),
+            text: "timed out after 180s pulling image registry.example/app:1".to_string(),
+        };
         match named_give_up("w1", limit) {
             ExecutorError::Engine(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
-            other => panic!("a time limit stays an engine error: {other:?}"),
+            other => panic!("a time limit is a counted end: {other:?}"),
         }
         let other = ExecutorError::Engine("pulling image x: connection reset".to_string());
         match named_give_up("w1", other) {
             ExecutorError::Engine(text) => assert_eq!(text, "pulling image x: connection reset"),
             other => panic!("unchanged: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refused_pull_reaches_the_control_plane_as_final_only_when_its_end_is() {
+        // CP28 (c): an image too large is final on the Agent's answer, from its first try.
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; never smaller".to_string(),
+            ),
+        );
+        assert!(too_large.is::<agent_api::GaveUpRefusal>());
+        // A start limit is final too.
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long".to_string()),
+        );
+        assert!(start.is::<agent_api::GaveUpRefusal>());
+        // CP29: the others stay one counted try of ten: the answer is a plain refusal.
+        for (state, error) in [
+            (PullCancel::Slow, ExecutorError::Engine("slow".to_string())),
+            (
+                PullCancel::TooLong,
+                ExecutorError::Engine("too long".to_string()),
+            ),
+            (
+                PullCancel::Abandoned,
+                ExecutorError::Engine("abandoned".to_string()),
+            ),
+            (
+                PullCancel::Running,
+                ExecutorError::Engine(stalled_pull_message("w", "30s")),
+            ),
+        ] {
+            assert!(
+                !pull_refusal(&state, error).is::<agent_api::GaveUpRefusal>(),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_stays_refused_for_good_on_the_mailbox_path() {
+        // CP31: the pull path answers an image too large as GaveUpRefusal (CP28 (c)). The mailbox path asks the
+        // executor's refused_for_good for that same error, and it must still be refused for good there.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let docker = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; the image is too large for this Agent, and the same image is never smaller".to_string(),
+            ),
+        );
+        assert!(
+            docker.refused_for_good(&too_large),
+            "CP31: an image too large must be refused for good on the mailbox path"
+        );
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long to start".to_string()),
+        );
+        assert!(
+            docker.refused_for_good(&start),
+            "a start limit is final on the mailbox path too"
+        );
+        // The counted ends that stay one try of ten are not refused for good.
+        let slow = pull_refusal(&PullCancel::Slow, ExecutorError::Engine("slow".to_string()));
+        assert!(!docker.refused_for_good(&slow));
+    }
+
+    #[test]
+    fn only_a_size_refusal_or_a_start_limit_is_a_final_end() {
+        // CP29: every other counted end is one counted try of ten, as before. Others can cause it, or a passing fault.
+        assert!(!final_end(
+            &PullCancel::Slow,
+            &ExecutorError::Engine("slow".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::TooLong,
+            &ExecutorError::Engine("too long".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Abandoned,
+            &ExecutorError::Engine("abandoned".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("a stall".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("the place is given up".to_string())
+        ));
+        // CP28 (c): an image too large is final from the first try, and so is a pull too long for its lease to start.
+        assert!(final_end(
+            &PullCancel::Running,
+            &ExecutorError::InvalidRequest("too large".to_string())
+        ));
+        assert!(final_end(
+            &PullCancel::StartLimit,
+            &ExecutorError::Engine("too long to start".to_string())
+        ));
     }
 
     /// CP14 (4): the Docker measurements, run only on a real Docker in CI (.github/workflows/agent-pull-measure.yml).
@@ -8990,7 +9566,7 @@ mod tests {
         };
         let cut = bounded_pull(false, "image", slow()).await;
         match cut {
-            Err(ExecutorError::Engine(text)) => {
+            Err(ExecutorError::PullTimedOut { text, .. }) => {
                 assert!(text.contains("timed out after 180s"), "{text}")
             }
             other => panic!("a pull of 200 s is cut at 180 s without the disk: {other:?}"),
@@ -9664,6 +10240,8 @@ mod tests {
             ("agent-cli/src/main.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
+            // The name of the network a record says its container is on.
+            ("agent-executor/src/lease_containers.rs", 1),
             ("agent-executor/src/lib.rs", 4),
             ("agent-executor/src/tenant_network.rs", 1),
         ];
@@ -11208,6 +11786,230 @@ mod tests {
             .await
             .expect("delete");
         assert_eq!(engine.removed_volumes.lock().expect("removed").len(), 1);
+    }
+
+    /// #1298: an Agent killed between the create and the start of a container. The deploy is cancelled while its
+    /// start is pending, as a kill would cancel it, and the Agent is started again on the same state.
+    async fn killed_between_create_and_start(
+        engine: &Arc<FakeEngine>,
+        directory: &std::path::Path,
+        req: DeployRequest,
+        secret_store: Option<SecretStore>,
+    ) -> (String, String) {
+        let workload_id = req.workload_id.clone();
+        engine
+            .hang_starts
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut built = executor(engine.clone(), directory, 1);
+        if let Some(store) = secret_store {
+            built.secret_store = store;
+        }
+        let executor = Arc::new(built);
+        let deploy = tokio::spawn({
+            let executor = executor.clone();
+            async move { executor.deploy(req).await }
+        });
+        for _ in 0..5000 {
+            if !engine
+                .entered_starts
+                .lock()
+                .expect("entered starts lock")
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let container = engine.entered_starts.lock().expect("entered starts lock")[0].clone();
+        deploy.abort();
+        let _ = deploy.await;
+        engine
+            .hang_starts
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        (workload_id, container)
+    }
+
+    #[tokio::test]
+    async fn a_container_killed_before_its_start_is_removed_and_the_deployment_is_tried_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req.clone(), None).await;
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "a never-started container is not a failure"
+        );
+        assert_eq!(
+            record.container_id, None,
+            "the empty container is removed (#1298)"
+        );
+        assert!(engine.removed.lock().expect("removed").contains(&unstarted));
+
+        restarted
+            .deploy(req)
+            .await
+            .expect("the deployment is tried again");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        let started = engine.started.lock().expect("started").clone();
+        assert_eq!(
+            started.len(),
+            1,
+            "one container runs after the retry: {started:?}"
+        );
+        assert_ne!(started[0], unstarted);
+    }
+
+    /// #1307 UC1: a container whose start lands while the Agent removes it is kept. Docker refuses the removal
+    /// of a running container, so the record keeps its id and the retry does not start a second one.
+    #[tokio::test]
+    async fn a_container_whose_start_lands_during_its_removal_is_kept() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req, None).await;
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .get_mut(&unstarted)
+            .expect("the container")
+            .running = true;
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        let mut record = crate::routing_tests::record(&workload_id, WorkloadRuntime::Container);
+        record.phase = WorkloadPhase::Starting;
+        record.container_id = Some(unstarted.clone());
+        restarted.abandon_failed_start(&mut record).await;
+
+        assert_eq!(
+            record.container_id,
+            Some(unstarted.clone()),
+            "a running container is not removed"
+        );
+        assert!(!engine.removed.lock().expect("removed").contains(&unstarted));
+    }
+
+    /// #1307 UC2: the secrets of a container removed before its start are erased, as on every other failure
+    /// before a run. The retry sends them again.
+    #[tokio::test]
+    async fn a_container_removed_before_its_start_erases_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let workload_id = Uuid::new_v4();
+        let mut req = request(workload_id, Uuid::new_v4());
+        req.secrets = vec![secret("db-password", "CANARY-VALUE-456")];
+        let (_, unstarted) = killed_between_create_and_start(
+            &engine,
+            directory.path(),
+            req.clone(),
+            Some(SecretStore::allowing_disk(secrets_root.path())),
+        )
+        .await;
+        let secrets_dir = secrets_root.path().join(workload_id.to_string());
+        assert!(
+            secrets_dir.exists(),
+            "the secrets are on disk before recovery"
+        );
+
+        let mut restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        restarted.recover().await.expect("recover");
+
+        assert!(engine.removed.lock().expect("removed").contains(&unstarted));
+        assert!(
+            !secrets_dir.exists(),
+            "the removed container's secrets are erased (UC2)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_that_ran_and_stopped_while_the_agent_was_down_stays_failed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = req.workload_id.clone();
+        executor(engine.clone(), directory.path(), 1)
+            .deploy(req)
+            .await
+            .expect("deploy");
+        let container = engine.started.lock().expect("started").clone();
+        engine.observations.lock().expect("observations").insert(
+            container[0].clone(),
+            ContainerObservation {
+                running: false,
+                status: "exited".to_string(),
+            },
+        );
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.container_id.as_deref(), Some(container[0].as_str()));
+        assert_eq!(
+            engine.started.lock().expect("started").len(),
+            1,
+            "never started again"
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_container_whose_start_state_docker_does_not_answer_is_not_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req, None).await;
+        engine
+            .fail_never_started
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(
+            record.container_id.as_deref(),
+            Some(unstarted.as_str()),
+            "in doubt, kept"
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[test]
+    fn only_an_ordinary_unstarted_container_record_is_restarted_after_a_kill() {
+        let mut record = crate::routing_tests::record("w1", WorkloadRuntime::Container);
+        record.phase = WorkloadPhase::Starting;
+        record.container_id = Some("c1".to_string());
+        assert!(unstarted_restartable(&record));
+        record.phase = WorkloadPhase::Running;
+        assert!(!unstarted_restartable(&record));
+        record.phase = WorkloadPhase::Starting;
+        record.workload_id = format!("{}w1", agent_core::local_state::DATABASE_RECORD_PREFIX);
+        assert!(
+            !unstarted_restartable(&record),
+            "DP62: a database record is never this rule's"
+        );
+        record.workload_id = "w1".to_string();
+        record.vm_handle = Some("vm-1".to_string());
+        assert!(
+            !unstarted_restartable(&record),
+            "a VM record is never this rule's"
+        );
     }
 
     #[tokio::test]
@@ -13959,7 +14761,7 @@ mod tests {
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Running);
 
-        // A start whose groups fail: the record is Failed, and the step says so.
+        // DP61c: a start whose groups fail stops the container and leaves the record Starting: the start loop tries again.
         engine
             .security_group_failures
             .lock()
@@ -13970,7 +14772,260 @@ mod tests {
         executor.state.store_workload(&record).expect("store");
         assert!(executor.managed_started(&container_id).await.is_err());
         let record = executor.state.workload(&workload_id).expect("record");
-        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.phase, WorkloadPhase::Starting);
+    }
+
+    /// DP61: after an Agent restart, a running managed database gets its tenant record's security groups
+    /// back: the groups are applied again on recovery, not left to the start.
+    #[tokio::test]
+    async fn dp61_a_running_database_gets_its_groups_back_after_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let calls = || engine.security_group_calls.lock().expect("calls").len();
+        assert_eq!(calls(), 1);
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+
+        executor.recover().await.expect("recover");
+
+        assert_eq!(
+            calls(),
+            2,
+            "the running database's groups are applied again after the restart"
+        );
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(record.security_groups_applied);
+    }
+
+    /// DP61a: a managed database's tenant record that is Running while its container is down (a host reboot)
+    /// is left as it is for the database's start loop: not Failed, and nothing is stopped or applied.
+    #[tokio::test]
+    async fn dp61a_a_down_database_container_keeps_its_tenant_record_running() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, false);
+        let calls_before = engine.security_group_calls.lock().expect("calls").len();
+
+        executor.recover().await.expect("recover");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Running,
+            "a down database is left alone"
+        );
+        assert_eq!(
+            engine.security_group_calls.lock().expect("calls").len(),
+            calls_before,
+            "nothing is applied to a container that is down"
+        );
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
+    }
+
+    /// DP61b: an Agent killed between the database's start and its groups leaves the tenant record Starting
+    /// with its container running. The restart applies the groups and makes it Running.
+    #[tokio::test]
+    async fn dp61b_a_starting_database_container_gets_its_groups_on_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        let mut starting = ordinary.clone();
+        starting.phase = WorkloadPhase::Starting;
+        starting.security_groups_applied = false;
+        executor.state.store_workload(&starting).expect("store");
+        observe(&engine, &container_id, true);
+
+        executor.recover().await.expect("recover");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(record.security_groups_applied);
+    }
+
+    /// DP61c: one failed group application stops the database's container but leaves its tenant record
+    /// Starting, so the start loop starts it again with its groups. It is not Failed for good.
+    #[tokio::test]
+    async fn dp61c_one_passing_error_leaves_the_database_to_its_start_loop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, true);
+        engine
+            .security_group_failures
+            .lock()
+            .expect("lock")
+            .insert(container_id.clone(), "nft refused once".to_string());
+
+        executor.recover().await.expect("recover");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Starting,
+            "one failure must not end it for good"
+        );
+        assert!(!record.security_groups_applied);
+        assert!(
+            engine
+                .stopped
+                .lock()
+                .expect("stopped")
+                .contains(&container_id),
+            "the container without its groups is stopped"
+        );
+
+        // The start loop's next start, once the failure has passed, applies the groups and runs it.
+        engine.security_group_failures.lock().expect("lock").clear();
+        observe(&engine, &container_id, false);
+        executor
+            .managed_started(&container_id)
+            .await
+            .expect("the next start succeeds");
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+    }
+
+    /// DP63: a managed database's container that stops while the Agent runs is left to the database's start
+    /// loop; its tenant record is not ended for good.
+    #[tokio::test]
+    async fn dp63_a_database_container_that_stops_while_the_agent_runs_is_not_ended_for_good() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(Uuid::new_v4(), Uuid::new_v4(), None);
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, false);
+
+        executor.note_exits(None).await.expect("check");
+        executor.recheck_lost().await.expect("recheck");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Running,
+            "the tenant record is not Failed"
+        );
     }
 
     /// DP56: after an Agent restart, a managed database that is down is left to the database's start loop,
@@ -14286,6 +15341,83 @@ mod tests {
             1,
             "the container must actually have been stopped"
         );
+    }
+
+    /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
+    /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
+    #[tokio::test]
+    async fn only_a_running_workload_is_marked_at_the_end_of_its_term() {
+        for (case, marked) in [
+            ("runs", true),
+            ("crashed", false),
+            ("failed", false),
+            ("off", false),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            if case != "off" {
+                executor.state.enable_term_end_marks();
+            }
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            });
+            let workload_id = request.workload_id.clone();
+            executor.deploy(request).await.expect("deploy");
+            let mut record = executor.state.workload(&workload_id).expect("record");
+            record.lease_id = "7".to_string();
+            if case == "crashed" || case == "failed" {
+                engine.observations.lock().unwrap().insert(
+                    record.container_id.clone().expect("container"),
+                    ContainerObservation {
+                        running: false,
+                        status: "exited".to_string(),
+                    },
+                );
+            }
+            if case == "failed" {
+                record.phase = WorkloadPhase::Failed;
+            }
+            executor.state.store_workload(&record).expect("store");
+            let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            executor
+                .enforce_lease_expiry(at(1_700_000_100))
+                .await
+                .expect("before");
+            assert!(executor.state.term_ends().expect("marks").is_empty());
+            executor
+                .enforce_lease_expiry(at(1_700_000_500))
+                .await
+                .expect("after");
+            let expected = if marked {
+                vec![(workload_id, 7)]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                executor.state.term_ends().expect("marks"),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// A stop for another reason is not the end of the term.
+    #[tokio::test]
+    async fn an_ordinary_stop_leaves_no_term_end_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        executor.state.enable_term_end_marks();
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.lease_id = "7".to_string();
+        executor.state.store_workload(&record).expect("store");
+        Executor::stop(&executor, &workload_id).await.expect("stop");
+        assert!(executor.state.term_ends().expect("marks").is_empty());
     }
 
     const PASS: std::time::SystemTime = std::time::UNIX_EPOCH;
@@ -17379,6 +18511,210 @@ mod disk_floor_setting_tests {
         assert_eq!(
             disk_floor_for(Some(1024), 40 * 1024 * 1024 * 1024),
             DISK_FLOOR_HARD_MIN
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    const ROOT: &str = "/var/lib/docker";
+    const PROBE: &str = "/var/lib/openinfra-docker-probe";
+
+    fn volume_mount(destination: &str) -> ProbeMount {
+        ProbeMount {
+            destination: destination.to_string(),
+            is_volume: true,
+            name: Some("openinfra-docker-probe".to_string()),
+        }
+    }
+
+    fn local_volume() -> ProbeVolume {
+        ProbeVolume {
+            driver: "local".to_string(),
+            options: 0,
+            mountpoint: format!("{ROOT}/volumes/openinfra-docker-probe/_data"),
+        }
+    }
+
+    #[test]
+    fn the_probe_is_accepted_when_docker_says_it_is_a_local_volume_under_its_root() {
+        assert!(probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_probe_path_is_the_same_path() {
+        assert!(probe_is_docker_volume(
+            &format!("{PROBE}/"),
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_bind_mount_at_the_probe_path_is_refused() {
+        let bind = ProbeMount {
+            destination: PROBE.into(),
+            is_volume: false,
+            name: None,
+        };
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[bind],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_volume_with_driver_options_is_refused() {
+        let mut volume = local_volume();
+        volume.options = 1;
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn a_volume_of_another_driver_is_refused() {
+        let mut volume = local_volume();
+        volume.driver = "nfs".into();
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn a_volume_whose_mount_point_is_outside_docker_root_is_refused() {
+        let mut volume = local_volume();
+        volume.mountpoint = "/srv/elsewhere/_data".into();
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn a_root_that_is_a_prefix_of_another_folder_is_not_a_match() {
+        let mut volume = local_volume();
+        volume.mountpoint = "/var/lib/docker-other/_data".into();
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn another_path_in_this_container_is_refused() {
+        assert!(!probe_is_docker_volume(
+            "/var/lib/some-other-path",
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_silent_docker_is_refused() {
+        assert!(!probe_is_docker_volume(PROBE, ROOT, &[], None));
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            None
+        ));
+    }
+
+    #[test]
+    fn an_empty_or_root_docker_root_is_refused() {
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            "/",
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            "",
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+}
+
+#[cfg(test)]
+mod container_id_tests {
+    use super::container_id_matches;
+
+    const FULL: &str = "9f2c1a7b3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4";
+
+    #[test]
+    fn the_short_id_of_this_container_matches() {
+        assert!(container_id_matches("9f2c1a7b3d4e", FULL));
+    }
+
+    #[test]
+    fn the_full_id_matches() {
+        assert!(container_id_matches(FULL, FULL));
+    }
+
+    #[test]
+    fn another_containers_id_with_a_shared_prefix_is_not_this_container() {
+        assert!(!container_id_matches("9f2c1a7b3d4f", FULL));
+    }
+
+    #[test]
+    fn a_name_shorter_than_twelve_digits_is_refused() {
+        assert!(!container_id_matches("9f2c1a7b3d4", FULL));
+    }
+
+    #[test]
+    fn a_name_that_is_not_hex_is_refused() {
+        assert!(!container_id_matches("provider-agent", FULL));
+        assert!(!container_id_matches("9f2c1a7b3d4z", FULL));
+    }
+
+    #[test]
+    fn an_empty_answer_from_docker_is_refused() {
+        assert!(!container_id_matches("9f2c1a7b3d4e", ""));
+    }
+}
+
+#[cfg(test)]
+mod confirmed_probe_tests {
+    use super::confirmed_probe_root;
+    use std::path::Path;
+
+    #[test]
+    fn a_confirmed_probe_is_the_disk_root() {
+        assert_eq!(
+            confirmed_probe_root(true, Path::new("/var/lib/openinfra-docker-probe")),
+            Some(Path::new("/var/lib/openinfra-docker-probe").to_path_buf())
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_probe_leaves_the_disk_unknown() {
+        assert_eq!(
+            confirmed_probe_root(false, Path::new("/var/lib/openinfra-docker-probe")),
+            None
         );
     }
 }

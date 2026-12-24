@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use sled::transaction::{ConflictableTransactionError, TransactionError};
+use sled::Transactional;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use thiserror::Error;
 
@@ -35,6 +38,9 @@ const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+/// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
+/// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
+const TERM_END_TREE: &str = "term-ends-v1";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
@@ -694,6 +700,9 @@ pub struct LocalState {
     event_outbox: sled::Tree,
     event_refused: sled::Tree,
     pending_attestations: sled::Tree,
+    term_ends: sled::Tree,
+    /// Off unless something writes the entries the marks ask for.
+    marks_term_ends: AtomicBool,
     metering_totals: sled::Tree,
     closing: sled::Tree,
     retired: sled::Tree,
@@ -717,6 +726,7 @@ fn commitment_key(record: &WorkloadRecord) -> String {
 }
 
 impl LocalState {
+    /// Waits a short time for the directory's lock: see [`open_database`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
         // The store holds the Agent's TLS private key (ADR-027 §5).
         crate::keyfile::ensure_private_directory(path.as_ref()).map_err(|error| {
@@ -725,7 +735,7 @@ impl LocalState {
                 error: error.to_string(),
             }
         })?;
-        let database = sled::open(path)?;
+        let database = open_database(path.as_ref())?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
@@ -735,6 +745,7 @@ impl LocalState {
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let term_ends = database.open_tree(TERM_END_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
@@ -760,6 +771,8 @@ impl LocalState {
             event_outbox,
             event_refused,
             pending_attestations,
+            term_ends,
+            marks_term_ends: AtomicBool::new(false),
             metering_totals,
             closing,
             retired,
@@ -1276,6 +1289,75 @@ impl LocalState {
         self.pending_attestations.remove(id.to_be_bytes())?;
         self.database.flush()?;
         Ok(())
+    }
+
+    /// From here on, a workload stopped at the end of its term is marked.
+    pub fn enable_term_end_marks(&self) {
+        self.marks_term_ends.store(true, Ordering::Relaxed);
+    }
+
+    /// ADR-039 Amendment 7: this running workload is about to be stopped because
+    /// its term is over. Nothing is marked when no entry would be written, nor
+    /// for a lease number the chain does not use.
+    pub fn mark_term_end(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
+        let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+            return Ok(());
+        };
+        if !self.marks_term_ends.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.term_ends
+            .insert(record.workload_id.as_bytes(), &lease_id.to_be_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// The marked workloads, with their leases.
+    pub fn term_ends(&self) -> Result<Vec<(String, u64)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.term_ends.iter() {
+            let (key, value) = item?;
+            let lease_id: [u8; 8] = value
+                .as_ref()
+                .try_into()
+                .map_err(|_| LocalStateError::CorruptEventHead("term end mark".to_string()))?;
+            out.push((
+                String::from_utf8_lossy(&key).into_owned(),
+                u64::from_be_bytes(lease_id),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Drops a mark whose lease did not end by its term.
+    pub fn clear_term_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.term_ends.remove(workload_id.as_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Turns a mark into a pending attestation in one transaction, so a crash
+    /// leaves one or the other, never both. `None` when there is no mark.
+    pub fn queue_term_end(
+        &self,
+        workload_id: &str,
+        record: &[u8],
+    ) -> Result<Option<u64>, LocalStateError> {
+        let id = self.database.generate_id()?;
+        let queued = (&self.term_ends, &self.pending_attestations)
+            .transaction(|(marks, pending)| {
+                if marks.remove(workload_id.as_bytes())?.is_none() {
+                    return Ok(false);
+                }
+                pending.insert(&id.to_be_bytes(), record)?;
+                Ok::<_, ConflictableTransactionError<std::convert::Infallible>>(true)
+            })
+            .map_err(|error| match error {
+                TransactionError::Storage(error) => LocalStateError::Storage(error),
+                TransactionError::Abort(never) => match never {},
+            })?;
+        self.database.flush()?;
+        Ok(queued.then_some(id))
     }
 
     /// Every pending attestation, oldest first.
@@ -2444,56 +2526,51 @@ impl LocalState {
     }
 }
 
-/// Longest `LocalState::open_bounded` waits for sled's asynchronous release
-/// of the database-file lock before it returns the contention error (#283).
+/// Longest [`open_database`] waits for the database-file lock (#283).
 const LOCK_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Pause between retries while the database-file lock is still held.
 const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
-impl LocalState {
-    /// Opens the store like [`LocalState::open`], but waits a bounded time for
-    /// sled's asynchronous release of the database-file lock (#283).
-    ///
-    /// sled releases its exclusive lock on the db file only after a queued
-    /// write task finishes, so a drop-then-reopen in the same process can see
-    /// `WouldBlock` for a moment. Only that contention error is retried, and
-    /// only until [`LOCK_RELEASE_WAIT`]. Every other error, and a lock that is
-    /// never released, is returned at once. One handle per process remains
-    /// the real fix; this is the safety net for the paths that still reopen.
-    ///
-    /// The retry blocks the calling thread, so keep it off busy async paths.
-    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
-        let path = path.as_ref();
-        let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
-        loop {
-            match Self::open(path) {
-                Ok(state) => return Ok(state),
-                Err(err)
-                    if is_sled_db_lock_contention(&err) && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(LOCK_RETRY_PAUSE);
-                }
-                Err(err) => return Err(err),
+/// Opens a sled database. Every store of the Agent is opened here.
+///
+/// sled frees its exclusive lock on the db file only after a queued write task
+/// finishes, so a store that was just dropped can still look open for a moment
+/// (#283). Only that refusal is retried, and only until [`LOCK_RELEASE_WAIT`].
+///
+/// The retry blocks the calling thread, so keep it off busy async paths.
+pub(crate) fn open_database(path: &Path) -> Result<sled::Db, sled::Error> {
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
+    loop {
+        match sled::open(path) {
+            Err(err) if is_lock_refusal(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY_PAUSE);
             }
+            result => return result,
         }
     }
 }
 
-/// The contention signal sled surfaces through `LocalStateError`: its failed
-/// `try_lock_exclusive` reads `could not acquire lock on "<path>": ... WouldBlock`,
-/// wrapped as `local state storage failed: ...`. The inner `io::Error` has no
-/// discriminating kind, so the text is the only precise signal. If sled rewords
-/// it, the retry never engages and the open fails as before; it cannot fail silently.
-fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-    matches!(err, LocalStateError::Storage(_)) && err.to_string().contains("could not acquire lock")
+impl LocalState {
+    /// The same as [`LocalState::open`], which waits too.
+    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        Self::open(path)
+    }
+}
+
+/// sled's failed `try_lock_exclusive` reads `could not acquire lock on "<path>":
+/// ... WouldBlock`. The inner `io::Error` has no discriminating kind, so the text
+/// is the only precise signal. If sled rewords it, the retry never engages and the
+/// open fails as before; it cannot fail silently.
+fn is_lock_refusal(err: &sled::Error) -> bool {
+    err.to_string().contains("could not acquire lock")
 }
 
 /// Whether `err` means another process holds the state directory's lock. The
 /// running Agent holds it for its whole life, so a bond step that finds it held
 /// knows the Agent is there to record the marker on its next tick.
 pub fn is_lock_held_elsewhere(err: &LocalStateError) -> bool {
-    is_sled_db_lock_contention(err)
+    matches!(err, LocalStateError::Storage(error) if is_lock_refusal(error))
 }
 
 #[cfg(test)]
@@ -3505,6 +3582,39 @@ mod event_head_tests {
 
     const OLD_CHAIN: [u8; 32] = [0xaa; 32];
     const NEW_CHAIN: [u8; 32] = [0xbb; 32];
+
+    #[test]
+    fn a_term_end_mark_becomes_one_pending_entry_also_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.mark_term_end(&leased("w1", "7")).unwrap();
+            assert!(
+                state.term_ends().unwrap().is_empty(),
+                "no one writes entries"
+            );
+            state.enable_term_end_marks();
+            state
+                .mark_term_end(&leased("w1", "not-a-chain-lease"))
+                .unwrap();
+            assert!(state.term_ends().unwrap().is_empty());
+            state.mark_term_end(&leased("w1", "7")).unwrap();
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(state.term_ends().unwrap(), [("w1".to_string(), 7)]);
+        let id = state
+            .queue_term_end("w1", b"entry")
+            .unwrap()
+            .expect("queued");
+        assert_eq!(
+            state.pending_attestations().unwrap(),
+            [(id, b"entry".to_vec())]
+        );
+        assert!(state.term_ends().unwrap().is_empty());
+        assert_eq!(state.queue_term_end("w1", b"entry").unwrap(), None);
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
 
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
         WorkloadRecord {

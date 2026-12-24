@@ -40,6 +40,7 @@ pub mod secrets;
 pub mod specdelivery;
 pub mod tenant_call;
 pub mod tenant_envelope;
+pub mod termend;
 
 pub use openinfra::agent::v1 as proto;
 
@@ -91,6 +92,31 @@ impl std::fmt::Display for BusyRefusal {
 }
 
 impl std::error::Error for BusyRefusal {}
+
+/// A counted end of an image pull on this provider: the place is given up here (CP28 (c)). The answer carries
+/// `gave_up`, so the Control Plane ends the attempt without another try here.
+#[derive(Debug)]
+pub struct GaveUpRefusal(pub String);
+
+impl std::fmt::Display for GaveUpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUpRefusal {}
+
+/// The answer to a deployment that the Agent refused for a reason other than busy. CP28 (c): a counted end sets
+/// `gave_up` (by its type, never by its text), so the Control Plane ends the attempt here; any other refusal keeps
+/// the retry it had.
+fn refusal_response(error: &anyhow::Error) -> DeployResponse {
+    DeployResponse {
+        success: false,
+        container_id: "".to_string(),
+        error: error.to_string(),
+        gave_up: error.is::<GaveUpRefusal>(),
+    }
+}
 
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
@@ -270,6 +296,12 @@ pub trait Executor: Send + Sync {
         Ok(false)
     }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
+    /// `stop` for a lease whose term is over. A workload that runs is first
+    /// marked, so that its signed STOPPED entry is written once the finalized
+    /// chain shows the end (ADR-039 Amendment 7). The default marks nothing.
+    async fn stop_at_term(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.stop(workload_id).await
+    }
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus>;
     /// `now`/`max_period_seconds` are passed down rather than read
     /// internally so the caller (agent-api's `get_usage_summary` RPC
@@ -568,6 +600,38 @@ impl AgentGrpcServer {
         }
     }
 
+    /// ADR-044 Amendment 8: with `chain_mode: off` no new workload starts here.
+    /// Only the provider's own Agent activates a lease, and one in `off` never
+    /// does. A workload this Agent already runs is not new: its deployment may be
+    /// sent again, and gets the same answer as before the switch to `off`.
+    fn check_takes_new_work(&self, req: &DeployRequest) -> Result<(), Status> {
+        if self.config.chain.chain_mode != ChainMode::Off {
+            return Ok(());
+        }
+        let records = self
+            .local_state
+            .workloads_for_lease(&req.lease_id)
+            .map_err(|error| Status::internal(format!("local state read failed: {error}")))?;
+        if records
+            .iter()
+            .any(|record| record.workload_id == req.workload_id && record.phase.consumes_capacity())
+        {
+            return Ok(());
+        }
+        warn!(
+            lease_id = %req.lease_id,
+            workload_id = %req.workload_id,
+            "deploy refused: chain_mode is off, so this Agent would never activate the lease; set \
+             chain.chain_mode to pull and chain.chain_spec_path in config.yaml, then restart it"
+        );
+        Err(Status::failed_precondition(format!(
+            "chain_mode_off (lease_id={}, workload_id={}): this Agent runs with chain_mode off and \
+             takes no new workload, because it could not activate the lease. Its operator sets \
+             chain.chain_mode to pull and chain.chain_spec_path in config.yaml, then restarts it",
+            req.lease_id, req.workload_id
+        )))
+    }
+
     /// The provider's minimum terms (`[chain.payment]`), for a workload not
     /// yet started. Unset lets every verified deploy through.
     async fn check_payment(&self, req: &DeployRequest) -> Result<(), Status> {
@@ -815,11 +879,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             return Err(Status::invalid_argument(message));
         }
 
+        self.check_takes_new_work(&req)?;
+
         // Issue #228 Phase A slice 2 (ADR-044 §3, design §3.1): the chain
         // verification runs strictly AFTER the disconnect gate above and
         // BEFORE the CmdDeploy event -- before the executor is called, for
-        // both runtimes. `chain_mode = off` (chain/confirmations None) keeps
-        // today's behaviour exactly (required test 9); in `verify` mode a
+        // both runtimes. `chain_mode = off` (chain/confirmations None) has no
+        // chain to ask, and let only a workload it already runs pass above; in
+        // `verify` mode a
         // push executes only if it matches a finalized lease naming this
         // Agent, and every failure is an explicit named refusal -- never a
         // silent fallback to trusting the push (design §3.4).
@@ -960,6 +1027,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     success: true,
                     container_id,
                     error: "".to_string(),
+                    gave_up: false,
                 }))
             }
             // PQ6: a busy refusal is a gRPC ResourceExhausted, so the Control Plane waits for it
@@ -968,11 +1036,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 if let Some(BusyRefusal(reason)) = e.downcast_ref::<BusyRefusal>() {
                     return Err(Status::resource_exhausted(reason.clone()));
                 }
-                Ok(Response::new(DeployResponse {
-                    success: false,
-                    container_id: "".to_string(),
-                    error: e.to_string(),
-                }))
+                Ok(Response::new(refusal_response(&e)))
             }
             Ok(Err(_)) => Err(Status::internal(
                 "Responder dropped without sending response",
@@ -1948,6 +2012,22 @@ mod tests {
     }
 
     #[test]
+    fn a_counted_give_up_sets_gave_up_and_other_refusals_do_not() {
+        let counted = anyhow::Error::new(GaveUpRefusal(
+            "the image pull of workload w made no progress for 30s; the place is given up"
+                .to_string(),
+        ));
+        let response = refusal_response(&counted);
+        assert!(!response.success && response.gave_up);
+        assert_eq!(response.error, counted.to_string());
+        // The text alone does not make a counted end: only the type does.
+        let text_only = anyhow::anyhow!("the place is given up");
+        assert!(!refusal_response(&text_only).gave_up);
+        let other = anyhow::anyhow!("lease 7 is not open");
+        assert!(!refusal_response(&other).gave_up);
+    }
+
+    #[test]
     fn a_record_that_cannot_be_read_is_not_an_unknown_workload() {
         let unknown = record_read_error(LocalStateError::WorkloadNotFound("w1".to_string()));
         assert_eq!(unknown.code(), tonic::Code::NotFound);
@@ -2117,6 +2197,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    /// The default mode is `off`, which takes no new workload.
+    fn verify_config() -> AgentConfig {
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = ChainMode::Verify;
+        config
+    }
+
     fn attesting_server(
         executor: Arc<dyn Executor>,
         event_bus: mpsc::Sender<AgentEvent>,
@@ -2155,7 +2242,7 @@ mod tests {
             Arc::new(NoStoredHead),
         ));
         let server = AgentGrpcServer {
-            config: AgentConfig::default(),
+            config: verify_config(),
             event_bus,
             identity_manager: identity,
             inventory_manager: Arc::new(InventoryManager::new()),
@@ -2521,7 +2608,7 @@ mod tests {
             agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
         );
         let server = Arc::new(AgentGrpcServer {
-            config: AgentConfig::default(),
+            config: verify_config(),
             event_bus,
             identity_manager: identity,
             inventory_manager: Arc::new(InventoryManager::new()),
@@ -3505,7 +3592,11 @@ mod tests {
         }
     }
 
-    fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
+    pub(crate) fn workload_record(
+        workload_id: &str,
+        lease_id: &str,
+        phase: WorkloadPhase,
+    ) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
             tenant_network: false,
@@ -3566,12 +3657,16 @@ mod tests {
         identity: Arc<dyn IdentityManager>,
         chain: Option<Arc<dyn ChainVerifier>>,
         confirmations: Option<Arc<ConfirmationSubmitter>>,
-        config: AgentConfig,
+        mut config: AgentConfig,
     ) -> (
         AgentGrpcServer,
         mpsc::Receiver<AgentEvent>,
         tempfile::TempDir,
     ) {
+        // agent-cli builds a chain in `verify` and `pull` only.
+        if chain.is_some() && config.chain.chain_mode == ChainMode::Off {
+            config.chain.chain_mode = ChainMode::Verify;
+        }
         let (event_bus, receiver) = mpsc::channel(4);
         let dir = tempfile::tempdir().expect("tempdir");
         let local_state =
@@ -5054,6 +5149,74 @@ mod tests {
         );
     }
 
+    /// Queues as the emitter does.
+    struct TermEndQueue(Arc<LocalState>);
+
+    impl termend::TermEndSink for TermEndQueue {
+        fn term_ended(&self, workload_id: &str, _lease_id: u64) -> anyhow::Result<()> {
+            self.0.queue_term_end(workload_id, b"entry")?;
+            Ok(())
+        }
+    }
+
+    /// ADR-039 Amendment 7. The mock's finalized head is block 100.
+    #[tokio::test]
+    async fn the_end_of_a_term_is_written_once_the_finalized_chain_shows_it() {
+        use LeaseState::{Active, Completed, Created, Disputed, Expired};
+        let provider = [0x11; 32];
+        // What the chain says, then the entries written and the marks left.
+        for (case, lease, entries, marks) in [
+            ("active", Some((provider, Active, 100)), 1, 0),
+            ("expired", Some((provider, Expired, 100)), 1, 0),
+            ("disputed", Some((provider, Disputed, 100)), 1, 0),
+            ("one block early", Some((provider, Active, 101)), 0, 1),
+            ("unreadable", None, 0, 1),
+            ("completed", Some((provider, Completed, 100)), 0, 0),
+            ("never started", Some((provider, Created, 100)), 0, 0),
+            ("another provider's", Some(([0x12; 32], Active, 100)), 0, 0),
+        ] {
+            let chain = Arc::new(MockChain::new());
+            let bytes = lease.map_or(vec![1], |(provider, state, end)| {
+                Lease {
+                    provider,
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 1,
+                    end,
+                    state,
+                }
+                .encode()
+            });
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(codec::leases_storage_key(7), bytes);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = Arc::new(LocalState::open(dir.path().join("s")).expect("local state"));
+            state.enable_term_end_marks();
+            let mut record = workload_record("workload-7", "7", WorkloadPhase::Running);
+            state.reserve_workload(&record, 4).expect("reserve");
+            state.mark_term_end(&record).expect("mark");
+            let writer = termend::TermEndWriter::new(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                Arc::clone(&state),
+                provider,
+                Arc::new(TermEndQueue(Arc::clone(&state))),
+            );
+            let written = || state.pending_attestations().unwrap().len();
+            writer.poll().await;
+            assert_eq!(written(), 0, "{case}: the stop has not finished");
+            assert_eq!(state.term_ends().unwrap().len(), 1, "{case}");
+            record.phase = WorkloadPhase::Stopped;
+            state.store_workload(&record).expect("store");
+            writer.poll().await;
+            writer.poll().await;
+            assert_eq!(written(), entries, "{case}");
+            assert_eq!(state.term_ends().unwrap().len(), marks, "{case}");
+        }
+    }
+
     /// A stop that fails is not written: the entry would claim a stop that
     /// did not happen. The watch tries again on its next wait.
     #[tokio::test]
@@ -5326,31 +5489,57 @@ mod tests {
         );
     }
 
-    // --- chain_mode = off (ADR-044 required test 9) -------------------------
+    // --- chain_mode = off (ADR-044 Amendment 8) ----------------------------
+
+    /// No chain, no confirmation queue: agent-cli's `off` wiring.
+    #[tokio::test]
+    async fn off_refuses_a_new_workload_and_says_how_to_change_it() {
+        let (identity, _dir) = test_identity();
+        let (server, mut receiver, _state_dir) =
+            verify_test_server(identity, None, None, AgentConfig::default());
+        // Neither an unknown workload, nor one that no longer runs, nor another
+        // workload on the lease of one that runs.
+        for (id, lease, phase) in [
+            ("workload-8", "8", WorkloadPhase::Failed),
+            ("workload-9", "9", WorkloadPhase::Running),
+        ] {
+            server
+                .local_state
+                .reserve_workload(&workload_record(id, lease, phase), 8)
+                .expect("reserve");
+        }
+        for (id, lease) in [("workload-7", "7"), ("workload-8", "8"), ("other", "9")] {
+            let request = deploy_request(id, lease, "busybox:1.36", Vec::new(), None);
+            let status = provider_agent_service_server::ProviderAgentService::deploy(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err("off takes no new workload");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            for said in ["chain_mode_off", id, "chain.chain_mode to pull"] {
+                assert!(status.message().contains(said), "{status}");
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "nothing reached the executor");
+    }
 
     #[tokio::test]
-    async fn chain_mode_off_behaves_exactly_as_today() {
-        // No chain, no confirmation queue (agent-cli's `off` wiring): a push
-        // that verify mode would refuse on every count -- unparseable
-        // lease_id, empty definition, no limits -- reaches the event bus and
-        // deploys exactly as before this slice existed.
+    async fn off_still_answers_for_a_workload_that_already_runs() {
         let (identity, _dir) = test_identity();
         let (server, receiver, _state_dir) =
             verify_test_server(identity, None, None, AgentConfig::default());
-        let response = drive_deploy(
-            server,
-            receiver,
-            Request::new(deploy_request(
-                "workload-7",
-                "not-a-u64",
-                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
-                Vec::new(),
-                None,
-            )),
-        )
-        .await
-        .expect("off mode changes nothing: the deploy proceeds untouched");
-        assert!(response.success);
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                8,
+            )
+            .expect("reserve");
+        let request = deploy_request("workload-7", "7", "busybox:1.36", Vec::new(), None);
+        let response = drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("a workload placed before the switch to off is not new");
         assert_eq!(response.container_id, "container-1");
     }
 }
