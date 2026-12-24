@@ -2,11 +2,16 @@ package tenantsnapshot
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"io"
+	"slices"
 
 	"github.com/openinfra/network/internal/compositesig"
 )
+
+// ErrNoFinalizedHead is returned when the finalized height the manifest would record is 0.
+var ErrNoFinalizedHead = errors.New("tenantsnapshot: the finalized height is not known")
 
 // ErrSummaryOrder is returned when a returned pass summary does not match the tenant's own order.
 var ErrSummaryOrder = errors.New("tenantsnapshot: pass summary does not match the order")
@@ -15,24 +20,47 @@ var ErrSummaryOrder = errors.New("tenantsnapshot: pass summary does not match th
 // unless every check passes, in this order:
 //
 //  1. The summary names the order's chain, lease, snapshot, sequence and volume, its consistency is
-//     the order's, and the tenant key is the order's.
-//  2. The chunk list is the canonical cut of the stream.
+//     the order's, and the tenant key is the order's. The finalized height is known (not 0).
+//  2. The chunk list is the canonical cut of the stream. The list is copied at entry, so the caller
+//     and fetch cannot change what is checked or signed.
 //  3. Every chunk is read back through fetch, its digest is checked, every block is decrypted with
 //     its tag verified, the padding is zero, and the content root is recomputed and compared.
+//  4. The stream parses as an archive, and restore would accept its entries (no setuid or setgid).
+//  5. The manifest is encoded, and its encoding decodes to the same bytes. Only then it is signed.
 //
-// Then the tenant's own commit salt and the finalized height it reads (created_at_block) go into the
-// manifest, which is encoded and signed with the tenant's key. It returns the manifest, its encoded
-// bytes and the signature.
+// The tenant's commit salt is drawn here from crypto/rand. The caller takes the order from the store
+// where the tenant kept it when it signed, verifies the return record's composite signature under the
+// provider's present key on the finalized chain, opens the summary with the secrets root, and fetches
+// the chunks from the storage nodes, never from the Agent. The summary and fetch are checked here, not
+// trusted. The archive is held in memory while it is parsed.
+//
+// It returns the manifest, its encoded bytes and the signature.
 func BuildManifest(order Order, key *compositesig.PrivateKey, dek [32]byte, sum SummaryV1,
-	commitSalt [32]byte, finalizedHead uint64, fetch func(uint32) ([]byte, error)) (ManifestV1, []byte, []byte, error) {
+	finalizedHead uint64, fetch func(uint32) ([]byte, error)) (ManifestV1, []byte, []byte, error) {
 	if err := matchOrder(order, key, sum); err != nil {
 		return ManifestV1{}, nil, nil, err
 	}
+	if finalizedHead == 0 {
+		return ManifestV1{}, nil, nil, ErrNoFinalizedHead
+	}
+	sum.Chunks = slices.Clone(sum.Chunks)
 	if err := sum.check(); err != nil {
 		return ManifestV1{}, nil, nil, err
 	}
 	s := Summary{StreamLen: sum.StreamLen, ContentRoot: sum.ContentRoot, PassSalt: sum.PassSalt, Chunks: sum.Chunks}
-	if err := NewOpener(dek, sum.SnapshotID).Open(s, fetch, io.Discard); err != nil {
+	var stream bytes.Buffer
+	if err := NewOpener(dek, sum.SnapshotID).Open(s, fetch, &stream); err != nil {
+		return ManifestV1{}, nil, nil, err
+	}
+	entries, err := ParseArchiveV1(stream.Bytes())
+	if err != nil {
+		return ManifestV1{}, nil, nil, err
+	}
+	if err := checkRestorable(entries); err != nil {
+		return ManifestV1{}, nil, nil, err
+	}
+	var commitSalt [32]byte
+	if _, err := io.ReadFull(rand.Reader, commitSalt[:]); err != nil {
 		return ManifestV1{}, nil, nil, err
 	}
 	m := ManifestV1{
@@ -51,6 +79,17 @@ func BuildManifest(order Order, key *compositesig.PrivateKey, dek [32]byte, sum 
 	man, err := m.Encode()
 	if err != nil {
 		return ManifestV1{}, nil, nil, err
+	}
+	back, err := DecodeManifestV1(man)
+	if err != nil {
+		return ManifestV1{}, nil, nil, err
+	}
+	again, err := back.Encode()
+	if err != nil {
+		return ManifestV1{}, nil, nil, err
+	}
+	if !bytes.Equal(again, man) {
+		return ManifestV1{}, nil, nil, ErrManifestEncoding
 	}
 	sig, err := SignManifest(key, m.ChainGenesis, m.SnapshotID, man)
 	if err != nil {
