@@ -158,33 +158,51 @@ grep -q '"available":true' <<<"$onchain_output" || fail "provider onchain earnin
 grep -q '"reward_points"' <<<"$onchain_output" || fail "provider onchain response missing reward_points"
 log "Reward Points observable via $onchain_url: $onchain_output"
 
-# --- a stop is not delayed by another tenant's failing deployment -------
-# A second tenant submits a workload whose image cannot be pulled, so its
-# deployment keeps failing and retrying. The stop below must finish within
-# 30 s (half of one 60 s deployment attempt) while those retries happen, and
-# at least one of them must fall inside the stop's window in the Control
-# Plane's log, or this check proves nothing.
+# --- a stop is not delayed by another tenant's slow deployment ----------
+# A second tenant submits a workload whose image is served by a registry that
+# accepts the connection and never answers, so its pull hangs (about 70 s,
+# measured by hand). That attempt is still in flight when the stop starts and
+# when the stop ends. The stop must finish within 30 s, and the Control Plane's
+# log must show that attempt in flight at the stop's end, or this check proves
+# nothing.
+hang_port=28200
+python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(128)
+conns = []
+while True:
+    c, _ = s.accept()
+    conns.append(c)
+' "$hang_port" >"$test_dir/hang-registry.log" 2>&1 &
+hang_pid=$!
+register_cleanup "kill $hang_pid >/dev/null 2>&1 || true; wait $hang_pid 2>/dev/null || true"
+for _ in $(seq 1 50); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$hang_port") 2>/dev/null && break
+  sleep 0.2
+done
 noisy_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path-noisy")"
 noisy_user_id="$(sed -n 's/^user_id: //p' <<<"$noisy_output")"
 noisy_api_key="$(sed -n 's/^api_key: //p' <<<"$noisy_output" | awk '{print $1}')"
 [[ "$noisy_user_id" =~ ^[0-9a-f-]{36}$ ]] || fail "create-user did not return a user_id for the second tenant"
 register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$noisy_user_id'; DELETE FROM users WHERE user_id='$noisy_user_id';\" >/dev/null 2>&1 || true"
-noisy_image="example.invalid/e2e@sha256:$(printf 'a%.0s' $(seq 1 64))"
+noisy_image="127.0.0.1:${hang_port}/hang@sha256:$(printf 'a%.0s' $(seq 1 64))"
 noisy_submit="$(OPENINFRA_API_KEY="$noisy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$noisy_image" 0.1 64 0 300)"
 noisy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$noisy_submit")"
 [[ "$noisy_workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id for the second tenant"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$noisy_workload_id';\" >/dev/null 2>&1 || true"
 register_cleanup "release_workload \"$noisy_api_key\" \"$noisy_workload_id\""
 cp_container="$(service_container_id control-plane)"
-# Wait until its second attempt has started, then stop: that attempt is in
-# flight when the stop starts, so the two overlap by construction.
+# Wait until its attempt has started, then stop: the attempt is in flight.
 noisy_started=0
 for _ in $(seq 1 60); do
   noisy_started="$(docker logs "$cp_container" 2>&1 | grep "deployment attempt started" | grep -c "workload_id=$noisy_workload_id" || true)"
-  [[ "$noisy_started" -ge 2 ]] && break
+  [[ "$noisy_started" -ge 1 ]] && break
   sleep 0.5
 done
-[[ "$noisy_started" -ge 2 ]] || fail "the second tenant's workload $noisy_workload_id did not start a second deployment attempt"
+[[ "$noisy_started" -ge 1 ]] || fail "the second tenant's workload $noisy_workload_id never started a deployment attempt"
 
 # --- stop: explicit StopWorkload -> STOPPED, not just cleanup ----------
 stop_since_ns="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
@@ -200,15 +218,16 @@ done
 stop_until_ns="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 stop_elapsed=$(( $(date +%s) - stop_started ))
 (( stop_elapsed <= 30 )) || fail "stop took ${stop_elapsed}s while another tenant's deployment was failing (limit 30s)"
-# An attempt overlaps the stop when it started before the stop ended and failed
-# after the stop began. Timestamps are full precision (docker's RFC 3339 nanoseconds).
+# The attempt counts when it started before the stop began and had not failed
+# by the time the stop ended: a failure logged after stop_end, or none yet.
+# Timestamps are full precision (docker's RFC 3339 nanoseconds).
 noisy_overlaps="$(docker logs --timestamps "$cp_container" 2>&1 | awk -v id="workload_id=$noisy_workload_id" -v since="$stop_since_ns" -v stop_end="$stop_until_ns" '
   index($0, id) == 0 { next }
-  /deployment attempt started/ { started = $1; next }
-  /will retry/ && started != "" { if (started <= stop_end && $1 >= since) n++; started = "" }
-  END { print n + 0 }')"
-[[ "$noisy_overlaps" -ge 1 ]] || fail "no attempt of the second tenant's workload overlapped the stop window ($stop_since_ns to $stop_until_ns), so the check proves nothing"
-log "Stop of $deploy_workload_id took ${stop_elapsed}s with $noisy_overlaps attempt(s) of another tenant overlapping it"
+  /deployment attempt started/ { if (open == "") open = $1; next }
+  /will retry/ { if (open != "" && open <= since && $1 > stop_end) n++; open = ""; next }
+  END { if (open != "" && open <= since) n++; print n + 0 }')"
+[[ "$noisy_overlaps" -ge 1 ]] || fail "no attempt of the second tenant's workload was in flight across the stop ($stop_since_ns to $stop_until_ns), so the check proves nothing"
+log "Stop of $deploy_workload_id took ${stop_elapsed}s with $noisy_overlaps attempt(s) of another tenant still in flight at its end"
 # 90s: registry.k8s.io/pause has no SIGTERM handler (its entire job is to
 # sit idle), so bollard's stop_container grace period (agent-executor's
 # StopContainerOptions{t: 10}) routinely runs its full 10s before Docker
