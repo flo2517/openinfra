@@ -149,12 +149,29 @@ fi
 # Otherwise the chain may give the lease to a Compose Agent, whose address policy refuses
 # this suite's loopback mailbox, so the lease stays Created.
 declare -a stopped_services=()
+# Cleanup for any Agent this suite pauses or stops, however the suite ends: start it, then resume it.
+# Registered before the first pause, and it reads the list at run time, so a failure between pause and stop
+# still restores that Agent.
+restore_compose_agents() {
+  local svc
+  "${compose[@]}" start "$@" >/dev/null 2>&1 || true
+  for svc in "$@"; do
+    "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent resume >/dev/null 2>&1 || true
+  done
+}
+restore_stopped_compose_agents() {
+  if (( ${#stopped_services[@]} > 0 )); then
+    restore_compose_agents "${stopped_services[@]}"
+  fi
+}
+register_cleanup restore_stopped_compose_agents
 for svc in provider-agent provider-agent-2 provider-agent-3; do
   "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
   # Withdraw the Agent's offer from the finalized chain first (pause returns once the offer is
   # gone, about 12 s here). The pause outlives a restart, so the cleanup resumes it.
   "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent pause >/dev/null 2>&1 \
     || fail "could not pause $svc: its offer may still be on chain"
+  stopped_services+=("$svc")
   "${compose[@]}" stop "$svc" >/dev/null \
     || fail "could not stop $svc -- the suite's candidate-set fixture needs it down"
   svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
@@ -163,19 +180,9 @@ for svc in provider-agent provider-agent-2 provider-agent-3; do
       heartbeat_ttl_expired "$svc_provider_id" \
       || fail "provider $svc's heartbeat never expired after stop -- is it really stopped?"
   fi
-  stopped_services+=("$svc")
 done
 if [[ ${#stopped_services[@]} -gt 0 ]]; then
-  # Start the stopped Agents, then resume them: a paused Agent offers nothing after a restart.
-  restore_compose_agents() {
-    local svc
-    "${compose[@]}" start "$@" >/dev/null 2>&1 || true
-    for svc in "$@"; do
-      "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent resume >/dev/null 2>&1 || true
-    done
-  }
-  register_cleanup "restore_compose_agents ${stopped_services[*]}"
-  log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
+  log "stopped for this suite: ${stopped_services[*]} (cleanup restarts and resumes them)"
 fi
 
 if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
