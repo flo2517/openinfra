@@ -51,9 +51,19 @@ pub enum Job {
 pub enum Stored {
     /// Every mailbox took the entry.
     Complete,
-    /// Some mailboxes took it and the others refused it for good.
+    /// Some mailboxes took it and the others did not take it for good.
     Partial,
+    /// No mailbox took it, and one holds a different entry at this sequence (409). The sent copy is kept.
+    Held,
     /// Every mailbox refused it for good.
+    Refused,
+}
+
+/// What one mailbox answered to a stored entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Put {
+    Taken,
+    Held,
     Refused,
 }
 
@@ -466,7 +476,7 @@ struct Pending<T> {
 
 #[derive(Default)]
 struct Tally {
-    stores: BTreeMap<(u64, u64), Pending<bool>>,
+    stores: BTreeMap<(u64, u64), Pending<Put>>,
     checks: BTreeMap<u64, (u64, Pending<Verdict>)>,
     done: Vec<Done>,
 }
@@ -515,14 +525,15 @@ impl Tally {
                 sequence,
                 answer,
             } => {
-                let taken = match answer {
-                    PutAnswer::Taken | PutAnswer::Held => true,
-                    PutAnswer::Refused(_) => false,
+                let put = match answer {
+                    PutAnswer::Taken => Put::Taken,
+                    PutAnswer::Held => Put::Held,
+                    PutAnswer::Refused(_) => Put::Refused,
                     PutAnswer::Later(_) => return,
                 };
                 if let Some(pending) = self.stores.get_mut(&(lease, sequence)) {
                     if pending.expected.contains(&base) {
-                        pending.answers.entry(base).or_insert(taken);
+                        pending.answers.entry(base).or_insert(put);
                     }
                 }
             }
@@ -584,15 +595,17 @@ impl Tally {
             }
             // Not every mailbox the entry went to was asked, so a refusal of those asked does not mean
             // the entry is refused everywhere. The sent copy stays, and no outcome is reported.
-            if pending.partial && pending.answers.values().all(|taken| !*taken) {
+            if pending.partial && pending.answers.values().all(|put| *put == Put::Refused) {
                 continue;
             }
-            let outcome = if pending.answers.values().all(|taken| *taken) {
+            let outcome = if pending.answers.values().all(|put| *put == Put::Taken) {
                 Stored::Complete
-            } else if pending.answers.values().all(|taken| !*taken) {
+            } else if pending.answers.values().all(|put| *put == Put::Refused) {
                 Stored::Refused
-            } else {
+            } else if pending.answers.values().any(|put| *put == Put::Taken) {
                 Stored::Partial
+            } else {
+                Stored::Held
             };
             self.done.push(Done::Stored {
                 lease,
@@ -1502,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mailbox_that_holds_a_different_entry_is_not_waited_for() {
+    fn a_mailbox_that_holds_a_different_entry_is_reported_held_not_complete() {
         let mut tally = Tally::default();
         tally.expect_store(1, 1, &["a".to_owned()]);
         tally.apply(Event::Put {
@@ -1516,7 +1529,7 @@ mod tests {
             vec![Done::Stored {
                 lease: 1,
                 sequence: 1,
-                outcome: Stored::Complete,
+                outcome: Stored::Held,
             }]
         );
     }
