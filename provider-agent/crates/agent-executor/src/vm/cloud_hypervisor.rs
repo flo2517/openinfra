@@ -212,6 +212,7 @@ impl VmmSecurityPolicy {
         binary: &Path,
         api_socket: &Path,
         owner: (u32, u32),
+        vm_args: &[String],
         extra_paths: &[LandlockPath],
     ) -> Result<std::process::Command, ExecutorError> {
         // VH9: Landlock confines the VMM to its own folder and the paths it needs. The
@@ -248,6 +249,7 @@ impl VmmSecurityPolicy {
             .arg(if self.seccomp { "true" } else { "false" })
             .arg("--firmware")
             .arg(&self.firmware)
+            .args(vm_args)
             .arg("--landlock")
             .arg("--landlock-rules")
             .args(&rules)
@@ -300,6 +302,7 @@ pub trait VmmProcessSpawner: Send + Sync {
         binary: &Path,
         api_socket: &Path,
         owner: Option<(u32, u32)>,
+        vm_args: &[String],
         extra_paths: &[LandlockPath],
     ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError>;
 }
@@ -310,9 +313,9 @@ pub trait VmmProcessHandle: Send + Sync {
 }
 
 /// The real spawner: `setpriv`-wrapped `cloud-hypervisor --seccomp true
-/// --api-socket <path>` (no VM config on the command line -- the config
-/// is `PUT /vm.create`'d over the socket once it's up, matching Cloud
-/// Hypervisor's own documented integration path), then polls for the
+/// --firmware <fw> --api-socket <path>` with the VM's own config on the
+/// command line (cloud-hypervisor v55 creates the VM from it at start-up,
+/// so no `vm.create` follows; `start` finds the VM running), then polls for the
 /// socket file to actually appear before returning, bounded by
 /// `SOCKET_READY_TIMEOUT` so a binary-not-found or slow-starting process
 /// can't hang `create()` indefinitely (the same bounded-wait discipline
@@ -416,6 +419,7 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         binary: &Path,
         api_socket: &Path,
         owner: Option<(u32, u32)>,
+        vm_args: &[String],
         extra_paths: &[LandlockPath],
     ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError> {
         let owner = owner.ok_or_else(|| {
@@ -439,7 +443,7 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         // command line drops/narrows.
         let mut command: tokio::process::Command = self
             .policy
-            .build(binary, api_socket, owner, extra_paths)?
+            .build(binary, api_socket, owner, vm_args, extra_paths)?
             .into();
         let child = command.kill_on_drop(true).spawn().map_err(|error| {
             ExecutorError::Engine(format!(
@@ -913,65 +917,46 @@ impl CloudHypervisorEngine {
                 writable: true,
             },
         ];
-        let process = self
-            .spawner
-            .spawn(&self.binary, socket_path, owner, &extra_paths)
-            .await?;
-        let transport = (self.transport_factory)(socket_path.to_path_buf());
+        // The VM's config goes on the command line. cloud-hypervisor v55 creates the VM at
+        // start-up when it is given --firmware, and then refuses a vm.create with "VM is
+        // already created", so the config cannot follow over the API. The VM boots as its
+        // process starts, and `start` finds it running.
         let memory_bytes = spec.memory_mb.checked_mul(MIB).ok_or_else(|| {
             ExecutorError::InvalidRequest("VM memory limit overflows bytes".to_string())
         })?;
-        let firmware = if spec.firmware_path.as_os_str().is_empty() {
-            &self.firmware_path
-        } else {
-            &spec.firmware_path
-        };
-        // Field names/shape verified against Cloud Hypervisor's own
-        // OpenAPI spec (VmConfig/CpusConfig/MemoryConfig/PayloadConfig/
-        // DiskConfig/NetConfig) -- see this module's top doc comment.
-        // `net[0].tap` names the host tap device by name rather than
-        // supplying a raw fd -- the simpler of Cloud Hypervisor's two
-        // documented options, and the one that doesn't require this
-        // Agent to keep a tap fd alive across the `cloud-hypervisor`
-        // subprocess boundary.
-        let mut disks = vec![serde_json::json!({
-            "path": disk_path.to_string_lossy(),
-            "readonly": false,
-            "image_type": "Qcow2",
-            "backing_files": false
-        })];
-        if let Some(plan) = &guest {
-            disks.push(serde_json::json!({
-                "path": plan.seed.to_string_lossy(),
-                "readonly": true,
-                "image_type": "Raw",
-                "backing_files": false
-            }));
-        }
-        // The serial console goes to a file in the VM's own folder, so a guest's boot
-        // output can be read by the Agent (and removed with the VM); the console is off.
         let serial_log = socket_path.with_extension("serial.log");
-        let body = serde_json::json!({
-            "cpus": {"boot_vcpus": spec.vcpus, "max_vcpus": spec.vcpus},
-            "memory": {"size": memory_bytes},
-            "payload": {"firmware": firmware.to_string_lossy()},
-            "disks": disks,
-            "net": [{"tap": tap_name}],
-            "serial": {"mode": "File", "file": serial_log.to_string_lossy()},
-            "console": {"mode": "Off"},
-        });
-        let body_bytes = serde_json::to_vec(&body).map_err(|error| {
-            ExecutorError::Engine(format!("encoding cloud-hypervisor VmConfig: {error}"))
-        })?;
-        let (status, response) = transport
-            .request(Method::PUT, "/vm.create", Some(body_bytes))
-            .await?;
-        if status != 204 {
-            return Err(ExecutorError::Engine(format!(
-                "cloud-hypervisor vm.create returned HTTP {status}: {}",
-                String::from_utf8_lossy(&response)
-            )));
+        let mut vm_args = vec![
+            "--cpus".to_string(),
+            format!("boot={0},max={0}", spec.vcpus),
+            "--memory".to_string(),
+            format!("size={memory_bytes}"),
+            "--disk".to_string(),
+            format!(
+                "path={},readonly=off,image_type=qcow2,backing_files=off",
+                disk_path.display()
+            ),
+        ];
+        if let Some(plan) = &guest {
+            vm_args.extend([
+                "--disk".to_string(),
+                format!(
+                    "path={},readonly=on,image_type=raw,backing_files=off",
+                    plan.seed.display()
+                ),
+            ]);
         }
+        vm_args.extend([
+            "--net".to_string(),
+            format!("tap={tap_name}"),
+            "--serial".to_string(),
+            format!("file={}", serial_log.display()),
+            "--console".to_string(),
+            "off".to_string(),
+        ]);
+        let process = self
+            .spawner
+            .spawn(&self.binary, socket_path, owner, &vm_args, &extra_paths)
+            .await?;
         let handle = socket_path.to_string_lossy().to_string();
         self.taps.lock().await.insert(
             handle.clone(),
@@ -1084,6 +1069,22 @@ impl VmEngine for CloudHypervisorEngine {
 
     async fn start(&self, handle: &str) -> Result<(), ExecutorError> {
         let transport = (self.transport_factory)(PathBuf::from(handle));
+        // The VM boots as its process starts (see `create_after_tap`), so it may be running already.
+        let (info_status, info) = transport.request(Method::GET, "/vm.info", None).await?;
+        if info_status == 200 {
+            let running = serde_json::from_slice::<serde_json::Value>(&info)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("state")
+                        .and_then(|state| state.as_str())
+                        .map(str::to_string)
+                })
+                .is_some_and(|state| state == "Running");
+            if running {
+                return Ok(());
+            }
+        }
         let (status, response) = transport.request(Method::PUT, "/vm.boot", None).await?;
         if status != 204 {
             return Err(ExecutorError::Engine(format!(
@@ -1261,6 +1262,7 @@ mod tests {
                 Path::new("/usr/local/bin/cloud-hypervisor"),
                 Path::new("/tmp/wl-1/wl-1.sock"),
                 (200001, 200001),
+                &[],
                 &[LandlockPath {
                     path: PathBuf::from("/usr/share/cloud-hypervisor/hypervisor-fw"),
                     writable: false,
@@ -1313,6 +1315,7 @@ mod tests {
                 Path::new("wl/wl.sock"),
                 (200007, 200007),
                 &[],
+                &[],
             )
             .expect("build");
         let argv = args(&command);
@@ -1336,6 +1339,7 @@ mod tests {
                     Path::new("cloud-hypervisor"),
                     Path::new("wl/wl.sock"),
                     (200000, 200000),
+                    &[],
                     &[]
                 )
                 .expect("build")
@@ -1353,6 +1357,7 @@ mod tests {
                     Path::new("cloud-hypervisor"),
                     Path::new("wl/wl.sock"),
                     (200000, 200000),
+                    &[],
                     &[]
                 )
                 .expect("build")
@@ -1417,6 +1422,8 @@ mod tests {
 
     struct FakeSpawner {
         calls: StdMutex<Vec<(PathBuf, PathBuf)>>,
+        // The VM config each spawn was given on its command line.
+        vm_args: StdMutex<Vec<Vec<String>>>,
         // ADR-033 §5: when true, spawn() fails every call -- used by the
         // tap-cleanup-on-failure tests below to exercise create()'s
         // cleanup path without needing vm.create itself to fail.
@@ -1427,6 +1434,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 calls: StdMutex::new(Vec::new()),
+                vm_args: StdMutex::new(Vec::new()),
                 fails: false,
             }
         }
@@ -1436,6 +1444,7 @@ mod tests {
         fn failing() -> Self {
             Self {
                 calls: StdMutex::new(Vec::new()),
+                vm_args: StdMutex::new(Vec::new()),
                 fails: true,
             }
         }
@@ -1460,12 +1469,17 @@ mod tests {
             binary: &Path,
             api_socket: &Path,
             _owner: Option<(u32, u32)>,
+            vm_args: &[String],
             _extra_paths: &[LandlockPath],
         ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError> {
             self.calls
                 .lock()
                 .expect("calls lock")
                 .push((binary.to_path_buf(), api_socket.to_path_buf()));
+            self.vm_args
+                .lock()
+                .expect("vm args lock")
+                .push(vm_args.to_vec());
             if self.fails {
                 return Err(ExecutorError::Engine("spawn failed (test)".to_string()));
             }
@@ -1645,37 +1659,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_sends_the_documented_vm_create_request_and_returns_the_socket_handle() {
-        let (engine, transport) = engine_with_fake_transport();
+    async fn create_puts_the_vm_config_on_the_command_line_and_sends_no_vm_create() {
+        let transport = Arc::new(FakeTransport::default());
+        let transport_for_factory = transport.clone();
+        let spawner = Arc::new(FakeSpawner::default());
+        let engine = CloudHypervisorEngine::for_test(
+            spawner.clone(),
+            Arc::new(move |_socket_path: PathBuf| -> Arc<dyn VmmTransport> {
+                transport_for_factory.clone()
+            }),
+        );
         let handle = engine.create(&spec()).await.expect("create");
         assert!(handle.ends_with(API_SOCKET_FILE));
+        // cloud-hypervisor v55 creates the VM from its own command line, so no vm.create is sent.
+        assert!(transport.calls.lock().expect("calls").is_empty());
 
-        let calls = transport.calls.lock().expect("calls");
-        assert_eq!(calls.len(), 1);
-        let (method, path, body) = &calls[0];
-        assert_eq!(*method, Method::PUT);
-        assert_eq!(path, "/vm.create");
-        let body: serde_json::Value =
-            serde_json::from_slice(body.as_deref().expect("create has a body")).expect("json");
-        assert_eq!(body["cpus"]["boot_vcpus"], 2);
-        assert_eq!(body["memory"]["size"], 1024 * MIB);
+        let args = spawner.vm_args.lock().expect("vm args")[0].clone();
+        let value_after = |flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
+        assert_eq!(value_after("--cpus").as_deref(), Some("boot=2,max=2"));
+        assert_eq!(
+            value_after("--memory"),
+            Some(format!("size={}", 1024 * MIB))
+        );
         // The VM boots its own copy of the image, never the shared one.
         let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
-        assert_eq!(body["disks"][0]["path"], copy.to_string_lossy().as_ref());
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with(&format!("path={},", copy.display()))));
         assert_ne!(copy, spec().image_path);
-        // No per-VM firmware override was set on the spec -- the
-        // engine's own configured default firmware_path must be used.
+        // The tap this engine attached is the one the VM uses.
         assert_eq!(
-            body["payload"]["firmware"],
-            "/usr/share/cloud-hypervisor/CLOUDHV.fd"
+            value_after("--net"),
+            Some(format!(
+                "tap={}",
+                crate::vm::tap::tap_device_name(&spec().name)
+            ))
         );
-        // ADR-033 §5: the tap device this engine attached must be named
-        // in the net config by exactly the name `vm::tap::tap_device_name`
-        // derives from the spec's own name.
-        assert_eq!(
-            body["net"][0]["tap"],
-            crate::vm::tap::tap_device_name(&spec().name)
-        );
+        assert_eq!(value_after("--console").as_deref(), Some("off"));
+        assert!(value_after("--serial").is_some_and(|value| value.starts_with("file=")));
     }
 
     /// Each VM boots its own copy of the image, so a guest cannot change
@@ -1714,16 +1740,6 @@ mod tests {
         };
         assert!(engine.create(&spec).await.is_err());
         assert!(transport.calls.lock().expect("calls").is_empty());
-    }
-
-    #[tokio::test]
-    async fn create_surfaces_a_non_204_response_as_an_error() {
-        let (engine, transport) = engine_with_fake_transport();
-        transport.respond("/vm.create", 400, b"bad config".to_vec());
-
-        let result = engine.create(&spec()).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("400"));
     }
 
     #[tokio::test]
@@ -1874,9 +1890,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_detaches_the_tap_device_when_vm_create_returns_a_non_204() {
-        let (engine, transport, tap_backend, _runner) = engine_with_networking_fakes();
-        transport.respond("/vm.create", 400, b"bad config".to_vec());
+    async fn create_detaches_the_tap_device_when_the_vmm_cannot_start() {
+        let tap_backend = Arc::new(FakeTapBackend::default());
+        let engine = CloudHypervisorEngine::for_test_full(
+            Arc::new(FakeSpawner {
+                fails: true,
+                ..FakeSpawner::default()
+            }),
+            Arc::new(|_socket_path: PathBuf| -> Arc<dyn VmmTransport> {
+                Arc::new(FakeTransport::default())
+            }),
+            tap_backend.clone(),
+            Arc::new(FakeCommandRunner::default()),
+            std::env::temp_dir(),
+        );
 
         let result = engine.create(&spec()).await;
 
@@ -1885,7 +1912,7 @@ mod tests {
         assert_eq!(
             tap_backend.detached.lock().expect("lock").as_slice(),
             &[expected_tap],
-            "a rejected vm.create must not leave an orphaned tap device"
+            "a VMM that cannot start must not leave an orphaned tap device"
         );
     }
 
