@@ -56,6 +56,8 @@ pub struct LogInputs {
     pub storage_mailboxes: usize,
     /// The base folder for the stream folders, when the Agent has one.
     pub base_dir: Option<std::path::PathBuf>,
+    /// The encryption key of the delivery exists: without it no grant can be opened.
+    pub encryption_key: bool,
 }
 
 /// Reads the switch. Only "1", "true", "yes" and "on" (any case) turn it on; anything else, or no value,
@@ -66,6 +68,27 @@ pub fn switch_on(raw: Option<&str>) -> bool {
             .as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+/// The settings-to-check path main calls at start: the config as the real loader reads it, and the
+/// facts only the start knows (the switch, the chain source, the encryption key).
+pub fn check_for_start(
+    config: &agent_core::AgentConfig,
+    enabled: bool,
+    chain_source: bool,
+    encryption_key: bool,
+) -> Result<(), String> {
+    check_at_start(&LogInputs {
+        enabled,
+        chain_source,
+        storage_mailboxes: config.chain.mailboxes.len(),
+        base_dir: config
+            .executor
+            .state_path
+            .parent()
+            .map(|dir| dir.to_path_buf()),
+        encryption_key,
+    })
 }
 
 /// Checks the settings for a start. `Ok(())` when the switch is off, and when it is on and all is
@@ -83,6 +106,9 @@ pub fn check_at_start(inputs: &LogInputs) -> Result<(), String> {
     }
     if inputs.base_dir.is_none() {
         missing.push("a base folder for the log streams");
+    }
+    if !inputs.encryption_key {
+        missing.push("an encryption key for the delivery (chain.encryption_key_path)");
     }
     if missing.is_empty() {
         Ok(())
@@ -132,6 +158,7 @@ mod tests {
             chain_source: true,
             storage_mailboxes: 2,
             base_dir: Some(std::path::PathBuf::from("/var/lib/openinfra")),
+            encryption_key: true,
         }
     }
 
@@ -153,6 +180,7 @@ mod tests {
             chain_source: false,
             storage_mailboxes: 0,
             base_dir: None,
+            encryption_key: true,
         };
         assert_eq!(check_at_start(&inputs), Ok(()));
     }
@@ -179,6 +207,7 @@ mod tests {
             chain_source: false,
             storage_mailboxes: 0,
             base_dir: None,
+            encryption_key: true,
         };
         let error = check_at_start(&inputs).unwrap_err();
         assert!(error.contains("a chain source"));

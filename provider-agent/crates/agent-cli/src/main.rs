@@ -1485,17 +1485,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // ADR-053 OW1b: the tenant log switch is off by default. With it on, a missing setting refuses the
     // start, and the message names each one (log_wiring).
     let log_switch = log_wiring::enabled_from_env();
-    log_wiring::check_at_start(&log_wiring::LogInputs {
-        enabled: log_switch,
-        chain_source: chain_verifier.is_some(),
-        storage_mailboxes: config.chain.mailboxes.len(),
-        base_dir: config
-            .executor
-            .state_path
-            .parent()
-            .map(|dir| dir.to_path_buf()),
-    })
-    .map_err(|reason| anyhow::anyhow!(reason))?;
     // The observer the executor is given now; its real sources are installed later in the start, once
     // the delivery exists. With the switch off it is not given at all.
     let log_late = Arc::new(log_wiring::LateObserver::default());
@@ -1782,6 +1771,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-053 OW1b: with the tenant log switch on, a missing setting refuses the start, and the
+    // message names each one. Checked once the encryption key is known, before the executor is built.
+    log_wiring::check_for_start(
+        &config,
+        log_switch,
+        chain_verifier.is_some(),
+        encryption_keypair.is_some(),
+    )
+    .map_err(|reason| anyhow::anyhow!(reason))?;
     // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
     // with the reason and what to check, instead of sitting idle.
     if let Some(verifier) = chain_verifier.as_ref() {
@@ -5701,6 +5699,31 @@ mod tests {
         assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
         assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
         assert!(parse_chain_mode("banana").is_err());
+    }
+
+    /// The log switch's start check, on a config read by the real loader (ADR-053 OW1b).
+    #[test]
+    fn the_log_switch_checks_a_config_read_by_the_real_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let read = || parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        assert!(log_wiring::check_for_start(&read(), false, false, false).is_ok());
+
+        let error = log_wiring::check_for_start(&read(), true, false, false).unwrap_err();
+        assert!(error.contains("OPENINFRA_TENANT_LOGS_ENABLED"));
+        assert!(error.contains("a chain source"));
+        assert!(error.contains("storage mailbox"));
+        assert!(error.contains("encryption key"));
+
+        let mut configured = read();
+        configured.chain.mailboxes = vec!["https://storage.example:8443".to_string()];
+        let error = log_wiring::check_for_start(&configured, true, true, false).unwrap_err();
+        assert!(error.contains("encryption key"));
+        assert!(!error.contains("storage mailbox"));
+
+        assert!(log_wiring::check_for_start(&configured, true, true, true).is_ok());
     }
 
     /// The operator moves `chain_mode` while a join is still retrying: the id goes
