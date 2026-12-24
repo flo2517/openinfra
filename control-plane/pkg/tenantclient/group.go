@@ -252,9 +252,12 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		if err := CheckGroupCall(ctx, c); err != nil {
 			return result, err
 		}
-		if err := c.EnsureVersion(ctx); err != nil {
-			return result, err
-		}
+	}
+	// The runtime version is checked on every path: a resume is still encoded and delivered against it.
+	if err := c.EnsureVersion(ctx); err != nil {
+		return result, err
+	}
+	if !placed {
 		nonce, err := c.AccountNonce(ctx)
 		if err != nil {
 			return result, err

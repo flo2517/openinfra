@@ -139,10 +139,6 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// The runtime's call and the plan are checked before anything is signed.
-	if err := tenantclient.CheckGroupCall(ctx, client); err != nil {
-		return err
-	}
 	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, errOut)
 	if err != nil {
 		return err
@@ -188,6 +184,12 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	placed, err := client.GroupPlaced(ctx, submit)
 	if err != nil {
 		return err
+	}
+	if !placed {
+		// The runtime's call is checked before anything is signed; a placed group resumes without it.
+		if err := tenantclient.CheckGroupCall(ctx, client); err != nil {
+			return err
+		}
 	}
 	free, err := client.FreeBalance(ctx)
 	if err != nil {
