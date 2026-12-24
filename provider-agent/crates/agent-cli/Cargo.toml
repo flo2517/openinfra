@@ -88,6 +88,8 @@ num-bigint = "0.4"
 async-trait = "0.1"
 
 [dev-dependencies]
+# Test-only: a paused clock, for the ingress watch's timing.
+tokio = { version = "1.0", features = ["full", "test-util"] }
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"
