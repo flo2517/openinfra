@@ -15,6 +15,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/pki"
+	"github.com/openinfra/network/internal/storagedirectory"
 )
 
 // NodeAddress names a storage node as the tenant configures it:
@@ -325,19 +327,37 @@ type dialer struct {
 	keys        KeyResolver
 	// options are added to every connection; tests reach in-memory nodes.
 	options []grpc.DialOption
+	// allowPrivate is the development switch of the address rules.
+	allowPrivate bool
+	// guarded are the holders whose address came from a storage record.
+	guarded sync.Map
 }
+
+// guard makes every dial of holder follow the rules of record addresses.
+func (d *dialer) guard(holder string) { d.guarded.Store(holder, true) }
 
 func (d *dialer) dial(ctx context.Context, address NodeAddress) (*node, error) {
 	nodeKey, err := d.keys.NodeKey(ctx, address.Account)
 	if err != nil {
 		return nil, err
 	}
+	target := address.HostPort
+	if _, fromRecord := d.guarded.Load(address.String()); fromRecord {
+		if target, err = storagedirectory.Resolve(ctx, target, d.allowPrivate); err != nil {
+			return nil, err
+		}
+	}
+	return d.connect(address, target, pinnedTLSConfig(d.certificate, nodeKey))
+}
+
+// connect opens a connection to target, which is dialled as it is.
+func (d *dialer) connect(address NodeAddress, target string, config *tls.Config) (*node, error) {
 	options := append([]grpc.DialOption{
-		grpc.WithTransportCredentials(credentials.NewTLS(pinnedTLSConfig(d.certificate, nodeKey))),
+		grpc.WithTransportCredentials(credentials.NewTLS(config)),
 		// The header carries every leaf hash; a leaf is 1 MiB.
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(2 * LeafSize)),
 	}, d.options...)
-	conn, err := grpc.NewClient("passthrough:///"+address.HostPort, options...)
+	conn, err := grpc.NewClient("passthrough:///"+target, options...)
 	if err != nil {
 		return nil, err
 	}

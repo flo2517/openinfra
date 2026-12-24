@@ -199,7 +199,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 38, "transactionVersion": 25}, nil
+		return map[string]any{"specVersion": 41, "transactionVersion": 26}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
@@ -831,11 +831,9 @@ func TestRunSubmitsNothingWhenTheValidatorLeavesDuringAChallenge(t *testing.T) {
 	}
 }
 
-// Every validator scores a live provider with no signed record as failed, and the
-// pallet refuses a second submission with a payload_hash it already holds for the
-// round (CopiedEvidence). With one hash for all of them only one landed, the round
-// never reached its quorum, and the provider was never marked down (suite 96, run
-// 51289372116: "round ended without quorum" with submissions=1, every round).
+// Every validator scores a live provider with no signed record as failed. Each
+// one's payload_hash is its own, so its evidence can be told apart from the
+// others'.
 func TestValidatorsScoringAProviderWithNoRecordSendDistinctEvidence(t *testing.T) {
 	seen := map[[32]byte]bool{}
 	for range 3 {

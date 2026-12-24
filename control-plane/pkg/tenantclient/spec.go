@@ -113,6 +113,11 @@ type FunctionInputs struct {
 	MaxDurationMs uint64
 }
 
+// FunctionSlots is how many invocations of one function may run at once. The Agent's lease must
+// cover all of them, so a function commits FunctionSlots times its memory of RAM (FC2). It mirrors
+// the Agent's PER_FUNCTION_CONCURRENCY (agent-core invocation.rs).
+const FunctionSlots = 4
+
 // MaxFunctionMemoryMB and MaxFunctionDurationMs are the Stage 1 limits (ADR-061 Q3, §5).
 const (
 	MaxFunctionMemoryMB   = 512

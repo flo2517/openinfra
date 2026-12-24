@@ -469,6 +469,23 @@ signature costs the gateway nothing.
    mailbox. The gateway's configured mailbox list must carry it.
 4. The 64-block window and the 120 per minute budget are proposals; set them with the runtime slot time.
 
+## Amendment 4 (Accepted 2026-12-23, decided by the coordinator under Florian's delegation): a gateway changes its endpoint or key in place
+
+A gateway that moved to another address or replaced its transport key had to leave the registry and
+register again. In between it did not exist for the readers of the registry.
+
+- `update(endpoint, transport_key)` (`pallet-gateway`, `call_index` 3) replaces both values of a
+  registered gateway, signed by its account. An empty endpoint is refused.
+- No money moves: the bond stays the one held at registration, even if governance changed the amount
+  for new registrations since.
+- Everything proven for the old values ends with them. The ownership proof of Amendment 1 is made
+  again for the new endpoint and key, and a request signed with the old key fails from the finalized
+  block of the change.
+- Two gateways can still name the same endpoint or key; readers go by account.
+
+Tests required: only a registered gateway updates, its bond does not move, the new values are the
+ones read, and leaving still returns exactly the bond held.
+
 ## Known limit: the join's bound (GC16)
 
 The join and the revision store are bounded at 4096 leases per gateway. A declaration is
@@ -486,8 +503,8 @@ storage, which changes GR6's order (a withdrawal is recorded first) and is a sep
 
 ## Amendment 5 (Proposed): the last hop, from the gateway to the tenant's container
 
-Status: Proposed, 2026-12-23. Not accepted. Numbered 5 because Amendment 4 is taken by #895. No code may follow until a second security read clears it and the
-coordinator accepts it. It changes §2 (transport), GR1 and reader rule 5 (ports) and the record format, and it adds
+Status: Accepted by the coordinator, 2026-12-24, after the security reads. Numbered 5 because Amendment 4 is taken by #895. Code
+for the declaration route may follow; the route stays off until it is configured, and the relay stays off until its own items close. It changes §2 (transport), GR1 and reader rule 5 (ports) and the record format, and it adds
 a relay process. Opening any port on a real host is a separate decision for Florian and is not made here.
 
 ### Why
@@ -568,14 +585,23 @@ The gateway cannot be the way the Agent learns a declaration: the gateway finds 
 record, and that record exists only once the Agent knows the declaration. So the tenant gives the declaration to the
 Agent directly, through the mailbox of the lease:
 
-- The tenant's tool signs one declaration per gateway, and renews it. It puts the declaration in the mailbox of the
-  lease on a route of its own, next to the log grant (`/envelopes/{lease_id}/ingress`), sealed to the Agent's key, so the
-  mailbox learns neither the gateway's name nor the declaration.
-- Only the lease's consumer writes. One size limit: 8 KiB per declaration. At most 4 declarations per lease. Off by default.
-- The Agent pulls them with its other envelopes. It checks each one, the cheap checks first and the composite signature
-  last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision. It keeps the highest revision
-  per (lease, gateway), fills its table, opens the port and publishes the record.
-- A withdrawal arrives the same way, so it does not wait for the expiry.
+- The tenant's tool signs one declaration per gateway, and renews it. It puts each one in the mailbox of the
+  lease on a route of its own, next to the log grant: `/envelopes/{lease_id}/ingress/{slot}`, with slot 0 to 3
+  (at most four declarations per lease). The content is sealed to the Agent's key, so the mailbox learns neither
+  the gateway's name nor the declaration.
+- The frame is the signed bytes `scheme || signature || slot (1) || revision (LE u64) || not_after (LE u64) ||
+  sealed`. The signature covers the genesis, the lease, the slot, the revision, not_after and the digest of the
+  sealed part, so a frame cannot move to another slot or lease. The frame signature and the PUT signature both
+  verify against the lease's consumer, before anything is stored. Any other writer is refused.
+- A slot takes a frame only with a revision later than the slot's floor. The floor is kept while the lease lives,
+  also after the frame expires, so an old declaration cannot come back. A withdrawal is a later revision of the
+  same slot and stays until the lease ends or its not_after, whichever is first; a withdrawal's not_after should
+  be the longest the route allows.
+- One size limit: 8 KiB per declaration. Off by default: the route answers 404 until the mailbox is configured.
+- The Agent reads the four slots with its other envelopes. It checks each frame, the cheap checks first and the
+  composite signature last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision.
+  If two slots name the same gateway, it takes the later revision, keeps the highest revision per (lease, gateway),
+  fills its table, opens the port and publishes the record.
 - One lease has one container port C: a declaration for another gateway with another port is refused, because the
   record carries one container_port.
 

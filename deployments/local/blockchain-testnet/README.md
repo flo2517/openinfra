@@ -2,7 +2,7 @@
 
 This isolated Compose project runs two Aura authorities (Alice and Bob) plus a non-authoring observer. GRANDPA voters finalize blocks over the private Docker network. Only JSON-RPC ports `9954`–`9956` are published, all on loopback; peer-to-peer port `30333` remains internal. These ports avoid the main development stack's `9944` endpoint.
 
-The development keyring and the generated Control Plane bridge sudo account are strictly local fixtures. They provide reproducibility, not production governance. Never expose this network or reuse its keys.
+The development keyring and the generated sudo key are strictly local fixtures. They provide reproducibility, not production governance. Never expose this network or reuse its keys.
 
 From the repository root:
 

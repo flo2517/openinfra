@@ -1,8 +1,11 @@
 package metering
 
 import (
+	"context"
+
 	"crypto/ed25519"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +27,7 @@ func consumerFixtureWithLines(t *testing.T, n int) (*postgresFixture, []string) 
 		// Periods end in the past and move forward, so none is ahead of the clock.
 		response := f.signedResponse(uint64(i+1), uint64(f.now.Unix())-uint64(10*(n-i)))
 		response.Summary.CpuCoreSeconds += uint64(i) * 100
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		accepted, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil || accepted.Outcome != OutcomeAccepted {
 			t.Fatalf("statement %d: outcome=%s err=%v", i+1, accepted.Outcome, err)
@@ -267,7 +270,7 @@ func TestAnOperatorResolutionFreesAPayerSlot(t *testing.T) {
 	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "sixth"); !errors.Is(err, ErrDisputeLimitReached) {
 		t.Fatalf("sixth before resolution: err = %v, want ErrDisputeLimitReached", err)
 	}
-	resolved, err := f.service.ResolveDispute(ctx, first.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f))
+	resolved, err := f.service.ResolveDispute(ctx, first.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f), nil)
 	if err != nil || resolved.Status != DisputeStatusResolvedRefundPayer {
 		t.Fatalf("resolve: %+v, err=%v", resolved, err)
 	}
@@ -284,16 +287,16 @@ func TestResolveRefusesWhatIsNotAnOpenDispute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusOpen, operatorFor(t, f)); !errors.Is(err, ErrInvalidDisputeOutcome) {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusOpen, operatorFor(t, f), nil); !errors.Is(err, ErrInvalidDisputeOutcome) {
 		t.Fatalf("open as an outcome: err = %v, want ErrInvalidDisputeOutcome", err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, "00000000-0000-0000-0000-000000000000", DisputeStatusResolvedPayProvider, operatorFor(t, f)); !errors.Is(err, ErrDisputeNotFound) {
+	if _, err := f.service.ResolveDispute(ctx, "00000000-0000-0000-0000-000000000000", DisputeStatusResolvedPayProvider, operatorFor(t, f), nil); !errors.Is(err, ErrDisputeNotFound) {
 		t.Fatalf("unknown dispute: err = %v, want ErrDisputeNotFound", err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider, operatorFor(t, f)); err != nil {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider, operatorFor(t, f), nil); err != nil {
 		t.Fatalf("first resolution: %v", err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f)); !errors.Is(err, ErrDisputeNotOpen) {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f), nil); !errors.Is(err, ErrDisputeNotOpen) {
 		t.Fatalf("second resolution: err = %v, want ErrDisputeNotOpen", err)
 	}
 }
@@ -351,7 +354,7 @@ func TestTheTenantOfALineCannotDecideItsDispute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider, f.ownerID); !errors.Is(err, ErrDisputeResolverIsConsumer) {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider, f.ownerID, nil); !errors.Is(err, ErrDisputeResolverIsConsumer) {
 		t.Fatalf("tenant deciding its own dispute: err = %v, want ErrDisputeResolverIsConsumer", err)
 	}
 	var status string
@@ -369,7 +372,7 @@ func TestAResolutionRecordsWhoDecidedAndWhen(t *testing.T) {
 		t.Fatal(err)
 	}
 	operator := operatorFor(t, f)
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operator); err != nil {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operator, nil); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	var by string
@@ -379,5 +382,25 @@ func TestAResolutionRecordsWhoDecidedAndWhen(t *testing.T) {
 	}
 	if by != operator || at == nil {
 		t.Fatalf("resolved_by = %q (want %s), resolved_at = %v; both must be set by the same update", by, operator, at)
+	}
+}
+
+// A decision is kept only together with its audit row: when the recorder fails,
+// the dispute stays open.
+func TestAFailedResolutionRecordLeavesTheDisputeOpen(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	d, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failing := func(context.Context, pgx.Tx) error { return errors.New("audit write refused") }
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f), failing); err == nil {
+		t.Fatal("a failed audit write must fail the resolution")
+	}
+	var status string
+	if err := f.pool.QueryRow(ctx, `SELECT status FROM metering_disputes WHERE dispute_id=$1`, d.DisputeID).Scan(&status); err != nil || status != "open" {
+		t.Fatalf("status after the failed record = %q, err=%v, want open", status, err)
 	}
 }

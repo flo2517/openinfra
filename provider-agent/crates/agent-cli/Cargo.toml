@@ -9,6 +9,7 @@ sha2 = "0.10"
 agent-core = { path = "../agent-core" }
 agent-api = { path = "../agent-api" }
 agent-chain = { path = "../agent-chain" }
+agent-pgdb = { path = "../agent-pgdb" }
 agent-executor = { path = "../agent-executor" }
 agent-snapshot = { path = "../agent-snapshot" }
 agent-inventory = { path = "../agent-inventory" }

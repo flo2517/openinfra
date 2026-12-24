@@ -24,6 +24,7 @@ test("metering statements are signed over the shared bytes", () => {
   assert.ok(vectors.statements.length > 0);
   for (const v of vectors.statements) {
     const message = meteringSignedBytes({
+      genesisHash: fromHex(v.genesis_hash),
       workloadId: v.workload_id,
       leaseId: v.lease_id,
       sequence: BigInt(v.sequence),

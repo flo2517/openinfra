@@ -56,12 +56,111 @@ use agent_chain::delivery::{VerifiedSpec, VerifiedSpecHandler};
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::local_state::{LocalState, VerifiedDeploy};
+use agent_core::tenant::TenantAccount;
 use async_trait::async_trait;
 use prost::Message as _;
 use tracing::{info, warn};
 
-use crate::proto::{DeployRequest, ResourceLimits};
+use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
+
+/// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
+/// tenant (the account that signed the spec) and its end. The tenant's workload id is not part of
+/// it, so an admission can never be keyed by a name the tenant chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDatabaseLease {
+    pub lease_id: String,
+    pub tenant: TenantAccount,
+    pub lease_end_unix: i64,
+}
+
+#[async_trait]
+pub trait DatabaseAdmission: Send + Sync {
+    /// Admits (or refuses) the block for the verified lease. `Ok(true)` means this call created the
+    /// database; `Ok(false)` means it was already there from an earlier delivery of the spec (DP19).
+    async fn admit(
+        &self,
+        block: &DatabaseBlock,
+        lease: &VerifiedDatabaseLease,
+    ) -> Result<bool, String>;
+
+    /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
+    /// is stopped and its volume is removed, or it is refused if it cannot be undone.
+    async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
+}
+
+/// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
+/// is refused when no admission is wired, and otherwise goes to the admission with the verified
+/// lease.
+pub async fn decide_database_block(
+    admission: Option<&dyn DatabaseAdmission>,
+    block: Option<&DatabaseBlock>,
+    lease: &VerifiedDatabaseLease,
+) -> Result<bool, String> {
+    match (admission, block) {
+        (_, None) => Ok(false),
+        // ADR-075 Amendment 1: reuse of a retained volume is refused until its path is accepted.
+        (_, Some(block)) if !block.reuse_lease_id.is_empty() => Err(
+            "this spec asks to reuse a retained database volume (ADR-075 Amendment 1); reuse is \
+             refused until its path is accepted, so nothing was created"
+                .into(),
+        ),
+        (None, Some(_)) => Err(
+            "this spec carries a managed database block (ADR-058): the database path is not \
+             enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+        (Some(admission), Some(block)) => admission.admit(block, lease).await,
+    }
+}
+
+/// DP8: the database's CPU and memory, added to the workload's own, must fit the on-chain
+/// commitment. Figures round up, so a partial unit counts as a whole one. The storage figure is
+/// checked against the commitment's storage too.
+fn check_database_within_commitment(
+    block: &crate::proto::DatabaseBlock,
+    workload: Option<&ResourceLimits>,
+    scheduled: &agent_chain::codec::SchedulingRecord,
+    lease_id: u64,
+) -> Result<(), String> {
+    const MIB: u128 = 1024 * 1024;
+    const GIB: u128 = 1024 * 1024 * 1024;
+    let workload_millicores = workload
+        .map(|l| (f64::from(l.cpu_cores) * 1000.0).round().max(0.0) as u128)
+        .unwrap_or(0);
+    let database_millicores = u128::try_from(block.nano_cpus.max(0))
+        .unwrap_or(0)
+        .div_ceil(1_000_000);
+    if workload_millicores + database_millicores > u128::from(scheduled.cpu) {
+        return Err(format!(
+            "the workload and the database need {} millicores together, above the on-chain \
+             commitment of {} millicores for lease {lease_id}",
+            workload_millicores + database_millicores,
+            scheduled.cpu
+        ));
+    }
+    let workload_mb = workload.map(|l| l.memory_mb.max(0) as u128).unwrap_or(0);
+    let database_mb = u128::try_from(block.memory_bytes.max(0))
+        .unwrap_or(0)
+        .div_ceil(MIB);
+    if workload_mb + database_mb > u128::from(scheduled.ram) {
+        return Err(format!(
+            "the workload and the database need {} MB together, above the on-chain commitment \
+             of {} MB for lease {lease_id}",
+            workload_mb + database_mb,
+            scheduled.ram
+        ));
+    }
+    let database_gb = u128::from(block.storage_bytes).div_ceil(GIB);
+    if database_gb > u128::from(scheduled.storage) {
+        return Err(format!(
+            "the database storage of {database_gb} GB is above the on-chain commitment of {} GB \
+             for lease {lease_id}",
+            scheduled.storage
+        ));
+    }
+    Ok(())
+}
 
 /// The block-time mirror for the lease_end estimate (module doc): the
 /// runtime's Aura slot duration in milliseconds (MinimumPeriodTimesTwo =
@@ -116,12 +215,47 @@ pub struct SpecDeliveryHandler {
     /// (ADR-039 Amendment 1), when the attestation switch is on. Unset = nothing
     /// is written.
     attestor: Option<Arc<dyn RunningAttestor>>,
+    /// Makes an ordinary deploy's image from the lease's layers (ADR-077, field 17). Unset while the
+    /// image layers source is off: such a spec is then refused with that reason.
+    image_layers: Option<Arc<dyn ImageLayersPrepare>>,
+    /// The managed-database admission (ADR-058 §1). Unset: a database block is refused.
+    database: Option<Arc<dyn DatabaseAdmission>>,
+}
+
+/// ADR-077 (field 17): makes an ordinary deploy's image available from the lease's layers, and
+/// returns the local mirror reference the container is created from. An `Err` is the deployment's
+/// refusal for now: the pull watcher keeps the lease tracked and tries again until its deployment
+/// timeout, which is the start limit (LY11).
+#[async_trait]
+pub trait ImageLayersPrepare: Send + Sync {
+    /// The mirror reference to deploy, once the layers are here. An `Err` is a refusal or a try
+    /// later; the reason says which. The fetch runs aside, so this returns at once (IL6).
+    async fn prepare(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        manifest_digest: &str,
+    ) -> Result<String, String>;
+    /// The deploy of a prepared lease was refused. `Some` is a refusal for good: the layers are
+    /// given back. `None` is a try later: the prepared layers are kept, so the next try does not
+    /// download again (IL11).
+    async fn deploy_refused(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        final_reason: Option<String>,
+    );
+    /// The lease is abandoned or ended with nothing deployed: its layers are given back (IL7, IL7b).
+    async fn abandoned(&self, lease_id: u64);
 }
 
 /// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
 /// emitter implements it; tests use a recorder.
 pub trait RunningAttestor: Send + Sync {
     fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>);
+
+    /// A NOTICE entry (ADR-039 Amendment 5). Default: nothing recorded.
+    fn record_notice(&self, _workload_id: &str, _lease_id: u64, _payload: Vec<u8>) {}
 }
 
 /// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
@@ -139,8 +273,19 @@ impl SpecDeliveryHandler {
         self
     }
 
+    /// Turns on image layers for ordinary deploys (field 17). Without it such a spec is refused.
+    pub fn with_image_layers(mut self, prepare: Arc<dyn ImageLayersPrepare>) -> Self {
+        self.image_layers = Some(prepare);
+        self
+    }
+
     /// Records each pull deploy's RUNNING state through `attestor`. Without it
     /// nothing is written.
+    pub fn with_database_admission(mut self, admission: Arc<dyn DatabaseAdmission>) -> Self {
+        self.database = Some(admission);
+        self
+    }
+
     pub fn with_attestor(mut self, attestor: Arc<dyn RunningAttestor>) -> Self {
         self.attestor = Some(attestor);
         self
@@ -180,6 +325,8 @@ impl SpecDeliveryHandler {
             payment: None,
             exhausted_for: None,
             attestor: None,
+            image_layers: None,
+            database: None,
         }
     }
 
@@ -308,6 +455,14 @@ impl SpecDeliveryHandler {
                 block.memory_mb, scheduled.ram
             ));
         }
+        agent_chain::chain_records::compare_with_lease(
+            &self.local_state,
+            // The watcher only delivers leases of this provider.
+            &lease.provider,
+            lease_id,
+            lease,
+        )
+        .map_err(|error| format!("local state read failed: {error}"))?;
         let records = self
             .local_state
             .workloads_for_lease(&lease_id.to_string())
@@ -485,6 +640,28 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .await;
         }
 
+        // -- ADR-077 (field 17): an ordinary deploy's image comes from the lease's layers. The
+        // digest must be the one the image is pinned to, and the image is the mirror reference the
+        // layers make. With the source off, the spec is refused with that reason.
+        if let Some(block) = request.image_layers.as_ref() {
+            crate::validate_image_layers(block)
+                .map_err(|reason| format!("the spec's image layers are refused: {reason}"))?;
+            if !request
+                .image
+                .ends_with(&format!("@{}", block.manifest_digest))
+            {
+                return Err(
+                    "the spec's image is not pinned to the digest of its image layers".to_string(),
+                );
+            }
+            if self.image_layers.is_none() {
+                return Err(
+                    "the spec carries image layers (field 17), and this Agent's image layers source is off"
+                        .to_string(),
+                );
+            }
+        }
+
         // -- ADR-051 §3: the sealed spec's secret section is checked against
         // the accepted limits here, before any chain read; the executor then
         // writes the values to the workload's memory-backed secret directory
@@ -508,6 +685,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             let binding = agent_core::local_state::RotationBinding {
                 tsi_public_key: request.tsi_public_key.clone(),
                 secret_names: request.secrets.iter().map(|s| s.name.clone()).collect(),
+                commitment: Some(lease.resource_hash),
             };
             self.local_state
                 .store_rotation_binding(&lease_id.to_string(), &binding)
@@ -559,10 +737,22 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .read_confirmation(lease_id)
             .await
             .map_err(|error| format!("chain read failed: {error}"))?;
-        let records = self
+        agent_chain::chain_records::compare_with_lease(
+            &self.local_state,
+            // The watcher only delivers leases of this provider.
+            &lease.provider,
+            lease_id,
+            &lease,
+        )
+        .map_err(|error| format!("local state read failed: {error}"))?;
+        // DP14: a database recorded under this lease is not one of the lease's workloads.
+        let records: Vec<_> = self
             .local_state
             .workloads_for_lease(&request.lease_id)
-            .map_err(|error| format!("local state read failed: {error}"))?;
+            .map_err(|error| format!("local state read failed: {error}"))?
+            .into_iter()
+            .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
+            .collect();
         if confirmation != 0
             && !records
                 .iter()
@@ -610,17 +800,86 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .await?;
         }
 
+        // -- ADR-077 (IL6, IL7): the layers are fetched only now, after every check above, and
+        // aside: a fetch that is not finished is a try later, so the pull watcher is not held. The
+        // prepared reference is what the deploy runs.
+        // IL11: the executor's own request checks run before any layer is fetched for the request.
+        if request.image_layers.is_some() {
+            self.executor
+                .check_deploy(&request)
+                .await
+                .map_err(|error| format!("executor refused the deploy: {error}"))?;
+        }
+        let prepared = match request.image_layers.as_ref() {
+            Some(block) => {
+                let prepare = self
+                    .image_layers
+                    .as_ref()
+                    .ok_or_else(|| "this Agent's image layers source is off".to_string())?;
+                request.image = prepare
+                    .prepare(tenant, lease_id, &block.manifest_digest)
+                    .await?;
+                Some(Arc::clone(prepare))
+            }
+            None => None,
+        };
+
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
         // run unchanged), then queue the confirmation exactly as the push
         // path does: the executor persisted the lease_id -> container
         // record BEFORE returning, so the submission can never precede the
         // durable mapping.
-        let container_id = self
+        // ADR-058 (tenant side, amendment 3), after every lease check (DP6): a database block is
+        // decided only for a spec that passed them, so nothing is created for a refused spec.
+        let database_lease = VerifiedDatabaseLease {
+            lease_id: lease_id.to_string(),
+            tenant,
+            lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+        };
+        if let Some(block) = request.database.as_ref() {
+            check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
+        }
+        self.local_state
+            .expect_workload(&request.workload_id, &request.lease_id, lease.resource_hash)
+            .map_err(|error| format!("the lease's commitment is not kept: {error}"))?;
+        // DP19: only a database this call created is withdrawn when the deploy fails; one placed by an
+        // earlier delivery of the same spec is left alone.
+        let database_created_here = decide_database_block(
+            self.database.as_deref(),
+            request.database.as_ref(),
+            &database_lease,
+        )
+        .await
+        .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        // Deploy through the same executor, then refuse or record. IL11: a refused deploy keeps the
+        // prepared layers for the next try, unless the request itself is refused for good, in which
+        // case they are given back.
+        let deployed = self
             .executor
             .deploy_for_tenant(request.clone(), tenant)
-            .await
-            .map_err(|error| format!("executor refused the deploy: {error}"))?;
+            .await;
+        if let (Some(prepare), Err(error)) = (prepared.as_ref(), deployed.as_ref()) {
+            let final_reason = self
+                .executor
+                .refused_for_good(error)
+                .then(|| format!("executor refused the deploy: {error}"));
+            prepare.deploy_refused(tenant, lease_id, final_reason).await;
+        }
+        let container_id = match deployed {
+            Ok(container_id) => container_id,
+            Err(error) => {
+                // DP14: a database placed for this spec is undone when the workload's deploy fails.
+                if let (Some(admission), true) = (self.database.as_deref(), database_created_here) {
+                    if let Err(undo) = admission.withdraw(&database_lease).await {
+                        return Err(format!(
+                            "executor refused the deploy: {error}; the database could not be withdrawn: {undo}"
+                        ));
+                    }
+                }
+                return Err(format!("executor refused the deploy: {error}"));
+            }
+        };
         info!(
             lease_id,
             workload_id = %request.workload_id,
@@ -657,7 +916,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     &container_id,
                     crate::attestation_payload::Commitment::Verified(lease.resource_hash),
                 ) {
-                    Ok(payload) => attestor.record_running(&request.workload_id, lease_id, payload),
+                    Ok(payload) => {
+                        attestor.record_running(&request.workload_id, lease_id, payload);
+                        // ADR-039 Amendment 5: the term's end is known now, so the
+                        // tenant can read the planned stop before it happens.
+                        attestor.record_notice(
+                            &request.workload_id,
+                            lease_id,
+                            crate::attestation_payload::lease_end_notice(u64::from(lease.end)),
+                        );
+                    }
                     Err(reason) => warn!(
                         lease_id,
                         "deploy succeeded but the attestation was refused ({reason}): not attested"
@@ -678,6 +946,23 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // network, and a value set after the first start would move the workload
         // on the next restart. It is set by the tenant-aware deploy, before a start.
         Ok(())
+    }
+
+    async fn on_abandoned(&self, lease_id: u64) {
+        // IL7: a lease with no workload record holds nothing of the Agent's, so its layers (kept
+        // aside by the prepare) are given back. A lease with a record keeps them: its deploy
+        // owns them.
+        let Some(prepare) = self.image_layers.as_ref() else {
+            return;
+        };
+        let held = self
+            .local_state
+            .workloads_for_lease(&lease_id.to_string())
+            .map(|records| !records.is_empty())
+            .unwrap_or(true);
+        if !held {
+            prepare.abandoned(lease_id).await;
+        }
     }
 }
 
@@ -809,6 +1094,35 @@ mod tests {
         async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String> {
             self.deploys.lock().unwrap().push(req);
             Ok("container-pull-1".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed by this hook")
+        }
+    }
+
+    /// Refuses every deploy; `for_good` says whether the refusal is the request's own.
+    struct FailingExecutor {
+        for_good: bool,
+    }
+
+    #[async_trait]
+    impl Executor for FailingExecutor {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("no capacity for this workload")
+        }
+        fn refused_for_good(&self, _error: &anyhow::Error) -> bool {
+            self.for_good
         }
         async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
             Ok(())
@@ -1048,6 +1362,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                 },
                 8,
             )
@@ -1350,13 +1665,24 @@ mod tests {
         );
     }
 
-    /// Records each RUNNING state the handler asks to write (ADR-039 Amendment 1).
+    /// Records each RUNNING state (`.0`) and each NOTICE (`.1`) the handler asks
+    /// to write (ADR-039 Amendments 1 and 5).
     #[derive(Default)]
-    struct RecordingAttestor(std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>);
+    struct RecordingAttestor(
+        std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>,
+        std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>,
+    );
 
     impl super::RunningAttestor for RecordingAttestor {
         fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
             self.0
+                .lock()
+                .unwrap()
+                .push((workload_id.to_string(), lease_id, payload));
+        }
+
+        fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.1
                 .lock()
                 .unwrap()
                 .push((workload_id.to_string(), lease_id, payload));
@@ -1417,6 +1743,16 @@ mod tests {
                 && payload.contains("\"commitment_status\":\"verified\""),
             "{payload}"
         );
+        // ADR-039 Amendment 5: the same deploy also names its planned stop, the
+        // lease's own end block, once.
+        let notices = attestor.1.lock().unwrap();
+        assert_eq!(notices.len(), 1, "one LEASE_END notice for one deploy");
+        assert_eq!(notices[0].0, "tenant-wl-1");
+        assert_eq!(notices[0].1, 4294967303);
+        assert_eq!(
+            String::from_utf8(notices[0].2.clone()).unwrap(),
+            r#"{"cause":"LEASE_END","layout":2,"planned_stop_block":5000,"state":"NOTICE"}"#
+        );
     }
 
     #[tokio::test]
@@ -1467,6 +1803,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                 },
                 8,
             )
@@ -1515,6 +1852,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                 },
                 8,
             )
@@ -1833,6 +2171,252 @@ mod tests {
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
+    /// ADR-077 field 17: a fixed answer from the layers, and the digests it was asked for.
+    struct PrepareDouble {
+        answer: Result<String, String>,
+        asked: std::sync::Mutex<Vec<String>>,
+        released: std::sync::Mutex<Vec<(u64, bool)>>,
+        abandoned: std::sync::Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl ImageLayersPrepare for PrepareDouble {
+        async fn prepare(
+            &self,
+            _tenant: agent_core::TenantAccount,
+            _lease_id: u64,
+            manifest_digest: &str,
+        ) -> Result<String, String> {
+            self.asked.lock().unwrap().push(manifest_digest.to_string());
+            self.answer.clone()
+        }
+
+        async fn deploy_refused(
+            &self,
+            _tenant: agent_core::TenantAccount,
+            lease_id: u64,
+            final_reason: Option<String>,
+        ) {
+            self.released
+                .lock()
+                .unwrap()
+                .push((lease_id, final_reason.is_some()));
+        }
+
+        async fn abandoned(&self, lease_id: u64) {
+            self.abandoned.lock().unwrap().push(lease_id);
+        }
+    }
+
+    fn layers_spec(image: &str, manifest_digest: &str) -> Vec<u8> {
+        let request = DeployRequest {
+            workload_id: "tenant-wl-il".to_string(),
+            image: image.to_string(),
+            image_layers: Some(crate::proto::ImageLayers {
+                manifest_digest: manifest_digest.to_string(),
+            }),
+            ..Default::default()
+        };
+        let mut out = vec![0x5au8; SPEC_SALT_LEN];
+        out.extend_from_slice(&request.encode_to_vec());
+        out
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_spec_with_layers_deploys_the_mirror_reference_it_was_given() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let image = format!("registry.example/app@{digest}");
+        let mirror = format!("127.0.0.1:5055/app@{digest}");
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok(mirror.clone()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        handler
+            .on_verified_spec(verified(layers_spec(&image, &digest)))
+            .await
+            .expect("the layers are there");
+        assert_eq!(*prepare.asked.lock().unwrap(), vec![digest.clone()]);
+        // IL7: a deployed lease keeps its layers; the hook only forgets its prepared state.
+        assert!(
+            prepare.released.lock().unwrap().is_empty(),
+            "a deployed lease gives nothing back"
+        );
+        let deploys = executor.deploys.lock().unwrap();
+        assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].image, mirror);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_spec_with_layers_is_refused_while_the_source_is_off() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(layers_spec(
+                &format!("registry.example/app@{digest}"),
+                &digest,
+            )))
+            .await
+            .expect_err("the source is off");
+        assert!(refused.contains("source is off"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn layers_for_a_different_digest_than_the_image_are_refused_before_any_fetch() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let other = format!("sha256:{}", "d".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(layers_spec(
+                &format!("registry.example/app@{digest}"),
+                &other,
+            )))
+            .await
+            .expect_err("the digests differ");
+        assert!(refused.contains("not pinned"), "{refused}");
+        assert!(prepare.asked.lock().unwrap().is_empty());
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn layers_not_here_yet_leave_the_deploy_for_a_later_try() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Err("the image layers are not here yet, tried again".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(layers_spec(
+                &format!("registry.example/app@{digest}"),
+                &digest,
+            )))
+            .await
+            .expect_err("not yet");
+        assert!(refused.contains("not here yet"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    /// IL11: a deploy refused before any record leaves the prepared layers for the next try; a
+    /// refusal of the request itself is final and gives them back.
+    #[tokio::test]
+    async fn il11_a_refused_deploy_keeps_the_layers_unless_the_request_is_refused_for_good() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (for_good, expected) in [(false, false), (true, true)] {
+            let executor = Arc::new(FailingExecutor { for_good });
+            let (handler, _dir) = handler(executor, 0);
+            let prepare = Arc::new(PrepareDouble {
+                answer: Ok("127.0.0.1:5055/app@x".to_string()),
+                asked: std::sync::Mutex::new(Vec::new()),
+                released: std::sync::Mutex::new(Vec::new()),
+                abandoned: std::sync::Mutex::new(Vec::new()),
+            });
+            let handler = handler.with_image_layers(prepare.clone());
+            let handler: &dyn VerifiedSpecHandler = &handler;
+            let refused = handler
+                .on_verified_spec(verified(layers_spec(
+                    &format!("registry.example/app@{digest}"),
+                    &digest,
+                )))
+                .await;
+            assert!(refused.is_err());
+            assert_eq!(
+                *prepare.released.lock().unwrap(),
+                vec![(4294967303, expected)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn il7_an_abandoned_lease_with_no_record_gives_its_layers_back() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        handler.on_abandoned(77).await;
+        assert_eq!(*prepare.abandoned.lock().unwrap(), vec![77]);
+        // Without the layers source there is nothing to give back.
+        let (plain, _dir2) = self::handler(Arc::clone(&executor), 0);
+        plain.on_abandoned(77).await;
+    }
+
+    #[tokio::test]
+    async fn il7_a_spec_refused_by_the_checks_never_reaches_the_layers() {
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        // A memory limit above the on-chain commitment: refused by the check, before any fetch.
+        let request = DeployRequest {
+            workload_id: "tenant-wl-il7".to_string(),
+            image: format!("registry.example/app@{digest}"),
+            image_layers: Some(crate::proto::ImageLayers {
+                manifest_digest: digest.clone(),
+            }),
+            limits: Some(crate::proto::ResourceLimits {
+                cpu_cores: 1.0,
+                memory_mb: 1 << 40,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+        assert!(handler.on_verified_spec(verified(spec)).await.is_err());
+        assert!(
+            prepare.asked.lock().unwrap().is_empty(),
+            "no fetch before the checks pass"
+        );
+        assert!(prepare.released.lock().unwrap().is_empty());
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
     fn handler_plain(executor: Arc<RecordingExecutor>) -> (SpecDeliveryHandler, tempfile::TempDir) {
         handler(executor, 0)
     }
@@ -1843,6 +2427,7 @@ mod tests {
             deploys: std::sync::Mutex::new(Vec::new()),
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let state = Arc::clone(&handler.local_state);
         let handler: &dyn VerifiedSpecHandler = &handler;
         let with_secrets = |secrets: Vec<SecretFile>| {
             let request = DeployRequest {
@@ -1881,6 +2466,9 @@ mod tests {
         assert_eq!(deploys.len(), 1);
         assert_eq!(deploys[0].secrets.len(), 1);
         assert_eq!(deploys[0].secrets[0].value, canary);
+        // It cannot be restarted, but its record can be compared with its lease.
+        let kept = state.kept_commitment("tenant-wl-s", "4294967303");
+        assert_eq!(kept.expect("read"), Some([0x33; 32]));
     }
 
     #[tokio::test]

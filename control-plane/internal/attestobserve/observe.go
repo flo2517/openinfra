@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/eventlog"
@@ -72,12 +73,28 @@ type TenantCalls struct {
 }
 
 // Result is what observe prints for one lease's attested log.
-// Notice is a planned stop the Agent signed (ADR-039 Amendment 5): its cause and
-// the planned Unix time, on the Agent's clock.
+// Notice is a planned stop the Agent signed (ADR-039 Amendment 5). Planned says
+// it in words: the Unix time on the Agent's clock for ESCROW_EXHAUSTED, the
+// block for LEASE_END. The numbers stay in the other fields.
 type Notice struct {
-	Sequence        uint64 `json:"sequence"`
-	Cause           string `json:"cause"`
-	PlannedStopUnix uint64 `json:"planned_stop_unix"`
+	Sequence         uint64 `json:"sequence"`
+	Cause            string `json:"cause"`
+	Planned          string `json:"planned"`
+	PlannedStopUnix  uint64 `json:"planned_stop_unix,omitempty"`
+	PlannedStopBlock uint64 `json:"planned_stop_block,omitempty"`
+}
+
+func newNotice(sequence uint64, p Payload) Notice {
+	n := Notice{Sequence: sequence, Cause: p.Cause}
+	if p.Cause == "LEASE_END" {
+		n.PlannedStopBlock = p.PlannedStopBlock
+		n.Planned = fmt.Sprintf("the lease's term ends at block %d", p.PlannedStopBlock)
+	} else {
+		n.PlannedStopUnix = p.PlannedStopUnix
+		n.Planned = fmt.Sprintf("planned stop at %s (Unix %d, the Agent's clock)",
+			time.Unix(int64(p.PlannedStopUnix), 0).UTC().Format(time.RFC3339), p.PlannedStopUnix)
+	}
+	return n
 }
 
 type Result struct {
@@ -195,7 +212,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		}
 		payloads[i] = p
 		if p.State == "NOTICE" {
-			result.Notices = append(result.Notices, Notice{Sequence: entry.Sequence, Cause: p.Cause, PlannedStopUnix: p.PlannedStopUnix})
+			result.Notices = append(result.Notices, newNotice(entry.Sequence, p))
 		}
 		check := "provider"
 		if export.ProviderKeyHistory {
@@ -398,4 +415,15 @@ func checkHead(export blockchainbridge.TenantExport) error {
 		}
 	}
 	return nil
+}
+
+// AbandonedSubject is the subject an abandoned lease's entries are filed under
+// (ADR-039 Amendment 6): the provider's subject prefix, then the tenant spec's
+// commitment as 0x and lowercase hex. The Agent writes that commitment, read
+// from the scheduling record, because an abandoned lease did not start in time, and the Agent does not know why.
+// The caller passes the spec the tenant signed, and the entries of this subject
+// are the ones to give to Observe.
+func AbandonedSubject(providerID string, specBytes []byte) string {
+	hash := blockchainbridge.CanonicalSpecHashV2(specBytes)
+	return providerID + ":0x" + hex.EncodeToString(hash[:])
 }

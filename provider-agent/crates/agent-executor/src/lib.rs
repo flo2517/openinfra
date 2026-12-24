@@ -43,6 +43,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tenant_network::name_of as tenant_network_name;
+#[cfg(any(test, feature = "test-support"))]
+pub use tenant_network::policy_for_tests;
 pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -437,6 +439,126 @@ fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
     (well_formed && valid_image_name(name)).then_some((name, digest))
 }
 
+/// IL1: the longest one Docker call for a removal may take before the Agent gives up on it for now.
+const IMAGE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// IL1: the most removals one pass asks Docker for. The rest wait for the next pass.
+const MAX_IMAGE_REMOVALS_PER_PASS: usize = 16;
+
+/// What one bounded removal came to (IL1).
+enum Removal {
+    Done,
+    /// Docker answered no: the reference is kept for a later pass.
+    Failed(String),
+    /// Docker did not answer in time: the pass stops here, and the rest waits.
+    TimedOut,
+}
+
+/// One removal, bounded by `IMAGE_REMOVE_TIMEOUT`.
+async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Removal {
+    match tokio::time::timeout(
+        IMAGE_REMOVE_TIMEOUT,
+        engine.remove_image_reference(reference),
+    )
+    .await
+    {
+        Ok(Ok(())) => Removal::Done,
+        Ok(Err(error)) => Removal::Failed(error.to_string()),
+        Err(_) => Removal::TimedOut,
+    }
+}
+
+/// IL1: where the next pass starts in the pending list, so that references which keep failing
+/// do not starve the rest. Each pass moves on by one pass's worth.
+static REMOVAL_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The references one pass asks Docker for: a window of the pending list, rotated by the cursor.
+fn removal_window(pending: &[String], cursor: usize) -> Vec<String> {
+    let n = pending.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let start = cursor % n;
+    (0..n.min(MAX_IMAGE_REMOVALS_PER_PASS))
+        .map(|i| pending[(start + i) % n].clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod il1_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_takes_a_window_that_moves_on_so_no_reference_is_starved() {
+        let pending: Vec<String> = (0..40).map(|i| format!("r{i:02}")).collect();
+        let first = removal_window(&pending, 0);
+        let second = removal_window(&pending, MAX_IMAGE_REMOVALS_PER_PASS);
+        let third = removal_window(&pending, 2 * MAX_IMAGE_REMOVALS_PER_PASS);
+        assert_eq!(first.len(), MAX_IMAGE_REMOVALS_PER_PASS);
+        assert_eq!(first[0], "r00");
+        assert_eq!(second[0], "r16");
+        assert_eq!(third[0], "r32");
+        let mut reached: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for pass in 0..3 {
+            reached.extend(removal_window(&pending, pass * MAX_IMAGE_REMOVALS_PER_PASS));
+        }
+        assert_eq!(reached.len(), 40);
+        assert!(removal_window(&[], 5).is_empty());
+    }
+}
+
+/// IL5 / ADR-077: a pinned reference under this Agent's own mirror: the mirror's address, a strict
+/// path, and a sha256 digest. Returned in the same shape as [`pinned_image_parts`].
+fn pinned_mirror_parts<'a>(image: &'a str, mirror: &str) -> Option<(&'a str, &'a str)> {
+    let (name, digest) = image.rsplit_once("@sha256:")?;
+    let well_formed = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let path = name.strip_prefix(mirror)?.strip_prefix('/')?;
+    let loopback = mirror
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    (well_formed && loopback && path.split('/').all(valid_name_component)).then_some((name, digest))
+}
+
+/// IL4: a loopback `host:port` mirror name, a strict path, and an optional sha256 digest. Only
+/// names of this shape reach the removal call, so no part of the string can add a request path.
+fn removable_mirror_reference(reference: &str) -> bool {
+    let name = match reference.rsplit_once("@sha256:") {
+        Some((name, digest)) => {
+            let well_formed = digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if !well_formed {
+                return false;
+            }
+            name
+        }
+        None => reference,
+    };
+    let Some((host, path)) = name.split_once('/') else {
+        return false;
+    };
+    let loopback = host
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    loopback && path.split('/').all(valid_name_component)
+}
+
+/// One path component of an image name: lowercase letters and digits, with `.`, `_` and `-`
+/// between them.
+fn valid_name_component(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    !bytes.is_empty()
+        && bytes.first().is_some_and(|byte| alnum(*byte))
+        && bytes.last().is_some_and(|byte| alnum(*byte))
+        && bytes
+            .iter()
+            .all(|byte| alnum(*byte) || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// IP1: the image name is validated strictly before it reaches the engine.
 fn valid_image_name(name: &str) -> bool {
     fn component(text: &str) -> bool {
@@ -628,6 +750,9 @@ pub struct BollardEngine {
     /// Shared with the snapshot pass: a container that mounts a volume being read
     /// cannot start until the pass ends.
     gate: agent_core::gate::Gate,
+    /// ADR-077: this Agent's own layer mirror, when the image layers are on. Only a pinned
+    /// reference under it is accepted besides a registry name (IL5).
+    mirror: Option<String>,
 }
 
 /// The Docker Engine major versions this Agent is tested with. Another one can
@@ -679,7 +804,14 @@ impl BollardEngine {
             // instead of `tc`), not a second privilege or a second
             // command-execution abstraction.
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+            mirror: None,
         })
+    }
+
+    /// Names this Agent's layer mirror, so a pinned reference under it passes the image check.
+    pub fn with_mirror(mut self, mirror: Option<String>) -> Self {
+        self.mirror = mirror;
+        self
     }
 
     /// The same checks over a client the caller already holds: the function
@@ -691,6 +823,7 @@ impl BollardEngine {
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+            mirror: None,
         }
     }
 
@@ -777,11 +910,17 @@ impl BollardEngine {
     /// contain that digest. A local image that matches by name but not by
     /// digest is refused, never used.
     async fn ensure_pinned_image_present(&self, image: &str) -> Result<(), ExecutorError> {
-        let (_, digest) = pinned_image_parts(image).ok_or_else(|| {
-            ExecutorError::InvalidRequest(
-                "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
-            )
-        })?;
+        let (_, digest) = pinned_image_parts(image)
+            .or_else(|| {
+                self.mirror
+                    .as_deref()
+                    .and_then(|mirror| pinned_mirror_parts(image, mirror))
+            })
+            .ok_or_else(|| {
+                ExecutorError::InvalidRequest(
+                    "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
+                )
+            })?;
         // IP1: the inspect calls are bounded.
         let first = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
             .await
@@ -1571,6 +1710,12 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+        // IL4: a reference handed to Docker must be a loopback mirror name, strictly formed.
+        if !removable_mirror_reference(reference) {
+            return Err(ExecutorError::InvalidRequest(
+                "refusing to remove an image that is not a loopback mirror reference".to_string(),
+            ));
+        }
         match self.docker.remove_image(reference, None, None).await {
             Ok(_) => Ok(()),
             // Already gone: the removal is done.
@@ -2009,6 +2154,15 @@ pub struct ImageLayerRecords {
     pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 }
 
+/// Told when a workload's container runs and when the workload ends. Both calls run on the
+/// executor's save path: they must not block, and a panic in them is caught, never the executor's.
+pub trait WorkloadObserver: Send + Sync {
+    /// The workload's container is running for its lease.
+    fn running(&self, workload_id: &str, lease_id: u64, container_id: &str);
+    /// The workload has ended: stopped, failed or lost.
+    fn ended(&self, workload_id: &str);
+}
+
 pub struct DockerExecutor {
     engine: Arc<dyn ContainerEngine>,
     /// ADR-077: `None` unless the mirror is on. Then lease end removes this
@@ -2021,7 +2175,12 @@ pub struct DockerExecutor {
     /// ADR-054: the GPU refs this Agent may assign. Empty unless passthrough
     /// is enabled and the inventory enumerated devices.
     gpu_devices: Vec<String>,
-    operation_lock: Mutex<()>,
+    /// Shared with the database write gate (DP27): one lock orders every stop, start and gate step.
+    operation_lock: std::sync::Arc<Mutex<()>>,
+    /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
+    observer: Option<Arc<dyn WorkloadObserver>>,
+    /// The workloads the observer was told are running, so an end is told once.
+    observed: std::sync::Mutex<HashSet<String>>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
     /// #146: per-workload usage accumulators between `usage_summary` calls.
@@ -2084,6 +2243,73 @@ impl Drop for VolumeDeletion {
 }
 
 impl DockerExecutor {
+    /// Installs the observer. Called once, before the executor serves a workload.
+    pub fn with_observer(mut self, observer: Arc<dyn WorkloadObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Saves a workload record, then tells the observer about its phase. Every save of the
+    /// executor goes through here, so a new transition cannot skip the observer.
+    fn save_workload(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
+        self.state.store_workload(record)?;
+        self.notify_observer(record);
+        Ok(())
+    }
+
+    /// Restart: each workload the state holds is told once, so a running one gets its session
+    /// back and an ended one does not.
+    pub fn resume_observer(&self) -> Result<(), LocalStateError> {
+        for record in self.state.workloads()? {
+            self.notify_observer(&record);
+        }
+        Ok(())
+    }
+
+    fn notify_observer(&self, record: &WorkloadRecord) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        let workload_id = record.workload_id.clone();
+        enum Told {
+            Running(u64, String),
+            Ended,
+        }
+        // The observer is called without the lock, so it may take its own locks.
+        let told = {
+            let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
+            match record.phase {
+                WorkloadPhase::Running => match (
+                    record.lease_id.parse::<u64>(),
+                    record.container_id.as_deref(),
+                ) {
+                    (Ok(lease), Some(container)) if observed.insert(workload_id.clone()) => {
+                        Some(Told::Running(lease, container.to_string()))
+                    }
+                    _ => None,
+                },
+                WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Lost => {
+                    observed.remove(&workload_id).then_some(Told::Ended)
+                }
+                _ => None,
+            }
+        };
+        let outcome = match told {
+            Some(Told::Running(lease, container)) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.running(&workload_id, lease, &container)
+                }))
+            }
+            Some(Told::Ended) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.ended(&workload_id)
+            })),
+            None => return,
+        };
+        if outcome.is_err() {
+            warn!(%workload_id, "the workload observer panicked; the executor carries on");
+        }
+    }
+
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,
@@ -2098,9 +2324,20 @@ impl DockerExecutor {
         settings: ExecutorSettings,
         gate: agent_core::gate::Gate,
     ) -> Result<Self, ExecutorError> {
+        Self::connect_with_gate_and_mirror(state, settings, gate, None).await
+    }
+
+    /// As `connect_with_gate`, and names this Agent's layer mirror to the engine (ADR-077).
+    pub async fn connect_with_gate_and_mirror(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+        gate: agent_core::gate::Gate,
+        mirror: Option<String>,
+    ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         let engine = BollardEngine::connect_with_gate(gate)?
-            .with_probe_image(settings.isolation_probe_image.clone());
+            .with_probe_image(settings.isolation_probe_image.clone())
+            .with_mirror(mirror);
         engine.report_version().await;
         let executor = Self {
             engine: Arc::new(engine),
@@ -2110,7 +2347,9 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
+            observer: None,
+            observed: std::sync::Mutex::new(HashSet::new()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2136,7 +2375,9 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
+            observer: None,
+            observed: std::sync::Mutex::new(HashSet::new()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2164,13 +2405,13 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped {
+        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
             return Ok(());
         }
         // A stop is final: the Agent never starts this workload again on its
         // own (ADR-079), even if what follows fails.
         if record.verified_deploy.take().is_some() {
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
         }
         let Some(container_id) = record.container_id.clone() else {
             // Nothing was created (the deploy failed or never finished):
@@ -2178,19 +2419,20 @@ impl DockerExecutor {
             // that no longer exists may have left.
             self.erase_secrets(workload_id);
             self.drop_workload_volumes(workload_id).await;
+            self.state.clear_gate_stop(workload_id)?;
             record.phase = WorkloadPhase::Stopped;
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
             return Ok(());
         };
         // A failed workload stays failed, but what it left behind goes.
         if record.phase == WorkloadPhase::Failed {
             self.erase_secrets(workload_id);
             self.discard_container(&mut record).await;
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
             return Ok(());
         }
         record.phase = WorkloadPhase::Stopping;
-        self.state.store_workload(&record)?;
+        self.save_workload(&record)?;
         // Issue #17: a stopped container is also removed, or it stays on the
         // host forever. A container that no longer exists is already both.
         match self.stop_and_remove(&container_id).await {
@@ -2201,9 +2443,32 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await;
-        record.phase = WorkloadPhase::Stopped;
-        self.state.store_workload(&record)?;
+        // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
+        // recorded first, so a crash after this point still leaves the record to be finished on the
+        // next pass; only then is the volume left alone.
+        let retained = agent_core::local_state::is_database_record_id(workload_id)
+            && self
+                .state
+                .retain_volume_until(
+                    workload_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or(0)
+                        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+                )?
+                .is_some();
+        if !retained {
+            self.drop_workload_volumes(workload_id).await;
+        }
+        // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
+        self.state.clear_gate_stop(workload_id)?;
+        record.phase = if retained {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
+        self.save_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
     }
@@ -2269,7 +2534,7 @@ impl DockerExecutor {
         self.drop_workload_volumes(workload_id).await;
         record.container_id = None;
         record.phase = WorkloadPhase::Stopped;
-        self.state.store_workload(&record)?;
+        self.save_workload(&record)?;
         info!(%workload_id, "removed a workload whose lease is closed");
         Ok(())
     }
@@ -2278,6 +2543,86 @@ impl DockerExecutor {
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
         self
+    }
+
+    /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
+    /// Agent's own layer mirror (ADR-077, IL5).
+    /// IL9: a mirror reference is accepted only when this lease's own layers serve exactly that
+    /// reference for its digest, the one the layer fetch registered. A reference that only has
+    /// this Agent's mirror address and a well-formed digest is not enough: another tenant's or
+    /// another lease's copy never answers for this lease. A digest-pinned reference of a public
+    /// registry is not a mirror reference, and passes here.
+    fn check_served_mirror_reference(
+        &self,
+        request: &DeployRequest,
+        tenant: Option<&TenantAccount>,
+    ) -> Result<()> {
+        let Some(layers) = self.image_layers.as_ref() else {
+            return Ok(());
+        };
+        // Any name under this Agent's mirror is a mirror reference, whatever else is wrong with it:
+        // it must be the one the lease serves. Names elsewhere are not this check's business.
+        if !request.image.starts_with(&format!("{}/", layers.mirror)) {
+            return Ok(());
+        }
+        let Some((_, hex)) = request.image.rsplit_once("@sha256:") else {
+            return Err(ExecutorError::InvalidRequest(
+                "a mirror reference must be pinned by digest".to_string(),
+            )
+            .into());
+        };
+        let tenant = tenant.ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "a mirror reference is only accepted for a tenant's lease".to_string(),
+            )
+        })?;
+        let lease: u64 = request.lease_id.parse().map_err(|_| {
+            ExecutorError::InvalidRequest("a mirror reference needs an on-chain lease".to_string())
+        })?;
+        let digest =
+            agent_core::lease_layers::Digest::parse(&format!("sha256:{hex}")).map_err(|_| {
+                ExecutorError::InvalidRequest("the mirror digest is malformed".to_string())
+            })?;
+        let key = agent_core::lease_layers::LeaseKey {
+            tenant: *tenant,
+            lease,
+        };
+        let served = layers
+            .records
+            .read()
+            .map_err(|_| ExecutorError::Engine("image layer records are unreadable".to_string()))?
+            .serving_reference(key, &digest, &layers.mirror);
+        if served.as_deref() == Some(request.image.as_str()) {
+            Ok(())
+        } else {
+            Err(ExecutorError::InvalidRequest(
+                "the mirror reference is not the one this lease's image layers serve".to_string(),
+            )
+            .into())
+        }
+    }
+
+    fn pinned_parts_for<'a>(&self, image: &'a str) -> Option<(&'a str, &'a str)> {
+        pinned_image_parts(image).or_else(|| {
+            self.image_layers
+                .as_ref()
+                .and_then(|layers| pinned_mirror_parts(image, &layers.mirror))
+        })
+    }
+
+    /// KC16b: the stop finished, so no container is left for the workload. A record that no longer
+    /// exists has nothing left to keep, so it counts as finished.
+    fn stop_finished(&self, workload_id: &str) -> bool {
+        match self.state.workload(workload_id) {
+            // A stop that removed the container ends in Stopped; a failed workload's stop ends
+            // only when its container was removed (discard_container clears the id).
+            Ok(record) => match record.phase {
+                WorkloadPhase::Stopped => true,
+                WorkloadPhase::Failed => record.container_id.is_none(),
+                _ => false,
+            },
+            Err(_) => true,
+        }
     }
 
     /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
@@ -2295,6 +2640,10 @@ impl DockerExecutor {
                 return;
             }
         };
+        // The lease of that number here is somebody else's.
+        if self.state.is_from_another_chain(&record) {
+            return;
+        }
         let Ok(lease) = record.lease_id.parse::<u64>() else {
             return;
         };
@@ -2322,8 +2671,10 @@ impl DockerExecutor {
         self.delete_unused_blobs(&ended.blobs);
     }
 
-    /// Asks Docker again for every reference still pending. A reference leaves the list
-    /// only when Docker confirms the removal. Returns how many were confirmed.
+    /// Asks Docker again for the pending references, at most `MAX_IMAGE_REMOVALS_PER_PASS` of them,
+    /// each call bounded by `IMAGE_REMOVE_TIMEOUT` (IL1: a slow daemon never holds the operation
+    /// lock for long). A reference leaves the list only when Docker confirms the removal. Returns
+    /// how many were confirmed.
     async fn retry_image_removals(&self) -> usize {
         let Some(layers) = &self.image_layers else {
             return 0;
@@ -2333,19 +2684,29 @@ impl DockerExecutor {
             Err(_) => return 0,
         };
         let mut confirmed = 0;
-        for reference in pending {
-            match self.engine.remove_image_reference(&reference).await {
-                Ok(()) => {
+        // IL1b: the cursor moves by the removals this pass actually tried, so the pass after a
+        // timeout starts after the reference that timed out.
+        let start = REMOVAL_CURSOR.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tried = 0;
+        for reference in removal_window(&pending, start) {
+            tried += 1;
+            match bounded_removal(self.engine.as_ref(), &reference).await {
+                Removal::Done => {
                     if let Ok(mut guard) = layers.records.write() {
                         guard.finish_removal(&reference);
                     }
                     confirmed += 1;
                 }
-                Err(error) => {
+                Removal::Failed(error) => {
                     warn!(%reference, %error, "image layers: reference kept, retried later")
+                }
+                Removal::TimedOut => {
+                    warn!("image layers: the daemon did not answer in time; the pass stops");
+                    break;
                 }
             }
         }
+        REMOVAL_CURSOR.fetch_add(tried, std::sync::atomic::Ordering::Relaxed);
         confirmed
     }
 
@@ -2375,7 +2736,18 @@ impl DockerExecutor {
             warn!(%error, "image layers: workload records unreadable, removing nothing");
             return Ok(0);
         }
-        let references = self.engine.image_references().await?;
+        let references = match tokio::time::timeout(
+            IMAGE_REMOVE_TIMEOUT,
+            self.engine.image_references(),
+        )
+        .await
+        {
+            Ok(references) => references?,
+            Err(_) => {
+                warn!("image layers: the daemon did not list its images in time; nothing removed");
+                return Ok(0);
+            }
+        };
         let mut stale = match layers.records.read() {
             Ok(guard) => guard.references_to_remove(&layers.mirror, &references),
             Err(_) => return Ok(0),
@@ -2396,12 +2768,30 @@ impl DockerExecutor {
             }
         }
         let mut removed = 0;
-        for reference in stale {
-            match self.engine.remove_image_reference(&reference).await {
-                Ok(()) => removed += 1,
-                Err(error) => {
-                    warn!(%reference, %error, "image layers: stale reference not removed")
+        let mut queued = Vec::new();
+        let mut stopped = false;
+        for (index, reference) in stale.iter().enumerate() {
+            if stopped || index >= MAX_IMAGE_REMOVALS_PER_PASS {
+                queued.push(reference.clone());
+                continue;
+            }
+            match bounded_removal(self.engine.as_ref(), reference).await {
+                Removal::Done => removed += 1,
+                Removal::Failed(error) => {
+                    warn!(%reference, %error, "image layers: stale reference not removed");
+                    queued.push(reference.clone());
                 }
+                Removal::TimedOut => {
+                    warn!("image layers: the daemon did not answer in time; the pass stops");
+                    stopped = true;
+                    queued.push(reference.clone());
+                }
+            }
+        }
+        // IL1: what this pass did not reach waits in the pending list for the next pass.
+        if !queued.is_empty() {
+            if let Ok(mut guard) = layers.records.write() {
+                guard.queue_removals(queued);
             }
         }
         removed += self.retry_image_removals().await;
@@ -2790,7 +3180,7 @@ impl DockerExecutor {
         }
         // ADR-052 §1 / Stage 0: tag-only references are refused on the Agent
         // path, because a tag can move after the spec is signed.
-        if pinned_image_parts(&request.image).is_none() {
+        if self.pinned_parts_for(&request.image).is_none() {
             return Err(ExecutorError::InvalidRequest(
                 "image must be pinned as name@sha256:<64 lowercase hex>, not a tag".to_string(),
             ));
@@ -2950,6 +3340,7 @@ impl DockerExecutor {
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
                 verified_deploy: None,
+                chain: None,
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
@@ -2984,10 +3375,18 @@ impl DockerExecutor {
             if record.phase == WorkloadPhase::Stopping {
                 continue;
             }
+            // DP34: a write-gate pause stays a pause: the gate starts it again on its own, from its
+            // kept mark. A retained volume stays retained: its deadline is not renewed by a restart.
+            if matches!(
+                record.phase,
+                WorkloadPhase::Fenced | WorkloadPhase::Retained
+            ) {
+                continue;
+            }
             let Some(container_id) = record.container_id.as_deref() else {
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
-                    self.state.store_workload(&record)?;
+                    self.save_workload(&record)?;
                 }
                 continue;
             };
@@ -3093,7 +3492,7 @@ impl DockerExecutor {
                     }
                 }
             }
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
         }
         // Networks whose last workload went while the Agent was not looking.
         for tenant in self.engine.tenant_networks().await? {
@@ -3146,25 +3545,54 @@ impl DockerExecutor {
         for record in self.state.workloads()? {
             // A failed workload is stopped too: its container, or one that
             // went before it, may have left data (ADR-079 §4).
-            if record.runtime != WorkloadRuntime::Container
-                || record.phase == WorkloadPhase::Stopped
-            {
+            // A retained database is over: only its volume waits.
+            if record.runtime != WorkloadRuntime::Container || record.phase.is_over() {
                 continue;
             }
-            let Some(lease_end) = record.lease_end else {
+            let foreign = self.state.stop_is_confirmed(&record)?;
+            if foreign {
+                match self.stop_keeping_data(&record.workload_id, now_unix).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        stopped.push(record.workload_id.clone());
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            %error,
+                            "failed to stop a workload of another chain; will retry on the next tick"
+                        );
+                        continue;
+                    }
+                }
+            }
+            let end = if foreign {
+                self.state.kept_until(&record.workload_id)?
+            } else {
+                record
+                    .lease_end
+                    .map(|end| end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            };
+            let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            if now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
-                continue;
-            }
             match Executor::stop(self, &record.workload_id).await {
                 Ok(()) => {
-                    info!(
-                        workload_id = %record.workload_id,
-                        lease_end,
-                        now_unix,
-                        "lease expired while disconnected or connected; stopped the workload locally"
-                    );
+                    if foreign {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            lease_id = %record.lease_id,
+                            "removed what was kept of a workload of another chain"
+                        );
+                    } else {
+                        info!(
+                            workload_id = %record.workload_id,
+                            lease_end,
+                            now_unix,
+                            "lease expired while disconnected or connected; stopped the workload locally"
+                        );
+                    }
                     stopped.push(record.workload_id.clone());
                 }
                 Err(error) => {
@@ -3178,6 +3606,46 @@ impl DockerExecutor {
         }
         self.finish_stops().await?;
         Ok(stopped)
+    }
+
+    /// Stops a workload of another chain and leaves its container, volumes and
+    /// secrets for [`crate::kept_until`]. On its own chain again, it can be
+    /// started like any failed workload. Returns whether it was stopped now.
+    async fn stop_keeping_data(&self, workload_id: &str, now_unix: i64) -> Result<bool> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = self.state.workload(workload_id)?;
+        let stops = record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost;
+        // A stop that was under way goes on.
+        if record.phase == WorkloadPhase::Stopping {
+            return Ok(false);
+        }
+        if let (true, Some(container_id)) = (stops, record.container_id.as_deref()) {
+            match self.engine.stop(container_id).await {
+                Ok(()) => {
+                    if self.engine.inspect(container_id).await?.running {
+                        return Err(
+                            ExecutorError::StateConfirmation(container_id.to_string()).into()
+                        );
+                    }
+                }
+                Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if stops || self.state.kept_until(workload_id)?.is_none() {
+            let until = crate::kept_until(&record, now_unix);
+            self.state.keep_until(workload_id, until)?;
+        }
+        if stops {
+            record.phase = WorkloadPhase::Failed;
+            self.state.store_workload(&record)?;
+            warn!(
+                %workload_id,
+                lease_id = %record.lease_id,
+                "stopped a workload of another chain; its data is kept"
+            );
+        }
+        Ok(stops)
     }
 
     fn map_observation(observation: &ContainerObservation) -> State {
@@ -3194,6 +3662,16 @@ impl DockerExecutor {
             }
         }
     }
+}
+
+/// How long the data of a stopped workload of another chain is kept: to its
+/// lease's end, and at least a day, so that an operator who confirmed the wrong
+/// chain can go back. A record with no lease end is kept for good.
+pub(crate) fn kept_until(record: &WorkloadRecord, now_unix: i64) -> i64 {
+    const AT_LEAST_SECS: i64 = 24 * 3600;
+    record.lease_end.map_or(i64::MAX, |end| {
+        end.max(now_unix.saturating_add(AT_LEAST_SECS))
+    })
 }
 
 /// ADR-025 §2: reads bandwidth for every locally-known workload the
@@ -3327,6 +3805,7 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        self.check_served_mirror_reference(&request, tenant.as_ref())?;
         let (mut candidate, mut spec) = self.deployment(&request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
@@ -3381,7 +3860,7 @@ impl DockerExecutor {
                     // one is created. Its volumes stay (ADR-079 §4).
                     Err(ExecutorError::NotFound(_)) if record.phase != WorkloadPhase::Stopped => {
                         record.container_id = None;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         None
                     }
                     Err(error) => return Err(error.into()),
@@ -3411,12 +3890,12 @@ impl DockerExecutor {
                         .await
                     {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         self.erase_secrets(&record.workload_id);
                         return Err(error.into());
                     }
                     record.phase = WorkloadPhase::Running;
-                    self.state.store_workload(&record)?;
+                    self.save_workload(&record)?;
                     return Ok(container_id);
                 }
                 if record.phase == WorkloadPhase::Stopped {
@@ -3439,12 +3918,12 @@ impl DockerExecutor {
             }
             if let Err(error) = self.assign_gpus(&mut record, gpu_count).await {
                 record.phase = WorkloadPhase::Failed;
-                self.state.store_workload(&record)?;
+                self.save_workload(&record)?;
                 return Err(error.into());
             }
             // Persisted before the container exists, so a crash in between
             // cannot leave a GPU container nobody accounts for.
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
             spec.gpu_device_ids = record.gpu_devices.clone();
         }
 
@@ -3457,7 +3936,7 @@ impl DockerExecutor {
                         .materialize(&request.workload_id, &request.secrets)
                     {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 }
@@ -3482,7 +3961,7 @@ impl DockerExecutor {
                     }
                     Err(error) => {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 }
@@ -3494,7 +3973,7 @@ impl DockerExecutor {
                         .await
                     {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 }
@@ -3512,7 +3991,7 @@ impl DockerExecutor {
                         Ok(dir) => spec.secrets_dir = Some(dir),
                         Err(error) => {
                             record.phase = WorkloadPhase::Failed;
-                            self.state.store_workload(&record)?;
+                            self.save_workload(&record)?;
                             return Err(error.into());
                         }
                     }
@@ -3524,13 +4003,13 @@ impl DockerExecutor {
                         // A record with no container holds no GPU.
                         record.gpu_devices.clear();
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 };
                 record.container_id = Some(container_id.clone());
                 record.phase = WorkloadPhase::Starting;
-                if let Err(error) = self.state.store_workload(&record) {
+                if let Err(error) = self.save_workload(&record) {
                     if let Err(cleanup_error) = self.engine.remove(&container_id).await {
                         error!(%container_id, %cleanup_error, "failed to remove container after persistence failure");
                     }
@@ -3570,7 +4049,7 @@ impl DockerExecutor {
             Ok(network) => Ok(network),
             Err(error) => {
                 record.phase = WorkloadPhase::Failed;
-                self.state.store_workload(record)?;
+                self.save_workload(record)?;
                 Err(error.into())
             }
         }
@@ -3590,7 +4069,7 @@ impl DockerExecutor {
         record.phase = WorkloadPhase::Starting;
         record.rate_limited = false;
         record.security_groups_applied = false;
-        self.state.store_workload(record)?;
+        self.save_workload(record)?;
         // The workload's own named volumes: a pass that reads one holds it.
         let volume_names: Vec<&str> = record
             .volume_mounts
@@ -3605,7 +4084,7 @@ impl DockerExecutor {
         if let Err(error) = self.engine.start(container_id, mounts).await {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(record)?;
+            self.save_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
@@ -3613,7 +4092,7 @@ impl DockerExecutor {
         if !observation.running {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(record)?;
+            self.save_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(ExecutorError::StateConfirmation(container_id.to_string()).into());
         }
@@ -3636,12 +4115,12 @@ impl DockerExecutor {
         {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(record)?;
+            self.save_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
         record.phase = WorkloadPhase::Running;
-        self.state.store_workload(record)?;
+        self.save_workload(record)?;
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
         Ok(())
     }
@@ -3722,7 +4201,7 @@ impl DockerExecutor {
             ) {
                 info!(workload_id = %record.workload_id, "the container of a failed workload is gone; its slot is free");
                 record.container_id = None;
-                self.state.store_workload(&record)?;
+                self.save_workload(&record)?;
             }
         }
         Ok(())
@@ -3819,8 +4298,27 @@ impl DockerExecutor {
     }
 }
 
+impl DockerExecutor {
+    /// DP27: the operation lock, for the database write gate. A gate step takes it, so a tenant's stop
+    /// or a lease end cannot interleave with the gate's read and write of the same record.
+    pub fn operation_lock(&self) -> std::sync::Arc<Mutex<()>> {
+        std::sync::Arc::clone(&self.operation_lock)
+    }
+}
+
 #[async_trait]
 impl Executor for DockerExecutor {
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        self.deployment(req).map(|_| ()).map_err(Into::into)
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::InvalidRequest(_))
+        )
+    }
+
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
         self.deploy_and_tidy(request, None).await
     }
@@ -3841,11 +4339,17 @@ impl Executor for DockerExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.stop_locked(workload_id).await;
-        if let Some(account) = self.tenant_of_workload(workload_id) {
-            self.release_tenant_network(account).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
         }
-        // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-        self.release_image_layers(workload_id).await;
         result
     }
 
@@ -3857,7 +4361,7 @@ impl Executor for DockerExecutor {
     async fn remove_retired(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.remove_retired_locked(workload_id).await;
-        if result.is_ok() {
+        if result.is_ok() && self.stop_finished(workload_id) {
             if let Some(account) = self.tenant_of_workload(workload_id) {
                 self.release_tenant_network(account).await;
             }
@@ -4172,6 +4676,17 @@ impl RoutingExecutor {
 
 #[async_trait]
 impl Executor for RoutingExecutor {
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        match agent_api::proto::Runtime::try_from(req.runtime) {
+            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            _ => self.docker.check_deploy(req).await,
+        }
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        self.docker.refused_for_good(error)
+    }
+
     async fn deploy(&self, req: DeployRequest) -> Result<String> {
         // RUNTIME_UNSPECIFIED (proto3 default -- every DeployRequest built
         // before this field existed) and an unrecognized future enum
@@ -5704,6 +6219,96 @@ mod tests {
             .expect("free slot");
     }
 
+    /// Records what the observer was told, in order.
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<String>>);
+
+    impl WorkloadObserver for Told {
+        fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
+            self.0
+                .lock()
+                .expect("told")
+                .push(format!("running {workload_id} {lease_id} {container_id}"));
+        }
+        fn ended(&self, workload_id: &str) {
+            self.0
+                .lock()
+                .expect("told")
+                .push(format!("ended {workload_id}"));
+        }
+    }
+
+    /// A request for a lease with a numeric id, as the Control Plane sends it.
+    fn numbered_request(lease: &str) -> DeployRequest {
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_id = lease.to_string();
+        request
+    }
+
+    #[tokio::test]
+    async fn a_running_container_and_its_stop_are_told_to_the_observer() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let told = Arc::new(Told::default());
+        let executor = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        let request = numbered_request("42");
+        let workload = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        Executor::stop(&executor, &workload).await.expect("stop");
+
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 2, "one running, one ended: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 42 ")),
+            "{log:?}"
+        );
+        assert_eq!(log[1], format!("ended {workload}"));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_observer_does_not_fail_the_deploy() {
+        struct Panics;
+        impl WorkloadObserver for Panics {
+            fn running(&self, _: &str, _: u64, _: &str) {
+                panic!("observer went wrong");
+            }
+            fn ended(&self, _: &str) {}
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor =
+            executor(engine.clone(), directory.path(), 1).with_observer(Arc::new(Panics));
+        executor
+            .deploy(numbered_request("43"))
+            .await
+            .expect("the deploy stands whatever the observer does");
+    }
+
+    #[tokio::test]
+    async fn a_restart_tells_only_the_running_workloads() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let first = executor(engine.clone(), directory.path(), 2);
+        let ended = numbered_request("50");
+        let ended_id = ended.workload_id.clone();
+        first.deploy(ended).await.expect("deploy");
+        Executor::stop(&first, &ended_id).await.expect("stop");
+        let running = numbered_request("51");
+        let running_id = running.workload_id.clone();
+        first.deploy(running).await.expect("deploy");
+        drop(first);
+
+        let told = Arc::new(Told::default());
+        let restarted = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        restarted.resume_observer().expect("resume");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 1, "only the running workload is told: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {running_id} 51 ")),
+            "{log:?}"
+        );
+    }
+
     #[tokio::test]
     async fn stop_closes_a_record_without_a_container() {
         let directory = tempfile::tempdir().expect("directory");
@@ -5992,6 +6597,33 @@ mod tests {
         Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
             .await
             .expect("delete");
+    }
+
+    /// DP34: a gate pause and a retained volume survive an Agent restart with their phase.
+    #[tokio::test]
+    async fn recovery_keeps_a_gate_pause_and_a_retained_volume() {
+        for paused_as in [WorkloadPhase::Fenced, WorkloadPhase::Retained] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let request = volume_request("/data");
+            {
+                let executor = executor(engine.clone(), directory.path(), 1);
+                executor.deploy(request.clone()).await.expect("deploy");
+                let mut record = executor
+                    .state
+                    .workload(&request.workload_id)
+                    .expect("record");
+                engine.observations.lock().expect("observations").clear();
+                record.phase = paused_as;
+                executor.state.store_workload(&record).expect("store");
+            }
+            let restarted = executor(engine.clone(), directory.path(), 1);
+            restarted.recover().await.expect("recover");
+            assert_eq!(phase(&restarted, &request.workload_id), paused_as);
+            Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
+                .await
+                .ok();
+        }
     }
 
     #[tokio::test]
@@ -6681,6 +7313,37 @@ mod tests {
         assert_eq!(engine.started.lock().expect("started").len(), 1);
     }
 
+    /// KC16b: a stop that answered Ok but left the container on the record is not finished, so the
+    /// network and the layers stay until a later stop removes it.
+    #[tokio::test]
+    async fn kc16b_a_stop_that_left_the_container_is_not_finished_until_it_is_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine.security_group_failures.lock().expect("lock").insert(
+            "container-1".to_string(),
+            "nft: Operation not permitted".to_string(),
+        );
+        set(&engine.fail_stop, true);
+        set(&engine.fail_remove, true);
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect_err("no rules");
+        assert!(!executor.stop_finished(&workload_id));
+
+        set(&engine.fail_stop, false);
+        set(&engine.fail_remove, true);
+        let _ = executor.stop(&workload_id).await;
+        assert!(
+            !executor.stop_finished(&workload_id),
+            "the container is still on the record"
+        );
+
+        set(&engine.fail_remove, false);
+        executor.stop(&workload_id).await.expect("stop");
+        assert!(executor.stop_finished(&workload_id));
+    }
+
     #[tokio::test]
     async fn a_container_left_running_without_its_rules_is_stopped_on_a_later_pass() {
         let directory = tempfile::tempdir().expect("directory");
@@ -7223,6 +7886,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         // reserve_workload (not store_workload -- that requires an
         // existing row) is deploy()'s own first step: reserve the
@@ -8593,6 +9257,172 @@ mod tests {
         );
     }
 
+    const PASS: std::time::SystemTime = std::time::UNIX_EPOCH;
+
+    /// The wrong chain spec, then the right one again: nothing was stopped,
+    /// nothing is lost, and no new lease was taken meanwhile.
+    #[tokio::test]
+    async fn a_visit_to_the_wrong_chain_stops_nothing_and_takes_no_work() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let paid = request(Uuid::new_v4(), Uuid::new_v4());
+        {
+            let executor = executor(engine.clone(), directory.path(), 4);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(paid.clone()).await.expect("deploy");
+        }
+        {
+            let executor = executor(engine.clone(), directory.path(), 4);
+            executor.state.expect_chain();
+            assert!(executor
+                .enforce_lease_expiry(PASS)
+                .await
+                .expect("pass")
+                .is_empty());
+            executor.state.bind_chain([0xbb; 32]).expect("bind");
+            assert!(executor
+                .enforce_lease_expiry(PASS)
+                .await
+                .expect("pass")
+                .is_empty());
+            executor
+                .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+                .await
+                .expect_err("no new work before the operator's word");
+            assert!(executor.state.confirm_chain([0xcc; 32]).is_err());
+            assert!(executor
+                .enforce_lease_expiry(PASS)
+                .await
+                .expect("pass")
+                .is_empty());
+        }
+        let executor = executor(engine.clone(), directory.path(), 4);
+        executor.state.bind_chain([0xaa; 32]).expect("bind");
+        assert!(engine.stopped.lock().expect("stopped lock").is_empty());
+        let record = executor.state.workload(&paid.workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert_eq!(
+            executor
+                .state
+                .workloads_for_lease(&paid.lease_id)
+                .expect("scan")
+                .len(),
+            1
+        );
+        executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+            .await
+            .expect("new work again");
+    }
+
+    /// The chain really started over: once confirmed, the old container stops
+    /// but stays with its data, and the same lease number deploys.
+    #[tokio::test]
+    async fn a_confirmed_change_of_chain_stops_the_old_workload_and_keeps_its_data() {
+        const DAY: u64 = 24 * 3600;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let lease = Uuid::new_v4();
+        let mut old = request(Uuid::new_v4(), lease);
+        // Ends within the hour: the data stays a full day all the same.
+        old.lease_end = Some(prost_types::Timestamp {
+            seconds: 3600,
+            nanos: 0,
+        });
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(old.clone()).await.expect("deploy");
+        }
+        let removed = || engine.removed.lock().expect("removed lock").len();
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xbb; 32]).expect("bind");
+            executor.state.confirm_chain([0xbb; 32]).expect("confirm");
+            assert_eq!(
+                executor.enforce_lease_expiry(PASS).await.expect("pass"),
+                vec![old.workload_id.clone()]
+            );
+            assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+
+            let new = request(Uuid::new_v4(), lease);
+            executor
+                .deploy(new.clone())
+                .await
+                .expect("the same lease number, and the only slot, are free");
+            let bound = executor
+                .state
+                .workloads_for_lease(&new.lease_id)
+                .expect("scan");
+            assert_eq!(bound.len(), 1);
+            assert_eq!(bound[0].workload_id, new.workload_id);
+
+            // A day is not over yet.
+            let almost = PASS + std::time::Duration::from_secs(DAY - 1);
+            assert!(executor
+                .enforce_lease_expiry(almost)
+                .await
+                .expect("pass")
+                .is_empty());
+            let kept = executor.state.workload(&old.workload_id).expect("record");
+            assert_eq!(kept.phase, WorkloadPhase::Failed);
+            assert!(kept.container_id.is_some());
+            assert_eq!(removed(), 0, "the container and its data are still there");
+        }
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor.state.bind_chain([0xbb; 32]).expect("bind");
+        let after = PASS + std::time::Duration::from_secs(DAY);
+        executor.enforce_lease_expiry(after).await.expect("pass");
+        executor.enforce_lease_expiry(after).await.expect("pass");
+        assert_eq!(removed(), 1);
+        assert_eq!(
+            executor
+                .state
+                .workload(&old.workload_id)
+                .expect("the record is kept")
+                .phase,
+            WorkloadPhase::Stopped
+        );
+    }
+
+    /// Confirmed by mistake: back on the right chain, the workload starts again
+    /// from the container it had.
+    #[tokio::test]
+    async fn a_workload_stopped_by_a_wrong_confirmation_starts_again_on_its_chain() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let paid = request(Uuid::new_v4(), Uuid::new_v4());
+        let container = {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(paid.clone()).await.expect("deploy")
+        };
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xbb; 32]).expect("bind");
+            executor.state.confirm_chain([0xbb; 32]).expect("confirm");
+            executor.enforce_lease_expiry(PASS).await.expect("pass");
+        }
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            assert_eq!(
+                executor.deploy(paid.clone()).await.expect("start again"),
+                container
+            );
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
+        // The earlier confirmation is spent: the same mistake asks again.
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor.state.bind_chain([0xbb; 32]).expect("bind");
+        assert!(executor.state.check_new_work().is_err());
+        assert!(executor
+            .enforce_lease_expiry(PASS)
+            .await
+            .expect("pass")
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn enforce_lease_expiry_leaves_a_workload_within_the_clock_skew_tolerance_running() {
         let directory = tempfile::tempdir().expect("directory");
@@ -8955,6 +9785,59 @@ mod tests {
         println!("measured: {third:?}");
         assert!(third.cpu_core_seconds > 0, "no CPU time measured");
         assert!(third.ram_mb_seconds > 0, "no memory measured");
+    }
+
+    /// DP9: a record's secrets are wiped when its lease ends, not only on an explicit stop. The
+    /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
+    /// the database's wipe too.
+    #[tokio::test]
+    async fn lease_end_stops_the_container_and_wipes_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        request.secrets = vec![secret("db-password", "CANARY-LEASE-END")];
+        executor.deploy(request).await.expect("deploy with secrets");
+        let secrets_dir = {
+            let created = engine.created.lock().expect("created lock");
+            created[0]
+                .secrets_dir
+                .clone()
+                .expect("the secret directory is mounted")
+        };
+        assert!(secrets_dir.exists());
+        let lease_end = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record")
+            .lease_end
+            .expect("lease_end persisted");
+
+        let after = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+        let stopped = executor
+            .enforce_lease_expiry(after)
+            .await
+            .expect("enforce_lease_expiry");
+
+        assert_eq!(stopped, vec![workload_id.to_string()]);
+        assert!(
+            !secrets_dir.exists(),
+            "the secret directory must be wiped at lease end"
+        );
+        let record = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
     }
 
     #[tokio::test]
@@ -9975,6 +10858,45 @@ mod tests {
             req
         }
 
+        /// IL9: a mirror reference is accepted only for the lease and tenant whose layers serve it.
+        #[tokio::test]
+        async fn il9_a_mirror_reference_must_be_the_one_this_lease_serves() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            let (served, manifest) = accept(&mut layers, tenant(1), 42, 7);
+            let layers = Arc::new(RwLock::new(layers));
+            let executor = executor_with(engine, directory.path(), layers);
+            let hex = manifest.as_str().trim_start_matches("sha256:").to_string();
+            let for_lease = |image: String| {
+                let mut req = request_on_lease("42");
+                req.image = image;
+                req
+            };
+            // The reference the layers serve: accepted for the owner.
+            executor
+                .check_served_mirror_reference(&for_lease(served.clone()), Some(&tenant(1)))
+                .expect("the served reference passes");
+            // Another name under the same mirror, or the same name under another tenant: refused.
+            let other_name = format!("{MIRROR}/elsewhere@sha256:{hex}");
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(other_name), Some(&tenant(1)))
+                .is_err());
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(served.clone()), Some(&tenant(2)))
+                .is_err());
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(served.clone()), None)
+                .is_err());
+            // A public digest-pinned reference is not a mirror reference: this check lets it pass.
+            executor
+                .check_served_mirror_reference(
+                    &for_lease(format!("registry.example/app@sha256:{hex}")),
+                    Some(&tenant(1)),
+                )
+                .expect("not a mirror reference");
+        }
+
         #[tokio::test]
         async fn lease_end_removes_its_own_reference_and_no_other() {
             let directory = tempfile::tempdir().expect("directory");
@@ -10468,6 +11390,7 @@ mod routing_tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         }
     }
 
@@ -10757,6 +11680,8 @@ mod image_pinning_tests {
             };
             for (index, _) in text.match_indices("@sha256:") {
                 let head = &text[..index];
+                // `${VAR:-repo}@sha256:...` is a default value: the name starts after its `:-`.
+                let head = head.rsplit(":-").next().unwrap_or(head);
                 let start = head
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
                     .map_or(0, |at| at + 1);
@@ -10805,5 +11730,52 @@ mod start_gate_tests {
             !elsewhere.to_string().contains("snapshot pass"),
             "{elsewhere}"
         );
+    }
+}
+
+#[cfg(test)]
+mod il4_reference_tests {
+    use super::removable_mirror_reference;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_loopback_mirror_name_with_a_digest_is_removable() {
+        assert!(removable_mirror_reference(&format!(
+            "127.0.0.1:5055/lease/app@{DIGEST}"
+        )));
+        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
+    }
+
+    #[test]
+    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
+        use super::pinned_mirror_parts;
+        let mirror = "127.0.0.1:5055";
+        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
+        for bad in [
+            format!("127.0.0.1:6000/app@{DIGEST}"),
+            format!("evil.example:5055/app@{DIGEST}"),
+            format!("{mirror}/app"),
+            format!("{mirror}/app@sha256:XYZ"),
+            format!("{mirror}/../app@{DIGEST}"),
+        ] {
+            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn anything_else_never_reaches_docker() {
+        for bad in [
+            "evil.example:80/app",
+            "127.0.0.1:5055/../etc",
+            "127.0.0.1:5055/a b",
+            "127.0.0.1:5055/a/../b",
+            "127.0.0.1:5055/app@sha256:XYZ",
+            "127.0.0.1:5055/app?x=1",
+            "app",
+            "",
+        ] {
+            assert!(!removable_mirror_reference(bad), "{bad}");
+        }
     }
 }

@@ -133,6 +133,46 @@ fn proof_is_bounded_fresh_monotonic_and_idempotent() {
     });
 }
 
+fn prove(sequence: u64, observed_at: u64) -> sp_runtime::DispatchResult {
+    Availability::submit_proof(
+        RuntimeOrigin::root(),
+        1,
+        sequence,
+        observed_at,
+        9,
+        10,
+        [3; 32],
+        vec![7; 64],
+    )
+    .map(|_| ())
+    .map_err(|e| e.error)
+}
+
+#[test]
+fn a_proof_sequence_cannot_jump() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(5);
+        assert_ok!(prove(1, 5));
+        for sequence in [3, u64::MAX] {
+            assert_noop!(prove(sequence, 5), crate::Error::<Test>::ProofSequenceGap);
+        }
+        assert_ok!(prove(2, 5));
+    });
+}
+
+#[test]
+fn an_older_observation_does_not_move_the_heartbeat_back() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(9);
+        assert_ok!(Availability::submit_heartbeat(RuntimeOrigin::signed(1)));
+        assert_ok!(prove(1, 4));
+        assert_eq!(crate::LastHeartbeat::<Test>::get(1), Some(9));
+        System::set_block_number(12);
+        assert_ok!(prove(2, 11));
+        assert_eq!(crate::LastHeartbeat::<Test>::get(1), Some(11));
+    });
+}
+
 #[test]
 fn proof_origin_and_signature_bounds_are_enforced() {
     new_test_ext().execute_with(|| {
