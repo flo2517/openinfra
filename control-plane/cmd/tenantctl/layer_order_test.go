@@ -198,7 +198,7 @@ func TestTheUnpackedWarningIsAboveTheAgentsDefault(t *testing.T) {
 		t.Fatalf("an image at the default is not warned about, got %q", w)
 	}
 	w := unpackedWarning(unpackedWarnBytes + 1)
-	if !strings.Contains(w, "1 GiB") || !strings.Contains(w, "may refuse") {
+	if !strings.Contains(w, "10 GiB") || !strings.Contains(w, "may refuse") {
 		t.Fatalf("an image above the default must be warned about, got %q", w)
 	}
 }

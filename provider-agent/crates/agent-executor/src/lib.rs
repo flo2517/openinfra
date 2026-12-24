@@ -4125,12 +4125,15 @@ impl DockerExecutor {
 
     /// IL40 fallback: with the layers on, the bytes the Docker disk must have when the Agent starts, when
     /// it has fewer. `None` when the disk is big enough, or the Agent cannot read it.
-    pub async fn docker_room_shortfall_at_start(&self) -> Option<u64> {
+    /// `unpacked_cap` is the provider's OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES (or the default). One image is counted at
+    /// twice that cap: its unpacked layers, and its compressed copy. A gzip stream is never much larger than what it
+    /// decodes to, so the compressed copy is bounded by the same cap.
+    pub async fn docker_room_shortfall_at_start(&self, unpacked_cap: u64) -> Option<u64> {
         self.image_layers.as_ref()?;
         let root = self.engine.docker_root().await?;
         let (_, total) = agent_core::layer_fetch::filesystem_space(&root).ok()?;
         let floor = disk_floor_for(self.disk_floor_setting, total);
-        let needed = docker_room_needed(floor, agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES);
+        let needed = docker_room_needed(floor, unpacked_cap.saturating_mul(2));
         (total < needed).then_some(needed)
     }
 
