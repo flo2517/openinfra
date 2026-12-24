@@ -3900,34 +3900,13 @@ impl DockerExecutor {
             return Ok(());
         }
         let until = database_volume_deadline(ran);
-        // DP77: the period the chain adds to its first reading after the end: the retention period for a
-        // database that ran, none for one that never started.
-        let period = if ran {
-            agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS
-        } else {
-            0
-        };
-        if self
+        // One function ends every database's retention (agent-core); the executor only chooses the deadline.
+        if !self
             .state
-            .retain_volume_until(workload_id, until)?
-            .is_none()
+            .end_database_retention(workload_id, record.tenant, ran, until)?
         {
-            // No entry yet (the placement never recorded one): make it, so the deadline is kept.
-            if let Some(tenant) = record.tenant {
-                self.state.begin_volume_retention(
-                    workload_id,
-                    &agent_core::local_state::VolumeRetention {
-                        tenant,
-                        volume_name: format!("openinfra-pgdata-{workload_id}"),
-                        retained_until: Some(until),
-                        volume_bytes: 0,
-                        chain_period_secs: period,
-                        chain_until: None,
-                    },
-                )?;
-            }
+            warn!(workload_id, "a database ended with no tenant and no retention entry; its volume is kept");
         }
-        self.state.set_volume_chain_period(workload_id, period)?;
         Ok(())
     }
 

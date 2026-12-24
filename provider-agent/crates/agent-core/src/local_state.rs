@@ -2121,6 +2121,58 @@ impl LocalState {
         Ok(())
     }
 
+    /// The one function that ends a managed database's volume retention: every end, whatever its reason,
+    /// goes through here. It always writes the retention: a missing entry is made from the tenant, and an
+    /// entry keeps the first deadline and the longest chain period it was given, so a later end cannot shorten
+    /// a retention. `ran` is false only for a database proven never to have started. Returns false when no
+    /// entry exists and no tenant is given: the volume then has no entry, so the sweep keeps it.
+    pub fn end_database_retention(
+        &self,
+        workload_id: &str,
+        tenant: Option<[u8; 32]>,
+        ran: bool,
+        until_if_unset: i64,
+    ) -> Result<bool, LocalStateError> {
+        if !is_database_record_id(workload_id) {
+            return Ok(false);
+        }
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let existing: Option<VolumeRetention> = match self.retention.get(workload_id.as_bytes())? {
+            Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+            None => None,
+        };
+        let mut entry = match (existing, tenant) {
+            (Some(entry), _) => entry,
+            (None, Some(tenant)) => VolumeRetention {
+                tenant,
+                volume_name: database_volume_name(workload_id),
+                retained_until: None,
+                volume_bytes: 0,
+                chain_period_secs: 0,
+                chain_until: None,
+            },
+            (None, None) => return Ok(false),
+        };
+        if entry.retained_until.is_none() {
+            entry.retained_until = Some(until_if_unset);
+        }
+        if entry.chain_until.is_none() {
+            let period = if ran || entry.chain_period_secs > 0 {
+                DATABASE_VOLUME_RETENTION_SECS
+            } else {
+                0
+            };
+            entry.chain_period_secs = period;
+        }
+        self.retention
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+        self.retention.flush()?;
+        Ok(true)
+    }
+
     /// DP77: sets how long the volume is kept once the chain reads it as ended. A deadline already set stays.
     pub fn set_volume_chain_period(
         &self,
@@ -2530,13 +2582,12 @@ impl LocalState {
             .collect();
         for id in &ids {
             // A database without a retention entry is not stopped: its data has no retention to keep it.
-            if self.retain_volume_until(id, until_unix)?.is_none() {
+            // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
+            if !self.end_database_retention(id, None, true, until_unix)? {
                 return Err(LocalStateError::WorkloadConflict(format!(
                     "{id} has no volume retention: it is not stopped"
                 )));
             }
-            // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
-            self.set_volume_chain_period(id, DATABASE_VOLUME_RETENTION_SECS)?;
             let mut record = self.workload(id)?;
             record.phase = WorkloadPhase::Retained;
             self.store_workload(&record)?;

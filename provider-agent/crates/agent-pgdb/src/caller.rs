@@ -383,6 +383,16 @@ pub async fn withdraw(
             PgError::Refused(format!("the database container could not be removed: {error}"))
         })?;
     }
+    // One function ends every database's retention (agent-core). A database that never started gets no
+    // retention period; one that ran gets the full period, counted from now on the host and the chain.
+    let until = if ran {
+        path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS
+    } else {
+        path.wall_unix
+    };
+    path.state
+        .end_database_retention(&id, Some(tenant.account()), ran, until)
+        .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     let volume = path
         .state
         .volume_retentions()
@@ -406,18 +416,6 @@ pub async fn withdraw(
             .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
     }
     // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
-    if ran {
-        path.state
-            .retain_volume_until(
-                &id,
-                path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
-            )
-            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
-        // DP77: the chain's clock adds the retention period to its first reading after the withdraw.
-        path.state
-            .set_volume_chain_period(&id, agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS)
-            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
-    }
     // BR17: the CA key goes with the database, at its withdraw.
     store
         .erase(&crate::ca::database_ca_secret_key(database_key(
