@@ -3606,6 +3606,13 @@ mod tests {
     /// governance periods (about 3 hours of voting, about 1 day of timelock).
     /// Only the `fast-governance` feature, built into the local testnet image,
     /// may shorten them.
+    #[cfg(not(feature = "fast-governance"))]
+    #[test]
+    fn the_default_build_pins_the_adr_049_governance_periods() {
+        assert_eq!(GovernanceVotingPeriod::get(), 3_600);
+        assert_eq!(GovernanceExecutionDelay::get(), 28_800);
+    }
+
     /// The storage challenge clock of a release (ADR-080). Only the
     /// `fast-challenges` feature, for test stacks, may shorten it.
     #[cfg(not(feature = "fast-challenges"))]
@@ -3615,19 +3622,12 @@ mod tests {
         assert_eq!(ValidatorRoundLength::get(), 100);
         assert_eq!(StorageRetentionDays::get(), 90);
         assert_eq!((CHALLENGE_ONE_IN, DAY_ROUNDS), (12, 288));
-        new_test_ext().execute_with(|| {
-            AllPalletsWithSystem::on_initialize(1);
+        sp_io::TestExternalities::default().execute_with(|| {
+            <BucketStorage as frame_support::traits::OnInitialize<u32>>::on_initialize(1);
             assert!(!frame_support::storage::unhashed::exists(
                 FAST_CHALLENGES_KEY
             ));
         });
-    }
-
-    #[cfg(not(feature = "fast-governance"))]
-    #[test]
-    fn the_default_build_pins_the_adr_049_governance_periods() {
-        assert_eq!(GovernanceVotingPeriod::get(), 3_600);
-        assert_eq!(GovernanceExecutionDelay::get(), 28_800);
     }
 
     /// Every block-counted window lasts, at this runtime's real slot time, the
