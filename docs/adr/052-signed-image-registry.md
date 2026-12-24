@@ -411,6 +411,9 @@ downloads gives its place up. One of the places is kept for a tenant proven on t
 been Running for ten minutes on a lease confirmed on chain, read from the stored records, so a workload started and
 stopped at once proves nothing. A proven tenant holds one pull of that place at a time. A tenant that is not proven,
 or has no tenant (the gRPC path), may take the other places.
+A pull that moves bytes has no time limit while nobody waits for its place; while someone waits, it is given up
+after 30 minutes, the Control Plane's own wait limit. Every pull is bounded in size: it is refused once it has moved
+10 GiB, compressed, which bounds its disk use.
 
 The order of operations for a deploy is now:
 
