@@ -112,6 +112,10 @@ jobs:
               names+=("$token")
             done
             [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: an empty group in '$GROUPS'" >&2; exit 1; }
+            # Suite 93 needs the one quota daemon, which only the single-stack job starts.
+            for token in $group; do
+              [[ "$token" == 93 ]] && { echo "e2e-suites: suite 93 runs in single mode only (the quota daemon is started there)" >&2; exit 1; }
+            done
             lines+=("$mode"$'\t'"${names[*]}")
           done
           matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map(split("\t") | {mode: .[0], suites: .[1]}) | {include: .}')
@@ -422,9 +426,16 @@ jobs:
           echo "--- nftables"; sudo nft list ruleset 2>&1 | head -200 || true
           echo "--- docker networks"; docker network ls 2>&1 || true
           echo "--- containers"; docker ps -a --format '{{.Names}} {{.Status}} {{.Networks}}' 2>&1 || true
-          for c in $(docker ps -a --format '{{.Names}}' | grep -E 'postgres|redis|control-plane' || true); do
-            echo "--- logs of $c (last 60 lines)"
-            docker logs --tail 60 "$c" 2>&1 | cut -c1-300 || true
+          # Container logs are public here: masked like the log tails below, and only postgres and redis.
+          mask() {
+            sed -E \
+              -e 's/0x[0-9a-fA-F]{64}/0x<redacted>/g' \
+              -e 's/[0-9a-fA-F]{64}/<hex-redacted>/g' \
+              -e 's/((secret|token|password|passwd|mnemonic|seed|private[_-]?key|api[_-]?key)[^[:space:]]*[=:][[:space:]]*)[^[:space:]]+/\1<redacted>/Ig'
+          }
+          for c in $(docker ps -a --format '{{.Names}}' | grep -E 'postgres|redis' || true); do
+            echo "--- logs of $c (last 60 lines, masked)"
+            docker logs --tail 60 "$c" 2>&1 | cut -c1-300 | mask || true
           done
 
       - name: Show the failure details (tails only, masked)
