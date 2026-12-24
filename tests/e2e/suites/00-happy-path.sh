@@ -176,18 +176,18 @@ noisy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$noisy_submit")"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$noisy_workload_id';\" >/dev/null 2>&1 || true"
 register_cleanup "release_workload \"$noisy_api_key\" \"$noisy_workload_id\""
 cp_container="$(service_container_id control-plane)"
-noisy_retry_seen=""
+# Wait until its second attempt has started, then stop: that attempt is in
+# flight when the stop starts, so the two overlap by construction.
+noisy_started=0
 for _ in $(seq 1 60); do
-  if docker logs "$cp_container" 2>&1 | grep "will retry" | grep -q "workload_id=$noisy_workload_id"; then
-    noisy_retry_seen=1
-    break
-  fi
-  sleep 2
+  noisy_started="$(docker logs "$cp_container" 2>&1 | grep "deployment attempt started" | grep -c "workload_id=$noisy_workload_id" || true)"
+  [[ "$noisy_started" -ge 2 ]] && break
+  sleep 0.5
 done
-[[ -n "$noisy_retry_seen" ]] || fail "the second tenant's workload $noisy_workload_id never failed and retried"
+[[ "$noisy_started" -ge 2 ]] || fail "the second tenant's workload $noisy_workload_id did not start a second deployment attempt"
 
 # --- stop: explicit StopWorkload -> STOPPED, not just cleanup ----------
-stop_since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+stop_since_ns="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 stop_started="$(date +%s)"
 OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" stop "$deploy_workload_id" >/dev/null
 stop_state=""
@@ -197,12 +197,18 @@ for _ in $(seq 1 20); do
   sleep 3
 done
 [[ "$stop_state" == "WORKLOAD_STATE_STOPPED" ]] || fail "workload $deploy_workload_id never reached STOPPED (last state: $stop_state)"
-stop_until="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+stop_until_ns="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 stop_elapsed=$(( $(date +%s) - stop_started ))
 (( stop_elapsed <= 30 )) || fail "stop took ${stop_elapsed}s while another tenant's deployment was failing (limit 30s)"
-noisy_overlaps="$(docker logs --since "$stop_since" --until "$stop_until" "$cp_container" 2>&1 | grep "will retry" | grep -c "workload_id=$noisy_workload_id" || true)"
-[[ "$noisy_overlaps" -ge 1 ]] || fail "no failed attempt of the second tenant's workload fell in the stop window ($stop_since to $stop_until), so the check proves nothing"
-log "Stop of $deploy_workload_id took ${stop_elapsed}s with $noisy_overlaps failed attempt(s) of another tenant in its window"
+# An attempt overlaps the stop when it started before the stop ended and failed
+# after the stop began. Timestamps are full precision (docker's RFC 3339 nanoseconds).
+noisy_overlaps="$(docker logs --timestamps "$cp_container" 2>&1 | awk -v id="workload_id=$noisy_workload_id" -v since="$stop_since_ns" -v stop_end="$stop_until_ns" '
+  index($0, id) == 0 { next }
+  /deployment attempt started/ { started = $1; next }
+  /will retry/ && started != "" { if (started <= stop_end && $1 >= since) n++; started = "" }
+  END { print n + 0 }')"
+[[ "$noisy_overlaps" -ge 1 ]] || fail "no attempt of the second tenant's workload overlapped the stop window ($stop_since_ns to $stop_until_ns), so the check proves nothing"
+log "Stop of $deploy_workload_id took ${stop_elapsed}s with $noisy_overlaps attempt(s) of another tenant overlapping it"
 # 90s: registry.k8s.io/pause has no SIGTERM handler (its entire job is to
 # sit idle), so bollard's stop_container grace period (agent-executor's
 # StopContainerOptions{t: 10}) routinely runs its full 10s before Docker

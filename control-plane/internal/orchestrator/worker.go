@@ -484,6 +484,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		deployCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 		defer cancel()
+		slog.Info("workload deployment attempt started", "workload_id", item.WorkloadID, "attempt", item.AttemptCount+1)
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
 			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", err)
