@@ -511,3 +511,37 @@ func TestAnExpiredLineIsRefused(t *testing.T) {
 		t.Fatalf("an expired line = %v, want ErrRefused", err)
 	}
 }
+
+// TestTwoGatewaysOfOneLeaseHaveTheirOwnLines: LH31. A second gateway's line does not replace the first.
+func TestTwoGatewaysOfOneLeaseHaveTheirOwnLines(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	second := h.line(1)
+	second.Gateway[0] ^= 0xff
+	if err := h.relay.SetLine(second); err != nil {
+		t.Fatal(err)
+	}
+	h.relay.mu.Lock()
+	n := len(h.relay.entries)
+	h.relay.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("lines = %d, want 2 (one per gateway)", n)
+	}
+}
+
+// TestAReplacedLineIsNotAdmitted: LH32. An opening made against a line that has since changed
+// is not admitted into the new line.
+func TestAReplacedLineIsNotAdmitted(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	h.relay.mu.Lock()
+	old := h.relay.entries[lineKey{lease: 1, gateway: h.gateway}]
+	h.relay.mu.Unlock()
+	changed := h.line(1)
+	changed.HostPort = "127.0.0.1:9"
+	if err := h.relay.SetLine(changed); err != nil {
+		t.Fatal(err)
+	}
+	cn := &conn{lease: 1, gateway: h.gateway, client: nil, key: lineKey{lease: 1, gateway: h.gateway}, entry: old}
+	if h.relay.admit(cn) {
+		t.Fatal("an opening made against the replaced line was admitted")
+	}
+}
