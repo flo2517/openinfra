@@ -372,6 +372,30 @@ fn envelope_position(envelope: &sharedv1::EventEnvelope) -> Result<(u64, [u8; 32
 }
 
 /// The signed fields of an envelope, in the form `verify_entry` checks.
+/// Whether the signature of an envelope verifies over its own fields (RA19, RA20).
+async fn entry_verifies(
+    identity: &dyn IdentityManager,
+    envelope: &sharedv1::EventEnvelope,
+    signed: &SignedEntry,
+) -> Result<bool> {
+    let (sequence, _) = envelope_position(envelope)?;
+    let prev_event_hash: [u8; 32] = envelope
+        .prev_event_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("prev_event_hash is not 32 bytes"))?;
+    let fields = EntryFields {
+        subject_type: PROVIDER_ATTESTED,
+        subject_id: &envelope.subject_id,
+        sequence,
+        prev_event_hash,
+        event_type: &envelope.event_type,
+        payload: &envelope.payload,
+        chain_anchor: envelope_anchor(envelope)?,
+    };
+    Ok(verify_entry(identity, &fields, signed).await?)
+}
+
 /// The chain anchor an envelope carries, when it has one.
 fn envelope_anchor(envelope: &sharedv1::EventEnvelope) -> Result<Option<ChainAnchor>> {
     envelope
@@ -517,6 +541,24 @@ impl Signer {
         format!("{}:{}", self.provider_id, workload_id).into_bytes()
     }
 
+    /// Whether this Agent's outbox holds the entry at this position (RA20).
+    fn outbox_holds(
+        &self,
+        subject: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> std::result::Result<bool, Failure> {
+        let Some(record) = self
+            .heads
+            .outbox(PROVIDER_ATTESTED, subject)
+            .map_err(Failure::transient)?
+        else {
+            return Ok(false);
+        };
+        let (_, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
+        Ok(envelope_position(&envelope).map_err(Failure::refused_from)? == (sequence, event_id))
+    }
+
     /// Whether a key is this Agent's: its current key, or one it held before a rotation (RA11).
     async fn is_own_key(&self, key: &[u8; 32]) -> std::result::Result<bool, Failure> {
         let own = decode_own_key(&self.identity)
@@ -531,6 +573,56 @@ impl Signer {
             .await
             .map_err(Failure::transient)?;
         Ok(retired.contains(key))
+    }
+
+    /// RA19 (#793): the Control Plane already holds this outbox entry: same sequence and id, with a valid
+    /// signature under a key of this Agent. The entry is accepted (the head advances) and not sent again.
+    async fn held_by_control_plane(
+        &self,
+        subject: &[u8],
+        envelope: &sharedv1::EventEnvelope,
+    ) -> std::result::Result<Option<SignedEntry>, Failure> {
+        let stored = match self.checker.stored_head(subject).await {
+            Ok(stored) => stored,
+            Err(e)
+                if e.downcast_ref::<HealableRefusal>().is_some()
+                    || e.downcast_ref::<PermanentRefusal>().is_some() =>
+            {
+                return Err(Failure::Parked(e));
+            }
+            Err(e) => return Err(Failure::Transient(e)),
+        };
+        let Some(theirs) = stored else {
+            return Ok(None);
+        };
+        if theirs.subject_type != PROVIDER_ATTESTED || theirs.subject_id != subject {
+            return Ok(None);
+        }
+        // Only an entry that would be signed again needs this check. Under this Agent's own key, the plain
+        // resend of the same bytes is the one that the Control Plane accepts as a duplicate.
+        let own_signed = signed_from_envelope(envelope).map_err(Failure::refused_from)?;
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if own_signed.signer_public_key == own {
+            return Ok(None);
+        }
+        let (sequence, event_id) = envelope_position(envelope).map_err(Failure::refused_from)?;
+        if envelope_position(&theirs).map_err(Failure::Parked)? != (sequence, event_id) {
+            return Ok(None);
+        }
+        let signed = signed_from_envelope(&theirs).map_err(Failure::Parked)?;
+        if !self.is_own_key(&signed.signer_public_key).await? {
+            return Ok(None);
+        }
+        let verified = entry_verifies(&*self.identity, &theirs, &signed)
+            .await
+            .map_err(Failure::transient)?;
+        if !verified {
+            return Ok(None);
+        }
+        self.advance_to_accepted(subject, sequence, event_id)?;
+        Ok(Some(signed))
     }
 
     /// RA11: an entry signed by a key this Agent has since replaced, and not yet
@@ -559,7 +651,24 @@ impl Signer {
             .as_slice()
             .try_into()
             .map_err(|_| Failure::refused("outbox entry prev_event_hash is not 32 bytes"))?;
-        let chain_anchor = envelope_anchor(&envelope).map_err(Failure::refused_from)?;
+        // RA22 (#793): the anchor must be one the key in force holds at its block; a snapshot keeps its own.
+        let chain_anchor = match envelope_anchor(&envelope).map_err(Failure::refused_from)? {
+            Some(anchor) if envelope.event_type != SNAPSHOT_JOB => Some(
+                self.anchors
+                    .anchor_for_lease(anchor.lease_id)
+                    .await
+                    .map_err(|e| {
+                        if e.downcast_ref::<HealableRefusal>().is_some()
+                            || e.downcast_ref::<PermanentRefusal>().is_some()
+                        {
+                            Failure::Parked(e)
+                        } else {
+                            Failure::Transient(e)
+                        }
+                    })?,
+            ),
+            other => other,
+        };
         let fields = EntryFields {
             subject_type: PROVIDER_ATTESTED,
             subject_id: subject,
@@ -605,9 +714,16 @@ impl Signer {
             .map_err(Failure::transient)?
         {
             let (outbox_job, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
-            let envelope = self.resign_outbox(&subject, outbox_job, envelope).await?;
-            self.fork_check(&subject, &envelope).await?;
-            let signed = self.send_outbox(&subject, &envelope).await?;
+            // RA19 (#793): an entry the Control Plane already holds, whose answer was lost, is accepted
+            // without a second send. The head is read before anything is signed again.
+            let signed = match self.held_by_control_plane(&subject, &envelope).await? {
+                Some(signed) => signed,
+                None => {
+                    let envelope = self.resign_outbox(&subject, outbox_job, envelope).await?;
+                    self.fork_check(&subject, &envelope).await?;
+                    self.send_outbox(&subject, &envelope).await?
+                }
+            };
             if outbox_job == job.id {
                 self.finish(job, &subject)?;
                 return Ok(signed);
@@ -808,6 +924,17 @@ impl Signer {
             );
         }
         let (sequence, event_id) = envelope_position(envelope).map_err(Failure::refused_from)?;
+        self.advance_to_accepted(subject, sequence, event_id)?;
+        signed_from_envelope(envelope).map_err(Failure::refused_from)
+    }
+
+    /// Records that the Control Plane accepted the entry at this position: the local head advances to it.
+    fn advance_to_accepted(
+        &self,
+        subject: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> std::result::Result<(), Failure> {
         match self
             .heads
             .head(PROVIDER_ATTESTED, subject)
@@ -824,7 +951,7 @@ impl Signer {
                 .advance(PROVIDER_ATTESTED, subject, sequence, event_id)
                 .map_err(Failure::transient)?,
         }
-        signed_from_envelope(envelope).map_err(Failure::refused_from)
+        Ok(())
     }
 
     /// Clears the job's pending record and its outbox, in that order. If a
@@ -1008,6 +1135,21 @@ impl Signer {
             return Err(Failure::parked(
                 "control plane head signature does not verify",
             ));
+        }
+
+        // RA20 (#793): a head signed by a replaced key is continued only when it is the local head or this
+        // Agent's own outbox entry. Ahead of the local head, or with no local head, it parks: a stolen
+        // replaced key must not make an entry this Agent never wrote the base of its next one.
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if signed.signer_public_key != own {
+            let is_local = local == Some((sequence, event_id));
+            if !is_local && !self.outbox_holds(subject, sequence, event_id)? {
+                return Err(Failure::parked(
+                    "control plane head is signed by a replaced key and is not an entry this Agent holds",
+                ));
+            }
         }
 
         let head = match local {
@@ -2540,19 +2682,16 @@ mod tests {
     async fn an_entry_signed_by_a_replaced_key_is_continued_by_the_key_in_force() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let anchors = Arc::new(FixedAnchors { refuse: false });
-        let before = emitter_signed_by(
-            0x61,
-            submitter.clone(),
-            Arc::new(MemoryHeads::default()),
-            anchors.clone(),
-        );
+        // The rotated Agent keeps the local store it had: an empty one would park the head (RA20).
+        let heads = Arc::new(MemoryHeads::default());
+        let before = emitter_signed_by(0x61, submitter.clone(), heads.clone(), anchors.clone());
         before.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
 
         let after = Arc::new(emitter_rotated(
             0x61,
             0x62,
             submitter.clone(),
-            Arc::new(MemoryHeads::default()),
+            heads,
             anchors,
         ));
         let job = spawn_attest(&after, "STOPPED");
@@ -2618,6 +2757,139 @@ mod tests {
             signed_from_envelope(&sent[0]).unwrap().signer_public_key,
             public_key_of(0x72),
             "re-signed by the key in force"
+        );
+    }
+
+    /// RA19 (#793): the Control Plane already holds an outbox entry, its answer having been lost. After a
+    /// rotation the entry is accepted and is not sent again.
+    #[tokio::test]
+    async fn an_entry_the_control_plane_holds_is_not_sent_again_after_a_rotation() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(FixedAnchors { refuse: false });
+        let before = emitter_signed_by(
+            0x91,
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            anchors.clone(),
+        );
+        before.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        drop(before);
+        let held = submitter.sent.lock().unwrap()[0].clone();
+
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "RUNNING", b"{}").unwrap())
+            .unwrap();
+        heads
+            .put_outbox(PROVIDER_ATTESTED, &subject, &outbox_record(job_id, &held))
+            .unwrap();
+        let _after = emitter_rotated(0x91, 0x92, submitter.clone(), heads.clone(), anchors);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(submitter.sent.lock().unwrap().len(), 1, "not sent again");
+        assert_eq!(
+            heads.head(PROVIDER_ATTESTED, &subject).unwrap(),
+            Some((1, envelope_position(&held).unwrap().1)),
+            "the head advances to the entry the Control Plane holds"
+        );
+    }
+
+    /// RA20 (#793): a replaced key, stolen, signs entry 2 on the Control Plane. The rotated Agent, whose
+    /// local head is 1, does not continue from it.
+    #[tokio::test]
+    async fn a_head_of_a_replaced_key_ahead_of_the_local_head_is_not_continued() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(FixedAnchors { refuse: false });
+        let agent_heads = Arc::new(MemoryHeads::default());
+        let agent = emitter_signed_by(
+            0xa1,
+            submitter.clone(),
+            agent_heads.clone(),
+            anchors.clone(),
+        );
+        agent.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        drop(agent);
+        let (_, first_id) = envelope_position(&submitter.sent.lock().unwrap()[0]).unwrap();
+
+        let thief_heads = Arc::new(MemoryHeads::default());
+        thief_heads
+            .adopt(PROVIDER_ATTESTED, b"provider-a:w1", 1, first_id)
+            .unwrap();
+        let thief = emitter_signed_by(0xa1, submitter.clone(), thief_heads, anchors.clone());
+        thief.attest("w1", 9, "STOPPED", b"{}").await.unwrap();
+        drop(thief);
+        assert_eq!(submitter.sent.lock().unwrap().len(), 2);
+
+        let after = Arc::new(emitter_rotated(
+            0xa1,
+            0xa2,
+            submitter.clone(),
+            agent_heads,
+            anchors,
+        ));
+        let job = spawn_attest(&after, "NEXT");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        job.abort();
+        assert_eq!(
+            submitter.sent.lock().unwrap().len(),
+            2,
+            "nothing is signed on top of the entry of the replaced key"
+        );
+    }
+
+    /// RA22 (#793): an entry signed again takes a fresh anchor, not the one of before the rotation.
+    #[tokio::test]
+    async fn an_entry_signed_again_takes_a_fresh_anchor() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "RUNNING", b"{}").unwrap())
+            .unwrap();
+        let replaced = SeedIdentity(SigningKey::from_bytes(&[0xb1; 32]));
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: &subject,
+            sequence: 1,
+            prev_event_hash: [0; 32],
+            event_type: "RUNNING",
+            payload: b"{}",
+            chain_anchor: Some(ChainAnchor {
+                lease_id: 9,
+                block_hash: [1; 32],
+            }),
+        };
+        let signed = sign_entry(&replaced, &fields).await.unwrap();
+        let envelope = envelope_for(&signed, &fields, now_timestamp());
+        heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                &subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .unwrap();
+
+        let _after = emitter_rotated(
+            0xb1,
+            0xb2,
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let anchor = sent[0].chain_anchor.as_ref().expect("an anchor");
+        assert_eq!(
+            anchor.block_hash.as_slice(),
+            &[7u8; 32][..],
+            "a fresh anchor"
+        );
+        assert_eq!(
+            signed_from_envelope(&sent[0]).unwrap().signer_public_key,
+            public_key_of(0xb2)
         );
     }
 

@@ -210,10 +210,14 @@ impl Ed25519IdentityManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => return Err(IdentityError::KeyGenFailure),
         };
+        // A line that does not parse (a write cut short by a power loss) is skipped: a key lost that way
+        // parks the heads it signed, and never blocks the Agent (RA21, #793).
         let mut keys: Vec<[u8; 32]> = Vec::new();
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let mut key = [0; 32];
-            hex::decode_to_slice(line, &mut key).map_err(|_| IdentityError::InvalidKey)?;
+            if hex::decode_to_slice(line, &mut key).is_err() {
+                continue;
+            }
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -221,21 +225,31 @@ impl Ed25519IdentityManager {
         Ok(keys)
     }
 
-    /// Appends a key to the history, durably. A key already there is not added twice.
+    /// Adds a key to the history, durably. The whole file is written to a new file and renamed over the old
+    /// one, so a power loss leaves either the old history or the new one (RA21, #793). A key already there
+    /// is not added twice.
     fn record_retired(&self, key: &[u8; 32]) -> Result<(), IdentityError> {
-        if self.retired_keys()?.contains(key) {
+        let mut keys = self.retired_keys()?;
+        if keys.contains(key) {
             return Ok(());
         }
-        use std::io::Write;
+        keys.push(*key);
+        let mut text = String::new();
+        for key in &keys {
+            text.push_str(&hex::encode(key));
+            text.push('\n');
+        }
         let path = self.history_path();
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|_| IdentityError::KeyGenFailure)?;
-        writeln!(file, "{}", hex::encode(key))
-            .and_then(|()| file.sync_all())
-            .map_err(|_| IdentityError::KeyGenFailure)?;
+        let staging = with_suffix(&path, ".new");
+        {
+            use std::io::Write;
+            let mut file =
+                std::fs::File::create(&staging).map_err(|_| IdentityError::KeyGenFailure)?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|_| IdentityError::KeyGenFailure)?;
+        }
+        std::fs::rename(&staging, &path).map_err(|_| IdentityError::KeyGenFailure)?;
         keyfile::sync_directory_of(&path).map_err(|_| IdentityError::KeyGenFailure)
     }
 
@@ -398,6 +412,35 @@ impl IdentityManager for Ed25519IdentityManager {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// RA21 (#793): a power loss while the history is written leaves a half line. The rotation still goes
+    /// through, the replaced key stays known, and the half line is skipped.
+    #[tokio::test]
+    async fn a_cut_short_history_line_does_not_block_a_rotation() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let old = identity.get_public_key().await.expect("key");
+        let next = identity.generate_next_key(100).expect("next");
+        let mut history = key_path.clone().into_os_string();
+        history.push(".history");
+        std::fs::write(std::path::PathBuf::from(history), "abcd").expect("half line");
+
+        let adopted = identity
+            .adopt_next_key()
+            .expect("the rotation goes through");
+        assert_eq!(
+            adopted.get_public_key().await.expect("key"),
+            hex::encode(next.public_key())
+        );
+        assert!(
+            adopted
+                .retired_keys()
+                .expect("history")
+                .contains(&hex::decode(old).unwrap().try_into().unwrap()),
+            "the replaced key stays known"
+        );
+    }
 
     #[tokio::test]
     async fn generated_identity_signs_and_verifies() {
