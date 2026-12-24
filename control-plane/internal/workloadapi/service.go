@@ -189,6 +189,9 @@ type Service struct {
 	// a configured value below 1 is rejected rather than read as "no
 	// limit", so a misconfigured operator fails closed.
 	maxActiveWorkloads int
+	// overlayRequired: only the orchestrator, which attaches the overlay, may
+	// move a workload to RUNNING. See RequireOverlay.
+	overlayRequired bool
 }
 
 func NewService(repository Repository) *Service {
@@ -211,6 +214,11 @@ const MaxGPUsPerWorkload = 16
 // EnableGPUWorkloads lifts ADR-054's GpuCount rejection. Call it only when
 // the orchestrator schedules on-chain: nothing else places a GPU.
 func (s *Service) EnableGPUWorkloads() { s.gpuWorkloads = true }
+
+// RequireOverlay is called when workloads get a WireGuard overlay. A container
+// that runs is then not enough for RUNNING (ADR-010), so an Agent's heartbeat no
+// longer moves a workload there: the orchestrator does, once it is attached.
+func (s *Service) RequireOverlay() { s.overlayRequired = true }
 
 // SetVMImageAllowlist installs the operator-configured VM guest-image
 // allowlist (ADR-033 §7). See the vmImageAllowlist field's doc comment for
@@ -300,7 +308,7 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 			continue
 		}
 		fromStates, toState, errorCode, ok := reconciliationTransition(entry.Phase)
-		if !ok {
+		if !ok || (toState == "RUNNING" && s.overlayRequired) {
 			continue
 		}
 		if _, err := s.repository.ReconcileFromAgent(ctx, entry.WorkloadId, providerID, fromStates, toState, entry.ContainerId, errorCode); err != nil && firstErr == nil {
@@ -321,7 +329,8 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 //     workload was still being deployed; the Agent's own heartbeat is now
 //     the authoritative confirmation it is actually running (the same
 //     meaning DeployAndConfirm's synchronous confirmation already carries,
-//     just arriving asynchronously via heartbeat instead).
+//     just arriving asynchronously via heartbeat instead). Not applied when
+//     workloads get an overlay (RequireOverlay).
 //   - DEPLOYING or RUNNING -> FAILED: the Agent lost or failed the
 //     container. An explicit, honest terminal state -- never silently
 //     dropped -- mirroring agent-core's own WorkloadPhase::Lost handling.

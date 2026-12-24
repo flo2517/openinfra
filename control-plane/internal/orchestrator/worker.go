@@ -523,9 +523,10 @@ func (w *Worker) processOne(ctx context.Context) error {
 				attachErr = w.overlay.Attach(ctx, item.WorkloadID, item.LeaseID, containerID, definitionExpiry)
 			}
 			if attachErr != nil {
-				// Do not expose a running workload with a partially attached
-				// network. Stop is best effort; the worker retries this state.
-				_ = w.dispatcher.StopAndConfirm(ctx, provider.RegisteredProvider, item.WorkloadID)
+				// Not stopped: a stop is final for the Agent, which deletes the
+				// workload's volumes and refuses to deploy it again. The overlay
+				// undid its own part, so the container has no peer, and the
+				// workload is not RUNNING before a later attempt attaches it.
 				return w.retry(ctx, item, "OVERLAY_ATTACH_FAILED", attachErr)
 			}
 		}
