@@ -191,6 +191,10 @@ func (i *index) setLeftover(blob []byte, nodes []string) {
 	}
 }
 
+func (i *index) hasLeftover(blob []byte) bool {
+	return slices.ContainsFunc(i.Leftovers, func(l leftover) bool { return bytes.Equal(l.BlobID, blob) })
+}
+
 var errNoIndex = errors.New("tenantobjects: an index path is required")
 
 // ErrLocked means another process holds the index, or one died holding it.

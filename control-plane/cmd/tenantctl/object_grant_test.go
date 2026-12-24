@@ -267,7 +267,7 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	if strings.TrimSpace(id) != hex.EncodeToString(listed[:]) {
 		t.Fatal("grant-key printed another id than the grant's key has")
 	}
-	if hex.EncodeToString(body.ReaderKey) != reader || body.LeaseId != 7 || len(body.Blobs) != 2 ||
+	if hex.EncodeToString(body.ReaderKey) != reader || body.LeaseId != 7 || len(body.Blobs) != 2*tenantobjects.Replicas ||
 		!bytes.Equal(body.GenesisHash, genesis[:]) {
 		t.Fatalf("body %v", body)
 	}

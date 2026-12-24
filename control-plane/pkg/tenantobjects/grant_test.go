@@ -40,7 +40,8 @@ func TestDelegateSignsExactlyTheNamedObjects(t *testing.T) {
 	f := newFixture(t, 3)
 	ctx := context.Background()
 	for _, name := range []string{"layer-a", "layer-b", "private"} {
-		if _, err := f.store.Put(ctx, name, bytes.NewReader(pattern(LeafSize+len(name))), f.addresses(), false); err != nil {
+		// As image layers are stored.
+		if _, err := f.store.PutShared(ctx, name, bytes.NewReader(pattern(LeafSize+len(name))), f.addresses(), false); err != nil {
 			t.Fatal(err)
 		}
 	}
