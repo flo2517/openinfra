@@ -23,6 +23,7 @@
 
 pub mod cloud_hypervisor;
 pub mod disk;
+pub mod firewall;
 pub mod image;
 pub mod network;
 pub mod seed;

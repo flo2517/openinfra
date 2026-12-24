@@ -74,7 +74,13 @@ pub fn tap_device_name(name: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
     let digest = hasher.finalize();
-    format!("oivm{}", hex::encode(&digest[..4]))
+    // The container isolation table (ADR-079) applies to every interface whose name starts
+    // with BRIDGE_PREFIX, so a VM's tap takes the same prefix and gets the same refusals.
+    format!(
+        "{}{}",
+        crate::isolation::BRIDGE_PREFIX,
+        hex::encode(&digest[..4])
+    )
 }
 
 /// Creates and tears down the host tap device a VM's virtio-net interface
@@ -234,7 +240,7 @@ mod tests {
             name.len() < 16,
             "tap device name {name:?} must fit IFNAMSIZ (16 incl. NUL)"
         );
-        assert!(name.starts_with("oivm"));
+        assert!(name.starts_with(crate::isolation::BRIDGE_PREFIX));
     }
 
     #[test]
