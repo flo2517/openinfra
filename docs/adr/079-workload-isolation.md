@@ -213,6 +213,9 @@ with their own addressing.
    connection to another guest. The rules also check the source: a tap may only send from its own
    guest address (anti-spoofing). The rules are loaded before the VM starts. If they cannot be
    loaded, the VM does not start.
+   The policy also refuses IP traffic sent by the VMMs' uids: the output chain, built from the same
+   `OPENINFRA_AGENT_VM_ID_RANGE`, refuses `meta skuid` in that range (VH16). The table is loaded by
+   `network-policy apply` with that variable set; without it there is no such rule.
 4. **Tests.** CI checks that a guest cannot reach the host's own services or a second guest.
 5. **Taps.** A VM's tap takes the container bridge prefix (`oinfra` plus eight hex digits), so the
    shared isolation table (section 1) already applies to it.
