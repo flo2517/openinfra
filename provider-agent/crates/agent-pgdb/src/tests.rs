@@ -79,7 +79,8 @@ fn fake_server_uid() -> u32 {
 impl ContainerEngine for FakeEngine {
     /// A container this fake never started (no start call) surely never ran.
     async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
-        Ok(!self.calls.lock().unwrap().contains(&"start".to_string()))
+        // Only a start that succeeded counts: a refused start leaves the container never started.
+        Ok(!self.calls.lock().unwrap().contains(&"start_ok".to_string()))
     }
 
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
@@ -124,6 +125,7 @@ impl ContainerEngine for FakeEngine {
                 "the groups could not be applied".into(),
             ));
         }
+        self.calls.lock().unwrap().push("start_ok".into());
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -456,7 +458,14 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let calls = engine.calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec!["ensure_tenant_network", "create", "start", "stop", "remove"]
+        vec![
+            "ensure_tenant_network",
+            "create",
+            "start",
+            "start_ok",
+            "stop",
+            "remove"
+        ]
     );
     let dir = engine.created.lock().unwrap()[0]
         .secrets_dir
@@ -1178,7 +1187,7 @@ mod caller_tests {
 
     fn path_on<'a>(
         state: &'a LocalState,
-        epochs: &'a Epoch,
+        epochs: &'a dyn EpochReader,
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
@@ -1615,6 +1624,59 @@ mod caller_tests {
             engine.removed.lock().unwrap().clone(),
             vec![instance.volume_name.clone()]
         );
+    }
+
+    /// An epoch reader whose finalized reading the test changes, as a new writer's epoch would.
+    struct Switch(std::sync::Mutex<Observation<String>>);
+
+    impl EpochReader for Switch {
+        fn finalized(&self) -> Result<Observation<String>, PgError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    /// DP fence through the real gate: a finalized epoch that names another writer fences a running database,
+    /// and its volume is kept when its lease then ends.
+    #[tokio::test]
+    async fn a_database_the_gate_fences_keeps_its_volume_when_its_lease_ends() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("real-p4");
+        let a = policy_on();
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let live = Switch(std::sync::Mutex::new(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let p = path_on(&state, &live, &a);
+        let (_instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        *live.0.lock().unwrap() = Observation {
+            epoch: 4,
+            writer: "agent-b".into(),
+            finalized_height: 11,
+        };
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 10_000, &mut memory)
+            .await
+            .expect("gate pass");
+        assert_eq!(
+            state.workload(&id).unwrap().phase,
+            WorkloadPhase::Fenced,
+            "the gate did not fence the database"
+        );
+        assert!(withdraw(&engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdraw"));
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a fenced database that ran lost its volume at the lease end"
+        );
+        assert!(state
+            .volume_retentions()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key == &id));
     }
 
     #[tokio::test]
