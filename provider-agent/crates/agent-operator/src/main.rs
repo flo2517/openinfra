@@ -2,10 +2,12 @@
 //! the provider's bond back and then collect it. It reads the same config file
 //! as the Agent, so it signs with the same identity key.
 //!
-//! Stop the provider's Agent before you run it. The Agent submits its own calls
-//! from the same key, so both could sign the same nonce, and the chain would
-//! refuse one of them. The tool reads the finalized record before and after each
-//! step, so a refused or lost call shows as the record not changing.
+//! The provider's Agent keeps running while you use this tool, and it keeps
+//! serving the leases it holds until they are over. If the Agent and this tool
+//! sign at the same moment, the chain accepts only one of the two calls. No money
+//! is lost: run the command again if it reports a refused call. The tool reads
+//! the finalized record before and after each step, so a refused or lost call
+//! shows as the record not changing.
 
 use std::path::{Path, PathBuf};
 
@@ -105,7 +107,11 @@ async fn handle_unbond(config_path: &Path, yes: bool) -> Result<()> {
     println!("This starts taking back {stake} units of this provider's bond.");
     println!("What happens:");
     println!("  - the provider takes no new lease from the moment the chain accepts the call;");
-    println!("  - the leases it already holds are not ended by this call;");
+    println!(
+        "  - the leases it already holds keep running until they end: this call does not stop \
+         them, and the Agent keeps serving them;"
+    );
+    println!("  - the Agent keeps running; you do not need to stop it to use this tool;");
     println!(
         "  - the stake stays reserved until the chain's unbonding period has passed; then \
          `agent-operator withdraw-bond` collects it."
