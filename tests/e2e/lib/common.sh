@@ -902,7 +902,9 @@ launch_agent() {
     # A suite that gives an Agent a Docker engine of its own (suite 99) says so
     # here, so that the suite's own docker calls stay on the host's engine.
     [[ -z "${E2E_AGENT_DOCKER_HOST:-}" ]] || export DOCKER_HOST="$E2E_AGENT_DOCKER_HOST"
-    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+    # Optional, empty by default: suite 82 edits the config and adds --lease-records.
+    if [[ -n "${E2E_AGENT_CONFIG_EDIT:-}" ]]; then eval "$E2E_AGENT_CONFIG_EDIT" || exit 1; fi
+    exec "$E2E_BIN_DIR/agent-cli" start ${E2E_AGENT_START_FLAGS:-} >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
   echo "$agent_pid" >"$pid_file"
