@@ -74,6 +74,10 @@ const (
 	// ReleaseReleased: the abandon landed -- the scheduling record is gone
 	// from FINALIZED storage and the capacity is back in the ledger.
 	ReleaseReleased
+	// ReleaseLeaseStarted: the lease is no longer Created (Active, Completed,
+	// Expired or Disputed). Only a Created lease can be cancelled or abandoned,
+	// so nothing is submitted here: EndStoppedLease decides how it ends.
+	ReleaseLeaseStarted
 )
 
 func (o ReleaseOutcome) String() string {
@@ -86,6 +90,8 @@ func (o ReleaseOutcome) String() string {
 		return "not-yet-due"
 	case ReleaseReleased:
 		return "released"
+	case ReleaseLeaseStarted:
+		return "lease-started"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(o))
 	}
@@ -93,7 +99,7 @@ func (o ReleaseOutcome) String() string {
 
 // Done reports whether the janitor is finished with the lease (no later
 // sweep can change anything).
-func (o ReleaseOutcome) Done() bool { return o != ReleaseNotYetDue }
+func (o ReleaseOutcome) Done() bool { return o != ReleaseNotYetDue && o != ReleaseLeaseStarted }
 
 // ReleaseResult carries the outcome and, for ReleaseNotYetDue, the wait.
 type ReleaseResult struct {
@@ -177,7 +183,10 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	if leaseFound && lease.Consumer == r.PublicKey() {
+	if leaseFound && lease.State != leaseStateCreated {
+		return ReleaseResult{Outcome: ReleaseLeaseStarted}, nil
+	}
+	if leaseFound && lease.Consumer == r.Account() {
 		// This Control Plane is the consumer: cancel once the fee window has
 		// passed. The free abandon would wait for the deployment timeout.
 		due = uint64(record.scheduledAt) + cancelFeeWindowBlocks
