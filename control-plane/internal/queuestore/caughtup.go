@@ -55,26 +55,7 @@ func (s *Store) InitCaughtUp() error {
 	if err := mkdirDurable(s.cfg.Dir); err != nil {
 		return err
 	}
-	tmp := s.caughtUpPath() + ".tmp"
-	m, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := m.WriteAt([]byte("caught-up\n"), 0); err != nil {
-		m.Close()
-		return err
-	}
-	if err := m.Sync(); err != nil {
-		m.Close()
-		return err
-	}
-	if err := m.Close(); err != nil {
-		return err
-	}
-	if err := fsys.Rename(tmp, s.caughtUpPath()); err != nil {
-		return err
-	}
-	return syncDir(s.cfg.Dir)
+	return s.writeMarker()
 }
 
 // emptyForNewReplica reports whether the directory holds no chains and no records.
@@ -112,4 +93,28 @@ func (s *Store) CheckNew() error {
 		}
 	}
 	return nil
+}
+
+// writeMarker writes the caught-up marker durably (temporary file, sync, rename, directory sync).
+func (s *Store) writeMarker() error {
+	tmp := s.caughtUpPath() + ".tmp"
+	m, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := m.WriteAt([]byte("caught-up\n"), 0); err != nil {
+		m.Close()
+		return err
+	}
+	if err := m.Sync(); err != nil {
+		m.Close()
+		return err
+	}
+	if err := m.Close(); err != nil {
+		return err
+	}
+	if err := fsys.Rename(tmp, s.caughtUpPath()); err != nil {
+		return err
+	}
+	return syncDir(s.cfg.Dir)
 }

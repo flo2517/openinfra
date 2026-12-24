@@ -1,5 +1,6 @@
 mod authz;
 mod chain_allowlist;
+mod chain_clock;
 mod chain_reachability;
 mod channel_binding;
 mod disk_waiver;
@@ -2024,6 +2025,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
         ));
+        // DP77: the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
+        let executor = match chain_verifier.as_ref() {
+            Some(verifier) => executor
+                .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
+            None => executor,
+        };
+        // A database whose end had no tenant keeps its volume with no entry: each start names it.
+        executor.warn_unowned_database_volumes();
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
         let executor = match image_layers.as_ref() {
@@ -2063,6 +2072,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
     // is deliberately not gated on disconnect_state.
+    // DP83 / DP22: the database volume sweep has its own task, so a long wipe never holds up the lease pass.
+    let sweep_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if let Err(error) = sweep_executor.sweep_expired_database_volumes().await {
+                tracing::warn!(%error, "the database volume sweep failed; will retry");
+            }
+        }
+    });
     let lease_expiry_executor = Arc::clone(&docker_executor);
     // FN3: the function sweep releases an ended function's layers through the executor.
     let function_release_executor = Arc::clone(&docker_executor);

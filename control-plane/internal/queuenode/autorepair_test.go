@@ -119,3 +119,52 @@ func TestAutoRepairWaitsBeforeItsNextAttempt(t *testing.T) {
 }
 
 func sha256Of(b []byte) [32]byte { return sha256.Sum256(b) }
+
+// QG97: signals and rounds run at the same moment; run under -race. A signal raised during a round
+// must still be repaired after it.
+func TestAutoRepairKeepsASignalRaisedDuringARound(t *testing.T) {
+	w, a, _ := autoFixture(t, 4)
+	a.Note(w.queueID, w.producerKey(), 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			a.Note(w.queueID, w.producerKey(), uint64(2+i%3))
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		a.Step(context.Background())
+	}
+	<-done
+	a.Note(w.queueID, w.producerKey(), 4)
+	for i := 0; i < 10 && a.Pending() > 0; i++ {
+		a.Step(context.Background())
+	}
+	if a.Store.Tip(w.queueID, w.producerKey()) < 4 {
+		t.Fatalf("tip %d: a signal for 4 was dropped", a.Store.Tip(w.queueID, w.producerKey()))
+	}
+}
+
+// QG84: when no quorum holds a sequence (removed by retention everywhere), the repair stops for
+// good and says why: it is not retried, and it is not taken for a hole.
+func TestAutoRepairStopsForGoodWhenNoQuorumHoldsTheSequence(t *testing.T) {
+	w, a, logs := autoFixture(t, 3)
+	// The peers hold nothing: they answer "not held", not "unreachable".
+	for _, p := range w.peers {
+		p.store = newBehindStore(t)
+	}
+	a.Note(w.queueID, w.producerKey(), 2)
+	a.Step(context.Background())
+	if a.Pending() != 0 {
+		t.Fatal("a sequence no quorum holds stayed queued for retries")
+	}
+	found := false
+	for _, l := range *logs {
+		if strings.Contains(l, "no quorum holds it") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the stop was not reported")
+	}
+}
