@@ -6142,6 +6142,9 @@ struct TenantGroupsHook(Arc<DockerExecutor>);
 
 #[async_trait::async_trait]
 impl agent_pgdb::started::StartedHook for TenantGroupsHook {
+    async fn starting(&self, container_id: &str) -> Result<(), String> {
+        self.0.owe_managed_groups(container_id).map(|_| ())
+    }
     async fn started(&self, container_id: &str) -> Result<(), String> {
         self.0.managed_started(container_id).await
     }

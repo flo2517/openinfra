@@ -355,6 +355,12 @@ pub async fn withdraw(
     let Ok(mut record) = path.state.workload(&id) else {
         return Ok(false);
     };
+    // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
+    // A container that surely never started is not a run; when in doubt, the data is kept.
+    let ran = match record.container_id.clone() {
+        Some(container) => !engine.never_started(&container).await.unwrap_or(false),
+        None => false,
+    };
     if let Some(container) = record.container_id.clone() {
         engine.stop(&container).await.map_err(|error| {
             PgError::Refused(format!("the database could not be stopped: {error}"))
@@ -367,7 +373,7 @@ pub async fn withdraw(
         .into_iter()
         .find(|(entry_id, _)| entry_id == &id)
         .map(|(_, entry)| entry.volume_name);
-    if let Some(volume) = volume {
+    if let Some(volume) = volume.filter(|_| !ran) {
         engine
             .remove_volume_securely(&volume)
             .await
@@ -376,6 +382,15 @@ pub async fn withdraw(
             })?;
         path.state
             .end_volume_retention(&id)
+            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+    }
+    // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
+    if ran {
+        path.state
+            .retain_volume_until(
+                &id,
+                path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            )
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     }
     // BR17: the CA key goes with the database, at its withdraw.
@@ -406,6 +421,9 @@ pub async fn withdraw(
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
+    /// DP66: failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
+    pub restart_attempts: u32,
+    pub next_restart_ms: u64,
 }
 
 /// DP15: one gate state per database, kept across passes.
@@ -482,6 +500,8 @@ pub async fn recheck_write_gate(
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
+                restart_attempts: 0,
+                next_restart_ms: 0,
             });
         // DP28: this database's own epoch read.
         let read = match path.board {
@@ -557,6 +577,29 @@ pub async fn recheck_write_gate(
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
+                // DP66: the restarts of a paused database have the start loop's count and delays; after the
+                // limit the gate leaves it to its owner.
+                if now_ms < state.next_restart_ms {
+                    continue;
+                }
+                // Docker that does not answer is not an attempt.
+                let gone = match engine.inspect(&container).await {
+                    Ok(_) => false,
+                    Err(agent_executor::ExecutorError::NotFound(_)) => true,
+                    Err(_) => continue,
+                };
+                if gone || state.restart_attempts >= crate::epoch_source::START_ATTEMPTS {
+                    // The pause is over and the database cannot come back: Failed, like the start loop's limit.
+                    record.phase = WorkloadPhase::Starting;
+                    if path.state.store_workload(&record).is_ok() {
+                        let _ = path.state.clear_gate_stop(&record.workload_id);
+                        let _ = crate::epoch_source::fail_after_last_attempt(
+                            path.state,
+                            &record.workload_id,
+                        );
+                    }
+                    continue;
+                }
                 let volume = database_volume_name(&record.workload_id);
                 if let Err(error) = engine
                     .start(
@@ -565,12 +608,16 @@ pub async fn recheck_write_gate(
                     )
                     .await
                 {
+                    state.restart_attempts += 1;
+                    let delay_ms = (1000u64 << state.restart_attempts.min(6)).min(60_000);
+                    state.next_restart_ms = now_ms + delay_ms;
                     failures.push(format!(
                         "{}: the container could not be started again: {error}",
                         record.workload_id
                     ));
                     continue;
                 }
+                state.restart_attempts = 0;
                 // DP27: only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;

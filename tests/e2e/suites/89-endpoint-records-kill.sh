@@ -195,6 +195,7 @@ configure_agent() {
     sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${port}#" config.yaml
     sed -i "s|^  state_path: .*|  state_path: ${dir}/.openinfra-state|" config.yaml
     sed -i "s/^  chain_mode: off$/  chain_mode: verify/" config.yaml
+    probe_from_public_registry config.yaml || fail "config.yaml: the isolation probe image was not set for $label"
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
     grep -q "^  chain_mode: verify$" config.yaml || { echo "chain_mode was not set" >&2; exit 1; }
     grep -q "^  advertised_endpoint: https://host.docker.internal:${port}$" config.yaml || { echo "advertised_endpoint was not set" >&2; exit 1; }

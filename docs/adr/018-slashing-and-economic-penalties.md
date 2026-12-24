@@ -131,6 +131,28 @@ resolution itself.
 - `#52` (provider slashing) remains blocked on provider bonding, tracked separately, not by this
   ADR's acceptance.
 
+## Amendment 1: a suspension follows the account (Accepted 2026-12-24, decided by the coordinator under Florian's delegation for technical ADRs)
+
+- **Leaving stays free.** A suspended validator may ask to exit, waits the same `UnbondingPeriod` and
+  takes back what is left of its bond. Nothing new is locked or burned.
+- **The suspension stays.** The account is recorded in `CarriedSuspensions`. If it registers again, with
+  a full bond, it is registered as `Suspended`: it holds no seat, rates no provider and cannot be admitted
+  to governance until governance reinstates it.
+- **Asking to leave first changes nothing.** `suspend` accepts a validator that is already exiting: the exit
+  goes on, and the account is recorded. So is one whose bond a slash empties while it exits, as §3
+  suspends one that stays.
+- **Ending it.** `reinstate` also ends the suspension of an account that is exiting or gone.
+- A validator that exits after its suspension cannot dispute a round, as while suspended (ADR-047
+  Amendment 3 §2).
+
+**What this does not stop.** The rule follows the account, not the person. A suspended operator can open a new
+account with a new full bond, and rates providers like any newcomer. To take part in governance, that
+account needs a new admission by the sitting members (ADR-049 Amendment 4).
+
+One entry is kept for each account that left while suspended, until it returns or is reinstated. An entry
+takes a vote of governance or a bond lost whole, so nobody can add them at will. No migration: an
+account that left while suspended before this version is not recorded.
+
 ## Verification
 
 Citations checked against source before writing: `blockchain/pallets/network-validator/src/lib.rs`
