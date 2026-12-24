@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-func rec(s ...string) [][]string { return [][]string{s} }
-
 func hashOf(b byte) [32]byte {
 	var h [32]byte
 	for i := range h {
@@ -18,6 +16,14 @@ func hashOf(b byte) [32]byte {
 	}
 	return h
 }
+
+// three builds exactly three replies.
+func three(a, b, c Reply) [Resolvers]Reply { return [Resolvers]Reply{a, b, c} }
+
+func present(h [32]byte) Reply { return Reply{Answered: true, Records: [][]string{{RecordString(h)}}} }
+func absent() Reply            { return Reply{Answered: true, Records: [][]string{{"unrelated"}}} }
+func nameless() Reply          { return Reply{Answered: true} } // NXDOMAIN or no TXT at all
+func silent() Reply            { return Reply{} }
 
 func TestCanonicalFullNames(t *testing.T) {
 	for _, ok := range []string{"shop.example.com", "example.com", "a-b.c1.example", "xn--bcher-kva.example"} {
@@ -27,10 +33,19 @@ func TestCanonicalFullNames(t *testing.T) {
 	}
 	long := strings.Repeat("a", 63) + ".example"
 	for _, bad := range []string{"", "Shop.example.com", "shop.example.com.", "localhost", "-a.example", "a-.example",
-		"a..example", "sh_op.example", "shop example.com", "ünï.example", long + strings.Repeat(".b", 120), strings.Repeat("a", 64) + ".example"} {
+		"a..example", "sh_op.example", "shop example.com", "ünï.example", "192.168.1.1", "a.1234",
+		long + strings.Repeat(".b", 120), strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("e", 64)} {
 		if err := ValidateFullName(bad); err == nil {
 			t.Errorf("%q accepted, want refused", bad)
 		}
+	}
+	// 242 bytes is the most: "_openinfra." plus the name must fit in 253.
+	at242 := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 50)
+	if len(at242) != 242 || ValidateFullName(at242) != nil {
+		t.Fatalf("242 bytes refused (len %d)", len(at242))
+	}
+	if ValidateFullName(at242+"d") == nil {
+		t.Fatal("243 bytes accepted")
 	}
 }
 
@@ -42,7 +57,6 @@ func TestRecordHashVector(t *testing.T) {
 	var v struct {
 		GenesisHex string `json:"genesis_hex"`
 		FullName   string `json:"full_name"`
-		KeyASCII   string `json:"composite_key_ascii"`
 		SaltHex    string `json:"salt_hex"`
 		HHex       string `json:"h_hex"`
 	}
@@ -54,28 +68,49 @@ func TestRecordHashVector(t *testing.T) {
 	sb, _ := hex.DecodeString(v.SaltHex)
 	copy(g[:], gb)
 	copy(s[:], sb)
-	got := RecordHash(g, v.FullName, []byte(v.KeyASCII), s)
+	key := make([]byte, CompositeKeyLen)
+	for i := range key {
+		key[i] = byte(i % 251)
+	}
+	got, err := RecordHash(g, v.FullName, key, s)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if hex.EncodeToString(got[:]) != v.HHex {
 		t.Fatalf("h = %x, want %s", got, v.HHex)
 	}
 }
 
-func TestHashBindsEachInput(t *testing.T) {
+func TestRecordHashRefusesBadInputs(t *testing.T) {
 	var g, s [32]byte
-	base := RecordHash(g, "shop.example.com", []byte("k"), s)
-	if RecordHash(hashOf(1), "shop.example.com", []byte("k"), s) == base {
-		t.Error("genesis not bound")
+	key := make([]byte, CompositeKeyLen)
+	if _, err := RecordHash(g, "Bad.example", key, s); err == nil {
+		t.Error("a non-canonical name was hashed")
 	}
-	if RecordHash(g, "other.example.com", []byte("k"), s) == base {
-		t.Error("name not bound")
-	}
-	if RecordHash(g, "shop.example.com", []byte("K"), s) == base {
-		t.Error("key not bound")
-	}
-	if RecordHash(g, "shop.example.com", []byte("k"), hashOf(2)) == base {
-		t.Error("salt not bound")
+	if _, err := RecordHash(g, "shop.example.com", key[:32], s); err != ErrKeyLength {
+		t.Errorf("an Ed25519-only key was hashed: %v", err)
 	}
 }
+
+func TestHashBindsEachInput(t *testing.T) {
+	var g, s [32]byte
+	key := make([]byte, CompositeKeyLen)
+	base, _ := RecordHash(g, "shop.example.com", key, s)
+	k2 := append([]byte(nil), key...)
+	k2[0] = 1
+	for name, h := range map[string][32]byte{
+		"genesis": first(RecordHash(hashOf(1), "shop.example.com", key, s)),
+		"name":    first(RecordHash(g, "other.example.com", key, s)),
+		"key":     first(RecordHash(g, "shop.example.com", k2, s)),
+		"salt":    first(RecordHash(g, "shop.example.com", key, hashOf(2))),
+	} {
+		if h == base {
+			t.Errorf("%s not bound", name)
+		}
+	}
+}
+
+func first(h [32]byte, _ error) [32]byte { return h }
 
 func TestOneMatchingStringIsEnough(t *testing.T) {
 	h := hashOf(7)
@@ -89,25 +124,21 @@ func TestOneMatchingStringIsEnough(t *testing.T) {
 	}
 }
 
-func TestTwoAgreeingRepliesPass(t *testing.T) {
+func TestAgreementNeedsTwoOfExactlyThree(t *testing.T) {
 	h := hashOf(3)
-	present := Reply{Answered: true, Records: rec(RecordString(h))}
-	absent := Reply{Answered: true, Records: rec("unrelated")}
-	silent := Reply{}
-	servfail := Reply{Answered: true, Servfail: true}
-	if Agree([]Reply{present, present, absent}, h) != AgreedPresent {
+	if Agree(three(present(h), present(h), absent()), h) != AgreedPresent {
 		t.Error("two present of three: want AgreedPresent")
 	}
-	if Agree([]Reply{present, silent, silent}, h) != Unknown {
+	if Agree(three(present(h), silent(), silent()), h) != Unknown {
 		t.Error("one answer alone must not agree")
 	}
-	if Agree([]Reply{present, absent, silent}, h) != Unknown {
+	if Agree(three(present(h), absent(), silent()), h) != Unknown {
 		t.Error("disagreeing answers must give no agreed answer")
 	}
-	if Agree([]Reply{absent, absent, present}, h) != AgreedAbsent {
+	if Agree(three(absent(), nameless(), present(h)), h) != AgreedAbsent {
 		t.Error("two absent of three: want AgreedAbsent")
 	}
-	if Agree([]Reply{present, servfail, silent}, h) != Unknown {
+	if Agree(three(present(h), Reply{Answered: true, Servfail: true}, silent()), h) != Unknown {
 		t.Error("SERVFAIL and silence must not count")
 	}
 }
@@ -115,10 +146,10 @@ func TestTwoAgreeingRepliesPass(t *testing.T) {
 func TestAnotherAccountsStringIsNotAConflict(t *testing.T) {
 	mine, other := hashOf(4), hashOf(5)
 	both := Reply{Answered: true, Records: [][]string{{RecordString(mine)}, {RecordString(other)}}}
-	if Agree([]Reply{both, both, both}, mine) != AgreedPresent {
+	if Agree(three(both, both, both), mine) != AgreedPresent {
 		t.Fatal("each declaration counts only its own string")
 	}
-	if Agree([]Reply{both, both, both}, hashOf(6)) != AgreedAbsent {
+	if Agree(three(both, both, both), hashOf(6)) != AgreedAbsent {
 		t.Fatal("a declaration without a string in the set is absent")
 	}
 }
@@ -140,86 +171,121 @@ func TestResolverStartCheck(t *testing.T) {
 	}
 }
 
+// Shared fixtures for the route tests: real replies go through Agree.
 var t0 = time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
 
-func TestRouteRows(t *testing.T) {
-	// Row 1: agreed present, nobody else routed: open.
-	st := Next(State{}, Input{Now: t0, Mine: AgreedPresent})
-	if !st.Routed {
-		t.Fatal("row 1: not opened")
-	}
-	// Row 2: another routed with its string present: this one stays closed.
-	st = Next(State{}, Input{Now: t0, Mine: AgreedPresent, OtherRouted: true, OtherPresent: true})
-	if st.Routed {
-		t.Fatal("row 2: opened over another route")
-	}
-	// Row 3: routed string absent, another valid string present: close at once.
-	st = Next(State{Routed: true}, Input{Now: t0, Mine: AgreedAbsent, OtherPresent: true})
-	if st.Routed {
-		t.Fatal("row 3: not closed at once")
-	}
-	// Row 4: routed string absent, nobody else: one hour, then closed.
-	st = Next(State{Routed: true}, Input{Now: t0, Mine: AgreedAbsent})
-	if !st.Routed || st.AbsentSince != t0 {
-		t.Fatal("row 4: grace did not start")
-	}
-	st = Next(st, Input{Now: t0.Add(59 * time.Minute), Mine: AgreedAbsent})
-	if !st.Routed {
-		t.Fatal("row 4: closed before the hour")
-	}
-	st = Next(st, Input{Now: t0.Add(time.Hour), Mine: AgreedAbsent})
-	if st.Routed {
-		t.Fatal("row 4: still open after the hour")
+func decls(seller, buyer [3]Reply, sh, bh [32]byte) []Decl {
+	return []Decl{
+		{ID: "seller", Outcome: Agree(seller, sh)},
+		{ID: "buyer", Outcome: Agree(buyer, bh)},
 	}
 }
 
-func TestAHolderChangeIsNotBlockedBySilence(t *testing.T) {
-	// The seller's string is absent (agreed), the buyer's present (agreed): the seller closes at once.
-	seller := Next(State{Routed: true}, Input{Now: t0, Mine: AgreedAbsent, OtherPresent: true})
-	buyer := Next(State{}, Input{Now: t0, Mine: AgreedPresent, OtherRouted: true, OtherPresent: true})
-	if seller.Routed {
-		t.Fatal("seller kept the route")
+func TestDN12SellerRoutedWithALateResolver(t *testing.T) {
+	// Resolver A has both strings, B only the buyer's, C is silent. The seller's
+	// string is Unknown (one present, one absent), so the seller stays routed and
+	// the buyer must not open beside it.
+	sh, bh := hashOf(10), hashOf(11)
+	both := Reply{Answered: true, Records: [][]string{{RecordString(sh)}, {RecordString(bh)}}}
+	onlyBuyer := Reply{Answered: true, Records: [][]string{{RecordString(bh)}}}
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(5*time.Minute),
+		decls(three(both, onlyBuyer, silent()), three(both, onlyBuyer, silent()), sh, bh))
+	if st.Routed != "seller" {
+		t.Fatalf("routed %q, want seller only", st.Routed)
 	}
-	if buyer.Routed {
-		t.Fatal("buyer opened before the seller was closed in the same check")
+}
+
+func TestDN12NobodyRoutedTwoPresentOpensOne(t *testing.T) {
+	sh, bh := hashOf(12), hashOf(13)
+	d := decls(three(present(sh), present(sh), silent()), three(present(bh), present(bh), silent()), sh, bh)
+	st := DecideName(NameState{}, t0, d)
+	if st.Routed != "seller" {
+		t.Fatalf("routed %q, want the one recorded first (seller)", st.Routed)
 	}
-	// On the next check the buyer's string is agreed present and nobody else is routed.
-	buyer = Next(buyer, Input{Now: t0.Add(5 * time.Minute), Mine: AgreedPresent})
-	if !buyer.Routed {
-		t.Fatal("buyer not opened once the seller is closed")
+}
+
+func TestHolderChangeInOneRound(t *testing.T) {
+	// The seller's string is agreed absent, the buyer's agreed present: the buyer is
+	// routed in the same round, and the seller is closed with no grace.
+	sh, bh := hashOf(14), hashOf(15)
+	onlyBuyer := Reply{Answered: true, Records: [][]string{{RecordString(bh)}}}
+	d := decls(three(nameless(), nameless(), onlyBuyer), three(onlyBuyer, onlyBuyer, silent()), sh, bh)
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), d)
+	if st.Routed != "buyer" {
+		t.Fatalf("routed %q, want buyer", st.Routed)
+	}
+}
+
+func TestOneHourGraceAfterAnAgreedRemoval(t *testing.T) {
+	sh := hashOf(16)
+	gone := decls(three(nameless(), nameless(), silent()), three(silent(), silent(), silent()), sh, hashOf(17))
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0, gone)
+	if st.Routed != "seller" || !st.AbsentSince.Equal(t0) {
+		t.Fatal("grace did not start at the agreed removal")
+	}
+	st = DecideName(st, t0.Add(59*time.Minute), gone)
+	if st.Routed != "seller" {
+		t.Fatal("closed before the hour")
+	}
+	st = DecideName(st, t0.Add(time.Hour), gone)
+	if st.Routed != "" {
+		t.Fatal("still open after the hour")
+	}
+}
+
+func TestDN13TheHourDoesNotBecomeADay(t *testing.T) {
+	// Removal agreed at t0, then no agreed answer. The route closes at one hour, not 24.
+	st := NameState{Routed: "seller", LastAgreed: t0, AbsentSince: t0}
+	unknown := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(18), hashOf(19))
+	if DecideName(st, t0.Add(59*time.Minute), unknown).Routed == "" {
+		t.Fatal("closed before the hour")
+	}
+	if DecideName(st, t0.Add(time.Hour), unknown).Routed != "" {
+		t.Fatal("DN13: still open one hour after the agreed removal")
+	}
+}
+
+func TestDN13AcrossARestart(t *testing.T) {
+	// The state is read from disk: absence since t0, last agreed at t0. A restart
+	// with no agreed answer at 61 minutes closes the route; it does not restart the hour.
+	disk := NameState{Routed: "seller", LastAgreed: t0, AbsentSince: t0}
+	none := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(20), hashOf(21))
+	if DecideName(disk, t0.Add(61*time.Minute), none).Routed != "" {
+		t.Fatal("a restart kept the route past the hour of absence")
 	}
 }
 
 func TestNoAgreedAnswerKeepsTheLastStateForADay(t *testing.T) {
-	st := Next(State{}, Input{Now: t0, Mine: AgreedPresent})
-	st = Next(st, Input{Now: t0.Add(23 * time.Hour), Mine: Unknown})
-	if !st.Routed {
+	none := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(22), hashOf(23))
+	st := NameState{Routed: "seller", LastAgreed: t0}
+	if DecideName(st, t0.Add(23*time.Hour), none).Routed == "" {
 		t.Fatal("closed before 24 hours without agreement")
 	}
-	st = Next(st, Input{Now: t0.Add(24 * time.Hour), Mine: Unknown})
-	if st.Routed {
+	if DecideName(st, t0.Add(24*time.Hour), none).Routed != "" {
 		t.Fatal("still open after 24 hours without agreement")
 	}
 }
 
-func TestARestartNeitherOpensNorRestartsThePeriod(t *testing.T) {
-	// A route open on disk, last agreed 10 hours ago, restart with no agreed answer yet:
-	// it stays open for what is left of the 24 hours, and the period is not restarted.
-	disk := State{Routed: true, LastAgreed: t0.Add(-10 * time.Hour)}
-	st := Next(disk, Input{Now: t0, Mine: Unknown})
-	if !st.Routed || !st.LastAgreed.Equal(disk.LastAgreed) {
-		t.Fatal("restart changed the route or restarted the period")
-	}
-	// A name that was closed on disk does not open without an agreed answer.
-	if Next(State{LastAgreed: t0.Add(-time.Hour)}, Input{Now: t0, Mine: Unknown}).Routed {
+func TestAClosedNameDoesNotOpenWithoutAnAgreedAnswer(t *testing.T) {
+	none := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(24), hashOf(25))
+	if DecideName(NameState{LastAgreed: t0}, t0, none).Routed != "" {
 		t.Fatal("a closed name opened without an agreed answer")
 	}
 }
 
 func TestQuotaUsedUpCloses(t *testing.T) {
-	// A check put off by a limit counts as no agreed answer, so the 24-hour rule applies.
-	st := State{Routed: true, LastAgreed: t0.Add(-25 * time.Hour)}
-	if Next(st, Input{Now: t0, Mine: Unknown}).Routed {
+	none := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(26), hashOf(27))
+	st := NameState{Routed: "seller", LastAgreed: t0.Add(-25 * time.Hour)}
+	if DecideName(st, t0, none).Routed != "" {
 		t.Fatal("quota used up kept the route past 24 hours")
+	}
+}
+
+func TestAClockSetBackCloses(t *testing.T) {
+	sh := hashOf(28)
+	p := decls(three(present(sh), present(sh), silent()), three(silent(), silent(), silent()), sh, hashOf(29))
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0.Add(time.Hour)}, t0, p)
+	if st.Routed != "" {
+		t.Fatal("a time later than now kept the route")
 	}
 }

@@ -21,8 +21,8 @@ without a new declaration to every gateway.
 3. A route change is a new revision of the record. A gateway that reads a higher revision follows it at its
    next refresh. A gateway that cannot read the record keeps its last route only until the revocation bound
    of ADR-069 §6 (two finalized blocks plus one refresh), then withdraws it.
-4. A record never names a port or an address. The endpoint still comes from the lease's published record
-  . The record can only point a name at a group the tenant holds leases in.
+4. A record never names a port or an address. The endpoint still comes from the lease's published record.
+  The record can only point a name at a group the tenant holds leases in.
 5. The label rules and the suffix derivation of ADR-069 §5 apply unchanged.
 
 ## Consequences
@@ -62,7 +62,7 @@ Runtime: the pallet follows version 39, with the fee as a parameter (coordinator
 Public DNS for the name (ADR-069 §5, `docs/gateway-public-names.md`), payment, and autoscaling (on hold).
 
 
-## Amendment 1: the customer's own domain (proposed; no code until accepted)
+## Amendment 1: the customer's own domain (accepted; code in slice 1)
 
 Status: Accepted, decided by the coordinator under Florian's delegation of technical ADRs. The choice of the customer's own domain is Florian's, 24 December 2026. Scope: v4.0 public names. A name the network provides stays a later version (above).
 Nothing here opens a listener. The public listener needs its own security read and Florian's go-ahead.
