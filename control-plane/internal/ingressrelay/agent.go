@@ -132,8 +132,10 @@ func ConnectAgent(path string, expectedUID uint32) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dir.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("ingressrelay: the socket directory is readable by others")
+	// AW12: the directory is 0710 (the relay's group may only enter it, nobody else reaches the
+	// socket): group read or write, and any access for others, are refused.
+	if dir.Mode().Perm()&0o067 != 0 {
+		return nil, errors.New("ingressrelay: the socket directory is open to its group for reading or writing, or to others")
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -258,6 +260,18 @@ func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAd
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
+}
+
+// CheckRelayUser refuses a relay that runs as root or as the Agent's own uid (AW12): the relay must
+// be a user of its own, so that a compromise of the relay does not hand over the Agent's files.
+func CheckRelayUser(relayUID, agentUID uint32) error {
+	if relayUID == 0 {
+		return errors.New("ingressrelay: refusing to run as root: run the relay as its own user (AW12)")
+	}
+	if relayUID == agentUID {
+		return errors.New("ingressrelay: refusing to run as the Agent's user: run the relay as its own user (AW12)")
+	}
+	return nil
 }
 
 // PeerUID returns the uid of the process on the other end of a Unix socket (SO_PEERCRED). The
