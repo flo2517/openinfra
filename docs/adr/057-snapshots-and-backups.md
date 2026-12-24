@@ -811,3 +811,35 @@ Checks 3 to 7 of Amendment 4, the ledger, the DEK unwrap and the replay rule are
 
 **Implementation status (checked against main, 2026-12-23).** Built: (c), the per-volume lock in the caller (`caller.rs`, `VolumeBusy`); the CRASH-only rule (`run.rs` refuses any other mode before the ledger write); the `tenant_public_key` field 20 on `DeployRequest` (`agent.proto`). Not built: (a), the transport: no `snapshot_order_v1` kind exists and no Agent loop is started; the order route on the mailbox (`/snapshot-orders/`) is a separate, switched-off route; (b) step 5, the Agent's storage of the tenant key in the workload record, is not implemented. Until those land, no Agent accepts an order, so rules 4 to 7 hold on paper only.
 
+
+## Amendment 7 (Proposed): the order sequence floor, the tenant's read of it, and the restart limit
+
+Status: **Proposed**, for the security read before any code. An addition to Amendment 4 (which stays Accepted). It changes no signed bytes: the order and the PUT digest are the same. It fixes how a sequence is chosen and what a tenant does when it has lost its state.
+
+## Why
+
+Amendment 4 says a sequence is used once and only goes up. It does not say how a tenant learns the number to go above. A tenant that numbers its orders as "highest written + 1" can be refused for good when its own state is lost, and nothing tells it why. The same is true when an order was refused and the tenant does not know the highest sequence the mailbox has accepted.
+
+## The rule
+
+1. **Only the consumer writes.** An order is written by the lease's consumer, with its own key, under the existing PUT digest. No other key may write or replace an entry.
+2. **The floor.** The mailbox accepts a sequence only above the highest sequence it has ever accepted for the lease, and no more than the gap above it (Amendment 4 and the mailbox limits). A sequence is never reused, even after its entry has been dropped.
+3. **A refusal names the number.** A PUT refused for its sequence answers with the highest sequence the mailbox has accepted for the lease. The tenant signs its next order above it.
+4. **The floor read.** The consumer reads the floor of its own lease with a signed request, under its own key and a context of its own, over the chain genesis and the lease id. The answer carries two numbers: the highest sequence the mailbox has accepted for the lease, and the highest sequence the Agent has reported as done for it. The read needs no ledger and no order.
+5. **Choosing a sequence.** A tenant that has lost its state reads the floor, then signs at the larger of the two numbers plus one. A tenant that keeps its state uses its own last sequence plus one, and checks it against the floor when a PUT is refused.
+6. **A replayed answer is harmless.** An old answer gives a number that is too low; the next refusal names the right one, so the tenant only spends one more refusal.
+
+## The restart limit
+
+7. After an Agent restart, the interval between passes and the volume locks are not kept, so one extra pass may run right after the restart. The ledger and its marker are kept. The extra pass takes its order under the ledger's replay rule (check 7 of Amendment 4), so it cannot replay a used sequence; the cost is one extra read of the volume. This is accepted and documented; no state file is added for it.
+
+## Not decided here
+
+- The Agent's report of the highest sequence done. The floor's second number needs a provider-signed write from the Agent to the mailbox: its route, its bytes and its checks. Until that is decided and built, the second number reads as 0, and the tenant uses the first alone.
+- A floor read that carries a freshness bound. Not needed while a replayed answer is harmless (rule 6).
+
+## Consequences
+
+- A tenant that loses its state does not stay stuck: one read and one refusal at most.
+- The mailbox gains one signed read and a richer refusal. Neither changes the stored bytes or the replay rule.
+- The Agent's report of the highest sequence done, when it is decided, is the only part that adds a write path. It is a separate amendment.
