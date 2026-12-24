@@ -364,11 +364,13 @@ impl PullWatcher {
         };
         let records = self
             .local_state
-            .workloads()
+            .chain_workloads()
             .map_err(|error| error.to_string())?;
         let mut stopped = 0;
         for record in records {
-            if record.phase != WorkloadPhase::Running {
+            // The lease of its number may be another chain's: only the end of its
+            // own term, which the executor watches, stops a workload like that.
+            if record.phase != WorkloadPhase::Running || !self.local_state.is_named(&record) {
                 continue;
             }
             let Ok(lease_id) = record.lease_id.parse::<u64>() else {
@@ -741,7 +743,11 @@ impl PullWatcher {
         // component's hook; a named refusal keeps the lease tracked (the
         // timeout remains the fail-closed path's owner); "nothing yet"
         // falls through to the awaiting-spec tracking below.
-        if let Some(delivery) = self.delivery.as_ref() {
+        //
+        // Nothing new starts while a change of chain waits for the operator:
+        // `chain_records` says so in the log.
+        let takes_work = self.local_state.check_new_work().is_ok();
+        if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
             match delivery.try_deliver(lease_id).await {
                 Ok(DeliveryOutcome::Handled) => {
                     outcome.specs_delivered += 1;
@@ -1203,6 +1209,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                 },
                 8,
             )
@@ -1577,6 +1584,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                         gpu_devices: Vec::new(),
                     },
                     8,
@@ -1663,6 +1671,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                         gpu_devices: Vec::new(),
                     },
                     8,

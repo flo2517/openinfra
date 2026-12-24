@@ -298,9 +298,7 @@ impl DockerFunctionPull {
         digest: &str,
     ) -> Result<String, agent_api::functionsweep::PullError> {
         use agent_api::functionsweep::PullError;
-        let parsed = Digest::parse(digest).map_err(|error| {
-            PullError::Mismatch(format!("the declared digest is not valid: {error:?}"))
-        })?;
+        let parsed = parse_declared_digest(digest)?;
         let key = LeaseKey {
             tenant,
             lease: lease_id,
@@ -340,8 +338,7 @@ impl DockerFunctionPull {
             .await
             .map_err(|error| PullError::Failed(format!("inspecting the pulled image: {error}")))?;
         let digests = inspected.repo_digests.unwrap_or_default();
-        let wanted = format!("@{digest}");
-        if digests.iter().any(|entry| entry.ends_with(&wanted)) {
+        if daemon_holds_digest(&digests, digest) {
             Ok(reference)
         } else {
             Err(PullError::Mismatch(format!(
@@ -461,6 +458,25 @@ impl agent_core::invocation_service::FunctionRegistry for DockerFunctionRegistry
     fn mark_live(&self, lease_id: u64, now_unix: u64) {
         self.service.mark_live(lease_id, now_unix);
     }
+}
+
+/// Whether one of the daemon's repo digests (`repo@sha256:<hex>`, the repository being wherever the
+/// image was pulled from) names the declared digest. The declared value may be the reference
+/// (`name@sha256:<hex>`): only its digest part is compared.
+fn daemon_holds_digest(repo_digests: &[String], declared: &str) -> bool {
+    let wanted = format!("@{}", agent_core::layer_fetch::manifest_digest_of(declared));
+    repo_digests.iter().any(|entry| entry.ends_with(&wanted))
+}
+
+/// The digest a function declares, as `Digest` reads it. A declaration carries the reference
+/// (`name@sha256:<hex>`, as tenantctl sends it), and the digest is the part after the `@`, the
+/// same form the layer fetch reads (`manifest_digest_of`).
+fn parse_declared_digest(declared: &str) -> Result<Digest, agent_api::functionsweep::PullError> {
+    Digest::parse(agent_core::layer_fetch::manifest_digest_of(declared)).map_err(|error| {
+        agent_api::functionsweep::PullError::Mismatch(format!(
+            "the declared digest is not valid: {error:?}"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -762,5 +778,33 @@ mod live_tests {
         assert_eq!(hc.nano_cpus, Some(FUNCTION_NANO_CPUS));
         assert_eq!(hc.memory, Some(256 * 1024 * 1024));
         assert_eq!(hc.memory_swap, hc.memory, "no swap beyond the memory cap");
+    }
+
+    #[test]
+    fn a_declared_reference_parses_by_its_digest() {
+        let hex = "76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1";
+        let reference = format!("e2e-function@sha256:{hex}");
+        let from_reference = super::parse_declared_digest(&reference).unwrap();
+        let from_digest = super::parse_declared_digest(&format!("sha256:{hex}")).unwrap();
+        assert_eq!(from_reference, from_digest);
+        assert!(super::parse_declared_digest("e2e-function@sha256:not-hex").is_err());
+    }
+
+    #[test]
+    fn the_daemon_match_compares_the_digest_not_the_declared_name() {
+        let hex = "76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1";
+        let held = vec![format!(
+            "127.0.0.1:32929/d8ecef748f7d1e72913c945932fffb16@sha256:{hex}"
+        )];
+        assert!(super::daemon_holds_digest(
+            &held,
+            &format!("e2e-function@sha256:{hex}")
+        ));
+        assert!(super::daemon_holds_digest(&held, &format!("sha256:{hex}")));
+        let other = "0".repeat(64);
+        assert!(!super::daemon_holds_digest(
+            &held,
+            &format!("e2e-function@sha256:{other}")
+        ));
     }
 }

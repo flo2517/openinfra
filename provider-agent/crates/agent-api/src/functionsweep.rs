@@ -76,6 +76,9 @@ pub struct PendingTie {
     pub not_yet: u32,
     /// Passes deferred for a reason that is not about the image (FN19): each one waits longer.
     pub deferred: u32,
+    /// The last NotYet reason logged for this function. A reason is logged when it changes, not
+    /// on every pass, so a long wait is visible without flooding the log.
+    pub last_not_yet_reason: Option<String>,
 }
 
 impl PendingTie {
@@ -87,6 +90,7 @@ impl PendingTie {
             next_attempt_unix: 0,
             not_yet: 0,
             deferred: 0,
+            last_not_yet_reason: None,
         }
     }
 }
@@ -131,12 +135,25 @@ pub async fn start_deadline_passed(
 /// time, so a slow image holds one slot and never the other tenants (FN10).
 pub const FUNCTION_PREPARE_AT_ONCE: usize = 4;
 
+/// A fetch that answers NotYet this many times refuses its function: the image never arrived (FN14).
+pub const MAX_NOT_YET_TRIES: u32 = 72;
+
 /// A pull that fails this many times refuses its function for good.
 pub const MAX_FAILED_PULLS: u32 = 6;
 /// The longest wait between two tries of a failed pull, in seconds.
 pub const MAX_PULL_WAIT_SECS: u64 = 600;
 
 /// The wait after the `failed`-th failed pull: 15 seconds, doubling, capped at ten minutes.
+/// Records the NotYet reason of a function. Returns true when the reason differs from the last
+/// one logged, so the caller logs it once per change.
+pub fn note_not_yet_reason(pending: &mut PendingTie, reason: &str) -> bool {
+    if pending.last_not_yet_reason.as_deref() == Some(reason) {
+        return false;
+    }
+    pending.last_not_yet_reason = Some(reason.to_string());
+    true
+}
+
 pub fn pull_wait_secs(failed: u32) -> u64 {
     15u64
         .saturating_mul(1u64 << failed.min(16))
@@ -529,12 +546,24 @@ pub async fn recover_ties(
             },
             Err(FunctionFetchError::NotYet(reason)) => {
                 // LY11: a missing image (a mailbox down, a part not published yet) waits longer each
-                // time, and is retried until the deployment's own deadline. Only then is it refused.
+                // time and is retried until the deployment's own deadline. FN14: after
+                // MAX_NOT_YET_TRIES tries it is refused whatever the deadline, so one stuck image never
+                // holds a place for good. Whichever comes first refuses.
                 let Some(waiting) = pending.get_mut(&lease_id) else {
                     continue;
                 };
                 waiting.not_yet += 1;
-                if start_deadline_passed(chain, lease_id, waiting.lease_end_unix, now).await {
+                if note_not_yet_reason(waiting, &reason) {
+                    tracing::warn!(
+                        lease_id,
+                        reason = reason.as_str(),
+                        tries = waiting.not_yet,
+                        "function waits for its image: not tied yet"
+                    );
+                }
+                if waiting.not_yet >= MAX_NOT_YET_TRIES
+                    || start_deadline_passed(chain, lease_id, waiting.lease_end_unix, now).await
+                {
                     let tries = waiting.not_yet;
                     refuse_for_good(
                         pending,
@@ -787,6 +816,7 @@ mod recovery_tests {
                 failed_pulls: 0,
                 next_attempt_unix: 0,
                 not_yet: 0,
+                last_not_yet_reason: None,
                 deferred: 0,
             },
         );
@@ -1558,5 +1588,22 @@ mod recovery_tests {
         let mut preparing = BTreeMap::from([(6, entry.declaration.clone())]);
         finish_preparation(&mut waiting, &mut preparing, 6, None);
         assert!(waiting.is_empty() && preparing.is_empty());
+    }
+
+    #[test]
+    fn a_not_yet_reason_is_logged_once_per_change() {
+        let mut entry = waiting_entry(7, None, 0);
+        assert!(note_not_yet_reason(
+            &mut entry,
+            "the lease's copy does not serve the image yet"
+        ));
+        assert!(!note_not_yet_reason(
+            &mut entry,
+            "the lease's copy does not serve the image yet"
+        ));
+        assert!(note_not_yet_reason(
+            &mut entry,
+            "the layer copy is not there yet"
+        ));
     }
 }

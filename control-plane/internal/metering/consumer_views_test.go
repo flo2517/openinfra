@@ -27,7 +27,7 @@ func consumerFixtureWithLines(t *testing.T, n int) (*postgresFixture, []string) 
 		// Periods end in the past and move forward, so none is ahead of the clock.
 		response := f.signedResponse(uint64(i+1), uint64(f.now.Unix())-uint64(10*(n-i)))
 		response.Summary.CpuCoreSeconds += uint64(i) * 100
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		accepted, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil || accepted.Outcome != OutcomeAccepted {
 			t.Fatalf("statement %d: outcome=%s err=%v", i+1, accepted.Outcome, err)
