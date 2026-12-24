@@ -77,6 +77,7 @@ func newOwnFixture(t *testing.T) *ownFixture {
 		revisionsFile: t.TempDir() + "/revisions.log",
 		ownDomain:     true,
 		ownAddr:       "127.0.0.1:0",
+		sniAddr:       "127.0.0.1:0",
 		ownSuffix:     "gateway.test",
 		ownStateFile:  t.TempDir() + "/own.json",
 		ownRecordCheck: func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {

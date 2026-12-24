@@ -110,10 +110,13 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	if err != nil {
 		return nil, err
 	}
+	var liveBuilder *gateway.RouteBuilder
+	var sniCut *gateway.SNIListener
 	builder, err := gateway.NewRouteBuilder(gw, joined, pr, gateway.Group{Consumer: s.consumer, Commitment: s.commitment}, gateway.DefaultRouteTTL, now)
 	if err != nil {
 		return nil, err
 	}
+	liveBuilder = builder
 	readHead := func(ctx context.Context) (string, uint64, error) {
 		hash, err := chain.ReadHead(ctx)
 		if err != nil {
@@ -131,7 +134,16 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	}
 	builder.WithHead(head)
 	var own *gateway.OwnIntake
-	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix, func(uint64) bool { return false }, func(string, uint64) {})
+	// The own-domain table asks the builder whether a lease's route is live (60 s, fail closed
+	// until the first good refresh) and cuts a revoked lease's connections on the SNI listener.
+	// Both are set once those exist; until then nothing is live and nothing is cut.
+	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix,
+		func(lease uint64) bool { return liveBuilder != nil && liveBuilder.OwnLive(lease) },
+		func(name string, lease uint64) {
+			if sniCut != nil {
+				sniCut.CutLease(name, lease)
+			}
+		})
 	if s.ownDomain {
 		if s.ownAddr == "" {
 			return nil, errors.New("--own-domain needs --own-addr")
@@ -212,7 +224,20 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 				return nil, err
 			}
 		}
+		if s.ownDomain {
+			// Own names are served only through this listener (ADR-082 Amendment 1).
+			if err := sni.SetOwnRoutes(ownTable, gw); err != nil {
+				_ = revisions.Close()
+				_ = ln.Close()
+				return nil, err
+			}
+		}
+		sniCut = sni
 		a.sni = sni
+	} else if s.ownDomain {
+		_ = revisions.Close()
+		_ = ln.Close()
+		return nil, errors.New("--own-domain needs --sni-listen: own names are served only through the SNI listener")
 	}
 	return a, nil
 }

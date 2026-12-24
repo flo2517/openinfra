@@ -639,6 +639,34 @@ func (g *Gateway) pickLease() (uint64, string, uint64, error) {
 	return lease, t.Endpoint, gen, err
 }
 
+// pickOwnAmong returns the next routable own-domain lease of cands: a lease that is
+// an own target of this gateway and is in the group's live replicas. It is how an
+// own-domain name is served; the other names never see an own lease (pickTarget).
+func (g *Gateway) pickOwnAmong(cands []uint64) (uint64, Target, uint64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	live, err := g.table.Route(g.cfg.Group)
+	if err != nil {
+		return 0, Target{}, 0, err
+	}
+	want := map[uint64]bool{}
+	for _, c := range cands {
+		want[c] = true
+	}
+	var mine []uint64
+	for _, l := range live {
+		if want[l] && g.targets[l].Own {
+			mine = append(mine, l)
+		}
+	}
+	if len(mine) == 0 {
+		return 0, Target{}, 0, replicaroute.ErrNoRoutableReplica
+	}
+	lease := mine[g.next%uint64(len(mine))]
+	g.next++
+	return lease, g.targets[lease], g.gen[lease], nil
+}
+
 // pickTarget returns the next routable lease, its full target and its drop count.
 func (g *Gateway) pickTarget() (uint64, Target, uint64, error) {
 	g.mu.Lock()

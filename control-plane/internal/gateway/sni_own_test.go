@@ -1,0 +1,170 @@
+package gateway
+
+import (
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeOwnRoutes answers the live proven leases of each own-domain name.
+type fakeOwnRoutes struct {
+	mu sync.Mutex
+	by map[string][]uint64
+}
+
+func (f *fakeOwnRoutes) ServeAll(name string) []uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint64(nil), f.by[name]...)
+}
+
+func (f *fakeOwnRoutes) set(name string, leases ...uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.by == nil {
+		f.by = map[string][]uint64{}
+	}
+	f.by[name] = leases
+}
+
+// ownSNIGateway is a group gateway with the given leases as own targets, one replica each.
+func ownSNIGateway(t *testing.T, clk *clock, reps map[uint64]*sniReplica) *Gateway {
+	t.Helper()
+	endpoints := map[uint64]string{}
+	var group []uint64
+	for l, r := range reps {
+		endpoints[l] = r.ln.Addr().String()
+		group = append(group, l)
+	}
+	g, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0",
+		Group: group, Endpoints: endpoints, Quorum: 1, Now: clk.Now,
+		AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := map[uint64]Target{}
+	for l := range reps {
+		observe(g, l, true, 1, clk)
+		targets[l] = Target{Endpoint: endpoints[l], Own: true}
+	}
+	if err := g.SetRouteTargets(group, targets); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+// An own name with no live proven lease is refused like an unknown name.
+func TestOwnNameWithNoProvenLeaseIsRefused(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	r := startSNIReplica(t, "a")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{}
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: r})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sniSend(t, l.Addr(), clientHelloFor("x.example.test"))
+	if err == nil {
+		t.Fatalf("a name with no proven lease got an answer: %q", got)
+	}
+}
+
+// A name is routed only to its own proven lease, never to a replica of another name.
+func TestOwnNameReachesItsProvenLease(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	b := startSNIReplica(t, "b")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{}
+	own.set("x.example.test", 1)
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: a, 2: b})); err != nil {
+		t.Fatal(err)
+	}
+	raw := clientHelloFor("x.example.test")
+	got, err := sniSend(t, l.Addr(), raw)
+	if err != nil || got != "a:"+string(raw[:5]) {
+		t.Fatalf("own name: got %q, %v; want lease 1's replica only", got, err)
+	}
+}
+
+// Replicas of one name are used in turn, so a second connection reaches the second lease.
+func TestOwnNameReplicasAreUsedInTurn(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	b := startSNIReplica(t, "b")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{}
+	own.set("x.example.test", 1, 2)
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: a, 2: b})); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 4; i++ {
+		got, err := sniSend(t, l.Addr(), clientHelloFor("x.example.test"))
+		if err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		seen[got[:1]] = true
+	}
+	if !seen["a"] || !seen["b"] {
+		t.Fatalf("replicas used: %v; want both a and b", seen)
+	}
+}
+
+// A revoked lease's open connection is closed at once, and a new hello for the name
+// is refused once no proven lease is left.
+func TestOwnLeaseCutClosesItsConnectionAndRefusesTheName(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{}
+	own.set("x.example.test", 1)
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: a})); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", l.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	raw := clientHelloFor("x.example.test")
+	if _, err := c.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	if n, err := io.ReadAtLeast(c, buf, 1); err != nil || string(buf[:n]) != "a:"+string(raw[:5]) {
+		t.Fatalf("live own connection: got %q, %v", buf[:n], err)
+	}
+
+	own.set("x.example.test") // the table no longer serves the lease
+	if closed := l.CutLease("x.example.test", 1); closed != 1 {
+		t.Fatalf("CutLease closed %d connections; want 1", closed)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("the revoked lease's connection is still open")
+	}
+	if got, err := sniSend(t, l.Addr(), clientHelloFor("x.example.test")); err == nil {
+		t.Fatalf("the name with no lease left got an answer: %q", got)
+	}
+}
+
+// Own routes are only as live as the table says: a lease the table no longer serves
+// is not picked, even while the gateway still holds its target.
+func TestAnOwnLeaseTheTableNoLongerServesIsNotPicked(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{}
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: a})); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sniSend(t, l.Addr(), clientHelloFor("x.example.test")); err == nil {
+		t.Fatalf("a name the table does not serve got an answer: %q (replica hits %d)", got, a.hits.Load())
+	}
+	if a.hits.Load() != 0 {
+		t.Fatal("the replica was dialled for a name the table does not serve")
+	}
+}

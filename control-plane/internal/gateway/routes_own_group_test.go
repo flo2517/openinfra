@@ -61,3 +61,15 @@ func TestAFailedOwnReadDoesNotStopTheGroup(t *testing.T) {
 		t.Fatal("an own lease that was not read must not be live")
 	}
 }
+
+// After a restart nothing is live until the first good refresh: the table serves no own name.
+func TestAfterARestartNoOwnLeaseIsLiveBeforeTheFirstRefresh(t *testing.T) {
+	src := &fakeView{found: false}
+	_, b := builderFor(t, src, &fakeProber{})
+	b.WithOwnLeases(&fakeOwn{targets: map[uint64]Target{3: target("127.0.0.1:9003", 4)}}, func() map[uint64][32]byte {
+		return map[uint64][32]byte{3: {9}}
+	})
+	if b.OwnLive(3) {
+		t.Fatal("a fresh builder must not report an own lease live before a refresh")
+	}
+}
