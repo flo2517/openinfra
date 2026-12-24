@@ -490,6 +490,25 @@ stored committees constant.
 Tests required: a gap is refused and the next number still accepted; an older observation leaves
 the heartbeat where it is.
 
+## Amendment 6: availability proofs leave the chain (Accepted 2026-12-24, decided by the coordinator under Florian's delegation)
+
+Validator rounds (ADR-011) measure a provider's availability and score it. `submit_proof` recorded a
+second figure that no program sent and no decision read, so it goes, and Amendment 5 ends with it.
+
+- `pallet-availability` keeps one call, `submit_heartbeat` (call 0). Call indices 1 to 3 are not used
+  again.
+- `LatestProof` and `LastProofSequence` are cleared once by a migration (storage version 1 to 2). The
+  heartbeats stay.
+- `ProofOrigin` is removed. A validator's signed evidence in a round is the only availability
+  statement on chain.
+- The Control Plane's provider view shows the reward points; its proof fields are removed.
+
+`transaction_version` moves, because a call is gone. Rollback is a runtime upgrade that adds the call
+back with empty storage.
+
+Tests required: indices 1 to 3 do not decode; the migration clears both maps, keeps the heartbeats
+and runs once.
+
 ## Verification
 
 Checked against source: `blockchain/pallets/network-validator/src/lib.rs:485-500,549-800,988-1010`;

@@ -1055,7 +1055,6 @@ parameter_types! {
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
-    pub const MaxProofAge: u32 = 1_000;
     pub const MaxRewardResourceUnits: u64 = 1_000_000_000;
     pub const MaxRewardDuration: u64 = 10_000_000;
     pub const MinValidatorStake: u64 = 1_000;
@@ -1106,7 +1105,7 @@ parameter_types! {
     pub const EscrowDisputeLapse: u32 = 7 * DAYS;
     pub const EscrowDisputeDeposit: u64 = 10;
     // ADR-029 §1/§6: safety cap on a single evidence record's claimed
-    // period_end - period_start, mirroring MaxProofAge's shape. Not the
+    // period_end - period_start. Not the
     // expected reporting cadence (that is #20's own, much shorter,
     // metering-interval concern) -- this only bounds how large one
     // complete_and_payout call's claimed period may be.
@@ -1287,6 +1286,8 @@ impl frame_system::Config for Runtime {
         migrations::MigrateResourceOfferGpu,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
+        // After MigrateValidatorChallenges (needs version 1).
+        migrations::MigrateAvailabilityProofs,
         migrations::MigrateEscrowPeriodBlock,
         migrations::MigrateValidatorRoundSets,
         migrations::MigrateGovernanceMembers,
@@ -2166,16 +2167,8 @@ impl pallet_reputation::ProviderInspector<interface::AccountId> for RegisteredPr
 }
 
 /// Bridges `pallet-network-validator`'s registry into the narrow
-/// `NetworkValidatorInspector` traits `availability`/`reputation` each
-/// declare, mirroring `RegisteredProviderInspector` above (ADR-011).
+/// `NetworkValidatorInspector` trait `reputation` declares, mirroring `RegisteredProviderInspector` above (ADR-011).
 pub struct ActiveValidatorLookup;
-impl pallet_availability::NetworkValidatorInspector<interface::AccountId>
-    for ActiveValidatorLookup
-{
-    fn is_active(validator: &interface::AccountId) -> bool {
-        NetworkValidator::is_active(validator)
-    }
-}
 impl pallet_reputation::NetworkValidatorInspector<interface::AccountId> for ActiveValidatorLookup {
     fn is_active(validator: &interface::AccountId) -> bool {
         NetworkValidator::is_active(validator)
@@ -2373,16 +2366,11 @@ impl pallet_openinfra_rewards::Config for Runtime {
     type WeightInfo = RewardsWeightInfo;
 }
 
-/// Measured (`AvailabilityBench`): a refunded heartbeat, and a proof with the
-/// longest signature.
+/// Measured (`AvailabilityBench`): a refunded heartbeat.
 pub struct AvailabilityWeightInfo;
 impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
     fn submit_heartbeat() -> Weight {
         measured(31_000_000, 3_788, 6, 4)
-    }
-
-    fn submit_proof() -> Weight {
-        measured(44_000_000, 3_899, 8, 5)
     }
 }
 
@@ -2439,19 +2427,9 @@ impl pallet_epoch::Config for Runtime {
 }
 
 impl pallet_availability::Config for Runtime {
-    // ADR-047 §3 (issue #231 slice 2/6): ChallengeOrigin is GONE with
-    // issue_challenge -- root no longer issues on-chain challenges;
-    // validator rounds (ADR-011) are the challenge mechanism. (Was
-    // EnsureRoot: the Control Plane bridge acting alone.)
-    // Was EnsureRoot; ADR-011 moves proof submission to signed,
-    // registry-checked Network Validator accounts.
-    type ProofOrigin = pallet_availability::EnsureActiveValidator<Runtime>;
     type ProviderInspector = RegisteredProviderInspector;
-    type ValidatorInspector = ActiveValidatorLookup;
-    type MaxProofAge = MaxProofAge;
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;
-    type MaxProofSamples = frame::traits::ConstU32<10_000>;
     type WeightInfo = AvailabilityWeightInfo;
 }
 
@@ -8439,7 +8417,6 @@ mod tests {
         }
         const GOVERNANCE: [bool; 3] = [true, false, false];
         const EMERGENCY: [bool; 3] = [false, true, false];
-        const NONE_OF_THEM: [bool; 3] = [false, false, false];
 
         macro_rules! matrix {
             ($($pallet:ident :: $origin:ident => $expected:expr,)*) => {{
@@ -8469,8 +8446,6 @@ mod tests {
                 pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
                 pallet_gateway::UpdateOrigin => GOVERNANCE,
                 pallet_escrow::PauseOrigin => EMERGENCY,
-                // An active validator's own signature.
-                pallet_availability::ProofOrigin => NONE_OF_THEM,
             }
         });
 

@@ -252,8 +252,8 @@ No call encoding changes. Rollback is a runtime upgrade that returns the two cal
 **Status:** Accepted 2026-12-24, decided by the coordinator under Florian's delegation for technical ADRs. It restates which
 calls are free today; no fee and no runtime rule changes.
 
-ADR-047 §3 removed `submit_response` with the challenges it answered, and `submit_score` became
-`submit_evidence` and `close_round`. This table replaces the one in §2:
+ADR-047 §3 removed `submit_response` with the challenges it answered, its Amendment 6 removes
+`submit_proof`, and `submit_score` became `submit_evidence` and `close_round`. This table replaces the one in §2:
 
 | Duty | Signer | Refunded when |
 |---|---|---|
@@ -262,7 +262,6 @@ ADR-047 §3 removed `submit_response` with the challenges it answered, and `subm
 | `submit_heartbeat` | a registered provider | none was refunded to it in the last `HeartbeatRefundInterval` blocks |
 | `submit_evidence` | an active Network Validator on the round's committee | it is accepted, and the scored provider holds a bond (Amendment 1) |
 | `close_round` | an active Network Validator | it closes the round, and the scored provider holds a bond (Amendment 1) |
-| `submit_proof` | an active Network Validator | it is accepted |
 
 A duty that is refused, or repeats one already recorded, keeps its fee.
 `blockchain/runtime/src/tests/duties.rs` runs each row through the fee extension and checks what the

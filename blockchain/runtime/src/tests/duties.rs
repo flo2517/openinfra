@@ -198,22 +198,5 @@ fn a_validators_duties_are_free_once_for_a_bonded_provider() {
             pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed,
         );
         charged(&validators[0], close(&unbonded, 1));
-
-        // An availability proof, taken in order.
-        let proof = |sequence| pallet_availability::Call::<Runtime>::submit_proof {
-            provider: bonded.clone(),
-            sequence,
-            observed_at: System::block_number(),
-            successful_samples: 9,
-            total_samples: 10,
-            payload_hash: [7; 32],
-            signature: vec![1; 64],
-        };
-        free(&validators[0], proof(1));
-        refused_and_charged(
-            &validators[0],
-            proof(1),
-            pallet_availability::Error::<Runtime>::ProofSequenceReplay,
-        );
     });
 }
