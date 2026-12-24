@@ -260,6 +260,8 @@ async fn deploy_serve_stop_restart_and_isolation() {
         vm_subnet: Some(subnet_text.clone()),
         vm_id_range: Some(required("OPENINFRA_AGENT_VM_ID_RANGE")),
         vm_firmware: Some(PathBuf::from(required("OPENINFRA_AGENT_VM_FIRMWARE"))),
+        // The proof reads the guests' serial output (the isolation line), so the console is kept.
+        vm_serial_log: true,
         vm_disk_limit_bytes: 10 << 30,
         ..ExecutorSettings::default()
     };
@@ -327,9 +329,17 @@ async fn deploy_serve_stop_restart_and_isolation() {
         .expect("third deploy");
     let third_slot = slot_of(&sockets, third);
     let serial = sockets.join(key_of(third)).join("api.serial.log");
-    wait_until("the isolation probe's result", BOOT_TIMEOUT, || {
-        isolation_line(&serial).is_some()
-    });
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    while isolation_line(&serial).is_none() {
+        if Instant::now() >= deadline {
+            panic!(
+                "the isolation probe's result never reached the serial log\n{}\n{}",
+                host_diagnostics(&sockets, third),
+                serial_tail(&sockets, third)
+            );
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
     let line = isolation_line(&serial).expect("the probe line");
     eprintln!("proof: {line}");
     assert!(
