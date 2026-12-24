@@ -456,6 +456,11 @@ impl VmExecutor {
             )));
         }
 
+        // VH25: a repeated deploy never acts on a handle another workload's name holds.
+        if reservation == Reservation::Existing {
+            self.disown_stale_handle(&mut record)?;
+        }
+
         if reservation == Reservation::Existing
             && record.phase == WorkloadPhase::Stopped
             && record.vm_handle.is_none()
@@ -701,14 +706,20 @@ impl VmExecutor {
         let Some(handle) = record.vm_handle.clone() else {
             return Ok(());
         };
-        if let Some(held) = self.name_held_by(&handle)? {
-            if held != format!("openinfra-{}", record.workload_id) {
-                warn!(workload_id = %record.workload_id, %handle, "the recorded VM key holds another workload's name; the handle is dropped");
-                record.vm_handle = None;
-                self.state.store_workload(&*record)?;
-            }
+        if !self.handle_is_ours(&record.workload_id, &handle)? {
+            warn!(workload_id = %record.workload_id, %handle, "the recorded VM key holds another workload's name; the handle is dropped");
+            record.vm_handle = None;
+            self.state.store_workload(&*record)?;
         }
         Ok(())
+    }
+
+    /// VH25: whether a recorded handle is this workload's, read without writing anything: the name
+    /// its key holds is this workload's, or none is held. Shared by every path that reads a handle.
+    fn handle_is_ours(&self, workload_id: &str, handle: &str) -> Result<bool, ExecutorError> {
+        Ok(self
+            .name_held_by(handle)?
+            .map_or(true, |held| held == format!("openinfra-{workload_id}")))
     }
 
     /// VH21: the one check before a recorded handle is removed, for every path that removes one. A
@@ -1119,7 +1130,12 @@ impl Executor for VmExecutor {
                 details: "stopped".to_string(),
             });
         }
-        let Some(handle) = record.vm_handle else {
+        // VH25: a handle another workload's name holds is answered as no VM at all.
+        let owned = match record.vm_handle.as_deref() {
+            Some(handle) => self.handle_is_ours(workload_id, handle)?,
+            None => false,
+        };
+        let Some(handle) = record.vm_handle.filter(|_| owned) else {
             // Mirrors DockerExecutor::get_status's identical "no
             // container/VM yet" case -- the normal state between
             // reserve_workload and the engine actually creating the VM,
@@ -1895,6 +1911,114 @@ mod tests {
         assert!(vm_executor.stop(&request.workload_id).await.is_err());
         assert!(engine.stopped.lock().expect("stopped").is_empty());
         assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    // VH25: a repeated deploy of a record whose key holds another workload's name, in each phase, never
+    // acts on the other's VM. Each test fails without the fix.
+    async fn stale_key_record(
+        phase: WorkloadPhase,
+        other_running: bool,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<FakeVmEngine>,
+        VmExecutor,
+        String,
+        VmDeployRequest,
+    ) {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            4,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let stale_key = handle_for_workload(&Uuid::new_v4().to_string());
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &stale_key),
+            "openinfra-someone-else",
+        )
+        .expect("name record");
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .insert(
+                stale_key.clone(),
+                VmObservation {
+                    running: other_running,
+                    status: if other_running { "running" } else { "shutdown" }.to_string(),
+                },
+            );
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.vm_handle = Some(stale_key.clone());
+        record.phase = phase;
+        vm_executor.state.store_workload(&record).expect("store");
+        engine.started.lock().expect("started").clear();
+        engine.rate_limit_calls.lock().expect("rate").clear();
+        (directory, cache, engine, vm_executor, stale_key, request)
+    }
+
+    #[tokio::test]
+    async fn a_repeated_deploy_of_a_running_record_leaves_the_other_vm_alone() {
+        let (_d, _c, engine, vm_executor, stale_key, request) =
+            stale_key_record(WorkloadPhase::Running, true).await;
+        let answer = vm_executor.deploy(request.clone()).await;
+        assert!(answer.as_deref().map_or(true, |handle| handle != stale_key));
+        assert!(engine
+            .rate_limit_calls
+            .lock()
+            .expect("rate")
+            .iter()
+            .all(|(handle, _)| *handle != stale_key));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_deploy_of_a_stopped_record_does_not_resume_the_other_vm() {
+        let (_d, _c, engine, vm_executor, stale_key, request) =
+            stale_key_record(WorkloadPhase::Stopped, true).await;
+        assert!(vm_executor.deploy(request.clone()).await.is_err());
+        assert!(engine.rate_limit_calls.lock().expect("rate").is_empty());
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Stopped
+        );
+        assert!(!engine.started.lock().expect("started").contains(&stale_key));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_deploy_of_a_failed_record_does_not_start_the_other_vm() {
+        let (_d, _c, engine, vm_executor, stale_key, request) =
+            stale_key_record(WorkloadPhase::Failed, false).await;
+        let _ = vm_executor.deploy(request.clone()).await;
+        assert!(!engine.started.lock().expect("started").contains(&stale_key));
+    }
+
+    #[tokio::test]
+    async fn get_status_answers_no_vm_for_a_handle_another_name_holds() {
+        let (_d, _c, _engine, vm_executor, _stale_key, request) =
+            stale_key_record(WorkloadPhase::Running, true).await;
+        let status = vm_executor
+            .get_status(&request.workload_id)
+            .await
+            .expect("status");
+        assert_eq!(status.state, State::Deploying as i32);
+        assert_eq!(status.details, "no VM yet");
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
