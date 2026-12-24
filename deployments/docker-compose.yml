@@ -243,6 +243,8 @@ services:
       FRONTEND_RELEASE_PUBLIC_KEY: "${FRONTEND_RELEASE_PUBLIC_KEY:-}"
       FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY: "${FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY:-}"
       OPENINFRA_DEV_DASHBOARD_INSECURE: "true"
+      # Dev providers announce Docker-network addresses; production refuses private agent endpoints.
+      OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS: "true"
       # ADR-031 §2: the OpenStack-compatible surface (Keystone/Nova/
       # Neutron/Glance/Cinder) is a separate listener from the dashboard
       # above, defaulting to loopback-only inside the container

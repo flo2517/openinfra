@@ -101,3 +101,23 @@ func TestListOpenLeasesHonoursTheLimit(t *testing.T) {
 		t.Fatalf("limit 0 must return nothing, got %v, %v", none, err)
 	}
 }
+
+// Leases that always fail must not fill every sweep and hide the others.
+func TestACheckedLeaseGoesBehindTheOthers(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	var ids []string
+	for i, state := range []string{"STOPPED", "FAILED", "STOPPED"} {
+		ids = append(ids, insertWorkloadWithLease(t, ctx, pool, state, int64(70+i)))
+	}
+	// Two rounds: every lease comes up again once the others had their turn.
+	for i := range 6 {
+		leases, err := repository.ListOpenLeases(ctx, 1)
+		if err != nil || len(leases) != 1 || leases[0].WorkloadID != ids[i%3] {
+			t.Fatalf("sweep %d: leases = %+v, err = %v, want %s", i, leases, err, ids[i%3])
+		}
+		if err := repository.MarkLeaseChecked(ctx, ids[i%3]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

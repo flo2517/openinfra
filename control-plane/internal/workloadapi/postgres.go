@@ -887,7 +887,7 @@ func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]O
 		SELECT workload_id, lease_id
 		FROM workloads
 		WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NOT NULL AND lease_released_at IS NULL
-		ORDER BY updated_at
+		ORDER BY lease_checked_at ASC NULLS FIRST, updated_at
 		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -911,6 +911,15 @@ func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]O
 func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_released_at = now()
+		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
+	return err
+}
+
+// MarkLeaseChecked records that a sweep looked at an ended workload's lease without finishing with
+// it. The sweep reads the least recently checked first.
+func (r *PostgresRepository) MarkLeaseChecked(ctx context.Context, workloadID string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET lease_checked_at = now()
 		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
 	return err
 }

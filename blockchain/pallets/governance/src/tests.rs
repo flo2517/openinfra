@@ -1,6 +1,6 @@
 use crate::{
-    self as pallet_governance, EnsureGovernance, Error, Event, GovernanceOrigin, ProposalStatus,
-    Proposals, ValidatorSet,
+    self as pallet_governance, EndedProposal, EndedProposalCount, EndedProposals, EnsureGovernance,
+    Error, Event, GovernanceOrigin, ProposalOutcome, ProposalStatus, Proposals, ValidatorSet,
 };
 use frame_support::{
     assert_noop, assert_ok, derive_impl, parameter_types,
@@ -118,6 +118,7 @@ impl pallet_governance::Config for Test {
     type MinActiveValidators = MinActiveValidators;
     type MaxCallSize = ConstU32<1_024>;
     type MaxVotes = ConstU32<16>;
+    type MaxEndedProposals = ConstU32<4>;
     type WeightInfo = ();
 }
 
@@ -1014,5 +1015,126 @@ fn a_proposal_made_in_the_first_block_of_a_runtime_passes() {
         vote_all(id, &[1, 2]);
         System::set_block_number(executable_at(id));
         assert_ok!(execute(id));
+    });
+}
+
+/// Slot `slot` of the approved (`true`) or never approved half.
+fn ended(approved: bool, slot: u32) -> Option<EndedProposal<u64, sp_core::H256>> {
+    EndedProposals::<Test>::get((approved, slot))
+}
+
+#[test]
+fn a_result_stays_readable_after_the_proposal_is_gone() {
+    new_test_ext(&[1, 2, 3, 4]).execute_with(|| {
+        // Governed call that succeeds, with one vote against.
+        let ran = propose(1, ping(7));
+        let hash = Proposals::<Test>::get(ran).unwrap().call_hash;
+        vote_all(ran, &[1, 2]);
+        assert_ok!(Governance::vote(RuntimeOrigin::signed(4), ran, false));
+        vote_all(ran, &[3]);
+        // The same as Root, a call that fails, and two that never pass.
+        let as_root = propose(1, root_only(77));
+        let failed = propose(1, root_only(5));
+        vote_all(as_root, &[1, 2, 3]);
+        vote_all(failed, &[1, 2, 3]);
+        let refused = propose(2, ping(8));
+        assert_ok!(Governance::vote(RuntimeOrigin::signed(1), refused, false));
+
+        let at = executable_at(ran);
+        System::set_block_number(at);
+        for id in [ran, as_root, failed] {
+            assert_ok!(execute(id));
+            assert!(Proposals::<Test>::get(id).is_none());
+        }
+        assert_ok!(Governance::expire(RuntimeOrigin::signed(99), refused));
+
+        assert_eq!(
+            ended(true, 0),
+            Some(EndedProposal {
+                proposal_id: ran,
+                call_index: [2, 0],
+                call_hash: hash,
+                outcome: ProposalOutcome::Executed { as_root: false },
+                approvals: 3,
+                rejections: 1,
+                created_at: 1,
+                ended_at: at,
+            })
+        );
+        let second = ended(true, 1).unwrap();
+        assert_eq!(second.proposal_id, as_root);
+        assert_eq!(second.outcome, ProposalOutcome::Executed { as_root: true });
+        assert_eq!(second.call_index, [2, 1]);
+        assert_eq!(
+            ended(true, 2).unwrap().outcome,
+            ProposalOutcome::Failed {
+                as_root: false,
+                error: DispatchError::BadOrigin
+            }
+        );
+        let last = ended(false, 0).unwrap();
+        assert_eq!(last.proposal_id, refused);
+        assert_eq!(last.outcome, ProposalOutcome::Expired);
+        assert_eq!((last.approvals, last.rejections), (0, 1));
+        assert_eq!(EndedProposalCount::<Test>::get(true), 3);
+        assert_eq!(EndedProposalCount::<Test>::get(false), 1);
+    });
+}
+
+#[test]
+fn an_approval_nobody_executed_is_kept_with_the_approved_ones() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        let missed = propose(1, ping(1));
+        vote_all(missed, &[1, 2]);
+        System::set_block_number(executable_at(missed) + ExecutionWindow::get());
+        assert_ok!(Governance::expire(RuntimeOrigin::signed(1), missed));
+        assert_eq!(ended(true, 0).unwrap().outcome, ProposalOutcome::Expired);
+        assert!(ended(false, 0).is_none());
+    });
+}
+
+#[test]
+fn an_upgrade_leaves_its_proposals_marked_outdated() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        let approved = propose(1, ping(1));
+        let open = propose(1, ping(2));
+        vote_all(approved, &[1, 2]);
+        upgrade_runtime();
+        for id in [approved, open] {
+            assert_ok!(Governance::expire(RuntimeOrigin::signed(1), id));
+        }
+        for (half, id) in [(true, approved), (false, open)] {
+            let kept = ended(half, 0).unwrap();
+            assert_eq!(kept.proposal_id, id);
+            assert_eq!(kept.outcome, ProposalOutcome::Outdated);
+        }
+    });
+}
+
+#[test]
+fn the_oldest_result_goes_first_and_expired_proposals_push_out_no_decision() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        let decided = propose(1, ping(1));
+        vote_all(decided, &[1, 2]);
+        System::set_block_number(executable_at(decided));
+        assert_ok!(execute(decided));
+
+        // One validator lets six of its own expire: the half holds four.
+        for _ in 0..6 {
+            let id = propose(3, ping(9));
+            let now = System::block_number();
+            System::set_block_number(now + VotingPeriod::get());
+            assert_ok!(Governance::expire(RuntimeOrigin::signed(3), id));
+        }
+        let ids = |half| -> Vec<u32> {
+            (0..4)
+                .filter_map(|slot| ended(half, slot))
+                .map(|kept| kept.proposal_id)
+                .collect()
+        };
+        assert_eq!(ids(false), vec![5, 6, 3, 4]);
+        assert_eq!(EndedProposalCount::<Test>::get(false), 6);
+        assert_eq!(EndedProposals::<Test>::iter().count(), 5);
+        assert_eq!(ids(true), vec![decided]);
     });
 }

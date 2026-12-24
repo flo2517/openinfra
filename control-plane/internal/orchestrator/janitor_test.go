@@ -12,12 +12,18 @@ import (
 type fakeOpenLeases struct {
 	leases   []workloadapi.OpenLease
 	released []string
+	checked  []string
 	listErr  error
 	markErr  error
 }
 
 func (f *fakeOpenLeases) ListOpenLeases(context.Context, int) ([]workloadapi.OpenLease, error) {
 	return f.leases, f.listErr
+}
+
+func (f *fakeOpenLeases) MarkLeaseChecked(_ context.Context, workloadID string) error {
+	f.checked = append(f.checked, workloadID)
+	return nil
 }
 
 func (f *fakeOpenLeases) MarkLeaseReleased(_ context.Context, workloadID string) error {
@@ -71,6 +77,9 @@ func TestJanitorMarksFinishedOutcomesAndLeavesNotYetDueAlone(t *testing.T) {
 			}
 			if len(releaser.ended) != tc.ended {
 				t.Fatalf("ended %v, want %d", releaser.ended, tc.ended)
+			}
+			if got := len(store.checked) == 1; got != !tc.marked {
+				t.Fatalf("checked = %t, want %t: a lease left open is checked so the next sweep looks at others first", got, !tc.marked)
 			}
 		})
 	}
