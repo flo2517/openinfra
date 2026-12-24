@@ -129,7 +129,7 @@ fn nothing_and_the_same_blob_twice_are_refused() {
     };
     assert!(challenge.samples(&[]).is_none());
     assert_eq!(
-        agent_storage::challenge::deadline(17),
+        agent_storage::challenge::deadline(257),
         std::time::Duration::from_secs(20)
     );
 }

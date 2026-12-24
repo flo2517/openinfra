@@ -44,7 +44,9 @@ const (
 	unansweredFor = 24 * time.Hour
 	// silentPerPass bounds the looks at one address that come to nothing in one
 	// pass, whatever accounts name it: a provider can sign anyone's address.
+	// A process that repairs without passes starts over after silentFor.
 	silentPerPass = 8
+	silentFor     = time.Hour
 )
 
 // look is one account's node looked for at one address.
@@ -59,11 +61,17 @@ type look struct {
 type looks struct {
 	mu     sync.Mutex
 	until  map[look]time.Time
-	inPass map[string]int
+	inPass map[string]silences
+}
+
+// silences are the looks at one address that came to nothing, since the first.
+type silences struct {
+	count int
+	since time.Time
 }
 
 func newLooks() *looks {
-	return &looks{until: map[look]time.Time{}, inPass: map[string]int{}}
+	return &looks{until: map[look]time.Time{}, inPass: map[string]silences{}}
 }
 
 // refuse says why a look is not to be made, or nil.
@@ -73,8 +81,8 @@ func (l *looks) refuse(at look, now time.Time) error {
 	if now.Before(l.until[at]) {
 		return fmt.Errorf("%s did not answer before and is not tried again yet", at.target)
 	}
-	if l.inPass[at.target] >= silentPerPass {
-		return fmt.Errorf("%s did not answer too often in this pass", at.target)
+	if s := l.inPass[at.target]; s.count >= silentPerPass && now.Sub(s.since) < silentFor {
+		return fmt.Errorf("%s did not answer too often", at.target)
 	}
 	return nil
 }
@@ -83,7 +91,12 @@ func (l *looks) failed(at look, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.until[at] = now.Add(unansweredFor)
-	l.inPass[at.target]++
+	s := l.inPass[at.target]
+	if s.count == 0 || now.Sub(s.since) >= silentFor {
+		s = silences{since: now}
+	}
+	s.count++
+	l.inPass[at.target] = s
 }
 
 func (l *looks) newPass() {

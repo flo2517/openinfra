@@ -9,9 +9,11 @@ use sha2::{Digest, Sha256};
 use crate::merkle::{self, Hash};
 
 /// The size of every leaf of a challenge tree but the last.
-pub const LEAF_BYTES: usize = 64 * 1024;
+pub const LEAF_BYTES: usize = 4 * 1024;
 /// The fewest leaves one validator asks for.
-pub const MIN_SAMPLES: usize = 16;
+pub const MIN_SAMPLES: usize = 200;
+/// The fewest it asks of each commitment.
+pub const SAMPLES_EACH: usize = 13;
 /// The most commitments a node holds at once.
 pub const MAX_COMMITMENTS: usize = 256;
 const MAX_DEPTH: usize = 64;
@@ -256,7 +258,7 @@ impl Challenge {
         if commitments.is_empty() || commitments.len() > MAX_COMMITMENTS {
             return None;
         }
-        (0..MIN_SAMPLES.max(commitments.len()))
+        (0..MIN_SAMPLES.max(SAMPLES_EACH * commitments.len()))
             .map(|j| {
                 let at = j % commitments.len();
                 let mut hasher = Sha256::new();
@@ -279,8 +281,8 @@ impl Challenge {
     }
 }
 
-/// How long a node has to answer `samples`: 10 seconds for each 16, a part of 16
-/// counting whole.
+/// How long a node has to answer `samples`: 10 seconds for each MiB of leaves
+/// asked, a part counting whole.
 pub fn deadline(samples: usize) -> Duration {
-    Duration::from_secs(10 * samples.div_ceil(MIN_SAMPLES) as u64)
+    Duration::from_secs(10 * samples.div_ceil((1 << 20) / LEAF_BYTES) as u64)
 }
