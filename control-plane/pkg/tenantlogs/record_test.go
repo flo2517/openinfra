@@ -189,3 +189,62 @@ func TestListedNamesPassTheGrammarFirst(t *testing.T) {
 		}
 	}
 }
+
+// midLog is a log that has a rotation and a node change in its middle: the first statement and the
+// first nodes, then a renewal with new nodes and a rotated statement, then more batches.
+func midLog(t *testing.T) string {
+	t.Helper()
+	path := newRecord(t)
+	renewed := NodesBody{Nodes: []NodeItem{
+		{Account: strings.Repeat("03", 32), HostPort: "10.0.0.3:9000"},
+		{Account: strings.Repeat("04", 32), HostPort: "10.0.0.4:9000"},
+	}}
+	if err := Append(path, entry(t, KindNodes, renewed)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(path, entry(t, KindStatement, StatementBody{Statement: "c2Vjb25k"})); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestTheReaderListsEveryNodeOfTheWholeLog(t *testing.T) {
+	rec, err := Load(midLog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := rec.AllNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 4 {
+		t.Fatalf("%d nodes, want the union of both sets (4): a batch from the first grant sits on the first nodes", len(nodes))
+	}
+	if nodes[0].HostPort != "10.0.0.1:9000" || nodes[2].HostPort != "10.0.0.3:9000" {
+		t.Fatalf("order of first appearance: %+v", nodes)
+	}
+}
+
+func TestABatchFromBeforeTheRotationVerifiesUnderItsOwnStatement(t *testing.T) {
+	rec, err := Load(midLog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A batch signed under the first statement verifies under it only.
+	index, latest, found, err := rec.SignerFor(func(s string) bool { return s == "c3RhdGVtZW50" })
+	if err != nil || !found {
+		t.Fatalf("the first statement must be found: %v %v", err, found)
+	}
+	if index != 0 || latest {
+		t.Fatalf("index %d latest %v: an old batch is shown as signed by an earlier key", index, latest)
+	}
+	// A batch signed under the rotated statement is the latest.
+	index, latest, found, err = rec.SignerFor(func(s string) bool { return s == "c2Vjb25k" })
+	if err != nil || !found || index != 1 || !latest {
+		t.Fatalf("the rotated statement: index %d latest %v found %v err %v", index, latest, found, err)
+	}
+	// A batch that no statement of the history verifies is not found, and nothing is guessed.
+	if _, _, found, _ := rec.SignerFor(func(string) bool { return false }); found {
+		t.Fatal("no statement verifies: nothing is found")
+	}
+}

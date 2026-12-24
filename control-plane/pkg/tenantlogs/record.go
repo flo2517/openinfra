@@ -356,3 +356,59 @@ func ValidName(name string, leaseID uint64) error {
 	}
 	return nil
 }
+
+// AllNodes is the union of every nodes entry: a batch written under an earlier grant may sit on an
+// earlier node set, so the reader lists all of them (the correction to the latest-only rule). The
+// order is the order of first appearance, and a node is named once.
+func (r Record) AllNodes() ([]NodeItem, error) {
+	seen := map[NodeItem]bool{}
+	var out []NodeItem
+	for _, e := range r.Entries {
+		if e.Kind != KindNodes {
+			continue
+		}
+		var body NodesBody
+		if err := json.Unmarshal(e.Body, &body); err != nil {
+			return nil, fmt.Errorf("lease record: nodes body: %w", err)
+		}
+		for _, node := range body.Nodes {
+			if !seen[node] {
+				seen[node] = true
+				out = append(out, node)
+			}
+		}
+	}
+	return out, nil
+}
+
+// Statements is every provider key statement in the record, oldest first.
+func (r Record) Statements() ([]string, error) {
+	var out []string
+	for _, e := range r.Entries {
+		if e.Kind != KindStatement {
+			continue
+		}
+		var body StatementBody
+		if err := json.Unmarshal(e.Body, &body); err != nil {
+			return nil, fmt.Errorf("lease record: statement body: %w", err)
+		}
+		out = append(out, body.Statement)
+	}
+	return out, nil
+}
+
+// SignerFor tries the record's statements newest first, and returns the index (oldest first) of the
+// first one that verifies a batch, with whether it is the newest. A batch signed before a rotation
+// verifies only under an older statement, and the reader shows that it is not the latest key.
+func (r Record) SignerFor(verifies func(statement string) bool) (index int, latest bool, found bool, err error) {
+	statements, err := r.Statements()
+	if err != nil {
+		return 0, false, false, err
+	}
+	for i := len(statements) - 1; i >= 0; i-- {
+		if verifies(statements[i]) {
+			return i, i == len(statements)-1, true, nil
+		}
+	}
+	return 0, false, false, nil
+}
