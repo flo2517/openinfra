@@ -21,6 +21,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 )
 
@@ -80,6 +81,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
 	providerHex := fs.String("provider-hex", "", "this node's provider account, 32 bytes hex (required)")
+	nodeKeyFile := fs.String("node-key-file", "", "the node's signing key file (0600); with --certificate-file, the node signs its confirmations")
+	certFile := fs.String("certificate-file", "", "the replica certificate for the node key, written by agent-cli replica-certificate")
 	var bundles bundleFlags
 	fs.Var(&bundles, "bundle", "an owner's setup bundle file (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -90,6 +93,9 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	if *chainRPC == "" || *storeDir == "" || *replayDir == "" || *genesisHex == "" || *providerHex == "" {
 		return errors.New("missing required flags: --chain-rpc, --store-dir, --replay-dir, --genesis-hex, --provider-hex")
+	}
+	if (*nodeKeyFile == "") != (*certFile == "") {
+		return errors.New("--node-key-file and --certificate-file go together: pass both to sign confirmations, or neither")
 	}
 	genesis, err := hex32(*genesisHex)
 	if err != nil {
@@ -148,10 +154,29 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return err
 	}
 	defer store.Close()
+	var signer *queuereplica.NodeSigner
+	var cert *queuereplica.Certificate
+	if *nodeKeyFile != "" {
+		signer, err = queuereplica.LoadNodeKey(*nodeKeyFile)
+		if err != nil {
+			return fmt.Errorf("--node-key-file: %w", err)
+		}
+		raw, err := os.ReadFile(*certFile)
+		if err != nil {
+			return fmt.Errorf("--certificate-file: %w", err)
+		}
+		c, err := queuereplica.ParseCertificate(raw)
+		if err != nil {
+			return fmt.Errorf("--certificate-file: %w", err)
+		}
+		cert = &c
+	} else {
+		fmt.Fprintln(out, "queue node does not sign its confirmations: no --node-key-file and --certificate-file, so its replies never vote")
+	}
 	node, err := queuenode.New(queuenode.Config{
 		Enabled: true, ListenAddr: *listen, Store: store, Leases: leases,
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Clean(*replayDir),
-		Admissions: admissions, Registry: reader,
+		Admissions: admissions, Registry: reader, Signer: signer, Certificate: cert,
 	})
 	if err != nil {
 		return err

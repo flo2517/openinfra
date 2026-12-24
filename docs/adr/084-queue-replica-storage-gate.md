@@ -102,6 +102,6 @@ Any other state removes the marker at open, and the node signs nothing until a r
 
 The tip file is compacted to one record per chain at open (QG36). A size-triggered compaction is not built yet.
 
-`AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32).
+`AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32). The `queuenode` binary takes `--node-key-file` and `--certificate-file` together: with both the node signs and serves its certificate; with neither its replies are unsigned and never vote. It refuses to start with an expired certificate, and stops signing when the certificate ends while it runs.
 
 **Not yet built.** The `agent-cli` command that writes a certificate, the repair path that brings a replica that lost its state back to caught up, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).
