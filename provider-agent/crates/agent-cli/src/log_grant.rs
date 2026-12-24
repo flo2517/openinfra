@@ -6,8 +6,8 @@
 //! write. `not_after_unix` in the part can only shorten that, never extend it. Nothing here blocks:
 //! callers run it on the session's own thread.
 
-use agent_chain::log_grant_part::LogGrantPart;
-use agent_storage::write::{verify_grant, WriteError};
+use agent_chain::log_grant_part::{check_for, LogGrantCheckError, LogGrantPart};
+use agent_storage::write::WriteError;
 
 /// The write quorum (ADR-068 Amendment 2): a session needs at least this many nodes in its grant.
 pub const WRITE_QUORUM: usize = 2;
@@ -20,6 +20,10 @@ pub enum GrantRefusal {
     OtherLease,
     /// The grant names another Agent.
     OtherAgent,
+    /// The grant's tenant is not the lease's consumer (SG53).
+    OtherTenant,
+    /// The grant names another genesis (SG53).
+    OtherGenesis,
     /// Fewer nodes than a write quorum.
     NotEnoughNodes,
     /// The finalized height cannot be read: nothing is written.
@@ -34,23 +38,32 @@ impl From<WriteError> for GrantRefusal {
     }
 }
 
-/// Checks a log-grant part for one lease and one Agent, at the finalized height and the clock.
+impl From<LogGrantCheckError> for GrantRefusal {
+    fn from(error: LogGrantCheckError) -> Self {
+        match error {
+            LogGrantCheckError::Grant => GrantRefusal::Invalid(error.to_string()),
+            LogGrantCheckError::Tenant => GrantRefusal::OtherTenant,
+            LogGrantCheckError::Genesis => GrantRefusal::OtherGenesis,
+            LogGrantCheckError::Lease => GrantRefusal::OtherLease,
+            LogGrantCheckError::Agent => GrantRefusal::OtherAgent,
+        }
+    }
+}
+
+/// Checks a log-grant part for one lease and one Agent, at the finalized height and the clock. The SG37
+/// check (`check_for`) covers the tenant (the lease's consumer), the genesis, the lease and the Agent.
 /// Returns the grant's expiry height when it is live.
 pub fn check_live(
     part: &LogGrantPart,
     lease_id: u64,
     agent: &[u8; 32],
+    consumer: [u8; 32],
+    genesis: [u8; 32],
     finalized_height: Option<u64>,
     now_unix: u64,
 ) -> Result<u64, GrantRefusal> {
-    let verified = verify_grant(&part.grant)?;
+    let verified = check_for(part, genesis, lease_id, consumer, *agent)?;
     let body = &verified.body;
-    if body.lease != lease_id {
-        return Err(GrantRefusal::OtherLease);
-    }
-    if &body.agent != agent {
-        return Err(GrantRefusal::OtherAgent);
-    }
     if part.nodes.len() < WRITE_QUORUM {
         return Err(GrantRefusal::NotEnoughNodes);
     }
@@ -78,6 +91,19 @@ pub(crate) mod tests {
 
     fn hex_bytes(value: &Value) -> Vec<u8> {
         hex::decode(value.as_str().expect("a hex string")).expect("hex")
+    }
+
+    /// The tenant of the accepted grant: the first 32 bytes of its public key.
+    pub(crate) fn consumer() -> [u8; 32] {
+        let key = hex_bytes(&vectors()["public_key"]);
+        key[..32].try_into().expect("32 bytes")
+    }
+
+    /// The genesis of the vectors.
+    pub(crate) fn genesis() -> [u8; 32] {
+        hex_bytes(&vectors()["terms"]["genesis"])
+            .try_into()
+            .expect("32 bytes")
     }
 
     /// The part around the accepted grant: lease 42, agent a1…, three nodes, expiry 123456.
@@ -124,7 +150,15 @@ pub(crate) mod tests {
     fn a_live_grant_is_accepted_below_its_expiry_height() {
         let part = accepted_part();
         assert_eq!(
-            check_live(&part, LEASE, &agent(), Some(EXPIRY - 1), NOW),
+            check_live(
+                &part,
+                LEASE,
+                &agent(),
+                consumer(),
+                genesis(),
+                Some(EXPIRY - 1),
+                NOW
+            ),
             Ok(EXPIRY)
         );
     }
@@ -133,7 +167,15 @@ pub(crate) mod tests {
     fn a_grant_is_expired_at_its_expiry_height() {
         let part = accepted_part();
         assert_eq!(
-            check_live(&part, LEASE, &agent(), Some(EXPIRY), NOW),
+            check_live(
+                &part,
+                LEASE,
+                &agent(),
+                consumer(),
+                genesis(),
+                Some(EXPIRY),
+                NOW
+            ),
             Err(GrantRefusal::Expired)
         );
     }
@@ -142,7 +184,7 @@ pub(crate) mod tests {
     fn no_finalized_height_means_no_write() {
         let part = accepted_part();
         assert_eq!(
-            check_live(&part, LEASE, &agent(), None, NOW),
+            check_live(&part, LEASE, &agent(), consumer(), genesis(), None, NOW),
             Err(GrantRefusal::NoFinalizedHeight)
         );
     }
@@ -152,7 +194,7 @@ pub(crate) mod tests {
         let mut part = accepted_part();
         part.not_after_unix = 1_000;
         assert_eq!(
-            check_live(&part, LEASE, &agent(), Some(1), NOW),
+            check_live(&part, LEASE, &agent(), consumer(), genesis(), Some(1), NOW),
             Err(GrantRefusal::Expired)
         );
     }
@@ -161,13 +203,21 @@ pub(crate) mod tests {
     fn a_grant_for_another_lease_or_agent_is_refused() {
         let part = accepted_part();
         assert_eq!(
-            check_live(&part, LEASE + 1, &agent(), Some(1), NOW),
+            check_live(
+                &part,
+                LEASE + 1,
+                &agent(),
+                consumer(),
+                genesis(),
+                Some(1),
+                NOW
+            ),
             Err(GrantRefusal::OtherLease)
         );
         let mut other = agent();
         other[0] ^= 1;
         assert_eq!(
-            check_live(&part, LEASE, &other, Some(1), NOW),
+            check_live(&part, LEASE, &other, consumer(), genesis(), Some(1), NOW),
             Err(GrantRefusal::OtherAgent)
         );
     }
@@ -177,7 +227,7 @@ pub(crate) mod tests {
         let mut part = accepted_part();
         part.nodes.truncate(WRITE_QUORUM - 1);
         assert_eq!(
-            check_live(&part, LEASE, &agent(), Some(1), NOW),
+            check_live(&part, LEASE, &agent(), consumer(), genesis(), Some(1), NOW),
             Err(GrantRefusal::NotEnoughNodes)
         );
     }
@@ -187,7 +237,7 @@ pub(crate) mod tests {
         let mut part = accepted_part();
         part.grant.body[0] ^= 1;
         assert!(matches!(
-            check_live(&part, LEASE, &agent(), Some(1), NOW),
+            check_live(&part, LEASE, &agent(), consumer(), genesis(), Some(1), NOW),
             Err(GrantRefusal::Invalid(_))
         ));
     }

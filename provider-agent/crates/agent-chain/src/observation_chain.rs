@@ -452,6 +452,13 @@ struct StreamLock {
 }
 
 impl<S: BatchStore> BatchWriter<S> {
+    /// The sequence number the next record of this stream must carry: one past the last recorded.
+    /// A session numbers its lines from here, so a container that starts later continues the
+    /// stream instead of restarting it (SG52).
+    pub fn next_sequence(&self) -> u64 {
+        self.state.next_sequence()
+    }
+
     /// Gives the store back and releases the folder lock, so the folder can be opened again.
     pub fn into_store(self) -> S {
         let BatchWriter { store, lock, .. } = self;

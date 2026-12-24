@@ -4,6 +4,7 @@
 //! workers on a thread of its own. A lease whose session cannot start has no logs; its deploy goes on.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -53,6 +54,9 @@ pub const DRAIN_BOUND: Duration = Duration::from_secs(20);
 
 /// A running session for one lease.
 pub struct LeaseLogSession {
+    /// The next sequence number of each stream (stdout, stderr). Shared by every container of the
+    /// lease, so the numbers go on across containers and restarts (SG52).
+    numbers: [AtomicU64; 2],
     store: Arc<GrantedStore>,
     running: Vec<Running<Arc<GrantedStore>>>,
     senders: Vec<(Stream, PipelineSender)>,
@@ -89,7 +93,14 @@ where
             return Err(SessionError::Writer(error));
         }
     };
+    let mut numbers = [0u64; 2];
+    for stream_writer in &writers {
+        if let Some(index) = stream_index(stream_writer.stream) {
+            numbers[index] = stream_writer.writer.next_sequence();
+        }
+    }
     let mut session = LeaseLogSession {
+        numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
         store,
         running: Vec::new(),
         senders: Vec::new(),
@@ -120,7 +131,31 @@ where
     Ok(Some(session))
 }
 
+/// The slot of a log stream in a session's numbers. Metrics are not logs, so they have none.
+fn stream_index(stream: Stream) -> Option<usize> {
+    match stream {
+        Stream::Stdout => Some(0),
+        Stream::Stderr => Some(1),
+        Stream::Metrics => None,
+    }
+}
+
 impl LeaseLogSession {
+    /// Numbers one line of a stream with the session's next sequence and queues it. Returns the number
+    /// given, or `None` for a stream that carries no logs. The number is taken before the queue is tried,
+    /// so a line the queue drops leaves a hole the pipeline declares, never a repeat.
+    pub fn offer_line(&self, stream: Stream, received_at_ms: u64, payload: Vec<u8>) -> Option<u64> {
+        let index = stream_index(stream)?;
+        let sequence = self.numbers[index].fetch_add(1, Ordering::SeqCst);
+        let _ = self.offer(Record {
+            stream,
+            sequence,
+            received_at_ms,
+            payload,
+        });
+        Some(sequence)
+    }
+
     /// Queues one record on its stream's pipeline, without waiting. A full or closed queue drops it.
     pub fn offer(&self, record: Record) -> Offer {
         match self
@@ -459,5 +494,51 @@ mod tests {
             Err(ChainError::NoState)
         });
         assert!(matches!(result, Err(SessionError::Writer(_))));
+    }
+
+    /// SG52: the lines of a lease's stream are numbered by the session, so a second container's lines
+    /// continue the first's. Restarting at zero per container made the pipeline drop them silently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lines_of_successive_containers_are_numbered_on_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        create_stream(dir.path(), LEASE, Stream::Stdout).unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let slots = PipelineSlots::new(4);
+        let session = start_session(spec(true, true, NeverAnswers), &slots, |store| {
+            let writer = BatchWriter::open(
+                store,
+                dir.path().to_path_buf(),
+                true,
+                recipient.clone(),
+                GENESIS,
+                Arc::clone(&signer),
+            )?;
+            Ok(vec![StreamWriter {
+                stream: Stream::Stdout,
+                writer,
+                marker: dir.path().join("marker"),
+            }])
+        })
+        .unwrap()
+        .unwrap();
+
+        let mut numbers = Vec::new();
+        for (container_lines, _) in [(20u64, 0), (15, 0), (25, 0)] {
+            for _ in 0..container_lines {
+                numbers.push(
+                    session
+                        .offer_line(Stream::Stdout, 1_000, b"line".to_vec())
+                        .unwrap(),
+                );
+            }
+        }
+        let expected: Vec<u64> = (0..60).collect();
+        assert_eq!(
+            numbers, expected,
+            "one unbroken run of numbers across the containers"
+        );
+        assert_eq!(session.offer_line(Stream::Metrics, 1_000, Vec::new()), None);
+        session.stop();
     }
 }
