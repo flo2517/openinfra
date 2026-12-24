@@ -3760,11 +3760,14 @@ impl DockerExecutor {
     /// The workload is left as a failed one that nothing
     /// starts again: its container and volumes go with [`Self::stop_locked`],
     /// at the tenant's stop or the lease's end, or with the closing.
-    async fn stop_keeping_volumes_locked(&self, workload_id: &str) -> Result<()> {
+    async fn stop_keeping_volumes_locked(&self, workload_id: &str) -> Result<bool> {
         let mut record = self.state.workload(workload_id)?;
-        // Over already, or a stop is under way.
-        if !record.phase.consumes_capacity() || record.phase == WorkloadPhase::Stopping {
-            return Ok(());
+        let ran = record.phase.consumes_capacity();
+        // Over already, or a stop is under way. The container of a lost one
+        // could not be read, so it may still run.
+        if (!ran && record.phase != WorkloadPhase::Lost) || record.phase == WorkloadPhase::Stopping
+        {
+            return Ok(false);
         }
         if agent_core::local_state::is_database_record_id(workload_id) {
             // Its volume outlives the stop (ADR-075 Amendment 1). The retention
@@ -3779,7 +3782,8 @@ impl DockerExecutor {
                     .map_or(now, |end| end.max(now))
                     .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
             )?;
-            return self.stop_locked(workload_id).await;
+            self.stop_locked(workload_id).await?;
+            return Ok(ran);
         }
         if record.verified_deploy.take().is_some() {
             self.save_workload(&record)?;
@@ -3791,7 +3795,7 @@ impl DockerExecutor {
         record.phase = WorkloadPhase::Failed;
         self.save_workload(&record)?;
         info!(%workload_id, "stopped a workload for good; its data is kept");
-        Ok(())
+        Ok(ran)
     }
 
     /// Stops a workload of another chain and leaves its container, volumes and
@@ -4317,6 +4321,7 @@ impl DockerExecutor {
             || record.tenant != Some(consumer)
             // Closed with its lease (ADR-029): it never runs again.
             || self.state.is_retired(workload_id)?
+            || self.state.is_given_up(workload_id)?
         {
             return Ok(false);
         }
@@ -4529,7 +4534,7 @@ impl Executor for DockerExecutor {
         result
     }
 
-    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<()> {
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
         let _guard = self.operation_lock.lock().await;
         self.stop_keeping_volumes_locked(workload_id).await
     }
@@ -4900,7 +4905,7 @@ impl Executor for RoutingExecutor {
         self.executor_for(runtime)?.stop(workload_id).await
     }
 
-    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<()> {
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?
             .stop_keeping_volumes(workload_id)
@@ -6792,6 +6797,15 @@ mod tests {
             phase(&executor, &request.workload_id),
             WorkloadPhase::Stopping
         );
+        // A stop that keeps the data does not claim it, nor end it.
+        assert!(!executor
+            .stop_keeping_volumes(&request.workload_id)
+            .await
+            .expect("answer"));
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Stopping
+        );
         // A deploy delivered again does not revive it.
         assert!(executor.deploy(request.clone()).await.is_err());
 
@@ -7507,14 +7521,15 @@ mod tests {
             let workload_id = request.workload_id.clone();
             let id = executor.deploy(request).await.expect("deploy");
 
-            executor
-                .stop_keeping_volumes(&workload_id)
-                .await
-                .expect("stopped");
-            executor
-                .stop_keeping_volumes(&workload_id)
-                .await
-                .expect("again");
+            for stopped_now in [true, false] {
+                assert_eq!(
+                    executor
+                        .stop_keeping_volumes(&workload_id)
+                        .await
+                        .expect("stop"),
+                    stopped_now
+                );
+            }
             executor
                 .enforce_lease_expiry(UNIX_EPOCH + Duration::from_secs(lease_end as u64 - 1))
                 .await
@@ -7627,6 +7642,54 @@ mod tests {
             .await
             .expect("closed"));
         assert_eq!(engine.started.lock().expect("started").len(), 1);
+    }
+
+    /// The Control Plane gave up on it: neither a deployment that was waiting
+    /// nor the restart of a failed workload runs its container again.
+    #[tokio::test]
+    async fn a_workload_given_up_on_is_never_started_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, request.clone()).await;
+
+        executor.state.give_up_workload(&workload_id).expect("mark");
+
+        assert!(!executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("given up"));
+        assert!(executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .is_err());
+        assert!(!engine.inspect(&id).await.expect("kept").running);
+        assert_eq!(engine.started.lock().expect("started").len(), 1);
+    }
+
+    /// Docker did not answer for it, which does not mean that it stopped.
+    #[tokio::test]
+    async fn a_lost_workload_that_runs_is_stopped_and_keeps_its_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        let id = executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Lost;
+        executor.state.store_workload(&record).expect("lost");
+
+        executor
+            .stop_keeping_volumes(&request.workload_id)
+            .await
+            .expect("stop");
+
+        assert!(!engine.inspect(&id).await.expect("kept").running);
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
     }
 
     /// A verified tenant's workload that ran, went down and was marked Failed.

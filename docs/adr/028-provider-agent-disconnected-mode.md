@@ -227,7 +227,10 @@ construction, not by a race-prone ordering convention layered on top.
   2026-12-24). They go with a later `Stop` or at the lease's end. The Control Plane sends it when it
   gives up on a deployment nobody asked to stop. It is a separate RPC because an Agent ignores a field
   it does not know, and would run a plain `Stop`, which deletes the data. An Agent that does not know
-  the RPC refuses the call and changes nothing.
+  the RPC refuses the call and changes nothing. While an earlier stop has not finished, the answer is a
+  failure, so the Control Plane asks again; `STOPPED` is attested only by the call that stopped it.
+  The Agent records the workload id before it answers, known or not, and refuses every later deployment
+  of it, including one that was still waiting.
 
 ### 5. Partition vs. genuine death: explicitly not distinguishable, and this ADR does not pretend otherwise
 

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/openinfra/network/internal/agentmanager"
 	"github.com/openinfra/network/internal/workloadapi"
 )
@@ -14,13 +16,16 @@ const (
 	// keepDataStopInterval is the Agents' heartbeat cadence: a provider that is
 	// back gets its stops with its next heartbeat.
 	keepDataStopInterval = 15 * time.Second
-	keepDataStopBatch    = 100
 	keepDataStopTimeout  = 45 * time.Second
+	// A provider with many stops, or one that does not answer, takes only its
+	// own share of a sweep.
+	keepDataStopsPerProvider = 10
+	keepDataStopProviders    = 16
 )
 
 // KeepDataStopStore is the stopper's view of the workload store.
 type KeepDataStopStore interface {
-	ListKeepDataStops(ctx context.Context, providerIDs []string, limit int) ([]workloadapi.KeepDataStop, error)
+	ListKeepDataStops(ctx context.Context, providerIDs []string, perProvider int) ([]workloadapi.KeepDataStop, error)
 	MarkKeepDataStop(ctx context.Context, workloadID string, finished bool) error
 }
 
@@ -70,28 +75,40 @@ func (s *KeepDataStopper) Sweep(ctx context.Context) error {
 		providers[provider.ProviderID] = provider.RegisteredProvider
 		ids = append(ids, provider.ProviderID)
 	}
-	stops, err := s.store.ListKeepDataStops(ctx, ids, keepDataStopBatch)
+	stops, err := s.store.ListKeepDataStops(ctx, ids, keepDataStopsPerProvider)
 	if err != nil {
 		return err
 	}
-	// One lost connection costs a provider one timeout a sweep, not one per
-	// workload.
-	unreachable := map[string]bool{}
+	byProvider := map[string][]workloadapi.KeepDataStop{}
+	for _, stop := range stops {
+		byProvider[stop.ProviderID] = append(byProvider[stop.ProviderID], stop)
+	}
+	var group errgroup.Group
+	group.SetLimit(keepDataStopProviders)
+	for id, due := range byProvider {
+		group.Go(func() error {
+			s.sendAll(ctx, providers[id], due)
+			return nil
+		})
+	}
+	return group.Wait()
+}
+
+// sendAll sends one provider's stops, and leaves the rest for the next sweep
+// when one gets no answer: a dead provider costs one timeout a sweep.
+func (s *KeepDataStopper) sendAll(ctx context.Context, provider agentmanager.RegisteredProvider, stops []workloadapi.KeepDataStop) {
 	for _, stop := range stops {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return
 		}
-		if unreachable[stop.ProviderID] {
-			// Not tried, so it comes first at the next sweep.
-			continue
-		}
-		finished := s.send(ctx, providers[stop.ProviderID], stop.WorkloadID)
-		unreachable[stop.ProviderID] = !finished
+		finished := s.send(ctx, provider, stop.WorkloadID)
 		if err := s.store.MarkKeepDataStop(ctx, stop.WorkloadID, finished); err != nil {
 			slog.Error("could not record a stop that keeps the data; it will be sent again", "workload_id", stop.WorkloadID, "error", err)
 		}
+		if !finished {
+			return
+		}
 	}
-	return nil
 }
 
 // send returns whether the Agent gave its last word.

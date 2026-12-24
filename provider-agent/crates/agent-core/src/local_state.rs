@@ -52,6 +52,9 @@ const METERING_TOTALS_TREE: &str = "metering-totals-v1";
 const CLOSING_TREE: &str = "closing-statements-v1";
 /// Workloads that must never run again: their lease is being closed.
 const RETIRED_TREE: &str = "retired-workloads-v1";
+/// Workloads the Control Plane gave up on: no deployment may start them, not
+/// even one that was waiting. Key = workload id, with or without a record.
+const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -107,6 +110,8 @@ pub enum LocalStateError {
     WorkloadNotFound(String),
     #[error("workload {0} is closed and cannot run again")]
     WorkloadRetired(String),
+    #[error("workload {0} was given up on and cannot run again")]
+    WorkloadGivenUp(String),
     #[error("workload {0} already exists with another specification")]
     WorkloadConflict(String),
     #[error("maximum active workload count ({0}) reached")]
@@ -685,6 +690,7 @@ pub struct LocalState {
     metering_totals: sled::Tree,
     closing: sled::Tree,
     retired: sled::Tree,
+    given_up: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
     kept: sled::Tree,
@@ -717,6 +723,7 @@ impl LocalState {
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
+        let given_up = database.open_tree(GIVEN_UP_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
         let kept = database.open_tree(KEPT_TREE)?;
@@ -740,6 +747,7 @@ impl LocalState {
             metering_totals,
             closing,
             retired,
+            given_up,
             payouts,
             adopted,
             kept,
@@ -1473,6 +1481,23 @@ impl LocalState {
         Ok(self.retired.contains_key(workload_id.as_bytes())?)
     }
 
+    /// Refuses every later [`Self::reserve_workload`] of this workload, also
+    /// when it has no record yet. Both take the same lock, so once this returns
+    /// a workload without a record never gets one.
+    pub fn give_up_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.given_up.insert(workload_id.as_bytes(), &[1u8])?;
+        self.given_up.flush()?;
+        Ok(())
+    }
+
+    pub fn is_given_up(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.given_up.contains_key(workload_id.as_bytes())?)
+    }
+
     /// Forgets a wait that has not sent anything yet: the workload runs again.
     pub fn clear_pending_close(
         &self,
@@ -1705,6 +1730,11 @@ impl LocalState {
             .map_err(|_| LocalStateError::LockPoisoned)?;
         if self.is_retired(&candidate.workload_id)? {
             return Err(LocalStateError::WorkloadRetired(
+                candidate.workload_id.clone(),
+            ));
+        }
+        if self.is_given_up(&candidate.workload_id)? {
+            return Err(LocalStateError::WorkloadGivenUp(
                 candidate.workload_id.clone(),
             ));
         }

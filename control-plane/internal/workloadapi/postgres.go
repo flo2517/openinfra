@@ -933,14 +933,18 @@ type KeepDataStop struct {
 	ProviderID string
 }
 
-// ListKeepDataStops returns up to limit of those providers' stops, the least
-// recently tried first.
-func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs []string, limit int) ([]KeepDataStop, error) {
+// ListKeepDataStops returns those providers' stops, at most perProvider of each,
+// the least recently tried first.
+func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs []string, perProvider int) ([]KeepDataStop, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id::text, provider_id FROM workloads
-		WHERE keep_data_stop_due_at IS NOT NULL AND provider_id = ANY($1)
-		ORDER BY keep_data_stop_due_at
-		LIMIT $2`, providerIDs, limit)
+		SELECT workload_id::text, provider_id FROM (
+			SELECT workload_id, provider_id, keep_data_stop_due_at,
+			       row_number() OVER (PARTITION BY provider_id ORDER BY keep_data_stop_due_at) AS place
+			FROM workloads
+			WHERE keep_data_stop_due_at IS NOT NULL AND provider_id = ANY($1)
+		) due
+		WHERE place <= $2
+		ORDER BY keep_data_stop_due_at`, providerIDs, perProvider)
 	if err != nil {
 		return nil, err
 	}
