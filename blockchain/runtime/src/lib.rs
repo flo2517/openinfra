@@ -898,11 +898,11 @@ impl frame_support::traits::Contains<RuntimeCall> for PresentKeyCalls {
 pub struct KeysWeightInfo;
 impl pallet_keys::WeightInfo for KeysWeightInfo {
     fn act_as() -> Weight {
-        measured(30_800_000, 3_722, 5, 2)
+        measured(33_500_000, 3_722, 5, 2)
     }
 
     fn rotate() -> Weight {
-        measured(348_700_000, 9_586, 23, 15)
+        measured(379_000_000, 9_586, 23, 15)
     }
 
     fn rotate_by_signature() -> Weight {
@@ -1609,7 +1609,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn set_status() -> Weight {
-        measured(92_700_000, 36_789, 9, 4)
+        measured(119_000_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
@@ -1617,7 +1617,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn request_unbond() -> Weight {
-        measured(103_000_000, 46_496, 12, 5)
+        measured(129_000_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
@@ -1629,7 +1629,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn activate() -> Weight {
-        measured(92_300_000, 36_789, 9, 4)
+        measured(120_000_000, 36_789, 9, 4)
     }
 }
 
@@ -1667,15 +1667,15 @@ impl pallet_provider_registry::Config for Runtime {
 pub struct ResourceMarketWeightInfo;
 impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     fn announce_offer() -> Weight {
-        measured(89_100_000, 37_103, 8, 4)
+        measured(116_000_000, 37_103, 8, 4)
     }
 
     fn remove_offer() -> Weight {
-        measured(73_850_000, 33_299, 7, 4)
+        measured(97_400_000, 33_299, 7, 4)
     }
 
     fn declare_offer_attributes() -> Weight {
-        measured(28_800_000, 4_093, 5, 3)
+        measured(30_900_000, 4_093, 5, 3)
     }
 
     fn declare_offer_gpu() -> Weight {
@@ -3059,7 +3059,7 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(325_700_000, 10_508, 25, 11)
+        measured(363_000_000, 10_508, 25, 11)
     }
 
     fn complete_and_payout() -> Weight {
@@ -3080,15 +3080,15 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn release_payout() -> Weight {
-        measured(192_332_000, 9_358, 17, 11)
+        measured(209_000_000, 9_358, 17, 11)
     }
 
     fn release_quarantined_escrow() -> Weight {
-        measured(58_159_000, 4_354, 8, 5)
+        measured(64_900_000, 4_354, 8, 5)
     }
 
     fn set_paused() -> Weight {
-        measured(21_047_000, 3_555, 5, 4)
+        measured(23_200_000, 3_555, 5, 4)
     }
 
     fn set_fee_basis_points() -> Weight {
@@ -3236,11 +3236,11 @@ impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
     }
 
     fn resolve_slash_appeal() -> Weight {
-        measured(134_000_000, 36_892, 11, 9)
+        measured(158_000_000, 36_892, 11, 9)
     }
 
     fn execute_slash() -> Weight {
-        measured(131_000_000, 36_892, 11, 9)
+        measured(154_000_000, 36_892, 11, 9)
     }
 }
 
