@@ -215,6 +215,8 @@ type fiveEnv struct {
 	tenant     ed25519.PrivateKey
 	done       []*atomic.Int32
 	prev       [32]byte
+	provKeys   []ed25519.PrivateKey
+	accounts   [][32]byte
 }
 
 // newFive starts five real replicas and a producer for them. producerVersion is the version the
@@ -285,7 +287,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 		t.Fatalf("resolve: %v", err)
 	}
 	env := &fiveEnv{nodes: nodes, producer: producerKey, queueID: qid32, genesis: genesis, owner: owner,
-		commitment: commitment, rec: rec, reader: reader, tenant: tenantPriv}
+		commitment: commitment, rec: rec, reader: reader, tenant: tenantPriv, provKeys: provKeys, accounts: accounts}
 	for i := range resolved.Replicas {
 		r := &resolved.Replicas[i]
 		n := byProvider[r.Provider]

@@ -190,3 +190,20 @@ func TestRepairAnswerStopsWhenTheCertificateEnds(t *testing.T) {
 		t.Fatal("an expired certificate still answered")
 	}
 }
+
+// QG91: a stranger's requests are refused on membership before they spend the caller limit, so
+// they cannot block a real replica.
+func TestStrangersCannotUseUpTheRepairLimit(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	_, outsider, _ := ed25519.GenerateKey(rand.Reader)
+	var challenge [32]byte
+	for i := 0; i < repairPerCallerPerMinute+50; i++ {
+		var resp queuev1.RepairAnswerResponse
+		err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, outsider, 8)
+		wantCode(t, err, codes.PermissionDenied, "stranger")
+	}
+	var resp queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, f.caller, 7); err != nil || !resp.Found {
+		t.Fatalf("a real replica was blocked after strangers: found=%v err=%v", resp.Found, err)
+	}
+}
