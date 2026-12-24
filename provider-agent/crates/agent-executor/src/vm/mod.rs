@@ -563,6 +563,8 @@ impl VmExecutor {
                     }
                 };
                 record.vm_handle = Some(handle.clone());
+                // VH26: a new VM has no limit yet, whatever the dropped one had.
+                record.rate_limited = false;
                 record.phase = WorkloadPhase::Starting;
                 if let Err(error) = self.state.store_workload(&record) {
                     if let Err(cleanup_error) =
@@ -588,7 +590,11 @@ impl VmExecutor {
             // record, so a later stop or retire removes it if we cannot.
             match self.remove_recorded(&record.workload_id, &handle).await {
                 // VH20: a removed VM leaves no handle, so a retried deploy creates a new one.
-                Ok(()) | Err(ExecutorError::NotFound(_)) => record.vm_handle = None,
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {
+                    record.vm_handle = None;
+                    // VH26: with no handle there is no limit on a VM; the next one is set again.
+                    record.rate_limited = false;
+                }
                 Err(cleanup) => {
                     warn!(%handle, %cleanup, "could not remove a VM whose start failed; the record keeps its handle");
                 }
@@ -709,6 +715,8 @@ impl VmExecutor {
         if !self.handle_is_ours(&record.workload_id, &handle)? {
             warn!(workload_id = %record.workload_id, %handle, "the recorded VM key holds another workload's name; the handle is dropped");
             record.vm_handle = None;
+            // VH26: the limit went with the dropped handle, so the next VM's is set again.
+            record.rate_limited = false;
             self.state.store_workload(&*record)?;
         }
         Ok(())
@@ -775,6 +783,7 @@ impl VmExecutor {
             None => self.remove_unrecorded(workload_id).await?,
         }
         record.vm_handle = None;
+        record.rate_limited = false;
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
         Ok(true)
@@ -823,6 +832,7 @@ impl VmExecutor {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
         self.disown_stale_handle(&mut record)?;
+        record.rate_limited = false;
         if let Some(handle) = record.vm_handle.take() {
             match self.remove_recorded(workload_id, &handle).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
@@ -2019,6 +2029,55 @@ mod tests {
             .expect("status");
         assert_eq!(status.state, State::Deploying as i32);
         assert_eq!(status.details, "no VM yet");
+    }
+
+    // VH26: after a handle is dropped, the next deploy's VM gets its own bandwidth limit. Without the
+    // fix, rate_limited stays true from the dropped VM, so the new VM is never limited.
+    #[tokio::test]
+    async fn a_redeploy_after_a_dropped_handle_applies_the_limit_to_the_new_vm() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            4,
+            cache.path().to_path_buf(),
+        );
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        request.egress_mbps = 5;
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        assert!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .rate_limited
+        );
+
+        // The record's key now holds another workload's name, and the workload failed.
+        let stale_key = handle_for_workload(&Uuid::new_v4().to_string());
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &stale_key),
+            "openinfra-someone-else",
+        )
+        .expect("name record");
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.vm_handle = Some(stale_key);
+        record.phase = WorkloadPhase::Failed;
+        vm_executor.state.store_workload(&record).expect("store");
+        engine.rate_limit_calls.lock().expect("rate").clear();
+
+        let new_handle = vm_executor.deploy(request.clone()).await.expect("redeploy");
+        let calls = engine.rate_limit_calls.lock().expect("rate").clone();
+        assert_eq!(calls, vec![(new_handle, 5)]);
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
