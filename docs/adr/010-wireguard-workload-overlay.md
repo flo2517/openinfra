@@ -23,7 +23,9 @@ explicit namespace helper commands and keeps a generated key in a mode-0600
 temporary file only for the configure operation.
 
 The orchestrator calls Attach only after finalized on-chain lease confirmation
-and Agent Docker RUNNING confirmation. If attachment fails, the peer is removed
+and Agent Docker RUNNING confirmation. Each call attaches the container as it is
+now: a peer the workload already has is removed first, because a container that
+started again has a new network namespace. If attachment fails, the peer is removed
 and the attachment is retried on the same container; the workload is reported as
 failed after the last attempt. A full stop is never sent for it, because the
 Agent then deletes the workload's volumes. After the last attempt the container
