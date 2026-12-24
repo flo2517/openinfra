@@ -1857,6 +1857,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                     .chain
                                     .allow_non_public_locators_dev,
                                 resolver: None,
+                                operator_ca: config.chain.mailbox_ca_bundles()?,
                             },
                         )
                         .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
@@ -4109,7 +4110,18 @@ fn spawn_secret_sync(
     let mut versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
         .map_err(|_| anyhow::anyhow!("secret-sync: the version store could not be opened"))?;
     let secrets_dir = config.executor.secrets_dir.clone();
-    let mailboxes = config.chain.mailboxes.clone();
+    // This pass dials plain http only: an https mailbox is left to the others.
+    let (mailboxes, https): (Vec<String>, Vec<String>) =
+        config.chain.mailboxes.iter().cloned().partition(|url| {
+            !url.get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        });
+    if !https.is_empty() {
+        warn!(
+            skipped = https.len(),
+            "secret-sync: https operator mailboxes are not dialled by this pass"
+        );
+    }
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
