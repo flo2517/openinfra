@@ -514,6 +514,18 @@ some layers finished does not keep them. The next try downloads and extracts tho
 given back in full at each cut. The measurement test measure_a_cut_pull_does_not_keep_its_finished_layers asserts
 this fact, and turns red if Docker starts to keep finished layers.
 
-A very large image on a slow line may not finish while others wait: a pull is cut at 10 minutes when someone
-waits, and it starts again from zero, so an image that needs more than that on a busy provider can fail, and the
-Control Plane's limits decide what the customer sees.
+The rule for a pull that someone waits for:
+
+- At 10 minutes, the pull is cut busy, as before, unless it may take the ten more minutes. It may when no other
+  pull holds them (one per Agent), when no other running pull was first cut earlier, and when its account did not
+  have the last ten more minutes while another account is pulling. A gRPC pull with no tenant counts as its own
+  account. The first cut of a deployment is kept until it has had the ten more minutes, finishes or stops, at most
+  90 minutes after its last ask.
+- A pull that still runs at 20 minutes while someone waits ends at once, counted as given up, with the text "did not
+  finish within 20 minutes while others waited; this provider is too busy or too slow for this image now; try
+  another provider; the place is given up". It does not wait for the cut gap.
+- A pull that nobody waits for is not ended. A waiter that comes after 20 minutes gets a busy answer, not a count, unless its pull is the one that had the ten more minutes: that pull's end at 20 minutes is counted.
+
+The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
+
+The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
