@@ -523,11 +523,11 @@ jobs:
           set -euo pipefail
           store="$RUNNER_TEMP/shared-images"
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name shared-images --dir "$store"
-          nohup python3 tests/e2e/tools/image_store.py serve "$store" 5001 > "$RUNNER_TEMP/image-store.log" 2>&1 &
-          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:5001/v2/ >/dev/null
+          nohup python3 tests/e2e/tools/image_store.py serve "$store" 29501 > "$RUNNER_TEMP/image-store.log" 2>&1 &
+          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:29501/v2/ >/dev/null
           config=/etc/docker/daemon.json
           [[ -s "$config" ]] || echo '{}' | sudo tee "$config" >/dev/null
-          jq '."registry-mirrors" = ["http://127.0.0.1:5001"]' "$config" > "$RUNNER_TEMP/daemon.json"
+          jq '."registry-mirrors" = ["http://127.0.0.1:29501"]' "$config" > "$RUNNER_TEMP/daemon.json"
           sudo cp "$RUNNER_TEMP/daemon.json" "$config"
           # Not a reload: Docker 28 then loses the address of `host-gateway`, which Compose needs.
           sudo systemctl restart docker

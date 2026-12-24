@@ -128,7 +128,7 @@ def main():
         fetch(pathlib.Path(sys.argv[2]), sys.argv[3:])
     elif len(sys.argv) in (3, 4, 5) and sys.argv[1] == "serve":
         Mirror.store = pathlib.Path(sys.argv[2])
-        port = int(sys.argv[3]) if len(sys.argv) > 3 else 5001
+        port = int(sys.argv[3]) if len(sys.argv) > 3 else 29501
         address = sys.argv[4] if len(sys.argv) > 4 else "127.0.0.1"
         http.server.ThreadingHTTPServer((address, port), Mirror).serve_forever()
     else:

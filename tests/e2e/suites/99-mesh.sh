@@ -214,14 +214,14 @@ register_cleanup "docker network rm $link_net >/dev/null 2>&1 || true"
 # Without it, a machine asks Docker Hub.
 bridge_address="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
 [[ -n "$bridge_address" ]] || fail "the default bridge has no gateway address"
-image_mirror="$bridge_address:5002"
+image_mirror="$bridge_address:29502"
 image_store="$test_dir/images"
 # What the workflow already brought to this runner is not fetched again.
 [[ ! -d "${RUNNER_TEMP:-/nonexistent}/shared-images" ]] || cp -r "$RUNNER_TEMP/shared-images" "$image_store"
 python3 "$repo_root/tests/e2e/tools/image_store.py" fetch "$image_store" "$image" "$probe_image" \
   || log "the machines' images could not be fetched ahead: each machine asks Docker Hub"
 mkdir -p "$image_store"
-python3 "$repo_root/tests/e2e/tools/image_store.py" serve "$image_store" 5002 "$bridge_address" \
+python3 "$repo_root/tests/e2e/tools/image_store.py" serve "$image_store" 29502 "$bridge_address" \
   >"$test_dir/image-mirror.log" 2>&1 &
 register_cleanup "kill $! >/dev/null 2>&1 || true"
 wait_until 15 1 "the machines' image mirror" curl -fsS -o /dev/null "http://$image_mirror/v2/" \
