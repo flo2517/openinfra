@@ -18,6 +18,8 @@ use agent_storage::reader::{
 
 /// The storage source for one Agent. Built once at start-up when the storage switch is on.
 pub struct StorageLayerFactory {
+    /// `chain.allow_non_public_locators_dev`: lets a dev or E2E stack name a loopback storage node.
+    allow_non_public: bool,
     /// `None` when this Agent has no delivery component (no encryption key): every deployment
     /// is then refused, with that reason.
     delivery: Option<Arc<SpecDelivery>>,
@@ -35,8 +37,10 @@ impl StorageLayerFactory {
         provider: Option<[u8; 32]>,
         seed: [u8; 32],
         runtime: tokio::runtime::Handle,
+        allow_non_public: bool,
     ) -> Self {
         Self {
+            allow_non_public,
             delivery,
             verifier,
             provider,
@@ -90,10 +94,21 @@ impl StorageLayerFactory {
             ));
         }
         let grant = decode_read_grant(&part.grant).map_err(SourceError::Refuse)?;
-        let mut nodes = Vec::with_capacity(part.nodes.len());
+        // IL20: one node that cannot be used is left out and logged; the others hold the same
+        // image. Only when none is left does the part wait (see `keep_usable`).
+        let mut collected: Vec<(String, Result<NodeTarget, String>)> =
+            Vec::with_capacity(part.nodes.len());
         for node in &part.nodes {
-            let address = agent_chain::storage_node_key::check_node_address(&node.address)
-                .map_err(SourceError::Refuse)?;
+            let address = match agent_chain::storage_node_key::check_node_address_with(
+                &node.address,
+                self.allow_non_public,
+            ) {
+                Ok(address) => address,
+                Err(reason) => {
+                    collected.push((node.address.clone(), Err(reason)));
+                    continue;
+                }
+            };
             let public_key = match agent_chain::storage_node_key::storage_node_key(
                 verifier.as_ref(),
                 &node.account,
@@ -105,16 +120,22 @@ impl StorageLayerFactory {
                     return Err(retry("the storage node's key could not be read yet"))
                 }
                 Err(_) => {
-                    return Err(refuse(
-                        "a storage node in the part is not in the finalized registry",
-                    ))
+                    collected.push((
+                        node.address.clone(),
+                        Err("it is not in the finalized registry".to_string()),
+                    ));
+                    continue;
                 }
             };
-            nodes.push(NodeTarget {
-                address: address.to_string(),
-                public_key,
-            });
+            collected.push((
+                node.address.clone(),
+                Ok(NodeTarget {
+                    address: address.to_string(),
+                    public_key,
+                }),
+            ));
         }
+        let nodes = keep_usable(lease, collected)?;
         let locators = part
             .layers
             .iter()
@@ -195,6 +216,29 @@ pub struct OrdinaryImagePrepare {
     blob_dir: std::path::PathBuf,
     /// Failed pulls per lease (IL12): the same limit the functions use.
     failed_pulls: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
+    /// Fetches refused for a storage node address that is not public, per lease. Bounded: an
+    /// address can change with a new signed record, so it is tried again, then refused for good.
+    address_refusals: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
+}
+
+/// Tries for a storage node address that is not public before the deployment is refused.
+pub const MAX_ADDRESS_TRIES: u32 = 5;
+
+/// The outcome of a fetch that was refused for a non-public storage node address: `tries` counts
+/// the refusals of this lease so far, this one included. Below the bound it is a retry; at the
+/// bound it is a final refusal that names the address.
+pub fn address_refusal_outcome(
+    tries: u32,
+    reason: String,
+) -> agent_core::function_tie::FunctionFetchError {
+    use agent_core::function_tie::FunctionFetchError as E;
+    if tries >= MAX_ADDRESS_TRIES {
+        E::Refused(format!(
+            "a storage node address stayed non-public after {tries} tries: {reason}"
+        ))
+    } else {
+        E::NotYet(reason)
+    }
 }
 
 impl OrdinaryImagePrepare {
@@ -212,6 +256,7 @@ impl OrdinaryImagePrepare {
             mirror,
             blob_dir,
             failed_pulls: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            address_refusals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -264,10 +309,12 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                 let pull = Arc::clone(&self.pull);
                 let records = Arc::clone(&self.records);
                 let failed_pulls = Arc::clone(&self.failed_pulls);
+                let address_refusals = Arc::clone(&self.address_refusals);
                 let digest = manifest_digest.to_string();
                 let blob_dir = self.blob_dir.clone();
                 let mirror = self.mirror.clone();
                 tokio::spawn(async move {
+                    tracing::info!(lease_id, digest = %digest, "image layers: fetch started");
                     let fetched = {
                         let flag = Arc::clone(&flag);
                         let digest = digest.clone();
@@ -276,6 +323,12 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                         })
                         .await
                     };
+                    let fetch_outcome = match &fetched {
+                        Ok(Ok(())) => "ok".to_string(),
+                        Ok(Err(error)) => format!("{error:?}"),
+                        Err(error) => format!("join: {error}"),
+                    };
+                    tracing::info!(lease_id, outcome = %fetch_outcome, "image layers: fetch returned");
                     let result = match fetched {
                         Ok(Ok(())) => match pull.pull_reference(tenant, lease_id, &digest).await {
                             Ok(reference) => {
@@ -283,15 +336,20 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                                 Ok(reference)
                             }
                             // The daemon holds another image under this name: final.
-                            Err(agent_api::functionsweep::PullError::Mismatch(reason)) => Err(
-                                agent_core::function_tie::FunctionFetchError::Refused(reason),
-                            ),
+                            Err(agent_api::functionsweep::PullError::Mismatch(reason)) => {
+                                tracing::info!(lease_id, %reason, "image layers: the pull through the mirror failed");
+                                Err(agent_core::function_tie::FunctionFetchError::Refused(
+                                    reason,
+                                ))
+                            }
                             // The daemon or the mirror could not be reached: a try later, not counted.
                             Err(agent_api::functionsweep::PullError::Unavailable(reason)) => {
+                                tracing::info!(lease_id, %reason, "image layers: the pull through the mirror failed");
                                 Err(agent_core::function_tie::FunctionFetchError::NotYet(reason))
                             }
                             // The pull failed or timed out: counted, as the functions count theirs.
                             Err(agent_api::functionsweep::PullError::Failed(reason)) => {
+                                tracing::info!(lease_id, %reason, "image layers: the pull through the mirror failed");
                                 let tries = failed_pulls
                                     .lock()
                                     .map(|mut m| {
@@ -313,22 +371,44 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                                 }
                             }
                         },
+                        Ok(Err(agent_core::function_tie::FunctionFetchError::Refused(reason)))
+                            if reason.starts_with("the node address is not public") =>
+                        {
+                            let tries = address_refusals
+                                .lock()
+                                .map(|mut m| {
+                                    let entry = m.entry(lease_id).or_insert(0);
+                                    *entry += 1;
+                                    *entry
+                                })
+                                .unwrap_or(1);
+                            Err(address_refusal_outcome(tries, reason))
+                        }
                         Ok(Err(error)) => Err(error),
                         Err(_) => Err(agent_core::function_tie::FunctionFetchError::NotYet(
                             "the image layers fetch stopped".to_string(),
                         )),
                     };
-                    let refused = matches!(
-                        result,
-                        Err(agent_core::function_tie::FunctionFetchError::Refused(_))
+                    tracing::info!(
+                        lease_id,
+                        ok = result.is_ok(),
+                        "image layers: fetch and pull settled"
                     );
+                    let refused = match &result {
+                        Err(agent_core::function_tie::FunctionFetchError::Refused(reason)) => {
+                            Some(reason.clone())
+                        }
+                        _ => None,
+                    };
                     if let Ok(mut guard) = records.write() {
                         guard.fetches().finish(key, &flag, result);
                     }
-                    if refused {
-                        // A refused fetch leaves nothing behind to keep (IL7).
+                    if let Some(reason) = refused {
+                        // IL11: the refusal is kept, so a later head is refused without a download.
+                        // Ending the lease alone would erase it, and the same image would download
+                        // again at each head.
                         if let Ok(mut guard) = records.write() {
-                            let ended = guard.end_lease_number(lease_id, &mirror);
+                            let ended = guard.refuse_for_good(key, reason, &mirror);
                             let in_use = guard.digests_in_use();
                             drop(guard);
                             agent_core::layer_fetch::remove_unused_blobs(
@@ -490,7 +570,13 @@ pub fn unused_blob_files(
     for image in image_refs.iter().filter(|image| image.starts_with(&prefix)) {
         let (_, manifest) = image.rsplit_once('@')?;
         let hex = manifest.strip_prefix("sha256:")?;
-        let bytes = std::fs::read(dir.join(hex)).ok()?;
+        // A record whose manifest is gone was already given back at its end: it needs nothing.
+        // Any other read error means what it names is unknown, so nothing is removed.
+        let bytes = match std::fs::read(dir.join(hex)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
         in_use.insert(manifest.to_string());
         in_use.extend(digests_named_in(&bytes));
     }
@@ -524,6 +610,15 @@ pub fn sweep_unused_at_start(
     state: &agent_core::local_state::LocalState,
     mirror: &str,
 ) -> usize {
+    // Partial files left by a crash are never completed: remove them before any fetch, so they
+    // stop counting in the stored bytes.
+    let partials = remove_partial_files(dir);
+    if partials > 0 {
+        tracing::info!(
+            partials,
+            "image layers: partial layer files removed at start"
+        );
+    }
     let Ok(records) = state.workloads() else {
         tracing::warn!(
             "image layers: the start sweep is skipped, the workload records are unreadable"
@@ -547,9 +642,51 @@ pub fn sweep_unused_at_start(
     removed
 }
 
+/// Removes every `.<hex>.<n>.partial` file in the layer directory. Returns how many went.
+pub fn remove_partial_files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_partial = name.starts_with('.') && name.ends_with(".partial");
+        if is_partial
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod start_sweep_tests {
     use super::*;
+
+    #[test]
+    fn a_record_whose_manifest_is_gone_needs_nothing_and_does_not_stop_the_sweep() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unused = hex('c');
+        std::fs::write(dir.path().join(&unused), b"unused").unwrap();
+        // The record's manifest was given back at its end: it is missing, not unreadable.
+        let images = vec![format!("127.0.0.1:5055/app@sha256:{}", hex('a'))];
+        let files = unused_blob_files(dir.path(), &images, "127.0.0.1:5055", 10)
+            .expect("a missing manifest is not an error");
+        assert_eq!(files, vec![dir.path().join(&unused)]);
+    }
+
+    #[test]
+    fn partial_files_are_removed_and_blobs_are_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let partial = format!(".{}.{:016x}.partial", hex('d'), 7u64);
+        std::fs::write(dir.path().join(&partial), b"half").unwrap();
+        std::fs::write(dir.path().join(hex('e')), b"whole").unwrap();
+        assert_eq!(remove_partial_files(dir.path()), 1);
+        assert!(!dir.path().join(&partial).exists());
+        assert!(dir.path().join(hex('e')).exists());
+    }
 
     fn hex(byte: char) -> String {
         std::iter::repeat_n(byte, 64).collect()
@@ -579,6 +716,8 @@ mod start_sweep_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let unused = hex('c');
         std::fs::write(dir.path().join(&unused), b"unused").unwrap();
+        // A manifest path that is a directory is a read error, not a missing manifest.
+        std::fs::create_dir(dir.path().join(hex('a'))).unwrap();
         let images = vec![format!("127.0.0.1:5055/app@sha256:{}", hex('a'))];
         assert!(unused_blob_files(dir.path(), &images, "127.0.0.1:5055", 10).is_none());
     }
@@ -591,5 +730,163 @@ mod start_sweep_tests {
         }
         let files = unused_blob_files(dir.path(), &[], "127.0.0.1:5055", 2).expect("readable");
         assert_eq!(files.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod address_refusal_tests {
+    use super::*;
+    use agent_core::function_tie::FunctionFetchError as E;
+
+    #[test]
+    fn a_non_public_storage_address_is_tried_again_then_refused_for_good() {
+        for tries in 1..MAX_ADDRESS_TRIES {
+            assert!(matches!(
+                address_refusal_outcome(tries, "the node address is not public: loopback".into()),
+                E::NotYet(_)
+            ));
+        }
+        match address_refusal_outcome(
+            MAX_ADDRESS_TRIES,
+            "the node address is not public: loopback".into(),
+        ) {
+            E::Refused(reason) => assert!(reason.contains("stayed non-public after 5 tries")),
+            other => panic!("expected a final refusal, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod prepare_download_tests {
+    use super::*;
+    use agent_api::specdelivery::ImageLayersPrepare;
+    use agent_core::function_tie::{FunctionFetchError, FunctionImageFetch};
+    use agent_core::lease_layers::LeaseLayers;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts every download and refuses it with a reason that cannot change.
+    struct RefusingFetch {
+        downloads: AtomicUsize,
+    }
+
+    impl FunctionImageFetch for RefusingFetch {
+        fn fetch_for_function(
+            &self,
+            _tenant: TenantAccount,
+            _lease: u64,
+            _manifest_digest: &str,
+        ) -> Result<(), FunctionFetchError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            Err(FunctionFetchError::Refused(
+                "the manifest did not hash to its digest".to_string(),
+            ))
+        }
+    }
+
+    /// Asks `prepare` until the fetch has settled, and returns the answer it settles on.
+    async fn settle(
+        prepare: &OrdinaryImagePrepare,
+        tenant: TenantAccount,
+        lease: u64,
+        digest: &str,
+    ) -> String {
+        for _ in 0..500 {
+            match prepare.prepare(tenant, lease, digest).await {
+                Err(answer) if answer.contains("tried again") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Err(answer) => return answer,
+                Ok(reference) => panic!("a refused image was accepted: {reference}"),
+            }
+        }
+        let last = prepare.prepare(tenant, lease, digest).await;
+        panic!("the fetch never settled; the last answer was {last:?}")
+    }
+
+    #[tokio::test]
+    async fn a_refused_deploy_is_not_downloaded_again_at_a_later_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fetch = Arc::new(RefusingFetch {
+            downloads: AtomicUsize::new(0),
+        });
+        let docker = bollard::Docker::connect_with_local_defaults().expect("docker client");
+        let records = Arc::new(std::sync::RwLock::new(LeaseLayers::new()));
+        let pull = agent_executor::function_target::DockerFunctionPull::new(
+            docker,
+            Arc::clone(&records),
+            "127.0.0.1:5055".to_string(),
+        );
+        let prepare = OrdinaryImagePrepare::new(
+            fetch.clone(),
+            pull,
+            records,
+            "127.0.0.1:5055".to_string(),
+            dir.path().to_path_buf(),
+        );
+        let tenant = TenantAccount::from_committed_lease([1; 32]);
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let first = settle(&prepare, tenant, 9, &digest).await;
+        assert!(first.contains("refused"), "{first}");
+        prepare.deploy_refused(tenant, 9, Some(first.clone())).await;
+        let later = prepare.prepare(tenant, 9, &digest).await;
+        assert!(
+            matches!(&later, Err(answer) if answer.contains("refused")),
+            "a later head must see the refusal, got {later:?}"
+        );
+        assert_eq!(
+            fetch.downloads.load(Ordering::SeqCst),
+            1,
+            "the same refused image was downloaded again"
+        );
+    }
+}
+
+/// IL20: the nodes of a part that can be used now. A node that cannot be used is left out and
+/// logged; when none is left the part waits, since a node may come back. Never final here.
+pub fn keep_usable<T>(
+    lease: u64,
+    nodes: Vec<(String, Result<T, String>)>,
+) -> Result<Vec<T>, SourceError> {
+    let mut kept = Vec::with_capacity(nodes.len());
+    for (address, outcome) in nodes {
+        match outcome {
+            Ok(target) => kept.push(target),
+            Err(reason) => {
+                tracing::warn!(lease, node = %address, %reason, "image layers: a storage node of the part is left out");
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Err(SourceError::Retry(
+            "no storage node of the part can be used yet; the part waits".to_string(),
+        ));
+    }
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod usable_node_tests {
+    use super::*;
+
+    #[test]
+    fn a_part_with_one_node_gone_is_served_by_the_others() {
+        let kept = keep_usable(
+            7,
+            vec![
+                ("10.0.0.1:9000".to_string(), Err("removed".to_string())),
+                ("203.0.113.5:9000".to_string(), Ok(5u8)),
+            ],
+        )
+        .expect("one usable node serves");
+        assert_eq!(kept, vec![5]);
+    }
+
+    #[test]
+    fn a_function_whose_only_node_is_gone_waits() {
+        let result = keep_usable::<u8>(
+            7,
+            vec![("10.0.0.1:9000".to_string(), Err("removed".to_string()))],
+        );
+        assert!(matches!(result, Err(SourceError::Retry(_))), "{result:?}");
     }
 }

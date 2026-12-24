@@ -63,11 +63,29 @@ pub async fn storage_node_key(
 /// now: resolving them is the same question as the mailbox locators, and it is settled there
 /// first (every answer must be public, and the dial goes to the checked address).
 pub fn check_node_address(address: &str) -> Result<SocketAddr, String> {
+    check_node_address_with(address, false)
+}
+
+/// [`check_node_address`], with the dev switch `allow_non_public_locators_dev` (the same one the
+/// delivery locators use). Off, the check is the same. On, a non-public address is accepted with
+/// a warning, and only for a dev or E2E stack.
+pub fn check_node_address_with(
+    address: &str,
+    allow_non_public: bool,
+) -> Result<SocketAddr, String> {
     let socket: SocketAddr = address
         .parse()
         .map_err(|_| "the node address is not an IP and port".to_string())?;
     let ip: IpAddr = socket.ip();
     match non_public_address_reason(ip) {
+        Some(reason) if allow_non_public => {
+            tracing::warn!(
+                %address,
+                %reason,
+                "allow_non_public_locators_dev is set: dialling a NON-PUBLIC storage node address -- dev/E2E opt-in only, never in production"
+            );
+            Ok(socket)
+        }
         Some(reason) => Err(format!("the node address is not public: {reason}")),
         None => Ok(socket),
     }
@@ -106,5 +124,28 @@ mod tests {
         assert!(check_node_address("10.0.0.5:7000").is_err());
         assert!(check_node_address("169.254.169.254:80").is_err());
         assert!(check_node_address("node.example:7000").is_err());
+    }
+}
+
+#[cfg(test)]
+mod dev_switch_tests {
+    use super::*;
+
+    #[test]
+    fn a_loopback_node_address_is_refused_unless_the_dev_switch_is_on() {
+        assert!(check_node_address_with("127.0.0.1:28101", false)
+            .unwrap_err()
+            .contains("not public"));
+        assert_eq!(
+            check_node_address_with("127.0.0.1:28101", true).unwrap(),
+            "127.0.0.1:28101".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_public_node_address_passes_with_the_switch_off_or_on() {
+        let public = "8.8.8.8:443";
+        assert!(check_node_address_with(public, false).is_ok());
+        assert!(check_node_address_with(public, true).is_ok());
     }
 }

@@ -1181,6 +1181,7 @@ fn image_layer_factory(
     verifier: Option<Arc<dyn agent_chain::ChainVerifier>>,
     provider: Option<[u8; 32]>,
     seed: [u8; 32],
+    allow_non_public: bool,
 ) -> Option<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>> {
     if storage_source_on() {
         return Some(Arc::new(image_layers_source::StorageLayerFactory::new(
@@ -1189,6 +1190,7 @@ fn image_layer_factory(
             provider,
             seed,
             tokio::runtime::Handle::current(),
+            allow_non_public,
         )));
     }
     let dir = dev_dir_source()?;
@@ -1274,6 +1276,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     } else {
         load_trusted_config()?
     };
+    let allow_non_public_dev = config.chain.allow_non_public_locators_dev;
     warn_if_unpaid(config.chain.chain_mode, "start");
     // ADR-079: refused before anything starts.
     disk_waiver::check_vm_backend(
@@ -2204,6 +2207,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 layer_verifier.clone(),
                 chain_account,
                 layer_seed,
+                allow_non_public_dev,
             ) {
                 let _ = layer_source_slot.set(factory);
             }
@@ -2615,6 +2619,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             layer_verifier.clone(),
                             chain_account,
                             layer_seed,
+                            allow_non_public_dev,
                         )
                         .and_then(|factory| function_image_fetch(records, factory))
                     })
