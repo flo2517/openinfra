@@ -112,7 +112,7 @@ for _ in $(seq 1 60); do
 done
 fast_waited=$(( $(date +%s) - fast_started ))
 [[ "$fast_state" == "RUNNING" ]] || fail "the third tenant did not reach RUNNING within 120 s while two hung pulls held the provider's slots (state: ${fast_state:-none})"
-log "PQ13 proof: the third tenant reached RUNNING ${fast_waited} s after its submit, while two hung pulls held both slots first"
+log "PQ13 proof: the third tenant reached RUNNING ${fast_waited} s after its submit, within the 120 s bound"
 
 # The hung pulls now end on their own. Each must fail with the first-event error, about 30 s after
 # its first attempt, and not by a cancel from this suite (the cleanup runs after these checks).
