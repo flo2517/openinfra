@@ -110,6 +110,10 @@ func run() error {
 	}
 	chainCtx, chainCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer chainCancel()
+	genesisHash, err := chainClient.GenesisHash(chainCtx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis hash: %w", err)
+	}
 	chainHealth, err := chainClient.Health(chainCtx)
 	if err != nil {
 		return fmt.Errorf("connect Substrate: %w", err)
@@ -371,8 +375,8 @@ func run() error {
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
-		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", 52000)
-		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", 52179)
+		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", wireguard.DefaultFirstPort)
+		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", wireguard.DefaultLastPort)
 		overlay, overlayErr := wireguard.NewManager(wireguard.NewCommandBackend(interfaceName), firstPort, lastPort)
 		if overlayErr != nil {
 			return fmt.Errorf("configure WireGuard overlay: %w", overlayErr)
@@ -422,7 +426,9 @@ func run() error {
 				}
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
-			go metering.NewCollector(meteringRepository, fetchUsage, metering.NewService(meteringRepository), collectorInterval).Run(ctx)
+			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
 			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
 		}
 	}

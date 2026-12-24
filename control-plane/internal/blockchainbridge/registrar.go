@@ -516,7 +516,8 @@ const (
 	// pallet-epoch (ADR-076) and pallet-gateway (ADR-069), of which the bridge signs no call.
 	// spec_version 38 -> 39, transaction_version 25 -> 26: clear_round (ADR-047 Amendment 4) and the
 	// gateway's update (ADR-069 Amendment 4). The bridge signs neither.
-	supportedSpecVersion        = 39
+	// 39 -> 40: the signed bytes of a metering statement (ADR-029 Amendment 3), which the bridge never signs.
+	supportedSpecVersion        = 40
 	supportedTransactionVersion = 26
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

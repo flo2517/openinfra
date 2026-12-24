@@ -249,4 +249,66 @@ wait_until 180 5 "step 5: the stopped lease's function is gone" owner_call_not_f
   || fail "step 5: the owner's call on stopped lease $lease did not end in NotFound: $(cat "$test_dir/invoke.err" 2>/dev/null)"
 log "step 5 ok: after stop, the owner's call on lease $lease ends in NotFound: no such function on this Agent"
 
+# --- FN13: layers a real builder writes pass the unpacked-size check ----------
+# Builds one tiny image with docker buildx and one with buildah, when they are installed, and runs
+# every layer of each through the Agent's count (agent-core's layer_fetch::layer_deploy_tests::layer_file_is_counted).
+# A builder that is not installed is logged as NOT VERIFIED and does not count as passed. A layer the
+# count refuses fails the suite.
+fn13_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$fn13_dir\""
+mkdir -p "$fn13_dir/ctx"
+printf 'hi\n' >"$fn13_dir/ctx/a.txt"
+printf 'FROM scratch\nCOPY a.txt /a.txt\n' >"$fn13_dir/ctx/Dockerfile"
+fn13_verified=""
+
+# check_builder_layers <label> <oci-archive>: writes each layer of the archive and runs the count on it.
+check_builder_layers() {
+  local label="$1" archive="$2" count
+  count="$(python3 - "$archive" "$fn13_dir/$label" <<'PY'
+import json, sys, tarfile
+archive, prefix = sys.argv[1], sys.argv[2]
+tar = tarfile.open(archive)
+def blob(digest):
+    return tar.extractfile("blobs/" + digest.replace(":", "/")).read()
+index = json.loads(tar.extractfile("index.json").read())
+manifest = json.loads(blob(index["manifests"][0]["digest"]))
+layers = manifest["layers"]
+if not layers:
+    sys.exit("the image has no layers")
+for number, layer in enumerate(layers):
+    with open(f"{prefix}-{number}.layer", "wb") as out:
+        out.write(blob(layer["digest"]))
+print(len(layers))
+PY
+)" || fail "FN13: could not read the layers of the $label image"
+  local number
+  for number in $(seq 0 $((count - 1))); do
+    FN13_LAYER_FILE="$fn13_dir/$label-$number.layer" \
+      cargo test --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-core \
+        layer_fetch::layer_deploy_tests::layer_file_is_counted -- --ignored --exact --nocapture \
+        >"$fn13_dir/$label-$number.log" 2>&1 \
+      || fail "FN13: layer $number of the $label image is refused by the unpacked-size check (see $fn13_dir/$label-$number.log)"
+  done
+  fn13_verified="$fn13_verified $label"
+  log "FN13: the $count layer(s) of the $label image pass the unpacked-size check"
+}
+
+if command -v docker >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; then
+  docker buildx build --output "type=oci,dest=$fn13_dir/docker.tar" "$fn13_dir/ctx" >"$fn13_dir/buildx.log" 2>&1 \
+    || fail "FN13: docker buildx could not build the test image (see $fn13_dir/buildx.log)"
+  check_builder_layers docker "$fn13_dir/docker.tar"
+else
+  log "FN13: NOT VERIFIED: docker buildx is not installed, so its layers were not checked"
+fi
+if command -v buildah >/dev/null 2>&1; then
+  buildah build --format oci -t oi-fn13-layer-check "$fn13_dir/ctx" >"$fn13_dir/buildah.log" 2>&1 \
+    || fail "FN13: buildah could not build the test image (see $fn13_dir/buildah.log)"
+  buildah push --format oci oi-fn13-layer-check "oci-archive:$fn13_dir/buildah.tar" >>"$fn13_dir/buildah.log" 2>&1 \
+    || fail "FN13: buildah could not export the test image (see $fn13_dir/buildah.log)"
+  check_builder_layers buildah "$fn13_dir/buildah.tar"
+else
+  log "FN13: NOT VERIFIED: buildah is not installed, so its layers were not checked"
+fi
+log "FN13: builder layers verified:${fn13_verified:- none}"
+
 log "98-serverless-functions: all five steps passed"

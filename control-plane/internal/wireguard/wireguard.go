@@ -226,6 +226,14 @@ func (m *Manager) reservePortLocked() (int, error) {
 	return 0, ErrPortExhausted
 }
 
+// The overlay's default ports. They are outside the Agent mesh's default range
+// (ADR-065), so both can run on one host during the release that keeps the
+// overlay.
+const (
+	DefaultFirstPort = 52000
+	DefaultLastPort  = 52179
+)
+
 func overlayAddress(port int) string {
 	return fmt.Sprintf("10.254.%d.%d/32", (port/250)%250, port%250+1)
 }

@@ -277,7 +277,7 @@ pub type LeaseId = u64;
 /// shipped contract (ADR-029 Sec6) this pallet aligns to (#234, option
 /// A). Pinned cross-language by agent-api's and
 /// `control-plane/internal/metering/signing_test.go`'s shared fixture.
-pub const METERING_SIGNING_DOMAIN: &[u8] = b"openinfra-metering-v2\0";
+pub const METERING_SIGNING_DOMAIN: &[u8] = b"openinfra-metering-v3\0";
 
 /// Appends `value`'s canonical decimal ASCII encoding (no leading
 /// zeros, no sign; `0` encodes as `b"0"`) to `payload`, behind its
@@ -2485,6 +2485,7 @@ pub mod pallet {
         ///
         /// ```text
         /// METERING_SIGNING_DOMAIN
+        ///   ++ genesis_hash                        (32 bytes)
         ///   ++ be_u32(len(workload_id)) ++ workload_id
         ///   ++ be_u32(len(lease_id)) ++ lease_id   (canonical decimal ASCII)
         ///   ++ be_u64(sequence)
@@ -2499,6 +2500,9 @@ pub mod pallet {
         ///   ++ be_u64(gpu_seconds)
         ///   ++ u8(final_statement)                 (0 or 1)
         /// ```
+        ///
+        /// `genesis_hash` is this chain's: a statement holds on one chain
+        /// only (ADR-029 Amendment 3).
         ///
         /// Byte-for-byte identical to what the Provider Agent signs
         /// (`provider-agent/crates/agent-api/src/lib.rs`,
@@ -2519,8 +2523,10 @@ pub mod pallet {
         /// verify -- one source of truth for the on-chain side, not two
         /// encodings that could silently drift apart.
         pub fn metering_signing_payload(evidence: &MeteringSummary) -> alloc::vec::Vec<u8> {
+            let genesis_hash = frame_system::Pallet::<T>::block_hash(BlockNumberFor::<T>::zero());
             let mut payload = alloc::vec::Vec::with_capacity(
                 METERING_SIGNING_DOMAIN.len()
+                    + genesis_hash.as_ref().len()
                     + 4
                     + evidence.workload_id.len()
                     + 4
@@ -2530,6 +2536,7 @@ pub mod pallet {
                     + 1,
             );
             payload.extend_from_slice(METERING_SIGNING_DOMAIN);
+            payload.extend_from_slice(genesis_hash.as_ref());
             payload.extend_from_slice(&(evidence.workload_id.len() as u32).to_be_bytes());
             payload.extend_from_slice(&evidence.workload_id);
             append_lease_id_decimal(&mut payload, evidence.lease_id);

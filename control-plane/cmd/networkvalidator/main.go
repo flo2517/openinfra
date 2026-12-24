@@ -13,7 +13,7 @@
 //
 // resolve_dispute (also slice 5) is deliberately not in this binary: the
 // pallet gates it to SuspensionOrigin (EnsureRoot in this runtime), so
-// only the Control Plane's own bridge/sudo account can call it -- see
+// only the Control Plane's own bridge account can call it -- see
 // cmd/controlplane-admin's resolve-dispute instead.
 package main
 

@@ -44,6 +44,16 @@ use crate::storagev1::get_blob_response::Part;
 use crate::storagev1::storage_node_service_client::StorageNodeServiceClient;
 use crate::storagev1::{GetBlobRequest, GetBlobResponse, ReadGrant};
 
+/// Connection attempts one read makes before it gives up on a node (RH10).
+pub const MAX_CONNECT_ATTEMPTS: u32 = 3;
+
+/// The wait after the n-th failed connect of a read: 300 ms, doubling, capped at 5 s (RH10).
+pub fn connect_backoff(failures: u32) -> Duration {
+    let base = Duration::from_millis(300);
+    let shift = failures.saturating_sub(1).min(8);
+    base.saturating_mul(1 << shift).min(Duration::from_secs(5))
+}
+
 /// Most time a node may take to connect and answer the call (the handshake).
 pub const READ_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 /// Most time a read may take before its first leaf: connects, call, retries for a node with no
@@ -122,6 +132,67 @@ pub trait Transport: Send + Sync {
 
     /// Drops the connection after a failed read, so the next read connects again.
     fn forget(&self);
+}
+
+/// Decodes the encoded read grant a layer part carries (ADR-068 Amendment 1).
+pub fn decode_read_grant(bytes: &[u8]) -> Result<ReadGrant, String> {
+    use prost::Message;
+    ReadGrant::decode(bytes).map_err(|_| "the layer part's read grant does not decode".to_string())
+}
+
+/// The DER prefix of a PKCS#8 Ed25519 private key (RFC 8410), before the 32-byte seed.
+const ED25519_PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+/// The client identity of this Agent's storage reads: a self-signed certificate over the
+/// Agent's Ed25519 key (the same key the storage node pins from the provider record).
+pub fn ed25519_client_identity(seed: &[u8; 32]) -> Result<ClientIdentity, String> {
+    let mut pkcs8 = ED25519_PKCS8_PREFIX.to_vec();
+    pkcs8.extend_from_slice(seed);
+    let key = rcgen::KeyPair::try_from(pkcs8.as_slice())
+        .map_err(|_| "the Agent's key does not load for storage reads".to_string())?;
+    let cert = rcgen::CertificateParams::new(vec!["agent.local".to_string()])
+        .map_err(|_| "the storage client certificate does not build".to_string())?
+        .self_signed(&key)
+        .map_err(|_| "the storage client certificate does not sign".to_string())?;
+    Ok(ClientIdentity {
+        certificate: cert.der().clone(),
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            pkcs8,
+        )),
+    })
+}
+
+/// The sources of one lease's image, from the nodes its part names: one holder per node, each
+/// under the same grant and locators. The node keys are the caller's (from the finalized
+/// registry), and the addresses are already checked (RH3). Nothing dials until a read is asked;
+/// a holder that cannot connect fails its reads and the fetch moves on.
+pub fn lease_image_sources(
+    nodes: Vec<NodeTarget>,
+    identity: &ClientIdentity,
+    grant: ReadGrant,
+    locators: &HashMap<String, Locator>,
+    image_budget: Duration,
+    timeouts: ReadTimeouts,
+    runtime: tokio::runtime::Handle,
+) -> Vec<SourceRef> {
+    let plans = nodes
+        .into_iter()
+        .map(|target| HolderPlan {
+            transport: node_transport(
+                target,
+                ClientIdentity {
+                    certificate: identity.certificate.clone(),
+                    key: identity.key.clone_key(),
+                },
+                grant.clone(),
+                timeouts.handshake,
+            ),
+            locators: locators.clone(),
+        })
+        .collect();
+    holder_sources(plans, image_budget, timeouts, runtime)
 }
 
 /// The transport to one node, under one grant: one connection, shared by its reads.
@@ -321,6 +392,7 @@ impl Inner {
     ) -> Result<(), String> {
         // The call, with retries until the pre-leaf deadline (one deadline for all of it, RH2).
         let mut attempt: u32 = 0;
+        let mut connect_failures: u32 = 0;
         let mut reply = loop {
             attempt += 1;
             let now = Instant::now();
@@ -333,8 +405,14 @@ impl Inner {
                 Err(_) => return Err("the node did not answer in time".to_string()),
                 Ok(Ok(reply)) => break reply,
                 Ok(Err(CallError::Connect(_))) => {
-                    // A closed or refused connection: retry at once, with a little jitter.
-                    let wait = jitter(attempt).min(Duration::from_millis(300));
+                    // RH10: a closed or refused connection waits longer each time (300 ms, doubling,
+                    // at most 5 s), and a read gives up after MAX_CONNECT_ATTEMPTS, so a closed
+                    // address is not knocked on endlessly.
+                    connect_failures += 1;
+                    if connect_failures >= MAX_CONNECT_ATTEMPTS {
+                        return Err("the node could not be reached".to_string());
+                    }
+                    let wait = connect_backoff(connect_failures);
                     tokio::time::sleep(wait.min(before.saturating_duration_since(Instant::now())))
                         .await;
                 }
@@ -364,6 +442,7 @@ impl Inner {
         let mut blob_size: Option<u64> = None;
         let mut short_leaf_seen = false;
         let mut last_leaf: Option<Instant> = None;
+        let mut emitted: u64 = 0;
         loop {
             let limit = match last_leaf {
                 None => before,
@@ -417,8 +496,16 @@ impl Inner {
                         .open_next(&bytes)
                         .map_err(|_| "a sealed chunk does not open".to_string())?;
                     last_leaf = Some(Instant::now());
+                    emitted += plain.len() as u64;
+                    let all_out = emitted == locator.size;
                     if !plain.is_empty() && tx.send(ReadPart::Leaf(plain)).await.is_err() {
                         return Err("the reader stopped".to_string());
+                    }
+                    // RH8: once every plaintext byte is out, the rest is padding. The layer's
+                    // digest covers the content, so the read ends here and the padding is not
+                    // waited for: a holder cannot stall a layer by slowing the padding.
+                    if all_out {
+                        return Ok(());
                     }
                 }
                 None => return Err("a message with no part".to_string()),
@@ -949,6 +1036,107 @@ mod tests {
     }
 
     #[test]
+    fn bytes_past_the_header_size_end_the_read() {
+        // The header says 2 bytes; the node sends 3. The read ends with an error and the bytes
+        // past the header are never handed on as part of the layer.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Reply(vec![
+                    Msg::Header(2),
+                    Msg::Leaf(vec![1, 2, 3]),
+                    Msg::End,
+                ])],
+                &digest(),
+                locator(2),
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let (_, result) = read_all(source.as_ref(), &digest());
+        assert!(result.is_err());
+    }
+
+    /// The digest of `plain` as the layer fetch names it (sha256 of the bytes).
+    fn sha_digest(plain: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(plain)))
+    }
+
+    #[test]
+    fn a_fetch_skips_a_silent_holder_and_the_image_arrives_from_the_next() {
+        // RH4, through agent-core's fetch: a holder that stays silent is tried first, a good one
+        // second. The layer arrives, the bytes match the digest, and the fetch reports no error.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plain = b"layer through the fetch".to_vec();
+        let (loc, sealed) = small_object(&plain);
+        let name = sha_digest(&plain);
+        let silent = one_holder(
+            &runtime,
+            plan(vec![Call::Hang], &name, loc.clone()),
+            IMAGE_READ_BUDGET,
+        );
+        let good = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Reply(vec![
+                    Msg::Header(sealed.len() as u64),
+                    Msg::Leaf(sealed),
+                    Msg::End,
+                ])],
+                &name,
+                loc,
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let dir = std::env::temp_dir().join(format!("reader-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fetched = agent_core::layer_fetch::fetch_layer(&name, &[silent, good], &dir, 1 << 20);
+        let path = fetched.expect("the good holder must serve the layer");
+        assert_eq!(std::fs::read(&path).unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fetch_skips_a_refusing_holder_and_the_image_arrives_from_the_next() {
+        // RH4: a holder that refuses the grant is skipped by the fetch; the next holder serves.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plain = b"refused then served".to_vec();
+        let (loc, sealed) = small_object(&plain);
+        let name = sha_digest(&plain);
+        let refusing = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Refuse(Status::permission_denied(
+                    "the grant is not for this key",
+                ))],
+                &name,
+                loc.clone(),
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let good = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Reply(vec![
+                    Msg::Header(sealed.len() as u64),
+                    Msg::Leaf(sealed),
+                    Msg::End,
+                ])],
+                &name,
+                loc,
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let dir = std::env::temp_dir().join(format!("reader-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fetched = agent_core::layer_fetch::fetch_layer(&name, &[refusing, good], &dir, 1 << 20);
+        let path = fetched.expect("the good holder must serve the layer");
+        assert_eq!(std::fs::read(&path).unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_silent_holder_fails_and_the_next_holder_serves_the_same_digest() {
         // The fetch tries sources in order and moves on after a failed read (an I/O error). This
         // checks that contract on two holders: the silent one fails, the next one serves.
@@ -979,6 +1167,89 @@ mod tests {
         let (bytes, second) = read_all(good.as_ref(), &digest());
         assert!(second.is_ok(), "{second:?}");
         assert_eq!(bytes, plain);
+    }
+
+    #[test]
+    fn a_lease_image_has_one_holder_per_node_and_the_grant_decodes() {
+        use prost::Message;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let identity = test_identity();
+        let grant = ReadGrant::default();
+        let bytes = grant.encode_to_vec();
+        assert!(decode_read_grant(&bytes).is_ok());
+        assert!(decode_read_grant(&[0xff, 0xff, 0xff]).is_err());
+        let nodes = vec![
+            NodeTarget {
+                address: "203.0.113.7:7000".to_string(),
+                public_key: [1; 32],
+            },
+            NodeTarget {
+                address: "203.0.113.8:7000".to_string(),
+                public_key: [2; 32],
+            },
+        ];
+        let mut locators = HashMap::new();
+        locators.insert(digest(), locator(4));
+        let sources = lease_image_sources(
+            nodes,
+            &identity,
+            grant,
+            &locators,
+            IMAGE_READ_BUDGET,
+            short_timeouts(),
+            runtime.handle().clone(),
+        );
+        assert_eq!(sources.len(), 2);
+    }
+
+    #[test]
+    fn a_closed_address_is_knocked_on_a_bounded_number_of_times_with_a_growing_wait() {
+        assert_eq!(connect_backoff(1), Duration::from_millis(300));
+        assert_eq!(connect_backoff(2), Duration::from_millis(600));
+        assert_eq!(connect_backoff(3), Duration::from_millis(1200));
+        assert_eq!(connect_backoff(20), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn padding_that_never_comes_does_not_hold_a_layer() {
+        // RH8: all plaintext is three full chunks; the object's fourth leaf is padding that the
+        // holder sends only after 3 s. The read ends with the plaintext, well before that.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plain: Vec<u8> = vec![9u8; 3 * PLAIN_CHUNK_BYTES as usize];
+        let sealed = seal_object(&key(), &object_id(), &plain);
+        let loc = locator(plain.len() as u64);
+        let chunks: Vec<Vec<u8>> = sealed
+            .chunks(LEAF_SIZE as usize)
+            .map(|c| c.to_vec())
+            .collect();
+        assert!(chunks.len() >= 4, "the test needs a padding leaf");
+        let mut msgs = vec![Msg::Header(sealed.len() as u64)];
+        for chunk in chunks.iter().take(3) {
+            msgs.push(Msg::Leaf(chunk.clone()));
+        }
+        msgs.push(Msg::Slow(Duration::from_secs(3), chunks[3].clone()));
+        msgs.push(Msg::End);
+        let holder = holder_sources(
+            vec![plan(vec![Call::Reply(msgs)], &digest(), loc)],
+            IMAGE_READ_BUDGET,
+            ReadTimeouts {
+                before_leaf: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                ..short_timeouts()
+            },
+            runtime.handle().clone(),
+        )
+        .pop()
+        .unwrap();
+        let started = Instant::now();
+        let (bytes, result) = read_all(holder.as_ref(), &digest());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(bytes, plain);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the read waited for padding: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
