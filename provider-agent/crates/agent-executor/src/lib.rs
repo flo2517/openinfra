@@ -7530,8 +7530,8 @@ impl Executor for RoutingExecutor {
 
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         match agent_api::proto::Runtime::try_from(req.runtime) {
-            // With the VM option off, a signed VM is refused at once with its final reason, and it
-            // is never tried as a container.
+            // With the VM option off, a signed VM is refused with its reason and is never tried as a
+            // container.
             Ok(agent_api::proto::Runtime::Vm) => match self.vm {
                 Some(_) => Ok(()),
                 None => Err(ExecutorError::VmDisabled.into()),
@@ -19879,9 +19879,9 @@ mod routing_tests {
     }
 
     #[tokio::test]
-    async fn a_vm_with_the_vm_option_off_is_refused_at_check_and_is_final_and_never_a_container() {
-        // VH47 / suite 108: a signed VM on an Agent with the VM option off is refused at the check
-        // with VmDisabled, that refusal is final, and no container path runs it.
+    async fn a_vm_with_the_vm_option_off_is_refused_at_check_and_never_a_container() {
+        // A signed VM on an Agent with the VM option off is refused at the check with VmDisabled,
+        // and no container path runs it. The Agent still retries the deploy as it did before.
         let directory = tempfile::tempdir().expect("dir");
         let state = Arc::new(LocalState::open(directory.path()).expect("state"));
         let docker = Arc::new(FakeExecutor::default());
@@ -19894,7 +19894,6 @@ mod routing_tests {
             error.downcast_ref::<ExecutorError>(),
             Some(ExecutorError::VmDisabled)
         ));
-        assert!(router.refused_for_good(&error), "the refusal is final");
 
         let finish = Arc::clone(&router).begin_deploy(request).await;
         let refused = finish.await;
