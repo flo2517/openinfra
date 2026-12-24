@@ -99,8 +99,9 @@ jobs:
       - name: Check the Landlock rule syntax of this cloud-hypervisor (read-only and invalid access)
         run: |
           cd "$RUNNER_TEMP/vm"
-          echo "--- access=[r]"; ./cloud-hypervisor --landlock --landlock-rules path=/tmp,access=[r] --version; echo "rc=$?"
-          echo "--- access=[x]"; ./cloud-hypervisor --landlock --landlock-rules path=/tmp,access=[x] --version; echo "rc=$?"
+          # The rules list is last: --landlock-rules takes several values.
+          echo "--- access=[r]"; timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules path=/tmp,access=[r]; echo "rc=$?"
+          echo "--- access=[x]"; timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules path=/tmp,access=[x]; echo "rc=$?"
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
           cd "$RUNNER_TEMP/vm"

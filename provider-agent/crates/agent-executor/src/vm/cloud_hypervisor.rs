@@ -214,7 +214,7 @@ impl VmmSecurityPolicy {
         &self,
         binary: &Path,
         api_socket: &Path,
-        extra_paths: &[PathBuf],
+        extra_paths: &[LandlockPath],
     ) -> Result<std::process::Command, ExecutorError> {
         // VH9: Landlock confines the VMM to its own folder and the paths it needs. The
         // rules are the whole list of what it may open; there is no unconfined fallback.
@@ -224,8 +224,9 @@ impl VmmSecurityPolicy {
             )
         })?;
         let mut rules = vec![format!("path={},access=[rw]", folder.display())];
-        for path in extra_paths {
-            rules.push(format!("path={},access=[rw]", path.display()));
+        for extra in extra_paths {
+            let access = if extra.writable { "rw" } else { "r" };
+            rules.push(format!("path={},access=[{access}]", extra.path.display()));
         }
         let mut command = std::process::Command::new(&self.setpriv_binary);
         command
@@ -321,7 +322,7 @@ pub trait VmmProcessSpawner: Send + Sync {
         &self,
         binary: &Path,
         api_socket: &Path,
-        extra_paths: &[PathBuf],
+        extra_paths: &[LandlockPath],
     ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError>;
 }
 
@@ -436,7 +437,7 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         &self,
         binary: &Path,
         api_socket: &Path,
-        extra_paths: &[PathBuf],
+        extra_paths: &[LandlockPath],
     ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError> {
         if let Some(parent) = api_socket.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|error| {
@@ -512,6 +513,13 @@ struct TapAttachment {
 pub struct VmNetwork {
     pub subnet: super::network::VmSubnet,
     pub runner: Arc<dyn crate::rate_limit::CommandRunner>,
+}
+
+/// A host path the VMM may open besides its own folder, and whether it may write it (VH9).
+#[derive(Debug, Clone)]
+pub struct LandlockPath {
+    pub path: PathBuf,
+    pub writable: bool,
 }
 
 /// What a VM's guest network needs on the host, recorded so a failed start or a remove can undo it.
@@ -840,14 +848,25 @@ impl CloudHypervisorEngine {
             ),
             None => None,
         };
+        // The firmware is shared by every VM, so it is read-only to each VMM (VH9).
+        let firmware = if spec.firmware_path.as_os_str().is_empty() {
+            self.firmware_path.clone()
+        } else {
+            spec.firmware_path.clone()
+        };
         let extra_paths = vec![
-            if spec.firmware_path.as_os_str().is_empty() {
-                self.firmware_path.clone()
-            } else {
-                spec.firmware_path.clone()
+            LandlockPath {
+                path: firmware,
+                writable: false,
             },
-            PathBuf::from("/dev/kvm"),
-            PathBuf::from("/dev/net/tun"),
+            LandlockPath {
+                path: PathBuf::from("/dev/kvm"),
+                writable: true,
+            },
+            LandlockPath {
+                path: PathBuf::from("/dev/net/tun"),
+                writable: true,
+            },
         ];
         let process = self
             .spawner
@@ -1160,7 +1179,10 @@ mod tests {
             .build(
                 Path::new("/usr/local/bin/cloud-hypervisor"),
                 Path::new("/tmp/wl-1/wl-1.sock"),
-                &[PathBuf::from("/usr/share/cloud-hypervisor/hypervisor-fw")],
+                &[LandlockPath {
+                    path: PathBuf::from("/usr/share/cloud-hypervisor/hypervisor-fw"),
+                    writable: false,
+                }],
             )
             .expect("build");
 
@@ -1185,7 +1207,7 @@ mod tests {
                 "--landlock",
                 "--landlock-rules",
                 "path=/tmp/wl-1,access=[rw]",
-                "path=/usr/share/cloud-hypervisor/hypervisor-fw,access=[rw]",
+                "path=/usr/share/cloud-hypervisor/hypervisor-fw,access=[r]",
                 "--api-socket",
                 "/tmp/wl-1/wl-1.sock",
             ]
@@ -1337,7 +1359,7 @@ mod tests {
             &self,
             binary: &Path,
             api_socket: &Path,
-            _extra_paths: &[PathBuf],
+            _extra_paths: &[LandlockPath],
         ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError> {
             self.calls
                 .lock()
