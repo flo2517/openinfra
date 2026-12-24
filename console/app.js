@@ -15,6 +15,7 @@ import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
 import { readQueue, queueIdHashOf } from './src/queue.js';
 import { accountBytes, readProviderAccount } from './src/provider-account.js';
+import { readProviderLeases } from './src/provider-leases.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { createReadGuard } from './src/read-guard.js';
 import { readGovernance, finalizedNumber, clearsGovernance } from './src/governance.js';
@@ -470,6 +471,8 @@ function wireProviderView(connection, gate) {
       put('provider-rep-reliability', rep ? String(rep.reliability) : '(aucune encore)');
       put('provider-rep-global', rep ? String(rep.global) : '(aucune encore)');
       put('provider-rewards', view.rewards === null ? '(aucun encore)' : view.rewards.toString());
+      await fillProviderLeases(rpc, account, guard, mine);
+      if (!guard.isLatest(mine)) return;
       detail.hidden = false;
       status.textContent = 'Fournisseur lu au bloc finalisé.';
     } catch (error) {
@@ -477,6 +480,34 @@ function wireProviderView(connection, gate) {
       status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
     }
   });
+}
+
+// fillProviderLeases lists the leases the provider hosts. A failure is shown in its own
+// status line and never hides the account record above it. Rows are built with textContent.
+async function fillProviderLeases(rpc, account, guard, mine) {
+  const body = document.getElementById('provider-leases');
+  const leasesStatus = document.getElementById('provider-leases-status');
+  body.replaceChildren();
+  leasesStatus.textContent = 'Lecture des baux…';
+  try {
+    const hosted = await readProviderLeases(rpc, account);
+    if (!guard.isLatest(mine)) return;
+    for (const lease of hosted.leases) {
+      const row = document.createElement('tr');
+      for (const value of [lease.id.toString(), visibleText(lease.consumer), lease.state, String(lease.start), String(lease.end)]) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.appendChild(cell);
+      }
+      body.appendChild(row);
+    }
+    leasesStatus.textContent = hosted.leases.length === 0
+      ? `Aucun bail hébergé (${hosted.scanned} baux lus au bloc finalisé).`
+      : `${hosted.leases.length} bail(s) hébergé(s) sur ${hosted.scanned} lus, au bloc finalisé.`;
+  } catch (error) {
+    if (!guard.isLatest(mine)) return;
+    leasesStatus.textContent = 'Baux non lus : ' + visibleText(error.message);
+  }
 }
 
 // wireQueueView reads one queue record: the commitment an owner published, its
