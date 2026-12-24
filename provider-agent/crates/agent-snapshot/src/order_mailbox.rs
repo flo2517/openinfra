@@ -72,14 +72,14 @@ pub enum MailboxError {
 /// Where a lease's sealed orders are read from. The production source is the agent-chain order
 /// channel, which goes through the Agent's mailbox channel; the fixed-address reader is for tests.
 pub trait OrderFetch: Sync {
-    /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none. The read must
-    /// finish by `deadline` (SO6).
+    /// The sealed envelopes held at `lease_id`/`sequence`, one per mailbox that holds one. An
+    /// empty list means there is none. The read must finish by `deadline` (SO6).
     fn fetch(
         &self,
         lease_id: u64,
         sequence: u64,
         deadline: Instant,
-    ) -> impl Future<Output = Result<Option<Vec<u8>>, MailboxError>> + Send;
+    ) -> impl Future<Output = Result<Vec<Vec<u8>>, MailboxError>> + Send;
 }
 
 impl OrderFetch for agent_chain::order_channel::OrderChannel {
@@ -88,7 +88,7 @@ impl OrderFetch for agent_chain::order_channel::OrderChannel {
         lease_id: u64,
         sequence: u64,
         deadline: Instant,
-    ) -> Result<Option<Vec<u8>>, MailboxError> {
+    ) -> Result<Vec<Vec<u8>>, MailboxError> {
         agent_chain::order_channel::OrderChannel::fetch(
             self,
             lease_id,
@@ -256,8 +256,10 @@ mod fixed_address {
             lease_id: u64,
             sequence: u64,
             deadline: Instant,
-        ) -> Result<Option<Vec<u8>>, MailboxError> {
-            OrderMailbox::fetch(self, lease_id, sequence, deadline)
+        ) -> Result<Vec<Vec<u8>>, MailboxError> {
+            Ok(OrderMailbox::fetch(self, lease_id, sequence, deadline)?
+                .into_iter()
+                .collect())
         }
     }
 }
@@ -304,6 +306,9 @@ pub struct Scan {
 
 /// One position and its checks. A read that fails is an error (SO1); anything else is a
 /// `Position`.
+/// Judges every envelope the mailboxes hold at a position. A valid order wins. A position that
+/// holds only expired signed orders is dead. Anything else that a mailbox holds there is skipped,
+/// so one damaged reply never hides another mailbox's good one. No envelope at all is absent.
 async fn check_position<F: OrderFetch>(
     mailbox: &F,
     key: &PrivateKey,
@@ -311,18 +316,33 @@ async fn check_position<F: OrderFetch>(
     sequence: u64,
     deadline: Instant,
 ) -> Result<Position, MailboxError> {
-    let Some(envelope_bytes) = mailbox.fetch(t.lease_id, sequence, deadline).await? else {
+    let envelopes = mailbox.fetch(t.lease_id, sequence, deadline).await?;
+    if envelopes.is_empty() {
         return Ok(Position::Absent);
-    };
+    }
+    let mut dead = false;
+    for envelope in &envelopes {
+        match judge(key, t, sequence, envelope) {
+            Position::Order(order) => return Ok(Position::Order(order)),
+            Position::Dead => dead = true,
+            Position::Absent | Position::Skip => {}
+        }
+    }
+    Ok(if dead { Position::Dead } else { Position::Skip })
+}
+
+/// Judges one envelope a mailbox held at a position: an order the caller accepts, a signed
+/// order that has expired, or something to skip.
+fn judge(key: &PrivateKey, t: &Target<'_>, sequence: u64, envelope_bytes: &[u8]) -> Position {
     let info = envelope::info(&t.identity.chain_genesis, t.lease_id, sequence);
-    let Ok(plain) = envelope::open(key, &info, &envelope_bytes) else {
-        return Ok(Position::Skip);
+    let Ok(plain) = envelope::open(key, &info, envelope_bytes) else {
+        return Position::Skip;
     };
     let Ok(decoded) = order::decode(&plain) else {
-        return Ok(Position::Skip);
+        return Position::Skip;
     };
     if decoded.sequence != sequence || decoded.lease_id != t.lease_id {
-        return Ok(Position::Skip);
+        return Position::Skip;
     }
     let expected = Expected {
         chain_genesis: t.identity.chain_genesis,
@@ -337,26 +357,26 @@ async fn check_position<F: OrderFetch>(
         // Expiry is checked after the tenant, target and consistency checks, so an expired
         // order here already passed them; its signature decides whether it is dead.
         Err(OrderError::Expired { .. }) => {
-            return Ok(if order::signature_is_valid(&decoded, t.tenant_key) {
+            return if order::signature_is_valid(&decoded, t.tenant_key) {
                 Position::Dead
             } else {
                 Position::Skip
-            });
+            };
         }
-        Err(_) => return Ok(Position::Skip),
+        Err(_) => return Position::Skip,
     }
     // The pass refuses any mode but CRASH_CONSISTENT (run.rs) before it records a sequence.
     if decoded.consistency != order::CONSISTENCY_CRASH {
-        return Ok(Position::Skip);
+        return Position::Skip;
     }
     // SO4: the pass opens the wrapper after the interval is spent; an order whose wrapper the
     // provider cannot open is skipped here instead.
     // SR4: the DEK opened for this check is wiped at once; the pass opens its own copy later.
     match run::unwrap_dek(key, &decoded) {
         Ok(mut dek) => zeroize::Zeroize::zeroize(&mut dek),
-        Err(_) => return Ok(Position::Skip),
+        Err(_) => return Position::Skip,
     }
-    Ok(Position::Order(Box::new(decoded)))
+    Position::Order(Box::new(decoded))
 }
 
 /// Scans one lease from its next sequence, spending at most `budget` fetches. Absent and
@@ -810,6 +830,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
+    }
+
+    /// Mailboxes that hold these envelopes at the position, as the channel reports them.
+    struct Held(Vec<Vec<u8>>);
+
+    impl OrderFetch for Held {
+        async fn fetch(
+            &self,
+            _lease_id: u64,
+            _sequence: u64,
+            _deadline: Instant,
+        ) -> Result<Vec<Vec<u8>>, MailboxError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_damaged_envelope_from_one_mailbox_does_not_hide_the_order_from_another() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let valid = live_order(&tenant, 7, 1);
+        let held = Held(vec![
+            b"damaged envelope".to_vec(),
+            sealed_order(&public, &valid),
+        ]);
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ))
+        .unwrap()
+        .order
+        .unwrap();
+        assert_eq!(got.sequence, 1);
     }
 
     #[test]
