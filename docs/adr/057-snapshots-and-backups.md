@@ -846,3 +846,22 @@ After the Agent uploads a snapshot's chunks (§4.1 step 4), the tenant needs the
 - The tenant receives a manifest it can open only with its own key, from a record it can tie to its order and to the lease's provider.
 - The mailbox operator learns the lease, the snapshot identity, the sequence and the size of the record, but not the volume's size.
 - The Agent gains one signed write per snapshot, to the lease's mailboxes. It is a separate write path, with its own route and its own checks, and it is not part of the restore.
+
+### The volume id (Amendment 8, rule 9)
+
+9. **The id is computed by the tenant.** The order's `volume_id` (§4.1) is `SHA-256(domain ‖ lease_id ‖ volume_uuid)`, where:
+   - `domain` is the ASCII string `openinfra-snapshot-volume-v1` followed by one zero byte;
+   - `lease_id` is the lease id as an unsigned 64-bit integer, eight bytes, big-endian;
+   - `volume_uuid` is the Cinder volume's UUID, sixteen bytes, its canonical text form with the dashes removed and hex-decoded.
+
+   The tenant knows the UUID before the first order: the Control Plane generates it when the tenant creates the volume (`uuid.NewString` in `internal/openstackapi/cinder`), and the tenant reads it back with `GetVolume` in its own project. So the fallback form is not used in v1.
+
+10. **The Agent computes the same id** from its lease record: `lease_id` is the lease record's decimal text, accepted only as an unsigned 64-bit integer in its one canonical spelling (no sign, no space, no leading zero, otherwise the lease is skipped and a log line says so), and `volume_uuid` is the workload's volume UUID. A mismatch with the order's `volume_id` refuses the order.
+
+**One shared test vector** (Go and Rust must both produce it, and both test suites carry it):
+
+| Input | Value |
+|---|---|
+| `lease_id` | `42` (eight bytes: `00 00 00 00 00 00 00 2a`) |
+| `volume_uuid` | `0f1e2d3c-4b5a-4968-8778-6988a7b6c5d4` |
+| `volume_id` | `f9bfbd2142ead6ff9ed850a23cc91fe58c9ed91ab855a45a33cba17e6197f86e` |
