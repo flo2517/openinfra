@@ -29,10 +29,19 @@ var runtimeNames = sync.OnceValue(func() map[string]palletNames {
 	return names
 })
 
-// CallName is "Pallet.call" for a call's two index bytes, or the bare indices
-// when this build does not know them. It names the calls of the runtime this
-// build was made for.
-func CallName(index [2]byte) string {
+// RuntimeNamesSpec is the runtime spec_version the embedded names were
+// generated for. A call index means a different call on another version.
+const RuntimeNamesSpec = 42
+
+// CallNameAt is "Pallet.call" for a call's two index bytes on a chain at spec
+// version spec. On any other version it returns the bare indices and says why,
+// so a call is never shown under a name that belongs to another runtime. An
+// index this build does not know is shown as bare indices too.
+func CallNameAt(spec uint32, index [2]byte) string {
+	if spec != RuntimeNamesSpec {
+		return fmt.Sprintf("pallet %d call %d (names are for spec %d, the chain runs spec %d)",
+			index[0], index[1], RuntimeNamesSpec, spec)
+	}
 	pallet, known := runtimeNames()[strconv.Itoa(int(index[0]))]
 	if call, ok := pallet.Calls[strconv.Itoa(int(index[1]))]; known && ok {
 		return pallet.Name + "." + call

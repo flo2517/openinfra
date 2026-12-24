@@ -179,7 +179,7 @@ func newGovernanceView(history blockchainbridge.GovernanceHistory, now time.Time
 			Votes:        []GovernanceVote{},
 		}
 		if len(p.Call) >= 2 {
-			live.Call = blockchainbridge.CallName([2]byte(p.Call[:2]))
+			live.Call = blockchainbridge.CallNameAt(history.SpecVersion, [2]byte(p.Call[:2]))
 		}
 		for _, vote := range p.Votes {
 			live.Votes = append(live.Votes, GovernanceVote{Validator: hex.EncodeToString(vote.Voter[:]), Approve: vote.Approve})
@@ -193,7 +193,7 @@ func newGovernanceView(history blockchainbridge.GovernanceHistory, now time.Time
 			Approved:   p.Approved,
 			AsRoot:     p.AsRoot,
 			Error:      p.Error,
-			Call:       blockchainbridge.CallName(p.CallIndex),
+			Call:       blockchainbridge.CallNameAt(history.SpecVersion, p.CallIndex),
 			CallHash:   hex.EncodeToString(p.CallHash[:]),
 			Approvals:  p.Approvals,
 			Rejections: p.Rejections,

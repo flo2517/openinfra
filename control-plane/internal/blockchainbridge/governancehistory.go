@@ -79,8 +79,11 @@ type LiveGovernanceProposal struct {
 // newest first.
 type GovernanceHistory struct {
 	Block uint32
-	Live  []LiveGovernanceProposal
-	Ended []EndedGovernanceProposal
+	// SpecVersion is the runtime spec the history was read on. Call names
+	// depend on it (CallNameAt).
+	SpecVersion uint32
+	Live        []LiveGovernanceProposal
+	Ended       []EndedGovernanceProposal
 	// EndedTotal counts every proposal that ended since the runtime keeps
 	// results; the chain dropped the oldest when it is above len(Ended).
 	EndedTotal uint64
@@ -117,6 +120,7 @@ func (c *RPCClient) FinalizedGovernanceHistory(ctx context.Context) (GovernanceH
 	if version.SpecVersion < GovernanceHistorySpec {
 		return history, ErrGovernanceHistoryNotKept
 	}
+	history.SpecVersion = uint32(version.SpecVersion)
 	header, err := c.HeaderAt(ctx, head)
 	if err != nil {
 		return history, err
