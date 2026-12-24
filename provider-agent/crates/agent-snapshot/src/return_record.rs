@@ -86,6 +86,10 @@ pub enum ReturnError {
     Sign,
     #[error("the entry is not the record, its signature and, when inline, its sealed bytes")]
     EntryLength,
+    #[error("the bucket is not one of the listed sizes")]
+    BucketSize,
+    #[error("the record does not name the identity the caller expects")]
+    Expected,
     #[error("the manifest could not be sealed")]
     Seal,
 }
@@ -174,14 +178,29 @@ fn seal_padded(dek: &[u8; 32], identity: &Identity, plain: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
-/// Opens a sealed manifest against its record's fields. The sealed bytes must hash to
-/// the record's `sealed_manifest_hash`, be the bucket the record names, open under the
-/// DEK, and carry zero padding after the manifest.
-pub fn open_manifest(
-    fields: &Fields,
+/// Opens a sealed manifest for the identity the caller expects, under the lease's provider key.
+/// The record's signature and key are checked first, and its identity must be the expected one;
+/// only then is the sealed manifest hashed, opened and unpadded. This is the one way to open.
+pub fn open_verified(
+    record: &Record,
+    provider_public_key: &[u8],
+    expected: &Identity,
     dek: &[u8; 32],
     sealed: &[u8],
 ) -> Result<Vec<u8>, ReturnError> {
+    verify(record, provider_public_key)?;
+    if record.fields.identity != *expected {
+        return Err(ReturnError::Expected);
+    }
+    open_sealed(&record.fields, dek, sealed)
+}
+
+/// Opens a sealed manifest against fields that were not checked. Private: only
+/// [`open_verified`] calls it.
+fn open_sealed(fields: &Fields, dek: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, ReturnError> {
+    if !BUCKETS.contains(&fields.bucket) {
+        return Err(ReturnError::BucketSize);
+    }
     let hash: [u8; 32] = Sha256::digest(sealed).into();
     if hash != fields.sealed_manifest_hash {
         return Err(ReturnError::SealedHash);
@@ -366,6 +385,9 @@ fn decode_record(bytes: &[u8]) -> Result<(Record, &[u8]), ReturnError> {
     };
     let sealed_manifest_hash = read32(82);
     let bucket = u32::from_le_bytes(fixed[114..118].try_into().expect("4 bytes"));
+    if !BUCKETS.contains(&bucket) {
+        return Err(ReturnError::BucketSize);
+    }
     let tag = fixed[118];
     let blob_id = read32(119);
     let blob_size = read64(151);
@@ -444,7 +466,7 @@ mod tests {
         let manifest = b"the unsigned manifest, a few bytes".to_vec();
         let (rec, sealed) = returned(&manifest);
         verify(&rec, &key().public_key()).expect("the record verifies");
-        let opened = open_manifest(&rec.fields, &DEK, &sealed).unwrap();
+        let opened = open_verified(&rec, &key().public_key(), &identity(), &DEK, &sealed).unwrap();
         assert_eq!(opened, manifest);
     }
 
@@ -518,20 +540,81 @@ mod tests {
     #[test]
     fn a_wrong_dek_or_a_changed_identity_does_not_open_the_manifest() {
         let (rec, sealed) = returned(b"secret manifest");
+        let pk = key().public_key();
         assert_eq!(
-            open_manifest(&rec.fields, &[0x12; 32], &sealed),
+            open_verified(&rec, &pk, &identity(), &[0x12; 32], &sealed),
             Err(ReturnError::Open)
         );
-        // The hash is over the sealed bytes, so it still matches; the identity is
-        // bound by the key and the associated data, so the AEAD refuses.
-        let mut other = rec.fields;
-        other.identity.lease_id = 8;
-        assert_eq!(open_manifest(&other, &DEK, &sealed), Err(ReturnError::Open));
+        // The identity the caller expects must be the record's own.
+        let mut other = identity();
+        other.lease_id = 8;
+        assert_eq!(
+            open_verified(&rec, &pk, &other, &DEK, &sealed),
+            Err(ReturnError::Expected)
+        );
+        // Under a changed identity the key and associated data differ, so the AEAD refuses.
+        let mut changed = rec.fields;
+        changed.identity.lease_id = 8;
+        assert_eq!(open_sealed(&changed, &DEK, &sealed), Err(ReturnError::Open));
         let mut wrong_seq = rec.fields;
         wrong_seq.identity.order_sequence = 4;
         assert_eq!(
-            open_manifest(&wrong_seq, &DEK, &sealed),
+            open_sealed(&wrong_seq, &DEK, &sealed),
             Err(ReturnError::Open)
+        );
+    }
+
+    /// MN15: an unverified record's sealed manifest is never opened.
+    #[test]
+    fn an_unverified_record_is_not_opened() {
+        let (mut rec, sealed) = returned(b"secret manifest");
+        rec.signature[0] ^= 1;
+        assert_eq!(
+            open_verified(&rec, &key().public_key(), &identity(), &DEK, &sealed),
+            Err(ReturnError::Signature)
+        );
+        let (rec, sealed) = returned(b"secret manifest");
+        let other = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x55; 64]).unwrap();
+        assert_eq!(
+            open_verified(&rec, &other.public_key(), &identity(), &DEK, &sealed),
+            Err(ReturnError::ProviderKey)
+        );
+    }
+
+    /// MN16: a bucket outside the listed sizes is refused before any sealed byte is read.
+    #[test]
+    fn a_bucket_outside_the_listed_sizes_is_refused() {
+        let (rec, sealed) = returned(b"m");
+        let entry = encode_entry(&rec, Some(&sealed)).unwrap();
+        let mut odd = entry.clone();
+        odd[114..118].copy_from_slice(&8192u32.to_le_bytes());
+        assert_eq!(decode_entry(&odd).map(|_| ()), Err(ReturnError::BucketSize));
+        let mut fields = rec.fields;
+        fields.bucket = 8192;
+        assert_eq!(
+            open_sealed(&fields, &DEK, &sealed),
+            Err(ReturnError::BucketSize)
+        );
+    }
+
+    /// MN17: after a key rotation, a record under the previous key is refused and one under the
+    /// present key is accepted.
+    #[test]
+    fn a_record_under_a_rotated_key_is_refused_and_the_present_key_is_accepted() {
+        let previous = key();
+        let present = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x66; 64]).unwrap();
+        let (sealed, bucket) = seal_manifest(&DEK, &identity(), b"m").unwrap();
+        let hash: [u8; 32] = Sha256::digest(&sealed).into();
+        let old = sign(identity(), hash, bucket, Storage::Inline, &previous).unwrap();
+        let new = sign(identity(), hash, bucket, Storage::Inline, &present).unwrap();
+        assert_eq!(
+            verify(&old, &present.public_key()),
+            Err(ReturnError::ProviderKey)
+        );
+        verify(&new, &present.public_key()).unwrap();
+        assert_eq!(
+            open_verified(&old, &present.public_key(), &identity(), &DEK, &sealed),
+            Err(ReturnError::ProviderKey)
         );
     }
 
@@ -540,7 +623,7 @@ mod tests {
         let (rec, mut sealed) = returned(b"m");
         sealed[NONCE_LEN] ^= 1;
         assert_eq!(
-            open_manifest(&rec.fields, &DEK, &sealed),
+            open_sealed(&rec.fields, &DEK, &sealed),
             Err(ReturnError::SealedHash)
         );
     }
@@ -562,7 +645,7 @@ mod tests {
             provider_key_id: [0; 32],
         };
         assert_eq!(
-            open_manifest(&fields, &DEK, &sealed),
+            open_sealed(&fields, &DEK, &sealed),
             Err(ReturnError::Padding)
         );
     }
@@ -583,7 +666,7 @@ mod tests {
             provider_key_id: [0; 32],
         };
         assert_eq!(
-            open_manifest(&fields, &DEK, &sealed),
+            open_sealed(&fields, &DEK, &sealed),
             Err(ReturnError::Padding)
         );
     }
