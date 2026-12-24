@@ -775,9 +775,8 @@ mod rotation_salt {
 async fn real_path_create_attach_remove() {
     use agent_executor::BollardEngine;
     let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
-    let engine = BollardEngine::connect()
-        .unwrap()
-        .with_probe_image(image.clone());
+    // The isolation probe keeps its default image: the database image has no `ip` for it (as in #1045).
+    let engine = BollardEngine::connect().unwrap();
     let tenant = TenantAccount::from_committed_lease([7u8; 32]);
     let mut s = spec();
     s.image = image;
