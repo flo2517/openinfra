@@ -560,7 +560,9 @@ impl VmExecutor {
                 record.vm_handle = Some(handle.clone());
                 record.phase = WorkloadPhase::Starting;
                 if let Err(error) = self.state.store_workload(&record) {
-                    if let Err(cleanup_error) = self.engine.remove(&handle).await {
+                    if let Err(cleanup_error) =
+                        self.remove_recorded(&record.workload_id, &handle).await
+                    {
                         tracing::error!(%handle, %cleanup_error, "failed to remove VM after persistence failure");
                     }
                     return Err(error.into());
@@ -579,7 +581,7 @@ impl VmExecutor {
             // VH14: with cloud-hypervisor the VM boots as its VMM starts, so a start that failed to
             // answer may still have a running VM. Remove it now if we can; the handle stays on the
             // record, so a later stop or retire removes it if we cannot.
-            match self.engine.remove(&handle).await {
+            match self.remove_recorded(&record.workload_id, &handle).await {
                 // VH20: a removed VM leaves no handle, so a retried deploy creates a new one.
                 Ok(()) | Err(ExecutorError::NotFound(_)) => record.vm_handle = None,
                 Err(cleanup) => {
@@ -643,7 +645,7 @@ impl VmExecutor {
                 warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
             }
         }
-        match self.engine.remove(&handle).await {
+        match self.remove_recorded(workload_id, &handle).await {
             Ok(()) | Err(ExecutorError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
@@ -658,18 +660,41 @@ impl VmExecutor {
     /// workload's, and nothing is removed. Called under the operation lock.
     async fn remove_unrecorded(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let key = handle_for_workload(workload_id);
-        let name = format!("openinfra-{workload_id}");
-        let held_by = std::fs::read_to_string(cloud_hypervisor::name_file(
-            &self.settings.vm_sockets_dir,
-            &key,
-        ));
-        if !matches!(held_by, Ok(ref held) if *held == name) {
+        if self.name_held_by(&key)?.as_deref() != Some(format!("openinfra-{workload_id}").as_str())
+        {
             return Ok(());
         }
         match self.engine.remove(&key).await {
             Ok(()) | Err(ExecutorError::NotFound(_)) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// VH21: the name the key's name file holds, if any. A file that cannot be read is an error,
+    /// not "nothing here": a VMM may still run under that key.
+    fn name_held_by(&self, key: &str) -> Result<Option<String>, ExecutorError> {
+        match std::fs::read_to_string(cloud_hypervisor::name_file(
+            &self.settings.vm_sockets_dir,
+            key,
+        )) {
+            Ok(held) => Ok(Some(held)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ExecutorError::Engine(format!(
+                "cannot read the name of VM {key}: {error}"
+            ))),
+        }
+    }
+
+    /// VH21: the one check before a recorded handle is removed, for every path that removes one. A
+    /// name file that holds another workload's name means the key is another VM's, so nothing is
+    /// removed here.
+    async fn remove_recorded(&self, workload_id: &str, handle: &str) -> Result<(), ExecutorError> {
+        if let Some(held) = self.name_held_by(handle)? {
+            if held != format!("openinfra-{workload_id}") {
+                return Ok(());
+            }
+        }
+        self.engine.remove(handle).await
     }
 
     /// The VM form of `Executor::retire`.
@@ -703,7 +728,7 @@ impl VmExecutor {
                 if let Err(error) = self.shut_down(&handle).await {
                     warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
                 }
-                match self.engine.remove(&handle).await {
+                match self.remove_recorded(workload_id, &handle).await {
                     Ok(()) | Err(ExecutorError::NotFound(_)) => {}
                     Err(error) => return Err(error),
                 }
@@ -759,7 +784,7 @@ impl VmExecutor {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
         if let Some(handle) = record.vm_handle.take() {
-            match self.engine.remove(&handle).await {
+            match self.remove_recorded(workload_id, &handle).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -1600,6 +1625,68 @@ mod tests {
             .remove_unrecorded(&id_a)
             .await
             .expect("A's removal");
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
+    }
+
+    // VH21: a name file that cannot be read is an error, not "nothing here": the VM may still run.
+    #[tokio::test]
+    async fn an_unreadable_name_file_is_an_error_and_removes_nothing() {
+        let (id_a, _) = colliding_workload_ids();
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, _digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let key = handle_for_workload(&id_a);
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        // A directory where the name file should be: reading it fails with something other than NotFound.
+        std::fs::create_dir_all(cloud_hypervisor::name_file(&root, &key)).expect("unreadable name");
+
+        assert!(vm_executor.remove_unrecorded(&id_a).await.is_err());
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    // VH21: the one check for a recorded handle. A name file that holds another workload's name means
+    // the key is another VM's, so a recorded handle of this workload removes nothing there.
+    #[tokio::test]
+    async fn a_recorded_handle_is_not_removed_when_its_key_holds_another_name() {
+        let (id_a, id_b) = colliding_workload_ids();
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, _digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let key = handle_for_workload(&id_a);
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &key),
+            format!("openinfra-{id_a}"),
+        )
+        .expect("name record");
+
+        vm_executor
+            .remove_recorded(&id_b, &key)
+            .await
+            .expect("B's recorded handle");
+        assert!(engine.removed.lock().expect("removed").is_empty());
+
+        vm_executor
+            .remove_recorded(&id_a, &key)
+            .await
+            .expect("A's recorded handle");
         assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
     }
 
