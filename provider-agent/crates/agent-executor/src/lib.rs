@@ -4399,8 +4399,10 @@ impl DockerExecutor {
             .expect("pulls lock")
             .contains_key(&workload_id)
         {
-            return Err(ExecutorError::InvalidRequest(format!(
-                "workload {workload_id} is already being deployed"
+            // Busy, not failed: the deployment in flight owns the record, and the Control Plane waits
+            // for this one without counting an attempt.
+            return Err(agent_api::BusyRefusal(format!(
+                "workload {workload_id} is already being deployed; try again"
             ))
             .into());
         }
@@ -5721,10 +5723,11 @@ mod tests {
             }
         });
         wait_until_pulled(&engine, &image).await;
-        assert!(executor
+        let duplicate = executor
             .deploy_pulling_outside_lock(req, Some(tenant(1)))
             .await
-            .is_err());
+            .expect_err("a second deployment is refused");
+        assert!(duplicate.downcast_ref::<agent_api::BusyRefusal>().is_some());
         assert_ne!(
             executor
                 .state
