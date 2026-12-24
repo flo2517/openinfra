@@ -402,6 +402,10 @@ the Agent back to `off`, which suite 90 did not check. Suite 90 now reads the mo
 Agent's log and fails when it is not the one asked for. The criterion for suite 90 stays open until a
 run with that check passes; that run is to be named here.
 
+Proof (2026-12-24): run 51469323352, on `main` at 208e2065, replaces it. Its log says that the running
+Compose Agent is in `pull` and that on-chain scheduling is on, and suite 90 passed with K1 to K9 all
+`pass`. The criterion for suite 90 is met.
+
 ### Not decided here
 
 Pull dispatch on a public network also depends on the multi-operator testnet (#340) and its boot-node
