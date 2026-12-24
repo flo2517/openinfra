@@ -587,7 +587,6 @@ impl PullWatcher {
                 continue;
             }
             outcome.scheduled_seen += 1;
-            self.lock_state().last_scheduled_served = Some(lease_id);
             self.process_scheduled(lease_id, &record, head.number, &mut outcome)
                 .await?;
         }
@@ -788,7 +787,11 @@ impl PullWatcher {
             match delivery.try_deliver(lease_id).await {
                 Ok(DeliveryOutcome::Handed) => {
                     // PQ4: the deploy runs in its own task; the lease is settled when that task ends.
+                    // PQ19: only a hand-off moves the scan's start. A lease that waits for a slot
+                    // or a wait must not keep the scan where it is, or the free slot goes to the
+                    // same lease on every pass.
                     outcome.specs_delivered += 1;
+                    self.lock_state().last_scheduled_served = Some(lease_id);
                     return Ok(());
                 }
                 Ok(DeliveryOutcome::InFlight) | Ok(DeliveryOutcome::Backoff) => {
@@ -2021,6 +2024,8 @@ mod tests {
     struct RecordingHandler {
         specs: Mutex<Vec<crate::delivery::VerifiedSpec>>,
         fail: std::sync::atomic::AtomicBool,
+        /// PQ18: refuses with "come back soon" instead of a failure, while set.
+        later: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -2028,9 +2033,16 @@ mod tests {
         async fn on_verified_spec(
             &self,
             verified: crate::delivery::VerifiedSpec,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::delivery::DeployRefusal> {
             if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("hook refusal (test)".to_string());
+                return Err(crate::delivery::DeployRefusal::Failed(
+                    "hook refusal (test)".to_string(),
+                ));
+            }
+            if self.later.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::delivery::DeployRefusal::Later(
+                    "come back soon (test)".to_string(),
+                ));
             }
             self.specs.lock().unwrap().push(verified);
             Ok(())
@@ -2172,6 +2184,7 @@ mod tests {
         let handler = Arc::new(RecordingHandler {
             specs: Mutex::new(Vec::new()),
             fail: std::sync::atomic::AtomicBool::new(false),
+            later: std::sync::atomic::AtomicBool::new(false),
         });
         let delivery = Arc::new(
             crate::delivery::SpecDelivery::with_options(
@@ -2411,6 +2424,93 @@ mod tests {
         assert_eq!(outcome.specs_delivered, 1, "the next cycle delivers");
         until_settled(&fx.watcher, 7).await;
         assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
+    }
+
+    /// PQ18: a "come back soon" refusal is tried again after the short fixed wait, and that wait
+    /// does not grow. A failure doubles the wait (the test above); were this one doubled too, the
+    /// second try would come 10 s after the first and the check below would fail.
+    #[tokio::test]
+    async fn a_come_back_soon_refusal_is_tried_again_after_the_short_fixed_wait() {
+        let spec = delivery_spec_bytes();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x88; 32]).expect("test seed");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
+        let (fx, _senders) = delivery_fixture(0x88, vec![MailboxMode::Envelope(envelope)]).await;
+        let wait = crate::delivery::RETRY_FIRST + Duration::from_millis(200);
+
+        fx.handler
+            .later
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
+        until_settled(&fx.watcher, 7).await;
+
+        // Refused "come back soon": the next try waits, as after a failure.
+        fx.chain
+            .finalized_number
+            .store(101, std::sync::atomic::Ordering::SeqCst);
+        let early = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            early.specs_delivered, 0,
+            "the lease waits before its next try"
+        );
+
+        // The short wait is over, and the second refusal is again a short wait: not doubled.
+        tokio::time::sleep(wait).await;
+        fx.chain
+            .finalized_number
+            .store(102, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.specs_delivered, 1,
+            "the second try comes after the short wait"
+        );
+        until_settled(&fx.watcher, 7).await;
+
+        // The hook is ready: the next try delivers, and nothing was recorded while it refused.
+        fx.handler
+            .later
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(wait).await;
+        fx.chain
+            .finalized_number
+            .store(103, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "the third try delivers");
+        until_settled(&fx.watcher, 7).await;
+        assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
+    }
+
+    /// PQ19: the scan's start moves only when a deploy was handed off. A pass that hands nothing
+    /// off keeps the start where it was, so the next free slot goes to the lease that waited.
+    #[tokio::test]
+    async fn only_a_hand_off_moves_the_scan_start() {
+        let spec = delivery_spec_bytes();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x77; 32]).expect("test seed");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
+        let (fx, senders) = delivery_fixture(0x77, vec![MailboxMode::NotFound]).await;
+
+        // Nothing to deploy yet: the lease is read, not handed off, and the start stays put.
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 0);
+        assert_eq!(
+            fx.watcher.lock_state().last_scheduled_served,
+            None,
+            "a pass with no hand-off must not move the scan start"
+        );
+
+        // The envelope arrives: the lease is handed off, and only then does the start move.
+        senders[0]
+            .send(MailboxMode::Envelope(envelope))
+            .expect("mailbox mode channel live");
+        fx.chain
+            .finalized_number
+            .store(101, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
+        assert_eq!(fx.watcher.lock_state().last_scheduled_served, Some(7));
+        until_settled(&fx.watcher, 7).await;
     }
 
     #[tokio::test]
