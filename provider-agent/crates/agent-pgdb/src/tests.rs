@@ -873,7 +873,7 @@ mod backup_job_tests {
         assert!(job
             .env
             .iter()
-            .any(|e| e == &format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/database-ca.crt")));
+            .any(|e| e == &format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{SERVER_CERT_NAME}")));
     }
 
     #[tokio::test]
