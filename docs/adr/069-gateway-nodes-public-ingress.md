@@ -34,7 +34,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 - A route exists only if (a) the lease is `Active` on finalized chain state, and (b) the tenant has declared public ingress for that workload in a signed spec revision (the opt-in that ADR-012 §2's gateway row names).
 - The route table is derived (ADR-056 §3): each gateway rebuilds it from finalized state and signed observations. Two gateways given the same inputs produce the same table, and any party can recompute it.
-- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next finalized read. The bound is stated as an open question (the recommended value: at most 2 finalized blocks plus one table refresh).
+- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next refresh that reads the finalized view. The refresh runs every 10 s, so the bound is the block that shows the change plus one refresh. While the chain view is stalled or late, a revoked route can stay open 60 to 90 s longer, until the view rules close all routes (see "What opens and what closes").
 
 ### 4. Abuse and amplification
 
@@ -243,7 +243,7 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 - **Option A: the tenant's own domain (#55).** The name sits in a domain the tenant controls, so the gateway cannot obtain the certificate without the tenant's cooperation. This needs decentralized DNS and does not exist yet.
 - **Option B: the client checks the tenant's key.** The workload proves its TLS key with the tenant's composite key, and the client checks that the key hashes to the name's suffix. This works for SDK and CLI clients. A browser cannot do it, so browser traffic keeps the gap.
 
-**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
+**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. For v4.0, customers use a name in their own domain only (Florian, 2026-12-24). Names the network provides come in a later version (ADR-082). The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
 
 **What Option A protects, and the exact step (GR7b).** A dishonest gateway does not need to control the zone. The name points to the gateway's address, so the gateway receives the certificate authority's HTTP or TLS validation itself, and can end TLS with a certificate it obtains. Your own domain therefore does not close the gap by itself: a CAA record must stop issuance to anyone but the tenant. The record must limit issuance to the tenant's own ACME account (`accounturi`) and to DNS validation (`validationmethods=dns-01`), which the gateway cannot answer for a name it does not control. Both parameters are defined by RFC 8657. The steps:
 
@@ -328,7 +328,7 @@ Opening: a route opens only when rules 1 to 7 hold. A missing or expired record 
 
 Closing, and when:
 
-- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh, and open connections are closed. The bound is two finalized blocks plus one refresh, as ADR-069 §4 requires.
+- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh that reads the finalized view, and open connections are closed. A stalled or lagging view is covered by the next rule.
 - A newer valid record gives another address: open connections are closed at the next refresh.
 - The chain view is too old: the finalized view is more than 90 s old by the gateway's clock (60 s, which is 20 blocks at 3 s, plus a 30 s allowance for clock and finality), or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. The view's age is the chain's own time (Timestamp.Now at the pinned head) measured against the gateway's clock, so a gateway needs a synchronised clock. A view dated more than 30 s after the gateway's clock also closes the routes. A gateway whose clock is wrong by more than 30 s fails closed in both directions: it refuses tenants until its clock is corrected rather than route what the chain would not. The log names the rule that closed the routes and the measured age or offset. Both halves are needed: a gateway kept from the chain cannot tell how far behind it is, and without this it would keep a revoked route open.
 - The provider's present key changed: no new connection until a record under the new key is held. Open connections are closed if none is held within 300 s.
@@ -634,7 +634,7 @@ still running with the same address. A stop, restart or replacement of the conta
 The proxy closes the lease's connections at once, and stops accepting, when any of these happens: the lease leaves Active
 or passes its end; the tenant stops the workload; the declaration expires or is replaced; the gateway leaves the registry
 or changes its key; the Agent's chain view is 20 finalized blocks behind or has made no progress for 60 s. Order: stop
-accepting, close connections, then stop the container. Bound: two finalized blocks plus one refresh.
+accepting, close connections, then stop the container. Bound: the Agent looks every 5 s; it closes at 20 finalized blocks behind or 60 s without progress.
 
 ### 7. Limits
 
@@ -672,8 +672,10 @@ P, the container id and address, C, the genesis, the provider account, the host_
 gateway account, its transport key and the block it was read at, the declaration's digest and expiry, and the lease's end.
 The Agent removes a line as soon as any of these changes.
 
-The socket between the Agent and the relay is the new border. Its directory is mode 0700, the socket is owned by the
-Agent, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with bounded messages.
+The socket between the Agent and the relay is the new border. The relay runs as a user of its own, neither root nor the
+Agent's. The socket's directory is owned by the Agent with the relay's group and is mode 0710, the socket is owned by the
+Agent with that group and is mode 0660, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with
+bounded messages.
 
 A relay that is taken over can do only this: ask for an endpoint proof of a (lease, P) that the Agent's table holds
 (never of text it chooses), and open connections only to the addresses and ports of the table. A firewall rule for the

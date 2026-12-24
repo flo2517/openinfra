@@ -276,6 +276,9 @@ impl LeaseEntry {
 #[derive(Debug, Default)]
 pub struct LeaseLayers {
     by_key: BTreeMap<LeaseKey, LeaseEntry>,
+    /// IL21: the blobs a try of a lease brought and verified, kept for its next try. In use until
+    /// the lease ends or is refused, or is accepted.
+    kept: BTreeMap<LeaseKey, BTreeSet<Digest>>,
     /// IL14: the chain and the commitment each lease's layers were stored for. A lease number is
     /// unique on one chain only: after a chain reset the same number is another lease.
     bindings: BTreeMap<LeaseKey, ([u8; 32], [u8; 32])>,
@@ -294,6 +297,14 @@ pub struct LeaseLayers {
     /// Declared bytes of the downloads in progress (ID2): counted against the disk limit
     /// while they run, so two downloads cannot both pass the check.
     downloading_bytes: u64,
+    /// Bytes held on Docker's disk: a layer fetch's exact unpacked size plus its compressed copy,
+    /// held from its walk until its Docker pull ends, and an ordinary pull's largest size while it
+    /// runs. Counted by every room check on that disk, so two pulls at once cannot both count the
+    /// same free room.
+    docker_held: u64,
+    /// The folder of Docker's data root: the disk Docker unpacks to. Set once the Agent reads it;
+    /// None until then, when the layer folder's disk is used.
+    docker_root: Option<std::path::PathBuf>,
     /// ADR-077 ID4: the background fetches of the delivery path (one per lease at a time).
     fetches: FetchSlots,
 }
@@ -331,6 +342,38 @@ pub const FETCH_HOLD_LIMIT: Duration = Duration::from_secs(40 * 60);
 /// After a not-yet answer, a lease's fetch waits this long before it starts again.
 pub const FETCH_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Tries of a fetch whose manifest or layer is on no holder, before the deployment is refused
+/// with the digest and the holders named. A missing object can be a publish still in progress, so
+/// it is tried a few times with a growing wait, not refused at once.
+pub const MAX_MISSING_TRIES: u32 = 6;
+
+/// How long a node may stay unreachable before a deployment is refused: a node can come back, so
+/// it is retried for this long, with the growing wait of [`missing_wait`], then refused naming it.
+pub const UNREACHABLE_BOUND: Duration = Duration::from_secs(30 * 60);
+
+/// The outcome of a fetch whose node was unreachable for `elapsed`: a retry, or a final refusal
+/// naming the node once the bound has passed.
+pub fn unreachable_outcome(
+    elapsed: Duration,
+    reason: String,
+) -> crate::function_tie::FunctionFetchError {
+    use crate::function_tie::FunctionFetchError as E;
+    if elapsed >= UNREACHABLE_BOUND {
+        E::Refused(format!(
+            "a storage node stayed unreachable for {} minutes: {reason}",
+            UNREACHABLE_BOUND.as_secs() / 60
+        ))
+    } else {
+        E::NotYet(reason)
+    }
+}
+
+/// The wait before the next try of a fetch that found its object on no holder: five seconds after
+/// the first try, doubling each time, capped at five minutes.
+pub fn missing_wait(tries: u32) -> Duration {
+    Duration::from_secs((5u64 << tries.min(6)).min(300))
+}
+
 /// ADR-077 ID4: the background image fetches, bounded overall and per tenant, in a line that
 /// gives each tenant its turn. A fetch runs on its own task, so no delivery waits for a
 /// download. Cancelled, with its reserved bytes returned, when its lease ends. The restored
@@ -342,6 +385,14 @@ pub struct FetchSlots {
     ready: BTreeMap<LeaseKey, String>,
     refused: BTreeMap<LeaseKey, String>,
     not_before: BTreeMap<LeaseKey, Instant>,
+    /// Tries per lease whose object was on no holder (see [`MAX_MISSING_TRIES`]).
+    missing: BTreeMap<LeaseKey, u32>,
+    /// When each lease's node was first unreachable, cleared on success (see [`UNREACHABLE_BOUND`]).
+    unreachable_since: BTreeMap<LeaseKey, Instant>,
+    /// Tries per lease whose node was unreachable: they wait as [`missing_wait`] does (IL16).
+    unreachable_tries: BTreeMap<LeaseKey, u32>,
+    /// Tries per lease that ended not yet, for any cause: one growing wait (IL19).
+    not_yet_tries: BTreeMap<LeaseKey, u32>,
     /// RD3c: the reads abandoned for a lease, each with its helper's "finished" flag. While one
     /// is unfinished, its account starts no fetch, and the overall cap counts it.
     stuck: Vec<(LeaseKey, Arc<AtomicBool>)>,
@@ -433,13 +484,21 @@ impl FetchSlots {
         }
         match result {
             Ok(reference) => {
+                self.missing.remove(&key);
+                self.not_yet_tries.remove(&key);
+                self.note_reachable(key);
                 self.ready.insert(key, reference);
             }
             Err(FunctionFetchError::Refused(reason)) => {
                 self.refused.insert(key, reason);
             }
             Err(FunctionFetchError::NotYet(_)) => {
-                self.not_before.insert(key, Instant::now() + FETCH_BACKOFF);
+                // IL19: one growing wait for every not-yet cause, so a cause that is not named
+                // anywhere still waits the growing way, and never retries every few seconds.
+                let tries = self.not_yet_tries.entry(key).or_insert(0);
+                let wait = missing_wait(*tries);
+                *tries += 1;
+                self.not_before.insert(key, Instant::now() + wait);
             }
             Err(FunctionFetchError::LeaseEnded) => {}
         }
@@ -447,6 +506,44 @@ impl FetchSlots {
 
     /// IL11/IL12: a refusal for good decided outside a fetch (a deploy the Agent refused for
     /// good). The lease keeps no ready answer and starts nothing more.
+    /// When `key`'s node was first found unreachable (`now` the first time).
+    pub fn note_unreachable(&mut self, key: LeaseKey, now: Instant) -> Instant {
+        *self.unreachable_since.entry(key).or_insert(now)
+    }
+
+    /// Counts one more try of `key` whose node was unreachable; returns the tries so far (IL16).
+    pub fn note_unreachable_try(&mut self, key: LeaseKey) -> u32 {
+        let tries = self.unreachable_tries.entry(key).or_insert(0);
+        *tries += 1;
+        *tries
+    }
+
+    /// A try of `key` ended with a node that answered, or with a result other than unreachable:
+    /// the outage is over, so a later outage starts its own clock (IL16).
+    pub fn note_reachable(&mut self, key: LeaseKey) {
+        self.unreachable_since.remove(&key);
+        self.unreachable_tries.remove(&key);
+    }
+
+    /// The unreachable or stalled tries of `key` so far (test support, IL16/IL18).
+    #[cfg(test)]
+    pub fn unreachable_tries_of(&self, key: LeaseKey) -> u32 {
+        self.unreachable_tries.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Whether an outage of `key` has started and not ended (test support, IL16/IL18).
+    #[cfg(test)]
+    pub fn outage_started(&self, key: LeaseKey) -> bool {
+        self.unreachable_since.contains_key(&key)
+    }
+
+    /// Counts one more try of `key` whose object was on no holder; returns the tries so far.
+    pub fn note_missing(&mut self, key: LeaseKey) -> u32 {
+        let tries = self.missing.entry(key).or_insert(0);
+        *tries += 1;
+        *tries
+    }
+
     pub fn refuse(&mut self, key: LeaseKey, reason: String) {
         self.ready.remove(&key);
         self.not_before.remove(&key);
@@ -468,6 +565,11 @@ impl FetchSlots {
         self.ready.retain(|key, _| key.lease != lease);
         self.refused.retain(|key, _| key.lease != lease);
         self.not_before.retain(|key, _| key.lease != lease);
+        // IL16: a lease number on another chain starts with no counts of its own.
+        self.missing.retain(|key, _| key.lease != lease);
+        self.unreachable_since.retain(|key, _| key.lease != lease);
+        self.unreachable_tries.retain(|key, _| key.lease != lease);
+        self.not_yet_tries.retain(|key, _| key.lease != lease);
     }
 
     /// Every lease the slots hold anything for (RD2: a lease with a fetch running and no record
@@ -714,6 +816,18 @@ impl LeaseLayers {
         for key in keys {
             blobs.extend(self.end_lease(key, mirror).blobs);
         }
+        // IL21: the blobs kept for the lease's next try are given back with it.
+        let kept: Vec<LeaseKey> = self
+            .kept
+            .keys()
+            .filter(|key| key.lease == lease)
+            .copied()
+            .collect();
+        for key in kept {
+            if let Some(digests) = self.kept.remove(&key) {
+                blobs.extend(digests);
+            }
+        }
         EndedLease { blobs }
     }
 
@@ -790,6 +904,31 @@ impl LeaseLayers {
         self.downloading_bytes
     }
 
+    /// The bytes held on Docker's disk now (see `reserve_docker`).
+    pub fn docker_held(&self) -> u64 {
+        self.docker_held
+    }
+
+    /// Holds `bytes` on Docker's disk until the matching `release_docker`.
+    pub fn reserve_docker(&mut self, bytes: u64) {
+        self.docker_held = self.docker_held.saturating_add(bytes);
+    }
+
+    /// Gives back bytes held by `reserve_docker`.
+    pub fn release_docker(&mut self, bytes: u64) {
+        self.docker_held = self.docker_held.saturating_sub(bytes);
+    }
+
+    /// The folder of Docker's data root, when the Agent has read it.
+    pub fn docker_root(&self) -> Option<&std::path::Path> {
+        self.docker_root.as_deref()
+    }
+
+    /// Sets the folder of Docker's data root: the disk the unpacked layers go to.
+    pub fn set_docker_root(&mut self, root: std::path::PathBuf) {
+        self.docker_root = Some(root);
+    }
+
     /// Counts these digests as in use while a fetch needs them.
     pub fn register_fetch(&mut self, digests: &[Digest]) {
         for digest in digests {
@@ -816,7 +955,98 @@ impl LeaseLayers {
             .values()
             .flat_map(|entry| entry.covered.iter().cloned())
             .chain(self.fetching.keys().cloned())
+            .chain(self.kept.values().flat_map(|set| set.iter().cloned()))
             .collect()
+    }
+
+    /// IL21: keeps the blobs a try of `key` brought, for its next try. A lease that already ended
+    /// keeps none.
+    /// IL25: one kept set per tenant. A later try of another lease of the same tenant replaces the
+    /// earlier set, and the blobs of the replaced set are returned for the caller to remove when
+    /// no lease needs them.
+    pub fn keep_verified(&mut self, key: LeaseKey, digests: &[Digest]) -> Vec<Digest> {
+        if self.ended_since(key.lease, 0) {
+            return Vec::new();
+        }
+        let others: Vec<LeaseKey> = self
+            .kept
+            .keys()
+            .filter(|other| other.tenant == key.tenant && **other != key)
+            .copied()
+            .collect();
+        let mut replaced = Vec::new();
+        for other in others {
+            if let Some(set) = self.kept.remove(&other) {
+                replaced.extend(set);
+            }
+        }
+        self.kept
+            .entry(key)
+            .or_default()
+            .extend(digests.iter().cloned());
+        replaced
+    }
+
+    /// IL23: whether a try of `key` kept this blob for its next try. Only the lease's own set
+    /// counts: a file another lease or tenant left in the folder is not kept for this one.
+    pub fn holds_kept(&self, key: LeaseKey, digest: &Digest) -> bool {
+        self.kept.get(&key).is_some_and(|set| set.contains(digest))
+    }
+
+    /// IL29: the kept sets no fetch is using, the lowest lease number (the oldest) first, with
+    /// their blobs. The caller picks which to give back.
+    pub fn idle_kept(&self, except: Option<LeaseKey>) -> Vec<(LeaseKey, Vec<Digest>)> {
+        let mut idle: Vec<(LeaseKey, Vec<Digest>)> = self
+            .kept
+            .iter()
+            .filter(|(key, set)| {
+                Some(**key) != except && !set.iter().any(|d| self.fetching.contains_key(d))
+            })
+            .map(|(key, set)| (*key, set.iter().cloned().collect()))
+            .collect();
+        idle.sort_by_key(|(key, _)| key.lease);
+        idle
+    }
+
+    /// IL29: the blobs in use by live leases and fetches, not counting the kept sets.
+    pub fn digests_in_use_uncounted(&self) -> BTreeSet<Digest> {
+        self.by_key
+            .values()
+            .flat_map(|entry| entry.covered.iter().cloned())
+            .chain(self.fetching.keys().cloned())
+            .collect()
+    }
+
+    /// IL29: the blobs kept by any lease not in `except`.
+    pub fn kept_digests_except(&self, except: &[LeaseKey]) -> BTreeSet<Digest> {
+        self.kept
+            .iter()
+            .filter(|(key, _)| !except.contains(key))
+            .flat_map(|(_, set)| set.iter().cloned())
+            .collect()
+    }
+
+    /// IL29: gives back the kept sets of these leases; returns their blobs for the caller to remove
+    /// when no lease needs them.
+    pub fn take_kept(&mut self, keys: &[LeaseKey]) -> Vec<Digest> {
+        let mut given = Vec::new();
+        for key in keys {
+            if let Some(set) = self.kept.remove(key) {
+                given.extend(set);
+            }
+        }
+        given
+    }
+
+    /// IL21: the lease's blobs are covered now (accepted), so nothing is kept for it.
+    pub fn forget_kept(&mut self, key: LeaseKey) {
+        self.kept.remove(&key);
+    }
+
+    /// The number of leases with kept blobs (test support, IL21).
+    #[cfg(test)]
+    pub fn kept_leases(&self) -> usize {
+        self.kept.len()
     }
 
     /// The lease a name belongs to, for the serve path's liveness check (FN7).
@@ -1567,5 +1797,156 @@ mod ended_leases_tests {
             "127.0.0.1:5055/old@sha256:aa".into(),
             "127.0.0.1:5055"
         ));
+    }
+}
+
+#[cfg(test)]
+mod missing_object_tests {
+    use super::*;
+
+    fn key(lease: u64) -> LeaseKey {
+        LeaseKey {
+            tenant: TenantAccount::from_committed_lease([7u8; 32]),
+            lease,
+        }
+    }
+
+    /// An object on no holder is counted per lease: the count reaches the bound on the last try,
+    /// and the bound is six, so a missing manifest is refused after six tries, not thirty-seven.
+    #[test]
+    fn a_missing_object_is_counted_up_to_the_bound() {
+        let mut slots = FetchSlots::default();
+        for expected in 1..=MAX_MISSING_TRIES {
+            assert_eq!(slots.note_missing(key(4)), expected);
+        }
+        assert_eq!(MAX_MISSING_TRIES, 6);
+        // Another lease counts on its own.
+        assert_eq!(slots.note_missing(key(5)), 1);
+    }
+
+    /// The wait grows with each try and is capped at five minutes.
+    #[test]
+    fn the_wait_for_a_missing_object_grows_and_is_capped() {
+        assert_eq!(missing_wait(0), Duration::from_secs(5));
+        assert_eq!(missing_wait(1), Duration::from_secs(10));
+        assert_eq!(missing_wait(2), Duration::from_secs(20));
+        assert!(missing_wait(3) > missing_wait(2));
+        assert_eq!(missing_wait(20), Duration::from_secs(300));
+    }
+
+    /// A NotYet fetch of a lease whose object is missing waits the growing time, not the fixed
+    /// five seconds: the hold `finish` sets is at least `missing_wait` of the count so far.
+    #[test]
+    fn a_retry_of_a_missing_object_waits_longer_than_a_plain_retry() {
+        let mut slots = FetchSlots::default();
+        let k = key(9);
+        let now = Instant::now();
+        let flag = Arc::new(AtomicBool::new(false));
+        for _ in 0..4 {
+            slots.running.insert(k, (Arc::clone(&flag), now));
+            slots.note_missing(k);
+            slots.finish(
+                k,
+                &flag,
+                Err(FunctionFetchError::NotYet(
+                    "the image manifest is on no storage node".into(),
+                )),
+            );
+        }
+        let hold = *slots.not_before.get(&k).expect("a hold after a retry");
+        assert!(hold.duration_since(now) >= missing_wait(3) - Duration::from_millis(50));
+        assert!(hold.duration_since(now) > FETCH_BACKOFF);
+    }
+}
+
+#[cfg(test)]
+mod unreachable_tests {
+    use super::*;
+
+    fn key_of(lease: u64) -> LeaseKey {
+        LeaseKey {
+            tenant: TenantAccount::from_committed_lease([7; 32]),
+            lease,
+        }
+    }
+
+    /// IL19: a try that ends not yet waits the growing way whatever its cause; a cause that is
+    /// named nowhere (here, an unreachable node) is no exception. Without the rule a flat 5 s.
+    #[test]
+    fn unreachable_tries_wait_the_growing_way_not_the_flat_backoff() {
+        let mut slots = FetchSlots::default();
+        let key = key_of(1);
+        let flag = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        for _ in 0..4 {
+            slots.running.insert(key, (Arc::clone(&flag), now));
+            slots.note_unreachable_try(key);
+            slots.finish(key, &flag, Err(FunctionFetchError::NotYet("down".into())));
+        }
+        let hold = slots.not_before[&key].duration_since(now);
+        assert!(
+            hold >= missing_wait(3) - Duration::from_millis(50),
+            "held {hold:?}, expected the growing wait {:?}",
+            missing_wait(3)
+        );
+    }
+
+    #[test]
+    fn a_try_that_is_not_unreachable_starts_a_new_outage_clock() {
+        let mut slots = FetchSlots::default();
+        let key = key_of(2);
+        let first = Instant::now();
+        slots.note_unreachable(key, first);
+        slots.note_reachable(key);
+        let later = first + Duration::from_secs(1800);
+        assert_eq!(slots.note_unreachable(key, later), later);
+    }
+
+    #[test]
+    fn cancel_lease_forgets_the_counts_of_that_lease() {
+        let mut slots = FetchSlots::default();
+        let key = key_of(3);
+        slots.note_unreachable(key, Instant::now());
+        slots.note_unreachable_try(key);
+        slots.note_missing(key);
+        slots.cancel_lease(3);
+        assert!(slots.unreachable_since.is_empty());
+        assert!(slots.unreachable_tries.is_empty());
+        assert!(slots.missing.is_empty());
+    }
+
+    use crate::function_tie::FunctionFetchError as E;
+
+    #[test]
+    fn unreachable_retries_until_the_bound_then_refuses_naming_the_node() {
+        let reason = "layer sha256:aa: the node could not be reached".to_string();
+        assert!(matches!(
+            unreachable_outcome(Duration::from_secs(0), reason.clone()),
+            E::NotYet(_)
+        ));
+        assert!(matches!(
+            unreachable_outcome(UNREACHABLE_BOUND - Duration::from_secs(1), reason.clone()),
+            E::NotYet(_)
+        ));
+        match unreachable_outcome(UNREACHABLE_BOUND, reason.clone()) {
+            E::Refused(text) => {
+                assert!(text.contains("stayed unreachable for 30 minutes"), "{text}");
+                assert!(text.contains("could not be reached"), "{text}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreachable_since_is_kept_until_success() {
+        let mut slots = FetchSlots::default();
+        let key = LeaseKey {
+            tenant: TenantAccount::from_committed_lease([7; 32]),
+            lease: 1,
+        };
+        let first = Instant::now();
+        assert_eq!(slots.note_unreachable(key, first), first);
+        let later = first + Duration::from_secs(60);
+        assert_eq!(slots.note_unreachable(key, later), first);
     }
 }

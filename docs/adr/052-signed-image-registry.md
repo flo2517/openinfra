@@ -401,14 +401,35 @@ that hung (a registry that accepts the connection and never answers) held the lo
 pull timeout, so a Stop of another workload on the same Agent waited behind it and could miss its
 deadline.
 
+CP2b (the Agent's pull limits, as they stand now): a deploy whose image must be pulled is answered at once
+with the pulling message while its pull runs in the background, and the Control Plane reads that answer as its own
+busy kind. A failed background pull is kept for the next ask as a counted failure. A background pull that no ask
+comes for in 90 s is cancelled, and its record is withdrawn when this deployment created it; a pull awaited inline
+(the chain path) is never cancelled for lack of asks. A tenant refused a place waits in a bounded line, and keeps its
+turn while it asks again within 90 s of its last ask. When others wait, a pull that moves too few bytes while it
+downloads gives its place up. One of the places is kept for a tenant proven on this Agent: one whose workload has
+been Running for ten minutes on a lease confirmed on chain, read from the stored records, so a workload started and
+stopped at once proves nothing. A proven tenant holds one pull of that place at a time. A tenant that is not proven,
+or has no tenant (the gRPC path), may take the other places.
+No pull has a total time limit while it moves bytes and nobody waits for its place. A pull that someone waits for
+is ended busy, not counted, after 10 minutes (the Control Plane gives up its own wait at 30). Only one such cut, or
+one slow cut, is taken per 30 seconds across all pulls, the oldest first, so one waiter ends one pull. No pull may run
+longer than 90 minutes: the chain drops an unstarted lease 4096 blocks after scheduling, which is at least 102
+minutes at the fastest legal block cadence. Each pull is bounded in size: it is refused once its layers announce, or it has moved, more than 10 GiB,
+compressed; that refusal is final, since the same image is never smaller. A provider may set the bound with
+OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES (a positive number of bytes; any other value keeps 10 GiB). The Docker disk keeps a floor of the larger
+of 10 GiB and 10 percent of the disk: a pull does not start unless the disk keeps that floor plus 10 GiB, and a pull
+that brings the disk under the floor is ended busy, the newest first. An Agent that cannot see the disk keeps the
+180 s limit on each pull. The give-up texts are one shared vector (protocol/testvectors/pull_given_up.json).
+
 The order of operations for a deploy is now:
 
 1. Under the lock: the request checks, the tenant grant, the volume checks, and the reservation of
    the workload's record. The reservation holds the workload's place while its image comes in. A
    workload that cannot pull now, or whose pull is already in flight, is refused as busy before
    anything is reserved or written (see 3).
-2. Outside the lock: the image pull (`prepare_image`), bounded by a deadline (240 s; the pull's own
-   180 s timeout sits inside it). A Stop of the workload cancels this pull.
+2. Outside the lock: the image pull (`prepare_image`), with no total deadline while it moves bytes (see the
+   limits above). A Stop of the workload cancels this pull.
 3. Limits: at most 4 pulls in flight on an Agent, and at most 2 of them for one tenant (the tenant
    key is the tenant account, or none for a workload without a tenant). A workload refused by a
    limit is refused as busy (`BusyRefusal`, sent to the Control Plane as `ResourceExhausted`). Nothing
@@ -438,9 +459,15 @@ Clarifications the limits do not cover:
 
 - A pull that makes no progress is given up. Progress is a rise of the downloaded bytes of the layers
   while any layer downloads: 30 s without one is the limit (PQ3b, PQ11). After the last layer has
-  left the download phase, Docker's verify and extract get 120 s of silence. The 240 s deadline still
-  bounds the whole pull. The 30 s rule was read in Docker's source for the containerd image store and
+  left the download phase, Docker's verify and extract get 120 s of silence. The total limits are those
+  above: 10 minutes with a waiter, 90 minutes without one. The 30 s rule was read in Docker's source for the containerd image store and
   in the classic store's event rule; it is not yet measured on every image store (open point below).
+  The same 30 s limit covers the wait for the first event: a registry that sends no
+  status within 30 s of the request is given up at 30 s, before Docker's own timeout (about 70 s on a
+  registry that never answers). A healthy registry that takes more than 30 s to answer is given up the
+  same way. That attempt ends as an Agent refusal (AGENT_DEPLOY_FAILED), and the Control Plane retries
+  the deploy after 5 s. The workload ends FAILED for the tenant only when the Control Plane's attempt cap
+  is reached (default 10, issue #138), not on the first slow answer.
 - When all 4 slots are taken, a newcomer may take the place of the oldest pull older than 60 s of the
   tenant holding the most pulls, if that tenant holds at least two and more than the newcomer does
   (PQ3c, PQ10). A tenant's only pull is never evicted. The place is given only once the newcomer holds
@@ -481,3 +508,24 @@ slot is free.
 Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is waited for by the
 Control Plane through the busy wait this amendment adds (`AGENT_BUSY`, bounded by the same limit as
 the registrar's busy wait).
+
+Measured on the CI runner (run 51586973088, Docker on ubuntu-24.04, a 1 GiB data root): a pull cut after
+some layers finished does not keep them. The next try downloads and extracts those layers again, and the disk is
+given back in full at each cut. The measurement test measure_a_cut_pull_does_not_keep_its_finished_layers asserts
+this fact, and turns red if Docker starts to keep finished layers.
+
+The rule for a pull that someone waits for:
+
+- At 10 minutes, the pull is cut busy, as before, unless it may take the ten more minutes. It may when no other
+  pull holds them (one per Agent), when no other running pull was first cut earlier, and when its account did not
+  have the last ten more minutes while another account is pulling. A gRPC pull with no tenant counts as its own
+  account. The first cut of a deployment is kept until it has had the ten more minutes, finishes or stops, at most
+  90 minutes after its last ask.
+- A pull that still runs at 20 minutes while someone waits ends at once, counted as given up, with the text "did not
+  finish within 20 minutes while others waited; this provider is too busy or too slow for this image now; try
+  another provider; the place is given up". It does not wait for the cut gap.
+- A pull that nobody waits for is not ended. A waiter that comes after 20 minutes gets a busy answer, not a count, unless its pull is the one that had the ten more minutes: that pull's end at 20 minutes is counted.
+
+The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
+
+The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.

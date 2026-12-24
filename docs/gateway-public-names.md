@@ -21,7 +21,9 @@ References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, includi
 
 This needs no decentralized DNS, but it needs a zone you control. See ADR-069 GR7b.
 
-**A name we provide (trials only).** The name sits in a domain the platform controls. A gateway that is dishonest and controls that domain could obtain a valid certificate for the name and read the content of the traffic. An honest gateway sees only the name, never the content.
+Once the public name resolves to a gateway and its route is declared, check the route end to end: `curl -v https://<your-name>/` must reach your workload, and the certificate must carry your name. Then move the site when you need to: point the A and AAAA records at the new gateway's addresses, declare the route there, and withdraw the declaration on the old gateway. The old route stops at its expiry or when you withdraw it. Until the tenant tool declares names, the first two steps are done by hand.
+
+**A name we provide (not offered in v4.0).** The name sits in a domain the platform controls. A gateway that is dishonest and controls that domain could obtain a valid certificate for the name and read the content of the traffic. An honest gateway sees only the name, never the content.
 
 > **Warning.** A site on a provided name is not protected from a dishonest gateway. Do not put real customer data, credentials or secrets behind a provided name. Use it to try the platform, and move to your own domain before anything sensitive goes live.
 

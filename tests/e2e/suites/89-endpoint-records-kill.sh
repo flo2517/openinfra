@@ -150,6 +150,7 @@ validator_dir="$repo_root/deployments/local/validators"
 join_provider() {
   local dir="$1" label="$2" verify_out
   mkdir -p "$dir"
+  agent_disk_settings
   (cd "$dir" && "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null) || fail "agent-cli init failed for $label"
   prepare_agent_for_bonded_join "$dir" "$label" || fail "could not fund and point $label at the dev node"
   joined_account="$(cd "$dir" && "$E2E_BIN_DIR/agent-cli" account)"

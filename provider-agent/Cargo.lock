@@ -110,6 +110,7 @@ dependencies = [
  "agent-tls",
  "anyhow",
  "async-trait",
+ "bollard",
  "clap",
  "ed25519-dalek",
  "hex",
@@ -171,11 +172,13 @@ name = "agent-executor"
 version = "0.1.0"
 dependencies = [
  "agent-api",
+ "agent-chain",
  "agent-core",
  "anyhow",
  "async-trait",
  "bollard",
  "chrono",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "hyper 0.14.32",

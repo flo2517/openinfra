@@ -7,7 +7,8 @@ name: Nightly kill-Control-Plane
 
 on:
   # Re-enabled once group 90 was green on main (issue #338). Suite 90 runs in
-  # pull mode and with the on-chain scheduling flag off, as its parallel group does.
+  # pull mode with the on-chain scheduling flag on (the dev-stack input below), so
+  # K8 runs through suite 99 and is not skipped.
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:

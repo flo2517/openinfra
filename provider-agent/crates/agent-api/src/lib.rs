@@ -92,6 +92,31 @@ impl std::fmt::Display for BusyRefusal {
 
 impl std::error::Error for BusyRefusal {}
 
+/// A counted end of an image pull on this provider: the place is given up here (CP28 (c)). The answer carries
+/// `gave_up`, so the Control Plane ends the attempt without another try here.
+#[derive(Debug)]
+pub struct GaveUpRefusal(pub String);
+
+impl std::fmt::Display for GaveUpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUpRefusal {}
+
+/// The answer to a deployment that the Agent refused for a reason other than busy. CP28 (c): a counted end sets
+/// `gave_up` (by its type, never by its text), so the Control Plane ends the attempt here; any other refusal keeps
+/// the retry it had.
+fn refusal_response(error: &anyhow::Error) -> DeployResponse {
+    DeployResponse {
+        success: false,
+        container_id: "".to_string(),
+        error: error.to_string(),
+        gave_up: error.is::<GaveUpRefusal>(),
+    }
+}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
@@ -960,6 +985,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     success: true,
                     container_id,
                     error: "".to_string(),
+                    gave_up: false,
                 }))
             }
             // PQ6: a busy refusal is a gRPC ResourceExhausted, so the Control Plane waits for it
@@ -968,11 +994,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 if let Some(BusyRefusal(reason)) = e.downcast_ref::<BusyRefusal>() {
                     return Err(Status::resource_exhausted(reason.clone()));
                 }
-                Ok(Response::new(DeployResponse {
-                    success: false,
-                    container_id: "".to_string(),
-                    error: e.to_string(),
-                }))
+                Ok(Response::new(refusal_response(&e)))
             }
             Ok(Err(_)) => Err(Status::internal(
                 "Responder dropped without sending response",
@@ -1945,6 +1967,22 @@ mod tests {
 
         assert_eq!(status.code(), tonic::Code::NotFound);
         assert!(status.message().contains("missing-workload"));
+    }
+
+    #[test]
+    fn a_counted_give_up_sets_gave_up_and_other_refusals_do_not() {
+        let counted = anyhow::Error::new(GaveUpRefusal(
+            "the image pull of workload w made no progress for 30s; the place is given up"
+                .to_string(),
+        ));
+        let response = refusal_response(&counted);
+        assert!(!response.success && response.gave_up);
+        assert_eq!(response.error, counted.to_string());
+        // The text alone does not make a counted end: only the type does.
+        let text_only = anyhow::anyhow!("the place is given up");
+        assert!(!refusal_response(&text_only).gave_up);
+        let other = anyhow::anyhow!("lease 7 is not open");
+        assert!(!refusal_response(&other).gave_up);
     }
 
     #[test]
@@ -5384,10 +5422,13 @@ mod image_layers_field_tests {
         bytes
     }
 
-    // F17-1: this build refuses a spec carrying field 17, with the real supported list
-    // and the generated type. Turning the mirror on means editing this test.
+    // F17-1: the spec check admits field 17 (ADR-077) with the real supported list and the
+    // generated type. What still refuses it is the layers source, which is off by default: the
+    // handler refuses it with "source is off" (specdelivery's
+    // an_ordinary_spec_with_layers_is_refused_while_the_source_is_off), and the push path refuses
+    // field 17 outright.
     #[test]
-    fn a_spec_carrying_field_17_is_refused_by_this_build() {
+    fn a_spec_carrying_field_17_passes_the_spec_check_and_is_left_to_the_layers_source() {
         let request = DeployRequest {
             image_layers: Some(ImageLayers {
                 manifest_digest: format!("sha256:{}", "a".repeat(64)),
@@ -5395,14 +5436,11 @@ mod image_layers_field_tests {
             ..Default::default()
         };
         let spec = with_salt(&request);
-        let refused = agent_chain::codec::admit_spec_fields(
+        let admitted = agent_chain::codec::admit_spec_fields(
             &spec,
             agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS,
         );
-        assert!(
-            matches!(refused, Err(ref e) if e.contains("17")),
-            "{refused:?}"
-        );
+        assert!(admitted.is_ok(), "{admitted:?}");
     }
 
     #[test]
