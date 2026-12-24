@@ -83,7 +83,7 @@ pub fn set_encryption_key_call(public_key: &PublicKey) -> Vec<u8> {
 /// persisting a fresh seed when the file does not exist yet. A present file
 /// whose length is not exactly 32 bytes is a refusal, never an overwrite.
 pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey), KeyFileError> {
-    if path.exists() {
+    if path_exists(path)? {
         let seed =
             Zeroizing::new(
                 keyfile::read_private_key(path).map_err(|error| KeyFileError::Io {
@@ -128,12 +128,25 @@ pub fn reload_previous_keys(path: &Path, store: &PreviousKeys) -> Result<usize, 
     })
 }
 
-fn reload_from_file(path: &Path, store: &PreviousKeys) -> Result<usize, KeyFileError> {
-    let previous = previous_key_path(path);
-    let present = previous.try_exists().map_err(|error| KeyFileError::Io {
-        path: previous.display().to_string(),
+/// Whether a path exists. An error from looking is an error, never "absent".
+fn path_exists(path: &Path) -> Result<bool, KeyFileError> {
+    path.try_exists().map_err(|error| KeyFileError::Io {
+        path: path.display().to_string(),
         error: error.to_string(),
-    })?;
+    })
+}
+
+fn reload_from_file(path: &Path, store: &PreviousKeys) -> Result<usize, KeyFileError> {
+    // The key file itself must still be in its folder. A folder that is no longer
+    // mounted can look empty, and an empty folder must not read as deleted keys.
+    if !path_exists(path)? {
+        return Err(KeyFileError::Io {
+            path: path.display().to_string(),
+            error: "the key file is not in its folder; the replaced keys are kept".to_string(),
+        });
+    }
+    let previous = previous_key_path(path);
+    let present = path_exists(&previous)?;
     if !present {
         sync_folder_of(path)?;
         let dropped = store.len();
@@ -195,7 +208,7 @@ pub fn load_previous_keys(path: &Path) -> Result<Vec<PrivateKey>, KeyFileError> 
 /// the chain may still list any of them (the new one is published only once the
 /// Agent has started).
 pub fn replace_key_pair(path: &Path) -> Result<(), KeyFileError> {
-    if path.exists() {
+    if path_exists(path)? {
         // A file that does not load is reported, not filed with the good ones.
         let (current, _) = load_or_generate_key_pair(path)?;
         let previous = previous_key_path(path);
@@ -220,11 +233,7 @@ const SEED_LEN: usize = 32;
 /// The content of the file of replaced seeds: empty when there is none.
 fn read_previous_seeds(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
     // Only "not found" means there are no replaced keys; any other failure is an error.
-    let present = path.try_exists().map_err(|error| KeyFileError::Io {
-        path: path.display().to_string(),
-        error: error.to_string(),
-    })?;
-    if !present {
+    if !path_exists(path)? {
         return Ok(Zeroizing::new(Vec::new()));
     }
     let seeds =
@@ -522,6 +531,21 @@ mod tests {
         assert_eq!(store.len(), 1, "nothing was erased");
         let opener = ProviderEnvelopeOpener::new(current).with_previous(store);
         assert_eq!(opener.open(b"info", &sealed).expect("still opens"), b"spec");
+    }
+
+    #[test]
+    fn a_reload_keeps_every_key_when_the_key_file_itself_is_gone() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        load_or_generate_key_pair(&path).expect("first");
+        replace_key_pair(&path).expect("replace");
+        let store = PreviousKeys::new(load_previous_keys(&path).expect("kept"));
+
+        // The folder came back empty: neither file is there, so this is not a deletion.
+        std::fs::remove_file(&path).expect("take the key file away");
+        std::fs::remove_file(previous_key_path(&path)).expect("take the replaced file away");
+        assert!(reload_previous_keys(&path, &store).is_err());
+        assert_eq!(store.len(), 1, "nothing was erased from an empty folder");
     }
 
     #[test]
