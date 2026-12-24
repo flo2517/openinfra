@@ -15,6 +15,7 @@ agent-snapshot = { path = "../agent-snapshot" }
 agent-inventory = { path = "../agent-inventory" }
 agent-mesh = { path = "../agent-mesh" }
 agent-storage = { path = "../agent-storage" }
+bollard = "0.15"
 clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
 tracing = "0.1"
