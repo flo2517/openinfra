@@ -3581,6 +3581,55 @@ impl DockerExecutor {
         })
     }
 
+    /// The stop of a workload, then the release of its network and layers. `at_term`: because its
+    /// lease's term is over.
+    async fn stop_and_release(&self, workload_id: &str, at_term: bool) -> Result<()> {
+        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
+        self.cancel_pull(workload_id);
+        let _guard = self.operation_lock.lock().await;
+        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
+        self.cancel_pull(workload_id);
+        if at_term {
+            self.mark_term_end(workload_id).await;
+        }
+        let result = self.stop_locked(workload_id).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
+        }
+        result
+    }
+
+    /// ADR-039 Amendment 7: marks a workload stopped at its term's end, only when Docker says its
+    /// container runs now. One that crashed or was stopped before did not stop because the term
+    /// ended, and in doubt nothing is marked. A managed database's own record is never marked.
+    async fn mark_term_end(&self, workload_id: &str) {
+        let Ok(record) = self.state.workload(workload_id) else {
+            return;
+        };
+        if record.phase != WorkloadPhase::Running
+            || agent_core::local_state::is_database_record_id(workload_id)
+        {
+            return;
+        }
+        let Some(container_id) = record.container_id.as_deref() else {
+            return;
+        };
+        if !matches!(self.engine.inspect(container_id).await, Ok(seen) if seen.running) {
+            return;
+        }
+        if let Err(error) = self.state.mark_term_end(&record) {
+            warn!(%workload_id, %error, "the end of the term is not marked: this stop gets no signed entry");
+        }
+    }
+
     /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
     async fn stop_locked(&self, workload_id: &str) -> Result<()> {
         // ADR-028 §4: Stop is idempotent for a workload_id already
@@ -5019,7 +5068,12 @@ impl DockerExecutor {
             let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            match Executor::stop(self, &record.workload_id).await {
+            let ended = if foreign {
+                Executor::stop(self, &record.workload_id).await
+            } else {
+                self.stop_at_term(&record.workload_id).await
+            };
+            match ended {
                 Ok(()) => {
                     if foreign {
                         warn!(
@@ -6645,24 +6699,11 @@ impl Executor for DockerExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
-        self.cancel_pull(workload_id);
-        let _guard = self.operation_lock.lock().await;
-        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
-        self.cancel_pull(workload_id);
-        let result = self.stop_locked(workload_id).await;
-        // KC16: the network and the image layers are released only once the stop has finished. A
-        // failed stop may leave the container running, so its network and its layers stay until a
-        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
-        // container (the record still names it) is not finished either.
-        if result.is_ok() && self.stop_finished(workload_id) {
-            if let Some(account) = self.tenant_of_workload(workload_id) {
-                self.release_tenant_network(account).await;
-            }
-            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-            self.release_image_layers(workload_id).await;
-        }
-        result
+        self.stop_and_release(workload_id, false).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.stop_and_release(workload_id, true).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -7060,6 +7101,11 @@ impl Executor for RoutingExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?.stop_at_term(workload_id).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -15031,6 +15077,83 @@ mod tests {
             1,
             "the container must actually have been stopped"
         );
+    }
+
+    /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
+    /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
+    #[tokio::test]
+    async fn only_a_running_workload_is_marked_at_the_end_of_its_term() {
+        for (case, marked) in [
+            ("runs", true),
+            ("crashed", false),
+            ("failed", false),
+            ("off", false),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            if case != "off" {
+                executor.state.enable_term_end_marks();
+            }
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            });
+            let workload_id = request.workload_id.clone();
+            executor.deploy(request).await.expect("deploy");
+            let mut record = executor.state.workload(&workload_id).expect("record");
+            record.lease_id = "7".to_string();
+            if case == "crashed" || case == "failed" {
+                engine.observations.lock().unwrap().insert(
+                    record.container_id.clone().expect("container"),
+                    ContainerObservation {
+                        running: false,
+                        status: "exited".to_string(),
+                    },
+                );
+            }
+            if case == "failed" {
+                record.phase = WorkloadPhase::Failed;
+            }
+            executor.state.store_workload(&record).expect("store");
+            let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            executor
+                .enforce_lease_expiry(at(1_700_000_100))
+                .await
+                .expect("before");
+            assert!(executor.state.term_ends().expect("marks").is_empty());
+            executor
+                .enforce_lease_expiry(at(1_700_000_500))
+                .await
+                .expect("after");
+            let expected = if marked {
+                vec![(workload_id, 7)]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                executor.state.term_ends().expect("marks"),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// A stop for another reason is not the end of the term.
+    #[tokio::test]
+    async fn an_ordinary_stop_leaves_no_term_end_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        executor.state.enable_term_end_marks();
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.lease_id = "7".to_string();
+        executor.state.store_workload(&record).expect("store");
+        Executor::stop(&executor, &workload_id).await.expect("stop");
+        assert!(executor.state.term_ends().expect("marks").is_empty());
     }
 
     const PASS: std::time::SystemTime = std::time::UNIX_EPOCH;

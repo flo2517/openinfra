@@ -130,6 +130,11 @@ pub trait EventHeadStore: Send + Sync {
     /// Persists one attestation request before it is queued. Durable when it
     /// returns; the returned id orders the requests.
     fn push_pending(&self, record: &[u8]) -> Result<u64>;
+    /// Persists the request for a workload stopped at its term's end and clears
+    /// its mark, in one step (ADR-039 Amendment 7). `None`: there is no mark.
+    fn push_term_end(&self, _workload_id: &str, _record: &[u8]) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Removes a request once the Control Plane has accepted its entry.
     fn remove_pending(&self, id: u64) -> Result<()>;
     /// Every pending request, oldest first.
@@ -170,6 +175,10 @@ pub trait EventHeadStore: Send + Sync {
 impl EventHeadStore for LocalState {
     fn push_pending(&self, record: &[u8]) -> Result<u64> {
         Ok(self.push_pending_attestation(record)?)
+    }
+
+    fn push_term_end(&self, workload_id: &str, record: &[u8]) -> Result<Option<u64>> {
+        Ok(self.queue_term_end(workload_id, record)?)
     }
 
     fn remove_pending(&self, id: u64) -> Result<()> {
@@ -232,6 +241,12 @@ pub trait LeaseAnchorSource: Send + Sync {
     /// Agent then does not attest, because an anchor it cannot justify would
     /// be refused by the Control Plane.
     async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor>;
+
+    /// The same for an entry that says the lease's term is over: the anchor's
+    /// block is at or past the lease's end (ADR-039 Amendment 7, point 2).
+    async fn anchor_past_term(&self, lease_id: u64) -> Result<ChainAnchor> {
+        self.anchor_for_lease(lease_id).await
+    }
 }
 
 /// Anchors on the chain verifier's finalized head.
@@ -258,6 +273,30 @@ impl LeaseAnchorSource for ChainLeaseAnchors {
             .into());
         }
         let head = self.verifier.finalized_head().await?;
+        Ok(ChainAnchor {
+            lease_id,
+            block_hash: head.hash,
+        })
+    }
+
+    async fn anchor_past_term(&self, lease_id: u64) -> Result<ChainAnchor> {
+        let Some(lease) = self.verifier.read_lease(lease_id).await? else {
+            return Err(HealableRefusal(format!(
+                "lease {lease_id} is not on chain at the finalized head"
+            ))
+            .into());
+        };
+        // This is another read than the one that found the term over. A node
+        // behind the first one answers an older head: the entry waits, since one
+        // signed there would never pass a reader's check, and is never signed again.
+        let head = self.verifier.finalized_head().await?;
+        if head.number < u64::from(lease.end) {
+            return Err(HealableRefusal(format!(
+                "lease {lease_id} ends at block {} and the finalized head read is {}",
+                lease.end, head.number
+            ))
+            .into());
+        }
         Ok(ChainAnchor {
             lease_id,
             block_hash: head.hash,
@@ -575,7 +614,16 @@ impl Signer {
         let anchor = if job.event_type == SNAPSHOT_JOB {
             self.covered_anchor(&subject, sequence - 1)?
         } else {
-            match self.anchors.anchor_for_lease(job.lease_id).await {
+            let past_term = job.payload
+                == crate::attestation_payload::stopped(
+                    crate::attestation_payload::StopReason::LeaseEnded,
+                );
+            let anchor = if past_term {
+                self.anchors.anchor_past_term(job.lease_id).await
+            } else {
+                self.anchors.anchor_for_lease(job.lease_id).await
+            };
+            match anchor {
                 Ok(anchor) => anchor,
                 Err(e) if e.downcast_ref::<PermanentRefusal>().is_some() => {
                     return Err(Failure::Refused(e))
@@ -1352,6 +1400,11 @@ impl ProviderEventEmitter {
                 return;
             }
         };
+        self.send(id, workload_id, lease_id, event_type, payload);
+    }
+
+    /// Hands a persisted request to the worker.
+    fn send(&self, id: u64, workload_id: &str, lease_id: u64, event_type: &str, payload: Vec<u8>) {
         let job = Job {
             id,
             workload_id: workload_id.to_string(),
@@ -1453,6 +1506,27 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
 
     fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
         self.record(workload_id, lease_id, "NOTICE", payload);
+    }
+}
+
+impl crate::termend::TermEndSink for ProviderEventEmitter {
+    fn term_ended(&self, workload_id: &str, lease_id: u64) -> Result<()> {
+        let payload =
+            crate::attestation_payload::stopped(crate::attestation_payload::StopReason::LeaseEnded);
+        let encoded = encode_job(workload_id, lease_id, "STOPPED", &payload)?;
+        if !self.admit() {
+            return Err(anyhow!("attestation queue is full"));
+        }
+        match self.signer.heads.push_term_end(workload_id, &encoded) {
+            Ok(Some(id)) => {
+                self.send(id, workload_id, lease_id, "STOPPED", payload);
+                Ok(())
+            }
+            outcome => {
+                self.queued.fetch_sub(1, Ordering::SeqCst);
+                outcome.map(|_no_mark| ())
+            }
+        }
     }
 }
 
@@ -2996,5 +3070,84 @@ mod tests {
         let anchors = ChainLeaseAnchors::new(chain.clone());
         assert!(anchors.anchor_for_lease(7).await.is_err());
         assert_eq!(*chain.calls.lock().unwrap(), vec!["lease"]);
+    }
+
+    /// ADR-039 Amendment 7: a node behind the one that showed the term over must
+    /// not anchor the entry below the lease's end (the fake head is block 42).
+    #[tokio::test]
+    async fn an_end_of_term_entry_is_never_anchored_before_the_leases_end() {
+        for (end, anchored) in [(42, true), (43, false)] {
+            let anchors = ChainLeaseAnchors::new(Arc::new(FakeChain {
+                lease: Some(agent_chain::codec::Lease { end, ..a_lease() }),
+                rpc_fails: false,
+                calls: Mutex::new(Vec::new()),
+            }));
+            match anchors.anchor_past_term(7).await {
+                Ok(anchor) => assert!(anchored && anchor.block_hash == [9u8; 32]),
+                Err(error) => {
+                    assert!(!anchored, "end {end}: {error}");
+                    assert!(error.downcast_ref::<HealableRefusal>().is_some());
+                }
+            }
+            assert!(anchors.anchor_for_lease(7).await.is_ok(), "others go on");
+        }
+    }
+
+    /// Its first read is behind the lease's end.
+    struct BehindOnce(Mutex<usize>);
+
+    #[async_trait]
+    impl LeaseAnchorSource for BehindOnce {
+        async fn anchor_for_lease(&self, _lease_id: u64) -> Result<ChainAnchor> {
+            unimplemented!("an end of term entry asks for an anchor past the term")
+        }
+
+        async fn anchor_past_term(&self, lease_id: u64) -> Result<ChainAnchor> {
+            let mut reads = self.0.lock().unwrap();
+            *reads += 1;
+            if *reads == 1 {
+                return Err(HealableRefusal("behind".into()).into());
+            }
+            Ok(ChainAnchor {
+                lease_id,
+                block_hash: [8u8; 32],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_term_end_mark_is_signed_once_and_only_past_the_end() {
+        use crate::termend::TermEndSink;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(LocalState::open(dir.path()).unwrap());
+        state.enable_term_end_marks();
+        state
+            .mark_term_end(&crate::tests::workload_record(
+                "w1",
+                "9",
+                agent_core::local_state::WorkloadPhase::Running,
+            ))
+            .unwrap();
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(BehindOnce(Mutex::new(0)));
+        let emitter = emitter_with(submitter.clone(), state.clone(), anchors.clone());
+        emitter.term_ended("w1", 9).unwrap();
+        emitter.term_ended("w1", 9).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.pending_attestations().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the entry is accepted");
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one entry for two asks");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(
+            sent[0].payload,
+            br#"{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}"#
+        );
+        assert_eq!(*anchors.0.lock().unwrap(), 2);
+        assert!(state.term_ends().unwrap().is_empty());
     }
 }
