@@ -7,6 +7,7 @@
 //! allows writes. A refused fence refuses the backup; there is no clean-stop fallback for a
 //! writer that is not current.
 
+use crate::rules::DATABASE_CA_NAME;
 use crate::{validate_ident, validate_image, PgError, PgSpec, Placement, SECRETS_MOUNT_PATH};
 use agent_core::epoch_fence::EpochFence;
 use agent_executor::{ContainerEngine, ContainerSpec};
@@ -16,6 +17,9 @@ use std::path::PathBuf;
 pub const PGPASS_SECRET_NAME: &str = "pgpass";
 /// libpq reads the replication credential from this file.
 pub const PGPASS_ENV: &str = "PGPASSFILE";
+/// The job's client certificate and key (ADR-058 amendment 4): made for this job, valid ten minutes, mounted under the secrets path.
+pub const JOB_CERT_NAME: &str = "job.crt";
+pub const JOB_KEY_NAME: &str = "job.key";
 
 /// The container spec of one base backup, refused unless the fence allows writes now.
 ///
@@ -75,7 +79,18 @@ pub async fn backup_job(
             format!("{PGPASS_ENV}={SECRETS_MOUNT_PATH}/{PGPASS_SECRET_NAME}"),
             // Refuses any server that does not answer with SCRAM: a container under the database's
             // name gets no clear password (review DP1).
-            "PGREQUIREAUTH=scram-sha-256".to_string(),
+            // Amendment 4: the job has no password. A certificate login sends no password request, so a scram
+            // requirement would refuse every connection (measured on PostgreSQL 16 and 18.7).
+            "PGREQUIREAUTH=none".to_string(),
+            // The job's own certificate and key, made for this job and mounted under the secrets path.
+            format!("PGSSLCERT={SECRETS_MOUNT_PATH}/{JOB_CERT_NAME}"),
+            format!("PGSSLKEY={SECRETS_MOUNT_PATH}/{JOB_KEY_NAME}"),
+            // DP24: the server's certificate is checked, host name included, against the server
+            // certificate the Agent mounted. Without this the job would accept any server answering
+            // under the database's name.
+            "PGSSLMODE=verify-full".to_string(),
+            // The database's own authority, not the server's certificate: the server certificate is signed by it.
+            format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{DATABASE_CA_NAME}"),
         ],
         cmd: vec![
             "pg_basebackup".into(),
@@ -88,8 +103,10 @@ pub async fn backup_job(
             "-D".into(),
             "-".into(),
             "-Ft".into(),
+            // DP24: `-X stream` cannot write a tar to stdout (PostgreSQL refuses it). `fetch` collects
+            // the WAL the backup needs after the data, so the tar is complete and consistent.
             "-X".into(),
-            "stream".into(),
+            "fetch".into(),
             "-c".into(),
             "fast".into(),
             "-w".into(),

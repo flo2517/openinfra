@@ -280,76 +280,6 @@ fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
 }
 
-/// The init script (DP16 revision 3): creates the tenant's role with the verified SCRAM verifier, and
-/// its database owned by that role. The role is not a superuser and cannot create roles or databases.
-/// The identifiers are validated plain names, quoted; the verifier is validated and contains no quote.
-pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, PgError> {
-    // Reuses the identifier rule of hba_conf, so one check covers both.
-    hba_conf(database, role)?;
-    // The tenant's role is never the superuser, never a built-in pg_ role, never the Agent's own.
-    if role == "postgres" || role.starts_with("pg_") || role == ADMIN_USER {
-        return Err(PgError::Refused(
-            "the tenant's role cannot be postgres, a pg_ role, or the Agent's own superuser".into(),
-        ));
-    }
-    validate_scram_verifier(verifier)?;
-    Ok(format!(
-        "CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}';\n\
-         CREATE DATABASE \"{database}\" OWNER \"{role}\";\n\
-         REVOKE CONNECT ON DATABASE \"{database}\" FROM PUBLIC;\n\
-         GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\";\n\
-         ALTER ROLE {ADMIN_USER} NOLOGIN;\n"
-    ))
-}
-
-/// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
-/// database over TLS with SCRAM and nothing else; every other connection is rejected.
-pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
-    let identifier = |name: &str| {
-        !name.is_empty()
-            && name.len() <= 63
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    if !identifier(database) || !identifier(role) {
-        return Err(PgError::Refused(
-            "the database and role names must be plain identifiers".into(),
-        ));
-    }
-    Ok(format!(
-        "# Written by the Agent (DP16 revision 3). Applied with -c hba_file=.\n\
-         local all openinfra_admin scram-sha-256\n\
-         hostssl {database} {role} 0.0.0.0/0 scram-sha-256\n\
-         hostssl {database} {role} ::/0 scram-sha-256\n\
-         host all all all reject\n\
-         local all all reject\n"
-    ))
-}
-
-/// The server's arguments (DP16 revision 3). The entrypoint passes them to its temporary init server
-/// too, so the file and TLS apply in the init phase as well.
-pub fn server_command() -> Vec<String> {
-    let dir = SECRETS_MOUNT_PATH;
-    vec![
-        "postgres".to_string(),
-        "-c".to_string(),
-        format!("hba_file={dir}/{HBA_FILE_NAME}"),
-        "-c".to_string(),
-        "ssl=on".to_string(),
-        "-c".to_string(),
-        format!("ssl_cert_file={dir}/{SERVER_CERT_NAME}"),
-        "-c".to_string(),
-        format!("ssl_key_file={dir}/{SERVER_KEY_NAME}"),
-        "-c".to_string(),
-        "ssl_groups=X25519".to_string(),
-        "-c".to_string(),
-        "ssl_min_protocol_version=TLSv1.3".to_string(),
-        "-c".to_string(),
-        // A failing init statement must not put its text, with the verifier, in the server log (DL13).
-        "log_min_error_statement=panic".to_string(),
-    ]
-}
-
 /// The files the database needs in its secret mount before it may start (DP16 revision 3). A missing
 /// file refuses the start; the database is not started without its access file and TLS material.
 pub fn check_start_files(secrets_dir: &std::path::Path) -> Result<(), PgError> {
@@ -642,6 +572,8 @@ pub mod caller;
 pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
+/// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
+pub use rules::{hba_conf, init_sql, server_command};
 
 #[cfg(test)]
 mod tests;
@@ -656,7 +588,12 @@ mod access_tests {
         // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
-        assert!(conf.contains("hostssl tenantdb tenant_app 0.0.0.0/0 scram-sha-256"));
+        // The tenant's line is samenet only, and the backup role takes its own certificate line (ADR-058 amendment 4).
+        assert!(conf.contains("hostssl \"tenantdb\" \"tenant_app\" samenet scram-sha-256"));
+        assert!(!conf.contains("0.0.0.0/0"));
+        assert!(conf.contains(
+            "hostssl replication \"openinfra_backup\" samenet cert clientcert=verify-full"
+        ));
         assert!(!conf
             .lines()
             .any(|l| l.starts_with("host ") && !l.ends_with("reject")));
@@ -712,7 +649,7 @@ mod tenant_material_tests {
             "SCRAM-SHA-256$4096:{}${}:{}",
             "c2FsdHNhbHRzYWx0c2FsdA==",
             "A".repeat(43) + "=",
-            "B".repeat(43) + "="
+            "A".repeat(43) + "="
         )
     }
 
@@ -873,7 +810,7 @@ mod revision_four_tests {
             "SCRAM-SHA-256$4096:{}${}:{}",
             "c2FsdHNhbHRzYWx0c2FsdA==",
             "A".repeat(43) + "=",
-            "B".repeat(43) + "="
+            "A".repeat(43) + "="
         );
         let sql = init_sql("tenantdb", "tenant_app", &verifier).expect("sql");
         let last = sql.trim_end().lines().last().expect("a line");
