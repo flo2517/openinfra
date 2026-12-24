@@ -12,7 +12,9 @@ const DIGEST: &str =
 #[derive(Default)]
 struct FakeEngine {
     /// Whether `inspect` reports the containers running (after a start, as Docker does).
-    report_running: bool,
+    report_running: std::sync::atomic::AtomicBool,
+    /// Makes `start` refuse (as the group step does when it cannot apply the groups).
+    start_fails: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
     fail_volume: bool,
@@ -83,6 +85,11 @@ impl ContainerEngine for FakeEngine {
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("start".into());
+        if self.start_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExecutorError::Engine(
+                "the groups could not be applied".into(),
+            ));
+        }
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -95,8 +102,13 @@ impl ContainerEngine for FakeEngine {
     }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
         Ok(ContainerObservation {
-            running: self.report_running,
-            status: if self.report_running {
+            running: self
+                .report_running
+                .load(std::sync::atomic::Ordering::SeqCst),
+            status: if self
+                .report_running
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 "running"
             } else {
                 "exited"
@@ -1681,6 +1693,86 @@ mod caller_tests {
     }
 
     /// The gate's restart of a database it stopped goes through the group step before it returns.
+    /// DP66: a paused database whose restart keeps failing is restarted only as often as the start loop
+    /// allows: START_ATTEMPTS tries, then the gate leaves it.
+    #[tokio::test]
+    async fn dp66_the_gates_restarts_stop_after_the_start_loops_limit() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp66-restart-limit");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        // The writer is back, and every restart is refused.
+        engine
+            .start_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let starts = |engine: &FakeEngine| {
+            engine
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.as_str() == "start")
+                .count()
+        };
+        for step in 0..40u64 {
+            // A newer finalized height each pass, as a live chain gives; every pass is due, so the delays
+            // do not hold a try back here. A failed restart is reported as an error of the pass.
+            let next = Epoch(Ok(Observation {
+                epoch: 3,
+                writer: "agent-a".into(),
+                finalized_height: 11 + step,
+            }));
+            let rn = DatabasePath {
+                epochs: &next,
+                state,
+                ..path(true, &next, &a)
+            };
+            let _ = recheck_write_gate(&engine, &rn, 20_000 + step * 100_000, &mut memory).await;
+        }
+
+        assert_eq!(
+            starts(&engine),
+            crate::epoch_source::START_ATTEMPTS as usize,
+            "the gate restarts a paused database no more often than the start loop"
+        );
+    }
+
     #[tokio::test]
     async fn the_gates_restart_goes_through_the_group_step() {
         let engine = FakeEngine::default();
@@ -1739,7 +1831,7 @@ mod caller_tests {
         let hook = std::sync::Arc::new(CountingHook::default());
         let restart_engine = crate::started::GuardedEngine::new(
             std::sync::Arc::new(FakeEngine {
-                report_running: true,
+                report_running: std::sync::atomic::AtomicBool::new(true),
                 ..Default::default()
             }),
             Some(hook.clone()),
@@ -2707,6 +2799,8 @@ mod start_pass_tests {
             DATABASE_ID.to_string(),
             crate::caller::GateState {
                 fence: fence_writer(2),
+                restart_attempts: 0,
+                next_restart_ms: 0,
             },
         );
         gate
@@ -2804,7 +2898,7 @@ mod start_pass_tests {
             .start_pass(&mut memory, &gate_allowing(), started)
             .await;
         assert_eq!(first.refused.len(), 1);
-        let (_, next_ms) = memory[DATABASE_ID];
+        let (_, next_ms, _) = memory[DATABASE_ID];
         assert!(
             next_ms >= 60_000,
             "the refusal waits a minute, got {next_ms} ms"
@@ -2862,6 +2956,90 @@ mod start_pass_tests {
             .await;
         assert!(pass.started.is_empty());
         assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
+    }
+
+    /// DP69: a database whose tenth start worked and which runs is not ended at the limit: its records stay as they are.
+    #[tokio::test]
+    async fn dp69_a_running_database_at_the_limit_is_not_ended() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            h.admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The tenth start worked: the container runs now.
+        h.engine
+            .report_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_ne!(
+            record.phase,
+            agent_core::local_state::WorkloadPhase::Failed,
+            "the tenth start's record is not Failed while the database runs"
+        );
+    }
+
+    /// DP65: after ten minutes up, the count of attempts starts afresh.
+    #[tokio::test]
+    async fn dp65_a_long_run_resets_the_count() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        // The database was seen up from the start of the run; the loop's clock is eleven minutes on.
+        let mut memory = crate::epoch_source::StartMemory::new();
+        memory.insert(DATABASE_ID.to_string(), (3, 0, Some(0)));
+        h.engine
+            .report_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let eleven_minutes_on = Instant::now() - std::time::Duration::from_secs(660);
+        h.admission
+            .start_pass(&mut memory, &gate_allowing(), eleven_minutes_on)
+            .await;
+        assert_eq!(
+            memory[DATABASE_ID].0, 0,
+            "after ten minutes up the count is back at zero"
+        );
+    }
+
+    /// DP64: once the last start attempt has failed, the database is Failed, not left Starting or Running.
+    #[tokio::test]
+    async fn dp64_after_the_last_attempt_the_database_is_failed() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            let pass = h
+                .admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            assert_eq!(pass.started.len(), 1);
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The next pass finds the limit reached: the database is Failed, so the heartbeat does not report it running.
+        let _ = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_eq!(record.phase, agent_core::local_state::WorkloadPhase::Failed);
     }
 
     /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while
