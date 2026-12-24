@@ -312,6 +312,11 @@ impl Mailboxes {
         &self.verifier
     }
 
+    /// The operator-configured mailboxes, validated, in the order they were given.
+    pub(crate) fn operator_bases(&self) -> &[String] {
+        &self.operator
+    }
+
     /// The lease's on-chain `DeliveryLocators` (the `schedule_workload`
     /// `delivery` argument's storage, ADR-045 §4): absent/empty = none.
     /// Each locator is the fixed 128-byte array's ASCII content trimmed at
