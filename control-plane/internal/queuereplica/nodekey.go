@@ -149,3 +149,10 @@ func InitNodeKey(path string) (*NodeSigner, error) {
 	}
 	return LoadNodeKey(path)
 }
+
+// SignRepairAnswer signs a repair answer (ADR-084 Amendment 2) with the node key. The
+// caller builds the message with queuestore.RepairAnswerMessage, so the bytes are checked
+// in one place.
+func (s *NodeSigner) SignRepairAnswer(msg []byte) []byte {
+	return ed25519.Sign(s.priv, msg)
+}

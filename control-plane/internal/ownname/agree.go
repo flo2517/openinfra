@@ -27,11 +27,12 @@ const (
 )
 
 // Agree applies the two-of-three rule to exactly three replies for one declaration's hash.
-// Silent resolvers and SERVFAIL answers are not counted.
+// Silent resolvers, SERVFAIL answers and answers without the AD flag are not counted.
 func Agree(replies [Resolvers]Reply, want [32]byte) Outcome {
 	present, absent := 0, 0
 	for _, r := range replies {
-		if !r.Answered || r.Servfail {
+		// A vote needs a validated answer (AD): an unvalidated one could be forged on the path.
+		if !r.Answered || r.Servfail || !r.AD {
 			continue
 		}
 		if !r.CNAME && HasRecord(r.Records, want) {

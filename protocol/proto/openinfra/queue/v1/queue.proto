@@ -19,6 +19,62 @@ service QueueService {
   rpc HeldEntry(HeldEntryRequest) returns (HeldEntryResponse);
   // ADR-084 amendment 1: the node's replica certificate, read-only.
   rpc ReplicaCertificate(ReplicaCertificateRequest) returns (ReplicaCertificateResponse);
+  // QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
+  // Callers: a provider of the queue's replica set only, signed by its account key (ADR-084 Amendment 2).
+  rpc RepairAnswer(RepairAnswerRequest) returns (RepairAnswerResponse);
+  // QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
+  rpc RepairRead(RepairReadRequest) returns (RepairReadResponse);
+}
+
+// QG56: a behind replica asks one healthy replica about one sequence. The challenge is the
+// behind replica's own random value, used once (ADR-084 Amendment 2).
+message RepairAnswerRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;   // 32 bytes
+  uint64 sequence = 3;
+  bytes challenge = 4;      // 32 bytes
+  // The five provider accounts of the replica set. The node recomputes the admitted commitment
+  // from them, and the caller must be one of them.
+  repeated bytes replica_set = 5;
+  // The caller's replica certificate (ADR-084 Amendment 2): provider-signed, naming the node key that signs the request.
+  bytes replica_certificate = 6;
+}
+
+// found is false when this replica does not hold the sequence; then nothing else is set.
+message RepairAnswerResponse {
+  bool found = 1;
+  bytes entry_hash = 2;     // 32 bytes
+  uint64 height = 3;        // finalized height the answer was read at
+  bytes replica_key = 4;    // 32 bytes, the node key that signs
+  bytes provider = 5;       // 32 bytes, the provider account the node key is listed under
+  bytes signature = 6;      // 64 bytes over RepairAnswerMessage
+}
+
+message RepairReadRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+  uint64 from_sequence = 3;
+  uint32 max_entries = 4;   // the node caps this too
+  uint32 max_bytes = 5;     // the node caps this too; a body larger than the cap ends the run
+  repeated bytes replica_set = 6; // as in RepairAnswerRequest
+  bytes replica_certificate = 7;  // as in RepairAnswerRequest
+}
+
+// The entries from from_sequence on, in order, with no hole. A body is only as trusted as
+// its producer signature and entry hash, which the behind replica checks itself.
+message RepairReadResponse {
+  repeated RepairBody bodies = 1;
+}
+
+message RepairBody {
+  uint64 sequence = 1;
+  bytes prev_entry_hash = 2;
+  bytes group = 3;
+  bytes payload_hash = 4;
+  bytes ciphertext_hash = 5;
+  uint64 deadline = 6;
+  bytes producer_signature = 7;
+  bytes ciphertext = 8;
 }
 
 message AppendRequest {
@@ -33,6 +89,28 @@ message AppendRequest {
   bytes composite_public_key = 9;
   bytes producer_signature = 10;
   bytes ciphertext = 11;
+  // QG56: set only on a repair. The challenge is one the behind replica issued and has not used.
+  bytes repair_challenge = 12;     // 32 bytes
+  repeated RepairEntry repair = 13;   // the quorum proof for this entry (one entry per request)
+  repeated bytes repair_replica_set = 14; // the five provider accounts; recomputes the admitted commitment
+}
+
+// QG56: proof that an entry is held by a quorum, for a replica that is behind. Only a repair
+// Append carries it. Each confirmation is the healthy replica's signature over the repair
+// message (queuereplica-style domain, see ADR-084 Amendment 2), which names the challenge,
+// the sequence, the entry hash and a recent finalized height.
+message RepairConfirmation {
+  bytes provider = 1;      // 32-byte provider account
+  bytes replica_key = 2;   // 32-byte node key that signed
+  uint64 height = 3;       // finalized height the answer was made at
+  bytes signature = 4;     // 64 bytes over the repair message
+}
+
+// One entry of a repair batch: the replayed entry with its quorum confirmations.
+message RepairEntry {
+  uint64 sequence = 1;
+  bytes entry_hash = 2;    // 32 bytes; must equal the hash of the entry below
+  repeated RepairConfirmation confirmations = 3;
 }
 
 message AppendResponse {
