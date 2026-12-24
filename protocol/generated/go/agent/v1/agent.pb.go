@@ -1553,9 +1553,9 @@ type DeployResponse struct {
 	Success     bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
 	ContainerId string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
 	Error       string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
-	// CP28 (c): true when this Agent gave the image pull up for good on this provider (a counted give-up, with
-	// "given up" in the error). The Control Plane ends the attempt without another try here. An Agent that does
-	// not set it (older Agents, which write the field as false) keeps the retry it always had.
+	// CP28 (c): true when this Agent refuses the image pull for good on this provider: an image too large for it,
+	// or a pull too long for its lease to start. The Control Plane ends the attempt without another try here. An
+	// Agent that does not set it (older Agents, which write the field as false) keeps the retry it always had.
 	GaveUp        bool `protobuf:"varint,4,opt,name=gave_up,json=gaveUp,proto3" json:"gave_up,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -1960,6 +1960,16 @@ mod tests {
     use proto::provider_agent_service_server::ProviderAgentService;
 
     #[test]
+    fn missing_workload_maps_to_grpc_not_found() {
+        let status = executor_status_error(
+            LocalStateError::WorkloadNotFound("missing-workload".to_string()).into(),
+        );
+
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert!(status.message().contains("missing-workload"));
+    }
+
+    #[test]
     fn a_counted_give_up_sets_gave_up_and_other_refusals_do_not() {
         let counted = anyhow::Error::new(GaveUpRefusal(
             "the image pull of workload w made no progress for 30s; the place is given up"

@@ -409,9 +409,9 @@ message DeployResponse {
   bool success = 1;
   string container_id = 2;
   string error = 3;
-  // CP28 (c): true when this Agent gave the image pull up for good on this provider (a counted give-up, with
-  // "given up" in the error). The Control Plane ends the attempt without another try here. An Agent that does
-  // not set it (older Agents, which write the field as false) keeps the retry it always had.
+  // CP28 (c): true when this Agent refuses the image pull for good on this provider: an image too large for it,
+  // or a pull too long for its lease to start. The Control Plane ends the attempt without another try here. An
+  // Agent that does not set it (older Agents, which write the field as false) keeps the retry it always had.
   bool gave_up = 4;
 }
 

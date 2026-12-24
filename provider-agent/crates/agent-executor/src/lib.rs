@@ -555,30 +555,33 @@ impl PullProgress {
     }
 }
 
-/// CP16: a stall or a time limit of an image pull is named for its deployment, so the Control Plane counts it
-/// as given up. The engine's own errors name the image; this one names the deployment. Decided by the error's
-/// kind, never by its text.
+/// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
+/// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
     match error {
         ExecutorError::PullStalled { silence, .. } => {
-            ExecutorError::GaveUp(stalled_pull_message(workload_id, &silence))
+            ExecutorError::Engine(stalled_pull_message(workload_id, &silence))
         }
         ExecutorError::PullTimedOut { limit, .. } => {
-            ExecutorError::GaveUp(timed_out_pull_message(workload_id, &limit))
+            ExecutorError::Engine(timed_out_pull_message(workload_id, &limit))
         }
         other => other,
     }
 }
 
-/// CP28 (c): whether a refused deployment's pull is a counted end, decided by the pull's state and the error's
-/// kind. Busy ends (evicted, contended, low disk) and a stop are never counted.
-fn counted_end(state: &PullCancel, error: &ExecutorError) -> bool {
-    match state {
-        PullCancel::Abandoned | PullCancel::Slow | PullCancel::TooLong => true,
-        PullCancel::Running => matches!(error, ExecutorError::GaveUp(_)),
-        PullCancel::Stopped | PullCancel::Evicted | PullCancel::Contended | PullCancel::LowDisk => {
-            false
-        }
+/// CP29: only two ends cannot get better on this provider, so only they are final: an image too large for it
+/// (CP28 (c), InvalidRequest, never smaller) and a pull too long for its lease to start. Every other end is one
+/// counted try of ten: a slow, too-long or abandoned pull, or a stall, can come from other tenants or a passing fault.
+fn final_end(state: &PullCancel, error: &ExecutorError) -> bool {
+    matches!(state, PullCancel::StartLimit) || matches!(error, ExecutorError::InvalidRequest(_))
+}
+
+/// What a refused pull tells the Control Plane. Only a final end sets gave_up, through GaveUpRefusal.
+fn pull_refusal(state: &PullCancel, error: ExecutorError) -> anyhow::Error {
+    if final_end(state, &error) {
+        agent_api::GaveUpRefusal(error.to_string()).into()
+    } else {
+        error.into()
     }
 }
 
@@ -2729,15 +2732,12 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
-    /// CP16: an image pull made no progress for `silence`. Named for its deployment as a counted end (GaveUp).
+    /// CP16: an image pull made no progress for `silence`. Named for its deployment; one counted try of ten.
     #[error("{text}")]
     PullStalled { silence: String, text: String },
-    /// CP16: an image pull ran past its time limit. Named for its deployment as a counted end (GaveUp).
+    /// CP16: an image pull ran past its time limit. Named for its deployment; one counted try of ten.
     #[error("{text}")]
     PullTimedOut { limit: String, text: String },
-    /// CP28 (c): a counted end on this provider, named for its deployment: the place is given up here.
-    #[error("{0}")]
-    GaveUp(String),
     /// The engine has no container or VM for this handle.
     #[error("no such container or VM: {0}")]
     NotFound(String),
@@ -2956,6 +2956,8 @@ enum PullCancel {
     Abandoned,
     /// CP2b: moved under MIN_PULL_RATE while others waited, after RATE_FLOOR_AGE.
     Slow,
+    /// START_LIMIT_PULL: the pull ran longer than a lease may wait to start.
+    StartLimit,
     /// CP13: someone waited and the pull ran CONTENDED_PULL_LIMIT. Busy, not counted.
     Contended,
     /// CP14: the Docker disk is under its floor. Busy, not counted.
@@ -5573,9 +5575,7 @@ impl DockerExecutor {
                     } else {
                         self.fail_unstarted(&workload_id)?;
                     }
-                    return Err(
-                        agent_api::GaveUpRefusal(abandoned_pull_message(&workload_id)).into(),
-                    );
+                    return Err(ExecutorError::Engine(abandoned_pull_message(&workload_id)).into());
                 }
                 // PQ3c/PQ9, CP13, CP14: busy, not failed. A record this deployment created for itself is taken back,
                 // so it holds no slot.
@@ -5599,10 +5599,7 @@ impl DockerExecutor {
                 }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
-                if counted_end(&state.borrow(), &error) {
-                    return Err(agent_api::GaveUpRefusal(error.to_string()).into());
-                }
-                return Err(error.into());
+                return Err(pull_refusal(&state.borrow(), error));
             }
         }
         let _guard = self.operation_lock.lock().await;
@@ -5635,7 +5632,10 @@ impl DockerExecutor {
         }
         let age = now.duration_since(started);
         if age >= START_LIMIT_PULL {
-            return Some((PullCancel::Slow, lease_start_limit_message(workload_id)));
+            return Some((
+                PullCancel::StartLimit,
+                lease_start_limit_message(workload_id),
+            ));
         }
         // CP7: while extracting, nothing downloads: no rate applies, and the samples start again after it.
         // CP2b: while others wait, the rate of the last RATE_WINDOW decides.
@@ -8802,7 +8802,7 @@ mod tests {
             text: "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)".to_string(),
         };
         match named_give_up("w1", stall) {
-            ExecutorError::GaveUp(text) => assert_eq!(text, stalled_pull_message("w1", "30s")),
+            ExecutorError::Engine(text) => assert_eq!(text, stalled_pull_message("w1", "30s")),
             other => panic!("a stall is a counted end: {other:?}"),
         }
         let limit = ExecutorError::PullTimedOut {
@@ -8810,7 +8810,7 @@ mod tests {
             text: "timed out after 180s pulling image registry.example/app:1".to_string(),
         };
         match named_give_up("w1", limit) {
-            ExecutorError::GaveUp(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
+            ExecutorError::Engine(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
             other => panic!("a time limit is a counted end: {other:?}"),
         }
         let other = ExecutorError::Engine("pulling image x: connection reset".to_string());
@@ -8821,32 +8821,75 @@ mod tests {
     }
 
     #[test]
-    fn a_counted_end_is_decided_by_its_state_and_never_by_its_text() {
-        for state in [PullCancel::Abandoned, PullCancel::Slow, PullCancel::TooLong] {
-            assert!(counted_end(
-                &state,
-                &ExecutorError::Engine("anything".to_string())
-            ));
-        }
-        for state in [
-            PullCancel::Evicted,
-            PullCancel::Contended,
-            PullCancel::LowDisk,
-            PullCancel::Stopped,
+    fn a_refused_pull_reaches_the_control_plane_as_final_only_when_its_end_is() {
+        // CP28 (c): an image too large is final on the Agent's answer, from its first try.
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; never smaller".to_string(),
+            ),
+        );
+        assert!(too_large.is::<agent_api::GaveUpRefusal>());
+        // A start limit is final too.
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long".to_string()),
+        );
+        assert!(start.is::<agent_api::GaveUpRefusal>());
+        // CP29: the others stay one counted try of ten: the answer is a plain refusal.
+        for (state, error) in [
+            (PullCancel::Slow, ExecutorError::Engine("slow".to_string())),
+            (
+                PullCancel::TooLong,
+                ExecutorError::Engine("too long".to_string()),
+            ),
+            (
+                PullCancel::Abandoned,
+                ExecutorError::Engine("abandoned".to_string()),
+            ),
+            (
+                PullCancel::Running,
+                ExecutorError::Engine(stalled_pull_message("w", "30s")),
+            ),
         ] {
-            assert!(!counted_end(
-                &state,
-                &ExecutorError::GaveUp("x".to_string())
-            ));
+            assert!(
+                !pull_refusal(&state, error).is::<agent_api::GaveUpRefusal>(),
+                "{state:?}"
+            );
         }
-        // A text that says "given up" is not a counted end by itself.
-        assert!(!counted_end(
+    }
+
+    #[test]
+    fn only_a_size_refusal_or_a_start_limit_is_a_final_end() {
+        // CP29: every other counted end is one counted try of ten, as before. Others can cause it, or a passing fault.
+        assert!(!final_end(
+            &PullCancel::Slow,
+            &ExecutorError::Engine("slow".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::TooLong,
+            &ExecutorError::Engine("too long".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Abandoned,
+            &ExecutorError::Engine("abandoned".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("a stall".to_string())
+        ));
+        assert!(!final_end(
             &PullCancel::Running,
             &ExecutorError::Engine("the place is given up".to_string())
         ));
-        assert!(counted_end(
+        // CP28 (c): an image too large is final from the first try, and so is a pull too long for its lease to start.
+        assert!(final_end(
             &PullCancel::Running,
-            &ExecutorError::GaveUp("x".to_string())
+            &ExecutorError::InvalidRequest("too large".to_string())
+        ));
+        assert!(final_end(
+            &PullCancel::StartLimit,
+            &ExecutorError::Engine("too long to start".to_string())
         ));
     }
 
