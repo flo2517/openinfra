@@ -90,7 +90,7 @@ with open(f"{work}/replicas.json", "w") as f:
 PY
 [[ -s "$work/replicas.json" ]] || fail "the replicas file was not written"
 
-out="$("$tenantctl" queue check-replicas --replicas-file "$work/replicas.json")" \
+out="$("$tenantctl" queue check-replicas --replicas-file "$work/replicas.json" --genesis-hex "$genesis_hex")" \
   || fail "check-replicas refused the good replica list: $out"
 grep -q "replicas: $replicas ok" <<<"$out" || fail "check-replicas did not accept all $replicas: $out"
 log "the replica list checks: $replicas ok"
@@ -103,7 +103,7 @@ d = json.load(open(f"{work}/replicas.json"))
 d["replicas"][1]["certificate"], d["replicas"][2]["certificate"] = d["replicas"][2]["certificate"], d["replicas"][1]["certificate"]
 json.dump(d, open(f"{work}/replicas-swapped.json", "w"))
 PY
-if bad="$("$tenantctl" queue check-replicas --replicas-file "$work/replicas-swapped.json" 2>&1)"; then
+if bad="$("$tenantctl" queue check-replicas --replicas-file "$work/replicas-swapped.json" --genesis-hex "$genesis_hex" 2>&1)"; then
   fail "a certificate for another provider was accepted: $bad"
 fi
 grep -q "replica 1" <<<"$bad" || fail "the refusal does not name replica 1: $bad"
