@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use agent_core::composite::CompositeKeyPair;
-use agent_core::observation::{DockerTime, GapRecord, Record, Stream};
+use agent_core::observation::{GapRecord, LineStamp, Record, Stream};
 use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
@@ -609,7 +609,7 @@ impl<S: BatchStore> BatchWriter<S> {
         header: BatchHeader,
         records: &[Record],
         gaps: &[GapRecord],
-        stamps: &[Option<DockerTime>],
+        stamps: &[Option<LineStamp>],
     ) -> Result<WrittenBatch, ChainError> {
         debug_assert!(stamps.is_empty() || stamps.len() == records.len());
         if !self.enabled {
