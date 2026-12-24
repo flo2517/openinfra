@@ -187,6 +187,63 @@ impl<T> EpochChain for T where
 {
 }
 
+/// The Agent's chain verifier, read as the admission's chain: the same source the delivery reads.
+pub struct VerifierChain(pub std::sync::Arc<dyn agent_chain::verifier::ChainVerifier>);
+
+#[async_trait::async_trait]
+impl agent_chain::epoch_reader::FinalizedStorage for VerifierChain {
+    async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        agent_chain::verifier::ChainVerifier::read_storage_finalized(self.0.as_ref(), key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl FinalizedHeight for VerifierChain {
+    async fn finalized_number(&self) -> Result<u64, String> {
+        agent_chain::verifier::ChainVerifier::finalized_head(self.0.as_ref())
+            .await
+            .map(|head| head.number)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Attempts the start loop makes on one database before it leaves it alone.
+pub const START_ATTEMPTS: u32 = 10;
+
+/// The start loop's memory per database: failed attempts, and the earliest time of the next one.
+pub type StartMemory = std::collections::HashMap<String, (u32, u64)>;
+
+/// What one start pass did.
+#[derive(Debug, Default)]
+pub struct StartPass {
+    pub started: Vec<String>,
+    /// Each database that was not started, with the reason (empty id: the whole pass).
+    pub refused: Vec<(String, String)>,
+}
+
+/// A start needs the lease Active on the finalized chain and its end block still ahead of the
+/// finalized head. A failed read, no lease, or an ended lease refuses it.
+pub fn lease_allows_start(
+    read: Result<agent_core::layer_liveness::LeaseRead, String>,
+) -> Result<(), String> {
+    let read = read?;
+    let (view, end) = read
+        .lease
+        .ok_or_else(|| "the lease is not on the finalized chain".to_string())?;
+    if view.state != agent_core::callerauth::LeaseViewState::Active {
+        return Err("the lease is not Active on the finalized chain".to_string());
+    }
+    if u64::from(end) <= read.head {
+        return Err(format!(
+            "the lease ended at block {end}, and the finalized head is {}",
+            read.head
+        ));
+    }
+    Ok(())
+}
+
 /// The production database admission (ADR-075, Amendments 1 and 2). It creates a database through
 /// `place` and removes it through `withdraw`. It refuses without an epoch source, and it creates
 /// nothing while `enabled` is false: `place` refuses a block when the flag is off (ADR-058).
@@ -210,9 +267,167 @@ pub struct PgDatabaseAdmission {
     pub state: std::sync::Arc<agent_core::local_state::LocalState>,
     pub max_workloads: usize,
     pub disk_capacity_bytes: i64,
+    /// The finalized chain, for the start loop's lease check (its end block included). `None` means
+    /// the loop starts nothing, and says so.
+    pub lease_chain: Option<std::sync::Arc<dyn agent_chain::verifier::ChainVerifier>>,
 }
 
 impl PgDatabaseAdmission {
+    /// The start loop (after an Agent restart, or a container that stopped on its own while its record
+    /// still says running). A database is started only when: the write fence allows writes (DP49: the
+    /// gate's own state, read in the same cycle); the record still says running (a tenant's stop or a
+    /// lease end wins); the container is down; the lease is Active on the finalized chain with its end
+    /// block ahead of the finalized head; and the material is still in the mount. DP50: the chain is read
+    /// before the operation lock is taken, and a refusal waits a minute. DP51: every start counts as an
+    /// attempt, whether or not the container stays up; after `START_ATTEMPTS` the database is left alone.
+    /// DP37: the clock and the record are read after the lock is taken.
+    pub async fn start_pass(
+        &self,
+        memory: &mut StartMemory,
+        gate: &crate::caller::GateMemory,
+        started: std::time::Instant,
+    ) -> StartPass {
+        let mut pass = StartPass::default();
+        let Some(chain) = self.lease_chain.clone() else {
+            pass.refused.push((
+                String::new(),
+                "no finalized chain reader: the start loop starts nothing".to_string(),
+            ));
+            return pass;
+        };
+        let listed: Vec<String> = match self.state.workloads() {
+            Ok(records) => records
+                .into_iter()
+                .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+                .map(|r| r.workload_id)
+                .collect(),
+            Err(error) => {
+                pass.refused
+                    .push((String::new(), format!("records not read: {error}")));
+                return pass;
+            }
+        };
+        for id in listed {
+            // DP50: the chain is read outside the lock; a slow read holds no database.
+            let Ok(record) = self.state.workload(&id) else {
+                continue;
+            };
+            let lease_id = match record.lease_id.parse::<u64>() {
+                Ok(lease_id) => lease_id,
+                Err(_) => {
+                    pass.refused
+                        .push((id.clone(), "the lease id is not a number".to_string()));
+                    continue;
+                }
+            };
+            let read = agent_chain::callerauth_leases::read_finalized_lease_window(
+                chain.as_ref(),
+                lease_id,
+            )
+            .await
+            .map_err(|error| format!("the lease could not be read: {error}"));
+            let lease_ok = lease_allows_start(read);
+
+            // DP37: the lock, then the clock and the record.
+            let _operation = self.operations.lock().await;
+            let now_ms = started.elapsed().as_millis() as u64;
+            if let Some((attempts, next_ms)) = memory.get(&id) {
+                if *attempts >= START_ATTEMPTS || now_ms < *next_ms {
+                    continue;
+                }
+            }
+            let Ok(record) = self.state.workload(&id) else {
+                continue;
+            };
+            if !matches!(
+                record.phase,
+                agent_core::local_state::WorkloadPhase::Starting
+                    | agent_core::local_state::WorkloadPhase::Running
+            ) {
+                continue;
+            }
+            let Some(container) = record.container_id.clone() else {
+                continue;
+            };
+            match self.engine.inspect(&container).await {
+                Ok(observation) if observation.running => continue,
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+            // DP49: the write fence must allow writes now.
+            if !crate::caller::gate_allows_writes(gate, &id, now_ms) {
+                pass.refused.push((
+                    id.clone(),
+                    "the write fence does not allow writes yet".to_string(),
+                ));
+                continue;
+            }
+            if let Err(reason) = &lease_ok {
+                // DP50: a refusal waits a minute before the next look.
+                memory.insert(
+                    id.clone(),
+                    (memory.get(&id).map_or(0, |(a, _)| *a), now_ms + 60_000),
+                );
+                pass.refused.push((id.clone(), reason.clone()));
+                continue;
+            }
+            if let Err(error) = crate::rules::check_start_files(&self.store.dir_for(&id)) {
+                pass.refused.push((
+                    id.clone(),
+                    format!("the material is gone from the mount, so nothing is started: {error}"),
+                ));
+                continue;
+            }
+            let volume = crate::caller::database_volume_name(&id);
+            let outcome = self
+                .engine
+                .start(
+                    &container,
+                    agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
+                )
+                .await;
+            // DP51: every start is an attempt, and the next one waits longer.
+            let attempts = memory.get(&id).map_or(0, |(a, _)| *a) + 1;
+            let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
+            memory.insert(id.clone(), (attempts, now_ms + delay_ms));
+            // A tenant's stop or a lease end during the start wins: the container is taken down again.
+            let still_wanted = self
+                .state
+                .workload(&id)
+                .map(|r| {
+                    matches!(
+                        r.phase,
+                        agent_core::local_state::WorkloadPhase::Starting
+                            | agent_core::local_state::WorkloadPhase::Running
+                    )
+                })
+                .unwrap_or(false);
+            match outcome {
+                Ok(()) if !still_wanted => {
+                    let _ = self.engine.stop(&container).await;
+                }
+                Ok(()) => pass.started.push(id),
+                Err(error) => pass
+                    .refused
+                    .push((id, format!("the start failed ({attempts}): {error}"))),
+            }
+        }
+        pass
+    }
+
+    /// DP43: one write-gate pass over every database: stops a database whose fence refuses writes,
+    /// and starts again one the fence allows (DP15). The gate reads each database's epoch from the
+    /// shared board, the one the epoch timer fills, so `epochs` is not used here.
+    pub async fn gate_pass(
+        &self,
+        memory: &mut crate::caller::GateMemory,
+        now_ms: u64,
+    ) -> Result<crate::caller::GatePass, crate::PgError> {
+        let unused = EpochSnapshot::new();
+        let path = self.path(&unused);
+        crate::caller::recheck_write_gate(self.engine.as_ref(), &path, now_ms, memory).await
+    }
+
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
         crate::caller::DatabasePath {
             me: self.me.clone(),
@@ -240,6 +455,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         &self,
         block: &agent_api::proto::DatabaseBlock,
         lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        secrets: &[agent_api::proto::SecretFile],
     ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
         let Some(chain) = self.chain.as_ref() else {
             return Err(require_epoch_source(None)
@@ -259,7 +475,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             .elapsed()
             .as_millis() as u64;
         let path = self.path(&own);
-        match crate::caller::place(
+        match crate::caller::place_with_material(
             self.engine.as_ref(),
             &self.store,
             &path,
@@ -268,6 +484,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             lease.lease_end_unix,
             lease.tenant,
             now_ms,
+            secrets,
         )
         .await
         {
@@ -565,5 +782,37 @@ mod timer_switch_tests {
             "nothing is read while off"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod start_loop_tests {
+    use super::lease_allows_start;
+    use agent_core::callerauth::{LeaseView, LeaseViewState};
+    use agent_core::layer_liveness::LeaseRead;
+
+    fn read(state: LeaseViewState, end: u32, head: u64) -> Result<LeaseRead, String> {
+        Ok(LeaseRead {
+            head,
+            lease: Some((LeaseView::new([1; 32], [2; 32], state), end)),
+        })
+    }
+
+    /// DP43 start loop: only an Active lease whose end block is still ahead starts a database.
+    #[test]
+    fn an_active_lease_ahead_of_the_head_starts_and_nothing_else_does() {
+        assert!(lease_allows_start(read(LeaseViewState::Active, 500, 100)).is_ok());
+        assert!(lease_allows_start(read(LeaseViewState::Created, 500, 100)).is_err());
+        assert!(lease_allows_start(read(LeaseViewState::Ended, 500, 100)).is_err());
+        // The end block is reached: the lease is over even if the state still says Active.
+        assert!(lease_allows_start(read(LeaseViewState::Active, 100, 100)).is_err());
+        assert!(lease_allows_start(read(LeaseViewState::Active, 99, 100)).is_err());
+        assert!(lease_allows_start(Ok(LeaseRead {
+            head: 100,
+            lease: None
+        }))
+        .is_err());
+        // A failed read starts nothing.
+        assert!(lease_allows_start(Err("chain down".into())).is_err());
     }
 }

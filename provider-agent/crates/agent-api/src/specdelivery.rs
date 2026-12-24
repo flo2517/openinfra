@@ -90,6 +90,7 @@ pub trait DatabaseAdmission: Send + Sync {
         &self,
         block: &DatabaseBlock,
         lease: &VerifiedDatabaseLease,
+        secrets: &[crate::proto::SecretFile],
     ) -> Result<AdmittedDatabase, String>;
 
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
@@ -104,6 +105,7 @@ pub async fn decide_database_block(
     admission: Option<&dyn DatabaseAdmission>,
     block: Option<&DatabaseBlock>,
     lease: &VerifiedDatabaseLease,
+    secrets: &[crate::proto::SecretFile],
 ) -> Result<Option<AdmittedDatabase>, String> {
     match (admission, block) {
         (_, None) => Ok(None),
@@ -118,7 +120,7 @@ pub async fn decide_database_block(
              enabled on this Agent, so nothing was created"
                 .into(),
         ),
-        (Some(admission), Some(block)) => admission.admit(block, lease).await.map(Some),
+        (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await.map(Some),
     }
 }
 
@@ -680,8 +682,9 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
         }
 
-        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default. With no admission
-        // wired (the switch is off) the refusal is here; with one, the admission decides below.
+        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default. It is
+        // accepted only when this Agent wired a database admission (the flag, off by default), and then
+        // it goes to that admission with the spec's secrets, after the checks above.
         if self.database.is_none() {
             crate::secrets::refuse_database_block(request.database.as_ref())
                 .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
@@ -695,7 +698,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         if !request.tsi_public_key.is_empty() || !request.secrets.is_empty() {
             let binding = agent_core::local_state::RotationBinding {
                 tsi_public_key: request.tsi_public_key.clone(),
-                secret_names: request.secrets.iter().map(|s| s.name.clone()).collect(),
+                // DP45: with a database block, the database-only names are not rotatable: they are not bound.
+                secret_names: request
+                    .secrets
+                    .iter()
+                    .filter(|s| {
+                        request.database.is_none()
+                            || !agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&s.name.as_str())
+                    })
+                    .map(|s| s.name.clone())
+                    .collect(),
                 commitment: Some(lease.resource_hash),
             };
             self.local_state
@@ -860,6 +872,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             self.database.as_deref(),
             request.database.as_ref(),
             &database_lease,
+            &request.secrets,
         )
         .await
         .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
@@ -869,6 +882,14 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // case they are given back.
         // ADR-058: with a database block the managed container is the lease's only container, so the
         // ordinary deploy is not run; a spec without a block takes the ordinary deploy, as before.
+        // DP45: the ordinary container gets the secrets without the database-only names. The database
+        // gets them from the admission above, in its own mount.
+        let mut ordinary = request.clone();
+        if request.database.is_some() {
+            ordinary
+                .secrets
+                .retain(|s| !agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&s.name.as_str()));
+        }
         let deployed = match admitted.as_ref() {
             // The lease's record names the managed container, so every consumer that reads the workload's
             // container finds the one that runs. A record that cannot be written refuses the deploy, and
@@ -879,11 +900,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .await
                 .map(|()| database.container_id.clone())
                 .map_err(|error| anyhow::anyhow!("the managed container is not recorded: {error}")),
-            None => {
-                self.executor
-                    .deploy_for_tenant(request.clone(), tenant)
-                    .await
-            }
+            None => self.executor.deploy_for_tenant(ordinary, tenant).await,
         };
         if let (Some(prepare), Err(error)) = (prepared.as_ref(), deployed.as_ref()) {
             let final_reason = self
@@ -1624,6 +1641,7 @@ mod tests {
             &self,
             _block: &DatabaseBlock,
             _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
         ) -> Result<AdmittedDatabase, String> {
             Ok(AdmittedDatabase {
                 created_here: true,
@@ -2633,6 +2651,33 @@ mod tests {
         // It cannot be restarted, but its record can be compared with its lease.
         let kept = state.kept_commitment("tenant-wl-s", "4294967303");
         assert_eq!(kept.expect("read"), Some([0x33; 32]));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_workload_may_use_a_file_named_server_key() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let request = DeployRequest {
+            workload_id: "tenant-wl-server-key".to_string(),
+            image: "docker.io/library/nginx:latest".to_string(),
+            secrets: vec![SecretFile {
+                name: "server.key".into(),
+                value: b"tls".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let mut out = vec![0xa5u8; SPEC_SALT_LEN];
+        out.extend_from_slice(&request.encode_to_vec());
+        handler
+            .on_verified_spec(verified(out))
+            .await
+            .expect("an ordinary workload with server.key deploys");
+        let deploys = executor.deploys.lock().unwrap();
+        assert_eq!(deploys[0].secrets.len(), 1);
+        assert_eq!(deploys[0].secrets[0].name, "server.key");
     }
 
     #[tokio::test]
