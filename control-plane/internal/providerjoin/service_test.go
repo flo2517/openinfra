@@ -122,6 +122,36 @@ func (r *memoryRepository) PruneExpiredChallenges(_ context.Context, now time.Ti
 	return nil
 }
 
+func (r *memoryRepository) DeleteChallenge(_ context.Context, challengeID string) error {
+	if challenge, ok := r.byID[challengeID]; ok {
+		delete(r.byID, challengeID)
+		delete(r.byBeginID, challenge.BeginRequestID)
+	}
+	return nil
+}
+
+func (r *memoryRepository) EvictOldestChallenges(_ context.Context, now time.Time, n int) error {
+	for ; n > 0; n-- {
+		var oldest *Challenge
+		for id := range r.byID {
+			c := r.byID[id]
+			if c.ExpiresAt.Before(now) {
+				continue
+			}
+			if oldest == nil || c.ExpiresAt.Before(oldest.ExpiresAt) {
+				cc := c
+				oldest = &cc
+			}
+		}
+		if oldest == nil {
+			return nil
+		}
+		delete(r.byID, oldest.ChallengeID)
+		delete(r.byBeginID, oldest.BeginRequestID)
+	}
+	return nil
+}
+
 func (r *memoryRepository) CountPendingChallenges(_ context.Context, publicKey []byte, now time.Time) (int, int, error) {
 	total, forKey := 0, 0
 	for _, challenge := range r.byID {

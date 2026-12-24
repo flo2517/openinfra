@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
+	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 )
 
 func joinBegin(t *testing.T, service *Service, publicKey []byte, endpoint string) error {
@@ -67,7 +68,7 @@ func TestAgentEndpointRefusesInternalAddressLiterals(t *testing.T) {
 }
 
 // Open challenges expire: after the TTL, the same caller may begin again and the expired ones are
-// deleted. The key itself is not limited (JN1): many callers may ask for one key.
+// deleted. The key itself is not limited: many callers may ask for one key.
 func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	repository := newMemoryRepository()
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
@@ -93,18 +94,60 @@ func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	}
 }
 
-// The total cap refuses a new key when the table is full of open challenges.
-func TestBeginJoinCapsOpenChallengesInTotal(t *testing.T) {
+// a full table makes room instead of refusing. The newcomer is admitted and the table stays at
+// its cap; the evicted challenges belong to the callers that hold the most.
+func TestFullTableEvictsFromTheLargestCallerAndAdmitsANewcomer(t *testing.T) {
 	repository := newMemoryRepository()
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
-	for i := 0; i < maxPendingChallenges; i++ {
-		if err := joinBegin(t, service, newFreshKey(t), ""); err != nil {
-			t.Fatalf("begin %d: %v", i+1, err)
+	for i := 0; i < maxPendingChallenges/maxPendingChallengesPerSource; i++ {
+		for j := 0; j < maxPendingChallengesPerSource; j++ {
+			if _, err := joinFrom(t, service, fmt.Sprintf("203.0.113.%d:4000", i+1), nil, newFreshKey(t), uuid.NewString()); err != nil {
+				t.Fatalf("filling the table: %v", err)
+			}
 		}
 	}
-	if err := joinBegin(t, service, newFreshKey(t), ""); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("a new key with the table full: want ResourceExhausted, got %v", err)
+	if _, err := joinFrom(t, service, "198.51.100.200:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
+		t.Fatalf("a newcomer into a full table must be admitted: %v", err)
+	}
+	total, _, err := repository.CountPendingChallenges(context.Background(), nil, service.now())
+	if err != nil || total != maxPendingChallenges {
+		t.Fatalf("the table must stay at its cap: total=%d err=%v", total, err)
+	}
+}
+
+// A flood from 64 addresses does not push out a real provider that holds one open challenge: the
+// flood's largest caller loses its own challenges first. The provider begins, waits, and its
+// challenge is still there to complete.
+func TestFloodDoesNotEvictARealProviderWithOneChallenge(t *testing.T) {
+	repository := newMemoryRepository()
+	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	clock := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return clock }
+
+	realPublic, realPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err := joinFrom(t, service, "198.51.100.50:4000", nil, realPublic, uuid.NewString())
+	if err != nil {
+		t.Fatalf("the provider begins: %v", err)
+	}
+	clock = clock.Add(2 * time.Second)
+	for round := 0; round < 3; round++ {
+		for i := 0; i < 64; i++ {
+			for j := 0; j < maxPendingChallengesPerSource; j++ {
+				_, _ = joinFrom(t, service, fmt.Sprintf("203.0.113.%d:4000", i+1), nil, newFreshKey(t), uuid.NewString())
+			}
+		}
+	}
+	// The provider completes its join with the challenge it began before the flood.
+	signature := ed25519.Sign(realPrivate, append([]byte(joinDomain), real.ChallengeNonce...))
+	if _, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+		RequestId: uuid.NewString(), ChallengeId: real.ChallengeId, ChallengeSignature: signature,
+		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	}); err != nil {
+		t.Fatalf("the provider's join must complete after the flood: %v", err)
 	}
 }
 
@@ -224,7 +267,7 @@ func TestInternalAgentEndpointIsAllowedOnlyWhenEnabled(t *testing.T) {
 }
 
 // A third party that knows a provider's public key cannot use up the provider's joins: its
-// requests from another address do not count against the owner (JN1).
+// requests from another address do not count against the owner.
 func TestThirdPartyBeginsDoNotBlockTheKeyOwner(t *testing.T) {
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
