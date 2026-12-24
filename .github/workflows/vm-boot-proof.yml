@@ -28,10 +28,11 @@ jobs:
           chmod +x cloud-hypervisor
           ./cloud-hypervisor --version
       - name: Compare the pinned checksums with the GitHub asset digests
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           check() { # repo tag asset pinned-sha
-            curl -fsSL "https://api.github.com/repos/$1/releases/tags/$2" -o rel.json
-            d=$(python3 -c "import json,sys;d=json.load(open('rel.json'));print([a.get('digest') for a in d['assets'] if a['name']=='$3'][0])")
+            d=$(gh api "repos/$1/releases/tags/$2" --jq ".assets[] | select(.name==\"$3\") | .digest")
             echo "$3 github digest: $d"
             test "$d" = "sha256:$4"
           }
