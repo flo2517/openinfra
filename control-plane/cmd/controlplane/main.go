@@ -269,6 +269,8 @@ func run() error {
 	// validation/hashing/persistence path a `workloadctl submit` gRPC
 	// call would.
 	workloadService := workloadapi.NewService(workloadRepository)
+	// A RUNNING report from the Agent is applied only once its lease is Active on chain.
+	workloadService = workloadService.WithLeaseActiveChecker(registrar)
 	// ADR-033 §7: the operator-configured, narrow guest-image allowlist a
 	// VM workload's image URL must match -- comma-separated host/path
 	// prefixes (e.g. "https://cloud-images.ubuntu.com/,https://cloud.debian.org/images/cloud/"),
