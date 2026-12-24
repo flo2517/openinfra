@@ -32,10 +32,13 @@ jobs:
           curl -sI https://github.com/cloud-hypervisor/cloud-hypervisor/releases/latest | head -1 || true
           which setpriv cloud-hypervisor || true
           uname -m
-      - name: List the release assets of cloud-hypervisor and the firmware
+      - name: Fetch the pinned cloud-hypervisor v55.0 and firmware 0.5.0, and print checksums
         run: |
-          for repo in cloud-hypervisor/cloud-hypervisor cloud-hypervisor/rust-hypervisor-firmware; do
-            tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" | sed 's#.*/tag/##')
-            echo "== $repo $tag"
-            curl -fsSL "https://github.com/$repo/releases/expanded_assets/$tag" | grep -o 'releases/download/[^"]*' | sort -u
-          done
+          set -e
+          mkdir -p /tmp/ch && cd /tmp/ch
+          curl -fsSL -o cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static
+          curl -fsSL -o hypervisor-fw https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/download/0.5.0/hypervisor-fw
+          chmod +x cloud-hypervisor
+          sha256sum cloud-hypervisor hypervisor-fw
+          ./cloud-hypervisor --version
+          ls -la
