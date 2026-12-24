@@ -101,6 +101,8 @@ pub struct Service {
     /// Calls made under a grant take half the node's at most.
     reader_streams: Arc<Semaphore>,
     calls_of_reader: Arc<PerKey<TenantKey>>,
+    /// One commitment list at a time for a tenant: each reads all its blobs.
+    recording: Arc<PerKey<TenantKey>>,
     allowances: Arc<Allowances>,
     /// The lease of every grant is checked here.
     leases: Arc<Gate>,
@@ -133,6 +135,7 @@ impl Service {
             tenant_streams: PerKey::new(per_tenant),
             reader_streams: Arc::new(Semaphore::new((max_streams / 2).max(1))),
             calls_of_reader: PerKey::new(MAX_CALLS_PER_READER),
+            recording: PerKey::new(1),
             allowances: Arc::default(),
             leases: Arc::default(),
             timeouts,
@@ -725,6 +728,10 @@ impl StorageNodeService for Service {
             .commitments
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("this node answers no storage challenge"))?;
+        let _alone = self
+            .recording
+            .take(tenant)
+            .ok_or_else(|| Status::resource_exhausted("a list is being recorded already"))?;
         let ids = request.into_inner().blob_ids;
         if ids.len() > MAX_COMMITTED_BLOBS {
             return Err(Status::invalid_argument(RecordError::BlobList.to_string()));

@@ -13,7 +13,7 @@ import (
 )
 
 // maxCommittedBlobs is the most blobs a node takes in one commitment.
-const maxCommittedBlobs = 1 << 16
+const maxCommittedBlobs = 30_000
 
 // NodeCommitment is what a node is asked to keep for the tenant: the terms of
 // the blobs the index has on it (ADR-080).

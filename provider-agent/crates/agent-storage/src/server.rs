@@ -439,6 +439,14 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_largest_commitment_list_fits_in_a_message() {
+        let request = crate::storagev1::RecordCommitmentRequest {
+            blob_ids: vec![vec![0; 32]; crate::commitments::MAX_COMMITTED_BLOBS],
+        };
+        assert!(prost::Message::encoded_len(&request) <= super::LEAF_BYTES + 1024);
+    }
+
     use super::*;
 
     #[test]

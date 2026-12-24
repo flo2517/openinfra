@@ -17,8 +17,9 @@ use crate::challenge::{Commitment, Entry, Sums};
 use crate::merkle::{self, Hash};
 use crate::store::{Store, StoreError, TenantKey};
 
-/// The most blobs one commitment covers.
-pub const MAX_COMMITTED_BLOBS: usize = 1 << 16;
+/// The most blobs one commitment covers: as many as the largest message the
+/// node takes can name.
+pub const MAX_COMMITTED_BLOBS: usize = 30_000;
 /// The most lists a tenant has waiting; the oldest goes first. An accepted list
 /// is not one of them.
 const MAX_PENDING: usize = 8;
