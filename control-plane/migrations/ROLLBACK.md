@@ -449,3 +449,9 @@ DROP INDEX IF EXISTS workloads_pulling_owner_provider;
 DROP INDEX IF EXISTS workloads_busy_provider;
 ALTER TABLE workloads DROP COLUMN IF EXISTS pull_given_up;
 ```
+
+## 000041_first_refusal.sql
+
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS first_refusal_at;
+```
