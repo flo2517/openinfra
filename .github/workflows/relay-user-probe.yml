@@ -1,0 +1,27 @@
+# Temporary probe for suite 102's relay user (ADR-069 Amendment 5, AW12). It runs only on pushes to this
+# branch and is removed before the PR merges. It runs as the hosted runner's ordinary user, as the E2E
+# runners do, and checks that the Agent's user and the relay's user talk over the relay folder's socket.
+name: Relay user probe
+
+on:
+  push:
+    branches: [claude/agent-ingress-side]
+
+permissions:
+  contents: read
+
+jobs:
+  relay-user:
+    name: Relay user talks to the Agent's socket
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Run the probe as the runner's user
+        run: |
+          set -euo pipefail
+          id -un
+          bash tests/e2e/tools/relay-user-probe.sh

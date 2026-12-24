@@ -19,6 +19,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
+. "$repo_root/tests/e2e/lib/relay-user.sh"
 
 require_stack_up blockchain-node
 
@@ -142,16 +143,16 @@ sed -i '/^chain:/a\  allow_non_public_locators_dev: true' "$agent_dir/config.yam
 grep -q "^  allow_non_public_locators_dev: true$" "$agent_dir/config.yaml" \
   || fail "config.yaml: the dev locator opt-in was not written for this suite's Agent"
 # The Agent publishes its signed lease records (agent.lease_records in config.yaml and --lease-records,
-# both needed) and listens for the ingress relay on a socket in a folder the relay's own user may enter
-# (AW12: 0710, socket 0660 with the relay's group). The relay's user is not root and not the Agent's.
+# both needed) and listens for the ingress relay on a socket in the relay's folder (AW12). The Agent
+# runs as an ordinary user (this caller) in the relay's group; the relay runs as its own user, which is
+# neither root nor the Agent's. Only the root-only commands use sudo (lib/relay-user.sh).
 relay_user=ingressrelay
-id -u "$relay_user" >/dev/null 2>&1 || useradd -r -u 990 -U "$relay_user" \
-  || fail "could not create the relay's own user"
+relay_user_setup "$relay_user" || fail "could not create the relay's own user or add this user to its group"
 relay_uid="$(id -u "$relay_user")"
+agent_uid="$(id -u)"
 relay_dir="/run/e2e-102-relay-$$"
-mkdir -p "$relay_dir"
-chown root:"$relay_user" "$relay_dir" && chmod 0710 "$relay_dir" || fail "could not set the relay folder"
-register_cleanup "rm -rf \"$relay_dir\""
+relay_folder_make "$relay_dir" "$relay_user" || fail "could not set the relay folder"
+register_cleanup "relay_folder_remove \"$relay_dir\""
 relay_socket="$relay_dir/agent.sock"
 relay_bin_dir="/tmp/e2e-102-relay-bin-$$"
 mkdir -p "$relay_bin_dir" && (cd "$repo_root/control-plane" && go build -o "$relay_bin_dir/ingressrelay" ./cmd/ingressrelay) \
@@ -163,29 +164,32 @@ grep -q "^  lease_records: true$" "$agent_dir/config.yaml" || fail "config.yaml:
 restart_pull_agent() {
   local pid
   pid="$(cat "$agent_dir/agent.pid" 2>/dev/null || true)"
-  [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  [[ -n "$pid" ]] && relay_root kill "$pid" 2>/dev/null || true
   [[ -n "$pid" ]] && wait "$pid" 2>/dev/null || true
   rm -f "$relay_socket"
   eval "$(agent_server_tls_env)"
   ( cd "$agent_dir" || exit 1
-    OPENINFRA_AGENT_INGRESS_PORT_RANGE="${relay_port}-${relay_port}" \
-    OPENINFRA_AGENT_INGRESS_PUBLIC_IP=127.0.0.1 \
-    OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$relay_socket" \
-    OPENINFRA_AGENT_INGRESS_RELAY_UID="$relay_uid" \
-    exec "$E2E_BIN_DIR/agent-cli" start --lease-records >>"$stack_dir/agent-start.log" 2>&1
+    exec >>"$stack_dir/agent-start.log" 2>&1
+    relay_run_agent "$relay_user" env \
+      OPENINFRA_AGENT_INGRESS_PORT_RANGE="${relay_port}-${relay_port}" \
+      OPENINFRA_AGENT_INGRESS_PUBLIC_IP=127.0.0.1 \
+      OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$relay_socket" \
+      OPENINFRA_AGENT_INGRESS_RELAY_UID="$relay_uid" \
+      "$E2E_BIN_DIR/agent-cli" start --lease-records
   ) &
   echo "$!" >"$agent_dir/agent.pid"
-  register_cleanup "kill $! >/dev/null 2>&1 || true"
+  register_cleanup "relay_root kill $! >/dev/null 2>&1 || true"
 }
 restart_pull_agent
 wait_until 60 1 "the Agent's relay socket" test -S "$relay_socket" \
   || { tail -n 40 "$agent_dir/start.log" >&2; fail "the Agent did not open its relay socket"; }
-chown root:"$relay_user" "$relay_socket" && chmod 0660 "$relay_socket" || fail "could not set the relay socket mode"
+# The Agent made the socket in the relay's group; the relay's user reads and writes it through that group.
+chmod 0660 "$relay_socket" || fail "could not set the relay socket mode"
 # The relay is a process of its own user, on the one published port of this lease (one relay, one lease).
-( exec runuser -u "$relay_user" -- "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay_port}" \
-    --agent-socket "$relay_socket" --agent-uid 0 ) >"$stack_dir/relay.log" 2>&1 &
+( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay_port}" \
+    --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay.log" 2>&1 &
 relay_pid=$!
-register_cleanup "kill $relay_pid >/dev/null 2>&1 || true; wait $relay_pid 2>/dev/null || true"
+register_cleanup "relay_root kill $relay_pid >/dev/null 2>&1 || true; wait $relay_pid 2>/dev/null || true"
 wait_until 180 5 "the pull Agent's on-chain offer" \
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" \
   || fail "the pull Agent's on-chain offer never landed"
