@@ -65,7 +65,7 @@ pub struct LeaseLogSession {
     /// Each stream's index in `numbers` and its marker file, for the bound's exact count (SG52).
     markers: Vec<(usize, std::path::PathBuf)>,
     /// Each stream's index, whether it had sealed history, and its positions at the start (SG52).
-    restart: Vec<(usize, bool, Positions)>,
+    restart: Mutex<Vec<(usize, bool, Positions)>>,
     /// The restart's time: lines Docker logged up to it are not offered again without a position.
     restart_now: DockerTime,
     store: Arc<GrantedStore>,
@@ -141,7 +141,7 @@ where
         numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
         reserved: Mutex::new(numbers),
         markers,
-        restart,
+        restart: Mutex::new(restart),
         restart_now,
         store,
         running: Vec::new(),
@@ -247,7 +247,10 @@ impl LeaseLogSession {
         let Some(index) = stream_index(stream) else {
             return Restart::Gap;
         };
-        match self.restart.iter().find(|(i, _, _)| *i == index) {
+        let Ok(restart) = self.restart.lock() else {
+            return Restart::Gap;
+        };
+        match restart.iter().find(|(i, _, _)| *i == index) {
             Some((_, false, _)) => Restart::Fresh,
             Some((_, true, positions)) => match positions.get(container) {
                 Some(at) => Restart::From(at.clone()),
@@ -255,6 +258,32 @@ impl LeaseLogSession {
             },
             None => Restart::Gap,
         }
+    }
+
+    /// Seals what this stream has offered so far and takes the positions the seal leaves, so a
+    /// reopen resumes after the sealed lines (SG59). False when the lines could not be sealed in
+    /// time: the restart then stays at what was sealed before.
+    pub fn seal_stream(&self, stream: Stream) -> bool {
+        let Some(index) = stream_index(stream) else {
+            return false;
+        };
+        let Some((_, sender)) = self.senders.iter().find(|(s, _)| *s == stream) else {
+            return false;
+        };
+        let Some(positions) = sender.seal() else {
+            return false;
+        };
+        let Ok(mut restart) = self.restart.lock() else {
+            return false;
+        };
+        match restart.iter_mut().find(|(i, _, _)| *i == index) {
+            Some(entry) => {
+                entry.1 = entry.1 || !positions.is_empty();
+                entry.2 = positions;
+            }
+            None => restart.push((index, !positions.is_empty(), positions)),
+        }
+        true
     }
 
     /// The restart's time (SG52).
@@ -831,6 +860,29 @@ mod tests {
         session.stop();
         // The run's end is written in the background; reopening the folder waits until it is.
         open_on(dir, &recipient, &signer).stop();
+    }
+
+    /// Offered lines are sealed on demand, and the restart then resumes after them, while lines
+    /// offered later are not in the position (SG59).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seal_moves_the_restart_to_the_lines_offered_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        create_stream(dir.path(), LEASE, Stream::Stdout).unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let session = open_on(dir.path(), &recipient, &signer);
+        session.offer_line(Stream::Stdout, 1_000, stamped("c1", 10), b"a".to_vec());
+        session.offer_line(Stream::Stdout, 1_000, stamped("c1", 11), b"b".to_vec());
+        assert!(
+            session.seal_stream(Stream::Stdout),
+            "the lines offered so far seal"
+        );
+        match session.restart_for(Stream::Stdout, "c1") {
+            Restart::From(at) => assert_eq!(at.count, 1, "the position is the last sealed line"),
+            other => panic!("expected the sealed position, got {other:?}"),
+        }
+        session.stop();
+        open_on(dir.path(), &recipient, &signer).stop();
     }
 
     #[tokio::test(flavor = "multi_thread")]

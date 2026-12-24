@@ -160,8 +160,17 @@ struct Queued {
 /// takes the sequence numbers it needs and nothing computed from a count.
 enum Queue {
     Line(Queued),
-    UnknownGap { first: u64, last: u64 },
+    UnknownGap {
+        first: u64,
+        last: u64,
+    },
+    /// Seals what is pending now and answers with the writer's positions, or `None` when the
+    /// pending lines could not be sealed (SG59).
+    Seal(SyncSender<Option<crate::observation_positions::Positions>>),
 }
+
+/// How long a seal waits for the worker's answer (SG59).
+pub const SEAL_WAIT: Duration = Duration::from_secs(10);
 
 /// The producer side of one stream's pipeline. Cheap to clone.
 #[derive(Clone)]
@@ -214,6 +223,15 @@ impl PipelineSender {
             Ok(()) => Offer::Queued,
             Err(_) => Offer::Dropped,
         }
+    }
+
+    /// Seals the lines offered so far and returns the positions they leave, or `None` when the
+    /// lines could not be sealed in time (SG59). The worker answers in queue order, so every line
+    /// offered before this call is in the answer.
+    pub fn seal(&self) -> Option<crate::observation_positions::Positions> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.tx.send(Queue::Seal(reply)).ok()?;
+        answer.recv_timeout(SEAL_WAIT).ok().flatten()
     }
 
     /// The stream's health: a frozen batch waiting for the store, and refusals so far.
@@ -476,6 +494,12 @@ impl Worker {
             Queue::Line(queued) => queued,
             Queue::UnknownGap { first, last } => {
                 self.accept_unknown_gap(pending, expected, first, last);
+                return;
+            }
+            Queue::Seal(reply) => {
+                self.flush(writer, pending);
+                let sealed = pending.first.is_none() && !pending.frozen;
+                let _ = reply.send(sealed.then(|| writer.positions().clone()));
                 return;
             }
         };
