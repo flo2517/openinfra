@@ -2431,6 +2431,17 @@ impl DockerExecutor {
             self.save_workload(&record)?;
             return Ok(());
         }
+        // ADR-058: a tenant's stop of a lease that holds managed databases retains each database before its
+        // container goes: the data stays, and the start loop cannot bring the database back, even if the
+        // Agent stops before the container does.
+        if !agent_core::local_state::is_database_record_id(workload_id) {
+            let until = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0)
+                .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+            self.state.retain_databases_of_lease(&record.lease_id, until)?;
+        }
         record.phase = WorkloadPhase::Stopping;
         self.save_workload(&record)?;
         // Issue #17: a stopped container is also removed, or it stays on the
