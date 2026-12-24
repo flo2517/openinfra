@@ -334,3 +334,109 @@ func TestAMalformedRecordIsRefusedBeforeItsSignature(t *testing.T) {
 		t.Fatalf("the good record decodes: %v", err)
 	}
 }
+
+// recordUnder builds an inline record at sequence 5 for lease 7, signed under key, with a sealed
+// tail of one repeated byte. Only the provider key id and the signature depend on key.
+func recordUnder(t *testing.T, key *compositesig.PrivateKey, sequence uint64, tail byte) []byte {
+	t.Helper()
+	keyID := compositesig.ShortID(key.PublicKey())
+	fixed := fixedReturn([32]byte{testReturnGenesis}, 7, sequence, 4096, snapshotReturnStorageInline, [32]byte{}, 0, keyID)
+	digest := sha256.Sum256(append([]byte(snapshotReturnDomain), fixed...))
+	sig, err := key.Sign(snapshotReturnContext, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := bytes.Repeat([]byte{tail}, snapshotReturnNonceLen+4096+snapshotReturnTagLen)
+	return append(append(append([]byte(nil), fixed...), sig...), sealed...)
+}
+
+// A record signed again under the present key replaces the one held at its sequence, after a key
+// rotation. The lease keeps its highest sequence and the held bytes are counted once.
+func TestARecordSignedAgainUnderThePresentKeyReplacesTheHeldOne(t *testing.T) {
+	oldKey, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := recordUnder(t, oldKey, 5, 0x7)
+	again := recordUnder(t, newKey, 5, 0x7)
+	provider := [32]byte{9}
+	store := NewSnapshotReturnStore(8)
+	if err := store.Put(7, 5, held, provider, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(7, 5, again, provider, 500, 1000); err != nil {
+		t.Fatalf("the record under the present key = %v, want nil", err)
+	}
+	if got, ok := store.Get(7, 5); !ok || !bytes.Equal(got, again) {
+		t.Fatal("the held record was not replaced")
+	}
+	if got := store.Bytes(); got != len(again) {
+		t.Fatalf("held bytes = %d, want %d (counted once)", got, len(again))
+	}
+	if err := store.Put(7, 4, again, provider, 500, 1000); err != ErrReturnSequenceReused {
+		t.Fatalf("a sequence below the highest = %v, want ErrReturnSequenceReused", err)
+	}
+}
+
+// A record at a held sequence that changes any signed field, or the sealed tail, is still refused.
+func TestAReplacementThatChangesASignedFieldIsRefused(t *testing.T) {
+	oldKey, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := recordUnder(t, oldKey, 5, 0x7)
+	provider := [32]byte{9}
+	cases := map[string][]byte{
+		"the sealed tail": recordUnder(t, newKey, 5, 0x8),
+	}
+	changedHash := recordUnder(t, newKey, 5, 0x7)
+	changedHash[82] ^= 1 // the sealed hash, a signed field
+	cases["the sealed hash"] = changedHash
+	for name, raw := range cases {
+		store := NewSnapshotReturnStore(8)
+		if err := store.Put(7, 5, held, provider, 500, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(7, 5, raw, provider, 500, 1000); err != ErrReturnSequenceReused {
+			t.Fatalf("a replacement that changes %s = %v, want ErrReturnSequenceReused", name, err)
+		}
+	}
+}
+
+// A record under the same key as the held one is never a replacement, even when only its signature bytes
+// differ. The mailbox checks only the Ed25519 half, so a flipped byte in the ML-DSA half passes the signature
+// check; it must still be refused, and the held record must stay as it was.
+func TestAChangedSignatureUnderTheSameKeyIsRefusedAndTheHeldRecordStays(t *testing.T) {
+	key, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := returnChain(t, key, 500, LeaseStateActive)
+	base := newReturnServer(t, chain, 8)
+	good := signedReturn(t, key, chain.genesis, 7, 1)
+	if got := putReturn(t, base, 7, good); got != http.StatusOK {
+		t.Fatalf("PUT = %d, want 200", got)
+	}
+	bad := append([]byte(nil), good...)
+	bad[snapshotReturnFixedLen+100] ^= 1
+	if got := putReturn(t, base, 7, bad); got != http.StatusConflict {
+		t.Fatalf("a changed signature under the same key = %d, want 409", got)
+	}
+	resp, err := http.Get(base + "/snapshot-returns/7/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if !bytes.Equal(got, good) {
+		t.Fatal("the held record was replaced by a record under the same key")
+	}
+}
