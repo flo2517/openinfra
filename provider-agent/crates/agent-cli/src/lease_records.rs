@@ -7,7 +7,7 @@
 //! ADR-013 endpoint publisher. The chain is read for `pallet-lease::Leases` only, at the
 //! finalized head (ADR-044 §2). When any read fails, the pass changes nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -176,6 +176,7 @@ async fn run(
     let genesis = await_genesis(chain.as_ref()).await;
     let mut publisher = LeaseRecordPublisher::new(SignedAtStore::new(inputs.store_path.clone()));
     let mut ticker = tokio::time::interval(Duration::from_secs(TICK_SECS));
+    let mut skipped: BTreeMap<u64, String> = BTreeMap::new();
     info!(
         mailboxes = settings.mailboxes.len(),
         "lease record publisher started"
@@ -201,6 +202,9 @@ async fn run(
                     break;
                 }
             }
+        }
+        if !failed {
+            note_skipped(&mut skipped, &reads);
         }
         let leases = (!failed).then(|| {
             live_specs(
@@ -255,6 +259,31 @@ async fn run(
                     warn!(lease, ?error, "lease record publisher: a step failed")
                 }
             }
+        }
+    }
+}
+
+/// Logs once per lease and reason why a lease has no record this pass: a lease not on chain, or one
+/// that is not Active yet (a `Created` lease waits for its Agent's activation, which follows the
+/// workload's RUNNING). The line is written again only when the reason changes.
+fn note_skipped(seen: &mut BTreeMap<u64, String>, reads: &[(u64, Option<LeaseView>)]) {
+    for (lease, view) in reads {
+        let why = match view {
+            None => "the lease is not on chain".to_string(),
+            Some(view) if view.state != LeaseViewState::Active => {
+                format!("the lease is {:?} on chain", view.state)
+            }
+            Some(_) => {
+                seen.remove(lease);
+                continue;
+            }
+        };
+        if seen.get(lease) != Some(&why) {
+            info!(
+                lease = *lease,
+                "lease record: no record this pass, {}; it follows once the lease is Active", why
+            );
+            seen.insert(*lease, why);
         }
     }
 }
@@ -382,6 +411,20 @@ mod tests {
         );
         let served = step(Some(("203.0.113.9:20443".to_string(), 8080)));
         assert!(matches!(served[0].1, Ok(Sent::Signed(_))), "{served:?}");
+    }
+
+    #[test]
+    fn a_skipped_lease_is_noted_once_per_reason() {
+        let me = [1u8; 32];
+        let mut seen = BTreeMap::new();
+        let created = vec![(1, view(me, LeaseViewState::Created)), (2, None)];
+        note_skipped(&mut seen, &created);
+        assert_eq!(seen.len(), 2);
+        note_skipped(&mut seen, &created);
+        assert_eq!(seen.len(), 2);
+        let active = vec![(1, view(me, LeaseViewState::Active))];
+        note_skipped(&mut seen, &active);
+        assert_eq!(seen.keys().copied().collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
