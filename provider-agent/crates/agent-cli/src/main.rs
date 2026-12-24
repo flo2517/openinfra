@@ -132,10 +132,12 @@ async fn read_join_rotations(
             continue;
         }
         if present != own_key {
-            anyhow::bail!(
+            return Err(JoinRefusal(
                 "this key is not the key in force of the account on the chain: the account has rotated, \
                  so this key cannot join; the join is refused"
-            );
+                    .to_string(),
+            )
+            .into());
         }
         return Ok(rotations);
     }
@@ -3350,13 +3352,21 @@ async fn handle_join(dev: bool) -> Result<()> {
         )
         .await
         {
-            Ok(values) => values,
+            Ok(values) => {
+                if bond_verifier.is_none() {
+                    bond_verifier = join_chain.clone();
+                }
+                values
+            }
             Err(error) => {
+                if error.downcast_ref::<JoinRefusal>().is_some() {
+                    return Err(error);
+                }
                 warn!(
                     attempt,
                     %error,
-                    "the join cannot read this Agent's chain (genesis, key in force, counter); \
-                     retrying on a bounded backoff"
+                    "the join cannot read this Agent's chain (genesis, key in force, counter): a join needs \
+                     a chain source, also in chain mode off; retrying on a bounded backoff"
                 );
                 if attempt == JOIN_MAX_ATTEMPTS {
                     anyhow::bail!(
@@ -3387,6 +3397,17 @@ async fn handle_join(dev: bool) -> Result<()> {
             Ok(response) => response.into_inner(),
             Err(status) => return Err(status.into()),
         };
+        // The genesis the Control Plane names must be this Agent's own chain's. An answer naming another chain is never used.
+        if !challenge.chain_genesis.is_empty()
+            && challenge.chain_genesis.as_slice() != genesis.as_slice()
+        {
+            return Err(JoinRefusal(format!(
+                "this Control Plane follows another chain: its genesis {} is not this Agent's {}; the join is stopped",
+                hex::encode(&challenge.chain_genesis),
+                hex::encode(genesis)
+            ))
+            .into());
+        }
 
         let tls_public_key = join_tls_key.to_vec();
         let composite_public_key = composite_identity.public_key();
@@ -3647,6 +3668,12 @@ async fn handle_join(dev: bool) -> Result<()> {
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
+    if bootstrap.is_some() && joined.certificate_pem.is_empty() {
+        anyhow::bail!(
+            "the Control Plane issued no certificate for this enrolling Agent: it has no certificate authority \
+             (CA_KEY_FILE), so nothing was stored; ask the operator to configure the Control Plane's CA, then run join again"
+        );
+    }
     record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
@@ -3849,22 +3876,69 @@ async fn join_chain_inputs(
     account: [u8; 32],
     own_key: [u8; 32],
 ) -> Result<([u8; 32], u64)> {
+    // One client serves the whole join and is kept over errors: a light client walks from genesis at each start, so a new
+    // one would begin again at zero. Only a client that could not be built is built again.
     if slot.is_none() {
         *slot = Some(agent_chain::build_verifier_any_mode(&config.chain).await?);
     }
     let verifier = slot
         .clone()
         .context("the join's chain verifier was not built")?;
-    let outcome = async {
-        let genesis = verifier.signing_genesis_hash().await?;
-        let rotations = read_join_rotations(verifier.as_ref(), account, own_key).await?;
-        Ok::<_, anyhow::Error>((genesis, rotations))
+    // A client that is still syncing is waited for, so a head that is still behind is never read as the present one.
+    wait_until_ready(
+        || verifier.readiness(),
+        JOIN_CHAIN_READY_BOUND,
+        Duration::from_secs(5),
+    )
+    .await?;
+    let genesis = verifier.signing_genesis_hash().await?;
+    let rotations = read_join_rotations(verifier.as_ref(), account, own_key).await?;
+    Ok((genesis, rotations))
+}
+
+/// How long one join waits for its chain to be ready (a light client's first sync takes minutes).
+const JOIN_CHAIN_READY_BOUND: Duration = Duration::from_secs(600);
+
+/// A refusal that ends the join at once, with its own words: a key the chain has replaced, or a Control Plane that follows
+/// another chain. Retrying cannot change either.
+#[derive(Debug)]
+struct JoinRefusal(String);
+
+impl std::fmt::Display for JoinRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
     }
-    .await;
-    if outcome.is_err() {
-        *slot = None;
+}
+
+impl std::error::Error for JoinRefusal {}
+
+/// Polls `probe` until it succeeds, every `interval`, for at most `bound`. Each failure is reported with its own words.
+async fn wait_until_ready<F, Fut, E>(
+    mut probe: F,
+    bound: Duration,
+    interval: Duration,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        match probe().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "this Agent's chain is not ready after {} s: {error}",
+                        bound.as_secs()
+                    );
+                }
+                info!(%error, "join: this Agent's chain is not ready yet; the join waits for it");
+                tokio::time::sleep(interval).await;
+            }
+        }
     }
-    outcome
 }
 
 /// ADR-053 Amendment 4: signs the provider's key statement with the local
@@ -6442,6 +6516,63 @@ mod image_layers_room_settings_tests {
         if std::env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES").is_err() {
             assert_eq!(image_layers_unpacked_bytes(), 10 * 1024 * 1024 * 1024);
         }
+    }
+}
+
+/// The chain wait and the refusal that ends a join, tested without a chain.
+#[cfg(test)]
+mod join_chain_wait {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_chain_that_is_still_syncing_is_waited_for_on_the_same_probe() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                let attempt = calls.get() + 1;
+                calls.set(attempt);
+                async move {
+                    if attempt <= 3 {
+                        Err("not synced")
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            calls.get(),
+            4,
+            "one probe per attempt, the same wait throughout"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_never_gets_ready_ends_the_wait_within_its_bound() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                calls.set(calls.get() + 1);
+                async { Err::<(), _>("still behind") }
+            },
+            Duration::ZERO,
+            Duration::from_millis(1),
+        )
+        .await;
+        let error = result.expect_err("a chain that never syncs must end the wait");
+        assert!(error.to_string().contains("still behind"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_own_words_and_is_found_again() {
+        let error: anyhow::Error = JoinRefusal("another chain".to_string()).into();
+        assert!(error.downcast_ref::<JoinRefusal>().is_some());
+        assert_eq!(error.to_string(), "another chain");
     }
 }
 
