@@ -77,6 +77,9 @@ pub struct LogStarter {
     docker: Docker,
     slots: Arc<PipelineSlots>,
     config: StarterConfig,
+    /// SG51: the runtime the granted store's drain runs on. The observer starts on a plain thread, which
+    /// has no runtime, so the start enters this one.
+    runtime: tokio::runtime::Handle,
 }
 
 impl LogStarter {
@@ -85,12 +88,14 @@ impl LogStarter {
         docker: Docker,
         slots: Arc<PipelineSlots>,
         config: StarterConfig,
+        runtime: tokio::runtime::Handle,
     ) -> Self {
         Self {
             sources,
             docker,
             slots,
             config,
+            runtime,
         }
     }
 }
@@ -208,6 +213,8 @@ impl SessionStarter for LogStarter {
             config: self.config.pipeline,
             height: height_source,
         };
+        // SG51: the store's drain is spawned on the runtime, so enter it for the start.
+        let _runtime = self.runtime.enter();
         let session = match start_session(spec, &self.slots, open_writers) {
             Ok(Some(session)) => session,
             Ok(None) => return Ok(None),
@@ -341,6 +348,7 @@ mod tests {
         part: Mutex<Option<LogGrantPart>>,
         finalized: Option<(u64, [u8; 32])>,
         now: u64,
+        nodes: Vec<StorageNode>,
     }
 
     impl LogSources for FakeSources {
@@ -348,7 +356,7 @@ mod tests {
             Ok(self.part.lock().unwrap_or_else(|p| p.into_inner()).clone())
         }
         fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
-            Ok(Vec::new())
+            Ok(self.nodes.clone())
         }
         fn finalized(&self) -> Option<(u64, [u8; 32])> {
             self.finalized
@@ -362,10 +370,19 @@ mod tests {
     }
 
     fn starter(finalized: Option<(u64, [u8; 32])>, part: Option<LogGrantPart>) -> LogStarter {
+        starter_with_nodes(finalized, part, Vec::new())
+    }
+
+    fn starter_with_nodes(
+        finalized: Option<(u64, [u8; 32])>,
+        part: Option<LogGrantPart>,
+        nodes: Vec<StorageNode>,
+    ) -> LogStarter {
         let sources = Arc::new(FakeSources {
             part: Mutex::new(part),
             finalized,
             now: NOW,
+            nodes,
         });
         LogStarter::new(
             sources,
@@ -392,7 +409,19 @@ mod tests {
                     max: Duration::from_millis(100),
                 },
             },
+            RUNTIME.get_or_init(runtime_for_tests).handle().clone(),
         )
+    }
+
+    /// One runtime for the tests, kept alive as the drain's runtime would be in the Agent.
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+
+    fn runtime_for_tests() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime")
     }
 
     #[test]
@@ -438,5 +467,37 @@ mod tests {
             "got {:?}",
             outcome.as_ref().err()
         );
+    }
+
+    /// SG51: the observer starts on a plain thread. A session must start there, not panic for want of a
+    /// runtime, and the started session must be stoppable.
+    #[test]
+    fn a_session_starts_from_a_plain_thread() {
+        let (recipient, _) = agent_chain::hybridkem::generate_keypair().expect("a recipient key");
+        let mut part = accepted_part();
+        part.recipient = recipient.to_bytes();
+        let nodes = part
+            .nodes
+            .iter()
+            .map(|entry| StorageNode {
+                account: entry.account,
+                key: [7; 32],
+                address: "127.0.0.1:9".to_string(),
+            })
+            .collect();
+        let base = std::env::temp_dir().join(format!("log-starter-sg51-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut starter = starter_with_nodes(Some((1, [0; 32])), Some(part), nodes);
+        starter.config.base_dir = base.clone();
+        let starter = Arc::new(starter);
+        let outcome = thread::spawn(move || starter.start(LEASE, "c1"))
+            .join()
+            .expect("the start must not panic on a plain thread");
+        let sink = match outcome {
+            Ok(Some(sink)) => sink,
+            other => panic!("expected a session, got {:?}", other.map(|s| s.is_some())),
+        };
+        sink.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -188,7 +188,16 @@ fn start_and_attach(
         if !is_current(state, lease_id, ticket) {
             return;
         }
-        let reason = match starter.start(lease_id, container) {
+        // A panic in a start must not leave the ticket taken with no session (SG51): it is a refusal
+        // that may change, so it is tried again while the container runs.
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            starter.start(lease_id, container)
+        }));
+        let attempt = match attempt {
+            Ok(attempt) => attempt,
+            Err(_) => Err(StartError::Refused("the start panicked".to_string())),
+        };
+        let reason = match attempt {
             Ok(Some(sink)) => {
                 // Attach under the state lock: an end that landed during the start hands the session back.
                 let late = {
@@ -264,6 +273,8 @@ mod tests {
         Start(Arc<AtomicUsize>),
         /// A refusal that cannot change for the container.
         Final,
+        /// A start that panics.
+        Panic,
     }
 
     struct FakeStarter {
@@ -300,6 +311,7 @@ mod tests {
             match lock(&self.script).pop_front() {
                 Some(Step::Busy) => Err(StartError::Busy),
                 Some(Step::Refuse) => Err(StartError::Refused("no grant".to_string())),
+                Some(Step::Panic) => panic!("a start that panics"),
                 Some(Step::Final) => {
                     Err(StartError::Final("a grant for another lease".to_string()))
                 }
@@ -506,5 +518,23 @@ mod tests {
         let observer = LogObserver::new(starter.clone());
         observer.ended("never-running");
         assert_eq!(starter.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_panicking_start_gives_its_ticket_back_and_is_tried_again() {
+        // SG51: a start that panics frees the lease's ticket and is tried again while the container runs.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starter = FakeStarter::new(vec![Step::Panic, Step::Start(Arc::clone(&stops))]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 17, "c1");
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) == 1);
+        assert_eq!(
+            starter.starts.load(Ordering::SeqCst),
+            2,
+            "one panic, then a start"
+        );
+        observer.ended("w1");
+        wait_until(|| stops.load(Ordering::SeqCst) == 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 }
