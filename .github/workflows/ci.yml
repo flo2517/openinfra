@@ -393,6 +393,9 @@ jobs:
           OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
             docker_integration_measures_a_running_workload -- --nocapture | tee measured.log
           grep -q '^measured: ' measured.log
+          OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
+            docker_integration_notices_a_container_that_stops_by_itself -- --nocapture | tee exits.log
+          grep -q '^noticed after ' exits.log
       - name: Test the snapshot pause against the Docker daemon (ADR-057)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
