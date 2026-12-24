@@ -45,6 +45,11 @@ What is missing for images:
   name derived from the digest. A layer belongs to exactly one tenant. Nothing is shared between
   tenants, and no public directory exists. This is ADR-052 Decision Q2 (tenant-only publication) and Q3
   (no trust root beyond the tenant), carried over unchanged.
+- The manifest's own bytes are stored as one object, `manifests/<manifest-hex>`, on the same nodes as the
+  layers and by the same `tenantobjects.Put`. The push writes the manifest only after its layers are stored,
+  and a failed manifest upload means no list and no part is published. The part names the manifest's object
+  next to the layers', so the Agent reads the manifest by its digest, from the same nodes, with the same grant.
+  The Agent checks the bytes against the digest, as it does for a layer.
 - The image's manifest digest and the list of its layer digests go into the tenant's spec. The spec is
   committed by `spec_hash` (ADR-045 §2), so the Agent knows which layers the tenant meant.
 

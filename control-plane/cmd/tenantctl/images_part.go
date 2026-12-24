@@ -109,7 +109,8 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("read --list: %w", err)
 	}
 	var pushed struct {
-		Layers []imagelayers.LayerEntry `json:"layers"`
+		Layers            []imagelayers.LayerEntry `json:"layers"`
+		CanonicalManifest *imagelayers.LayerEntry  `json:"canonical_manifest"`
 	}
 	if err := json.Unmarshal(raw, &pushed); err != nil {
 		return fmt.Errorf("--list is not a push-layers list: %w", err)
@@ -130,6 +131,15 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		}
 		names = append(names, layer.Objects[0])
 		digestOf[layer.Objects[0]] = layer.Digest
+	}
+	// The canonical manifest is one more object in the grant: the Agent reads it by its digest,
+	// from the same part as the layers (ADR-077, section 1).
+	if pushed.CanonicalManifest != nil {
+		if err := checkOneObject(pushed.CanonicalManifest.Digest, len(pushed.CanonicalManifest.Objects)); err != nil {
+			return err
+		}
+		names = append(names, pushed.CanonicalManifest.Objects[0])
+		digestOf[pushed.CanonicalManifest.Objects[0]] = pushed.CanonicalManifest.Digest
 	}
 	if len(names) > tenantobjects.MaxGrantBlobs {
 		return fmt.Errorf("a part names %d layers; the most one grant holds is %d", len(names), tenantobjects.MaxGrantBlobs)
