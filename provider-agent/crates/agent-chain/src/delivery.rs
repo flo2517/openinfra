@@ -509,7 +509,7 @@ pub struct SpecDelivery {
     /// PQ4: the deploy tasks at once. A hand-off without a free slot waits for a later cycle.
     slots: Arc<tokio::sync::Semaphore>,
     /// PQ15: leases whose last deploy failed, with the number of failures and the time of the next try.
-    retry_after: Arc<StdMutex<std::collections::HashMap<u64, (u32, tokio::time::Instant)>>>,
+    retry_after: Arc<StdMutex<std::collections::HashMap<u64, RetryState>>>,
 }
 
 /// PQ4: deploy tasks the watcher runs at once. The Agent's own pull limit (4 pulls) bounds the
@@ -519,6 +519,28 @@ pub const DELIVERY_TASKS: usize = 8;
 /// PQ15: the wait before a lease whose deploy failed is tried again: 5 s, doubling, at most 5 min.
 pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// PQ18 (coordinator, 24 Dec): the wait before a "come back soon" try grows from [`RETRY_FIRST`] up to this
+/// cap. An unfunded escrow costs a chain read per try, and one account can hold several leases.
+const RETRY_LATER_MAX: Duration = Duration::from_secs(30);
+
+/// The wait before the next try of a `Later` refusal, after `refusals` of them in a row (1 is the first).
+pub(crate) fn later_wait(refusals: u32) -> Duration {
+    RETRY_FIRST
+        .checked_mul(2u32.saturating_pow(refusals.saturating_sub(1)))
+        .unwrap_or(RETRY_LATER_MAX)
+        .min(RETRY_LATER_MAX)
+}
+
+/// PQ15 and PQ18: what the watcher remembers of a lease whose deploy did not succeed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryState {
+    /// Failed deploys in a row (PQ15). Each doubles the wait, up to `RETRY_MAX`.
+    pub(crate) failures: u32,
+    /// "Come back soon" refusals in a row (PQ18). Each grows the wait, up to `RETRY_LATER_MAX`.
+    pub(crate) refusals: u32,
+    /// The first instant the lease is tried again.
+    pub(crate) next: tokio::time::Instant,
+}
 
 /// PQ13/PQ4: a deploy task's hold on its lease and its slot. Dropping it, even by a panic, frees the
 /// slot first and then takes the lease out of flight, so a settled lease can always take a slot.
@@ -650,7 +672,7 @@ impl SpecDelivery {
             .lock()
             .expect("retry lock")
             .get(&lease_id)
-            .is_some_and(|(_, next)| tokio::time::Instant::now() < *next);
+            .is_some_and(|state| tokio::time::Instant::now() < state.next);
         if waiting {
             return Ok(DeliveryOutcome::Backoff);
         }
@@ -699,22 +721,32 @@ impl SpecDelivery {
                     Ok(()) => {
                         retries.remove(&lease_id);
                     }
-                    // PQ18: a "come back soon" keeps the failure count and waits the short fixed
-                    // time, so a busy Agent or an unfunded escrow is not left waiting for minutes.
+                    // PQ18: a "come back soon" waits 5 s, then longer, up to 30 s. A busy Agent or
+                    // an unfunded escrow is not left waiting for minutes, and is not read every 5 s.
                     Err(DeployRefusal::Later(_)) => {
-                        let failures = retries.get(&lease_id).map_or(0, |(count, _)| *count);
-                        retries.insert(
-                            lease_id,
-                            (failures, tokio::time::Instant::now() + RETRY_FIRST),
-                        );
+                        let mut state = retries.get(&lease_id).copied().unwrap_or(RetryState {
+                            failures: 0,
+                            refusals: 0,
+                            next: tokio::time::Instant::now(),
+                        });
+                        state.refusals += 1;
+                        state.next = tokio::time::Instant::now() + later_wait(state.refusals);
+                        retries.insert(lease_id, state);
                     }
                     Err(DeployRefusal::Failed(_)) => {
-                        let failures = retries.get(&lease_id).map_or(0, |(count, _)| *count) + 1;
+                        let mut state = retries.get(&lease_id).copied().unwrap_or(RetryState {
+                            failures: 0,
+                            refusals: 0,
+                            next: tokio::time::Instant::now(),
+                        });
+                        state.failures += 1;
+                        state.refusals = 0;
                         let delay = RETRY_FIRST
-                            .checked_mul(2u32.saturating_pow(failures - 1))
+                            .checked_mul(2u32.saturating_pow(state.failures - 1))
                             .unwrap_or(RETRY_MAX)
                             .min(RETRY_MAX);
-                        retries.insert(lease_id, (failures, tokio::time::Instant::now() + delay));
+                        state.next = tokio::time::Instant::now() + delay;
+                        retries.insert(lease_id, state);
                     }
                 }
             }
@@ -1777,6 +1809,13 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// PQ18: the "come back soon" wait starts at 5 s, doubles, and stops at 30 s.
+    #[test]
+    fn later_waits_grow_from_five_seconds_to_thirty() {
+        let waits: Vec<u64> = (1..=6).map(|n| super::later_wait(n).as_secs()).collect();
+        assert_eq!(waits, vec![5, 10, 20, 30, 30, 30]);
+    }
 
     #[test]
     fn a_mailbox_locator_with_control_bytes_or_spaces_is_refused() {
