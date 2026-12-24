@@ -193,6 +193,8 @@ impl<T> EpochChain for T where
 pub struct PgDatabaseAdmission {
     pub engine: std::sync::Arc<dyn agent_executor::ContainerEngine>,
     pub store: agent_executor::SecretStore,
+    /// DP16 section 6: the encrypted copies of the databases' secrets, on disk (not memory).
+    pub copy: crate::CopyStore,
     /// DP35: the chain the placement reads the record of this (tenant, group) from. A placement never
     /// uses a snapshot shared with other databases. `None` refuses every admission.
     pub chain: Option<std::sync::Arc<dyn EpochChain>>,
@@ -215,6 +217,8 @@ pub struct PgDatabaseAdmission {
 impl PgDatabaseAdmission {
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
         crate::caller::DatabasePath {
+            genesis: self.genesis,
+            copy: self.copy.clone(),
             me: self.me.clone(),
             enabled: self.enabled,
             container_bytes: self.container_bytes,

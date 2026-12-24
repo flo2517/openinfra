@@ -115,6 +115,18 @@ fn store(tag: &str) -> SecretStore {
     SecretStore::new(base)
 }
 
+fn copy_store() -> crate::CopyStore {
+    crate::CopyStore::new(std::env::temp_dir().join(format!("pgdb-test-copies-{}", Uuid::new_v4())))
+}
+
+fn copy_binding() -> crate::CopyBinding {
+    crate::CopyBinding {
+        lease_id: "lease-1".into(),
+        genesis: [9u8; 32],
+        volume_name: "openinfra-pg-data".into(),
+    }
+}
+
 fn spec() -> PgSpec {
     PgSpec {
         workload_id: Uuid::new_v4(),
@@ -210,9 +222,17 @@ async fn provision_attaches_the_granted_network_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw-secret-value", &good_placement())
-        .await
-        .unwrap();
+    let inst = provision(
+        &engine,
+        &st,
+        &copy_store(),
+        &copy_binding(),
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+    )
+    .await
+    .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     assert_eq!(
@@ -236,9 +256,17 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw-secret-value", &good_placement())
-        .await
-        .unwrap();
+    let inst = create_database(
+        &engine,
+        &st,
+        &copy_store(),
+        &copy_binding(),
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+    )
+    .await
+    .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     let dir = created[0].secrets_dir.clone().unwrap();
@@ -262,9 +290,17 @@ async fn a_host_without_the_policy_or_the_quota_creates_nothing() {
         };
         let st = store("refused");
         let s = spec();
-        assert!(create_database(&engine, &st, &s, "pw", &good_placement())
-            .await
-            .is_err());
+        assert!(create_database(
+            &engine,
+            &st,
+            &copy_store(),
+            &copy_binding(),
+            &s,
+            "pw",
+            &good_placement()
+        )
+        .await
+        .is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
         assert!(engine.volume_sizes.lock().unwrap().is_empty());
         assert!(!st.dir_for(&s.workload_id.to_string()).exists());
@@ -277,7 +313,16 @@ async fn a_tag_image_never_reaches_the_engine() {
     let mut s = spec();
     s.image = "postgres:16".into();
     assert!(matches!(
-        provision(&engine, &store("tag"), &s, "pw", &good_placement()).await,
+        provision(
+            &engine,
+            &store("tag"),
+            &copy_store(),
+            &copy_binding(),
+            &s,
+            "pw",
+            &good_placement()
+        )
+        .await,
         Err(PgError::Refused(_))
     ));
     assert!(engine.calls.lock().unwrap().is_empty());
@@ -303,9 +348,17 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw", &good_placement())
-        .await
-        .unwrap();
+    let inst = create_database(
+        &engine,
+        &st,
+        &copy_store(),
+        &copy_binding(),
+        &s,
+        "pw",
+        &good_placement(),
+    )
+    .await
+    .unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
     stop(&engine, &st, &inst).await.unwrap();
     let calls = engine.calls.lock().unwrap().clone();
@@ -448,11 +501,17 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(
-            create_database(&engine, &s, &spec, "pw-123-abc", &good_placement())
-                .await
-                .is_err()
-        );
+        assert!(create_database(
+            &engine,
+            &s,
+            &copy_store(),
+            &copy_binding(),
+            &spec,
+            "pw-123-abc",
+            &good_placement()
+        )
+        .await
+        .is_err());
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"
@@ -750,9 +809,17 @@ async fn real_path_create_attach_remove() {
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
     };
-    let inst = provision(&engine, &store("real"), &s, "pw-real-path", &placement)
-        .await
-        .unwrap();
+    let inst = provision(
+        &engine,
+        &store("real"),
+        &copy_store(),
+        &copy_binding(),
+        &s,
+        "pw-real-path",
+        &placement,
+    )
+    .await
+    .unwrap();
     let out = std::process::Command::new("docker")
         .args([
             "inspect",
@@ -963,6 +1030,8 @@ mod caller_tests {
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
+            genesis: [9u8; 32],
+            copy: copy_store(),
             me: "agent-a".into(),
             enabled,
             container_bytes: 1 << 30,
