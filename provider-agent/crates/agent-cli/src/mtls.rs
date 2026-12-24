@@ -634,8 +634,11 @@ fn client_key_of(tls: &TlsStream<TcpStream>) -> Option<[u8; 32]> {
     extract_ed25519_raw_public_key(leaf.as_ref())
 }
 
-/// Unfinished handshakes one source may hold at once. A source is an IPv4
-/// address, or an IPv6 /64: the hosts behind one prefix share one limit.
+/// Unfinished handshakes one source may hold at once, once the pending
+/// places are half taken. A source is an IPv4 address, or an IPv6 /64: the
+/// hosts behind one prefix share one limit. Below that fill level every
+/// source may use the places it needs, so a shared address is not refused
+/// while the listener is idle.
 pub const MAX_PENDING_PER_SOURCE: usize = 8;
 
 /// Who a connection comes from, for the per-source limit.
@@ -680,13 +683,15 @@ impl PendingBySource {
         }
     }
 
-    pub fn admit(&self, source: SourceKey) -> Option<PendingSource> {
+    /// `contended` says the listener's pending places are half taken or
+    /// more. The per-source limit applies only then; the count is kept either way.
+    pub fn admit(&self, source: SourceKey, contended: bool) -> Option<PendingSource> {
         let mut guard = self
             .counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = guard.entry(source).or_insert(0);
-        if *held >= self.max_per_source {
+        if contended && *held >= self.max_per_source {
             return None;
         }
         *held += 1;
@@ -760,7 +765,8 @@ pub fn incoming_with_limits(
                     continue;
                 }
             };
-            let source_slot = match by_source.admit(SourceKey::of(peer.ip())) {
+            let contended = pending.available_permits() <= max_pending / 2;
+            let source_slot = match by_source.admit(SourceKey::of(peer.ip()), contended) {
                 Some(slot) => slot,
                 None => {
                     warn!("mTLS listener: too many pending handshakes from this source, connection closed");
@@ -1083,23 +1089,38 @@ mod tests {
     fn one_source_cannot_hold_all_the_pending_handshakes() {
         let by_source = PendingBySource::new(2);
         let source = SourceKey::of("192.0.2.1".parse().unwrap());
-        let first = by_source.admit(source);
-        let second = by_source.admit(source);
+        let first = by_source.admit(source, true);
+        let second = by_source.admit(source, true);
         assert!(first.is_some() && second.is_some());
         assert!(
-            by_source.admit(source).is_none(),
+            by_source.admit(source, true).is_none(),
             "the third from one source is refused"
         );
         assert!(
             by_source
-                .admit(SourceKey::of("192.0.2.2".parse().unwrap()))
+                .admit(SourceKey::of("192.0.2.2".parse().unwrap()), true)
                 .is_some(),
             "another source still gets in"
         );
         drop(first);
         assert!(
-            by_source.admit(source).is_some(),
+            by_source.admit(source, true).is_some(),
             "a finished handshake frees its place"
+        );
+    }
+
+    /// While the places are not half taken, one source may hold more than
+    /// its share, so a shared address is not refused on an idle listener.
+    #[test]
+    fn a_source_is_not_limited_while_the_listener_is_idle() {
+        let by_source = PendingBySource::new(1);
+        let source = SourceKey::of("192.0.2.1".parse().unwrap());
+        let first = by_source.admit(source, false);
+        let second = by_source.admit(source, false);
+        assert!(first.is_some() && second.is_some());
+        assert!(
+            by_source.admit(source, true).is_none(),
+            "once contended, the limit applies"
         );
     }
 
@@ -1108,13 +1129,15 @@ mod tests {
     fn ipv6_hosts_share_their_prefix_limit() {
         let by_source = PendingBySource::new(1);
         let host = |text: &str| SourceKey::of(text.parse().unwrap());
-        let first = by_source.admit(host("2001:db8:0:1::1"));
+        let first = by_source.admit(host("2001:db8:0:1::1"), true);
         assert!(first.is_some());
         assert!(
-            by_source.admit(host("2001:db8:0:1:ffff::2")).is_none(),
+            by_source
+                .admit(host("2001:db8:0:1:ffff::2"), true)
+                .is_none(),
             "a second host in the same /64 is refused"
         );
-        let other = by_source.admit(host("2001:db8:0:2::1"));
+        let other = by_source.admit(host("2001:db8:0:2::1"), true);
         assert!(other.is_some(), "another /64 gets its own limit");
     }
 
