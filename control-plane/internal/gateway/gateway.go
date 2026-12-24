@@ -647,6 +647,17 @@ func (g *Gateway) pickTarget() (uint64, Target, uint64, error) {
 	if err != nil {
 		return 0, Target{}, 0, err
 	}
+	// An own-domain lease is never a target of the other names (its Own mark).
+	shared := live[:0:0]
+	for _, l := range live {
+		if !g.targets[l].Own {
+			shared = append(shared, l)
+		}
+	}
+	if len(shared) == 0 {
+		return 0, Target{}, 0, replicaroute.ErrNoRoutableReplica
+	}
+	live = shared
 	lease := live[g.next%uint64(len(live))]
 	g.next++
 	t, ok := g.targets[lease]

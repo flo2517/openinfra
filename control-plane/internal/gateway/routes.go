@@ -31,6 +31,9 @@ type Target struct {
 	// Fingerprint is the key_fingerprint of the signed lease record (ADR-069 Amendment 3): the
 	// composite key a statement must hash to .
 	Fingerprint [32]byte
+	// Own marks a lease of an own-domain name: it is routed only for the names it proved, and never
+	// chosen for the gateway's other names (pickTarget skips it).
+	Own bool
 }
 
 // TargetOf takes the address of a verified record: the endpoint the gateway dials (host_port),
