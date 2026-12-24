@@ -1,0 +1,680 @@
+package gateway
+
+// The own-domain declaration intake (ADR-082 Amendment 1, ADR-069 section 8). It is a
+// separate handler from the version 1 intake, which is unchanged. A name entry can be
+// held by one kind only, and both kinds are decided through the same name table.
+//
+// Order at intake, each step before the next: the size limit, the exact decode, the
+// composite signature under the declaration context, the lease check on the finalized
+// head (the account's present key, read at that head, must be the declaration's Ed25519
+// half: DN30), the expiry and the revision floor, the bounds on what is pending (DN31),
+// the CNAME refusal at the full name, one record lookup that judges the new record and
+// the old holder's record on the same answers (DN26), and then one atomic table step.
+//
+// After the intake, Sweep rechecks every recorded declaration each interval (DN27): it
+// alone opens and closes names from the record check, through the same DecideName rules
+// (the one-hour grace of ADR-082 Amendment 1 included). The declarations and the revision
+// floor are kept on disk together, so a restart checks each name again before serving it.
+//
+// The customer is identified by the lease's account, never by a key, so a rotation does
+// not change whose name it is (DN30). Nothing on chain links the ML-DSA half to the
+// account (ADR-050 stage 2); the record hash vouches for the whole key.
+//
+// The handler is off unless the gateway enables it (OwnIntakeConfig.Enabled). Nothing
+// wires the record check yet (its pinned resolvers are slice 3), so while it is off a valid
+// declaration is accepted and opens nothing.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/openinfra/network/internal/ownname"
+)
+
+// MaxOwnDeclarationLifetime is the longest a declaration may run, in blocks (ADR-069
+// section 8, DN28). A longer expiry is refused.
+const MaxOwnDeclarationLifetime = 28800
+
+// Bounds on what the intake holds (DN31). A new entry past a bound is refused with 503;
+// entries already held are never dropped.
+const (
+	maxOwnRevisions       = 4096
+	maxOwnDecls           = 4096
+	maxOwnDeclsPerAccount = 64
+)
+
+// SweepInterval is how often every recorded declaration is checked again (DN27).
+const SweepInterval = 5 * time.Minute
+
+// maxOwnDeclarationBody bounds a version 2 declaration: about 5.5 KB sealed.
+const maxOwnDeclarationBody = 8 << 10
+
+// OwnRecordCheck judges the record hashes wants for one record name on one set of
+// answers. outcomes[i] is the outcome for wants[i]; AgreedPresent needs two resolvers.
+type OwnRecordCheck func(ctx context.Context, recordName string, wants [][32]byte) []ownname.Outcome
+
+// OwnCNAMECheck reports whether name is a CNAME at this resolver. answered is false
+// when the lookup did not answer, which refuses nothing and is retried later.
+type OwnCNAMECheck func(ctx context.Context, name string) (cname bool, answered bool)
+
+// OwnPresentKey returns the key that signs for account at the finalized head in ctx
+// (ADR-049 Amendment 6). It is an error, never a guess, when it cannot be read.
+type OwnPresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
+
+// OwnIntakeConfig is everything the own-domain intake needs. Enabled is the switch;
+// it is off by default, so a zero config serves nothing.
+type OwnIntakeConfig struct {
+	Enabled     bool
+	Gateway     [32]byte // this gateway's account (field 8)
+	OwnGenesis  [32]byte // this chain's genesis hash (field 6)
+	Leases      LeaseReader
+	Head        HeadReader
+	PresentKey  OwnPresentKey  // nil: nothing is accepted (fail closed)
+	RecordCheck OwnRecordCheck // nil: nothing is opened
+	CNAMECheck  OwnCNAMECheck  // nil: nothing is opened
+	Table       *ownname.Table
+	// StatePath keeps the declarations and the revision floor (DN27). Empty keeps them in
+	// memory only.
+	StatePath string
+	// Now is the clock for the record rules; nil uses time.Now.
+	Now func() time.Time
+}
+
+// OwnIntake serves POST /v2/ingress for own-domain declarations.
+type OwnIntake struct {
+	cfg     OwnIntakeConfig
+	handler http.Handler
+
+	mu sync.Mutex
+	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
+	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
+	decideMu sync.Mutex
+	// saveOff is set when the state file could not be read: a later save would overwrite the
+	// good file, so saves stop until the next start (DN34).
+	saveOff   bool
+	revisions map[string]ownRev  // highest revision applied per (lease, full name)
+	decls     map[string]ownDecl // the recorded declaration per full name
+	highest   uint64             // highest finalized block number decided at
+}
+
+// ownRev is the revision floor of one (lease, name): the revision, and the digest of the
+// declaration it was taken with. The same revision with other content is refused (DN28).
+type ownRev struct {
+	Revision uint64 `json:"revision"`
+	Digest   string `json:"digest"`  // the digest of the declaration the revision was taken with
+	Lease    uint64 `json:"lease"`   // the lease the pair belongs to (DN32: cleared when it ends)
+	Record   string `json:"record"`  // the record hash h, kept across a restart (DN32)
+	Account  string `json:"account"` // the account the pair belongs to (the per-account bound)
+}
+
+// maxOwnPairsPerAccount bounds the pairs one account may hold in the floor.
+const maxOwnPairsPerAccount = 64
+
+// maxOwnPairsPerLease bounds the (lease, name) pairs one lease may hold in the floor (DN32).
+const maxOwnPairsPerLease = 10
+
+// ownDecl is one recorded declaration: what a sweep needs to check the name again.
+type ownDecl struct {
+	Name    string            `json:"name"`
+	Lease   uint64            `json:"lease"`
+	Account string            `json:"account"` // hex: the lease's account (the customer)
+	Key     string            `json:"key"`     // hex: the Ed25519 half of the declared key
+	H       string            `json:"h"`       // hex: the record hash (DN19)
+	Expiry  uint64            `json:"expiry"`
+	State   ownname.NameState `json:"state"`
+}
+
+// ownStateFile is what is kept on disk: the floor and the declarations, together.
+type ownStateFile struct {
+	Revisions map[string]ownRev  `json:"revisions"`
+	Decls     map[string]ownDecl `json:"decls"`
+}
+
+// ErrOwnIntakeConfig is returned for a config missing a dependency the intake needs.
+var ErrOwnIntakeConfig = errors.New("own-domain intake needs a lease reader, a head reader and a name table")
+
+// NewOwnIntake returns the own-domain intake. When cfg is not enabled the handler answers
+// 404 for every request. A state file that cannot be read is set aside, and the intake
+// starts empty without stopping (DN27).
+func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
+	if cfg.Leases == nil || cfg.Head == nil || cfg.Table == nil {
+		return nil, ErrOwnIntakeConfig
+	}
+	in := &OwnIntake{cfg: cfg, revisions: map[string]ownRev{}, decls: map[string]ownDecl{}}
+	if cfg.StatePath != "" {
+		in.load()
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v2/ingress", in.serve)
+	in.handler = mux
+	return in, nil
+}
+
+// LeaseEnded closes every own-domain name that the lease serves, in the same step. It must
+// be called only when the finalized chain says the lease is over, or its pin or statement
+// is lost (DN29). A route that is merely dropped does not end a lease's names.
+func (in *OwnIntake) LeaseEnded(lease uint64) int {
+	in.mu.Lock()
+	for name, d := range in.decls {
+		if d.Lease == lease {
+			delete(in.decls, name)
+		}
+	}
+	for k, r := range in.revisions {
+		if r.Lease == lease {
+			delete(in.revisions, k) // DN32: an ended lease keeps no pairs
+		}
+	}
+	in.saveLocked()
+	in.mu.Unlock()
+	return in.cfg.Table.LeaseDown(lease, "the lease ended on the finalized chain")
+}
+
+// Handler returns the HTTP handler. A disabled intake answers 404 for every request.
+func (in *OwnIntake) Handler() http.Handler {
+	if !in.cfg.Enabled {
+		return http.NotFoundHandler()
+	}
+	return in.handler
+}
+
+func (in *OwnIntake) now() time.Time {
+	if in.cfg.Now != nil {
+		return in.cfg.Now()
+	}
+	return time.Now()
+}
+
+func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxOwnDeclarationBody))
+	if err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	d, err := ownname.Decode(body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	// The signature is checked before any state or network read.
+	if err := d.Verify(); err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if err := ownname.ValidateFullName(d.FullName); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
+	defer cancel()
+	hash, number, err := in.cfg.Head(ctx)
+	if err != nil || !in.advance(number) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	ctx = WithFinalizedHead(ctx, hash)
+	account, code := in.leaseCheck(ctx, d, number)
+	if code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	h, err := d.RecordHashOf(in.cfg.OwnGenesis)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	digest, err := declarationDigest(d)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	// DN28: an expired declaration withdraws its name when it is newer than the floor.
+	if d.Expiry <= number {
+		in.withdraw(d, account, h, digest)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if code := in.revisionCheck(d, digest, hex.EncodeToString(account[:])); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	if code := in.boundsCheck(d, account); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	// CNAME refusal at the full name (ADR-082 Amendment 1). A lookup that did not answer is retried.
+	if in.cfg.CNAMECheck == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if in.cfg.RecordCheck == nil {
+		w.WriteHeader(http.StatusAccepted) // no record check is wired: accepted, nothing opened
+		return
+	}
+	cname, answered := in.cfg.CNAMECheck(ctx, d.FullName)
+	switch {
+	case !answered:
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	case cname:
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	// One lookup judges the new record and, when another account holds the name, the old
+	// record on the same answers (DN26).
+	tenant, decl, held := in.cfg.Table.Holder(d.FullName)
+	accountHex := hex.EncodeToString(account[:])
+	wants := [][32]byte{h}
+	otherHolder := held && tenant != accountHex
+	if otherHolder {
+		raw, err := hex.DecodeString(decl)
+		if err != nil || len(raw) != 32 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		var oldH [32]byte
+		copy(oldH[:], raw)
+		wants = append(wants, oldH)
+	}
+	outs := in.cfg.RecordCheck(ctx, "_openinfra."+d.FullName, wants)
+	if len(outs) != len(wants) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if outs[0] != ownname.AgreedPresent {
+		w.WriteHeader(http.StatusAccepted) // accepted, nothing opened yet
+		return
+	}
+	if otherHolder && outs[1] != ownname.AgreedAbsent {
+		w.WriteHeader(http.StatusConflict) // the old record still agrees: the name is not free
+		return
+	}
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
+	// The holder may have moved while the lookups ran: the check above is then void, and the
+	// request is retried rather than decided on stale state (DN26, DN35).
+	if t2, d2, h2 := in.cfg.Table.Holder(d.FullName); h2 != held || t2 != tenant || d2 != decl {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if code := in.revisionCheck(d, digest, accountHex); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	if code := in.boundsCheck(d, account); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	entry := ownname.Entry{Tenant: accountHex, Lease: d.Lease, Declaration: hex.EncodeToString(h[:])}
+	switch {
+	case held && tenant == accountHex && decl == entry.Declaration:
+		// A renewal or a second lease with the same record: joins, never cuts.
+		err = in.cfg.Table.Open(d.FullName, entry)
+	case held:
+		err = in.cfg.Table.Replace(d.FullName, tenant, decl, entry)
+	default:
+		err = in.cfg.Table.Replace(d.FullName, "", "", entry)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, ownname.ErrTableFull), errors.Is(err, ownname.ErrLeaseFull):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusConflict)
+		}
+		return
+	}
+	in.record(d, account, h, digest, in.now())
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// leaseCheck returns the lease's account and zero, or a status code to refuse with. The
+// declaration's Ed25519 half must be the account's present key at the finalized head (DN30).
+func (in *OwnIntake) leaseCheck(ctx context.Context, d ownname.Declaration, number uint64) ([32]byte, int) {
+	if d.Genesis != in.cfg.OwnGenesis || d.Gateway != in.cfg.Gateway {
+		return [32]byte{}, http.StatusConflict
+	}
+	facts, found, err := in.cfg.Leases.LeaseFacts(ctx, d.Lease)
+	switch {
+	case err != nil:
+		return [32]byte{}, http.StatusServiceUnavailable
+	case !found, !facts.Active:
+		return [32]byte{}, http.StatusConflict
+	case d.Expiry > number+MaxOwnDeclarationLifetime:
+		return [32]byte{}, http.StatusConflict
+	case in.cfg.PresentKey == nil:
+		return [32]byte{}, http.StatusServiceUnavailable
+	}
+	present, err := in.cfg.PresentKey(ctx, facts.Consumer)
+	switch {
+	case err != nil:
+		return [32]byte{}, http.StatusServiceUnavailable
+	case !bytes.Equal(d.Key[:32], present[:]):
+		return [32]byte{}, http.StatusConflict
+	}
+	return facts.Consumer, 0
+}
+
+// declarationDigest is the SHA-256 of the sealed declaration: the content, not only the record.
+func declarationDigest(d ownname.Declaration) (string, error) {
+	sealed, err := d.Encode()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(sealed)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func revKey(lease uint64, name string) string {
+	return strconv.FormatUint(lease, 10) + "|" + name
+}
+
+// revisionCheck refuses a revision below the floor, and an equal revision with other
+// content (DN28). A new pair past the bound is refused (DN31).
+func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string) int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	cur, ok := in.revisions[revKey(d.Lease, d.FullName)]
+	perLease, perAccount := 0, 0
+	for _, r := range in.revisions {
+		if r.Lease == d.Lease {
+			perLease++
+		}
+		if r.Account == account {
+			perAccount++
+		}
+	}
+	switch {
+	case !ok && len(in.revisions) >= maxOwnRevisions:
+		return http.StatusServiceUnavailable
+	case !ok && perLease >= maxOwnPairsPerLease:
+		return http.StatusServiceUnavailable
+	case !ok && perAccount >= maxOwnPairsPerAccount:
+		return http.StatusServiceUnavailable
+	case ok && d.Revision < cur.Revision:
+		return http.StatusConflict
+	case ok && d.Revision == cur.Revision && cur.Digest != digest:
+		return http.StatusConflict
+	}
+	return 0
+}
+
+// boundsCheck refuses a new declaration past the pending bounds (DN31): in total and per account.
+func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if _, ok := in.decls[d.FullName]; ok {
+		return 0
+	}
+	if len(in.decls) >= maxOwnDecls {
+		return http.StatusServiceUnavailable
+	}
+	mine := 0
+	acc := hex.EncodeToString(account[:])
+	for _, x := range in.decls {
+		if x.Account == acc {
+			mine++
+		}
+	}
+	if mine >= maxOwnDeclsPerAccount {
+		return http.StatusServiceUnavailable
+	}
+	return 0
+}
+
+// withdraw is an expired declaration newer than the floor (DN28): it records the revision,
+// forgets the declaration and closes the name, if this account holds it through this record.
+func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byte, digest string) {
+	acc, rec := hex.EncodeToString(account[:]), hex.EncodeToString(h[:])
+	in.mu.Lock()
+	cur, known := in.revisions[revKey(d.Lease, d.FullName)]
+	in.mu.Unlock()
+	// DN32: a withdrawal writes only about a pair that is already known with this record,
+	// or a name this account holds through this lease. DN33: it removes this lease from the
+	// name and no other lease.
+	knownSame := known && cur.Record == rec
+	if !knownSame && !in.cfg.Table.HoldsThrough(d.FullName, acc, rec, d.Lease) {
+		return
+	}
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
+	if in.revisionCheck(d, digest, acc) != 0 {
+		return
+	}
+	in.cfg.Table.RemoveLease(d.FullName, d.Lease)
+	in.mu.Lock()
+	if dd, ok := in.decls[d.FullName]; ok && dd.Lease == d.Lease {
+		delete(in.decls, d.FullName)
+	}
+	in.mu.Unlock()
+	in.recordFloor(d, digest, rec, acc)
+}
+
+// record keeps the revision floor and the declaration, and saves both. The name was just
+// opened on an agreed present record, so its state starts routed on h.
+func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte, digest string, now time.Time) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:])}
+	next := ownname.DecideName(ownname.NameState{}, now, []ownname.Decl{{ID: hex.EncodeToString(h[:]), Outcome: ownname.AgreedPresent}})
+	in.decls[d.FullName] = ownDecl{
+		Name:    d.FullName,
+		Lease:   d.Lease,
+		Account: hex.EncodeToString(account[:]),
+		Key:     hex.EncodeToString(d.Key[:32]),
+		H:       hex.EncodeToString(h[:]),
+		Expiry:  d.Expiry,
+		State:   next,
+	}
+	in.saveLocked()
+}
+
+// recordFloor raises the floor for a pair and saves it. It never lowers it (DN34): the
+// highest revision stays under the lock, whatever order two requests arrive in.
+func (in *OwnIntake) recordFloor(d ownname.Declaration, digest, record, account string) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	k := revKey(d.Lease, d.FullName)
+	if cur, ok := in.revisions[k]; ok && cur.Revision > d.Revision {
+		return
+	}
+	in.revisions[k] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: record, Account: account}
+	in.saveLocked()
+}
+
+// Sweep checks every recorded declaration again (DN27). It alone opens and closes names
+// from the record check, through DecideName, so the one-hour grace holds across restarts.
+// A lookup that did not answer changes nothing.
+func (in *OwnIntake) Sweep(ctx context.Context) {
+	hash, number, err := in.cfg.Head(ctx)
+	if err != nil || !in.advance(number) {
+		return
+	}
+	ctx = WithFinalizedHead(ctx, hash)
+	in.mu.Lock()
+	names := make([]string, 0, len(in.decls))
+	for n := range in.decls {
+		names = append(names, n)
+	}
+	in.mu.Unlock()
+	sort.Strings(names)
+	for _, n := range names {
+		in.sweepOne(ctx, n, number)
+	}
+}
+
+func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
+	in.mu.Lock()
+	d, ok := in.decls[name]
+	in.mu.Unlock()
+	if !ok {
+		return
+	}
+	end := func() {
+		in.cfg.Table.CloseName(name)
+		in.mu.Lock()
+		delete(in.decls, name)
+		in.saveLocked()
+		in.mu.Unlock()
+	}
+	if d.Expiry <= number {
+		end()
+		return
+	}
+	facts, found, err := in.cfg.Leases.LeaseFacts(ctx, d.Lease)
+	if err != nil {
+		return // unknown: nothing changes
+	}
+	if !found || !facts.Active || hex.EncodeToString(facts.Consumer[:]) != d.Account {
+		end()
+		return
+	}
+	if in.cfg.PresentKey == nil {
+		return
+	}
+	present, err := in.cfg.PresentKey(ctx, facts.Consumer)
+	if err != nil {
+		return
+	}
+	if hex.EncodeToString(present[:]) != d.Key {
+		end() // the key the declaration was signed with is no longer the account's present key (DN30)
+		return
+	}
+	raw, err := hex.DecodeString(d.H)
+	if err != nil || len(raw) != 32 {
+		end()
+		return
+	}
+	var h [32]byte
+	copy(h[:], raw)
+	outs := in.cfg.RecordCheck(ctx, "_openinfra."+name, [][32]byte{h})
+	if len(outs) != 1 {
+		return
+	}
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
+	next := ownname.DecideName(d.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
+	switch next.Routed {
+	case "":
+		in.cfg.Table.CloseName(name)
+	case d.H:
+		_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
+	}
+	in.mu.Lock()
+	if cur, ok := in.decls[name]; ok && cur.H == d.H {
+		cur.State = next
+		in.decls[name] = cur
+		in.saveLocked()
+	}
+	in.mu.Unlock()
+}
+
+// Run sweeps every SweepInterval until ctx ends.
+func (in *OwnIntake) Run(ctx context.Context) {
+	t := time.NewTicker(SweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			in.Sweep(ctx)
+		}
+	}
+}
+
+// advance records number as the head in use if it is not below the highest one seen.
+func (in *OwnIntake) advance(number uint64) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if number < in.highest {
+		return false
+	}
+	in.highest = number
+	return true
+}
+
+// saveLocked writes the state atomically. Callers hold in.mu. A failed write is not fatal:
+// the state is then only in memory until the next write.
+func (in *OwnIntake) saveLocked() {
+	if in.cfg.StatePath == "" || in.saveOff {
+		return
+	}
+	b, err := json.Marshal(ownStateFile{Revisions: in.revisions, Decls: in.decls})
+	if err != nil {
+		log.Printf("gateway: own-domain state not saved: %v", err)
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(in.cfg.StatePath), ".ownstate-*")
+	if err != nil {
+		log.Printf("gateway: own-domain state not saved: %v", err)
+		return
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		log.Printf("gateway: own-domain state not saved: %v", err)
+		_ = tmp.Close()
+		return
+	}
+	if err := writeAndSync(tmp, b); err != nil {
+		log.Printf("gateway: own-domain state not saved: %v", err)
+		return
+	}
+	if err := os.Rename(tmp.Name(), in.cfg.StatePath); err != nil {
+		log.Printf("gateway: own-domain state not saved: %v", err)
+	}
+}
+
+func writeAndSync(f *os.File, b []byte) error {
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// load reads the state. A file that cannot be read is set aside (renamed) and the intake
+// starts empty (DN27): the gateway does not stop. Names come back only after a sweep has
+// checked their records again.
+func (in *OwnIntake) load() {
+	b, err := os.ReadFile(in.cfg.StatePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		// A read error (EMFILE, EIO) is not a malformed file: nothing is set aside, and saves
+		// stop, so the next save cannot overwrite the file that was not read (DN34).
+		log.Printf("gateway: own-domain state not read, saves are off until the next start: %v", err)
+		in.saveOff = true
+		return
+	}
+	var st ownStateFile
+	if err := json.NewDecoder(bytes.NewReader(b)).Decode(&st); err != nil {
+		log.Printf("gateway: own-domain state is malformed, set aside: %v", err)
+		_ = os.Rename(in.cfg.StatePath, in.cfg.StatePath+".unreadable")
+		return
+	}
+	if st.Revisions != nil {
+		in.revisions = st.Revisions
+	}
+	if st.Decls != nil {
+		in.decls = st.Decls
+	}
+}

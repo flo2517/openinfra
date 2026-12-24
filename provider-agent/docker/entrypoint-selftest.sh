@@ -42,7 +42,12 @@ run_case "no variable: refused, pull needs a chain spec" 1 && expect_no_file "no
 grep -q "OPENINFRA_AGENT_CHAIN_MODE=off" "$work/out" || { echo "FAIL: the refusal does not name the explicit off"; failures=$((failures + 1)); }
 run_case "explicit off: no chain section" 0 OPENINFRA_AGENT_CHAIN_MODE=off && expect_no_chain "explicit off"
 grep -q "will not be paid" "$work/out" || { echo "FAIL: explicit off prints no unpaid warning"; failures=$((failures + 1)); }
-run_case "off with a spec is refused" 1 OPENINFRA_AGENT_CHAIN_MODE=off OPENINFRA_AGENT_CHAIN_SPEC_PATH="$spec"
+run_case "off with a spec: chain section in off, so the join can read the chain" 0 OPENINFRA_AGENT_CHAIN_MODE=off OPENINFRA_AGENT_CHAIN_SPEC_PATH="$spec" && {
+  expect_line "off with spec" "  chain_mode: off"
+  expect_line "off with spec" "  chain_spec_path: \"$spec\""
+}
+grep -q "will not be paid" "$work/out" || { echo "FAIL: off with a spec prints no unpaid warning"; failures=$((failures + 1)); }
+run_case "off with a missing spec file is refused" 1 OPENINFRA_AGENT_CHAIN_MODE=off OPENINFRA_AGENT_CHAIN_SPEC_PATH="$work/absent.json"
 run_case "spec only: pull" 0 OPENINFRA_AGENT_CHAIN_SPEC_PATH="$spec" && {
   expect_line "spec only" "  chain_mode: pull"
   expect_line "spec only" "  chain_spec_path: \"$spec\""

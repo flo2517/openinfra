@@ -36,7 +36,7 @@ func TestUnreadableRowsGoThroughTheBoundedRetryPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	invalid := []byte("invalid")
 	rows := []struct {
 		name string

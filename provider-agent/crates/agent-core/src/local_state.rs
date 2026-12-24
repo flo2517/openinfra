@@ -40,7 +40,8 @@ const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 /// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
 /// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
-const TERM_END_TREE: &str = "term-ends-v1";
+const TERM_END_TREE: &str = "term-ends-v2";
+const TERM_OVER_TREE: &str = "terms-seen-over-v1";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
@@ -63,6 +64,16 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
+/// VH37: the key of the VM settings record in the database.
+const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
+
+/// VH37: the VM settings a VM's uid, address and folder come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmSettingsRecord {
+    pub id_range: Option<String>,
+    pub subnet: Option<String>,
+    pub sockets_dir: String,
+}
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -83,6 +94,8 @@ const COMMITMENT_TREE: &str = "lease-commitments-v1";
 /// Key = workload id; value = the chain the record named before.
 const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
+/// DP76: a database whose container was ever created. Kept apart from the retention entries.
+const CREATED_TREE: &str = "database-container-created-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
@@ -188,6 +201,9 @@ pub struct VolumeRetention {
     #[serde(default)]
     pub volume_bytes: i64,
 }
+
+/// Every retention entry by workload id, an undecodable one as its own error (DP80c).
+pub type RetentionEntries = Vec<(String, Result<VolumeRetention, LocalStateError>)>;
 
 /// ADR-033 §3: which execution model owns a `WorkloadRecord`. Docker
 /// (`max_workloads`) and VM (`max_vm_workloads`) capacity are counted
@@ -712,6 +728,8 @@ pub struct LocalState {
     event_refused: sled::Tree,
     pending_attestations: sled::Tree,
     term_ends: sled::Tree,
+    /// The leases whose end the finalized chain has shown, by workload.
+    terms_seen_over: sled::Tree,
     /// Off unless something writes the entries the marks ask for.
     marks_term_ends: AtomicBool,
     metering_totals: sled::Tree,
@@ -727,6 +745,7 @@ pub struct LocalState {
     lease_missing: sled::Tree,
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
+    created: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
@@ -757,6 +776,7 @@ impl LocalState {
         let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         let term_ends = database.open_tree(TERM_END_TREE)?;
+        let terms_seen_over = database.open_tree(TERM_OVER_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
@@ -769,6 +789,7 @@ impl LocalState {
         let commitments = database.open_tree(COMMITMENT_TREE)?;
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
+        let created = database.open_tree(CREATED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         Ok(Self {
@@ -783,6 +804,7 @@ impl LocalState {
             event_refused,
             pending_attestations,
             term_ends,
+            terms_seen_over,
             marks_term_ends: AtomicBool::new(false),
             metering_totals,
             closing,
@@ -797,6 +819,7 @@ impl LocalState {
             lease_missing,
             chain: RwLock::new(ChainScope::Off),
             retention,
+            created,
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
@@ -1307,41 +1330,69 @@ impl LocalState {
         self.marks_term_ends.store(true, Ordering::Relaxed);
     }
 
+    /// The finalized chain shows that the term of a workload's lease is over.
+    pub fn note_term_over(&self, workload_id: &str, lease_id: u64) -> Result<(), LocalStateError> {
+        if !self.marks_term_ends.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let lease_id = lease_id.to_be_bytes();
+        let noted = self
+            .terms_seen_over
+            .insert(workload_id.as_bytes(), &lease_id)?;
+        if noted.as_deref() != Some(&lease_id[..]) {
+            self.database.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Test seam: every later write to this tree fails, as on a bad disk.
+    /// Production code never calls this.
+    #[doc(hidden)]
+    pub fn drop_tree_for_tests(&self, name: &str) {
+        assert!(self.database.drop_tree(name).expect("drop the tree"));
+    }
+
     /// ADR-039 Amendment 7: this running workload is about to be stopped because
     /// its term is over. Nothing is marked when no entry would be written, nor
-    /// for a lease number the chain does not use.
+    /// before the finalized chain has shown the end of its lease: the Agent's
+    /// clock may be ahead, and the entry would then name an end that the
+    /// workload did not reach (ADR-028 Amendment 2).
     pub fn mark_term_end(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
         let Ok(lease_id) = record.lease_id.parse::<u64>() else {
             return Ok(());
         };
+        let lease_id = lease_id.to_be_bytes();
+        let key = record.workload_id.as_bytes();
         if !self.marks_term_ends.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut mark = lease_id.to_be_bytes().to_vec();
-        mark.extend_from_slice(&unix_now().to_be_bytes());
-        self.term_ends.insert(record.workload_id.as_bytes(), mark)?;
+        if self.terms_seen_over.get(key)?.as_deref() != Some(&lease_id[..]) {
+            tracing::warn!(
+                workload_id = %record.workload_id,
+                lease_id = %record.lease_id,
+                "the workload is stopped before the finalized chain showed the end of its lease: \
+                 this stop gets no signed entry. Check that the chain can be read and that this \
+                 machine's clock is right"
+            );
+            return Ok(());
+        }
+        self.term_ends.insert(key, &lease_id)?;
         self.database.flush()?;
         Ok(())
     }
 
-    /// The marked workloads, with their leases and the Unix time of the stop. A
-    /// mark written without a time has 0.
-    pub fn term_ends(&self) -> Result<Vec<(String, u64, u64)>, LocalStateError> {
+    /// The marked workloads, with their leases.
+    pub fn term_ends(&self) -> Result<Vec<(String, u64)>, LocalStateError> {
         let mut out = Vec::new();
         for item in self.term_ends.iter() {
             let (key, value) = item?;
-            let mut mark = [0u8; 16];
-            if !matches!(value.len(), 8 | 16) {
-                return Err(LocalStateError::CorruptEventHead(
-                    "term end mark".to_string(),
-                ));
-            }
-            mark[..value.len()].copy_from_slice(&value);
-            let mark = u128::from_be_bytes(mark);
+            let lease_id: [u8; 8] = value
+                .as_ref()
+                .try_into()
+                .map_err(|_| LocalStateError::CorruptEventHead("term end mark".to_string()))?;
             out.push((
                 String::from_utf8_lossy(&key).into_owned(),
-                (mark >> 64) as u64,
-                mark as u64,
+                u64::from_be_bytes(lease_id),
             ));
         }
         Ok(out)
@@ -1350,6 +1401,7 @@ impl LocalState {
     /// Drops a mark whose lease did not end by its term.
     pub fn clear_term_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.term_ends.remove(workload_id.as_bytes())?;
+        self.terms_seen_over.remove(workload_id.as_bytes())?;
         self.database.flush()?;
         Ok(())
     }
@@ -1374,6 +1426,7 @@ impl LocalState {
                 TransactionError::Storage(error) => LocalStateError::Storage(error),
                 TransactionError::Abort(never) => match never {},
             })?;
+        self.terms_seen_over.remove(workload_id.as_bytes())?;
         self.database.flush()?;
         Ok(queued.then_some(id))
     }
@@ -1609,6 +1662,24 @@ impl LocalState {
         self.workloads.remove(workload_id.as_bytes())?;
         self.workloads.flush()?;
         Ok(true)
+    }
+
+    /// VH37: the VM settings the VMs were started under (the uid range, the subnet and the sockets
+    /// folder). A VM's uid, address and folder come from them, so a change while a VM is not
+    /// stopped is refused at start.
+    pub fn vm_settings(&self) -> Result<Option<VmSettingsRecord>, LocalStateError> {
+        match self.database.get(VM_SETTINGS_KEY)? {
+            Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// VH37: records the VM settings this Agent starts its VMs under.
+    pub fn store_vm_settings(&self, record: &VmSettingsRecord) -> Result<(), LocalStateError> {
+        self.database
+            .insert(VM_SETTINGS_KEY, serde_json::to_vec(record)?)?;
+        self.database.flush()?;
+        Ok(())
     }
 
     pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
@@ -1984,6 +2055,19 @@ impl LocalState {
     /// later deploy cannot swap in another tenant's TSI key.
     /// Records a pending database placement's volume (ADR-075 Amendment 1), before anything is
     /// created. A later lease-end stop sets its deadline with `retain_volume_until`.
+    /// DP76: records that a container was created for this database. A database whose container is later
+    /// gone still ran, so its volume keeps the retention period.
+    pub fn note_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.created.insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.created.flush()?;
+        Ok(())
+    }
+
+    /// DP76: whether a container was ever created for this database on this Agent.
+    pub fn container_was_created(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.created.get(workload_id.as_bytes())?.is_some())
+    }
+
     pub fn begin_volume_retention(
         &self,
         workload_id: &str,
@@ -2122,6 +2206,21 @@ impl LocalState {
     }
 
     /// The retained-volume entries, with their workload ids.
+    /// DP80c: every retention entry, an undecodable one as its own error, so that one bad entry does not stop
+    /// the rest from being read.
+    pub fn volume_retention_entries(&self) -> Result<RetentionEntries, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.retention.iter() {
+            let (key, value) = item?;
+            let workload_id = String::from_utf8_lossy(&key).into_owned();
+            out.push((
+                workload_id,
+                serde_json::from_slice(&value).map_err(LocalStateError::from),
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn volume_retentions(&self) -> Result<Vec<(String, VolumeRetention)>, LocalStateError> {
         let mut out = Vec::new();
         for item in self.retention.iter() {
@@ -3672,13 +3771,26 @@ mod event_head_tests {
             state
                 .mark_term_end(&leased("w1", "not-a-chain-lease"))
                 .unwrap();
-            assert!(state.term_ends().unwrap().is_empty());
+            for not_this_term in [("w1", 6), ("w2", 7)] {
+                state
+                    .note_term_over(not_this_term.0, not_this_term.1)
+                    .unwrap();
+                state.mark_term_end(&leased("w1", "7")).unwrap();
+            }
+            assert!(
+                state.term_ends().unwrap().is_empty(),
+                "the end was not seen before the stop"
+            );
+            state.note_term_over("w1", 7).unwrap();
+        }
+        {
+            // Restarted between seeing the end and the stop.
+            let state = LocalState::open_bounded(&path).expect("reopen");
+            state.enable_term_end_marks();
             state.mark_term_end(&leased("w1", "7")).unwrap();
         }
         let state = LocalState::open_bounded(&path).expect("reopen");
-        let marks = state.term_ends().unwrap();
-        assert_eq!((marks.len(), marks[0].0.as_str(), marks[0].1), (1, "w1", 7));
-        assert!(unix_now().abs_diff(marks[0].2) < 60, "the time of the stop");
+        assert_eq!(state.term_ends().unwrap(), [("w1".to_string(), 7)]);
         let id = state
             .queue_term_end("w1", b"entry")
             .unwrap()

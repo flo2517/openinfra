@@ -288,6 +288,16 @@ The signed bytes are fields 1 to 10 concatenated in this order, with no separato
 field 1: the 24 bytes of the signing context come first, then each field in its encoding. Every reader builds
 the same bytes this way, and nothing else is signed under this context.
 
+The composite signature of field 11 is made under the same 24 bytes as field 1, `openinfra/declaration/v2`: that
+string is both the signing context passed to the composite signature (ADR-050) and the first field of the signed
+bytes. A signature under any other context is refused. Verifiers check the signature with that context and the
+signed bytes of fields 1 to 10.
+
+Limit (decided by the coordinator, security read 2026-12-24): nothing on chain links the ML-DSA half of the
+composite key to the account. The account's present Ed25519 key (ADR-049 Amendment 6) must be the declaration's
+Ed25519 half, and the record hash vouches for the whole key. A correct declaration therefore proves that the domain's
+owner published that key, not that the account's owner holds the ML-DSA half. ADR-050 stage 2 closes this.
+
 The revision counter of field 9 is kept per pair of lease and full name, not per lease. A second name on a
 lease has its own sequence, so an accepted revision for one name never closes the route of another name.
 

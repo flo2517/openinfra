@@ -59,6 +59,8 @@ const (
 	PathAck                = "/" + ServiceName + "/Ack"
 	PathDeadLetters        = "/" + ServiceName + "/DeadLetters"
 	PathDeadLetterRead     = "/" + ServiceName + "/DeadLetterRead"
+	PathRepairAnswer       = "/" + ServiceName + "/RepairAnswer"
+	PathRepairRead         = "/" + ServiceName + "/RepairRead"
 	appendContext          = "openinfra-queue-entry-v1"
 	maxMessageBytes        = 1 << 20
 	frameHeaderBytes       = 5
@@ -113,6 +115,8 @@ type Config struct {
 	// Certificate is the provider's certificate for Signer's key, served by
 	// ReplicaCertificate. Nil: not served.
 	Certificate *queuereplica.Certificate
+	// Repair, when set, starts the repair of chains this node is behind on (QG56).
+	Repair *AutoRepair
 }
 
 // AdmissionStore returns the admission for a queue, if the owner has handed
@@ -178,6 +182,10 @@ type Node struct {
 	listener net.Listener
 	server   *grpc.Server
 	held     queryLimiter
+	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
+	autoRepair *AutoRepair
+	// repairLimit bounds the repair routes per caller and per node (QG83).
+	repairLimit repairLimits
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.
@@ -282,7 +290,7 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
-	return &Node{cfg: cfg, replay: rc, floor: floor}, nil
+	return &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair}, nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -332,6 +340,8 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
+			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
+			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
 		},
 	}
 }
@@ -384,6 +394,9 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
+		} else if path == PathRepairAnswer || path == PathRepairRead {
+			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
+			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
@@ -508,6 +521,12 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 			resp.Result = "already_stored"
 		case errors.Is(err, queuestore.ErrFork):
 			return nil, status.Error(codes.AlreadyExists, err.Error())
+		case errors.Is(err, queuestore.ErrSkipsTip):
+			// A sequence past the next one: this replica is behind. It asks for the gap itself.
+			if n.autoRepair != nil {
+				n.autoRepair.Note(e.QueueID, e.ProducerKey, e.Sequence)
+			}
+			return nil, status.Error(codes.FailedPrecondition, "this replica is behind; repair is under way")
 		case errors.Is(err, queuestore.ErrResourceExhausted):
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		default:

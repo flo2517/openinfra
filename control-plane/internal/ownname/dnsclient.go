@@ -1,0 +1,149 @@
+package ownname
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"net"
+	"sync"
+	"time"
+)
+
+// Querier asks one resolver for the TXT records of a name. A reply that comes
+// back as an error other than "no such name" is silence (Answered false).
+type Querier interface {
+	Query(ctx context.Context, name string) Reply
+}
+
+// NetResolver asks one resolver at Addr (host:port) over UDP with the wire format
+// of wire.go. It is for loopback tests in slice 2; DNS over an authenticated
+// channel is slice 3.
+type NetResolver struct {
+	Addr    string
+	Timeout time.Duration
+}
+
+func (r NetResolver) timeout() time.Duration {
+	if r.Timeout == 0 {
+		return 2 * time.Second
+	}
+	return r.Timeout
+}
+
+// exchange sends one question and returns the parsed response, or an error for silence.
+func (r NetResolver) exchange(ctx context.Context, name string, qtype uint16) (response, error) {
+	var idb [2]byte
+	if _, err := rand.Read(idb[:]); err != nil {
+		return response{}, err
+	}
+	id := binary.BigEndian.Uint16(idb[:])
+	q, err := buildQuery(id, name, qtype)
+	if err != nil {
+		return response{}, err
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "udp", r.Addr)
+	if err != nil {
+		return response{}, err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(r.timeout())
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write(q); err != nil {
+		return response{}, err
+	}
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return response{}, err
+		}
+		resp, err := parseResponse(buf[:n], id)
+		if err != nil {
+			continue // a stray or malformed datagram is not the answer
+		}
+		return resp, nil
+	}
+}
+
+// Query returns the TXT records and the CNAME flag of name at this resolver.
+// Silence (timeout, error) gives Answered false.
+func (r NetResolver) Query(ctx context.Context, name string) Reply {
+	cname, cerr := r.exchange(ctx, name, typeCNAME)
+	if cerr != nil {
+		return Reply{}
+	}
+	if cname.rcode == 2 {
+		return Reply{Answered: true, Servfail: true}
+	}
+	for _, a := range cname.answers {
+		if a.typ == typeCNAME {
+			return Reply{Answered: true, CNAME: true, AD: cname.ad}
+		}
+	}
+	txt, err := r.exchange(ctx, name, typeTXT)
+	if err != nil {
+		return Reply{}
+	}
+	if txt.rcode == 2 {
+		return Reply{Answered: true, Servfail: true, AD: txt.ad}
+	}
+	reply := Reply{Answered: true, AD: txt.ad}
+	if txt.rcode == 3 {
+		return reply // no such name: absent
+	}
+	for _, a := range txt.answers {
+		if a.typ == typeTXT {
+			reply.Records = append(reply.Records, a.pieces)
+		}
+	}
+	return reply
+}
+
+// IsCNAME reports whether name is a CNAME at this resolver. The second result is
+// false when the resolver did not answer. It is used for the full name, which must
+// not be a CNAME when a declaration is recorded (ADR-082 Amendment 1).
+func (r NetResolver) IsCNAME(ctx context.Context, name string) (cname bool, answered bool) {
+	resp, err := r.exchange(ctx, name, typeCNAME)
+	if err != nil {
+		return false, false
+	}
+	for _, a := range resp.answers {
+		if a.typ == typeCNAME {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// CheckName asks exactly three queriers for the record name and agrees the answer for want.
+// Any other number of queriers gives Unknown: the gateway is configured with three.
+func CheckName(ctx context.Context, queriers []Querier, recordName string, want [32]byte) Outcome {
+	return CheckNames(ctx, queriers, recordName, [][32]byte{want})[0]
+}
+
+// CheckNames judges several record hashes on one set of answers: each resolver is asked
+// once, and every hash is judged on the same replies (DN26: the same record, one lookup).
+func CheckNames(ctx context.Context, queriers []Querier, recordName string, wants [][32]byte) []Outcome {
+	out := make([]Outcome, len(wants))
+	if len(queriers) != Resolvers {
+		for i := range out {
+			out[i] = Unknown
+		}
+		return out
+	}
+	var replies [Resolvers]Reply
+	var wg sync.WaitGroup
+	for i, q := range queriers {
+		wg.Add(1)
+		go func(i int, q Querier) {
+			defer wg.Done()
+			replies[i] = q.Query(ctx, recordName)
+		}(i, q)
+	}
+	wg.Wait()
+	for i, w := range wants {
+		out[i] = Agree(replies, w)
+	}
+	return out
+}

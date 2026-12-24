@@ -356,6 +356,7 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	providerID := sha256.Sum256(account[:])
 	response, err := client.FetchUsageSummary(ctx, agentmanager.RegisteredProvider{
 		ProviderID:    hex.EncodeToString(providerID[:]),
+		Account:       account[:],
 		PublicKey:     account[:],
 		AgentEndpoint: endpoint,
 	}, workload)

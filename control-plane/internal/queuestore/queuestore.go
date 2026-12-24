@@ -40,8 +40,10 @@ var (
 	ErrFork              = errors.New("fork: a different entry exists at this sequence")
 	ErrResourceExhausted = errors.New("RESOURCE_EXHAUSTED: queue cap reached")
 	ErrExpired           = errors.New("entry expired by retention")
-	ErrNotFound          = errors.New("entry not found")
-	ErrCorrupt           = errors.New("segment corrupt before its tail")
+	// ErrSkipsTip: the entry is past the next sequence, so this replica is behind (QG56).
+	ErrSkipsTip = errors.New("sequence skips the tip")
+	ErrNotFound = errors.New("entry not found")
+	ErrCorrupt  = errors.New("segment corrupt before its tail")
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -247,7 +249,7 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 		}
 		return ErrFork
 	case e.Sequence != tip+1:
-		return fmt.Errorf("sequence %d skips the tip %d", e.Sequence, tip)
+		return fmt.Errorf("%w: sequence %d, tip %d", ErrSkipsTip, e.Sequence, tip)
 	}
 	if tip > 0 && e.PrevEntryHash != c.tipHash {
 		return errors.New("prev_entry_hash does not match the tip")

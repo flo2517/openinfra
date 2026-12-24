@@ -131,7 +131,13 @@ type RouteBuilder struct {
 	replaced   map[[32]byte]bool
 	endpoints  map[uint64]string
 	targets    map[uint64]Target
+	// onLeaseEnd is told when the chain says a lease is over (LeaseOver), so the own-domain
+	// name table closes that lease's names in the same step (ADR-082 Amendment 1).
+	onLeaseEnd func(lease uint64)
 }
+
+// WithLeaseEnd sets the hook that runs when the chain says a lease is over.
+func (b *RouteBuilder) WithLeaseEnd(fn func(lease uint64)) { b.onLeaseEnd = fn }
 
 // NewRouteBuilder returns a builder for one group. The observation ttl is the
 // longest a route may live without a refresh, so it should be at least the
@@ -379,6 +385,16 @@ func (b *RouteBuilder) drop(lease uint64) {
 	delete(b.routed, lease)
 	delete(b.endpoints, lease)
 	delete(b.targets, lease)
+}
+
+// LeaseOver ends a lease's own-domain names. It is for the finalized chain only: the lease
+// ended, or its pin or statement was lost (DN29). A route that is merely dropped (a stalled
+// head, an endpoint refused) does not call it, so names come back with the route.
+func (b *RouteBuilder) LeaseOver(lease uint64) {
+	b.drop(lease)
+	if b.onLeaseEnd != nil {
+		b.onLeaseEnd(lease)
+	}
 }
 
 func (b *RouteBuilder) clear() {
