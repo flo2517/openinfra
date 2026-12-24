@@ -40,6 +40,13 @@
 //	               to announce the disposable Agent's offer before it stops
 //	               the Control Plane. Issue #281's re-run added it.
 //
+//	agent-active   Read one Agent's heartbeat payload on stdin (the signed
+//	               bytes the Control Plane keeps in Redis) and print, one per
+//	               line, the workloads that hold a place on that Agent by its
+//	               own record. Suite 10 uses it to check that a stop gives the
+//	               place back (issue #152): neither the database nor Docker
+//	               shows it.
+//
 // Exit codes (the suite branches on them): 0 = the operation completed (the
 // printed line says what it concluded), 1 = usage error, 2 = transport/
 // connectivity error (the suite retries or waits), 3 = a malformed value
@@ -79,6 +86,13 @@ const (
 	defaultPushBudget = 45 * time.Second
 )
 
+// defaultRPCURL is the node's loopback JSON-RPC address: 9944 plus
+// OPENINFRA_PORT_OFFSET (default 0), so one offset moves the tool with the stack.
+func defaultRPCURL() string {
+	offset, _ := strconv.Atoi(os.Getenv("OPENINFRA_PORT_OFFSET"))
+	return fmt.Sprintf("http://127.0.0.1:%d", 9944+offset)
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -91,6 +105,8 @@ func main() {
 		err = runConfirmation(os.Args[2:])
 	case "offer":
 		err = runOffer(os.Args[2:])
+	case "agent-active":
+		err = runAgentActive(os.Args[2:], os.Stdin, os.Stdout)
 	default:
 		fmt.Fprintf(os.Stderr, "chainverify: unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -108,6 +124,7 @@ func usage() {
                           [--tls-ca F] [--tls-server-name N] [--timeout D]
   chainverify confirmation --lease-id ID [--rpc URL] [--timeout D]
   chainverify offer --account HEX64 [--rpc URL] [--timeout D]
+  chainverify agent-active --provider HEX64 < heartbeat-payload
 `)
 	os.Exit(exitUsage)
 }
@@ -203,7 +220,7 @@ func runDeployPush(args []string) error {
 func runConfirmation(args []string) error {
 	fs := flag.NewFlagSet("confirmation", flag.ContinueOnError)
 	leaseID := fs.String("lease-id", "", "the lease whose DeployConfirmations entry to read")
-	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -291,7 +308,7 @@ func runConfirmation(args []string) error {
 func runOffer(args []string) error {
 	fs := flag.NewFlagSet("offer", flag.ContinueOnError)
 	accountFlag := fs.String("account", "", "the provider's 64-hex chain account whose Offers entry to read")
-	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
 	if err := fs.Parse(args); err != nil {
 		return err

@@ -3,8 +3,8 @@ COMPOSE_EXTRA ?=
 # The Compose Provider Agent's chain mode (ADR-044 Amendment 2): off, verify or
 # pull. `pull` is the default: the Agent finds its work on the finalized chain
 # and is paid through its own statements. `off` is an explicit rollback
-# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid, and it never
-# activates a lease, so the Control Plane fails its workloads (LEASE_NOT_ACTIVE).
+# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid, and it
+# publishes no offer and refuses new workloads (ADR-044 Amendment 8).
 AGENT_CHAIN_MODE ?= pull
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
@@ -18,6 +18,36 @@ RUNTIME_REFERENCE_OUT ?= out/runtime-reference
 RUNTIME_RECOVERY_OUT ?= out/runtime-recovery
 
 .PHONY: help runtime-reference runtime-recovery fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
+# One port offset moves every host-published port of the dev stack and the
+# suites together (a second stack on the same host: OPENINFRA_PORT_OFFSET=100
+# make dev-up). Default 0 exports nothing, so the stack's own defaults in
+# docker-compose.yml apply unchanged. An explicit value in the environment or
+# .env wins over the offset (?=).
+OPENINFRA_PORT_OFFSET ?= 0
+ifneq ($(OPENINFRA_PORT_OFFSET),0)
+export BLOCKCHAIN_RPC_PORT ?= $(shell echo $$((9944 + $(OPENINFRA_PORT_OFFSET))))
+export BLOCKCHAIN_P2P_PORT ?= $(shell echo $$((30333 + $(OPENINFRA_PORT_OFFSET))))
+export BLOCKCHAIN_P2P_PORT_2 ?= $(shell echo $$((30335 + $(OPENINFRA_PORT_OFFSET))))
+export CONTROL_PLANE_GRPC_PORT ?= $(shell echo $$((50051 + $(OPENINFRA_PORT_OFFSET))))
+export CONTROL_PLANE_HTTP_PORT ?= $(shell echo $$((8080 + $(OPENINFRA_PORT_OFFSET))))
+export OPENSTACK_HTTP_PORT ?= $(shell echo $$((8087 + $(OPENINFRA_PORT_OFFSET))))
+export REDIS_PORT ?= $(shell echo $$((6379 + $(OPENINFRA_PORT_OFFSET))))
+export POSTGRES_PORT ?= $(shell echo $$((5432 + $(OPENINFRA_PORT_OFFSET))))
+export IPFS_API_PORT ?= $(shell echo $$((5001 + $(OPENINFRA_PORT_OFFSET))))
+export IPFS_GATEWAY_PORT ?= $(shell echo $$((8081 + $(OPENINFRA_PORT_OFFSET))))
+export TOXIPROXY_ADMIN_PORT ?= $(shell echo $$((8474 + $(OPENINFRA_PORT_OFFSET))))
+export TOXIPROXY_POSTGRES_PORT ?= $(shell echo $$((15432 + $(OPENINFRA_PORT_OFFSET))))
+export PROVIDER_AGENT_PORT ?= $(shell echo $$((50052 + $(OPENINFRA_PORT_OFFSET))))
+export PROVIDER_AGENT_2_PORT ?= $(shell echo $$((50053 + $(OPENINFRA_PORT_OFFSET))))
+export PROVIDER_AGENT_3_PORT ?= $(shell echo $$((50054 + $(OPENINFRA_PORT_OFFSET))))
+# A second stack needs its own Compose project, so its containers and volumes
+# never share names with the default stack (openinfra).
+export COMPOSE_PROJECT_NAME ?= openinfra-$(OPENINFRA_PORT_OFFSET)
+# Per-offset Agent state directories (deployments/local/agent<suffix>), so an
+# offset stack never shares the default stack's Agent identity or config.
+export OPENINFRA_AGENT_STATE_SUFFIX ?= -$(OPENINFRA_PORT_OFFSET)
+endif
+
 
 help:
 	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations runtime-reference runtime-recovery"
@@ -163,7 +193,7 @@ dev-up:
 	# NOT mean the stack is down: rerun `make dev-up` to retry just the flag.
 	@echo "dev-up: enabling the on-chain scheduling flag (issue #281, idempotent)..." && \
 	cd control-plane && \
-	SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+	SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:$${BLOCKCHAIN_RPC_PORT:-9944}}" \
 	$(GO) run ./cmd/controlplane-admin set-on-chain-scheduling --enable \
 		--validator-key "$(CURDIR)/deployments/local/validators/validator-key.pem" \
 		--validator-key "$(CURDIR)/deployments/local/validators/validator-2-key.pem" \
@@ -213,7 +243,7 @@ dev-up:
 	# its gRPC port (the healthcheck) -- and the bounded wait proves the
 	# promise: the Agent healthy AND a provider ACTIVE in Postgres (the
 	# authoritative store -- NODE_STATUS_ACTIVE = 2).
-	@identity_file="$(CURDIR)/deployments/local/agent/identity.key"; \
+	@identity_file="$(CURDIR)/deployments/local/agent$${OPENINFRA_AGENT_STATE_SUFFIX:-}/identity.key"; \
 	i=0; \
 	while [ ! -s "$$identity_file" ] && [ $$i -lt 30 ]; do sleep 2; i=$$((i + 1)); done; \
 	if [ ! -s "$$identity_file" ]; then \
@@ -223,7 +253,7 @@ dev-up:
 	bond_work="$$(mktemp -d)"; \
 	trap 'rm -rf "$$bond_work"' EXIT; \
 	printf 'agent:\n  id: null\n  protocol_version: "1"\n  agent_version: "0.1.0"\nsecurity:\n  key_path: /work/identity.key\ncontrol_plane:\n  endpoint: https://control-plane:50051\nexecutor:\n  state_path: /work/state\n  max_workloads: 8\n  max_cpu_cores: 8.0\n  max_memory_mb: 16384\n  pids_limit: 128\n  max_egress_mbps: 10000\nchain:\n  source: operator_node\n  operator_node_endpoint: %s\n' \
-		"$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+		"$${SUBSTRATE_RPC_URL:-http://127.0.0.1:$${BLOCKCHAIN_RPC_PORT:-9944}}" \
 		>"$$bond_work/config.yaml"; \
 	agent_image=$$(docker inspect --format '{{.Image}}' "$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent)"); \
 	run_agent_step() { \
@@ -232,7 +262,7 @@ dev-up:
 		step_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
 			-v "$$bond_work:/work" \
 			-v "$$identity_file:/work/identity.key:ro" \
-			-v "$(CURDIR)/deployments/local/agent/.openinfra-state:/work/state" \
+			-v "$(CURDIR)/deployments/local/agent$${OPENINFRA_AGENT_STATE_SUFFIX:-}/.openinfra-state:/work/state" \
 			-w /work \
 			--entrypoint /usr/local/bin/openinfra-agent \
 			"$$agent_image" $$step 2>&1); \
@@ -254,7 +284,7 @@ dev-up:
 	fi; \
 	echo "dev-up: verifying the compose Provider Agent's provider through a validator governance proposal (ADR-049 Amendment 3, idempotent)..."; \
 	( cd control-plane && \
-		SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+		SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:$${BLOCKCHAIN_RPC_PORT:-9944}}" \
 		$(GO) run ./cmd/controlplane-admin verify-provider "$$agent_account" \
 			--validator-key "$(CURDIR)/deployments/local/validators/validator-key.pem" \
 			--validator-key "$(CURDIR)/deployments/local/validators/validator-2-key.pem" \
@@ -304,7 +334,7 @@ dev-up:
 		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
 	fi; \
-	if [ "$(AGENT_CHAIN_MODE)" != "off" ] && ! grep -q '^  chain_mode: $(AGENT_CHAIN_MODE)$$' "$(CURDIR)/deployments/local/agent/config.yaml"; then \
+	if [ "$(AGENT_CHAIN_MODE)" != "off" ] && ! grep -q '^  chain_mode: $(AGENT_CHAIN_MODE)$$' "$(CURDIR)/deployments/local/agent$${OPENINFRA_AGENT_STATE_SUFFIX:-}/config.yaml"; then \
 		echo "dev-up: the compose Provider Agent is ACTIVE, but its config does not read chain_mode $(AGENT_CHAIN_MODE) (deployments/local/agent/config.yaml)." >&2; \
 		exit 1; \
 	fi; \
@@ -336,7 +366,11 @@ dev-clean:
 	# The next dev-up makes a new funder. Its account is in the genesis state,
 	# so the new chain has a genesis hash of its own: with the old one, signed
 	# messages and the Agent's records of the old chain would still fit it.
-	rm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex
+	@if [ "$(OPENINFRA_PORT_OFFSET)" = "0" ]; then \
+		rm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex; \
+	else \
+		echo "dev-clean: offset $(OPENINFRA_PORT_OFFSET): the funder key is shared with the default stack and is kept."; \
+	fi
 
 e2e:
 	test -x tests/e2e/run.sh

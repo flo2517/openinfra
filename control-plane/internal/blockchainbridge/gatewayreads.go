@@ -7,10 +7,12 @@ package blockchainbridge
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ReadHead returns the finalized head as the RPC layer names it.
@@ -92,6 +94,19 @@ func (r *Registrar) HeaderNumberAt(ctx context.Context, head string) (uint64, er
 		return 0, fmt.Errorf("header number %q: %w", header.Number, err)
 	}
 	return n, nil
+}
+
+// ChainTimeAt reads the chain's own clock at a finalized head: Timestamp.Now, u64 little-endian milliseconds
+// The gateway compares it with its clock to tell how old its view is.
+func (r *Registrar) ChainTimeAt(ctx context.Context, head string) (time.Time, error) {
+	value, found, err := r.rpc.Storage(ctx, TimestampNowStorageKey(), head)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !found || len(value) != 8 {
+		return time.Time{}, fmt.Errorf("Timestamp.Now is missing or not 8 bytes at the head")
+	}
+	return time.UnixMilli(int64(binary.LittleEndian.Uint64(value))), nil
 }
 
 // NewReadOnlyRegistrar returns a registrar for finalized reads only. It holds no key, so

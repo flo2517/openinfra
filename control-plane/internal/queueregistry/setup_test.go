@@ -218,3 +218,57 @@ func TestBundleRefusesAnotherOwnersQueueID(t *testing.T) {
 		t.Fatalf("the other owner's own bundle must install: %v", err)
 	}
 }
+
+// Another owner's own queue installs under its own queue id and leaves the first owner's
+// admission as it was. The old same-raw-id refusal (ErrOtherOwner) is not reachable through
+// NewBundle now: the queue id is derived from the owner and the nonce (ADR-073 Amendment 3).
+func TestAnotherOwnersOwnQueueInstallsBesideTheFirst(t *testing.T) {
+	f := newSetupFixture(t, 1)
+	s := NewStore()
+	if _, err := s.Install(f.chain, f.bundle); err != nil {
+		t.Fatal(err)
+	}
+	other := newSetupFixture(t, 1)
+	for id, rec := range other.chain.records {
+		f.chain.records[id] = rec
+	}
+	b, err := NewBundle(other.owner, other.nonce, 1, other.policy, other.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Install(f.chain, b); err != nil {
+		t.Fatalf("another owner's own queue must install: %v", err)
+	}
+	if got, _ := s.Admitted(f.queueID); got.Policy.Owner != f.policy.Owner {
+		t.Fatal("the first owner's admission must stay")
+	}
+	if got, _ := s.Admitted(other.queueID); got.Policy.Owner != other.policy.Owner {
+		t.Fatal("the second owner's queue must be admitted under its own id")
+	}
+}
+
+// QG50: the store's own guard refuses another owner's queue. The admission of the first owner
+// is put under the other owner's queue id, the state the guard exists to refuse, and a valid
+// bundle of the other owner must then be refused by Install, not replace the first owner's entry.
+func TestStoreGuardRefusesAnotherOwnersQueueDirectly(t *testing.T) {
+	f := newSetupFixture(t, 1)
+	other := newSetupFixture(t, 1)
+	s := NewStore()
+	if _, err := s.Install(f.chain, f.bundle); err != nil {
+		t.Fatal(err)
+	}
+	first, ok := s.Admitted(f.queueID)
+	if !ok {
+		t.Fatal("setup: the first owner must be admitted")
+	}
+	s.byQueue[string(other.queueID)] = first
+	for id, rec := range other.chain.records {
+		f.chain.records[id] = rec
+	}
+	if _, err := s.Install(f.chain, other.bundle); !errors.Is(err, ErrOtherOwner) {
+		t.Fatalf("the store must refuse another owner's queue directly: %v", err)
+	}
+	if got, _ := s.Admitted(other.queueID); got != first {
+		t.Fatal("the refused install must not replace the first owner's entry")
+	}
+}

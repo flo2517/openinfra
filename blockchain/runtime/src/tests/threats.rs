@@ -489,3 +489,63 @@ fn governance_is_captured_from_two_thirds_and_no_less() {
         }
     }
 }
+
+/// Evasion. A suspended validator asks to leave, takes its bond back and
+/// registers again.
+///
+/// Must hold: leaving is never refused and costs nothing more, but the account
+/// comes back suspended. It rates no provider, and only governance ends the
+/// suspension.
+///
+/// The rule follows the account, not the person: a new account with a new bond
+/// starts clean, as any newcomer does (ADR-018 Amendment 1).
+#[test]
+fn a_suspension_outlasts_leaving_and_returning() {
+    let members: Vec<_> = (61..=63).map(id).collect();
+    let target = id(1);
+    chain(&[members.clone(), vec![target.clone()]].concat()).execute_with(|| {
+        members.iter().for_each(admit);
+        register(&target);
+        let ruling =
+            |call: pallet_network_validator::Call<Runtime>| RuntimeCall::NetworkValidator(call);
+        let suspend = ruling(pallet_network_validator::Call::suspend {
+            validator: target.clone(),
+        });
+        execute(propose(&members[0], &members, suspend));
+
+        assert_ok!(NetworkValidator::request_exit(signed(&target)));
+        System::set_block_number(System::block_number() + ValidatorUnbondingPeriod::get());
+        assert_ok!(NetworkValidator::withdraw_unbonded(signed(&target)));
+        assert_eq!(Balances::reserved_balance(&target), 0);
+
+        register(&target);
+        let status = || {
+            pallet_network_validator::Validators::<Runtime>::get(&target)
+                .expect("registered")
+                .status
+        };
+        assert_eq!(status(), ValidatorStatus::Suspended);
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                signed(&target),
+                id(50),
+                NetworkValidator::current_round().unwrap(),
+                DIMENSION,
+                5_000,
+                10,
+                [0; 32],
+            ),
+            pallet_network_validator::Error::<Runtime>::NotAnActiveValidator
+        );
+        assert_noop!(
+            Governance::admit_validator(governance_origin(), target.clone()),
+            pallet_governance::Error::<Runtime>::NotActiveValidator
+        );
+
+        let reinstate = ruling(pallet_network_validator::Call::reinstate {
+            validator: target.clone(),
+        });
+        execute(propose(&members[0], &members, reinstate));
+        assert_eq!(status(), ValidatorStatus::Active);
+    });
+}

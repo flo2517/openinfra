@@ -374,7 +374,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, first_refusal_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -424,7 +424,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, first_refusal_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -502,7 +502,7 @@ func (r *PostgresRepository) MarkDeploying(ctx context.Context, item Workload, l
 	return tx.Commit(ctx)
 }
 
-const markRunningSQL = `UPDATE workloads SET state='RUNNING',container_id=$2,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='DEPLOYING' AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+const markRunningSQL = `UPDATE workloads SET state='RUNNING',container_id=$2,version=version+1,updated_at=now(),next_attempt_at=NULL,first_refusal_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='DEPLOYING' AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, containerID string) error {
 	if containerID == "" {
@@ -600,7 +600,7 @@ const (
 	//
 	// A FAILED row leaves that state only as runsAgainSQL allows. Its attempts
 	// start from zero, since the orchestrator may have to deploy it again.
-	reconcileSQL = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
+	reconcileSQL = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, first_refusal_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
 
 	// runsAgainSQL is a workload that only its Agent reported failed or lost, so
 	// it may run again: nobody asked for its stop and its lease was not given
@@ -761,7 +761,9 @@ func (r *PostgresRepository) BeginScheduling(ctx context.Context, item Workload)
 // Serializable transaction: two concurrent AssignLease calls racing to
 // fill the same provider's last slot will not both read "capacity still
 // free" before either commits -- Postgres aborts the loser with a
-// serialization failure, surfaced here as ErrConflict so the worker
+// serialization failure. An aborted transaction left nothing behind (no
+// lease id on the row, no event), so the whole transaction runs again here,
+// up to assignLeaseTries times. After that it is ErrConflict, so the worker
 // retries the whole scheduling step (a different, or by-then-recovered,
 // provider may be chosen next attempt).
 //
@@ -772,7 +774,25 @@ func (r *PostgresRepository) BeginScheduling(ctx context.Context, item Workload)
 // reconstructible), and mixing an eventually-consistent Redis read into
 // an atomicity argument would not actually prevent overcommit, only look
 // like it did.
-func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (leaseID uint64, err error) {
+func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (uint64, error) {
+	for try := 1; ; try++ {
+		leaseID, err := r.assignLeaseOnce(ctx, item, providerID, resourceHash, capacity)
+		if !isSerializationFailure(err) {
+			return leaseID, err
+		}
+		if try == assignLeaseTries {
+			return 0, ErrConflict
+		}
+	}
+}
+
+// assignLeaseTries bounds how often AssignLease runs its transaction.
+const assignLeaseTries = 3
+
+// assignLeaseOnce is one run of AssignLease's transaction. It returns a
+// serialization failure as it is, from whichever statement reported it: the
+// event's own statements run in this transaction too.
+func (r *PostgresRepository) assignLeaseOnce(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (leaseID uint64, err error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return 0, err
@@ -791,9 +811,6 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
-	if isSerializationFailure(err) {
-		return 0, ErrConflict
-	}
 	if err != nil {
 		return 0, err
 	}
@@ -813,7 +830,7 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		RETURNING lease_id`,
 		item.WorkloadID, providerID, resourceHash[:], item.Version, item.WorkerID,
 	).Scan(&leaseID)
-	if errors.Is(err, pgx.ErrNoRows) || isSerializationFailure(err) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrConflict
 	}
 	if err != nil {
@@ -827,16 +844,10 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 	// storage (the provider's own activate_lease follows the deploy). So this event's chain_anchor is nil (item.LeaseID is still
 	// "" at this point, see chainAnchorFromItem); MarkLeased below is the
 	// first WorkloadLifecycle event with a real anchor.
-	if err := r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
-		if errors.Is(err, ErrConflict) {
-			return 0, ErrConflict
-		}
+	if err = r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
 		return 0, err
 	}
 	if err = tx.Commit(ctx); err != nil {
-		if isSerializationFailure(err) {
-			return 0, ErrConflict
-		}
 		return 0, err
 	}
 	return leaseID, nil
@@ -1000,8 +1011,8 @@ func (r *PostgresRepository) MarkKeepDataStop(ctx context.Context, stop KeepData
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent
-// transaction. AssignLease checks this at every statement so a losing racer
-// always surfaces as ErrConflict (retryable) rather than an opaque internal
+// transaction. AssignLease runs its transaction again on it, and returns
+// ErrConflict (retryable) when it keeps losing, rather than an opaque internal
 // error the caller doesn't know how to handle.
 func isSerializationFailure(err error) bool {
 	var postgresError *pgconn.PgError
@@ -1048,7 +1059,9 @@ func (r *PostgresRepository) MarkLeased(ctx context.Context, item Workload, leas
 	return tx.Commit(ctx)
 }
 
-const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL,busy_since=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
+// pull_given_up is set when the Agent gave up an image pull of this deployment: its text says "given up"
+// (CP6). Any other retry clears it.
+const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, pull_given_up=($3='AGENT_DEPLOY_FAILED' AND strpos($4, 'given up') > 0), updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL,busy_since=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
 
 // storedTextLimit is the most characters of an error text a row keeps.
 const storedTextLimit = 512
@@ -1097,17 +1110,19 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 
 // busyWaitSQL reschedules a workload whose provider account's submission line was full
 // (ErrRegistrarBusy). Nothing was sent, so attempt_count does not move (NL7 follow-up).
+// CP18: a download (AGENT_PULLING) keeps no wait clock: the limit counts the waiting only, and the Agent bounds the
+// download. A pull sent back starts its wait at that answer.
 // busy_since is set on the first refusal of a wait and kept while the wait lasts. A wait
 // counts only while error_code is REGISTRAR_BUSY: every success clears that code, so a stale
 // busy_since from an earlier wait is replaced, never resumed (NL8).
-const busyWaitSQL = `UPDATE workloads SET next_attempt_at=now()+$2::interval, error_code=$6, last_error=$3, busy_since=CASE WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY') THEN COALESCE(busy_since, now()) ELSE now() END, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
+const busyWaitSQL = `UPDATE workloads SET next_attempt_at=now()+$2::interval, error_code=$6, last_error=$3, busy_since=CASE WHEN $6='AGENT_PULLING' THEN NULL WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY') THEN COALESCE(busy_since, now()) ELSE now() END, first_refusal_at=COALESCE(first_refusal_at, now()), updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
 
 // busyCodes are the refusals that make a busy wait: the registrar's submission line, and the
 // Agent's pull limits. A wait keeps its start while the code stays one of these.
-var busyCodes = map[string]bool{"REGISTRAR_BUSY": true, "AGENT_BUSY": true}
+var busyCodes = map[string]bool{"REGISTRAR_BUSY": true, "AGENT_BUSY": true, "AGENT_PULLING": true}
 
-// RetryBusy reschedules item after a busy refusal, recorded under code (REGISTRAR_BUSY or
-// AGENT_BUSY). Only the first refusal of a wait (the workload's error_code was not a busy code)
+// RetryBusy reschedules item after a busy refusal, recorded under code (REGISTRAR_BUSY,
+// AGENT_BUSY or AGENT_PULLING). Only the first refusal of a wait (the workload's error_code was not a busy code)
 // appends an event, so a long wait leaves one entry rather than one per retry. The message is
 // stored as every other retry's is (storedText).
 func (r *PostgresRepository) RetryBusy(ctx context.Context, item Workload, code, message string, delay time.Duration) error {
@@ -1144,6 +1159,19 @@ func (r *PostgresRepository) RetryBusy(ctx context.Context, item Workload, code,
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// FirstRefusalSince returns when the workload was first refused in its waits, and whether it was. A later
+// download or refusal does not restart it (CP22).
+func (r *PostgresRepository) FirstRefusalSince(ctx context.Context, workloadID string) (time.Time, bool, error) {
+	var since *time.Time
+	if err := r.pool.QueryRow(ctx, `SELECT first_refusal_at FROM workloads WHERE workload_id = $1`, workloadID).Scan(&since); err != nil {
+		return time.Time{}, false, err
+	}
+	if since == nil {
+		return time.Time{}, false, nil
+	}
+	return *since, true, nil
 }
 
 // BusyWaitSince returns when the workload's current busy wait began (registrar or Agent), and whether

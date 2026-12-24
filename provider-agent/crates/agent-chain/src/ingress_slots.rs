@@ -407,8 +407,12 @@ impl SlotFloors {
 
     /// Drops the floors of a lease that ended, and saves.
     pub fn forget_lease(&mut self, lease_id: u64) -> Result<(), SlotError> {
+        let before = (self.slots.len(), self.gateways.len());
         self.slots.retain(|(lease, _), _| *lease != lease_id);
         self.gateways.retain(|(lease, _), _| *lease != lease_id);
+        if before == (self.slots.len(), self.gateways.len()) {
+            return Ok(());
+        }
         self.save()
     }
 
@@ -455,6 +459,34 @@ impl SlotFloors {
         };
         write().map_err(|e| SlotError::Floor(e.to_string()))
     }
+}
+
+/// RA10 (#793): a declaration is sealed to the encryption key the gateway read when it was written, and that key
+/// may have been replaced since. The current key is tried first, then each replaced key, newest first. Only a
+/// key that does not open the declaration (`SlotError::Open`) moves on to the next one; every other refusal
+/// is final, so a replaced key never changes a verdict that the current key would give.
+#[allow(clippy::too_many_arguments)]
+pub fn read_slot_with_keys(
+    frame: &[u8],
+    consumer: &[u8; 32],
+    genesis: &[u8; 32],
+    lease_id: u64,
+    slot: u8,
+    now: u64,
+    head_block: u64,
+    private_key: &PrivateKey,
+    previous: &[PrivateKey],
+    floors: &mut SlotFloors,
+) -> Result<ReadOutcome, SlotError> {
+    for key in std::iter::once(private_key).chain(previous.iter()) {
+        match read_slot(
+            frame, consumer, genesis, lease_id, slot, now, head_block, key, floors,
+        ) {
+            Err(SlotError::Open) => continue,
+            other => return other,
+        }
+    }
+    Err(SlotError::Open)
 }
 
 fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
@@ -522,6 +554,8 @@ pub fn read_slot(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+    use agent_core::gateway_ingress::{suffix_of, INGRESS_CONTEXT};
     use ed25519_dalek::{Signer, SigningKey};
 
     fn vector(name: &str) -> serde_json::Value {
@@ -675,6 +709,86 @@ pub(crate) mod tests {
         (d, frame, private)
     }
 
+    /// A tenant with a key of its own, for the tests that need more declarations than the signed
+    /// vector holds. It declares for lease 7.
+    pub(crate) struct Tenant {
+        key: CompositeKeyPair,
+        frame_key: SigningKey,
+        public: hybridkem::PublicKey,
+        pub(crate) private: PrivateKey,
+        pub(crate) genesis: [u8; 32],
+    }
+
+    impl Tenant {
+        pub(crate) fn new() -> Self {
+            let key = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+            let frame_key = SigningKey::from_bytes(key.seed()[..32].try_into().unwrap());
+            let (public, private) = hybridkem::generate_keypair().unwrap();
+            Self {
+                key,
+                frame_key,
+                public,
+                private,
+                genesis: [6; 32],
+            }
+        }
+
+        pub(crate) fn account(&self) -> [u8; 32] {
+            self.frame_key.verifying_key().to_bytes()
+        }
+
+        pub(crate) fn frame(
+            &self,
+            slot: u8,
+            revision: u64,
+            gateway: [u8; 32],
+            port: u16,
+        ) -> Vec<u8> {
+            let composite_key = self.key.public_key();
+            let mut d = IngressDeclaration {
+                label: "web".into(),
+                suffix: suffix_of(&composite_key, "web"),
+                lease: 7,
+                port,
+                genesis: self.genesis,
+                account: self.account(),
+                gateway,
+                revision,
+                expiry: 1_000_000,
+                composite_key,
+                signature: Vec::new(),
+            };
+            let message = d.message().unwrap();
+            d.signature = self.key.sign(INGRESS_CONTEXT, &message).unwrap();
+            let mut payload = vec![PAYLOAD_VERSION, 3];
+            payload.extend_from_slice(b"web");
+            payload.extend_from_slice(&d.suffix);
+            payload.extend_from_slice(&d.lease.to_be_bytes());
+            payload.extend_from_slice(&d.port.to_be_bytes());
+            for part in [&d.genesis, &d.account, &d.gateway] {
+                payload.extend_from_slice(part);
+            }
+            payload.extend_from_slice(&d.revision.to_be_bytes());
+            payload.extend_from_slice(&d.expiry.to_be_bytes());
+            for part in [&d.composite_key, &d.signature] {
+                payload.extend_from_slice(&u16::try_from(part.len()).unwrap().to_be_bytes());
+                payload.extend_from_slice(part);
+            }
+            let sealed =
+                hybridkem::seal(&self.public, &seal_info(&self.genesis, 7, slot), &payload)
+                    .unwrap();
+            frame_for(
+                &self.frame_key,
+                &self.genesis,
+                7,
+                slot,
+                revision,
+                4_000_000_000,
+                &sealed,
+            )
+        }
+    }
+
     #[test]
     fn the_payload_vector_decodes_to_the_signed_message_and_verifies() {
         let v = vector("ingress-payload-go.json");
@@ -712,6 +826,63 @@ pub(crate) mod tests {
         let mut version = p.clone();
         version[0] = 2;
         assert!(parse_declaration(&version).is_err());
+    }
+
+    /// RA10 (#793): a declaration sealed to the key the Agent held before a rotation is read after it, from the
+    /// replaced keys. Only a key that does not open the declaration moves on; a key nobody replaced still refuses.
+    #[test]
+    fn a_declaration_sealed_before_a_rotation_is_read_with_the_replaced_key() {
+        let v = vector("ingress-tenant-go.json");
+        let consumer = hex32(&v, "consumer");
+        let genesis = hex32(&v, "genesis");
+        let lease = v["lease"].as_u64().unwrap();
+        let slot = v["slot"].as_u64().unwrap() as u8;
+        let frame = hex::decode(v["frame"].as_str().unwrap()).unwrap();
+        let replaced = hybridkem::PrivateKey::from_seed(
+            &hex::decode(v["agent_private"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let current = hybridkem::PrivateKey::from_seed(&[9; 32]).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("tenant-slot-rotated-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floors.json");
+        let _ = std::fs::remove_file(&path);
+        let mut floors = SlotFloors::open(&path).unwrap();
+
+        let outcome = read_slot_with_keys(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &current,
+            std::slice::from_ref(&replaced),
+            &mut floors,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ReadOutcome::Declared(_)),
+            "a declaration sealed to a replaced key must still be read"
+        );
+
+        // A key nobody replaced does not open it, and it is still refused.
+        let mut floors = SlotFloors::open(&dir.join("other.json")).unwrap();
+        let refused = read_slot_with_keys(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &current,
+            &[],
+            &mut floors,
+        );
+        assert!(matches!(refused, Err(SlotError::Open)));
     }
 
     /// The declaration the tenant tool (tenantctl ingress publish) writes, opened by the Agent's

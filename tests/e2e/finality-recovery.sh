@@ -311,13 +311,21 @@ heads a b c running stalled
 # -- step 9 and 10: new nodes follow, and the chain goes on --------------------------
 
 log "a new full node joins after the recovery"
+sync_started="$(date +%s)"
 start_node late
+wait_for 300 "node late to finalize block $resumed" finalized_at_least late "$resumed"
+synced_in=$(($(date +%s) - sync_started))
 later=$((resumed + 30))
 for name in a b c running stalled late; do
   wait_for 300 "node $name to finalize block $later" finalized_at_least "$name" "$later"
 done
 same_block "$stalled_at" a b c running stalled late
 same_block "$later" a b c running stalled late
+# The operator's own full node (docs/blockchain/finality-recovery.md, section 9): it must hold the block the
+# voters applied the change in, and the time it took to finalize the block after it is recorded.
+[[ "$(hash_at late "$resumed")" == "$(hash_at a "$resumed")" ]] \
+  || fail "step 9: the operator's full node has another block $resumed than the voters"
+log "step 9: the operator's full node finalized block $resumed $synced_in s after it started"
 
 log "a restart of the nodes that hold no key"
 for name in running stalled late; do

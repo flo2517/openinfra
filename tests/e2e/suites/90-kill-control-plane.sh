@@ -62,7 +62,7 @@ export E2E_REPO_ROOT="$repo_root"
 
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 
-report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}"
+report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports${OPENINFRA_PORT_OFFSET:+-$OPENINFRA_PORT_OFFSET}}"
 mkdir -p "$report_dir"
 report_file="$report_dir/kill-control-plane-$E2E_RUN_ID.md"
 # Logs live in E2E_LOG_DIR and are never deleted: they are the only record of

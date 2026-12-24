@@ -61,6 +61,8 @@ type PersistentStore interface {
 	RetryBusy(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// BusyWaitSince reports when the workload's current registrar wait began.
 	BusyWaitSince(context.Context, string) (time.Time, bool, error)
+	// FirstRefusalSince reports the first refusal of the workload's waits, which a download does not restart (CP22).
+	FirstRefusalSince(context.Context, string) (time.Time, bool, error)
 	// MarkFailed is retry's terminal counterpart, used once RetryPolicy's
 	// MaxAttempts is reached: see PostgresRepository.MarkFailed's doc
 	// comment (issue #138).
@@ -228,6 +230,8 @@ type RetryPolicy struct {
 	// BusyLimit bounds one wait for the provider account's submission line, from its
 	// first busy refusal. Past it the workload fails instead of waiting forever.
 	BusyLimit time.Duration
+	// WaitLimit bounds all the waits of one deployment, from its first refusal, the downloads included (CP22).
+	WaitLimit time.Duration
 }
 
 // DefaultRetryPolicy matches providerjoin.DefaultReconcilerConfig's retry
@@ -236,7 +240,7 @@ type RetryPolicy struct {
 // ~30 minutes of doubling backoff (5s, 10s, ..., capped at 10m) across 10
 // attempts before a workload is declared FAILED.
 func DefaultRetryPolicy() RetryPolicy {
-	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute}
+	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute, WaitLimit: 90 * time.Minute}
 }
 
 func (p RetryPolicy) withDefaults() RetryPolicy {
@@ -249,6 +253,9 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 	}
 	if p.BusyLimit <= 0 {
 		p.BusyLimit = defaults.BusyLimit
+	}
+	if p.WaitLimit <= 0 {
+		p.WaitLimit = defaults.WaitLimit
 	}
 	if p.MaxBackoff <= 0 {
 		p.MaxBackoff = defaults.MaxBackoff
@@ -500,6 +507,9 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		slog.Info("workload deployment attempt started", "workload_id", item.WorkloadID, "attempt", item.AttemptCount+1)
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
+			if errors.Is(err, agentmanager.ErrAgentGaveUp) {
+				return w.giveUpOnProvider(ctx, item, err)
+			}
 			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", agentDeployError(err))
 		}
 		// An Agent chooses this text. One of an unusual form is retried here,
@@ -613,6 +623,9 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	if errors.Is(cause, blockchainbridge.ErrRegistrarBusy) {
 		return w.waitBusy(ctx, item, cause, "REGISTRAR_BUSY", "the provider account's submissions")
 	}
+	if errors.Is(cause, ErrAgentPulling) {
+		return w.waitBusy(ctx, item, cause, "AGENT_PULLING", "the Agent's image pull for this deployment")
+	}
 	if errors.Is(cause, ErrAgentBusy) {
 		return w.waitBusy(ctx, item, cause, "AGENT_BUSY", "the Agent's image pulls")
 	}
@@ -638,6 +651,26 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	return recordedOutcome{cause}
 }
 
+// giveUpOnProvider ends a workload whose Agent gave its image pull up for good (CP28 (c)): the attempt is
+// counted once and the workload is FAILED with the Agent's own text, with no further try on this provider.
+func (w *Worker) giveUpOnProvider(ctx context.Context, item workloadapi.Workload, cause error) error {
+	terminal := fmt.Errorf("%w; no further try on this provider (AGENT_GAVE_UP): submit a new workload to another provider or with a smaller image", cause)
+	recordCtx, cancelRecord := recordContext(ctx)
+	defer cancelRecord()
+	if err := w.store.MarkFailed(recordCtx, item, "AGENT_GAVE_UP", terminal.Error()); err != nil {
+		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
+	}
+	return recordedOutcome{terminal}
+}
+
+// agentPullingMessage starts the Agent's answer while the image pull of this deployment is still
+// going on. The Agent sends it as ResourceExhausted, like a full pull limit; the message tells them apart.
+const agentPullingMessage = "the image pull for this deployment is in progress"
+
+// ErrAgentPulling reports that the Agent is still pulling this deployment's image. Nothing was
+// started and no attempt is counted: the place is freed and the deployment is asked again shortly.
+var ErrAgentPulling = errors.New("the Agent is still pulling this deployment's image")
+
 // ErrAgentBusy reports that the Agent cannot start a deployment now: its image pull limits are
 // full. The Agent sends this as ResourceExhausted, and nothing was started.
 var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its image pulls are full")
@@ -645,10 +678,20 @@ var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its i
 // agentDeployError marks a deploy the Agent refused as busy, so retry waits for it without counting
 // an attempt. An Agent that never sends ResourceExhausted for a deploy keeps today's counting.
 func agentDeployError(err error) error {
-	if status.Code(err) == codes.ResourceExhausted {
-		return fmt.Errorf("%w: %w", ErrAgentBusy, err)
+	// CP3: the client wraps the RPC error, and status.Convert would read the whole wrapped text as the
+	// message. The status is taken from the chain, so the Agent's own message is what is compared.
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &grpcErr) {
+		return err
 	}
-	return err
+	st := grpcErr.GRPCStatus()
+	if st.Code() != codes.ResourceExhausted {
+		return err
+	}
+	if strings.HasPrefix(st.Message(), agentPullingMessage) {
+		return fmt.Errorf("%w: %w", ErrAgentPulling, err)
+	}
+	return fmt.Errorf("%w: %w", ErrAgentBusy, err)
 }
 
 // waitBusy retries a workload refused as busy (code names the refusal, what says what it waited
@@ -664,6 +707,18 @@ func (w *Worker) waitBusy(ctx context.Context, item workloadapi.Workload, cause 
 	// outcome is recorded (errOutcomeNotRecorded and recordedOutcome, as in retry).
 	recordCtx, cancelRecord := recordContext(ctx)
 	defer cancelRecord()
+	first, refused, err := w.store.FirstRefusalSince(recordCtx, item.WorkloadID)
+	if err != nil {
+		return err
+	}
+	// CP23: a stop is not held to the limit: a stop that meets a busy line waits as before.
+	if refused && item.State != "STOPPING" && time.Since(first) >= w.retryPolicy.WaitLimit {
+		terminal := fmt.Errorf("giving up %s after its first refusal for %s (%s), the download included: %w", w.retryPolicy.WaitLimit, what, code, cause)
+		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
+			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
+		}
+		return recordedOutcome{terminal}
+	}
 	if waiting && time.Since(since) >= w.retryPolicy.BusyLimit {
 		terminal := fmt.Errorf("giving up after waiting %s for %s (%s): %w", w.retryPolicy.BusyLimit, what, code, cause)
 		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {

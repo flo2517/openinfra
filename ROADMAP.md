@@ -92,11 +92,11 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 
 ## v4.0 — P2P Mesh & Global Fabric
 
-Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a private network per tenant (K8: the workloads one tenant puts in one network reach each other over WireGuard; unlike a cloud VPC it has no subnets, route tables or security groups, only membership, at most 16 leases per network, and no tunnel for a lease in no network), and decentralized ingress/DNS. DHT geo-discovery is #56, in v5.0. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
+Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a private network per tenant (K8: the workloads one tenant puts in one network reach each other over WireGuard; unlike a cloud VPC it has no subnets, route tables or security groups, only membership, at most 16 leases per network, and no tunnel for a lease in no network), and ingress through gateway nodes. In v4.0 a public name is in the tenant's own domain; names the network provides (#55, ADR-082) come in a later version. DHT geo-discovery is #56, in v5.0. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
 
-Issues #53 (P2P mesh), #54 (gateway nodes), #55 (decentralized DNS) — all gated by ADR-020.
+Issues #53 (P2P mesh), #54 (gateway nodes), #55 (names the network provides, later version than v4.0) — all gated by ADR-020.
 
-**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb`, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
+**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb` (first proof). Re-proven on main: CI run [51621686390](https://github.com/flo2517/openinfra/actions/runs/51621686390), group 99 (suite `99-mesh`), head `4f3f20c6`, 12 of 12 rows PASS, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
 
 1. A workload in no network has no mesh interface.
 2. K8: two workloads of one tenant network, on two providers, reach each other by content in both directions, never in clear, with no Control Plane.

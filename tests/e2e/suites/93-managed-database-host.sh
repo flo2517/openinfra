@@ -14,6 +14,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck source=tests/e2e/lib/managed-db.sh
 . "$repo_root/tests/e2e/lib/managed-db.sh"
+# shellcheck source=tests/e2e/lib/quota-docker.sh
+. "$repo_root/tests/e2e/lib/quota-docker.sh"
 
 # The pinned PostgreSQL 18 digest (the same one the real-image check uses); MDB_PG18_IMAGE may override it.
 MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
@@ -29,10 +31,14 @@ cleanup() {
   docker network rm "$net" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
-trap cleanup EXIT
+trap 'cleanup; mdb_quota_docker_stop' EXIT
 
 log() { echo "[93] $*"; }
 fail() { echo "[93] FAIL: $*" >&2; exit 1; }
+
+# The quota step needs XFS with pquota under a separate daemon. If the disk cannot be prepared the suite
+# fails here, with the reason; it never goes on with the quota step skipped.
+mdb_quota_docker_start || fail "the quota disk cannot be prepared on this runner (see above)"
 
 log "1. Enforced quota on the pinned image: writing past the limit must fail"
 docker pull "$MDB_PG18_IMAGE" >/dev/null
@@ -42,7 +48,9 @@ log "2. Hybrid TLS group on the PostgreSQL 18 server (plain X25519 refused)"
 bash "$repo_root/tests/e2e/checks/pg18-hybrid-check-v2.sh" "$MDB_PG18_IMAGE" || fail "hybrid TLS check"
 
 log "3. Placement refusals, then the real create, attach and remove path"
-(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >/dev/null || fail "placement refusals"
+cargo_log_dir="${E2E_LOG_DIR:-${RUNNER_TEMP:-/tmp}/e2e-logs}/93-managed-database-host"
+mkdir -p "$cargo_log_dir"
+(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >"$cargo_log_dir/cargo-placement.log" 2>&1 || fail "placement refusals (see cargo-placement.log)"
 # The real path hands the database's server key to the image's user (chown), which needs CAP_CHOWN. The
 # documented Agent install does not have it (deployments/provider-agent.md), and the Agent refuses a
 # managed database at start without it (agent-cli missing_chown_right). This runner is throwaway: only
@@ -82,13 +90,20 @@ docker exec mdb93-pg psql -U postgres -qtAc "select v from t" | grep -qx 42 || f
 
 log "5. Restore into a fresh data volume, start it, read the row back"
 docker volume create "$vol_restore" >/dev/null
-docker run --rm -v "$vol_backup:/src" -v "$vol_restore:/dst" "$MDB_PG18_IMAGE" \
-  sh -c 'cp -a /src/. /dst/ && chmod 0700 /dst'
-docker run -d --name mdb93-restore --network none -v "$vol_restore:/var/lib/postgresql/data" \
+# The PostgreSQL 18 image keeps its data one level under the mount point (PGDATA is
+# /var/lib/postgresql/18/docker), so the volume is mounted at /var/lib/postgresql, as the Agent does.
+docker run --rm -v "$vol_backup:/src" -v "$vol_restore:/var/lib/postgresql" "$MDB_PG18_IMAGE" \
+  sh -c 'mkdir -p /var/lib/postgresql/18/docker && cp -a /src/. /var/lib/postgresql/18/docker/ && chmod 0700 /var/lib/postgresql/18/docker'
+docker run -d --name mdb93-restore --network none -v "$vol_restore:/var/lib/postgresql" \
   "$MDB_PG18_IMAGE" >/dev/null
 for _ in $(seq 60); do docker exec mdb93-restore pg_isready -q 2>/dev/null && break; sleep 1; done
 restored="$(docker exec mdb93-restore psql -U postgres -qtAc "select v from t" 2>/dev/null || true)"
-[ "$restored" = "42" ] || fail "restored row is '$restored', expected 42"
+if [ "$restored" != "42" ]; then
+  # The restored container's own output says why it did not start: print its tail, not secrets.
+  echo "[93] restored container state: $(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}}' mdb93-restore 2>/dev/null)" >&2
+  docker logs --tail 40 mdb93-restore 2>&1 | tail -n 40 >&2 || true
+  fail "restored row is '$restored', expected 42"
+fi
 
 log "6. Removal leaves no container, volume or tenant network behind"
 docker rm -f mdb93-pg mdb93-restore >/dev/null

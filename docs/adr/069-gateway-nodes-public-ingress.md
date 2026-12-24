@@ -34,7 +34,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 - A route exists only if (a) the lease is `Active` on finalized chain state, and (b) the tenant has declared public ingress for that workload in a signed spec revision (the opt-in that ADR-012 §2's gateway row names).
 - The route table is derived (ADR-056 §3): each gateway rebuilds it from finalized state and signed observations. Two gateways given the same inputs produce the same table, and any party can recompute it.
-- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next finalized read. The bound is stated as an open question (the recommended value: at most 2 finalized blocks plus one table refresh).
+- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next refresh that reads the finalized view. The refresh runs every 10 s, so the bound is the block that shows the change plus one refresh. While the chain view is stalled or late, a revoked route can stay open 60 to 90 s longer, until the view rules close all routes (see "What opens and what closes").
 
 ### 4. Abuse and amplification
 
@@ -243,7 +243,7 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 - **Option A: the tenant's own domain (#55).** The name sits in a domain the tenant controls, so the gateway cannot obtain the certificate without the tenant's cooperation. This needs decentralized DNS and does not exist yet.
 - **Option B: the client checks the tenant's key.** The workload proves its TLS key with the tenant's composite key, and the client checks that the key hashes to the name's suffix. This works for SDK and CLI clients. A browser cannot do it, so browser traffic keeps the gap.
 
-**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
+**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. For v4.0, customers use a name in their own domain only (Florian, 2026-12-24). Names the network provides come in a later version (ADR-082). The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
 
 **What Option A protects, and the exact step (GR7b).** A dishonest gateway does not need to control the zone. The name points to the gateway's address, so the gateway receives the certificate authority's HTTP or TLS validation itself, and can end TLS with a certificate it obtains. Your own domain therefore does not close the gap by itself: a CAA record must stop issuance to anyone but the tenant. The record must limit issuance to the tenant's own ACME account (`accounturi`) and to DNS validation (`validationmethods=dns-01`), which the gateway cannot answer for a name it does not control. Both parameters are defined by RFC 8657. The steps:
 
@@ -261,6 +261,38 @@ example.com.  IN CAA 0 issuewild ";"
 Without the record, Option A is not in force, and the sensitive site keeps the honest-gateway guarantee only.
 
 References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, including the CNAME rule in section 3), and https://letsencrypt.org/docs/caa/.
+
+### 8. Own-domain declarations (ADR-082 Amendment 1)
+
+A declaration for an own-domain name uses a new version. It carries the full name and a salt in place of the
+label and the suffix. Check 2 of §3 is replaced by the record check of ADR-082 Amendment 1, and the label and
+suffix rules of §5 do not apply to these names. The gateway routes an own-domain name only while that record
+check agrees, as the table in ADR-082 Amendment 1 says.
+
+Fields, in this order, for version 2 of the declaration (own-domain names). Nothing is signed until this list
+is accepted, and the signing context below keeps a version-2 declaration from being read as version 1:
+
+1. signing context: the ASCII bytes `openinfra/declaration/v2` (version 1 keeps its own context)
+2. full name: length (u16, big endian) and the lower-case ASCII name of ADR-082 Amendment 1
+3. salt: 32 bytes, the same salt that the record hash of ADR-082 Amendment 1 covers
+4. lease: u64, big endian
+5. port: u16, big endian
+6. genesis hash: 32 bytes
+7. account: the composite public key (both halves, 1984 bytes, ADR-050)
+8. gateway account: 32 bytes
+9. revision: u64, big endian; the renewal keeps the same salt and full name, so the record hash does not change
+10. expiry: u64 block number, big endian
+11. composite signature over fields 1 to 10 (ADR-050)
+
+The signed bytes are fields 1 to 10 concatenated in this order, with no separator and no length in front of
+field 1: the 24 bytes of the signing context come first, then each field in its encoding. Every reader builds
+the same bytes this way, and nothing else is signed under this context.
+
+The revision counter of field 9 is kept per pair of lease and full name, not per lease. A second name on a
+lease has its own sequence, so an accepted revision for one name never closes the route of another name.
+
+The record hash `h` of ADR-082 Amendment 1 is computed from fields 2, 3, 6 and 7, so a renewal (new revision and
+expiry) keeps the same `h` and does not cut the route.
 
 ## Amendment 3: the endpoint of a lease, as a signed off-chain record (Accepted, 2026-12-23)
 
@@ -328,14 +360,14 @@ Opening: a route opens only when rules 1 to 7 hold. A missing or expired record 
 
 Closing, and when:
 
-- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh, and open connections are closed. The bound is two finalized blocks plus one refresh, as ADR-069 §4 requires.
+- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh that reads the finalized view, and open connections are closed. A stalled or lagging view is covered by the next rule.
 - A newer valid record gives another address: open connections are closed at the next refresh.
-- The chain view is too old: more than 20 blocks behind the finalized head, or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. A gateway kept from the chain cannot tell how far behind it is, so both halves are needed; without this, it would keep a revoked route open.
+- The chain view is too old: the finalized view is more than 90 s old by the gateway's clock (60 s, which is 20 blocks at 3 s, plus a 30 s allowance for clock and finality), or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. The view's age is the chain's own time (Timestamp.Now at the pinned head) measured against the gateway's clock, so a gateway needs a synchronised clock. A view dated more than 30 s after the gateway's clock also closes the routes. A gateway whose clock is wrong by more than 30 s fails closed in both directions: it refuses tenants until its clock is corrected rather than route what the chain would not. The log names the rule that closed the routes and the measured age or offset. Both halves are needed: a gateway kept from the chain cannot tell how far behind it is, and without this it would keep a revoked route open.
 - The provider's present key changed: no new connection until a record under the new key is held. Open connections are closed if none is held within 300 s.
 - A challenge fails on a refresh: the route is refused and open connections are closed.
 - The fingerprint changes for a lease: that lease's connections are closed, a new challenge is started, and the change is logged.
 
-During a mailbox outage the held address keeps serving open connections and their challenges, and opens nothing new. A mailbox outage closes nothing. The record is only the address; the chain and the challenge decide access, so open connections keep running while the lease is Active and the challenge holds. A mailbox that hides or delays a record can stop new connections after at most an hour (the lifetime), and cannot redirect traffic.
+During a mailbox outage the held address keeps serving open connections and their challenges, and keeps opening new ones while its record is valid (at most one hour). A mailbox outage closes nothing while the held record is still valid. A record is valid for 3600 s from its signed_at; once it lapses the gateway has no proof left, so the lease's route and its open connections close. A mailbox outage longer than the time left on the last record received therefore closes the lease. The Agent renews at 2400 s of a record's age, leaving 1200 s of margin (see Amendment 3, "Who publishes, and when"). The record is only the address; the chain and the challenge decide access, so open connections keep running while the lease is Active and the challenge holds. A mailbox that hides or delays a record can stop new connections after at most an hour (the lifetime), and cannot redirect traffic.
 
 ## Strength of the fingerprint
 
@@ -370,8 +402,8 @@ No pallet storage, no lease hook, no spec bump for the address. Needed from the 
 - A held record is refused when the present key no longer matches.
 - A record past its lifetime, or a lease past its end, opens no route.
 - A port that differs from the declaration's port is refused.
-- A failed challenge on refresh closes open connections; a mailbox outage closes none.
-- A chain view more than 20 blocks behind closes open connections and admits no new one.
+- A failed challenge on refresh closes open connections; a mailbox outage closes none while the record is valid; a lapsed record closes its lease and the lease's connections.
+- A chain view older than 90 s by the gateway's clock, or dated more than 30 s after it, closes open connections and admits no new one. The gateway's clock must be synchronised (for example by NTP).
 - A changed fingerprint closes the lease's connections and starts a new challenge.
 - An unproven address receives no more challenges than the rate bound allows.
 
@@ -634,7 +666,7 @@ still running with the same address. A stop, restart or replacement of the conta
 The proxy closes the lease's connections at once, and stops accepting, when any of these happens: the lease leaves Active
 or passes its end; the tenant stops the workload; the declaration expires or is replaced; the gateway leaves the registry
 or changes its key; the Agent's chain view is 20 finalized blocks behind or has made no progress for 60 s. Order: stop
-accepting, close connections, then stop the container. Bound: two finalized blocks plus one refresh.
+accepting, close connections, then stop the container. Bound: the Agent looks every 5 s; it closes at 20 finalized blocks behind or 60 s without progress.
 
 ### 7. Limits
 
@@ -672,8 +704,10 @@ P, the container id and address, C, the genesis, the provider account, the host_
 gateway account, its transport key and the block it was read at, the declaration's digest and expiry, and the lease's end.
 The Agent removes a line as soon as any of these changes.
 
-The socket between the Agent and the relay is the new border. Its directory is mode 0700, the socket is owned by the
-Agent, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with bounded messages.
+The socket between the Agent and the relay is the new border. The relay runs as a user of its own, neither root nor the
+Agent's. The socket's directory is owned by the Agent with the relay's group and is mode 0710, the socket is owned by the
+Agent with that group and is mode 0660, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with
+bounded messages.
 
 A relay that is taken over can do only this: ask for an endpoint proof of a (lease, P) that the Agent's table holds
 (never of text it chooses), and open connections only to the addresses and ports of the table. A firewall rule for the

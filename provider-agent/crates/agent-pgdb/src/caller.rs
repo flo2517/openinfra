@@ -7,7 +7,8 @@ use agent_api::proto::DatabaseBlock;
 use agent_core::epoch_fence::{EpochFence, Observation};
 use agent_core::local_state::Reservation;
 use agent_core::local_state::{
-    LocalState, VolumeMount, VolumeRetention, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+    LocalState, VerifiedDeploy, VolumeMount, VolumeRetention, WorkloadPhase, WorkloadRecord,
+    WorkloadRuntime,
 };
 use agent_core::tenant::TenantAccount;
 use agent_executor::{ContainerEngine, DiskQuota, SecretStore, TenantNetworkPolicy};
@@ -166,6 +167,7 @@ pub async fn place(
     block: Option<&DatabaseBlock>,
     lease_id: &str,
     lease_end: i64,
+    resource_hash: [u8; 32],
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
@@ -176,6 +178,7 @@ pub async fn place(
         block,
         lease_id,
         lease_end,
+        resource_hash,
         tenant,
         now_ms,
         &[],
@@ -192,6 +195,7 @@ pub async fn place_with_material(
     block: Option<&DatabaseBlock>,
     lease_id: &str,
     lease_end: i64,
+    resource_hash: [u8; 32],
     tenant: TenantAccount,
     now_ms: u64,
     material: &[agent_api::proto::SecretFile],
@@ -243,7 +247,7 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
-    let record = database_record(block, &spec, lease_id, lease_end, &tenant);
+    let record = database_record(block, &spec, lease_id, lease_end, resource_hash, &tenant);
     // ADR-075 Amendment 2: one database per (tenant, group id) on this Agent. Checked before anything is
     // reserved; claimed below, just before the container is created.
     let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
@@ -351,6 +355,12 @@ pub async fn withdraw(
     let Ok(mut record) = path.state.workload(&id) else {
         return Ok(false);
     };
+    // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
+    // A container that surely never started is not a run; when in doubt, the data is kept.
+    let ran = match record.container_id.clone() {
+        Some(container) => !engine.never_started(&container).await.unwrap_or(false),
+        None => false,
+    };
     if let Some(container) = record.container_id.clone() {
         engine.stop(&container).await.map_err(|error| {
             PgError::Refused(format!("the database could not be stopped: {error}"))
@@ -363,7 +373,7 @@ pub async fn withdraw(
         .into_iter()
         .find(|(entry_id, _)| entry_id == &id)
         .map(|(_, entry)| entry.volume_name);
-    if let Some(volume) = volume {
+    if let Some(volume) = volume.filter(|_| !ran) {
         engine
             .remove_volume_securely(&volume)
             .await
@@ -372,6 +382,15 @@ pub async fn withdraw(
             })?;
         path.state
             .end_volume_retention(&id)
+            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+    }
+    // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
+    if ran {
+        path.state
+            .retain_volume_until(
+                &id,
+                path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            )
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     }
     // BR17: the CA key goes with the database, at its withdraw.
@@ -402,6 +421,9 @@ pub async fn withdraw(
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
+    /// DP66: failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
+    pub restart_attempts: u32,
+    pub next_restart_ms: u64,
 }
 
 /// DP15: one gate state per database, kept across passes.
@@ -478,6 +500,8 @@ pub async fn recheck_write_gate(
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
+                restart_attempts: 0,
+                next_restart_ms: 0,
             });
         // DP28: this database's own epoch read.
         let read = match path.board {
@@ -553,6 +577,29 @@ pub async fn recheck_write_gate(
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
+                // DP66: the restarts of a paused database have the start loop's count and delays; after the
+                // limit the gate leaves it to its owner.
+                if now_ms < state.next_restart_ms {
+                    continue;
+                }
+                // Docker that does not answer is not an attempt.
+                let gone = match engine.inspect(&container).await {
+                    Ok(_) => false,
+                    Err(agent_executor::ExecutorError::NotFound(_)) => true,
+                    Err(_) => continue,
+                };
+                if gone || state.restart_attempts >= crate::epoch_source::START_ATTEMPTS {
+                    // The pause is over and the database cannot come back: Failed, like the start loop's limit.
+                    record.phase = WorkloadPhase::Starting;
+                    if path.state.store_workload(&record).is_ok() {
+                        let _ = path.state.clear_gate_stop(&record.workload_id);
+                        let _ = crate::epoch_source::fail_after_last_attempt(
+                            path.state,
+                            &record.workload_id,
+                        );
+                    }
+                    continue;
+                }
                 let volume = database_volume_name(&record.workload_id);
                 if let Err(error) = engine
                     .start(
@@ -561,12 +608,16 @@ pub async fn recheck_write_gate(
                     )
                     .await
                 {
+                    state.restart_attempts += 1;
+                    let delay_ms = (1000u64 << state.restart_attempts.min(6)).min(60_000);
+                    state.next_restart_ms = now_ms + delay_ms;
                     failures.push(format!(
                         "{}: the container could not be started again: {error}",
                         record.workload_id
                     ));
                     continue;
                 }
+                state.restart_attempts = 0;
                 // DP27: only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
@@ -622,9 +673,11 @@ fn database_record(
     spec: &PgSpec,
     lease_id: &str,
     lease_end: i64,
+    resource_hash: [u8; 32],
     tenant: &TenantAccount,
 ) -> WorkloadRecord {
     use sha2::{Digest, Sha256};
+    // The local fingerprint of the block. It is not the chain's commitment, which is `resource_hash`.
     let mut h = Sha256::new();
     h.update(block.image.as_bytes());
     h.update(block.username.as_bytes());
@@ -634,26 +687,35 @@ fn database_record(
     h.update(block.nano_cpus.to_be_bytes());
     h.update(block.pids_limit.to_be_bytes());
     h.update(&block.server_key);
-    let mut spec_hash = [0u8; 32];
-    spec_hash.copy_from_slice(&h.finalize());
+    let mut block_fingerprint = [0u8; 32];
+    block_fingerprint.copy_from_slice(&h.finalize());
     WorkloadRecord {
         workload_id: crate::database_secret_key(spec.workload_id),
         tenant: Some(tenant.account()),
         lease_id: lease_id.to_string(),
         image: block.image.clone(),
-        spec_hash,
+        spec_hash: block_fingerprint,
         container_id: None,
         vm_handle: None,
         tenant_network: false,
         tenant_key: None,
         volume_uuid: None,
-        verified_deploy: None,
+        // The finalized lease's commitment, as a workload's verified deploy has it: the chain sweep
+        // compares it with the lease. The figures are the block's own, rounded up.
+        verified_deploy: Some(VerifiedDeploy {
+            commitment: resource_hash,
+            cpu_millicores: (block.nano_cpus.max(0) as u64).div_ceil(1_000_000) as u32,
+            ram_mb: (block.memory_bytes.max(0) as u64).div_ceil(1 << 20),
+            storage_gb: block.storage_bytes.div_ceil(1 << 30),
+            network_mb_per_second: 0,
+        }),
         chain: None,
         runtime: WorkloadRuntime::Container,
         phase: WorkloadPhase::Provisioning,
         egress_mbps: 0,
         rate_limited: false,
         lease_end: Some(lease_end),
+        first_lease_end: None,
         gpu_devices: Vec::new(),
         volume_mounts: vec![VolumeMount {
             volume_name: spec.volume_name.clone(),

@@ -9,7 +9,7 @@
 #
 # Three extra Provider Agents (in addition to the always-on Compose
 # provider-agent container -- four real providers total) and two extra
-# `controlplane` processes run as host processes sharing the same
+# `controlplane` workers run as one-off Compose containers sharing the same
 # Postgres/Redis/Substrate as the Compose control-plane (three real
 # orchestrator.Worker instances total, each with its own random workerID
 # racing the others via the version+worker_lease_until optimistic lock in
@@ -38,6 +38,7 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 
 ensure_shared_binaries
+ensure_chainverify_tool
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 
 # --- multiple Provider Agents --------------------------------------------
@@ -76,16 +77,16 @@ if [[ -n "$multi_node_active" ]]; then
   # providers just because it happened to be on.
   port=50103
   work_dir="$(mktemp -d)"
-  provider_id="$(start_provider_agent "$work_dir" "$port")" \
+  provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work_dir" "$port")" \
     || fail "provider agent #3 (host process) failed to join/start"
   provider_ids+=("$provider_id")
   log "provider agent #3 (host process) joined as $provider_id (port $port)"
 else
   log "COMPOSE_PROFILES=multi-node is not active -- falling back to 3 disposable host-process Provider Agents (see README.md / tests/e2e/AGENTS.md to enable the multi-node profile)"
   for i in 1 2 3; do
-    port=$((50100 + i))
+    port=$((50100 + i + ${OPENINFRA_PORT_OFFSET:-0}))
     work_dir="$(mktemp -d)"
-    provider_id="$(start_provider_agent "$work_dir" "$port")" \
+    provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work_dir" "$port")" \
       || fail "provider agent #$i failed to join/start"
     provider_ids+=("$provider_id")
     log "provider agent #$i joined as $provider_id (port $port)"
@@ -93,17 +94,10 @@ else
 fi
 
 # --- concurrent Control Plane workers -------------------------------------
-declare -a worker_pids=()
 for i in 1 2; do
-  grpc_port=$((50060 + i))
-  # Not 8080 + i: Compose publishes the IPFS gateway on 127.0.0.1:8081 (IPFS_GATEWAY_PORT),
-  # so worker #1 died at bind with "address already in use" (run 51441345330).
-  http_port=$((8090 + i))
-  work_dir="$(mktemp -d)"
-  worker_pid="$(start_extra_controlplane_worker "$work_dir" "$grpc_port" "$http_port")" \
+  worker_id="$(start_compose_controlplane_worker "$(mktemp -d)")" \
     || fail "extra control-plane worker #$i failed to start"
-  worker_pids+=("$worker_pid")
-  log "extra control-plane worker #$i running as pid $worker_pid (grpc 127.0.0.1:$grpc_port)"
+  log "extra control-plane worker #$i running as container $worker_id"
 done
 
 # --- tenant + workloads ----------------------------------------------------
@@ -112,6 +106,17 @@ user_id="$(sed -n 's/^user_id: //p' <<<"$create_user_output")"
 api_key="$(sed -n 's/^api_key: //p' <<<"$create_user_output" | awk '{print $1}')"
 [[ "$user_id" =~ ^[0-9a-f-]{36}$ ]] || fail "create-user did not return a user_id"
 register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$user_id'; DELETE FROM users WHERE user_id='$user_id';\" >/dev/null 2>&1 || true"
+
+# The Compose provider-agent can be chosen as well as the three above.
+compose_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://provider-agent:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]')"
+[[ "$compose_provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "no registered provider found for the Compose provider-agent"
+places_held() {
+  local id
+  for id in "$compose_provider_id" "${provider_ids[@]}"; do
+    agent_active_workloads "$id" || return 1
+  done
+}
+places_before="$(places_held)" || fail "cannot read the Agents' active workloads before the submissions"
 
 deploy_image="registry.k8s.io/pause:3.9"
 docker pull -q "$deploy_image" >/dev/null
@@ -203,6 +208,29 @@ while IFS= read -r container_id; do
     || fail "container $container_id for a RUNNING workload is not actually running"
 done <<<"$container_ids_output"
 
+# --- a stop gives the place back (issue #152) -----------------------------
+# Neither the database nor Docker shows this: an Agent whose container is
+# removed without a Stop keeps the place for good, and refuses every deployment
+# once its maximum is reached.
+these_workloads="$(printf '%s\n' "${workload_ids[@]}" | sort)"
+these_hold_places() {
+  local held
+  held="$(places_held)" || return 1
+  [[ "$(comm -12 <(sort <<<"$held") <(printf '%s\n' "$these_workloads") | wc -l)" -eq "$1" ]]
+}
+wait_until 60 3 "the $workload_count workloads hold a place on their Agents" these_hold_places "$workload_count" \
+  || fail "the Agents do not report the $workload_count running workloads as active: $(places_held | tr '\n' ' ')"
+log "active workloads on the Agents: $(sed '/^$/d' <<<"$places_before" | wc -l) before, $(places_held | wc -l) with this suite's $workload_count"
+for wid in "${workload_ids[@]}"; do
+  OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$wid" >/dev/null || fail "the stop of workload $wid was refused"
+done
+wait_until 120 3 "the $workload_count workloads give their places back" these_hold_places 0 \
+  || fail "workloads still hold a place on their Agents after their stop: $(places_held | tr '\n' ' ')"
+places_after="$(places_held)" || fail "cannot read the Agents' active workloads after the stops"
+places_left="$(comm -13 <(sort <<<"$places_before") <(sort <<<"$places_after") | sed '/^$/d')"
+[[ -z "$places_left" ]] || fail "the Agents hold places they did not hold before the submissions: $places_left"
+log "active workloads on the Agents after the stops: $(sed '/^$/d' <<<"$places_after" | wc -l)"
+
 # --- Network Validator quorum (issue #139) --------------------------------
 # pallet-network-validator's MinQuorum is 3 (blockchain/runtime/src/
 # lib.rs); the default stack runs exactly one Network Validator, which can
@@ -214,7 +242,7 @@ if [[ -n "$multi_node_active" ]] \
   && "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx networkvalidator-2 \
   && "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx networkvalidator-3; then
   log "full Network Validator committee is up -- checking quorum"
-  dashboard_url="${E2E_DASHBOARD_URL:-http://127.0.0.1:8080}"
+  dashboard_url="${E2E_DASHBOARD_URL:-http://127.0.0.1:$(e2e_port CONTROL_PLANE_HTTP_PORT 8080)}"
 
   health_output="$(curl -fsS "$dashboard_url/api/v1/validator/health")" \
     || fail "validator health endpoint unreachable at $dashboard_url"
