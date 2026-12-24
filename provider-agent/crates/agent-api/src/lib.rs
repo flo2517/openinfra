@@ -35,6 +35,7 @@ pub mod attestation_payload;
 pub mod escrowwatch;
 pub mod functions;
 pub mod functionsweep;
+pub mod leaseclock;
 pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
@@ -3616,6 +3617,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(17_000_003_600),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -5197,6 +5199,7 @@ mod tests {
             state.enable_term_end_marks();
             let mut record = workload_record("workload-7", "7", WorkloadPhase::Running);
             state.reserve_workload(&record, 4).expect("reserve");
+            state.note_term_over("workload-7", 7).expect("note");
             state.mark_term_end(&record).expect("mark");
             let writer = termend::TermEndWriter::new(
                 Arc::clone(&chain) as Arc<dyn ChainVerifier>,

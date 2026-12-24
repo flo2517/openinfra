@@ -3,8 +3,9 @@
 //!
 //! The Agent stops that workload on its own clock, connected or not (ADR-028
 //! §3), so the stop itself does not prove that the chain has reached the end.
-//! The executor leaves a durable mark, and the entry is written here, once a
-//! finalized read shows the term over. A chain that cannot be read leaves the
+//! The executor leaves a durable mark only when the finalized chain had shown
+//! the end before the stop ([`crate::leaseclock`], and the pull watcher for an
+//! Expired lease). The entry is written here, once a finalized read shows it. A chain that cannot be read leaves the
 //! mark for the next pass.
 
 use std::sync::Arc;

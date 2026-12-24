@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"google.golang.org/protobuf/proto"
 
@@ -92,12 +93,26 @@ type Record struct {
 	Payload      []byte
 }
 
+// UnknownDropped is the DroppedRecords value of a gap whose number of lost lines is not known
+// (SG52). It is the same value as the Agent's UNKNOWN_DROPPED (agent-core), checked by the shared
+// vector in the tests on both sides. No counted gap carries it: a count is at most MaxKnownDropped.
+const UnknownDropped uint64 = math.MaxUint64
+
+// MaxKnownDropped is the largest count a gap can carry: one below UnknownDropped.
+const MaxKnownDropped uint64 = math.MaxUint64 - 1
+
 // Gap is a contiguous range of dropped records (ADR-053 §8).
 type Gap struct {
 	FirstSequence  uint64
 	LastSequence   uint64
 	DroppedRecords uint64
 	DroppedBytes   uint64
+}
+
+// Unknown reports whether the gap's number of lost lines is not known (SG52). Such a gap is shown
+// by its time range, never by a number.
+func (g Gap) Unknown() bool {
+	return g.DroppedRecords == UnknownDropped
 }
 
 // Opened is a batch after a successful Open.

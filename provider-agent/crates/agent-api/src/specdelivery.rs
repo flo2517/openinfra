@@ -38,7 +38,8 @@
 //! the Control Plane's worker carries the same 3 s mirror as `blockTime`).
 //! A chain whose real block time differs makes the estimate drift with it;
 //! the direction is stated -- a slower chain than mirrored ESTIMATES the end
-//! too early (the workload is stopped locally at the estimate; the on-chain
+//! too early ([`crate::leaseclock`] estimates it again while the chain can be
+//! read, ADR-028 Amendment 1; without a chain the workload is stopped locally at the estimate; the on-chain
 //! lifecycle -- expiry, terminal hooks, `request_completion` -- remains the
 //! authority, and ADR-044 §6's terminal-stop path converges the container
 //! regardless). The custodial path's own `lease_end` is the same kind of
@@ -1141,7 +1142,7 @@ fn check_limits_within_commitment(
 /// the block-time mirror. Saturating in every direction: a lease whose term
 /// already ran (the watcher's state guard should have caught it) estimates
 /// "now", never a past or wrapped time.
-fn estimates_lease_end(
+pub(crate) fn estimates_lease_end(
     chain_now_ms: u64,
     head_number: u64,
     end_block: u32,
@@ -1475,6 +1476,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -2061,6 +2063,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -2110,6 +2113,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
