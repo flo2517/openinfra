@@ -8,6 +8,8 @@ mod endpoint_publish;
 mod event_emit;
 mod float;
 mod image_layers_source;
+#[allow(dead_code)]
+mod ingress_glue;
 mod lease_records;
 mod mesh;
 mod mtls;
