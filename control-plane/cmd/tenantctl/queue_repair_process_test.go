@@ -67,13 +67,31 @@ func (f *chainFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": res})
 }
 
+// lockedBuffer is a log that the node's output is copied into from two goroutines: the exec copy of
+// stderr and the scanner of stdout. Both write through its lock.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // nodeProcess is one real queuenode process, started from the built binary.
 type nodeProcess struct {
 	dir    string
 	args   []string
 	cmd    *exec.Cmd
-	stdout *bytes.Buffer
-	mu     sync.Mutex
+	stdout *lockedBuffer
 }
 
 // start runs the binary and returns once it reports that it serves.
@@ -85,7 +103,7 @@ func (n *nodeProcess) start(t *testing.T, bin string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.stdout = &bytes.Buffer{}
+	n.stdout = &lockedBuffer{}
 	n.cmd.Stderr = n.stdout
 	if err := n.cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -95,9 +113,7 @@ func (n *nodeProcess) start(t *testing.T, bin string) {
 		sc := bufio.NewScanner(pipe)
 		once := false
 		for sc.Scan() {
-			n.mu.Lock()
-			n.stdout.WriteString(sc.Text() + "\n")
-			n.mu.Unlock()
+			_, _ = n.stdout.Write([]byte(sc.Text() + "\n"))
 			if !once && strings.Contains(sc.Text(), "serving on ") {
 				once = true
 				close(served)
@@ -120,8 +136,6 @@ func (n *nodeProcess) stop() {
 }
 
 func (n *nodeProcess) log() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	return n.stdout.String()
 }
 
