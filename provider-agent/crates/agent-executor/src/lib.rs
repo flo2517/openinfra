@@ -1937,6 +1937,58 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
     }
 }
 
+impl BollardEngine {
+    /// IL44: asks Docker about this container's own mount at `probe`, and the volume behind it.
+    async fn probe_is_docker_volume_now(&self, probe: &std::path::Path, docker_root: &str) -> bool {
+        let Some(probe) = probe.to_str() else {
+            return false;
+        };
+        let id = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|id| id.trim().to_string());
+        let Some(id) = id else {
+            return false;
+        };
+        let Ok(inspect) = self.docker.inspect_container(&id, None).await else {
+            return false;
+        };
+        // IL46: the answer must be this container, not another one that the name happens to match.
+        if !container_id_matches(&id, inspect.id.as_deref().unwrap_or("")) {
+            return false;
+        }
+        let mounts: Vec<ProbeMount> = inspect
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| ProbeMount {
+                destination: m.destination.unwrap_or_default(),
+                is_volume: matches!(m.typ, Some(bollard::service::MountPointTypeEnum::VOLUME)),
+                name: m.name,
+            })
+            .collect();
+        let name = mounts
+            .iter()
+            .find(|m| trim_path(&m.destination) == trim_path(probe))
+            .and_then(|m| m.name.clone());
+        let volume = match name {
+            Some(name) => self
+                .docker
+                .inspect_volume(&name)
+                .await
+                .ok()
+                .map(|v| ProbeVolume {
+                    driver: v.driver,
+                    options: v.options.len(),
+                    mountpoint: v.mountpoint,
+                }),
+            None => None,
+        };
+        probe_is_docker_volume(probe, docker_root, &mounts, volume.as_ref())
+    }
+}
+
 #[async_trait]
 impl ContainerEngine for BollardEngine {
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
@@ -1981,7 +2033,17 @@ impl ContainerEngine for BollardEngine {
                         return None;
                     }
                     (Some(_), None) => {
-                        DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, so the probe folder is not compared with it: make sure it is on Docker's disk"));
+                        // IL44: Docker's root cannot be read here, so Docker is asked instead.
+                        let verified = match docker_says.as_deref().and_then(|p| p.to_str()) {
+                            Some(root) => self.probe_is_docker_volume_now(&probe, root).await,
+                            None => false,
+                        };
+                        // IL46: not confirmed means the disk is unknown, nothing is cached, and the next
+                        // call asks Docker again.
+                        if !verified {
+                            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, and Docker does not confirm the probe folder as a local volume under it: the disk is unknown until it does"));
+                        }
+                        confirmed_probe_root(verified, &probe)?;
                     }
                     (None, _) => {
                         warn!(probe = %probe.display(), "OPENINFRA_AGENT_DOCKER_DISK_PROBE cannot be read");
@@ -2938,6 +3000,75 @@ pub struct DiskSpace {
 }
 
 /// The space of the disk that holds `path`, from statvfs; None when it cannot be read.
+/// IL44: one mount of this Agent's own container, as Docker reports it.
+#[derive(Debug, Clone)]
+pub struct ProbeMount {
+    pub destination: String,
+    pub is_volume: bool,
+    pub name: Option<String>,
+}
+
+/// IL44: one volume, as Docker reports it.
+#[derive(Debug, Clone)]
+pub struct ProbeVolume {
+    pub driver: String,
+    pub options: usize,
+    pub mountpoint: String,
+}
+
+/// IL46: a probe is used as the disk's root only when Docker confirmed it; otherwise the disk is unknown.
+pub fn confirmed_probe_root(verified: bool, probe: &std::path::Path) -> Option<std::path::PathBuf> {
+    verified.then(|| probe.to_path_buf())
+}
+
+/// IL46: the name read for this container is its own id: at least 12 hex digits, the start of the
+/// full id that Docker answered with.
+pub fn container_id_matches(name: &str, full_id: &str) -> bool {
+    name.len() >= 12
+        && name.bytes().all(|b| b.is_ascii_hexdigit())
+        && !full_id.is_empty()
+        && full_id
+            .to_ascii_lowercase()
+            .starts_with(&name.to_ascii_lowercase())
+}
+
+fn trim_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// IL44: Docker's word on the probe. Accepted only when this container mounts a named volume at the
+/// probe path, that volume is a local volume with no driver options, and its mount point is under
+/// the root folder Docker reports. Anything else, or no answer from Docker, is refused.
+pub fn probe_is_docker_volume(
+    probe: &str,
+    docker_root: &str,
+    mounts: &[ProbeMount],
+    volume: Option<&ProbeVolume>,
+) -> bool {
+    let probe = trim_path(probe);
+    let root = trim_path(docker_root);
+    if root == "/" {
+        return false;
+    }
+    let Some(mount) = mounts.iter().find(|m| trim_path(&m.destination) == probe) else {
+        return false;
+    };
+    if !mount.is_volume || mount.name.is_none() {
+        return false;
+    }
+    let Some(volume) = volume else {
+        return false;
+    };
+    volume.driver == "local"
+        && volume.options == 0
+        && volume.mountpoint.starts_with(&format!("{root}/"))
+}
+
 /// IL43: the device a path sits on, or None when it cannot be read.
 fn device_of(path: &std::path::Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -17993,6 +18124,210 @@ mod disk_floor_setting_tests {
         assert_eq!(
             disk_floor_for(Some(1024), 40 * 1024 * 1024 * 1024),
             DISK_FLOOR_HARD_MIN
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    const ROOT: &str = "/var/lib/docker";
+    const PROBE: &str = "/var/lib/openinfra-docker-probe";
+
+    fn volume_mount(destination: &str) -> ProbeMount {
+        ProbeMount {
+            destination: destination.to_string(),
+            is_volume: true,
+            name: Some("openinfra-docker-probe".to_string()),
+        }
+    }
+
+    fn local_volume() -> ProbeVolume {
+        ProbeVolume {
+            driver: "local".to_string(),
+            options: 0,
+            mountpoint: format!("{ROOT}/volumes/openinfra-docker-probe/_data"),
+        }
+    }
+
+    #[test]
+    fn the_probe_is_accepted_when_docker_says_it_is_a_local_volume_under_its_root() {
+        assert!(probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_probe_path_is_the_same_path() {
+        assert!(probe_is_docker_volume(
+            &format!("{PROBE}/"),
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_bind_mount_at_the_probe_path_is_refused() {
+        let bind = ProbeMount {
+            destination: PROBE.into(),
+            is_volume: false,
+            name: None,
+        };
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[bind],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_volume_with_driver_options_is_refused() {
+        let mut volume = local_volume();
+        volume.options = 1;
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn a_volume_of_another_driver_is_refused() {
+        let mut volume = local_volume();
+        volume.driver = "nfs".into();
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn a_volume_whose_mount_point_is_outside_docker_root_is_refused() {
+        let mut volume = local_volume();
+        volume.mountpoint = "/srv/elsewhere/_data".into();
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn a_root_that_is_a_prefix_of_another_folder_is_not_a_match() {
+        let mut volume = local_volume();
+        volume.mountpoint = "/var/lib/docker-other/_data".into();
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&volume)
+        ));
+    }
+
+    #[test]
+    fn another_path_in_this_container_is_refused() {
+        assert!(!probe_is_docker_volume(
+            "/var/lib/some-other-path",
+            ROOT,
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+
+    #[test]
+    fn a_silent_docker_is_refused() {
+        assert!(!probe_is_docker_volume(PROBE, ROOT, &[], None));
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            ROOT,
+            &[volume_mount(PROBE)],
+            None
+        ));
+    }
+
+    #[test]
+    fn an_empty_or_root_docker_root_is_refused() {
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            "/",
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+        assert!(!probe_is_docker_volume(
+            PROBE,
+            "",
+            &[volume_mount(PROBE)],
+            Some(&local_volume())
+        ));
+    }
+}
+
+#[cfg(test)]
+mod container_id_tests {
+    use super::container_id_matches;
+
+    const FULL: &str = "9f2c1a7b3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4";
+
+    #[test]
+    fn the_short_id_of_this_container_matches() {
+        assert!(container_id_matches("9f2c1a7b3d4e", FULL));
+    }
+
+    #[test]
+    fn the_full_id_matches() {
+        assert!(container_id_matches(FULL, FULL));
+    }
+
+    #[test]
+    fn another_containers_id_with_a_shared_prefix_is_not_this_container() {
+        assert!(!container_id_matches("9f2c1a7b3d4f", FULL));
+    }
+
+    #[test]
+    fn a_name_shorter_than_twelve_digits_is_refused() {
+        assert!(!container_id_matches("9f2c1a7b3d4", FULL));
+    }
+
+    #[test]
+    fn a_name_that_is_not_hex_is_refused() {
+        assert!(!container_id_matches("provider-agent", FULL));
+        assert!(!container_id_matches("9f2c1a7b3d4z", FULL));
+    }
+
+    #[test]
+    fn an_empty_answer_from_docker_is_refused() {
+        assert!(!container_id_matches("9f2c1a7b3d4e", ""));
+    }
+}
+
+#[cfg(test)]
+mod confirmed_probe_tests {
+    use super::confirmed_probe_root;
+    use std::path::Path;
+
+    #[test]
+    fn a_confirmed_probe_is_the_disk_root() {
+        assert_eq!(
+            confirmed_probe_root(true, Path::new("/var/lib/openinfra-docker-probe")),
+            Some(Path::new("/var/lib/openinfra-docker-probe").to_path_buf())
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_probe_leaves_the_disk_unknown() {
+        assert_eq!(
+            confirmed_probe_root(false, Path::new("/var/lib/openinfra-docker-probe")),
+            None
         );
     }
 }
