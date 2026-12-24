@@ -74,6 +74,7 @@ pub mod pull;
 pub mod register;
 pub mod relay_opening;
 pub mod relay_wire;
+pub mod return_channel;
 pub mod rotation;
 pub mod secret_opener;
 pub mod secret_round;
