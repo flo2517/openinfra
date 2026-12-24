@@ -1550,6 +1550,11 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
     Ok(())
 }
 
+/// The sysctls of a customer container. A customer container never routes packets.
+fn forwarding_sysctls() -> HashMap<String, String> {
+    HashMap::from([("net.ipv4.ip_forward".to_string(), "0".to_string())])
+}
+
 impl BollardEngine {
     async fn probe_network(&self, network: &str) -> Result<(), ExecutorError> {
         let host_config = HostConfig {
@@ -2250,6 +2255,8 @@ impl ContainerEngine for BollardEngine {
             }
         }
         let host_config = HostConfig {
+            // A customer container never routes packets.
+            sysctls: Some(forwarding_sysctls()),
             log_config: Some(bollard::models::HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
                 config: Some(HashMap::from([
@@ -7692,6 +7699,16 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_customer_container_has_forwarding_off() {
+        let sysctls = super::forwarding_sysctls();
+        assert_eq!(
+            sysctls.get("net.ipv4.ip_forward").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(sysctls.len(), 1);
+    }
+
     use super::*;
     use agent_api::proto::ResourceLimits;
     use std::fs;
