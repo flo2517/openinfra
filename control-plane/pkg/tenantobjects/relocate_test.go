@@ -40,7 +40,6 @@ func (f *fixture) following(t *testing.T, locator Locator, private bool) *Store 
 	t.Helper()
 	other := *f.store
 	other.locator = locator
-	other.unanswered = f.store.unanswered
 	dialer := &dialer{certificate: f.store.dialer.certificate, keys: f.keys, allowPrivate: private}
 	other.dialer = dialer
 	return &other
@@ -119,6 +118,50 @@ func TestANewAddressIsNotTakenFromANodeWithoutTheCopy(t *testing.T) {
 	found.sign(moved, f.nodes[1].address.HostPort, 200)
 	if result, _ = store.Repair(ctx, "a", nil); len(result.Moved) != 0 {
 		t.Fatalf("another node's address: %+v", result)
+	}
+}
+
+func TestAHolderThatNamesAnothersAddressDoesNotHideIt(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	f.put(t, f.store, "a", "hello", false)
+	held := holderNodes(t, f, "a")
+	silentOne, moved := held[0], held[1]
+	silentOne.serve(t)
+	moved.serve(t)
+	// The first holder, in the order a repair looks, signs the address the
+	// second one moved to.
+	found := records{}
+	found.sign(silentOne, moved.address.HostPort, 100)
+	found.sign(moved, moved.address.HostPort, 100)
+	result, _ := f.following(t, found, true).Repair(ctx, "a", nil)
+	if len(result.Moved) != 1 || result.Moved[0].To != moved.address.String() {
+		t.Fatalf("the node that did move: %+v", result)
+	}
+}
+
+func TestAnAddressIsNotTriedForEveryAccountThatNamesItInOnePass(t *testing.T) {
+	l := newLooks()
+	now := time.Unix(1000, 0)
+	at := func(n byte) look { return look{account: [32]byte{n}, target: "192.0.2.1:1"} }
+	for n := byte(0); n < silentPerPass; n++ {
+		if err := l.refuse(at(n), now); err != nil {
+			t.Fatalf("account %d: %v", n, err)
+		}
+		l.failed(at(n), now)
+	}
+	if l.refuse(at(silentPerPass), now) == nil {
+		t.Fatal("one address was tried past the bound")
+	}
+	l.newPass()
+	if err := l.refuse(at(silentPerPass), now); err != nil {
+		t.Fatalf("the next pass: %v", err)
+	}
+	if l.refuse(at(0), now.Add(unansweredFor-time.Second)) == nil {
+		t.Fatal("an account was tried again within the day")
+	}
+	if err := l.refuse(at(0), now.Add(unansweredFor)); err != nil {
+		t.Fatalf("after a day: %v", err)
 	}
 }
 
