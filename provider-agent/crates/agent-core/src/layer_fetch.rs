@@ -498,6 +498,26 @@ pub enum LeaseRoomRefusal {
 /// its compressed copy, which Docker keeps while it unpacks. The room is the free space less the
 /// floor and less what is held there (downloads and other pulls). Final when `need` is more than
 /// the disk keeps above its floor with nothing held (IL38).
+/// IL40 fallback: a room refusal that is only for now says why, when ordinary pulls hold part of the room. Those
+/// pulls hold their largest size until they end, so this pull is tried again then; it is never given up for it.
+pub fn later_room_reason(reason: String, ordinary_held: u64) -> String {
+    if ordinary_held == 0 {
+        return reason;
+    }
+    format!(
+        "{reason}; {ordinary_held} of those bytes are ordinary image pulls, which hold their largest size until they end: this image is tried again when they end"
+    )
+}
+
+/// IL43: the bytes that must be freed so that `need` fits above the floor after `held`. Below the floor
+/// the missing part counts too: `floor + held + need - free`, not `need` alone.
+pub fn room_shortfall(free: u64, floor: u64, held: u64, need: u64) -> u64 {
+    floor
+        .saturating_add(held)
+        .saturating_add(need)
+        .saturating_sub(free)
+}
+
 pub fn docker_room(
     free: u64,
     total: u64,
@@ -955,10 +975,7 @@ fn fetch_image_blobs_into(
         downloading,
         needed,
     ) {
-        let shortfall = needed.saturating_sub(
-            free.saturating_sub(limits.disk_floor_bytes)
-                .saturating_sub(downloading),
-        );
+        let shortfall = room_shortfall(free, limits.disk_floor_bytes, downloading, needed);
         let plan = docker_eviction_plan(&guard, owner, dest_dir, shortfall);
         if !plan.is_empty() {
             let given = guard.take_kept(&plan);
@@ -1096,12 +1113,14 @@ fn take_docker_room(
     let reason = match docker_room(dfree, dtotal, floor, held, need) {
         Ok(()) => return Ok(()),
         Err(LeaseRoomRefusal::Final(reason)) => return Err(LeaseImageError::DiskLimit(reason)),
-        Err(LeaseRoomRefusal::Later(reason)) => reason,
+        Err(LeaseRoomRefusal::Later(reason)) => {
+            later_room_reason(reason, guard.ordinary_docker_held())
+        }
     };
     if !same_device(dest_dir, &docker_dir) {
         return Err(LeaseImageError::DiskFull(reason));
     }
-    let shortfall = need.saturating_sub(dfree.saturating_sub(floor).saturating_sub(held));
+    let shortfall = room_shortfall(dfree, floor, held, need);
     let plan = docker_eviction_plan(guard, owner, dest_dir, shortfall);
     if plan.is_empty() {
         return Err(LeaseImageError::DiskFull(reason));
@@ -5108,6 +5127,25 @@ mod unpacked_room_tests {
             matches!(result, Err(FunctionFetch::Refused(_))),
             "a layer that can never fit is final, got {result:?}"
         );
+    }
+
+    #[test]
+    fn a_room_refusal_says_why_when_ordinary_pulls_hold_the_room() {
+        assert_eq!(later_room_reason("short".to_string(), 0), "short");
+        let text = later_room_reason("short".to_string(), 10);
+        assert!(
+            text.contains("ordinary image pulls") && text.contains("tried again when they end"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_shortfall_counts_the_part_below_the_floor() {
+        // IL43: free below the floor, the missing part is part of what must be freed.
+        assert_eq!(room_shortfall(100, 1_000, 0, 50), 950);
+        // Above the floor, the same formula as before.
+        assert_eq!(room_shortfall(1_010, 1_000, 3, 5), 0);
+        assert_eq!(room_shortfall(1_010, 1_000, 3, 20), 13);
     }
 
     #[test]
