@@ -555,6 +555,37 @@ impl PullProgress {
     }
 }
 
+/// CP16: the Agent's stall and time-limit texts name the workload and say the place is given up, so the Control
+/// Plane counts them as given up. The engine's own texts name the image; this one names the deployment.
+fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
+    if let ExecutorError::Engine(text) = &error {
+        if let Some(named) = stall_named(workload_id, text) {
+            return ExecutorError::Engine(named);
+        }
+    }
+    error
+}
+
+fn stall_named(workload_id: &str, text: &str) -> Option<String> {
+    if let Some(rest) = text.strip_prefix("no progress for ") {
+        let silence = rest.split(' ').next()?;
+        return Some(stalled_pull_message(workload_id, silence));
+    }
+    let rest = text.strip_prefix("timed out after ")?;
+    let limit = rest.split(' ').next()?;
+    Some(timed_out_pull_message(workload_id, limit))
+}
+
+fn stalled_pull_message(workload_id: &str, silence: &str) -> String {
+    format!("the image pull of workload {workload_id} made no progress for {silence}; the place is given up")
+}
+
+fn timed_out_pull_message(workload_id: &str, limit: &str) -> String {
+    format!(
+        "the image pull of workload {workload_id} timed out after {limit}; the place is given up"
+    )
+}
+
 /// CP14: the size bound of an image pull. Refused for good once the layers announce more than `limit`, or
 /// the pull has moved more than `limit` bytes: the same image is never smaller.
 fn pull_size_error(image: &str, progress: &PullProgress, limit: u64) -> Option<ExecutorError> {
@@ -5883,7 +5914,7 @@ impl DockerExecutor {
         let outcome = loop {
             let ticked = tokio::select! {
                 result = &mut pull => {
-                    break result;
+                    break result.map_err(|error| named_give_up(workload_id, error));
                 }
                 _ = cancelled.wait_for(|state| *state != PullCancel::Running) => {
                     break Err(ExecutorError::Engine(format!(
@@ -8473,6 +8504,8 @@ mod tests {
                 slow_pull_message("{workload}", 0.0),
                 abandoned_pull_message("{workload}"),
                 lease_start_limit_message("{workload}"),
+                stalled_pull_message("{workload}", "30s"),
+                timed_out_pull_message("{workload}", "180s"),
             ]
         );
         assert_eq!(
@@ -8491,6 +8524,35 @@ mod tests {
             texts("busy").iter().all(|text| !text.contains(marker)),
             "a busy answer is not a give-up"
         );
+    }
+
+    /// CP16: an engine stall or time limit comes out named for the deployment and as given up; any other text
+    /// is left as it is.
+    #[test]
+    fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
+        let stall = ExecutorError::Engine(
+            "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)"
+                .to_string(),
+        );
+        match named_give_up("w1", stall) {
+            ExecutorError::Engine(text) => {
+                assert_eq!(text, stalled_pull_message("w1", "30s"));
+                assert!(text.contains("given up"), "{text}");
+            }
+            other => panic!("a stall stays an engine error: {other:?}"),
+        }
+        let limit = ExecutorError::Engine(
+            "timed out after 180s pulling image registry.example/app:1".to_string(),
+        );
+        match named_give_up("w1", limit) {
+            ExecutorError::Engine(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
+            other => panic!("a time limit stays an engine error: {other:?}"),
+        }
+        let other = ExecutorError::Engine("pulling image x: connection reset".to_string());
+        match named_give_up("w1", other) {
+            ExecutorError::Engine(text) => assert_eq!(text, "pulling image x: connection reset"),
+            other => panic!("unchanged: {other:?}"),
+        }
     }
 
     /// CP14: the layers of a pull that announce more than the limit are refused for good, before the disk
