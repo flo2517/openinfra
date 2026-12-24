@@ -96,7 +96,7 @@ Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a
 
 Issues #53 (P2P mesh), #54 (gateway nodes), #55 (decentralized DNS) — all gated by ADR-020.
 
-**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb`, with kernel WireGuard. All 12 rows passed:
+**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb`, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
 
 1. A workload in no network has no mesh interface.
 2. K8: two workloads of one tenant network, on two providers, reach each other by content in both directions, never in clear, with no Control Plane.
