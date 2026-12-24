@@ -355,6 +355,12 @@ pub async fn withdraw(
     let Ok(mut record) = path.state.workload(&id) else {
         return Ok(false);
     };
+    // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
+    // A container that surely never started is not a run; when in doubt, the data is kept.
+    let ran = match record.container_id.clone() {
+        Some(container) => !engine.never_started(&container).await.unwrap_or(false),
+        None => false,
+    };
     if let Some(container) = record.container_id.clone() {
         engine.stop(&container).await.map_err(|error| {
             PgError::Refused(format!("the database could not be stopped: {error}"))
@@ -367,7 +373,7 @@ pub async fn withdraw(
         .into_iter()
         .find(|(entry_id, _)| entry_id == &id)
         .map(|(_, entry)| entry.volume_name);
-    if let Some(volume) = volume {
+    if let Some(volume) = volume.filter(|_| !ran) {
         engine
             .remove_volume_securely(&volume)
             .await
@@ -376,6 +382,15 @@ pub async fn withdraw(
             })?;
         path.state
             .end_volume_retention(&id)
+            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+    }
+    // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
+    if ran {
+        path.state
+            .retain_volume_until(
+                &id,
+                path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            )
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     }
     // BR17: the CA key goes with the database, at its withdraw.

@@ -52,6 +52,11 @@ fn fake_server_uid() -> u32 {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    /// A container this fake never started (no start call) surely never ran.
+    async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
+        Ok(!self.calls.lock().unwrap().contains(&"start".to_string()))
+    }
+
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
     async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         Ok((user == "postgres").then_some(fake_server_uid()))
