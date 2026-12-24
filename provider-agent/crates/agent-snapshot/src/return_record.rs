@@ -88,6 +88,8 @@ pub enum ReturnError {
     EntryLength,
     #[error("the bucket is not one of the listed sizes")]
     BucketSize,
+    #[error("a blob record must name the size its sealed manifest has")]
+    BlobSize,
     #[error("the record does not name the identity the caller expects")]
     Expected,
     #[error("the manifest could not be sealed")]
@@ -402,6 +404,11 @@ fn decode_record(bytes: &[u8]) -> Result<(Record, &[u8]), ReturnError> {
         _ => return Err(ReturnError::Storage),
     };
     let provider_key_id = read32(159);
+    if let Storage::Blob { blob_size, .. } = storage {
+        if blob_size != (NONCE_LEN + bucket as usize + TAG_LEN) as u64 {
+            return Err(ReturnError::BlobSize);
+        }
+    }
     Ok((
         Record {
             fields: Fields {
@@ -700,6 +707,20 @@ mod tests {
         );
     }
 
+    /// MN16 (blob size): a blob record must name the size its sealed manifest has.
+    #[test]
+    fn a_blob_record_must_name_the_size_of_its_sealed_manifest() {
+        let (sealed, bucket) = seal_manifest(&DEK, &identity(), b"m").unwrap();
+        let hash: [u8; 32] = Sha256::digest(&sealed).into();
+        let wrong = Storage::Blob {
+            blob_id: [0x77; 32],
+            blob_size: sealed.len() as u64 + 1,
+        };
+        let rec = sign(identity(), hash, bucket, wrong, &key()).unwrap();
+        let entry = encode_entry(&rec, None).unwrap();
+        assert_eq!(decode_entry(&entry).map(|_| ()), Err(ReturnError::BlobSize));
+    }
+
     #[test]
     fn a_blob_record_carries_its_blob_id_and_size() {
         let (sealed, bucket) = seal_manifest(&DEK, &identity(), b"m").unwrap();
@@ -714,5 +735,114 @@ mod tests {
         assert_eq!(no_sealed, None);
         assert_eq!(back.fields.storage, storage);
         verify(&back, &key().public_key()).unwrap();
+    }
+}
+
+/// The shared vector the Go client checks (sdk/vectors/snapshot-return-record.json): one inline
+/// entry built here, with the keys and the plaintext it opens to.
+#[cfg(test)]
+mod shared_vector {
+    use super::*;
+    use agent_core::composite::ParamSet;
+
+    const VECTOR_PATH: &str = "../../../sdk/vectors/snapshot-return-record.json";
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// The string value of a field in the vector's plain JSON text.
+    fn field<'a>(text: &'a str, name: &str) -> &'a str {
+        let key = format!("\"{name}\": ");
+        let at = text.find(&key).expect("field") + key.len();
+        let rest = &text[at..];
+        if let Some(stripped) = rest.strip_prefix('"') {
+            &stripped[..stripped.find('"').expect("end")]
+        } else {
+            let end = rest.find([',', '\n', '}']).expect("end");
+            rest[..end].trim()
+        }
+    }
+
+    fn vector_key() -> CompositeKeyPair {
+        CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x44; 64]).unwrap()
+    }
+
+    /// Writes the vector. Run once, when the record format changes:
+    /// `OPENINFRA_REGENERATE_RETURN_VECTOR=1 cargo test -p agent-snapshot --lib -- --ignored regenerate_the_shared_vector`.
+    #[test]
+    #[ignore]
+    fn regenerate_the_shared_vector() {
+        if std::env::var("OPENINFRA_REGENERATE_RETURN_VECTOR").is_err() {
+            return;
+        }
+        let genesis = [0x41u8; 32];
+        let snapshot = [0x51u8; 32];
+        let dek = [0x11u8; 32];
+        let identity = Identity {
+            chain_genesis: genesis,
+            lease_id: 7,
+            snapshot_id: snapshot,
+            order_sequence: 3,
+        };
+        let manifest = b"the unsigned manifest, for the shared vector".to_vec();
+        let key = vector_key();
+        let (sealed, bucket) = seal_manifest(&dek, &identity, &manifest).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&sealed).into();
+        let record = sign(identity, hash, bucket, Storage::Inline, &key).unwrap();
+        let entry = encode_entry(&record, Some(&sealed)).unwrap();
+        let public = key.public_key();
+        let text = format!(
+            "{{\n  \"description\": \"ADR-057 Amendment 8 return record: one inline entry, built by the Agent's record code. The Go mailbox checks the Ed25519 half under provider_account_hex; the tenant checks both halves under provider_public_key_hex and opens the manifest with dek_hex. Regenerate only when the format changes.\",\n  \"chain_genesis_hex\": \"{}\",\n  \"lease_id\": 7,\n  \"snapshot_id_hex\": \"{}\",\n  \"order_sequence\": 3,\n  \"dek_hex\": \"{}\",\n  \"provider_account_hex\": \"{}\",\n  \"provider_public_key_hex\": \"{}\",\n  \"manifest_hex\": \"{}\",\n  \"entry_hex\": \"{}\"\n}}\n",
+            hex(&genesis),
+            hex(&snapshot),
+            hex(&dek),
+            hex(&public[..32]),
+            hex(&public),
+            hex(&manifest),
+            hex(&entry),
+        );
+        let path = format!("{}/{VECTOR_PATH}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(&path, text).expect("write the vector");
+    }
+
+    /// The committed vector opens and verifies with the Rust record code, so the Go client and
+    /// this code read the same bytes.
+    #[test]
+    fn the_shared_vector_verifies_and_opens() {
+        let text = std::fs::read_to_string(format!("{}/{VECTOR_PATH}", env!("CARGO_MANIFEST_DIR")))
+            .expect("read the shared vector");
+        let text = text.as_str();
+        let genesis: [u8; 32] = unhex(field(text, "chain_genesis_hex")).try_into().unwrap();
+        let snapshot: [u8; 32] = unhex(field(text, "snapshot_id_hex")).try_into().unwrap();
+        let dek: [u8; 32] = unhex(field(text, "dek_hex")).try_into().unwrap();
+        let public = unhex(field(text, "provider_public_key_hex"));
+        let manifest = unhex(field(text, "manifest_hex"));
+        let entry = unhex(field(text, "entry_hex"));
+        let identity = Identity {
+            chain_genesis: genesis,
+            lease_id: field(text, "lease_id").parse().unwrap(),
+            snapshot_id: snapshot,
+            order_sequence: field(text, "order_sequence").parse().unwrap(),
+        };
+        let (record, sealed) = decode_entry(&entry).unwrap();
+        let sealed = sealed.expect("the vector is inline");
+        assert_eq!(record.fields.identity, identity);
+        assert_eq!(
+            hex(&public[..32]),
+            field(text, "provider_account_hex"),
+            "the account is the Ed25519 half of the composite key"
+        );
+        assert_eq!(
+            open_verified(&record, &public, &identity, &dek, &sealed).unwrap(),
+            manifest
+        );
     }
 }

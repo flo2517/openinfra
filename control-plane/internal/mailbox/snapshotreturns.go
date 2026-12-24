@@ -130,6 +130,9 @@ func decodeSnapshotReturn(body []byte) (snapshotReturn, error) {
 		if len(rest) != 0 {
 			return snapshotReturn{}, ErrReturnMalformed
 		}
+		if r.blobSize != uint64(snapshotReturnNonceLen+int(r.bucket)+snapshotReturnTagLen) {
+			return snapshotReturn{}, ErrReturnMalformed
+		}
 	default:
 		return snapshotReturn{}, ErrReturnMalformed
 	}
