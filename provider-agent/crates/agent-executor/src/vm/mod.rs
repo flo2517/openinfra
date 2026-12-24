@@ -24,6 +24,7 @@
 pub mod cloud_hypervisor;
 pub mod disk;
 pub mod image;
+pub mod seed;
 pub mod tap;
 
 use crate::ExecutorError;
