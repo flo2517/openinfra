@@ -22,6 +22,7 @@
 //! the next PR's job is threading a real wire request through to it.
 
 pub mod cloud_hypervisor;
+pub mod disk;
 pub mod image;
 pub mod tap;
 
@@ -150,6 +151,16 @@ impl VmExecutor {
                 seccomp: true,
             },
         ));
+        if settings.vm_disk_limit_bytes == 0
+            || settings.vm_disk_limit_bytes > disk::MAX_VM_DISK_BYTES
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "VM disk limit {} bytes is outside 1..={} bytes",
+                settings.vm_disk_limit_bytes,
+                disk::MAX_VM_DISK_BYTES
+            )));
+        }
+        cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary).await?;
         let executor = Self::with_parts(
             engine,
             state,
@@ -318,6 +329,36 @@ impl VmExecutor {
     /// any validation, image fetch, or capacity reservation runs -- never
     /// a silent no-op, and never something a malformed request could
     /// short-circuit past.
+    /// VH4: refuses a fresh VM when the disks already reserved for the Agent's VMs, each
+    /// at the operator's limit, do not fit the free space. The reservation counts every VM
+    /// that holds capacity, including the one being deployed (it is already recorded as
+    /// starting), so several VMs cannot together fill the disk.
+    fn check_disk_reservation(&self) -> Result<(), ExecutorError> {
+        let dir = self.settings.vm_sockets_dir.as_path();
+        std::fs::create_dir_all(dir)
+            .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
+        let active = self
+            .state
+            .workloads()?
+            .iter()
+            .filter(|record| {
+                record.runtime == WorkloadRuntime::Vm && record.phase.consumes_capacity()
+            })
+            .count() as u64;
+        let limit = self.settings.vm_disk_limit_bytes;
+        let needed = active.saturating_mul(limit);
+        let free = image::free_bytes(dir)
+            .map_err(|error| ExecutorError::Engine(format!("checking free disk: {error}")))?;
+        if free < needed {
+            return Err(ExecutorError::Engine(format!(
+                "VM disk reservation refused: {active} VM(s) at {limit} bytes each need {needed} bytes, \
+                 {free} bytes free in {}",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn check_vm_workloads_enabled(&self) -> Result<(), ExecutorError> {
         if self.settings.max_vm_workloads == 0 {
             return Err(ExecutorError::VmDisabled);
@@ -371,6 +412,16 @@ impl VmExecutor {
             }
         }
 
+        // VH4: the disk every VM may grow to is reserved against the free
+        // space before any image is downloaded. Checked for a fresh VM only.
+        if record.vm_handle.is_none() {
+            if let Err(error) = self.check_disk_reservation() {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(&record)?;
+                return Err(error);
+            }
+        }
+
         // ADR-033 §4: fetched and digest-verified before any engine call
         // -- never after, mirroring the Docker-side image-pull-before-
         // create ordering, but here the verification is the boot-safety
@@ -394,6 +445,24 @@ impl VmExecutor {
                 return Err(error);
             }
         };
+
+        // VH4: the image's declared virtual size must fit the operator's limit, and
+        // that limit is what was reserved above.
+        if record.vm_handle.is_none() {
+            let limit = self.settings.vm_disk_limit_bytes;
+            let refusal = match disk::qcow2_virtual_size(&image_path) {
+                Ok(size) if size <= limit => None,
+                Ok(size) => Some(format!(
+                    "VM image virtual size is {size} bytes, above the disk limit of {limit} bytes"
+                )),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(message) = refusal {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(&record)?;
+                return Err(ExecutorError::InvalidRequest(message));
+            }
+        }
 
         let handle = match record.vm_handle.clone() {
             Some(handle) => handle,
@@ -1154,8 +1223,13 @@ mod tests {
         hex::encode(<[u8; 32]>::from(hasher.finalize()))
     }
 
+    /// A qcow2 v3 header declaring a 1 MiB virtual size, then filler bytes.
     fn image_fixture() -> (Vec<u8>, String) {
-        let bytes = b"fake qcow2 bytes".to_vec();
+        let mut bytes = vec![0u8; 80];
+        bytes[0..4].copy_from_slice(b"QFI\xfb");
+        bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+        bytes[24..32].copy_from_slice(&(1u64 << 20).to_be_bytes());
+        bytes.extend_from_slice(b"fake qcow2 bytes");
         let digest = sha256_hex(&bytes);
         (bytes, digest)
     }
@@ -1183,6 +1257,8 @@ mod tests {
         let settings = ExecutorSettings {
             max_vm_workloads,
             vm_image_cache_dir: cache_dir,
+            // Above the fixture's 1 MiB virtual size, and small enough to fit this host's free disk.
+            vm_disk_limit_bytes: 1 << 30,
             ..Default::default()
         };
         VmExecutor::with_engine(
@@ -1239,6 +1315,55 @@ mod tests {
             engine.created.lock().expect("created lock").is_empty(),
             "a digest mismatch must reject before any VM is ever created/booted"
         );
+    }
+
+    /// VH4: a fresh VM is refused, before any download, when its reservation does not fit.
+    #[tokio::test]
+    async fn a_deploy_is_refused_when_its_disk_reservation_does_not_fit() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        vm_executor.settings.vm_disk_limit_bytes = 1 << 62;
+        let workload_id = Uuid::new_v4();
+
+        let error = vm_executor
+            .deploy(request(workload_id, Uuid::new_v4(), &digest))
+            .await
+            .expect_err("the reservation cannot fit");
+        let ExecutorError::Engine(message) = error else {
+            panic!("expected an engine refusal, got {error:?}");
+        };
+        assert!(message.contains("reservation refused"), "{message}");
+        assert!(message.contains("1 VM(s)"), "{message}");
+        assert!(engine.created.lock().expect("created lock").is_empty());
+        let record = vm_executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
+    /// VH4: an image whose declared virtual size is above the limit is refused before a VM exists.
+    #[tokio::test]
+    async fn an_image_above_the_disk_limit_is_refused_before_any_vm_is_created() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        vm_executor.settings.vm_disk_limit_bytes = 1 << 19;
+
+        let error = vm_executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
+            .await
+            .expect_err("the virtual size is above the limit");
+        let ExecutorError::InvalidRequest(message) = error else {
+            panic!("expected an invalid request, got {error:?}");
+        };
+        assert!(message.contains("above the disk limit"), "{message}");
+        assert!(engine.created.lock().expect("created lock").is_empty());
     }
 
     #[tokio::test]
