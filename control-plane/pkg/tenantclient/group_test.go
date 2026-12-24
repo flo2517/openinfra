@@ -498,3 +498,118 @@ func TestSubmitGroupNamesThePalletErrorWhenTheChainRefusesIt(t *testing.T) {
 		t.Fatalf("a named refusal must not be reported as a wait: %v", err)
 	}
 }
+
+// A placed group is resumed, not signed again: the second run with the same
+// request submits nothing, reports the group as placed, and delivers again.
+func TestSubmitGroupResumesAPlacedGroupWithoutSigningAgain(t *testing.T) {
+	ctx := context.Background()
+	chain := newFakeChain()
+	server := httptest.NewServer(chain.handler())
+	defer server.Close()
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = 0x46
+	}
+	client, err := NewClient(server.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodPublic, _, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers := [][32]byte{{0xa1}, {0xa2}}
+
+	var mu sync.Mutex
+	var hits int
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mailbox.Close()
+
+	salts := [][]byte{make([]byte, SaltLen), make([]byte, SaltLen)}
+	salts[1][0] = 2
+	specs := []SpecInputs{
+		groupSpec("e2e00000-0000-4000-8000-0000000000c1"),
+		groupSpec("e2e00000-0000-4000-8000-0000000000c2"),
+	}
+	var specHashes [][32]byte
+	for i := range specs {
+		specBytes, err := BuildSpecBytes(specs[i], salts[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		specHashes = append(specHashes, mustSpecHash(t, specBytes))
+	}
+	commitment := GroupCommitment(specHashes)
+	account := client.Account()
+	leaseIDs := []uint64{4294967601, 4294967602}
+
+	chain.mu.Lock()
+	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
+	for i := range specs {
+		chain.storage[blockchainbridge.EncryptionKeysStorageKey(providers[i])] = goodPublic.Bytes()
+		lease := make([]byte, 105)
+		copy(lease[:32], providers[i][:])
+		copy(lease[32:64], account[:])
+		copy(lease[64:96], specHashes[i][:])
+		binary.LittleEndian.PutUint32(lease[96:100], 100)
+		binary.LittleEndian.PutUint32(lease[100:104], 5100)
+		chain.storage[blockchainbridge.LeaseStorageKey(leaseIDs[i])] = lease
+	}
+	chain.onSubmit = func(f *fakeChain) {
+		call := callOfSubmitted(f.submitted[len(f.submitted)-1])
+		requestHash := blockchainbridge.ReplicaGroupRequestHash(call)
+		record := append([]byte{}, requestHash[:]...)
+		record = append(record, 0x08)
+		for _, h := range specHashes {
+			record = append(record, h[:]...)
+		}
+		record = append(record, 0x08)
+		for _, id := range leaseIDs {
+			var lid [8]byte
+			binary.LittleEndian.PutUint64(lid[:], id)
+			record = append(record, lid[:]...)
+		}
+		f.storage[blockchainbridge.ScheduledGroupStorageKey(account, commitment)] = record
+	}
+	chain.mu.Unlock()
+
+	opts := GroupSubmitOptions{
+		Replicas:     specs,
+		Salts:        salts,
+		Params:       groupParams(mailbox.URL),
+		WaitTimeout:  5 * time.Second,
+		PollInterval: 10 * time.Millisecond,
+	}
+	if placed, err := client.GroupPlaced(ctx, opts); err != nil || placed {
+		t.Fatalf("before the first run nothing is placed: placed=%v err=%v", placed, err)
+	}
+	if _, err := SubmitGroup(ctx, client, opts); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	if placed, err := client.GroupPlaced(ctx, opts); err != nil || !placed {
+		t.Fatalf("after the first run the group is placed: placed=%v err=%v", placed, err)
+	}
+	result, err := SubmitGroup(ctx, client, opts)
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if !result.DeliveryComplete() {
+		t.Fatalf("the resumed run must deliver every replica: %+v", result.Replicas)
+	}
+	chain.mu.Lock()
+	submitted := len(chain.submitted)
+	chain.mu.Unlock()
+	if submitted != 1 {
+		t.Fatalf("a placed group must not be signed again: %d submissions", submitted)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 4 {
+		t.Fatalf("both runs deliver both replicas: want 4 envelopes, got %d", hits)
+	}
+}
