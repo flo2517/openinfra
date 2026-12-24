@@ -270,6 +270,7 @@ mod tests {
         std::fs::remove_file(directory.path().join("vm-a.slot")).expect("remove");
         assert_eq!(lowest_free_slot(directory.path(), 4).expect("free"), 0);
         // Every slot in use is refused, never reused.
+        std::fs::write(directory.path().join("vm-a.slot"), "0").expect("slot 0");
         std::fs::write(directory.path().join("vm-c.slot"), "2").expect("slot 2");
         std::fs::write(directory.path().join("vm-d.slot"), "3").expect("slot 3");
         assert!(lowest_free_slot(directory.path(), 4).is_err());
