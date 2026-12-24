@@ -18,7 +18,7 @@ const Domain = "openinfra/ingress-preamble/v1\x00"
 // OpeningKind is the first byte of a gateway's opening (Amendment 5, section 3).
 const OpeningKind = 0x02
 
-// ProofKind is the first byte of an endpoint-ownership challenge (ADR-069 Amendment 1). The relay
+// ProofKind is the first byte of an endpoint-ownership challenge (ADR-069 challenge framing, Proposed amendment). The relay
 // answers it through the Agent; see challengeframe for the frame.
 const ProofKind = challengeframe.Kind
 

@@ -8,8 +8,7 @@ import (
 )
 
 // ErrChallengeUnauthenticated is returned when a challenge is not signed by the gateway whose
-// account it names, with the transport key and expiry it carries (GP3b, ADR-069 Amendment 1
-// framing).
+// account it names, with the transport key and expiry it carries (GP3b, ADR-069 challenge framing, Proposed amendment).
 var ErrChallengeUnauthenticated = errors.New("challenge not authenticated by the gateway")
 
 // ChallengeAuthMessage is the byte string the gateway signs over a challenge: the domain, the

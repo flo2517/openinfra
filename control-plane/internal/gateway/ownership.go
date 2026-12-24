@@ -118,7 +118,7 @@ func Answer(key *compositesig.PrivateKey, published map[uint64]string, ownGenesi
 }
 
 // Transport is the gateway's identity for its challenges: the account the registry names and the
-// transport key that signs each challenge (ADR-069 Amendment 1 framing; GP3b).
+// transport key that signs each challenge (ADR-069 challenge framing, Proposed amendment; GP3b).
 type Transport struct {
 	Account [32]byte
 	Key     ed25519.PrivateKey

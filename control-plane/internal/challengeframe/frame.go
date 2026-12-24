@@ -1,5 +1,5 @@
 // Package challengeframe is the wire form of an endpoint-ownership challenge (ADR-069
-// Amendment 1, framing). A gateway sends one frame to a provider's public port; the relay
+// challenge framing, Proposed amendment). A gateway sends one frame to a provider's public port; the relay
 // recognises it by its first byte, checks the gateway's signature, and passes it to the Agent,
 // which answers only if it runs the lease and the host name is declared for it.
 //

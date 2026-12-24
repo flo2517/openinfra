@@ -42,7 +42,7 @@ type Limits struct {
 	CheckTimeout    time.Duration // the Agent's container check (section 9b)
 	DialTimeout     time.Duration
 
-	// Challenges (ADR-069 Amendment 1, framing): the frame must arrive in ChallengeTimeout, the
+	// Challenges (ADR-069 challenge framing, Proposed amendment): the frame must arrive in ChallengeTimeout, the
 	// Agent's answer in ChallengeAnswerTimeout, and answers are limited per source, per gateway and
 	// in total over ChallengeWindow.
 	ChallengeTimeout       time.Duration
