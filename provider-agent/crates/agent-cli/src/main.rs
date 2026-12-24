@@ -1401,7 +1401,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // chain picks the provider, and a `verify`-mode Agent can be chosen for
     // a v2 workload just like a `pull` one. The PRIVATE half stays here and
     // only feeds the pull path's delivery component below.
-    let mut previous_encryption_keys = Vec::new();
+    // One store of the replaced keys, shared by every holder, so a reload
+    // (SIGHUP) reaches all of them.
+    let previous_encryption_keys = agent_chain::previous_keys::PreviousKeys::default();
     let encryption_keypair: Option<(
         agent_chain::hybridkem::PrivateKey,
         agent_chain::hybridkem::PublicKey,
@@ -1416,15 +1418,20 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config.chain.encryption_key_path.display()
                 )
             })?;
-            previous_encryption_keys =
+            previous_encryption_keys.replace(
                 agent_chain::encryption::load_previous_keys(&config.chain.encryption_key_path)
-                    .map_err(|error| anyhow::anyhow!("previous encryption keys file: {error}"))?;
+                    .map_err(|error| anyhow::anyhow!("previous encryption keys file: {error}"))?,
+            );
             agent_chain::encryption::spawn_publish_loop(
                 Arc::clone(verifier),
                 identity_manager.clone(),
                 account,
                 public.clone(),
             );
+            spawn_key_reload(
+                config.chain.encryption_key_path.clone(),
+                previous_encryption_keys.clone(),
+            )?;
             Some((private, public))
         }
         _ => None,
@@ -4254,6 +4261,26 @@ fn claim_secret_sync_start() -> bool {
             std::sync::atomic::Ordering::SeqCst,
         )
         .is_ok()
+}
+
+/// A SIGHUP reloads the replaced keys from the key file, so a key whose file
+/// was deleted stops opening envelopes without a restart. In a container that is
+/// `docker kill -s HUP`. Installing the handler also means a closed terminal no longer
+/// stops a foreground Agent: it reloads instead.
+fn spawn_key_reload(
+    path: PathBuf,
+    store: agent_chain::previous_keys::PreviousKeys,
+) -> anyhow::Result<()> {
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("install the SIGHUP handler for the replaced keys")?;
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            if let Err(error) = agent_chain::encryption::reload_previous_keys(&path, &store) {
+                warn!(%error, "replaced-keys reload failed; the keys already held stay");
+            }
+        }
+    });
+    Ok(())
 }
 
 fn spawn_secret_sync(
