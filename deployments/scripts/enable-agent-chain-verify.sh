@@ -62,7 +62,7 @@ flip_config() {
     fi
     if grep -q "^  chain_spec_path: ''$" "$config_file"; then
       sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: ${spec_path}|" "$config_file"
-    elif ! grep -q "^  chain_spec_path: ${spec_path}\$" "$config_file"; then
+    elif ! grep -Eq "^  chain_spec_path: \"?${spec_path}\"?\$" "$config_file"; then
       echo "enable-agent-chain-verify: $config_file points chain_spec_path somewhere else -- edit it manually (this script will not overwrite a custom path)" >&2
       return 1
     fi
@@ -117,6 +117,10 @@ self_test() {
   check "a custom chain_spec_path is refused" 1 flip_config "$dir/custom.yaml" pull "$spec"
   printf 'chain:\n  chain_mode: banana\n  chain_spec_path: %s\n' "$empty" >"$dir/odd.yaml"
   check "an unknown chain_mode line is refused" 1 flip_config "$dir/odd.yaml" pull "$spec"
+  # The entrypoint writes the path quoted, as its own config does on first start: the same spec, not a custom one.
+  printf 'chain:\n  chain_mode: off\n  source: light_client\n  chain_spec_path: "%s"\n' "$spec" >"$dir/quoted.yaml"
+  check "the entrypoint's quoted path is the same spec" 0 flip_config "$dir/quoted.yaml" pull "$spec"
+  check "  ... the chain mode moves" 0 grep -q "^  chain_mode: pull\$" "$dir/quoted.yaml"
   [[ "$failures" -eq 0 ]] || { echo "enable-agent-chain-verify --self-test: $failures failure(s)" >&2; return 1; }
   echo "enable-agent-chain-verify --self-test: all checks passed"
 }
