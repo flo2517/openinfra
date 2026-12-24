@@ -603,6 +603,7 @@ impl PullWatcher {
         if head.number <= self.lock_state().last_scanned {
             return Ok(outcome);
         }
+        self.sweep_kept_layers().await;
 
         // -- Bounded enumeration of both maps (awaits; no state lock held).
         let (scheduled_keys, scheduled_truncated) =
@@ -1071,6 +1072,27 @@ impl PullWatcher {
                  Control Plane's own ledger owns that side (ADR-044 §4's off-chain clause)"
             );
             outcome.newly_awaiting_spec += 1;
+        }
+    }
+
+    /// IL7b: a lease whose layers the delivery kept, and that ended without a ScheduledLeases
+    /// record this watcher saw (cancelled by its tenant, or abandoned by someone else), gives them
+    /// back. Only a lease that is gone or completed or expired counts: a disputed one stays reserved.
+    async fn sweep_kept_layers(&self) {
+        let Some(delivery) = self.delivery.clone() else {
+            return;
+        };
+        for lease_id in delivery.kept_leases().await {
+            let ended = match self.verifier.read_lease(lease_id).await {
+                Ok(None) => true,
+                Ok(Some(lease)) => {
+                    matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+                }
+                Err(_) => false,
+            };
+            if ended {
+                self.release_kept_layers(lease_id);
+            }
         }
     }
 
@@ -2767,5 +2789,61 @@ mod tests {
         );
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.abandon_enqueued, 1, "the timeout still abandons");
+    }
+
+    /// IL7b: records what the sweep reports and what the delivery gives back.
+    struct KeptHandler {
+        kept: Mutex<Vec<u64>>,
+        abandoned: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::delivery::VerifiedSpecHandler for KeptHandler {
+        async fn on_verified_spec(
+            &self,
+            _verified: crate::delivery::VerifiedSpec,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn on_abandoned(&self, lease_id: u64) {
+            self.abandoned.lock().unwrap().push(lease_id);
+        }
+        async fn kept_leases(&self) -> Vec<u64> {
+            self.kept.lock().unwrap().clone()
+        }
+    }
+
+    /// IL7b: a lease whose layers the delivery kept and that is gone from the chain (cancelled
+    /// by its tenant: no ScheduledLeases record the watcher saw) gives them back, and a live
+    /// lease keeps them. Without the sweep nothing calls the delivery for lease 9.
+    #[tokio::test]
+    async fn il7b_a_kept_lease_that_ended_by_another_way_gives_its_layers_back() {
+        let mut fx = fixture(0x17);
+        fx.chain.with_lease(10, &active_lease(fx.account));
+        let handler = Arc::new(KeptHandler {
+            kept: Mutex::new(vec![9, 10]),
+            abandoned: Mutex::new(Vec::new()),
+        });
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x17; 32]).expect("test seed");
+        let delivery = Arc::new(
+            crate::delivery::SpecDelivery::with_options(
+                Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+                private,
+                Vec::new(),
+                Arc::clone(&handler) as Arc<dyn crate::delivery::VerifiedSpecHandler>,
+                crate::delivery::DeliveryOptions::default(),
+            )
+            .expect("delivery"),
+        );
+        fx.watcher.delivery = Some(delivery);
+        fx.watcher.sweep_kept_layers().await;
+        // The release is spawned; give it a moment to run.
+        for _ in 0..50 {
+            if !handler.abandoned.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*handler.abandoned.lock().unwrap(), vec![9]);
     }
 }

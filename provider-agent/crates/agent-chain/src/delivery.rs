@@ -184,6 +184,11 @@ pub trait VerifiedSpecHandler: Send + Sync {
     /// The lease is being abandoned at its DeploymentTimeout, so nothing will deploy it (IL7).
     /// A handler gives back what it kept for the lease. The default keeps nothing.
     async fn on_abandoned(&self, _lease_id: u64) {}
+    /// The leases the handler holds something for (IL7b): the watcher checks each one and gives back
+    /// what an ended lease keeps. The default holds nothing.
+    async fn kept_leases(&self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 /// Why a delivery attempt produced no deploy. Every variant names itself
@@ -475,6 +480,11 @@ impl SpecDelivery {
     /// kept for it.
     pub async fn abandoned(&self, lease_id: u64) {
         self.handler.on_abandoned(lease_id).await;
+    }
+
+    /// The leases the handler holds something for (IL7b).
+    pub async fn kept_leases(&self) -> Vec<u64> {
+        self.handler.kept_leases().await
     }
 
     /// Builds the component with the production posture ([`DeliveryOptions::default`]:

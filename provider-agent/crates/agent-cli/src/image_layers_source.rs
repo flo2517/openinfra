@@ -222,6 +222,10 @@ impl OrdinaryImagePrepare {
             Ok(mut guard) => guard.end_lease_number(lease_id, &self.mirror),
             Err(_) => return,
         };
+        self.delete_ended_blobs(&ended);
+    }
+
+    fn delete_ended_blobs(&self, ended: &agent_core::lease_layers::EndedLease) {
         let in_use = match self.records.read() {
             Ok(guard) => guard.digests_in_use(),
             Err(_) => return,
@@ -350,22 +354,64 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
         let Some(reason) = final_reason else {
             return;
         };
-        if let Ok(mut guard) = self.records.write() {
-            guard.fetches().refuse(
+        tracing::warn!(lease_id, %reason, "image layers: the deploy is refused for good");
+        // IL11: the refusal is recorded after the lease's layers end, since the end erases it.
+        let ended = match self.records.write() {
+            Ok(mut guard) => guard.refuse_for_good(
                 agent_core::lease_layers::LeaseKey {
                     tenant,
                     lease: lease_id,
                 },
-                reason.clone(),
-            );
-        }
-        // The refusal stays in the slots; only the layers are given back here.
-        tracing::warn!(lease_id, %reason, "image layers: the deploy is refused for good");
-        self.end_layers(lease_id);
+                reason,
+                &self.mirror,
+            ),
+            Err(_) => return,
+        };
+        self.delete_ended_blobs(&ended);
     }
 
     async fn abandoned(&self, lease_id: u64) {
         self.abandoned_with(lease_id, None).await;
+    }
+
+    async fn bind(
+        &self,
+        tenant: TenantAccount,
+        lease_id: u64,
+        genesis: [u8; 32],
+        commitment: [u8; 32],
+    ) {
+        let ended = match self.records.write() {
+            Ok(mut guard) => guard.bind(
+                agent_core::lease_layers::LeaseKey {
+                    tenant,
+                    lease: lease_id,
+                },
+                genesis,
+                commitment,
+                &self.mirror,
+            ),
+            Err(_) => return,
+        };
+        if let Some(ended) = ended {
+            tracing::warn!(
+                lease_id,
+                "image layers: stored for another chain's lease; given back"
+            );
+            self.delete_ended_blobs(&ended);
+        }
+    }
+
+    async fn kept_leases(&self) -> Vec<u64> {
+        match self.records.read() {
+            Ok(guard) => {
+                let mut leases: Vec<u64> = guard.leases().iter().map(|key| key.lease).collect();
+                leases.sort_unstable();
+                leases.dedup();
+                leases
+            }
+            Err(_) => Vec::new(),
+        }
     }
 }
 
