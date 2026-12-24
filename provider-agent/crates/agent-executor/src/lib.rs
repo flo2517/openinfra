@@ -1925,16 +1925,47 @@ impl ContainerEngine for BollardEngine {
         if let Some(root) = cached {
             return Some(root);
         }
-        let root = self
+        let docker_says = self
             .docker
             .info()
             .await
             .ok()
             .and_then(|info| info.docker_root_dir)
             .map(std::path::PathBuf::from);
-        let Some(root) = root else {
-            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
-            return None;
+        // IL43: an operator may point the Agent at a probe folder on Docker's disk (an empty named
+        // volume is enough) instead of mounting Docker's data root. The probe must sit on the same
+        // disk as Docker's root: when Docker's root can be read here, the two are compared and a
+        // mismatch refuses the probe.
+        let root = match std::env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE")
+            .map(std::path::PathBuf::from)
+        {
+            Some(probe) => {
+                match (
+                    device_of(&probe),
+                    docker_says.as_deref().and_then(device_of),
+                ) {
+                    (Some(probe_dev), Some(docker_dev)) if probe_dev != docker_dev => {
+                        warn!(probe = %probe.display(), "OPENINFRA_AGENT_DOCKER_DISK_PROBE is on another disk than Docker's root: image layers cannot check Docker's disk from it");
+                        return None;
+                    }
+                    (Some(_), None) => {
+                        DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, so the probe folder is not compared with it: make sure it is on Docker's disk"));
+                    }
+                    (None, _) => {
+                        warn!(probe = %probe.display(), "OPENINFRA_AGENT_DOCKER_DISK_PROBE cannot be read");
+                        return None;
+                    }
+                    _ => {}
+                }
+                probe
+            }
+            None => {
+                let Some(root) = docker_says else {
+                    DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
+                    return None;
+                };
+                root
+            }
         };
         *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
         Some(root)
@@ -2854,6 +2885,12 @@ pub struct DiskSpace {
 }
 
 /// The space of the disk that holds `path`, from statvfs; None when it cannot be read.
+/// IL43: the device a path sits on, or None when it cannot be read.
+fn device_of(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
 fn disk_space_at(path: &std::path::Path) -> Option<DiskSpace> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
