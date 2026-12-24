@@ -1426,10 +1426,14 @@ mod caller_tests {
             .map(|(_, entry)| entry)
             .expect("retention");
         assert_eq!(entry.retained_until, Some(until));
-        assert_eq!(
-            entry.chain_period_secs,
-            agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS
-        );
+        // DP88: the chain's period covers at least the host's deadline, so both clocks hold to the same date.
+        let host_left = until
+            - std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+        assert!(entry.chain_period_secs >= agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        assert!(entry.chain_period_secs >= host_left - 60);
         assert_eq!(entry.volume_name, instance.volume_name);
         assert!(
             engine.removed.lock().unwrap().is_empty(),

@@ -641,6 +641,14 @@ pub async fn recheck_write_gate(
                     }
                     continue;
                 }
+                // DP106: the old end is cleared before the start; nothing starts if it cannot be cleared.
+                if let Err(error) = path.state.clear_volume_end(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: the old retention end could not be cleared, so nothing is started: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
                 let volume = database_volume_name(&record.workload_id);
                 if let Err(error) = engine
                     .start(
@@ -659,8 +667,6 @@ pub async fn recheck_write_gate(
                     continue;
                 }
                 state.restart_attempts = 0;
-                // DP89: the start forgets the database's old end; its next end writes a new deadline.
-                let _ = path.state.clear_volume_end(&record.workload_id);
                 // DP27: only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;

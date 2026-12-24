@@ -2203,11 +2203,24 @@ impl LocalState {
         let anchor = entry
             .chain_until
             .map(|until| until - entry.chain_period_secs);
-        let period = if ran || entry.chain_period_secs > 0 {
+        let mut period = if ran || entry.chain_period_secs > 0 {
             DATABASE_VOLUME_RETENTION_SECS
         } else {
             0
         };
+        // DP88: when the host's deadline is further off than the period (a lease that ends late, then a dispute),
+        // the chain's period covers the same date, so only the host's clock does not decide alone.
+        if ran {
+            let host_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let host_until = entry.retained_until.unwrap_or(until_if_unset);
+            let host_left = host_until.saturating_sub(host_now);
+            if host_left > period {
+                period = host_left;
+            }
+        }
         if period > entry.chain_period_secs {
             entry.chain_period_secs = period;
             if let Some(anchor) = anchor {
@@ -4354,6 +4367,37 @@ mod end_retention_tests {
             .find(|(key, _)| key == id)
             .expect("the tenant on the record wrote the entry");
         assert_eq!(entry.1.retained_until, Some(42));
+    }
+
+    /// DP88 (security's trial): a database disputed with 90 days left on its lease. Its host deadline is
+    /// day 97 and its chain period must reach the same date, not stop at day 7.
+    #[test]
+    fn dp88_a_run_end_with_a_late_host_deadline_gives_the_chain_the_same_date() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000004";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let host_until = now + 97 * 86_400;
+        assert!(state
+            .end_database_retention(id, Some([5u8; 32]), true, host_until)
+            .expect("disputed end"));
+        state.anchor_volume_chain(id, 100).expect("anchor");
+        let (_, entry) = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == id)
+            .expect("entry");
+        let chain_until = entry.chain_until.expect("anchored");
+        assert!(
+            chain_until >= 100 + 97 * 86_400 - 60,
+            "the chain stops at {} days, the host holds to day 97",
+            (chain_until - 100) / 86_400
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn uuid_like() -> String {
