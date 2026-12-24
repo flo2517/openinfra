@@ -31,6 +31,18 @@ impl NoticeSink for crate::providerevents::ProviderEventEmitter {
     }
 }
 
+/// Where the STOPPED entry of a stop the Agent decides itself goes (ADR-039
+/// Amendment 6). The emitter implements it; tests record into a Vec.
+pub trait StopSink: Send + Sync {
+    fn stopped(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>);
+}
+
+impl StopSink for crate::providerevents::ProviderEventEmitter {
+    fn stopped(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+        self.record(workload_id, lease_id, "STOPPED", payload);
+    }
+}
+
 /// How often each running workload's escrow is read.
 const POLL_EVERY: Duration = Duration::from_secs(60);
 
@@ -45,6 +57,9 @@ pub struct EscrowWatch {
     /// Where the warning is also written as a signed NOTICE, when attestation
     /// is on. Without it the warning is only the log line and the chain record.
     notices: Option<Arc<dyn NoticeSink>>,
+    /// Where the stop is also written as a signed STOPPED entry with the
+    /// reason PROVIDER_STATEMENT, when attestation is on (ADR-039 Amendment 6).
+    stops: Option<Arc<dyn StopSink>>,
 }
 
 impl EscrowWatch {
@@ -63,12 +78,19 @@ impl EscrowWatch {
             grace,
             exhausted_since: HashMap::new(),
             notices: None,
+            stops: None,
         }
     }
 
     /// Also writes each warning as a signed NOTICE entry.
     pub fn with_notices(mut self, sink: Arc<dyn NoticeSink>) -> Self {
         self.notices = Some(sink);
+        self
+    }
+
+    /// Also writes each stop it makes as a signed STOPPED entry.
+    pub fn with_stops(mut self, sink: Arc<dyn StopSink>) -> Self {
+        self.stops = Some(sink);
         self
     }
 
@@ -176,6 +198,19 @@ impl EscrowWatch {
                                     workload_id = %id,
                                     "workload stopped: its escrow can pay nothing more"
                                 );
+                                if let Some(sink) = self.stops.as_ref() {
+                                    // The stop comes from an escrow the tenant no
+                                    // longer funds (ADR-029 Amendment 2 §3), so it is
+                                    // evidence of the stop and never of a breach.
+                                    // Written only once the stop has happened.
+                                    sink.stopped(
+                                        &id,
+                                        lease_id,
+                                        attestation_payload::stopped(
+                                            attestation_payload::StopReason::ProviderStatement,
+                                        ),
+                                    );
+                                }
                                 self.exhausted_since.remove(&id);
                             }
                             Err(error) => warn!(
