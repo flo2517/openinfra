@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -24,5 +25,15 @@ func TestAPullInProgressIsItsOwnBusyKindAndAFullLimitStaysOne(t *testing.T) {
 	other := agentDeployError(status.Error(codes.Internal, agentPullingMessage))
 	if errors.Is(other, ErrAgentPulling) || errors.Is(other, ErrAgentBusy) {
 		t.Fatalf("a non-busy code is never a busy kind, got %v", other)
+	}
+}
+
+// CP3: the client wraps the RPC error ("deploy workload on Agent: %w"). The pulling answer must be
+// read from the status the Agent sent, not from the whole wrapped text, or it becomes a busy answer.
+func TestAPullingAnswerSurvivesTheClientsWrapping(t *testing.T) {
+	wrapped := fmt.Errorf("deploy workload on Agent: %w", status.Error(codes.ResourceExhausted, agentPullingMessage+" (workload w1)"))
+	got := agentDeployError(wrapped)
+	if !errors.Is(got, ErrAgentPulling) || errors.Is(got, ErrAgentBusy) {
+		t.Fatalf("a wrapped pulling answer must be ErrAgentPulling only, got %v", got)
 	}
 }

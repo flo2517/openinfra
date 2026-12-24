@@ -656,10 +656,17 @@ var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its i
 // agentDeployError marks a deploy the Agent refused as busy, so retry waits for it without counting
 // an attempt. An Agent that never sends ResourceExhausted for a deploy keeps today's counting.
 func agentDeployError(err error) error {
-	if status.Code(err) != codes.ResourceExhausted {
+	// CP3: the client wraps the RPC error, and status.Convert would read the whole wrapped text as the
+	// message. The status is taken from the chain, so the Agent's own message is what is compared.
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &grpcErr) {
 		return err
 	}
-	if strings.HasPrefix(status.Convert(err).Message(), agentPullingMessage) {
+	st := grpcErr.GRPCStatus()
+	if st.Code() != codes.ResourceExhausted {
+		return err
+	}
+	if strings.HasPrefix(st.Message(), agentPullingMessage) {
 		return fmt.Errorf("%w: %w", ErrAgentPulling, err)
 	}
 	return fmt.Errorf("%w: %w", ErrAgentBusy, err)
