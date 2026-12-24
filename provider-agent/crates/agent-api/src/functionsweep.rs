@@ -225,6 +225,15 @@ impl PendingTies {
         self.wake.notify_one();
     }
 
+    /// Whether a delivered function of `lease_id` waits in the queue for its image. A lock that cannot
+    /// be read counts as holding, so nothing is given back by mistake.
+    pub fn holds(&self, lease_id: u64) -> bool {
+        self.queue
+            .lock()
+            .map(|queue| queue.contains_key(&lease_id))
+            .unwrap_or(true)
+    }
+
     /// Takes every queued entry, leaving the queue empty.
     pub fn take(&self) -> BTreeMap<u64, PendingTie> {
         self.queue
