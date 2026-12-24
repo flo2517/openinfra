@@ -194,8 +194,26 @@ fn traces_left(sockets: &Path, name: &str, slot: u32, tap: &str) -> Vec<String> 
         left.push(format!("a cloud-hypervisor process still runs for {name}"));
     }
     if sockets.join(&key).exists() {
+        // List what is still inside, with its owner, so a folder that will not go says why.
+        let entries: Vec<String> = std::fs::read_dir(sockets.join(&key))
+            .map(|dir| {
+                dir.flatten()
+                    .map(|entry| {
+                        let meta = entry.metadata().ok();
+                        format!(
+                            "{} (uid {}, {} bytes)",
+                            entry.file_name().to_string_lossy(),
+                            meta.as_ref()
+                                .map(std::os::unix::fs::MetadataExt::uid)
+                                .unwrap_or(0),
+                            meta.map(|m| m.len()).unwrap_or(0)
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         left.push(format!(
-            "the folder {} still exists",
+            "the folder {} still exists with {entries:?}",
             sockets.join(&key).display()
         ));
     }
