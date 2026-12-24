@@ -960,6 +960,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     success: true,
                     container_id,
                     error: "".to_string(),
+                    gave_up: false,
                 }))
             }
             // PQ6: a busy refusal is a gRPC ResourceExhausted, so the Control Plane waits for it
@@ -972,6 +973,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     success: false,
                     container_id: "".to_string(),
                     error: e.to_string(),
+                    gave_up: false,
                 }))
             }
             Ok(Err(_)) => Err(Status::internal(

@@ -1549,10 +1549,14 @@ func (x *ResourceLimits) GetGpuCount() int32 {
 }
 
 type DeployResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	ContainerId   string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
-	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Success     bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	ContainerId string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	Error       string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	// CP28 (c): true when this Agent gave the image pull up for good on this provider (a counted give-up, with
+	// "given up" in the error). The Control Plane ends the attempt without another try here. An Agent that does
+	// not set it (older Agents, which write the field as false) keeps the retry it always had.
+	GaveUp        bool `protobuf:"varint,4,opt,name=gave_up,json=gaveUp,proto3" json:"gave_up,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1606,6 +1610,13 @@ func (x *DeployResponse) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *DeployResponse) GetGaveUp() bool {
+	if x != nil {
+		return x.GaveUp
+	}
+	return false
 }
 
 type StopRequest struct {
@@ -2704,11 +2715,12 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\tmemory_mb\x18\x02 \x01(\x03R\bmemoryMb\x12\x1f\n" +
 	"\vegress_mbps\x18\x03 \x01(\x05R\n" +
 	"egressMbps\x12\x1b\n" +
-	"\tgpu_count\x18\x04 \x01(\x05R\bgpuCount\"c\n" +
+	"\tgpu_count\x18\x04 \x01(\x05R\bgpuCount\"|\n" +
 	"\x0eDeployResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\".\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\x12\x17\n" +
+	"\agave_up\x18\x04 \x01(\bR\x06gaveUp\".\n" +
 	"\vStopRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\">\n" +
