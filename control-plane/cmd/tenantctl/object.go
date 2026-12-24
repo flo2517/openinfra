@@ -579,7 +579,7 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 		return err
 	}
 	for i := range objects {
-		objects[i].Key.Zero()
+		objects[i].Zero()
 	}
 	encoded, err := proto.Marshal(grant)
 	if err != nil {

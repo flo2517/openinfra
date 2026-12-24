@@ -26,7 +26,8 @@ const (
 // no node reads it, and no service exchanges it.
 type BucketManifest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 1.
+	// 1, or 2 if an entry lists copies, so that a client that does not know of
+	// them refuses the manifest.
 	Version    uint32 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
 	BucketName string `protobuf:"bytes,2,opt,name=bucket_name,json=bucketName,proto3" json:"bucket_name,omitempty"`
 	// 32 bytes. A reader requires it to match the pointer that named the
@@ -172,14 +173,16 @@ type BucketManifestEntry struct {
 	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// 16 bytes.
 	ObjectId []byte `protobuf:"bytes,2,opt,name=object_id,json=objectId,proto3" json:"object_id,omitempty"`
-	// 32 bytes.
+	// 32 bytes. Empty when each holder has its own ciphertext: see copies.
 	BlobId []byte `protobuf:"bytes,3,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
 	// The object's data key, wrapped to the tenant secrets root (ADR-068 §4).
 	WrappedKey   []byte `protobuf:"bytes,4,opt,name=wrapped_key,json=wrappedKey,proto3" json:"wrapped_key,omitempty"`
 	SizeBytes    uint64 `protobuf:"varint,5,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	ModifiedUnix int64  `protobuf:"varint,6,opt,name=modified_unix,json=modifiedUnix,proto3" json:"modified_unix,omitempty"`
 	// The nodes that hold the blob, as <account>@<host>:<port>.
-	Holders       []string `protobuf:"bytes,7,rep,name=holders,proto3" json:"holders,omitempty"`
+	Holders []string `protobuf:"bytes,7,rep,name=holders,proto3" json:"holders,omitempty"`
+	// ADR-080 §1: what each holder has, in the order of holders.
+	Copies        []*ObjectCopy `protobuf:"bytes,8,rep,name=copies,proto3" json:"copies,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -263,6 +266,69 @@ func (x *BucketManifestEntry) GetHolders() []string {
 	return nil
 }
 
+func (x *BucketManifestEntry) GetCopies() []*ObjectCopy {
+	if x != nil {
+		return x.Copies
+	}
+	return nil
+}
+
+// One holder's own ciphertext of an object. Its key is derived from the
+// object's data key and copy_id.
+type ObjectCopy struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 16 random bytes.
+	CopyId []byte `protobuf:"bytes,1,opt,name=copy_id,json=copyId,proto3" json:"copy_id,omitempty"`
+	// 32 bytes.
+	BlobId        []byte `protobuf:"bytes,2,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ObjectCopy) Reset() {
+	*x = ObjectCopy{}
+	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ObjectCopy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ObjectCopy) ProtoMessage() {}
+
+func (x *ObjectCopy) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_manifest_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ObjectCopy.ProtoReflect.Descriptor instead.
+func (*ObjectCopy) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_manifest_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ObjectCopy) GetCopyId() []byte {
+	if x != nil {
+		return x.CopyId
+	}
+	return nil
+}
+
+func (x *ObjectCopy) GetBlobId() []byte {
+	if x != nil {
+		return x.BlobId
+	}
+	return nil
+}
+
 var File_openinfra_storage_v1_manifest_proto protoreflect.FileDescriptor
 
 const file_openinfra_storage_v1_manifest_proto_rawDesc = "" +
@@ -278,7 +344,7 @@ const file_openinfra_storage_v1_manifest_proto_rawDesc = "" +
 	"\brecorded\x18\x06 \x03(\v2$.openinfra.storage.v1.RecordedHolderR\brecorded\"E\n" +
 	"\x0eRecordedHolder\x12\x16\n" +
 	"\x06holder\x18\x01 \x01(\tR\x06holder\x12\x1b\n" +
-	"\tsigned_at\x18\x02 \x01(\x04R\bsignedAt\"\xde\x01\n" +
+	"\tsigned_at\x18\x02 \x01(\x04R\bsignedAt\"\x98\x02\n" +
 	"\x13BucketManifestEntry\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\tobject_id\x18\x02 \x01(\fR\bobjectId\x12\x17\n" +
@@ -288,7 +354,12 @@ const file_openinfra_storage_v1_manifest_proto_rawDesc = "" +
 	"\n" +
 	"size_bytes\x18\x05 \x01(\x04R\tsizeBytes\x12#\n" +
 	"\rmodified_unix\x18\x06 \x01(\x03R\fmodifiedUnix\x12\x18\n" +
-	"\aholders\x18\a \x03(\tR\aholdersBIZGgithub.com/openinfra/network/protocol/generated/go/storage/v1;storagev1b\x06proto3"
+	"\aholders\x18\a \x03(\tR\aholders\x128\n" +
+	"\x06copies\x18\b \x03(\v2 .openinfra.storage.v1.ObjectCopyR\x06copies\">\n" +
+	"\n" +
+	"ObjectCopy\x12\x17\n" +
+	"\acopy_id\x18\x01 \x01(\fR\x06copyId\x12\x17\n" +
+	"\ablob_id\x18\x02 \x01(\fR\x06blobIdBIZGgithub.com/openinfra/network/protocol/generated/go/storage/v1;storagev1b\x06proto3"
 
 var (
 	file_openinfra_storage_v1_manifest_proto_rawDescOnce sync.Once
@@ -302,20 +373,22 @@ func file_openinfra_storage_v1_manifest_proto_rawDescGZIP() []byte {
 	return file_openinfra_storage_v1_manifest_proto_rawDescData
 }
 
-var file_openinfra_storage_v1_manifest_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_openinfra_storage_v1_manifest_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_openinfra_storage_v1_manifest_proto_goTypes = []any{
 	(*BucketManifest)(nil),      // 0: openinfra.storage.v1.BucketManifest
 	(*RecordedHolder)(nil),      // 1: openinfra.storage.v1.RecordedHolder
 	(*BucketManifestEntry)(nil), // 2: openinfra.storage.v1.BucketManifestEntry
+	(*ObjectCopy)(nil),          // 3: openinfra.storage.v1.ObjectCopy
 }
 var file_openinfra_storage_v1_manifest_proto_depIdxs = []int32{
 	2, // 0: openinfra.storage.v1.BucketManifest.entries:type_name -> openinfra.storage.v1.BucketManifestEntry
 	1, // 1: openinfra.storage.v1.BucketManifest.recorded:type_name -> openinfra.storage.v1.RecordedHolder
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	3, // 2: openinfra.storage.v1.BucketManifestEntry.copies:type_name -> openinfra.storage.v1.ObjectCopy
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_storage_v1_manifest_proto_init() }
@@ -329,7 +402,7 @@ func file_openinfra_storage_v1_manifest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_storage_v1_manifest_proto_rawDesc), len(file_openinfra_storage_v1_manifest_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

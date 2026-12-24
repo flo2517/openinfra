@@ -62,24 +62,27 @@ func TestDelegateSignsExactlyTheNamedObjects(t *testing.T) {
 		t.Fatalf("granted %v, objects %d", body.Blobs, len(objects))
 	}
 	for i, object := range objects {
-		if !bytes.Equal(body.Blobs[i].BlobId, object.BlobID[:]) || body.Blobs[i].SizeBytes != object.BlobSize {
+		copies := object.Copies
+		if blob, shared, ok := object.Shared(); !ok || blob != copies[0].BlobID || shared != copies[0].Key {
+			t.Fatalf("%s: one ciphertext was not given as one", object.Name)
+		}
+		if !bytes.Equal(body.Blobs[i].BlobId, copies[0].BlobID[:]) || body.Blobs[i].SizeBytes != object.BlobSize {
 			t.Fatalf("blob %d differs from its object", i)
 		}
 		stored, err := f.store.Stat(object.Name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(stored.BlobID, object.BlobID[:]) || len(object.Holders) != len(stored.Holders) {
+		if !bytes.Equal(stored.BlobID, copies[0].BlobID[:]) || len(copies) != len(stored.Holders) {
 			t.Fatalf("%s: not the index's object", object.Name)
 		}
 		// What is handed to the reader opens what a holder stores.
-		unwrapped := object.Key
 		var plain bytes.Buffer
-		e, id, err := f.store.entry(object.Name)
+		e, err := f.store.entry(object.Name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.store.download(ctx, object.Holders[0], e, id, unwrapped, &plain); err != nil {
+		if err := f.store.download(ctx, copies[0].Holder, e, copies[0].BlobID, copies[0].Key, &plain); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(plain.Bytes(), pattern(int(object.Size))) {

@@ -187,27 +187,41 @@ func (s *Store) recordMove(ctx context.Context, name string, id Hash, from, to s
 		return nil, err
 	}
 	e, ok := loaded.Objects[name]
-	if !ok || !bytes.Equal(e.BlobID, id[:]) {
+	// The object must still have, at from, the blob the new node proved.
+	at := -1
+	if ok && e.wellFormed() {
+		for i, holder := range e.Holders {
+			if e.blobID(i) == id && (holder == from || at < 0 && !e.perHolder()) {
+				at = i
+			}
+		}
+	}
+	if at < 0 {
 		return nil, ErrNoSuchObject
 	}
 	if err := checkEntry(s.root, name, e); err != nil {
 		return nil, err
 	}
 	move := &Move{From: from, To: to, Unmoved: digestOf(loaded.Objects)}
-	found := false
-	holders := make([]string, 0, len(e.Holders))
-	for _, holder := range e.Holders {
-		if holder == from {
-			found, holder = true, to
-		}
-		if !slices.Contains(holders, holder) {
-			holders = append(holders, holder)
-		}
-	}
-	if !found {
+	if e.Holders[at] != from {
 		return nil, nil
 	}
-	e.Holders = holders
+	if e.perHolder() {
+		// One account holds one copy, so to is not already a holder.
+		e.Holders = slices.Clone(e.Holders)
+		e.Holders[at] = to
+	} else {
+		holders := make([]string, 0, len(e.Holders))
+		for _, holder := range e.Holders {
+			if holder == from {
+				holder = to
+			}
+			if !slices.Contains(holders, holder) {
+				holders = append(holders, holder)
+			}
+		}
+		e.Holders = holders
+	}
 	loaded.Objects[name] = e
 	move.Moved = digestOf(loaded.Objects)
 	if loaded.RecordDates == nil {
