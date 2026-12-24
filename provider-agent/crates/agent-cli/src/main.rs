@@ -5213,6 +5213,21 @@ mod bond_state_access_tests {
     }
 }
 
+/// DP43: `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
+fn missing_chown_right() -> Option<&'static str> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let cap_eff = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())?;
+    const CAP_CHOWN: u64 = 1 << 0;
+    if cap_eff & CAP_CHOWN == 0 {
+        Some("lacks CAP_CHOWN (run it as root, or grant CAP_CHOWN): it cannot hand a database's server key to the image's user")
+    } else {
+        None
+    }
+}
+
 /// The database admission the delivery uses when managed databases are on (see the switch above). It reads
 /// the chain through the Agent's verifier, takes the same policy and limits as the executor, and holds the
 /// executor's operation lock for the database gate.
@@ -5225,6 +5240,11 @@ async fn managed_database_admission(
     pause_gate: agent_core::gate::Gate,
     board: Arc<agent_pgdb::epoch_source::EpochBoard>,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
+    // DP43: a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
+    // Checked here, so a missing right is named at start, not at the first database.
+    if let Some(missing) = missing_chown_right() {
+        anyhow::bail!("managed databases are on, but this Agent {missing}");
+    }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
@@ -5240,7 +5260,7 @@ async fn managed_database_admission(
         agent_pgdb::epoch_source::VerifierChain(Arc::clone(verifier)),
     );
     const MIB: i64 = 1024 * 1024;
-    Ok(Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
+    let admission = Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
         engine: Arc::new(engine),
         store: agent_executor::SecretStore::new(settings.secrets_dir.clone()),
         chain: Some(chain),
@@ -5263,5 +5283,28 @@ async fn managed_database_admission(
         max_workloads: settings.max_workloads,
         // At most one volume's worth of the cap for each workload slot; a volume beyond it is refused.
         disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
-    }))
+    });
+    // DP43: the write gate runs over the databases every few seconds, on the shared board. A failed
+    // pass is logged and the next one runs; one failing database does not end the pass (DP15).
+    let gate_admission = Arc::clone(&admission);
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut memory = agent_pgdb::caller::GateMemory::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let now_ms = started.elapsed().as_millis() as u64;
+            match gate_admission.gate_pass(&mut memory, now_ms).await {
+                Ok(pass) => {
+                    for id in &pass.stopped {
+                        warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
+                    }
+                    for id in &pass.restarted {
+                        info!(workload = %id, "the write gate started a managed database again");
+                    }
+                }
+                Err(error) => warn!(%error, "the write gate pass failed; the next pass runs"),
+            }
+        }
+    });
+    Ok(admission)
 }
