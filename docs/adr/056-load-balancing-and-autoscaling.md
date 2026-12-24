@@ -304,3 +304,42 @@ designed here, not checked against any running system; nothing was built or test
 Refs #348. Related: #54 (gateway nodes, no ADR), #62 (auto-healing), #146 (real metrics), #343 (tenant
 observation, ADR-053), #255 (roadmap tracker), ADR-012, ADR-020 (not accepted), ADR-026 (zones),
 ADR-038 (scheduling), ADR-043 (kill test), ADR-044 (pull dispatch), ADR-050 (signatures).
+
+## Amendment 1 (Proposed): the replica-group commitment
+
+**Status: Proposed.** It takes effect when the owner or the coordinator accepts it, which follows the security read. It changes no runtime code. The pallet already accepts the commitment as a caller's idempotency key, and this amendment says how a client forms it.
+
+**Why it is needed.** ADR-056 §1 names the group commitment as "the hash of the signed group spec" and gives no formula. A commitment cannot change once groups exist, because the chain keys the group record by it. So the formula is fixed here, before any group is placed.
+
+**Formula.** Every field has a fixed width, and the replica order is significant:
+
+```
+group_commitment = SHA-256( DOMAIN || N || H_1 || ... || H_N )
+
+DOMAIN = the ASCII bytes of "openinfra-replica-group-v1" followed by one 0x00 byte (27 bytes)
+N      = one byte, the replica count, 1 <= N <= 8 (ADR-038 Amendment 1's bound)
+H_i    = the v2 spec hash of replica i, 32 bytes:
+         SHA-256( "openinfra-spec-v2\0" || spec_bytes_i ), as the spec-v2 commitment defines it
+```
+
+**Test vectors.** Each replica's spec hash in these vectors is 32 bytes of one value, which is for checking the formula, not a real spec:
+
+| Input (H_1, H_2) | group_commitment (hex) |
+|---|---|
+| one replica, H_1 = 0x11 × 32 | `939b524fa2dacf3cdfdde05624c854973febec7010bc54d47e562778aca67c89` |
+| two replicas, H_1 = 0x11 × 32, H_2 = 0x22 × 32 | `9ebb5e8869187db34ee6b00ca557c531ec4bc24513d4303418316e4229573110` |
+| the same two, swapped | `7928b47ad6cf979469ac4f81cdcfacb8749062b2029c17e19d3b1892733a23fa` |
+
+They were computed with an independent SHA-256 implementation. The Go client checks them in `TestGroupCommitmentMatchesTheIndependentVectors`, so another language can check its own implementation against the same bytes.
+
+**What identifies a replica today.** A replica is identified by its workload id and its spec hash. Two replicas with the same spec would hash to the same workload hash, and the chain refuses that group, so the client gives each replica its own workload id and salt. The `replica_group_id` and `replica_index` fields proposed in §1 are not in `WorkloadDefinition` yet.
+
+**The group id is chosen before the group, not derived from it.** The commitment is computed from the replicas' spec hashes, so it cannot also be the `replica_group_id` that §1 places inside each replica's definition: that would be a circle. `replica_group_id` is a value the tenant picks before placing the group (random, 16 or 32 bytes). When `replica_group_id` and `replica_index` are added to `WorkloadDefinition`, each H_i covers them, and the commitment formula above does NOT change. Groups already on chain stay keyed as they are.
+
+**A group is named outside the chain by (genesis, consumer, commitment).** Another account can store the same 32 bytes as its own commitment, so the commitment alone never names a group.
+
+**The commitment is not a seed.** The tenant chooses the salts, so it can try many commitments until it likes one. Nothing may use the commitment as a seed for placement or for choosing a witness. §2's "a deterministic function of the group commitment" is corrected by this amendment: the chain does not derive placement from the commitment today (it excludes the providers already chosen), and it must not start to.
+
+**What the chain checks and does not check.** The pallet does not recompute the commitment. It stores the group under (consumer, commitment) and refuses a repeat with different arguments. So a client that computed the commitment differently would still place replicas, but it would not get the idempotency it expects. Two open points for the reviewer: a group needs as many distinct eligible providers as it has replicas, and the pallet refuses a group that does not have them. That refusal is a runtime error, which a client sees only as a timeout while it waits for the group record, unless it reads the dispatch result.
+
+**Fees.** A transaction fee is charged on top of the scheduling deposit, which is held per lease (10 plus 1 per started 100 bytes of the delivery argument, per replica). The client shows the deposit and the free balance before it signs, and says that the fee is added and not shown, because it does not compute the fee.
