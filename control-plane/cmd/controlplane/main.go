@@ -497,7 +497,11 @@ func run() error {
 	// Per-source limits on provider joins read the caller address through the same trusted proxies.
 	// Private agent endpoints are refused unless the dev stack explicitly allows them.
 	service.SetTrustedProxies(trustedProxies)
-	service.SetAllowInternalAgentEndpoints(strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true"))
+	allowInternalAgentEndpoints := strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true")
+	service.SetAllowInternalAgentEndpoints(allowInternalAgentEndpoints)
+	if allowInternalAgentEndpoints {
+		slog.Warn("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS is true: providers may join with private or loopback agent endpoints. Development only; never set this on a network with real providers.")
+	}
 	// The public overview has its own budget, sized so that a console that
 	// refreshes every few seconds, and a few such consoles behind one address,
 	// stay within it. Cached pages cost nothing against it.
