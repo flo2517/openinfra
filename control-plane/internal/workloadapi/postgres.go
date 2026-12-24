@@ -225,7 +225,7 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 
 	var active int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR (state = 'STOPPED' AND lease_close_deferred AND lease_released_at IS NULL))`, candidate.OwnerID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR (state = 'STOPPED' AND lease_close_deferred AND lease_released_at IS NULL) OR (state = 'FAILED' AND lease_id IS NOT NULL AND lease_released_at IS NULL))`, candidate.OwnerID).Scan(&active); err != nil {
 		return Workload{}, err
 	}
 	if active >= int64(maxActive) {
@@ -336,7 +336,7 @@ func (r *PostgresRepository) ProviderReservedTotals(ctx context.Context, provide
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR (state = 'FAILED' AND lease_id IS NOT NULL AND lease_released_at IS NULL))`,
 		providerID).Scan(&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	return
 }
@@ -769,7 +769,7 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR (state = 'FAILED' AND lease_id IS NOT NULL AND lease_released_at IS NULL))`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
 	if isSerializationFailure(err) {
