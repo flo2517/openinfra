@@ -2031,6 +2031,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
             None => executor,
         };
+        // A database whose end had no tenant keeps its volume with no entry: each start names it.
+        executor.warn_unowned_database_volumes();
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
         let executor = match image_layers.as_ref() {

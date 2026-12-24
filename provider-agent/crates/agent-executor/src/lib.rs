@@ -3905,7 +3905,13 @@ impl DockerExecutor {
             .state
             .end_database_retention(workload_id, record.tenant, ran, until)?
         {
-            warn!(workload_id, "a database ended with no tenant and no retention entry; its volume is kept");
+            // Kept with no entry: recorded, so every start says so until the volume is dealt with.
+            self.state.note_unowned_database_volume(workload_id)?;
+            warn!(
+                workload_id,
+                volume = %agent_core::local_state::database_volume_name(workload_id),
+                "a database ended with no tenant and no retention entry; its volume is kept and is not deleted"
+            );
         }
         Ok(())
     }
@@ -3928,6 +3934,22 @@ impl DockerExecutor {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         self.sweep_expired_database_volumes_at(wall_now).await
+    }
+
+    /// Says at each start which kept database volumes have no retention entry and no tenant, by name.
+    pub fn warn_unowned_database_volumes(&self) {
+        match self.state.unowned_database_volumes() {
+            Ok(entries) => {
+                for (workload_id, volume) in entries {
+                    warn!(
+                        %workload_id,
+                        %volume,
+                        "a database volume is kept with no retention entry and is not deleted; it needs an operator"
+                    );
+                }
+            }
+            Err(error) => warn!(%error, "the kept database volumes could not be listed"),
+        }
     }
 
     /// The sweep with the host's time given by the caller. The timer passes the host's clock; a test passes
@@ -3989,9 +4011,7 @@ impl DockerExecutor {
                 };
                 // DP85: both clocks must agree. The chain's reading alone can jump, so the host's time must
                 // also have passed the deadline written when the database ended.
-                let wall_passed = entry
-                    .retained_until
-                    .is_some_and(|until| until <= wall_now);
+                let wall_passed = entry.retained_until.is_some_and(|until| until <= wall_now);
                 if chain_until <= chain_now && wall_passed {
                     out.push((id, entry.volume_name));
                 }
@@ -10918,7 +10938,10 @@ mod tests {
             }
         }
         // The check must see real deletions, or it proves nothing.
-        assert!(deletions > 0, "no sequence reached a deletion; the check is empty");
+        assert!(
+            deletions > 0,
+            "no sequence reached a deletion; the check is empty"
+        );
     }
 
     #[tokio::test]

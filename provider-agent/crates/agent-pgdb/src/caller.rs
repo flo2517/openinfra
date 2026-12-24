@@ -380,7 +380,9 @@ pub async fn withdraw(
         })?;
         // DP21: a stopped container still holds its volume; it goes now, or the volume is never removable.
         engine.remove(&container).await.map_err(|error| {
-            PgError::Refused(format!("the database container could not be removed: {error}"))
+            PgError::Refused(format!(
+                "the database container could not be removed: {error}"
+            ))
         })?;
     }
     // One function ends every database's retention (agent-core). A database that never started gets no

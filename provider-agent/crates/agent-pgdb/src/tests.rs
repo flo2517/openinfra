@@ -1317,7 +1317,8 @@ mod caller_tests {
     /// state must reach the same result: a database that ran keeps its volume for the retention, and nothing
     /// is wiped before the retention on both clocks has passed.
     #[tokio::test]
-    async fn a_crash_at_each_step_from_the_lease_end_to_the_wipe_keeps_a_used_volume_until_its_retention() {
+    async fn a_crash_at_each_step_from_the_lease_end_to_the_wipe_keeps_a_used_volume_until_its_retention(
+    ) {
         for crash_after in ["placement", "start", "withdraw"] {
             let dir = std::env::temp_dir().join(format!("pgdb-crash-{}", Uuid::new_v4()));
             let engine = Arc::new(FakeEngine::default());
@@ -1374,7 +1375,9 @@ mod caller_tests {
                 .find(|(entry_id, _)| entry_id == &id);
             if crash_after == "placement" {
                 // Placed, never started: the placement recorded no deadline, so nothing is wiped.
-                assert!(retention.is_none() || retention.as_ref().unwrap().1.chain_period_secs == 0);
+                assert!(
+                    retention.is_none() || retention.as_ref().unwrap().1.chain_period_secs == 0
+                );
             } else {
                 assert!(
                     retention.is_some(),
@@ -1383,6 +1386,46 @@ mod caller_tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Item 8: a tenant stops a lease that holds a running database. The lease's stop retains the database
+    /// through the one retention function: the record becomes Retained, the chain keeps the volume for the
+    /// full period, and the volume is not removed.
+    #[tokio::test]
+    async fn a_tenant_stop_of_a_running_database_retains_its_volume_for_the_full_period() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("tenant-stop");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([10u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-stop", 11).await;
+        let until = 1_900_000_000i64;
+        let retained = state
+            .retain_databases_of_lease("lease-stop", until)
+            .expect("retain");
+        assert_eq!(retained, vec![id.clone()]);
+        assert_eq!(
+            state.workload(&id).expect("record").phase,
+            agent_core::local_state::WorkloadPhase::Retained
+        );
+        let entry = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == &id)
+            .map(|(_, entry)| entry)
+            .expect("retention");
+        assert_eq!(entry.retained_until, Some(until));
+        assert_eq!(
+            entry.chain_period_secs,
+            agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS
+        );
+        assert_eq!(entry.volume_name, instance.volume_name);
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a retained database lost its volume at the stop"
+        );
     }
 
     /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
@@ -2290,7 +2333,7 @@ mod caller_tests {
             ..path(true, &mine, &a)
         };
         let tenant = TenantAccount::from_committed_lease([7u8; 32]);
-        place(
+        let (instance, _) = place(
             &engine,
             &st,
             &p,
@@ -2302,7 +2345,16 @@ mod caller_tests {
             1,
         )
         .await
-        .expect("placed");
+        .expect("placed")
+        .expect("a database");
+        // The database runs before its container goes: a start that succeeds is a run.
+        engine
+            .start(
+                &instance.container_id,
+                agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
+            )
+            .await
+            .expect("started");
         let mut memory = HashMap::new();
         recheck_write_gate(&engine, &p, 2, &mut memory)
             .await
@@ -2341,6 +2393,27 @@ mod caller_tests {
             state.workload(db_id.as_str()).expect("record").phase,
             WorkloadPhase::Failed,
             "a container that is gone is Failed at once, not left Starting"
+        );
+        // Item 6: the database's end writes its retention, and its volume is kept, not removed.
+        let retention = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(id, _)| id == &db_id)
+            .map(|(_, entry)| entry);
+        let entry = retention.expect("a database that gets Failed has a retention");
+        assert_eq!(
+            entry.chain_period_secs,
+            agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            "a database that may have run gets the full retention period"
+        );
+        assert!(
+            entry.retained_until.is_some(),
+            "the host deadline is written at the end"
+        );
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a gone container's volume was removed at once"
         );
     }
 

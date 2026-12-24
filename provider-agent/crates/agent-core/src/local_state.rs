@@ -96,6 +96,8 @@ const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP76: a database whose container was ever created. Kept apart from the retention entries.
 const CREATED_TREE: &str = "database-container-created-v1";
+/// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
+const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
@@ -753,6 +755,7 @@ pub struct LocalState {
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
     created: sled::Tree,
+    unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
@@ -797,6 +800,7 @@ impl LocalState {
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let created = database.open_tree(CREATED_TREE)?;
+        let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         Ok(Self {
@@ -827,6 +831,7 @@ impl LocalState {
             chain: RwLock::new(ChainScope::Off),
             retention,
             created,
+            unowned,
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
@@ -2113,6 +2118,30 @@ impl LocalState {
         Ok(Some(entry))
     }
 
+    /// Records a database volume whose end had no tenant and no retention entry: the volume is kept, and
+    /// each start reports it.
+    pub fn note_unowned_database_volume(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.unowned.insert(
+            workload_id.as_bytes(),
+            database_volume_name(workload_id).as_bytes(),
+        )?;
+        self.unowned.flush()?;
+        Ok(())
+    }
+
+    /// The database volumes that are kept with no retention entry, as (record id, volume name).
+    pub fn unowned_database_volumes(&self) -> Result<Vec<(String, String)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.unowned.iter() {
+            let (key, value) = item?;
+            out.push((
+                String::from_utf8_lossy(&key).into_owned(),
+                String::from_utf8_lossy(&value).into_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
     /// DP87: forgets that a container was created, once its volume is gone, so a later entry does not
     /// claim a volume that no longer exists.
     pub fn forget_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
@@ -2170,6 +2199,9 @@ impl LocalState {
         self.retention
             .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
         self.retention.flush()?;
+        // An entry now exists, so the volume is no longer unowned.
+        self.unowned.remove(workload_id.as_bytes())?;
+        self.unowned.flush()?;
         Ok(true)
     }
 
@@ -4212,7 +4244,10 @@ mod end_retention_tests {
         let made = state
             .end_database_retention(id, None, true, 1_000)
             .expect("end");
-        assert!(!made, "an end with no tenant reported a retention it could not write");
+        assert!(
+            !made,
+            "an end with no tenant reported a retention it could not write"
+        );
         assert!(state
             .volume_retentions()
             .expect("read")
@@ -4241,8 +4276,7 @@ mod end_retention_tests {
             .expect("entry");
         assert_eq!(entry.retained_until, Some(5_000));
         assert_eq!(
-            entry.chain_period_secs,
-            DATABASE_VOLUME_RETENTION_SECS,
+            entry.chain_period_secs, DATABASE_VOLUME_RETENTION_SECS,
             "a later never-ran end shortened the retention"
         );
         let _ = std::fs::remove_dir_all(&dir);
