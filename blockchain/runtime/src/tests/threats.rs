@@ -111,7 +111,16 @@ fn submit(provider: &interface::AccountId, round: u64, scores: &[(interface::Acc
 }
 
 fn close(provider: &interface::AccountId, round: u64, caller: &interface::AccountId) {
-    start_round(round + 1);
+    close_at(provider, round, round + 1, caller);
+}
+
+fn close_at(
+    provider: &interface::AccountId,
+    round: u64,
+    current: u64,
+    caller: &interface::AccountId,
+) {
+    start_round(current);
     assert_ok!(NetworkValidator::close_round(
         signed(caller),
         provider.clone(),
@@ -549,5 +558,42 @@ fn a_suspension_outlasts_leaving_and_returning() {
         });
         execute(propose(&members[0], &members, reinstate));
         assert_eq!(status(), ValidatorStatus::Active);
+    });
+}
+
+/// Collusion with seats missing. Two of a committee's five validators agree a
+/// score and two others are silent.
+///
+/// Must hold: the score stays where it was, or at the fifth's submission (ADR-011
+/// Amendment 3); and two silent seats do not stop the other three.
+#[test]
+fn two_seats_do_not_set_a_score_when_others_are_silent() {
+    let committee: Vec<_> = (1..=5).map(id).collect();
+    let provider = id(50);
+    let accounts = [&committee[..], core::slice::from_ref(&provider)].concat();
+    let all = |seats: &[interface::AccountId], score: u16| -> Vec<_> {
+        seats.iter().map(|v| (v.clone(), score)).collect()
+    };
+    // With seats missing, a round closes once it no longer takes evidence.
+    let close_late = |round: u64| {
+        start_round(round + 1);
+        close_at(&provider, round, round + 2, &committee[2]);
+    };
+    chain(&accounts).execute_with(|| {
+        register_provider(&provider);
+        committee.iter().for_each(register);
+        start_round(1);
+        submit(&provider, 1, &all(&committee, 4_000));
+        close(&provider, 1, &committee[4]);
+        assert_eq!(score(&provider), 4_000);
+
+        let split = [all(&committee[..2], 10_000), all(&committee[2..3], 4_000)].concat();
+        submit(&provider, 2, &split);
+        close_late(2);
+        assert_eq!(score(&provider), 4_000);
+
+        submit(&provider, 4, &all(&committee[2..], 2_000));
+        close_late(4);
+        assert_eq!(score(&provider), 2_000);
     });
 }
