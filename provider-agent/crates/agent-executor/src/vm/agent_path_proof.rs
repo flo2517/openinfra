@@ -924,3 +924,145 @@ async fn a_vm_is_stopped_when_its_lease_ends() {
     agent.terminate();
     drop(client);
 }
+
+/// Reloads the isolation table as the Agent loads it: the uid rule for the VMMs, the resolvers
+/// of this host, and the given operator ranges. The probe's control uses it, and the workflow's
+/// own load is the same call without ranges.
+fn load_isolation_table(allow: &[crate::isolation::Cidr], id_range: (u32, u32)) {
+    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let dns = crate::isolation::resolvers(&resolv);
+    let script = crate::isolation::ruleset_for_vms(allow, &dns, Some(id_range));
+    let file = tempfile::NamedTempFile::new().expect("a ruleset file");
+    std::fs::write(file.path(), &script).expect("write the ruleset");
+    let status = Command::new("nft")
+        .arg("-f")
+        .arg(file.path())
+        .status()
+        .expect("run nft");
+    assert!(status.success(), "loading the isolation table failed");
+}
+
+/// The isolation probe of one guest: starts a VM, waits for its probe line, stops the VM, and
+/// returns the line.
+async fn probe_a_fresh_guest(
+    executor: &VmExecutor,
+    sockets: &Path,
+    sha256: &str,
+    workload_id: &str,
+) -> String {
+    executor
+        .deploy(request(workload_id, sha256))
+        .await
+        .expect("deploy the probe guest");
+    let serial = sockets.join(key_of(workload_id)).join("api.serial.log");
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    let line = loop {
+        if let Some(line) = isolation_line(&serial) {
+            break line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the probe result never reached the serial log\n{}",
+            serial_tail(sockets, workload_id)
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    let slot = slot_of(sockets, workload_id);
+    executor
+        .stop(workload_id)
+        .await
+        .expect("stop the probe guest");
+    let left = traces_left(sockets, workload_id, slot, &key_of(workload_id));
+    assert!(left.is_empty(), "after the probe: {left:?}");
+    line
+}
+
+/// The control of the isolation probe (ADR-079 amendment 1, item 4): the same probe, against the
+/// Agent's own host listener, is refused with the rule loaded as the workflow loads it, reached
+/// with the rule's gateway range allowed, and refused again once that range is removed. So the
+/// rule, and nothing else, is what stops the traffic. The table is restored when the proof ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn the_isolation_probe_is_refused_without_its_rule_and_reached_with_it() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let id_range_text = required("OPENINFRA_AGENT_VM_ID_RANGE");
+    let (uid_first, uid_last) = id_range_text
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
+        .expect("the uid range");
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
+    let mut executor = VmExecutor::connect(state, proof_settings(&sockets))
+        .await
+        .expect("the VM backend starts");
+    executor.image_fetcher = Arc::new(LocalImage {
+        path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+        sha256: sha256.clone(),
+    });
+    // The probe's target: the Agent's own listener on the host, which the rule governs.
+    let _host_listener = TcpListener::bind(("0.0.0.0", HOST_PORT)).expect("host listener");
+
+    // The first slot is the one the probe guests take, since each one stops before the next starts.
+    let gateway = subnet.addresses_for(0).expect("slot 0").gateway;
+    let allow: Vec<crate::isolation::Cidr> =
+        vec![format!("{gateway}/32").parse().expect("a range")];
+
+    // Restores the table the workflow loads, even when an assertion fails.
+    struct Restore<'a>(&'a [crate::isolation::Cidr], (u32, u32));
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            load_isolation_table(self.0, self.1);
+        }
+    }
+    let _restore = Restore(&[], (uid_first, uid_last));
+
+    // A. The rule as the workflow loads it: the probe is refused.
+    load_isolation_table(&[], (uid_first, uid_last));
+    let refused = probe_a_fresh_guest(
+        &executor,
+        &sockets,
+        &sha256,
+        "5f0c2a10-0000-4000-8000-000000000010",
+    )
+    .await;
+    eprintln!("proof: {refused}");
+    assert!(
+        refused.contains(&format!("host_{HOST_PORT}=blocked")),
+        "without the rule the host was reached: {refused}"
+    );
+
+    // B. The gateway's range allowed: the same probe reaches the host listener.
+    load_isolation_table(&allow, (uid_first, uid_last));
+    let reached = probe_a_fresh_guest(
+        &executor,
+        &sockets,
+        &sha256,
+        "5f0c2a10-0000-4000-8000-000000000011",
+    )
+    .await;
+    eprintln!("proof: {reached}");
+    assert!(
+        reached.contains(&format!("host_{HOST_PORT}=open")),
+        "with the rule the host was not reached: {reached}"
+    );
+
+    // C. The range removed again: refused again.
+    load_isolation_table(&[], (uid_first, uid_last));
+    let refused_again = probe_a_fresh_guest(
+        &executor,
+        &sockets,
+        &sha256,
+        "5f0c2a10-0000-4000-8000-000000000012",
+    )
+    .await;
+    eprintln!("proof: {refused_again}");
+    assert!(
+        refused_again.contains(&format!("host_{HOST_PORT}=blocked")),
+        "with the rule removed the host was reached: {refused_again}"
+    );
+    eprintln!("proof: the probe is refused, reached and refused again: the rule is what stops it");
+}
