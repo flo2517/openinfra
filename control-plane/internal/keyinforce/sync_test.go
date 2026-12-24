@@ -152,3 +152,127 @@ func TestRefreshIsLimitedPerProvider(t *testing.T) {
 		t.Fatalf("chain reads: %d, want 1", reader.calls)
 	}
 }
+
+// TestAReplacedKeyIsRefusedWhenTheNewKeyIsAlreadyInTheTable is RA39: another provider already holds the new key, so the
+// rotation cannot be stored. The provider is marked unknown, and its replaced key stays refused.
+func TestAReplacedKeyIsRefusedWhenTheNewKeyIsAlreadyInTheTable(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	other := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	next := rotated(t, account, 1, 100)
+	if _, err := pool.Exec(ctx, `UPDATE providers SET present_public_key = $1 WHERE public_key = $2`, next.PresentKey[:], other[:]); err != nil {
+		t.Fatal(err)
+	}
+	reader := &fakeReader{reads: []keyinforce.Read{readOf(next)}}
+	if err := keyinforce.NewSyncer(store, reader, quietLogger(), time.Minute).SyncOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Unknown {
+		t.Fatal("the replaced key stayed in force without a mark")
+	}
+}
+
+// TestAnOlderReadDoesNotClearTheMark is RA43: a read at a smaller counter than the one the mark holds must not clear it,
+// or the replaced key would be accepted again.
+func TestAnOlderReadDoesNotClearTheMark(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	if err := store.MarkUnknown(ctx, account, 1, 100); err != nil {
+		t.Fatal(err)
+	}
+	stale := readOf(keyinforce.Key{Account: account, PresentKey: account, Rotations: 0, Block: 99})
+	reader := &fakeReader{reads: []keyinforce.Read{stale}}
+	if err := keyinforce.NewSyncer(store, reader, quietLogger(), time.Minute).SyncOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Unknown {
+		t.Fatal("an older read cleared the unknown mark")
+	}
+}
+
+// TestAFrozenHeadDoesNotMakeAKeyFresh is RA44: a read at the block already stored moves no freshness.
+func TestAFrozenHeadDoesNotMakeAKeyFresh(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	key := rotated(t, account, 1, 100)
+	if err := store.Apply(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if err := store.Apply(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.CheckedAt.Equal(first.CheckedAt) {
+		t.Fatalf("a read at the same finalized block moved the freshness from %v to %v", first.CheckedAt, second.CheckedAt)
+	}
+}
+
+// gatedReader blocks reads of one account until released, so a slow read can be held while others are made.
+type gatedReader struct {
+	blocked [32]byte
+	release chan struct{}
+}
+
+func (g *gatedReader) ReadKeysInForce(ctx context.Context, accounts [][32]byte) ([]keyinforce.Read, error) {
+	if len(accounts) == 1 && accounts[0] == g.blocked {
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, nil
+}
+
+// TestASlowReadDoesNotHoldUpOtherRefreshes is RA46: one slow chain read must not hold up another account's refresh,
+// and a caller waiting on the slow read gives up at its own deadline.
+func TestASlowReadDoesNotHoldUpOtherRefreshes(t *testing.T) {
+	slow := [32]byte{1}
+	other := [32]byte{2}
+	reader := &gatedReader{blocked: slow, release: make(chan struct{})}
+	syncer := keyinforce.NewSyncer(nil, reader, quietLogger(), 0)
+	done := make(chan struct{})
+	go func() {
+		_, _ = syncer.Refresh(context.Background(), slow)
+		close(done)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	started := time.Now()
+	if _, err := syncer.Refresh(context.Background(), other); err != nil {
+		t.Fatalf("another account's refresh: %v", err)
+	}
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("another account's refresh took %v behind a slow read", took)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if _, err := syncer.Refresh(waitCtx, slow); err == nil {
+		t.Fatal("a caller waiting on the slow read did not give up at its deadline")
+	}
+	close(reader.release)
+	<-done
+}

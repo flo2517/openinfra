@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/keyinforce"
 	"github.com/openinfra/network/internal/providerjoin"
 )
 
@@ -53,7 +54,8 @@ func TestAProviderWithoutAChainReadIsRefusedWhenAgeIsSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
-	repo.SetKeyMaxAge(time.Minute)
+	keyinforce.SetMaxAge(time.Minute)
+	t.Cleanup(func() { keyinforce.SetMaxAge(0) })
 	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); !errors.Is(err, providerjoin.ErrKeyReadStale) {
 		t.Fatalf("never read: %v, want ErrKeyReadStale", err)
 	}

@@ -244,7 +244,8 @@ func (s *Service) identityWithRefresh(ctx context.Context, providerID string, ve
 	if verify(identity.PublicKey) {
 		return identity, true, nil
 	}
-	if s.keyRefresher == nil || len(identity.Account) != 32 {
+	// Only an ACTIVE provider causes a chain read (RA46): a provider that is not active is refused without one.
+	if s.keyRefresher == nil || len(identity.Account) != 32 || identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		return identity, false, nil
 	}
 	var account [32]byte

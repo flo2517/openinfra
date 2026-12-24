@@ -495,6 +495,8 @@ A rotated provider cannot get its account's composite key back without re-joinin
 ```sql
 ALTER TABLE providers DROP COLUMN IF EXISTS key_in_force_unknown;
 ALTER TABLE providers DROP COLUMN IF EXISTS key_checked_at;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_rotations;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_block;
 ```
 Rolling this back loses the read times and the unknown marks. A provider whose key in force is
 unknown would then be accepted again under the key it had. Roll back only while no provider is marked unknown.

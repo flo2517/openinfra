@@ -34,6 +34,18 @@ type Syncer struct {
 
 	mu          sync.Mutex
 	lastRefresh map[[32]byte]time.Time
+	inflight    map[[32]byte]*refreshCall
+	// slots limits how many chain reads for refreshes run at once (RA46).
+	slots chan struct{}
+}
+
+// maxConcurrentRefresh is the number of refresh reads that may run at once across all accounts.
+const maxConcurrentRefresh = 4
+
+// refreshCall is one refresh read that others may wait on (single flight, RA46).
+type refreshCall struct {
+	done chan struct{}
+	err  error
 }
 
 // NewSyncer returns a Syncer. minRefresh limits how often one account is read again on a refresh request.
@@ -45,6 +57,8 @@ func NewSyncer(store *Store, reader Reader, logger *slog.Logger, minRefresh time
 		minRefresh:  minRefresh,
 		now:         time.Now,
 		lastRefresh: map[[32]byte]time.Time{},
+		inflight:    map[[32]byte]*refreshCall{},
+		slots:       make(chan struct{}, maxConcurrentRefresh),
 	}
 }
 
@@ -68,22 +82,58 @@ func (y *Syncer) SyncOnce(ctx context.Context) error {
 
 // Refresh reads one account again, at most once per minRefresh. It is the one extra read a signature by a key
 // the Control Plane does not hold causes before it is refused. It reports whether a read was made.
+//
+// The chain read runs without the lock, so one slow read cannot hold up the others (RA46). A caller that arrives while
+// a read for its account is in flight waits for that read, and gives up when its own context ends.
 func (y *Syncer) Refresh(ctx context.Context, account [32]byte) (bool, error) {
 	y.mu.Lock()
-	defer y.mu.Unlock()
+	if call, ok := y.inflight[account]; ok {
+		y.mu.Unlock()
+		select {
+		case <-call.done:
+			return false, call.err
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
 	now := y.now()
 	if last, ok := y.lastRefresh[account]; ok && now.Sub(last) < y.minRefresh {
+		y.mu.Unlock()
 		return false, nil
 	}
 	y.lastRefresh[account] = now
-	reads, err := y.reader.ReadKeysInForce(ctx, [][32]byte{account})
-	if err != nil {
-		return false, err
+	call := &refreshCall{done: make(chan struct{})}
+	y.inflight[account] = call
+	y.mu.Unlock()
+
+	call.err = y.readOne(ctx, account)
+
+	y.mu.Lock()
+	delete(y.inflight, account)
+	y.mu.Unlock()
+	close(call.done)
+	return true, call.err
+}
+
+// readOne makes one chain read for one account and stores it. It holds a slot for the read and the lock only for
+// storing.
+func (y *Syncer) readOne(ctx context.Context, account [32]byte) error {
+	select {
+	case y.slots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+	reads, err := y.reader.ReadKeysInForce(ctx, [][32]byte{account})
+	<-y.slots
+	if err != nil {
+		return err
+	}
+	y.mu.Lock()
+	defer y.mu.Unlock()
 	for _, read := range reads {
 		y.apply(ctx, read)
 	}
-	return true, nil
+	return nil
 }
 
 // Run calls SyncOnce now and then every interval, until ctx ends. A failed read is logged and does not stop the loop:
@@ -127,7 +177,7 @@ func (y *Syncer) apply(ctx context.Context, read Read) {
 	}
 	// A rotation the chain shows that cannot be stored (RA39). The provider is refused, including under its
 	// replaced key, until a read is stored. The operator is told here and in the refusals.
-	if markErr := y.store.MarkUnknown(ctx, read.Account); markErr != nil {
+	if markErr := y.store.MarkUnknown(ctx, read.Account, read.Rotations, read.Block); markErr != nil {
 		y.logger.Error("key in force: mark unknown failed", "error", markErr)
 	}
 	y.logger.Error("key in force: the chain shows a key the Control Plane cannot store; the provider is refused until it can", "error", err, "rotations", read.Rotations)

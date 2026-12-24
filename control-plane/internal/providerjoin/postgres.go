@@ -14,17 +14,12 @@ import (
 )
 
 type PostgresRepository struct {
-	pool      *pgxpool.Pool
-	keyMaxAge time.Duration
+	pool *pgxpool.Pool
 }
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
-
-// SetKeyMaxAge sets how old the last stored chain read of a provider's key in force may be before the provider is
-// refused. Zero leaves the age unchecked, for a Control Plane without a chain.
-func (r *PostgresRepository) SetKeyMaxAge(maxAge time.Duration) { r.keyMaxAge = maxAge }
 
 // ProviderIdentity returns a provider's account and key in force (ADR-045 Amendment 9 §1). A provider whose key in
 // force is pending or unknown is refused, and so is one whose last read is older than the configured age.
@@ -42,7 +37,7 @@ func (r *PostgresRepository) ProviderIdentity(ctx context.Context, providerID st
 	if err != nil {
 		return ProviderIdentity{}, err
 	}
-	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, r.keyMaxAge, time.Now()); err != nil {
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
 		return ProviderIdentity{}, err
 	}
 	identity.Status = sharedv1.NodeStatus(nodeStatus)

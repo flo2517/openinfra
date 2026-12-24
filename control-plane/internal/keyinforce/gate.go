@@ -2,8 +2,19 @@ package keyinforce
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 )
+
+// maxAgeNanos is the age after which a stored read of a key in force is refused, for every reader in the process.
+// One value, so no reader can apply a different rule (RA45). Zero leaves the age unchecked.
+var maxAgeNanos atomic.Int64
+
+// SetMaxAge sets the process-wide maximum age of a stored read of a key in force. It is set once at startup.
+func SetMaxAge(d time.Duration) { maxAgeNanos.Store(int64(d)) }
+
+// MaxAge returns the process-wide maximum age.
+func MaxAge() time.Duration { return time.Duration(maxAgeNanos.Load()) }
 
 // ErrNotInForce refuses a provider whose key in force the Control Plane cannot vouch for: the provider has rotated
 // (refused until the composite key path lands, ADR-045 Amendment 9 §1), a rotation waits for its composite key, or a

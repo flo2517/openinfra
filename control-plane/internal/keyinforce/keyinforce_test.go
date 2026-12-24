@@ -469,7 +469,7 @@ func TestMarkUnknownKeepsTheStoredKeyAndFlagsIt(t *testing.T) {
 	if err := store.Apply(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkUnknown(ctx, account); err != nil {
+	if err := store.MarkUnknown(ctx, account, 1, 100); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Current(ctx, account)
@@ -488,7 +488,7 @@ func TestASuccessfulReadClearsTheUnknownMarkAndRecordsItsTime(t *testing.T) {
 	pool := open()
 	account := insertProvider(t, ctx, pool)
 	store := keyinforce.New(pool)
-	if err := store.MarkUnknown(ctx, account); err != nil {
+	if err := store.MarkUnknown(ctx, account, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	before := time.Now().Add(-time.Second)

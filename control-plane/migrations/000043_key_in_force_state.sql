@@ -7,4 +7,6 @@
 
 ALTER TABLE providers
     ADD COLUMN IF NOT EXISTS key_checked_at timestamptz,
-    ADD COLUMN IF NOT EXISTS key_in_force_unknown boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS key_in_force_unknown boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS key_unknown_rotations bigint,
+    ADD COLUMN IF NOT EXISTS key_unknown_block bigint;

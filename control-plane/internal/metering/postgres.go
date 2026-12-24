@@ -29,14 +29,15 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 func (r *PostgresRepository) ProviderPublicKey(ctx context.Context, providerID string) (ed25519.PublicKey, error) {
 	var publicKey []byte
 	var rotated, pending, unknown bool
-	err := r.pool.QueryRow(ctx, `SELECT COALESCE(present_public_key, public_key), (present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown FROM providers WHERE provider_id = $1`, providerID).Scan(&publicKey, &rotated, &pending, &unknown)
+	var checkedAt *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(present_public_key, public_key), (present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at FROM providers WHERE provider_id = $1`, providerID).Scan(&publicKey, &rotated, &pending, &unknown, &checkedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrProviderNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := keyinforce.CheckInForce(rotated, pending, unknown, nil, 0, time.Now()); err != nil {
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
 		return nil, err
 	}
 	return ed25519.PublicKey(publicKey), nil
@@ -45,14 +46,15 @@ func (r *PostgresRepository) ProviderPublicKey(ctx context.Context, providerID s
 func (r *PostgresRepository) ProviderCompositeKey(ctx context.Context, providerID string) ([]byte, error) {
 	var compositeKey []byte
 	var rotated, pending, unknown bool
-	err := r.pool.QueryRow(ctx, `SELECT composite_public_key, (present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown FROM providers WHERE provider_id = $1`, providerID).Scan(&compositeKey, &rotated, &pending, &unknown)
+	var checkedAt *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT composite_public_key, (present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at FROM providers WHERE provider_id = $1`, providerID).Scan(&compositeKey, &rotated, &pending, &unknown, &checkedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrProviderNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := keyinforce.CheckInForce(rotated, pending, unknown, nil, 0, time.Now()); err != nil {
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
 		return nil, err
 	}
 	return compositeKey, nil

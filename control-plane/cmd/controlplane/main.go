@@ -301,7 +301,7 @@ func run() error {
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
 	// ADR-045 Amendment 9 §1: the key in force comes from the chain at one finalized block, kept current by a sync
 	// that also serves the one read a refused signature may cause.
-	if err := startKeyInForceSync(ctx, pool, chainClient, providerRepository, service); err != nil {
+	if err := startKeyInForceSync(ctx, pool, chainClient, service); err != nil {
 		return err
 	}
 	service.SetWorkloadService(workloadService)

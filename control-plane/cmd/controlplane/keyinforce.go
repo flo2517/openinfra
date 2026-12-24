@@ -43,7 +43,7 @@ func envDurationOr(name string, fallback time.Duration) (time.Duration, error) {
 
 // startKeyInForceSync keeps the stored keys in force current from the chain (ADR-045 Amendment 9 §1). A provider
 // whose last read is older than OPENINFRA_KEY_IN_FORCE_MAX_AGE is refused until the next read is stored.
-func startKeyInForceSync(ctx context.Context, pool *pgxpool.Pool, chain *blockchainbridge.RPCClient, repository *providerjoin.PostgresRepository, service *providerjoin.Service) error {
+func startKeyInForceSync(ctx context.Context, pool *pgxpool.Pool, chain *blockchainbridge.RPCClient, service *providerjoin.Service) error {
 	interval, err := envDurationOr("OPENINFRA_KEY_IN_FORCE_INTERVAL", 30*time.Second)
 	if err != nil {
 		return err
@@ -56,8 +56,8 @@ func startKeyInForceSync(ctx context.Context, pool *pgxpool.Pool, chain *blockch
 	if err != nil {
 		return err
 	}
+	keyinforce.SetMaxAge(maxAge)
 	syncer := keyinforce.NewSyncer(keyinforce.New(pool), chainKeyReader{chain: chain}, slog.Default(), minRefresh)
-	repository.SetKeyMaxAge(maxAge)
 	service.SetKeyRefresher(syncer)
 	go syncer.Run(ctx, interval)
 	return nil
