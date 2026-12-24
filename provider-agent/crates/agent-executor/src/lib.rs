@@ -2619,6 +2619,15 @@ const UNMEASURED_SAMPLES_ALERT: u32 = 3;
 /// How often every running workload's container is checked. With the 15 s
 /// heartbeat, a stop that Docker's events missed is reported within a minute.
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+/// How often the Agent reads its own running containers' usage. A statement only
+/// asks about once an hour, and the time since the last reading is unpaid when a
+/// container crashes.
+const USAGE_READ_INTERVAL: Duration = Duration::from_secs(60);
+/// Docker takes a second or two per reading. One that does not answer is left
+/// for the next round, and gives the workload's sampling lock back.
+const USAGE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many containers are read at once.
+const USAGE_READ_CONCURRENCY: usize = 8;
 
 /// The container that must be running, when the record says that it does.
 fn watched_container(record: &WorkloadRecord) -> Option<&str> {
@@ -2639,8 +2648,8 @@ fn lost_container(record: &WorkloadRecord) -> Option<&str> {
     record.container_id.as_deref()
 }
 
-/// The report is repeated every this many failed samples (one a minute while
-/// the workload's escrow is watched).
+/// The report is repeated every this many failed samples, about one a minute
+/// (two while the workload's escrow is watched).
 const UNMEASURED_SAMPLES_REPEAT: u32 = 30;
 
 /// Whether the `failures`-th failed sample in a row is reported as an error.
@@ -4781,17 +4790,182 @@ impl DockerExecutor {
         }
     }
 
-    /// Forgets the last readings of a workload about to start: the time it was
-    /// stopped lies between them and the next one, and is not billed. A sample
-    /// under way ends first, or it would put its reading back.
-    async fn new_usage_baseline(&self, workload_id: &str) {
-        let sampling = Arc::clone(
+    fn sampling_lock(&self, workload_id: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
             self.sampling
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .entry(workload_id.to_string())
                 .or_default(),
-        );
+        )
+    }
+
+    /// Reads the usage of every running container each [`USAGE_READ_INTERVAL`]
+    /// and adds it to the lease's stored totals. Never returns.
+    pub async fn read_usage(&self) {
+        let mut tick = tokio::time::interval(USAGE_READ_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            if let Err(error) = self.read_usage_once(now).await {
+                error!(%error, "could not list the workloads whose usage is read");
+            }
+        }
+    }
+
+    async fn read_usage_once(&self, now: u64) -> Result<()> {
+        let running = self
+            .state
+            .workloads()?
+            .into_iter()
+            .filter(|record| watched_container(record).is_some());
+        futures_util::stream::iter(running)
+            .for_each_concurrent(USAGE_READ_CONCURRENCY, |record| async move {
+                let workload_id = &record.workload_id;
+                // Until the totals are written nothing moves, so a reading that
+                // is dropped here is inside the next one.
+                match tokio::time::timeout(USAGE_READ_TIMEOUT, self.read_one(workload_id, now)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(workload_id, %error, "usage reading not stored; the next one covers it");
+                    }
+                    Err(_) => self.note_unmeasured(
+                        workload_id,
+                        &ExecutorError::Engine("Docker did not answer in time".to_string()),
+                    ),
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    /// One local reading. It signs nothing and does not move the statement's
+    /// period.
+    async fn read_one(&self, workload_id: &str, now: u64) -> Result<()> {
+        let sampling = self.sampling_lock(workload_id);
+        let _one_at_a_time = sampling.lock().await;
+        let record = self.state.workload(workload_id)?;
+        if record.phase == WorkloadPhase::Running {
+            self.measure(&record, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Reads a workload's counters, adds what it used since the last reading to
+    /// its lease's totals, and returns them. The caller holds the workload's
+    /// sampling lock.
+    async fn measure(&self, record: &WorkloadRecord, now: u64) -> Result<UsageTotals> {
+        let workload_id = record.workload_id.as_str();
+        // Usage counts up to the last real sample, never for time after a
+        // failure. Without its meters, a workload that recovers starts from a
+        // new baseline and the gap is not billed.
+        let failed = matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost);
+        if record.phase != WorkloadPhase::Running {
+            self.unmeasured_samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        if failed {
+            self.usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+            self.network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        let sampled_container = record.container_id.as_deref().filter(|_| !failed);
+        let sampled = match sampled_container {
+            Some(container_id) => {
+                match self
+                    .engine
+                    .usage_counters(container_id)
+                    .await
+                    .and_then(|counters| {
+                        counters
+                            .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
+                    }) {
+                    Ok(counters) => {
+                        self.note_measured(workload_id);
+                        Some(counters)
+                    }
+                    Err(error) => {
+                        // The container of a workload that ended may be gone: its
+                        // totals are already stored.
+                        if record.phase == WorkloadPhase::Running {
+                            self.note_unmeasured(workload_id, &error);
+                        }
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        // Egress comes from the workload's veth byte counter (the same host-side read the
+        // bandwidth limiter uses).
+        let egress_bytes = match sampled_container {
+            Some(container_id) => match self.engine.bandwidth(container_id).await {
+                Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
+                Err(error) => {
+                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
+        // The statement carries the lease's running totals (ADR-029
+        // Amendment 1). The meters only restart from zero with the Agent; the
+        // totals do not.
+        let mut meters = self
+            .usage_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut network_meters = self
+            .network_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let observed = sampled.map(|counters| {
+            usage_meter::observe(
+                meters.get(workload_id).copied(),
+                now,
+                counters.cpu_total_ns,
+                counters.memory_bytes,
+            )
+        });
+        let egress = egress_bytes.map(|bytes| {
+            usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
+        });
+        let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
+        // The meters move only once the usage is in the totals.
+        let totals = self.state.add_metering_usage(
+            workload_id,
+            &record.lease_id,
+            UsageTotals {
+                cpu_core_seconds: usage.cpu_core_seconds,
+                ram_mb_seconds: usage.ram_mb_seconds,
+                network_egress_mb: egress.map_or(0, |(_, mb)| mb),
+                ..UsageTotals::default()
+            },
+        )?;
+        if let Some((meter, _)) = observed {
+            meters.insert(workload_id.to_string(), meter);
+        }
+        if let Some((meter, _)) = egress {
+            network_meters.insert(workload_id.to_string(), meter);
+        }
+        Ok(totals)
+    }
+
+    /// Forgets the last readings of a workload about to start: the time it was
+    /// stopped lies between them and the next one, and is not billed. A sample
+    /// under way ends first, or it would put its reading back.
+    async fn new_usage_baseline(&self, workload_id: &str) {
+        let sampling = self.sampling_lock(workload_id);
         let _one_at_a_time = sampling.lock().await;
         self.usage_meters
             .lock()
@@ -5519,120 +5693,13 @@ impl Executor for DockerExecutor {
         max_period_seconds: u64,
     ) -> Result<UsageSample> {
         self.state.workload(workload_id)?;
-        let sampling = Arc::clone(
-            self.sampling
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(workload_id.to_string())
-                .or_default(),
-        );
+        let sampling = self.sampling_lock(workload_id);
         let _one_at_a_time = sampling.lock().await;
         let record = self.state.workload(workload_id)?;
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
-        // Usage counts up to the last real sample, never for time after a
-        // failure. Without its meters, a workload that recovers starts from a
-        // new baseline and the gap is not billed.
-        let failed = matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost);
-        if record.phase != WorkloadPhase::Running {
-            self.unmeasured_samples
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(workload_id);
-        }
-        if failed {
-            self.usage_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(workload_id);
-            self.network_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(workload_id);
-        }
-        let sampled_container = record.container_id.as_deref().filter(|_| !failed);
-        let sampled = match sampled_container {
-            Some(container_id) => {
-                match self
-                    .engine
-                    .usage_counters(container_id)
-                    .await
-                    .and_then(|counters| {
-                        counters
-                            .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
-                    }) {
-                    Ok(counters) => {
-                        self.note_measured(workload_id);
-                        Some(counters)
-                    }
-                    Err(error) => {
-                        // The container of a workload that ended may be gone: its
-                        // totals are already stored.
-                        if record.phase == WorkloadPhase::Running {
-                            self.note_unmeasured(workload_id, &error);
-                        }
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        // Egress comes from the workload's veth byte counter (the same host-side read the
-        // bandwidth limiter uses).
-        let egress_bytes = match sampled_container {
-            Some(container_id) => match self.engine.bandwidth(container_id).await {
-                Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
-                Err(error) => {
-                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
-                    None
-                }
-            },
-            None => None,
-        };
-        // The statement carries the lease's running totals (ADR-029
-        // Amendment 1). The meters only restart from zero with the Agent; the
-        // totals do not.
-        let totals = {
-            let mut meters = self
-                .usage_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut network_meters = self
-                .network_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let observed = sampled.map(|counters| {
-                usage_meter::observe(
-                    meters.get(workload_id).copied(),
-                    now,
-                    counters.cpu_total_ns,
-                    counters.memory_bytes,
-                )
-            });
-            let egress = egress_bytes.map(|bytes| {
-                usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
-            });
-            let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
-            // The meters move only once the usage is in the totals.
-            let totals = self.state.add_metering_usage(
-                workload_id,
-                &record.lease_id,
-                UsageTotals {
-                    cpu_core_seconds: usage.cpu_core_seconds,
-                    ram_mb_seconds: usage.ram_mb_seconds,
-                    network_egress_mb: egress.map_or(0, |(_, mb)| mb),
-                    ..UsageTotals::default()
-                },
-            )?;
-            if let Some((meter, _)) = observed {
-                meters.insert(workload_id.to_string(), meter);
-            }
-            if let Some((meter, _)) = egress {
-                network_meters.insert(workload_id.to_string(), meter);
-            }
-            totals
-        };
+        let totals = self.measure(&record, now).await?;
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
@@ -10619,6 +10686,135 @@ mod tests {
 
     /// Stopped after one minute, started again three minutes later: the reading
     /// at five minutes does not bill the time in between.
+    /// A crash leaves unpaid only the time since the Agent's own last reading,
+    /// however long ago a statement was asked for.
+    #[tokio::test]
+    async fn a_crash_costs_only_the_time_since_the_agents_own_reading() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        executor
+            .state
+            .set_verified_deploy(&workload_id, &id, verified())
+            .expect("commitment");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(512 * 1024 * 1024),
+            });
+        };
+        let now = 1_700_000_000;
+        read(10);
+        let first = executor
+            .usage_summary(&workload_id, now, 3600)
+            .await
+            .expect("first statement");
+        // It works for 30 minutes and 40 seconds.
+        for minute in 1..=30 {
+            read(10 + minute * 60);
+            executor
+                .read_usage_once(now + minute * 60)
+                .await
+                .expect("local reading");
+        }
+        read(10 + 1840);
+        set_exited(&engine, &id);
+        executor.note_exits(Some(&id)).await.expect("check");
+        // Nothing is counted while it is stopped.
+        executor
+            .read_usage_once(now + 1860)
+            .await
+            .expect("local reading");
+        assert!(executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("restart"));
+        read(5);
+        executor
+            .read_usage_once(now + 2460)
+            .await
+            .expect("local reading");
+
+        read(65);
+        let next = executor
+            .usage_summary(&workload_id, now + 2520, 3600)
+            .await
+            .expect("next statement");
+        assert_eq!(
+            (next.cpu_core_seconds, next.ram_mb_seconds),
+            (31 * 60, 31 * 60 * 512)
+        );
+        // The local readings took no sequence and no period.
+        assert_eq!(next.sequence, first.sequence + 1);
+        assert_eq!(next.period_start, first.period_end);
+    }
+
+    /// A container Docker does not answer for holds neither the others nor its
+    /// own lock, and its time is in the next reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_usage_reading_docker_does_not_answer_is_left_for_the_next_round() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let request = new_request();
+            ids.push(request.workload_id.clone());
+            executor
+                .deploy_for_tenant(request, tenant(1))
+                .await
+                .expect("deploy");
+        }
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let billed = || {
+            let mut cpu: Vec<u64> = ids
+                .iter()
+                .map(|id| {
+                    let lease = executor.state.workload(id).expect("record").lease_id;
+                    executor
+                        .state
+                        .metering_totals(id, &lease)
+                        .expect("totals")
+                        .cpu_core_seconds
+                })
+                .collect();
+            cpu.sort_unstable();
+            cpu
+        };
+        let now = 1_700_000_000;
+        read(10);
+        executor.read_usage_once(now).await.expect("baseline");
+
+        read(70);
+        *engine.usage_reading_delays.lock().expect("delays lock") =
+            [Duration::from_secs(3600)].into();
+        let started = tokio::time::Instant::now();
+        executor
+            .read_usage_once(now + 60)
+            .await
+            .expect("local reading");
+        assert_eq!(started.elapsed(), USAGE_READ_TIMEOUT);
+        assert_eq!(billed(), [0, 60]);
+
+        read(130);
+        executor
+            .read_usage_once(now + 120)
+            .await
+            .expect("local reading");
+        assert_eq!(billed(), [120, 120]);
+    }
+
     #[tokio::test]
     async fn the_time_a_crashed_workload_was_stopped_is_not_billed() {
         let directory = tempfile::tempdir().expect("directory");

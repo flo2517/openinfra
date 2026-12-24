@@ -1825,6 +1825,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     };
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
+    let read_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { read_executor.read_usage().await });
 
     // Managed databases share the executor's operation lock with the gate (DP27).
     let managed_operations = docker_executor.operation_lock();

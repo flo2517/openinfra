@@ -803,8 +803,9 @@ The six counters of `MeteringSummary` are totals since the lease began, not figu
   is skipped when it would collect less than `chain.partial_statement_min_charge` (10, above the
   call's fee), when the escrow is paused or disputed, and once the lease is over. The provider pays
   the fee: it is collecting its own pay.
-- Usage counts up to the last real sample. A failed or lost workload is not sampled, and one that
-  recovers starts from a new baseline.
+- Usage counts up to the last real sample. The Agent samples its running containers itself every
+  minute, so a crash leaves about a minute unpaid. A failed or lost workload is not sampled, and
+  one that recovers starts from a new baseline.
 - A charge too large for the balance type is capped like any other charge above `max_charge`.
 
 Known limits:
