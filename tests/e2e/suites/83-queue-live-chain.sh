@@ -151,6 +151,10 @@ fi
 declare -a stopped_services=()
 for svc in provider-agent provider-agent-2 provider-agent-3; do
   "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  # Withdraw the Agent's offer from the finalized chain first (pause returns once the offer is
+  # gone, about 12 s here). The pause outlives a restart, so the cleanup resumes it.
+  "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent pause >/dev/null 2>&1 \
+    || fail "could not pause $svc: its offer may still be on chain"
   "${compose[@]}" stop "$svc" >/dev/null \
     || fail "could not stop $svc -- the suite's candidate-set fixture needs it down"
   svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
@@ -162,7 +166,15 @@ for svc in provider-agent provider-agent-2 provider-agent-3; do
   stopped_services+=("$svc")
 done
 if [[ ${#stopped_services[@]} -gt 0 ]]; then
-  register_cleanup "${compose[*]} start ${stopped_services[*]} >/dev/null 2>&1 || true"
+  # Start the stopped Agents, then resume them: a paused Agent offers nothing after a restart.
+  restore_compose_agents() {
+    local svc
+    "${compose[@]}" start "$@" >/dev/null 2>&1 || true
+    for svc in "$@"; do
+      "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent resume >/dev/null 2>&1 || true
+    done
+  }
+  register_cleanup "restore_compose_agents ${stopped_services[*]}"
   log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
 fi
 
