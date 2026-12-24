@@ -207,9 +207,9 @@ Start-up repair and the repair command (QG102, QG99 proof):
   has no append to refuse, so without this it would wait for traffic. A quorum that holds nothing there ends the chain at once.
 - The repair command refuses to run unless its store and state directories already exist, every option is given (the state
   directory included), and no running node holds the state directory's lock. Each of these removes a vote for good otherwise.
-- Proof, with five real queuenode processes and real keys: a replica stopped during two sends restarts, repairs, and then
-  confirms the next send with all five (test run 24 Dec; the test is not committed because it depends on the audit probe's
-  harness).
+- Proof, with five real queuenode processes built from this tree and real keys: TestQueueRepairAcrossRealProcesses (in
+  cmd/tenantctl). A replica stopped during two sends comes back with no new traffic, repairs itself, and confirms the next send
+  with all five.
 
 Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
 

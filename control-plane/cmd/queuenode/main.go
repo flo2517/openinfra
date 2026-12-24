@@ -192,12 +192,12 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		auto.Store = store
 		fmt.Fprintf(out, "self-started repair on: %d peer(s), replica sets from the bundles\n", len(peers))
 		go repairLoop(auto, stop)
-		// A restarted replica may be behind with no append to refuse: ask for the next sequence of each
-		// chain once at start. A quorum that holds nothing there ends the chain at once (ErrNotHeld).
+		// A restarted replica may be behind with no append to refuse. Ask for one round of sequences past
+		// its tip: the repair walks the chain until a sequence no quorum holds, which ends it (ErrNotHeld).
 		for _, b := range bundleByQueue {
 			for _, pub := range b.Policy.Producers {
 				id := compositesig.ShortID(pub)
-				auto.Note(b.QueueID, id, store.Tip(b.QueueID, id)+1)
+				auto.Note(b.QueueID, id, store.Tip(b.QueueID, id)+queuenode.RepairRoundEntries)
 			}
 		}
 	}
