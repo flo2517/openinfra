@@ -37,6 +37,14 @@ type StaleEntry struct {
 // still check out.
 func ResolveReplicas(ctx context.Context, genesis [32]byte, commitment [32]byte, entries []ReplicaEntry,
 	keys KeyReader, now time.Time, w int) ([]SignedReplica, []StaleEntry, error) {
+	accounts := make([][32]byte, 0, len(entries))
+	for _, e := range entries {
+		accounts = append(accounts, e.Provider)
+	}
+	_, presentKeys, err := keys.KeysAtFinalized(ctx, accounts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("finalized keys not readable: %w", err)
+	}
 	providers := make([][32]byte, 0, len(entries))
 	for _, e := range entries {
 		providers = append(providers, e.Provider)
@@ -55,7 +63,7 @@ func ResolveReplicas(ctx context.Context, genesis [32]byte, commitment [32]byte,
 	var out []SignedReplica
 	var stale []StaleEntry
 	for _, e := range entries {
-		if err := checkEntry(ctx, genesis, e, keys, now); err != nil {
+		if err := checkEntry(genesis, e, presentKeys, now); err != nil {
 			stale = append(stale, StaleEntry{Provider: e.Provider, Err: err})
 			continue
 		}
@@ -67,15 +75,15 @@ func ResolveReplicas(ctx context.Context, genesis [32]byte, commitment [32]byte,
 	return out, stale, nil
 }
 
-func checkEntry(ctx context.Context, genesis [32]byte, e ReplicaEntry, keys KeyReader, now time.Time) error {
+func checkEntry(genesis [32]byte, e ReplicaEntry, present map[[32]byte][32]byte, now time.Time) error {
 	if e.Cert.NodeKey != e.Key {
 		return errors.New("its certificate names another node key (QG27)")
 	}
-	present, err := keys.PresentKey(ctx, e.Provider)
-	if err != nil {
-		return fmt.Errorf("present key not readable at the finalized head: %w", err)
+	key, ok := present[e.Provider]
+	if !ok {
+		return errors.New("present key missing from the finalized read (QG59)")
 	}
-	return queuereplica.Verify(e.Cert, genesis, e.Provider, present, now)
+	return queuereplica.Verify(e.Cert, genesis, e.Provider, key, now)
 }
 
 func staleNames(s []StaleEntry) []string {

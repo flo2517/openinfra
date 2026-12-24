@@ -67,19 +67,26 @@ func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest,
 }
 
 // fakeKeys is the finalized key reader: an account signs for itself unless a present key is set.
+// height is what the reader reports; a fixed height models a frozen head (QG59).
 type fakeKeys struct {
 	present map[[32]byte][32]byte
 	fail    map[[32]byte]bool
+	height  uint64
 }
 
-func (k *fakeKeys) PresentKey(_ context.Context, account [32]byte) ([32]byte, error) {
-	if k.fail[account] {
-		return [32]byte{}, errors.New("finalized read failed")
+func (k *fakeKeys) KeysAtFinalized(_ context.Context, accounts [][32]byte) (uint64, map[[32]byte][32]byte, error) {
+	out := map[[32]byte][32]byte{}
+	for _, a := range accounts {
+		if k.fail[a] {
+			return 0, nil, errors.New("finalized read failed")
+		}
+		if v, ok := k.present[a]; ok {
+			out[a] = v
+		} else {
+			out[a] = a
+		}
 	}
-	if v, ok := k.present[account]; ok {
-		return v, nil
-	}
-	return account, nil
+	return k.height, out, nil
 }
 
 type signedFixture struct {
@@ -118,6 +125,7 @@ func newSignedFixture(t *testing.T) *signedFixture {
 			Cert: f.issue(acctPriv, provider, nodeKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))})
 	}
 	pins, err := OpenPins(t.TempDir(), f.genesis, []byte("q"), 1, false)
+	pins.AllowNewVersion()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +148,7 @@ func (f *signedFixture) issue(acct ed25519.PrivateKey, provider, nodeKey [32]byt
 
 func (f *signedFixture) producer(t *testing.T, enabled bool) (*SignedProducer, error) {
 	t.Helper()
-	return NewSignedProducer(enabled, f.genesis, 1, f.replicas, SignedW, f.pins, f.keys)
+	return NewSignedProducer(enabled, f.genesis, []byte("q"), 1, f.replicas, SignedW, f.pins, f.keys)
 }
 
 func TestSignedAppendConfirmsWithWSignedReplies(t *testing.T) {
@@ -227,20 +235,20 @@ func TestSignedProducerIsOffByDefaultAndNeedsItsPinsAndKeys(t *testing.T) {
 	if _, err := f.producer(t, false); !errors.Is(err, ErrSignedDisabled) {
 		t.Fatalf("the signed fan-out must be off unless enabled: %v", err)
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, SignedW, nil, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, nil, f.keys); err == nil {
 		t.Fatal("enabled without pins must be refused (QG37)")
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, SignedW, f.pins, nil); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, f.pins, nil); err == nil {
 		t.Fatal("enabled without a finalized key reader must be refused (QG27)")
 	}
 }
 
 func TestSignedProducerRefusesOtherProfilesAndThinSets(t *testing.T) {
 	f := newSignedFixture(t)
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas[:3], 3, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas[:3], 3, f.pins, f.keys); err == nil {
 		t.Fatal("R=3 is not the ADR-084 profile (QG53)")
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, 1, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, 1, f.pins, f.keys); err == nil {
 		t.Fatal("W=1 is not the ADR-084 profile (QG53)")
 	}
 	same := append([]SignedReplica(nil), f.replicas...)
@@ -248,7 +256,7 @@ func TestSignedProducerRefusesOtherProfilesAndThinSets(t *testing.T) {
 		same[i].Provider = [32]byte{1}
 		same[i].Cert.Provider = [32]byte{1}
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, same, SignedW, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, same, SignedW, f.pins, f.keys); err == nil {
 		t.Fatal("a set with one provider can never confirm W=3 (QG54)")
 	}
 }
@@ -271,8 +279,6 @@ func TestPresentKeyRotationStopsTheOldCertificateVoting(t *testing.T) {
 	var rotated [32]byte
 	rotated[0] = 77
 	f.keys.present[f.replicas[0].Provider] = rotated
-	// Provider 1 is unreadable at the finalized head.
-	f.keys.fail[f.replicas[1].Provider] = true
 	p, _ := f.producer(t, true)
 	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
 	if err != nil {
@@ -281,8 +287,8 @@ func TestPresentKeyRotationStopsTheOldCertificateVoting(t *testing.T) {
 	if _, ok := res.Failed["a"]; !ok {
 		t.Fatal("a certificate under the old key must not vote after rotation (QG27)")
 	}
-	if _, ok := res.Failed["b"]; !ok {
-		t.Fatal("a failed finalized read must not vote (QG27)")
+	if len(res.Failed) != 1 {
+		t.Fatalf("only the rotated provider may fail: %+v", res.Failed)
 	}
 }
 
@@ -320,5 +326,114 @@ func TestSlowReplicaIsBehindInsteadOfOvertaken(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	if n := f.clients[4].calls.Load(); n != 1 {
 		t.Fatalf("replica e was sent %d entries while its first call was in flight; want 1 (QG56)", n)
+	}
+}
+
+func TestAnotherQueuesEntryIsRefusedBeforeAnySend(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	other := f.entry
+	other.QueueID = []byte("another-queue")
+	if _, err := p.Append(context.Background(), other, f.sig, f.ct); err == nil {
+		t.Fatal("an entry of another queue must be refused (QG58)")
+	}
+	for _, c := range f.clients {
+		if c.calls.Load() != 0 {
+			t.Fatal("nothing may be sent for another queue")
+		}
+	}
+}
+
+func TestFirstPinAboveSequenceOneNeedsTheExplicitNewVersion(t *testing.T) {
+	f := newSignedFixture(t)
+	pins, _ := OpenPins(t.TempDir(), f.genesis, []byte("q"), 1, false)
+	p, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, pins, f.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := f.entry
+	later.Sequence = 2
+	if _, err := p.Append(context.Background(), later, f.sig, f.ct); err == nil {
+		t.Fatal("a version with no pins must not take sequence 2 without the explicit act (QG58)")
+	}
+}
+
+func TestAFrozenHeadRefusesToVote(t *testing.T) {
+	f := newSignedFixture(t)
+	clock := time.Now()
+	f.keys.height = 7
+	p, _ := f.producer(t, true)
+	p.now = func() time.Time { return clock }
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+		t.Fatalf("the first read sets the head: %v", err)
+	}
+	clock = clock.Add(StallLimit + time.Second)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil || !strings.Contains(err.Error(), "QG59") {
+		t.Fatalf("a head frozen past the limit must refuse to vote: %v", err)
+	}
+}
+
+func TestAMovingHeadKeepsVoting(t *testing.T) {
+	f := newSignedFixture(t)
+	clock := time.Now()
+	p, _ := f.producer(t, true)
+	p.now = func() time.Time { return clock }
+	for i := uint64(1); i <= 3; i++ {
+		f.keys.height = i
+		clock = clock.Add(StallLimit)
+		if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+			t.Fatalf("a moving head must keep voting: %v", err)
+		}
+	}
+}
+
+func TestAKeyReadFailureSendsNothing(t *testing.T) {
+	f := newSignedFixture(t)
+	f.keys.fail[f.replicas[0].Provider] = true
+	p, _ := f.producer(t, true)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil {
+		t.Fatal("when the finalized keys cannot be read at one head, nothing is sent")
+	}
+	for _, c := range f.clients {
+		if c.calls.Load() != 0 {
+			t.Fatal("nothing may be sent when the keys are not read")
+		}
+	}
+}
+
+func TestAReplicaHoldingTooManyEntriesIsBehindAtOnce(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "stuck"
+	p, _ := f.producer(t, true)
+	p.Timeout = 5 * time.Second
+	p.pending[f.replicas[4].Name].Store(MaxWaiting) // the lane already holds the maximum
+	start := time.Now()
+	res, _ := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("a replica at its waiting limit must be reported behind at once (QG60)")
+	}
+	_ = res
+	if f.clients[4].calls.Load() != 0 {
+		t.Fatal("a replica at its waiting limit must not be sent the entry")
+	}
+}
+
+func TestClockFarFromTheChainRefusesToRun(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	if err := p.CheckClock(time.Now().Add(-time.Hour), 5*time.Minute); err == nil {
+		t.Fatal("a clock an hour off the finalized block must refuse to run")
+	}
+	if err := p.CheckClock(time.Now(), 5*time.Minute); err != nil {
+		t.Fatalf("a clock in step must run: %v", err)
+	}
+}
+
+func TestDuplicateReplicaNameRefuses(t *testing.T) {
+	f := newSignedFixture(t)
+	same := append([]SignedReplica(nil), f.replicas...)
+	same[1].Name = same[0].Name
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, same, SignedW, f.pins, f.keys); err == nil {
+		t.Fatal("two replicas with one name must be refused (QG53)")
 	}
 }
