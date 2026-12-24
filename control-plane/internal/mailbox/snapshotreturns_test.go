@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
@@ -168,7 +169,7 @@ func TestTheRouteIsOffByDefault(t *testing.T) {
 func TestOnlyTheThreeNewestRecordsAreKept(t *testing.T) {
 	store := NewSnapshotReturnStore(8)
 	for seq := uint64(1); seq <= 4; seq++ {
-		if err := store.Put(7, seq, []byte{byte(seq)}, 500, 1000); err != nil {
+		if err := store.Put(7, seq, []byte{byte(seq)}, [32]byte{}, 500, 1000); err != nil {
 			t.Fatalf("sequence %d: %v", seq, err)
 		}
 	}
@@ -184,36 +185,125 @@ func TestOnlyTheThreeNewestRecordsAreKept(t *testing.T) {
 
 func TestASequenceNotAboveTheNewestIsRefused(t *testing.T) {
 	store := NewSnapshotReturnStore(8)
-	if err := store.Put(7, 5, []byte{1}, 500, 1000); err != nil {
+	if err := store.Put(7, 5, []byte{1}, [32]byte{}, 500, 1000); err != nil {
 		t.Fatal(err)
 	}
-	for _, seq := range []uint64{0, 4, 5} {
-		if err := store.Put(7, seq, []byte{1}, 500, 1000); err != ErrReturnSequenceReused {
+	for _, seq := range []uint64{0, 4} {
+		if err := store.Put(7, seq, []byte{1}, [32]byte{}, 500, 1000); err != ErrReturnSequenceReused {
 			t.Fatalf("sequence %d = %v, want ErrReturnSequenceReused", seq, err)
 		}
+	}
+	// Different bytes at the held sequence are a conflict, not a resend.
+	if err := store.Put(7, 5, []byte{2}, [32]byte{}, 500, 1000); err != ErrReturnSequenceReused {
+		t.Fatalf("different bytes at sequence 5 = %v, want ErrReturnSequenceReused", err)
+	}
+}
+
+func TestTheSameBytesSentAgainAreAnsweredAsStored(t *testing.T) {
+	// A lost answer looks the same to the sender as a refusal, so the same record is answered
+	// as stored. Nothing changes: the record is held once (MN21).
+	store := NewSnapshotReturnStore(8)
+	if err := store.Put(7, 5, []byte{1, 2}, [32]byte{}, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(7, 5, []byte{1, 2}, [32]byte{}, 500, 1000); err != nil {
+		t.Fatalf("the same bytes again = %v, want nil", err)
+	}
+	if got := store.Bytes(); got != 2 {
+		t.Fatalf("held bytes = %d, want 2 (held once)", got)
+	}
+}
+
+func TestTheSameReturnSentTwiceOverHTTPIsAnsweredTwice(t *testing.T) {
+	key, _ := compositesig.GenerateKey(compositesig.Composite65)
+	chain := returnChain(t, key, 500, 1)
+	base := newReturnServer(t, chain, 8)
+	body := signedReturn(t, key, chain.genesis, 7, 1)
+	for i := 0; i < 2; i++ {
+		if got := putReturn(t, base, 7, body); got != http.StatusOK {
+			t.Fatalf("send %d of the same return: PUT = %d, want 200", i+1, got)
+		}
+	}
+}
+
+func TestAnExpiredLeaseIsSweptBeforeTheStoreIsCalledFull(t *testing.T) {
+	store := NewSnapshotReturnStore(1)
+	if err := store.Put(7, 1, []byte{1}, [32]byte{}, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	// Lease 7's window has closed at this head, so its place is free for lease 8.
+	if err := store.Put(8, 1, []byte{1}, [32]byte{}, 600000, 500+SnapshotReturnRetentionBlocks); err != nil {
+		t.Fatalf("a new lease with a full store of expired leases = %v, want nil", err)
+	}
+}
+
+func TestTheBackgroundSweepDropsExpiredReturnsAndTheyLeaveTheSharedBudget(t *testing.T) {
+	key, _ := compositesig.GenerateKey(compositesig.Composite65)
+	chain := returnChain(t, key, 500, 1)
+	s := NewServer(NewStore(8), chain, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.EnableSnapshotReturns(chain, chain.genesis, 8)
+	if err := s.returns.store.Put(7, 1, []byte{1, 2, 3}, [32]byte{}, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.heldBytes(); got != 3 {
+		t.Fatalf("held bytes = %d, want the return's 3 counted in the shared budget", got)
+	}
+	chain.finalized = 500 + SnapshotReturnRetentionBlocks
+	if dropped := s.sweepSnapshotReturns(context.Background(), chain); dropped != 1 {
+		t.Fatalf("sweep dropped %d leases, want 1", dropped)
+	}
+	if got := s.heldBytes(); got != 0 {
+		t.Fatalf("held bytes after the sweep = %d, want 0", got)
+	}
+}
+
+func TestOneProviderHoldsOnlyItsShareOfTheLeases(t *testing.T) {
+	store := NewSnapshotReturnStore(64)
+	store.maxPerProvider = 2
+	a := [32]byte{0xaa}
+	b := [32]byte{0xbb}
+	for _, lease := range []uint64{1, 2} {
+		if err := store.Put(lease, 1, []byte{1}, a, 500, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Put(3, 1, []byte{1}, a, 500, 1000); err != ErrReturnProviderLeases {
+		t.Fatalf("a third lease for the same provider = %v, want ErrReturnProviderLeases", err)
+	}
+	if err := store.Put(4, 1, []byte{1}, b, 500, 1000); err != nil {
+		t.Fatalf("another provider's lease = %v, want nil", err)
+	}
+}
+
+func TestALeaseThatHasNotStartedIsRefused(t *testing.T) {
+	key, _ := compositesig.GenerateKey(compositesig.Composite65)
+	chain := returnChain(t, key, 500, LeaseStateCreated)
+	base := newReturnServer(t, chain, 8)
+	if got := putReturn(t, base, 7, signedReturn(t, key, chain.genesis, 7, 1)); got != http.StatusConflict {
+		t.Fatalf("a lease still Created: PUT = %d, want 409", got)
 	}
 }
 
 func TestTheRetentionWindowDropsALeasesRecords(t *testing.T) {
 	store := NewSnapshotReturnStore(8)
-	if err := store.Put(7, 1, []byte{1}, 500, 1000); err != nil {
+	if err := store.Put(7, 1, []byte{1}, [32]byte{}, 500, 1000); err != nil {
 		t.Fatal(err)
 	}
 	store.SweepAt(500 + SnapshotReturnRetentionBlocks)
 	if _, ok := store.Get(7, 1); ok {
 		t.Fatal("the window closed, so the record must be gone")
 	}
-	if err := store.Put(7, 2, []byte{1}, 500, 500+SnapshotReturnRetentionBlocks); err != ErrReturnExpired {
+	if err := store.Put(7, 2, []byte{1}, [32]byte{}, 500, 500+SnapshotReturnRetentionBlocks); err != ErrReturnExpired {
 		t.Fatalf("a later record = %v, want ErrReturnExpired", err)
 	}
 }
 
 func TestTheStoreHoldsOnlyTheConfiguredNumberOfLeases(t *testing.T) {
 	store := NewSnapshotReturnStore(1)
-	if err := store.Put(7, 1, []byte{1}, 500, 1000); err != nil {
+	if err := store.Put(7, 1, []byte{1}, [32]byte{}, 500, 1000); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Put(8, 1, []byte{1}, 500, 1000); err != ErrReturnStoreFull {
+	if err := store.Put(8, 1, []byte{1}, [32]byte{}, 500, 1000); err != ErrReturnStoreFull {
 		t.Fatalf("a second lease = %v, want ErrReturnStoreFull", err)
 	}
 }

@@ -54,6 +54,9 @@ func (s *Server) heldBytes() int {
 	if s.peers != nil {
 		total += s.peers.Bytes()
 	}
+	if s.returns != nil {
+		total += s.returns.store.Bytes()
+	}
 	return total
 }
 
