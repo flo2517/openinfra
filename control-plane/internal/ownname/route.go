@@ -41,6 +41,14 @@ func DecideName(st NameState, now time.Time, decls []Decl) NameState {
 		}
 		return Unknown
 	}
+	declared := func(id string) bool {
+		for _, d := range decls {
+			if d.ID == id {
+				return true
+			}
+		}
+		return false
+	}
 	firstPresent := func(except string) string {
 		for _, d := range decls {
 			if d.ID != except && d.Outcome == AgreedPresent {
@@ -48,6 +56,12 @@ func DecideName(st NameState, now time.Time, decls []Decl) NameState {
 			}
 		}
 		return ""
+	}
+
+	if st.Routed != "" && !declared(st.Routed) {
+		// DN16: the routed declaration ended or was withdrawn. Its route closes at once,
+		// and another declaration whose string is present may open in this same round.
+		st.Routed, st.AbsentSince = "", time.Time{}
 	}
 
 	if st.Routed != "" {
