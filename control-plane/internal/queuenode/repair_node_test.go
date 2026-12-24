@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"github.com/openinfra/network/internal/callerauth"
+	"google.golang.org/protobuf/proto"
 	"testing"
 	"time"
 
@@ -302,4 +304,33 @@ func TestForgedCertificatesCauseOneChainRead(t *testing.T) {
 	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, f.repairKey, 7); err != nil || !resp.Found {
 		t.Fatalf("a real replica was blocked: found=%v err=%v", resp.Found, err)
 	}
+}
+
+// QG106: the request allowance is per provider, so a rotated node key of the same provider does not
+// renew it. Each request gets its own nonce, so the replay record cannot refuse them first.
+func TestKeyRotationGivesNoNewRepairAllowance(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	var challenge [32]byte
+	signWith := func(signer ed25519.PrivateKey, cert []byte, n int) error {
+		var resp queuev1.RepairAnswerResponse
+		req := f.answerReq(1, challenge, set)
+		req.ReplicaCertificate = cert
+		body, err := proto.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := [callerauth.NonceLen]byte{byte(n), byte(n >> 8), 7}
+		creq, err := callerauth.Sign(signer, f.genesis, f.provider, PathRepairAnswer, 7, nonce, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.send(t, PathRepairAnswer, creq, body, &resp)
+	}
+	for i := 0; i < repairPerCallerPerMinute; i++ {
+		if err := signWith(f.repairKey, f.repairCert, i+1); err != nil {
+			t.Fatalf("request %d within the allowance: %v", i+1, err)
+		}
+	}
+	rotatedKey, rotatedCert := repairCertFor(t, f, f.caller, f.account)
+	wantCode(t, signWith(rotatedKey, rotatedCert, 1000), codes.ResourceExhausted, "after a key rotation")
 }

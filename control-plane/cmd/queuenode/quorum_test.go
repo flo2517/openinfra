@@ -217,6 +217,7 @@ type fiveEnv struct {
 	prev       [32]byte
 	provKeys   []ed25519.PrivateKey
 	accounts   [][32]byte
+	callerKey  ed25519.PrivateKey
 }
 
 // newFive starts five real replicas and a producer for them. producerVersion is the version the

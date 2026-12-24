@@ -156,3 +156,7 @@ func InitNodeKey(path string) (*NodeSigner, error) {
 func (s *NodeSigner) SignRepairAnswer(msg []byte) []byte {
 	return ed25519.Sign(s.priv, msg)
 }
+
+// PrivateKey returns the node key for signing repair requests (the caller key of ADR-084
+// Amendment 2). It never leaves the process.
+func (s *NodeSigner) PrivateKey() ed25519.PrivateKey { return s.priv }

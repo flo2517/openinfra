@@ -115,7 +115,7 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte,
 	}
 	// QG98: only a certificate that verifies counts against the limit and fills the replay log, so a
 	// forged certificate that names a member cannot use up the repair limit for the real replicas.
-	if !n.repairLimit.allow(n.cfg.Now(), req.Account) {
+	if !n.repairLimit.allow(n.cfg.Now(), cert.Provider) { // QG106: the allowance is per provider, so a new key does not renew it
 		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
 	}
 	if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
@@ -167,9 +167,15 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	provider := n.cfg.Certificate.Provider
 	sig := n.cfg.Signer.SignRepairAnswer(queuestore.RepairAnswerMessage(n.cfg.Genesis, provider, b.QueueId, challenge, hash, b.Sequence, height))
 	key := n.cfg.Signer.PublicKey()
+	// QG99: the answer carries the certificate that names this node key, so the asker can check it
+	// under the provider's present key. Nothing else proves the node key belongs to the provider.
+	certRaw, err := queuereplica.MarshalCertificate(*n.cfg.Certificate)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	return &queuev1.RepairAnswerResponse{
 		Found: true, EntryHash: hash[:], Height: height,
-		ReplicaKey: key[:], Provider: provider[:], Signature: sig,
+		ReplicaKey: key[:], Provider: provider[:], Signature: sig, ReplicaCertificate: certRaw,
 	}, nil
 }
 

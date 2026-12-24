@@ -29,6 +29,9 @@ type RepairAnswer struct {
 	EntryHash [32]byte
 	Height    uint64
 	Signature []byte
+	// Certificate is the answering node's replica certificate, as the peer sent it. The repairer
+	// verifies it under the provider's present key before the answer counts (QG99).
+	Certificate []byte
 }
 
 // RepairCheck is everything a behind replica needs to accept one repaired entry. The caller reads

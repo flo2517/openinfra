@@ -188,6 +188,29 @@ Decisions:
   is switched on. Opening a port is the owner's decision.
 - **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
 
+Repair answers carry the certificate (QG99, amendment 3):
+
+- A repair answer carries the answering node's replica certificate (field 7 of RepairAnswerResponse). An answer without one
+  is refused, and it counts for nothing.
+- The asker accepts an answer only when the certificate is at most 4096 bytes (checked before it is parsed), names the provider
+  the asker dialed, names the queue's genesis as its group, carries the node key the answer is signed with, and verifies under
+  that provider's present key at the asker's own head.
+- The members of a repair are the node keys these certificates prove, not the provider keys. Before this rule the repairer
+  compared answers with the account key, so no real repair could succeed; the tests passed only because they supplied the node
+  key as the present key.
+- The five-node tests use the account key as the present key, as the chain does, and a rotated provider's old certificate does
+  not verify.
+
+Start-up repair and the repair command (QG102, QG99 proof):
+
+- After it starts, a node asks each chain of its bundles for the sequence after its tip once. A replica that restarted behind
+  has no append to refuse, so without this it would wait for traffic. A quorum that holds nothing there ends the chain at once.
+- The repair command refuses to run unless its store and state directories already exist, every option is given (the state
+  directory included), and no running node holds the state directory's lock. Each of these removes a vote for good otherwise.
+- Proof, with five real queuenode processes built from this tree and real keys: TestQueueRepairAcrossRealProcesses (in
+  cmd/tenantctl). A replica stopped during two sends comes back with no new traffic, repairs itself, and confirms the next send
+  with all five.
+
 Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
 
 ## Required before the queues are switched on
