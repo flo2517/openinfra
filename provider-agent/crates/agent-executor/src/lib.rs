@@ -532,6 +532,15 @@ impl PullProgress {
     }
 }
 
+/// The size bound of an image pull: the error once the pull has moved more than MAX_PULL_BYTES.
+fn pull_size_error(image: &str, progress: &PullProgress) -> Option<ExecutorError> {
+    (progress.total() > MAX_PULL_BYTES).then(|| {
+        ExecutorError::Engine(format!(
+            "pulling image {image} moved more than {MAX_PULL_BYTES} bytes; the image is too large for this Agent"
+        ))
+    })
+}
+
 /// ADR-052 §1: a container image is valid only as `name@sha256:<64 lowercase
 /// hex>`. Returns the name and the digest, or `None` for a tag-only,
 /// digest-less, or malformed reference.
@@ -1007,17 +1016,15 @@ impl BollardEngine {
 
     /// Issue #154: pulls `image` (any reference bollard's `from_image`
     /// accepts -- `repo`, `repo:tag`, or `repo@sha256:digest`) into the
-    /// local Docker daemon, bounded by `IMAGE_PULL_TIMEOUT` so a large
-    /// image or an unreachable/slow registry cannot hang `deploy()`
-    /// indefinitely (a distinct, inner bound from the orchestrator's own
-    /// bounded-retry budget, #138 -- that one paces retries across
-    /// separate `Deploy` attempts; this one bounds a single attempt).
+    /// local Docker daemon. No total time limit: a pull that keeps moving
+    /// bytes is not cut for its length (the silence limits and, while someone
+    /// waits, `CONTENDED_PULL_LIMIT` bound it), and `MAX_PULL_BYTES` bounds its
+    /// size, so a large image or a slow registry cannot hang `deploy()` forever.
     /// Consumes bollard's progress stream to completion (or to its first
     /// error) rather than dropping it -- dropping the stream early would
     /// cancel the pull (`create_image`'s own doc comment: "The pull is
     /// cancelled if the HTTP connection is closed").
     async fn pull_image(&self, image: &str) -> Result<(), ExecutorError> {
-        const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(180);
         let options = CreateImageOptions {
             from_image: image.to_string(),
             ..Default::default()
@@ -1058,20 +1065,19 @@ impl BollardEngine {
                             image,
                             progress.downloading().then(|| progress.total()),
                         );
+                        if let Some(error) = pull_size_error(image, &progress) {
+                            return Err(error);
+                        }
                     }
                 }
             }
         };
-        let outcome = tokio::time::timeout(IMAGE_PULL_TIMEOUT, pull).await;
+        let outcome = pull.await;
         self.image_bytes
             .lock()
             .expect("image bytes lock")
             .remove(image);
-        outcome.map_err(|_| {
-            ExecutorError::Engine(format!(
-                "timed out after {IMAGE_PULL_TIMEOUT:?} pulling image {image}"
-            ))
-        })?
+        outcome
     }
 
     /// CP2b: the bytes of a pull so far, as its stream reports them; None while no layer downloads.
@@ -2684,6 +2690,13 @@ const WATCH_TICK: Duration = Duration::from_secs(5);
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
+/// A pull that someone waits for is given up once it has run this long (the Control Plane's own
+/// BusyLimit, so a tenant never waits on a place longer than the Control Plane waits for it). With nobody
+/// waiting, a pull that keeps moving bytes has no time limit.
+const CONTENDED_PULL_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// The most bytes one image pull may move (compressed, as downloaded). It is the disk bound for a pull
+/// now that no time limit is on it; extraction takes more disk than the download did.
+const MAX_PULL_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// CP2b: how long a refused tenant stays in line without asking again, and how many wait at once.
 const WAIT_EXPIRY: Duration = Duration::from_secs(90);
 const MAX_WAITERS: usize = 256;
@@ -5290,6 +5303,14 @@ impl DockerExecutor {
                 ),
             ));
         }
+        if self.has_waiters(now) && now.duration_since(started) >= CONTENDED_PULL_LIMIT {
+            return Some((
+                PullCancel::Slow,
+                format!(
+                    "the image pull of workload {workload_id} has run for {CONTENDED_PULL_LIMIT:?} while others waited; the place is given up"
+                ),
+            ));
+        }
         let Some(bytes) = self.engine.pull_bytes(image) else {
             // CP7: extracting, nothing downloads: no rate applies, and the samples start again after it.
             samples.clear();
@@ -5584,10 +5605,9 @@ impl DockerExecutor {
         mut cancelled: tokio::sync::watch::Receiver<PullCancel>,
         background: bool,
     ) -> Result<(), ExecutorError> {
-        const PULL_DEADLINE: Duration = Duration::from_secs(240);
         let started = tokio::time::Instant::now();
         let mut samples: Vec<(tokio::time::Instant, u64)> = Vec::new();
-        let pull = tokio::time::timeout(PULL_DEADLINE, self.engine.prepare_image(image));
+        let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
         let mut tick = tokio::time::interval(WATCH_TICK);
         // The first tick of an interval is immediate: it is spent here, so the watch starts after one tick.
@@ -5595,11 +5615,7 @@ impl DockerExecutor {
         let outcome = loop {
             tokio::select! {
                 result = &mut pull => {
-                    break result.unwrap_or_else(|_| {
-                        Err(ExecutorError::Engine(format!(
-                            "timed out after {PULL_DEADLINE:?} pulling image {image}"
-                        )))
-                    });
+                    break result;
                 }
                 _ = cancelled.wait_for(|state| *state != PullCancel::Running) => {
                     break Err(ExecutorError::Engine(format!(
@@ -7858,6 +7874,100 @@ mod tests {
             executor.pull_admission(Some(tenant(7).account())).is_err(),
             "the proven tenant's second pull waits while its first holds the reserved place"
         );
+    }
+
+    /// A large honest pull that nobody waits for is not cut for its length: 1 GiB at 2 MiB a second takes
+    /// 512 s, past the 240 s the Agent used to give any pull.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_honest_pull_nobody_waits_for_is_not_cut_by_its_length() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let req = request_with_image(Uuid::new_v4(), '5');
+        engine.trickle_pulls_of(&req.image, 2 * 1024 * 1024, 1024 * 1024 * 1024);
+        let started = tokio::time::Instant::now();
+        let result = executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() > Duration::from_secs(240));
+    }
+
+    /// While someone waits, a pull that keeps moving above the minimum rate still has the contended limit:
+    /// three honest pulls at 512 KiB a second for 1000 MiB each hold the three open places; a waiter is
+    /// refused until they are given up at CONTENDED_PULL_LIMIT, and no earlier.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_someone_waits_for_is_given_up_at_the_contended_limit() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut holders = Vec::new();
+        for (digit, owner) in [('1', 1), ('2', 2), ('3', 3)] {
+            let req = request_with_image(Uuid::new_v4(), digit);
+            engine.trickle_pulls_of(&req.image, 512 * 1024, 1000 * 1024 * 1024);
+            let image = req.image.clone();
+            let executor2 = executor.clone();
+            holders.push(tokio::spawn(async move {
+                let began = tokio::time::Instant::now();
+                let result = executor2
+                    .deploy_pulling_outside_lock(req, Some(tenant(owner)))
+                    .await;
+                (result, began.elapsed())
+            }));
+            wait_until_pulled(&engine, &image).await;
+        }
+        let waiter = request_with_image(Uuid::new_v4(), '4');
+        let mut started_at = None;
+        for _ in 0..600 {
+            match executor
+                .deploy_pulling_outside_lock(waiter.clone(), Some(tenant(4)))
+                .await
+            {
+                Ok(_) => {
+                    started_at = Some(tokio::time::Instant::now());
+                    break;
+                }
+                Err(error) => assert!(
+                    error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+                    "{error:#}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        assert!(
+            started_at.is_some(),
+            "the waiter starts once the places are given up"
+        );
+        let (first, first_took) = holders.remove(0).await.expect("the task ends");
+        let error = first.expect_err("a pull someone waits for is given up at the contended limit");
+        assert!(
+            format!("{error:#}").contains("while others waited"),
+            "{error:#}"
+        );
+        assert!(
+            first_took >= CONTENDED_PULL_LIMIT
+                && first_took < CONTENDED_PULL_LIMIT + Duration::from_secs(60),
+            "given up at the contended limit, not before or long after it: {first_took:?}"
+        );
+        for holder in holders {
+            let (result, _) = holder.await.expect("the task ends");
+            assert!(result.is_err());
+        }
+    }
+
+    /// The size bound: a pull that has moved more than MAX_PULL_BYTES is refused, one under it is not.
+    #[test]
+    fn a_pull_that_moves_more_than_the_size_bound_is_refused() {
+        let at_the_bound = PullProgress {
+            moved: MAX_PULL_BYTES,
+            ..Default::default()
+        };
+        assert!(pull_size_error("image", &at_the_bound).is_none());
+        let over = PullProgress {
+            moved: MAX_PULL_BYTES + 1,
+            ..Default::default()
+        };
+        assert!(pull_size_error("image", &over).is_some());
     }
 
     /// CP2b: while others wait, a pull below the minimum rate gives its place up after RATE_FLOOR_AGE, a silent
