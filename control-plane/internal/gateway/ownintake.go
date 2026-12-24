@@ -55,6 +55,9 @@ const (
 	maxOwnRevisions       = 4096
 	maxOwnDecls           = 4096
 	maxOwnDeclsPerAccount = 64
+	// maxOwnDeclsPerName bounds the leases that may declare one name at once (DN31: bounds of
+	// the declarations kept per name and per lease, which the status read shows).
+	maxOwnDeclsPerName = 4
 )
 
 // SweepInterval is how often every recorded declaration is checked again (DN27).
@@ -208,6 +211,7 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	in.restore()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/ingress", in.serve)
+	mux.HandleFunc("POST /v2/status", in.status)
 	in.handler = mux
 	return in, nil
 }
@@ -607,6 +611,19 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 		}
 	}
 	if mine >= maxOwnDeclsPerAccount {
+		return http.StatusServiceUnavailable
+	}
+	// DN31: at most maxOwnDeclsPerName leases per name and ownname.MaxNamesPerLease names per lease.
+	perName, perLease := 0, 0
+	for _, x := range in.decls {
+		if x.Name == d.FullName {
+			perName++
+		}
+		if x.Lease == d.Lease {
+			perLease++
+		}
+	}
+	if perName >= maxOwnDeclsPerName || perLease >= ownname.MaxNamesPerLease {
 		return http.StatusServiceUnavailable
 	}
 	return 0

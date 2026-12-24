@@ -722,6 +722,9 @@ func runOwnStatus(args []string, out io.Writer) error {
 	if err := f.fs.Parse(args); err != nil {
 		return err
 	}
+	if *f.intake != "" {
+		return runOwnGatewayStatus(f, out)
+	}
 	if *f.genesis == "" {
 		return errors.New("status needs --genesis")
 	}
