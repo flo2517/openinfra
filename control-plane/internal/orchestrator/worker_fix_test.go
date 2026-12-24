@@ -154,9 +154,16 @@ func TestNeverActivatedLeasesDoNotHoldEverySlot(t *testing.T) {
 	}
 	store.mu.Lock()
 	retried := len(store.retried)
+	var running []string
+	running = append(running, store.running...)
 	store.mu.Unlock()
 	if retried == 0 {
 		t.Fatal("the never-activated leases were not retried")
+	}
+	for _, id := range running {
+		if id != "b-1" {
+			t.Fatalf("%s reported RUNNING although its lease never became Active", id)
+		}
 	}
 	cancel()
 	waitRunDone(t, done)
