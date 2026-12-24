@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - uses: actions/checkout@v4
       - name: Install the tools
         run: |
           sudo apt-get -qq update
@@ -77,6 +78,17 @@ jobs:
           sudo ln -sf /etc/systemd/system/openinfra-boot-proof.service /mnt/guest/etc/systemd/system/multi-user.target.wants/openinfra-boot-proof.service
           sudo umount /mnt/guest
           sudo qemu-nbd -d /dev/nbd0
+      - name: Write the network seed with the Agent's writer and mount it read-only
+        run: |
+          cd provider-agent
+          cargo test -p agent-executor --lib vm::seed::tests::write_a_seed_for_the_mount_check -- --ignored
+          sudo mkdir -p /mnt/seedcheck
+          sudo mount -o loop,ro /tmp/seed-check/seed.iso /mnt/seedcheck
+          sudo blkid /tmp/seed-check/seed.iso
+          for f in meta-data user-data network-config; do echo "== $f"; sudo cat "/mnt/seedcheck/$f"; done
+          sudo grep -q 'instance-id: wl-mount-check' /mnt/seedcheck/meta-data
+          sudo grep -q 'gateway4: 10.0.0.1' /mnt/seedcheck/network-config
+          sudo umount /mnt/seedcheck
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
           cd "$RUNNER_TEMP/vm"
