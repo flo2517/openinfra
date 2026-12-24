@@ -224,6 +224,11 @@ pub trait ContainerEngine: Send + Sync {
     fn pull_bytes(&self, _image: &str) -> Option<u64> {
         Some(0)
     }
+    /// IL40: what the pull of `image` still has to write, when Docker has reported every layer's total.
+    /// `None` counts the pull at its full allowance.
+    fn pull_remaining(&self, _image: &str) -> Option<u64> {
+        None
+    }
     /// CP14: the free and total bytes of the disk that holds Docker's images. None when this Agent cannot
     /// see that disk: its pulls then keep the time limit.
     async fn disk_space(&self) -> Option<DiskSpace> {
@@ -511,12 +516,17 @@ struct PullProgress {
     last_status: String,
     // CP14: the size each layer announces, the most it has announced (its download size).
     announced: HashMap<String, i64>,
+    // IL40: every layer the pull has named, announced or not.
+    seen: std::collections::HashSet<String>,
 }
 
 impl PullProgress {
     /// Records one pull event. Returns whether it is progress, which restarts the silence limit.
     fn observe(&mut self, info: &bollard::models::CreateImageInfo) -> bool {
         let id = info.id.clone().unwrap_or_default();
+        if !id.is_empty() {
+            self.seen.insert(id.clone());
+        }
         let status = info.status.as_deref().unwrap_or("");
         self.last_status = status.to_string();
         if let Some(total) = info
@@ -566,6 +576,21 @@ impl PullProgress {
             .sum()
     }
 
+    /// IL40: the bytes this pull still has to write, when Docker has reported the total of every layer
+    /// it has named. `None` until then: the pull then counts at its full allowance, so a pull that hides
+    /// its size gets no room for free. The registry's size is only a claim; the pull still stops at its cap.
+    fn remaining(&self) -> Option<u64> {
+        if self.seen.is_empty() || self.seen.iter().any(|id| !self.announced.contains_key(id)) {
+            return None;
+        }
+        let total: u64 = self
+            .seen
+            .iter()
+            .map(|id| (*self.announced.get(id).unwrap_or(&0)).max(0) as u64)
+            .sum();
+        Some(total.saturating_sub(self.moved))
+    }
+
     /// The silence this pull may have now.
     fn limit(&self) -> std::time::Duration {
         if self.downloading.is_empty() {
@@ -573,6 +598,41 @@ impl PullProgress {
         } else {
             DOWNLOAD_SILENCE
         }
+    }
+}
+
+#[cfg(test)]
+mod il40_remaining_tests {
+    use super::*;
+
+    fn event(
+        id: &str,
+        status: &str,
+        current: Option<i64>,
+        total: Option<i64>,
+    ) -> bollard::models::CreateImageInfo {
+        bollard::models::CreateImageInfo {
+            id: Some(id.to_string()),
+            status: Some(status.to_string()),
+            progress_detail: Some(bollard::models::ProgressDetail { current, total }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn what_a_pull_still_has_to_write_is_known_only_once_every_layer_has_a_total() {
+        let mut progress = PullProgress::default();
+        progress.observe(&event("a", "Downloading", Some(100), Some(1000)));
+        progress.observe(&event("b", "Pulling fs layer", None, None));
+        assert_eq!(
+            progress.remaining(),
+            None,
+            "layer b has no total yet: full allowance"
+        );
+        progress.observe(&event("b", "Downloading", Some(0), Some(500)));
+        assert_eq!(progress.remaining(), Some(1500 - 100));
+        progress.observe(&event("a", "Downloading", Some(1000), Some(1000)));
+        assert_eq!(progress.remaining(), Some(500));
     }
 }
 
@@ -1040,6 +1100,8 @@ pub struct BollardEngine {
     docker: Docker,
     /// CP2b: the bytes each image pull has moved so far (removed when the pull ends).
     image_bytes: std::sync::Mutex<HashMap<String, Option<u64>>>,
+    /// IL40: what each running pull still has to write, when Docker has reported it.
+    image_remaining: std::sync::Mutex<HashMap<String, Option<u64>>>,
     /// CP14: Docker's root folder, once read; its disk is the one the pulls fill.
     disk_root: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// CP14: the most bytes one pull may move (see `max_pull_bytes_setting`).
@@ -1125,6 +1187,7 @@ impl BollardEngine {
             gate,
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
             image_bytes: Default::default(),
+            image_remaining: Default::default(),
             disk_root: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             probe_image: agent_core::default_isolation_probe_image(),
@@ -1152,6 +1215,7 @@ impl BollardEngine {
             gate: agent_core::gate::Gate::new(),
             docker,
             image_bytes: Default::default(),
+            image_remaining: Default::default(),
             disk_root: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             probe_image: agent_core::default_isolation_probe_image(),
@@ -1275,6 +1339,10 @@ impl BollardEngine {
                             deadline = tokio::time::Instant::now() + silence;
                         }
                         self.record_pull_bytes(image, pull_report(&progress));
+                        self.image_remaining
+                            .lock()
+                            .expect("image remaining lock")
+                            .insert(image.to_string(), progress.remaining());
                         if let Some(error) = pull_size_error(image, &progress, self.max_pull_bytes)
                         {
                             return Err(error);
@@ -1288,6 +1356,10 @@ impl BollardEngine {
         self.image_bytes
             .lock()
             .expect("image bytes lock")
+            .remove(image);
+        self.image_remaining
+            .lock()
+            .expect("image remaining lock")
             .remove(image);
         outcome
     }
@@ -2131,6 +2203,15 @@ impl ContainerEngine for BollardEngine {
         };
         *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
         Some(root)
+    }
+
+    fn pull_remaining(&self, image: &str) -> Option<u64> {
+        self.image_remaining
+            .lock()
+            .expect("image remaining lock")
+            .get(image)
+            .copied()
+            .flatten()
     }
 
     fn pull_bytes(&self, image: &str) -> Option<u64> {
@@ -3005,6 +3086,19 @@ pub struct ImageLayerRecords {
 struct DockerRoomHold {
     records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
     bytes: u64,
+}
+
+impl DockerRoomHold {
+    /// IL40: the hold becomes `bytes` (what is still to come), counted in the layers' checks.
+    fn resize(&mut self, bytes: u64) {
+        if bytes == self.bytes {
+            return;
+        }
+        if let Ok(mut guard) = self.records.write() {
+            guard.adjust_ordinary_docker(self.bytes, bytes);
+        }
+        self.bytes = bytes;
+    }
 }
 
 impl Drop for DockerRoomHold {
@@ -6898,7 +6992,7 @@ impl DockerExecutor {
             }
         }
         // Given back when this pull ends, however it ends (the hold is dropped on every path below).
-        let _room_hold = room_hold;
+        let mut room_hold = room_hold;
         DISK_REFUSAL_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
@@ -6920,6 +7014,15 @@ impl DockerExecutor {
             // The check runs outside the select: its branches hold the cancel watch, which must not
             // stay borrowed across this await.
             if ticked {
+                // IL40: the hold is what the pull still has to write, once Docker has reported it;
+                // until then, and for a size the registry only claims, the full allowance stands.
+                if let Some(hold) = room_hold.as_mut() {
+                    let target = self
+                        .engine
+                        .pull_remaining(image)
+                        .map_or(self.max_pull_bytes, |left| left.min(self.max_pull_bytes));
+                    hold.resize(target);
+                }
                 let disk = self.engine.disk_space().await;
                 if let Some((state, reason)) =
                     self.pull_gives_up(workload_id, image, background, started, &mut samples, disk)

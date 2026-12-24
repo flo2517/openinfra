@@ -931,6 +931,16 @@ impl LeaseLayers {
         self.reserve_docker(bytes);
     }
 
+    /// IL40: an ordinary pull's hold shrinks to what it still has to write (`to` < `from`), or grows back
+    /// to its allowance. The layers' checks count what is left, not the whole allowance.
+    pub fn adjust_ordinary_docker(&mut self, from: u64, to: u64) {
+        self.ordinary_docker_held = self
+            .ordinary_docker_held
+            .saturating_sub(from)
+            .saturating_add(to);
+        self.docker_held = self.docker_held.saturating_sub(from).saturating_add(to);
+    }
+
     /// Gives back what an ordinary pull held.
     pub fn release_ordinary_docker(&mut self, bytes: u64) {
         self.ordinary_docker_held = self.ordinary_docker_held.saturating_sub(bytes);
@@ -1991,5 +2001,36 @@ mod unreachable_tests {
         assert_eq!(slots.note_unreachable(key, first), first);
         let later = first + Duration::from_secs(60);
         assert_eq!(slots.note_unreachable(key, later), first);
+    }
+}
+
+#[cfg(test)]
+mod ordinary_hold_tests {
+    use super::*;
+
+    #[test]
+    fn an_ordinary_hold_shrinks_to_what_is_left_and_counts_for_the_layers_only_as_that() {
+        let mut layers = LeaseLayers::new();
+        layers.reserve_ordinary_docker(10 * 1024);
+        layers.reserve_ordinary_docker(10 * 1024);
+        assert_eq!(layers.docker_held(), 20 * 1024);
+        // IL40: one pull has written most of its layers: it holds only what is still to come.
+        layers.adjust_ordinary_docker(10 * 1024, 1024);
+        assert_eq!(
+            layers.docker_held(),
+            11 * 1024,
+            "the layers' checks count what is left"
+        );
+        assert_eq!(layers.ordinary_docker_held(), 11 * 1024);
+        assert_eq!(
+            layers.layer_docker_held(),
+            0,
+            "ordinary pulls are not layer holds"
+        );
+        // Given back in full when the pull ends: the other one's hold is still there.
+        layers.release_ordinary_docker(1024);
+        layers.release_ordinary_docker(10 * 1024);
+        assert_eq!(layers.docker_held(), 0);
+        assert_eq!(layers.ordinary_docker_held(), 0);
     }
 }
