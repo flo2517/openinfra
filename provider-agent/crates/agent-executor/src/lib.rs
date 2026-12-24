@@ -22,7 +22,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 pub use bandwidth::WorkloadBandwidth;
 use bollard::container::{
-    Config, CreateContainerOptions, MemoryStatsStats, RemoveContainerOptions, StopContainerOptions,
+    Config, CreateContainerOptions, DownloadFromContainerOptions, MemoryStatsStats,
+    RemoveContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig};
@@ -247,6 +248,18 @@ pub trait ContainerEngine: Send + Sync {
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
     /// Every image reference Docker holds on this host.
     async fn image_references(&self) -> Result<Vec<String>, ExecutorError>;
+    /// BR15: the numeric id of `user` in `image`, read by a throwaway container that runs the image's own
+    /// `id` binary. `None` when the image has no such user. An engine that cannot do this answers an error,
+    /// so the owner of a file is never assumed.
+    async fn image_user_uid(
+        &self,
+        _image: &str,
+        _user: &str,
+    ) -> Result<Option<u32>, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read the users of an image".to_string(),
+        ))
+    }
     /// Removes the quota volumes a workload's containers left behind: a
     /// container removed by someone else does not take them with it.
     async fn remove_workload_volumes(&self, _workload_id: &str) -> Result<(), ExecutorError> {
@@ -1299,7 +1312,95 @@ impl BollardEngine {
             })
     }
 
-    /// Runs a shell script in a throwaway, capability-less container of the
+    /// BR15: reads the image's `/etc/passwd` from a container that is created and never started,
+    /// so nothing of the tenant's image runs. A missing user is `None`. A symlink, a file over
+    /// 64 KiB, a non-text file, or a user name on two lines is refused.
+    async fn read_image_user(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        if user.is_empty()
+            || !user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(ExecutorError::InvalidRequest(
+                "the user name is not a plain name".to_string(),
+            ));
+        }
+        let options = CreateContainerOptions {
+            name: format!("openinfra-user-{}", uuid::Uuid::new_v4()),
+            platform: None,
+        };
+        // Never started: the entrypoint only has to exist so that the create is accepted.
+        let config = Config {
+            image: Some(image.to_string()),
+            entrypoint: Some(vec!["true".to_string()]),
+            labels: Some(HashMap::from([(
+                "openinfra.probe".to_string(),
+                "true".to_string(),
+            )])),
+            host_config: Some(HostConfig {
+                network_mode: Some("none".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = match self
+            .docker
+            .create_container(Some(options.clone()), config.clone())
+            .await
+        {
+            Ok(created) => created.id,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_image(image).await?;
+                self.docker
+                    .create_container(Some(options), config)
+                    .await
+                    .map_err(engine_error)?
+                    .id
+            }
+            Err(error) => return Err(engine_error(error)),
+        };
+        let outcome = async {
+            let mut archive = self.docker.download_from_container(
+                &id,
+                Some(DownloadFromContainerOptions {
+                    path: "/etc/passwd".to_string(),
+                }),
+            );
+            let mut bytes: Vec<u8> = Vec::new();
+            while let Some(chunk) = archive.next().await {
+                bytes.extend_from_slice(&chunk.map_err(engine_error)?);
+                if bytes.len() > PASSWD_ARCHIVE_LIMIT {
+                    return Err(ExecutorError::Engine(
+                        "the image's passwd file is too large".to_string(),
+                    ));
+                }
+            }
+            passwd_uid(&bytes, user).map_err(ExecutorError::Engine)
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(30), outcome)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ExecutorError::Engine(
+                    "the user lookup did not finish".to_string(),
+                ))
+            });
+        let _ = self
+            .docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        outcome
+    }
+
+    /// Runs the probe script in a throwaway, capability-less container of the
     /// probe image. Returns its exit code.
     async fn run_probe(
         &self,
@@ -1596,6 +1697,10 @@ impl ContainerEngine for BollardEngine {
             tokio::time::timeout(IMAGE_HELD_CHECK_TIMEOUT, self.docker.inspect_image(image)).await,
             Ok(Ok(_))
         )
+    }
+
+    async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        self.read_image_user(image, user).await
     }
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -5490,6 +5595,61 @@ impl Executor for RoutingExecutor {
     }
 }
 
+/// Largest `/etc/passwd` the image lookup reads: 64 KiB of text plus the tar header and padding.
+const PASSWD_ARCHIVE_LIMIT: usize = 64 * 1024 + 2 * 512;
+
+/// Parses the single-file tar that Docker returns for `/etc/passwd` and finds the user's uid.
+/// `Ok(None)` when the user is not listed; an error for a link, a non-regular entry, an oversized
+/// or non-text file, or a user listed on more than one line.
+fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
+    if archive.len() < 512 {
+        return Err("the passwd archive is truncated".to_string());
+    }
+    let header = &archive[..512];
+    let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+    let name =
+        std::str::from_utf8(&header[..name_end]).map_err(|_| "bad entry name".to_string())?;
+    if name != "passwd" && !name.ends_with("/passwd") {
+        return Err("the archive is not the passwd file".to_string());
+    }
+    match header[156] {
+        b'0' | 0 => {}
+        _ => {
+            return Err("the image's passwd is not a regular file (a link is refused)".to_string())
+        }
+    }
+    let size_text = std::str::from_utf8(&header[124..136])
+        .map_err(|_| "bad size field".to_string())?
+        .trim_matches(|c: char| c == '\0' || c == ' ');
+    let size = usize::from_str_radix(size_text, 8).map_err(|_| "bad size field".to_string())?;
+    if size > 64 * 1024 {
+        return Err("the image's passwd file is too large".to_string());
+    }
+    let data = archive
+        .get(512..512 + size)
+        .ok_or_else(|| "the passwd archive is truncated".to_string())?;
+    let text = std::str::from_utf8(data).map_err(|_| "the passwd file is not text".to_string())?;
+    let mut found: Option<u32> = None;
+    let mut lines = 0;
+    for line in text.lines() {
+        let mut fields = line.split(':');
+        if fields.next() != Some(user) {
+            continue;
+        }
+        lines += 1;
+        let uid = fields
+            .nth(1)
+            .and_then(|field| field.parse::<u32>().ok())
+            .ok_or_else(|| "the passwd line has no numeric uid".to_string())?;
+        found = Some(uid);
+    }
+    match lines {
+        0 => Ok(None),
+        1 => Ok(found),
+        _ => Err("the user is listed on more than one passwd line".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6708,8 +6868,9 @@ mod tests {
             found,
             vec![
                 // `create_checked`, which every path goes through.
-                (engine.clone(), "create_container", 1),
-                // The probe, and `start`.
+                (engine.clone(), "create_container", 3),
+                // The probe, and `start`. The image user lookup creates two containers that are
+                // never started (network none, nothing of the image runs), so it adds creates only.
                 (engine, "start_container", 2),
             ]
         );
@@ -8946,6 +9107,26 @@ mod tests {
             .expect_err("no rules");
         assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
         assert!(!engine.observations.lock().expect("lock")[&id].running);
+    }
+
+    /// BR15, run by hand against a real Docker host: the postgres user's id is read from the image itself.
+    /// `cargo test -p agent-executor image_user_uid_real -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs a Docker host with the postgres image"]
+    async fn image_user_uid_real() {
+        let engine = BollardEngine::connect().expect("docker");
+        let uid = engine
+            .image_user_uid("postgres:16", "postgres")
+            .await
+            .expect("lookup");
+        assert_eq!(uid, Some(999));
+        assert_eq!(
+            engine
+                .image_user_uid("postgres:16", "nobody-here")
+                .await
+                .expect("lookup"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -13518,5 +13699,64 @@ mod il4_reference_tests {
         ] {
             assert!(!removable_mirror_reference(bad), "{bad}");
         }
+    }
+}
+
+mod passwd_uid_tests {
+    use super::passwd_uid;
+
+    /// A one-file tar as Docker's archive endpoint returns it: a ustar header, then the data.
+    fn tar_entry(name: &str, typeflag: u8, data: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        let size = format!("{:011o}", data.len());
+        header[124..135].copy_from_slice(size.as_bytes());
+        header[156] = typeflag;
+        let mut out = header.to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+        out.extend_from_slice(&[0u8; 1024]);
+        out
+    }
+
+    const PASSWD: &[u8] =
+        b"root:x:0:0:root:/root:/bin/bash\npostgres:x:999:999::/var/lib/postgresql:/bin/sh\n";
+
+    #[test]
+    fn the_listed_user_gets_its_uid() {
+        let archive = tar_entry("passwd", b'0', PASSWD);
+        assert_eq!(passwd_uid(&archive, "postgres"), Ok(Some(999)));
+    }
+
+    #[test]
+    fn a_missing_user_is_none() {
+        let archive = tar_entry("passwd", b'0', PASSWD);
+        assert_eq!(passwd_uid(&archive, "nobody-here"), Ok(None));
+    }
+
+    #[test]
+    fn a_link_is_refused_not_followed() {
+        let archive = tar_entry("passwd", b'2', b"");
+        assert!(passwd_uid(&archive, "postgres").is_err());
+    }
+
+    #[test]
+    fn a_user_on_two_lines_is_refused() {
+        let twice = b"postgres:x:999:999::/a:/bin/sh\npostgres:x:1000:1000::/b:/bin/sh\n";
+        let archive = tar_entry("passwd", b'0', twice);
+        assert!(passwd_uid(&archive, "postgres").is_err());
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused() {
+        let big = vec![b'a'; 70 * 1024];
+        let archive = tar_entry("passwd", b'0', &big);
+        assert!(passwd_uid(&archive, "postgres").is_err());
+    }
+
+    #[test]
+    fn another_file_is_refused() {
+        let archive = tar_entry("group", b'0', PASSWD);
+        assert!(passwd_uid(&archive, "postgres").is_err());
     }
 }

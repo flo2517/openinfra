@@ -82,6 +82,7 @@ pub trait DatabaseAdmission: Send + Sync {
         &self,
         block: &DatabaseBlock,
         lease: &VerifiedDatabaseLease,
+        secrets: &[crate::proto::SecretFile],
     ) -> Result<bool, String>;
 
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
@@ -96,6 +97,7 @@ pub async fn decide_database_block(
     admission: Option<&dyn DatabaseAdmission>,
     block: Option<&DatabaseBlock>,
     lease: &VerifiedDatabaseLease,
+    secrets: &[crate::proto::SecretFile],
 ) -> Result<bool, String> {
     match (admission, block) {
         (_, None) => Ok(false),
@@ -110,7 +112,7 @@ pub async fn decide_database_block(
              enabled on this Agent, so nothing was created"
                 .into(),
         ),
-        (Some(admission), Some(block)) => admission.admit(block, lease).await,
+        (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await,
     }
 }
 
@@ -672,9 +674,13 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
         }
 
-        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default.
-        crate::secrets::refuse_database_block(request.database.as_ref())
-            .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default. It is
+        // accepted only when this Agent wired a database admission (the flag, off by default), and then
+        // it goes to that admission with the spec's secrets, after the checks above.
+        if self.database.is_none() {
+            crate::secrets::refuse_database_block(request.database.as_ref())
+                .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        }
 
         // -- ADR-051 §4: persist the lease's rotation binding (the TSI public
         // key the sealed spec commits, and the secret names) before the deploy,
@@ -849,6 +855,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             self.database.as_deref(),
             request.database.as_ref(),
             &database_lease,
+            &request.secrets,
         )
         .await
         .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;

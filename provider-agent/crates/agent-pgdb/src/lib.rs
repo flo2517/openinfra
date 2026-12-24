@@ -453,10 +453,52 @@ pub async fn provision(
     password: &str,
     placement: &Placement,
 ) -> Result<PgInstance, PgError> {
+    provision_with_material(engine, store, spec, password, placement, &[]).await
+}
+
+/// `provision` with the tenant's own files: the server certificate, its key and the SCRAM verifier, from
+/// the sealed spec. Exactly those three names are taken, each once; the key is 0400 and owned by the
+/// user the image's server runs as (BR15), read from the image.
+pub async fn provision_with_material(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    spec: &PgSpec,
+    password: &str,
+    placement: &Placement,
+    material: &[SecretFile],
+) -> Result<PgInstance, PgError> {
     validate_image(&spec.image)?;
     validate_ident("username", &spec.username)?;
     validate_ident("database", &spec.database)?;
-    create_database(engine, store, spec, password, placement).await
+    create_database(engine, store, spec, password, placement, material).await
+}
+
+/// The image's user that runs the database server; the key files are owned by it.
+pub const DATABASE_SERVER_USER: &str = "postgres";
+
+/// The tenant's files, checked: exactly the three database names, each once, nothing else.
+fn database_material(material: &[SecretFile]) -> Result<Vec<SecretFile>, PgError> {
+    const NAMES: [&str; 3] = [SERVER_CERT_NAME, SERVER_KEY_NAME, SCRAM_VERIFIER_NAME];
+    if let Some(other) = material.iter().find(|s| !NAMES.contains(&s.name.as_str())) {
+        return Err(PgError::Refused(format!(
+            "the spec's secret {:?} is not a database file: nothing is created",
+            other.name
+        )));
+    }
+    for name in NAMES {
+        if material.iter().filter(|s| s.name == name).count() != 1 {
+            return Err(PgError::Refused(format!(
+                "the spec must carry exactly one {name:?}: nothing is created"
+            )));
+        }
+    }
+    Ok(material
+        .iter()
+        .map(|s| SecretFile {
+            name: s.name.clone(),
+            value: s.value.clone(),
+        })
+        .collect())
 }
 
 /// The container step of `provision`.
@@ -466,6 +508,7 @@ async fn create_database(
     spec: &PgSpec,
     password: &str,
     placement: &Placement,
+    material: &[SecretFile],
 ) -> Result<PgInstance, PgError> {
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
@@ -476,6 +519,15 @@ async fn create_database(
     // ADR-079: the same checks as a workload deploy, before anything is written.
     engine.verify_isolation().await?;
     engine.verify_disk_quota().await?;
+    // BR15: the owner of the server key is the user the image's server runs as, read from the image. An
+    // image without that user is refused; the owner is never assumed.
+    let server_uid = engine
+        .image_user_uid(&spec.image, DATABASE_SERVER_USER)
+        .await?
+        .ok_or_else(|| {
+            PgError::Refused("the image has no postgres user: nothing is created".into())
+        })?;
+    let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
     // ADR-058 amendment 4 (BR12, BR14): the CA lives on the Agent's own mount, under its own key. The
     // database's mount receives only the CA certificate, for `ssl_ca_file`.
@@ -484,19 +536,28 @@ async fn create_database(
         &ca::database_ca_secret_key(spec.workload_id),
         time::OffsetDateTime::now_utc(),
     )?;
+    let mut secrets = vec![
+        SecretFile {
+            name: PASSWORD_SECRET_NAME.to_string(),
+            value: password.as_bytes().to_vec(),
+        },
+        SecretFile {
+            name: rules::DATABASE_CA_NAME.to_string(),
+            value: ca_cert.into_bytes(),
+        },
+    ];
+    secrets.extend(tenant_files);
     let secrets_dir = store
-        .materialize(
+        .materialize_with(
             &database_secret_key(spec.workload_id),
-            &[
-                SecretFile {
-                    name: PASSWORD_SECRET_NAME.to_string(),
-                    value: password.as_bytes().to_vec(),
+            &secrets,
+            &[(
+                SERVER_KEY_NAME,
+                agent_executor::secret_store::FileMode {
+                    mode: 0o400,
+                    owner: Some(server_uid),
                 },
-                SecretFile {
-                    name: rules::DATABASE_CA_NAME.to_string(),
-                    value: ca_cert.into_bytes(),
-                },
-            ],
+            )],
         )
         .map_err(PgError::Engine)?;
     let outcome: Result<String, PgError> = async {
@@ -517,6 +578,7 @@ async fn create_database(
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
             let _ = store.erase(&database_secret_key(spec.workload_id));
+            let _ = store.erase(&ca::database_ca_secret_key(spec.workload_id));
             Err(error)
         }
     }
@@ -551,6 +613,10 @@ pub async fn stop(
     engine.remove(&instance.container_id).await?;
     store
         .erase(&database_secret_key(instance.workload_id))
+        .map_err(PgError::Engine)?;
+    // BR17: the CA key leaves the memory mount with the container; a start makes a new CA (BR14).
+    store
+        .erase(&ca::database_ca_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
     Ok(())
 }

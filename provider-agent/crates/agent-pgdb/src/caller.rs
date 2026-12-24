@@ -2,7 +2,7 @@
 //! amendment 3 section 1) to a placement. Off by default: while the flag is off, a spec that sets
 //! field 19 is refused, and nothing is created.
 
-use crate::{provision, validate_image, PgError, PgInstance, PgSpec, Placement};
+use crate::{validate_image, PgError, PgInstance, PgSpec, Placement};
 use agent_api::proto::DatabaseBlock;
 use agent_core::epoch_fence::{EpochFence, Observation};
 use agent_core::local_state::Reservation;
@@ -169,6 +169,33 @@ pub async fn place(
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
+    place_with_material(
+        engine,
+        store,
+        path,
+        block,
+        lease_id,
+        lease_end,
+        tenant,
+        now_ms,
+        &[],
+    )
+    .await
+}
+
+/// `place` with the tenant's database files from the sealed spec (see `provision_with_material`).
+#[allow(clippy::too_many_arguments)]
+pub async fn place_with_material(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &DatabasePath<'_>,
+    block: Option<&DatabaseBlock>,
+    lease_id: &str,
+    lease_end: i64,
+    tenant: TenantAccount,
+    now_ms: u64,
+    material: &[agent_api::proto::SecretFile],
+) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
     let Some(block) = block else {
         return Ok(None);
     };
@@ -267,7 +294,9 @@ pub async fn place(
                 .into(),
         ));
     }
-    match provision(engine, store, &spec, &password, &placement).await {
+    match crate::provision_with_material(engine, store, &spec, &password, &placement, material)
+        .await
+    {
         Ok(instance) => {
             let mut record = record;
             record.container_id = Some(instance.container_id.clone());
@@ -345,6 +374,12 @@ pub async fn withdraw(
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     }
+    // BR17: the CA key goes with the database, at its withdraw.
+    store
+        .erase(&crate::ca::database_ca_secret_key(database_key(
+            tenant, lease_id,
+        )))
+        .map_err(|error| PgError::Refused(format!("the CA could not be erased: {error}")))?;
     store.erase(&id).map_err(|error| {
         PgError::Refused(format!("the database secrets could not be erased: {error}"))
     })?;

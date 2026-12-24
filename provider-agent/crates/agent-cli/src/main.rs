@@ -1729,6 +1729,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     };
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
+
+    // Managed databases share the executor's operation lock with the gate (DP27).
+    let managed_operations = docker_executor.operation_lock();
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
@@ -1969,6 +1972,28 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
                     );
+                    // Managed databases (ADR-058, ADR-075): off by default. Only with the switch
+                    // OPENINFRA_AGENT_MANAGED_DATABASES on is the admission built; without it the delivery
+                    // refuses a database block exactly as before.
+                    if agent_pgdb::epoch_source::managed_databases_switch(
+                        std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                            .ok()
+                            .as_deref(),
+                    ) {
+                        let admission = managed_database_admission(
+                            Arc::clone(&managed_operations),
+                            &config.executor,
+                            verifier,
+                            &local_state,
+                            account,
+                        )
+                        .await?;
+                        handler = handler.with_database_admission(admission);
+                        warn!(
+                            "managed databases are ON and experimental: a database does not survive a \
+                             host reboot in this build, because its encrypted copy is not in it yet"
+                        );
+                    }
                     // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
                     // attestation switch is on (no emitter, no record).
                     if let Some(emitter) = provider_events.clone() {
@@ -5763,4 +5788,52 @@ mod replica_certificate_checks {
         assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
         assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
     }
+}
+
+/// The database admission the delivery uses when managed databases are on (see the switch above). It reads
+/// the chain through the Agent's verifier, takes the same policy and limits as the executor, and holds the
+/// executor's operation lock for the database gate.
+async fn managed_database_admission(
+    operations: Arc<tokio::sync::Mutex<()>>,
+    settings: &agent_core::ExecutorSettings,
+    verifier: &Arc<dyn agent_chain::verifier::ChainVerifier>,
+    local_state: &Arc<LocalState>,
+    account: [u8; 32],
+) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
+    let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
+        anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
+    })?;
+    let engine = agent_executor::BollardEngine::connect()
+        .map_err(|error| anyhow::anyhow!("connect to Docker for managed databases: {error}"))?;
+    let policy = agent_executor::TenantNetworkPolicy::from_settings(settings).map_err(|error| {
+        anyhow::anyhow!("the tenant network policy for managed databases: {error}")
+    })?;
+    let chain: Arc<dyn agent_pgdb::epoch_source::EpochChain> = Arc::new(
+        agent_pgdb::epoch_source::VerifierChain(Arc::clone(verifier)),
+    );
+    const MIB: i64 = 1024 * 1024;
+    Ok(Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
+        engine: Arc::new(engine),
+        store: agent_executor::SecretStore::new(settings.secrets_dir.clone()),
+        chain: Some(chain),
+        genesis,
+        board: Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+        operations,
+        // The writer the chain reads is "0x" and lowercase hex (agent-pgdb epoch_source.rs); `me` must match it.
+        me: format!(
+            "0x{}",
+            account
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+        enabled: true,
+        container_bytes: settings.max_container_disk_mb * MIB,
+        max_staleness_ms: 60_000,
+        policy: Arc::new(policy),
+        state: Arc::clone(local_state),
+        max_workloads: settings.max_workloads,
+        // At most one volume's worth of the cap for each workload slot; a volume beyond it is refused.
+        disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
+    }))
 }
