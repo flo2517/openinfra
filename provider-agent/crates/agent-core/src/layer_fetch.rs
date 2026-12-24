@@ -2926,7 +2926,14 @@ impl LayerFunctionFetch {
             &live,
             cancel,
         )
-        .map_err(|outcome| match outcome {
+        .map_err(|outcome| {
+                if !matches!(outcome, FunctionFetch::Unreachable(_)) {
+                    // IL16: a try that is not unreachable ends the outage.
+                    if let Ok(mut guard) = self.registry.write() {
+                        guard.fetches().note_reachable(key);
+                    }
+                }
+                match outcome {
             FunctionFetch::NotYet => {
                 tracing::info!(
                     lease,
@@ -2938,7 +2945,10 @@ impl LayerFunctionFetch {
                 let since = self
                     .registry
                     .write()
-                    .map(|mut guard| guard.fetches().note_unreachable(key, std::time::Instant::now()))
+                    .map(|mut guard| {
+                        guard.fetches().note_unreachable_try(key);
+                        guard.fetches().note_unreachable(key, std::time::Instant::now())
+                    })
                     .unwrap_or_else(|_| std::time::Instant::now());
                 match crate::lease_layers::unreachable_outcome(since.elapsed(), reason.clone()) {
                     E::Refused(text) => E::Refused(text),
@@ -2965,7 +2975,8 @@ impl LayerFunctionFetch {
             }
             FunctionFetch::LeaseEnded => E::LeaseEnded,
             FunctionFetch::Refused(reason) => E::Refused(reason),
-        })
+        }
+            })
     }
 }
 
