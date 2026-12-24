@@ -119,6 +119,7 @@ func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, consumer [
 		// Each node gets its own lease, for its own provider (QG64).
 		leases := fakeLeases{consumer: consumer, provider: provider, holders: holders}
 		node, store, err := openNode(nodeSetup{
+			PresentKey: func(_ context.Context, account [32]byte) ([32]byte, error) { return account, nil },
 			ListenAddr: "127.0.0.1:0", StoreDir: filepath.Join(dir, "store"), StateDir: stateDir,
 			ReplayDir: filepath.Join(dir, "replay"), Genesis: genesis, Provider: provider,
 			NodeKeyFile: queuereplica.NodeKeyPath(stateDir), CertFile: certPath,

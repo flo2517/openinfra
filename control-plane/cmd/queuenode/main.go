@@ -5,12 +5,14 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -130,7 +132,12 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return errors.New("no owner bundle: the node admits nothing without one (pass --bundle)")
 	}
 
+	presentKey, err := presentKeyReader(*chainRPC)
+	if err != nil {
+		return err
+	}
 	node, store, err := openNode(nodeSetup{
+		PresentKey: presentKey,
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out,
@@ -200,4 +207,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "queuenode:", err)
 		os.Exit(1)
 	}
+}
+
+// presentKeyReader reads the provider's present key at the finalized head from the chain's own
+// RPC (ADR-049 Amendment 6), through the same read-only registrar the tenant commands use.
+func presentKeyReader(chainURL string) (func(context.Context, [32]byte) ([32]byte, error), error) {
+	rpc, err := blockchainbridge.NewRPCClient(chainURL, &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("--chain-rpc: %w", err)
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, account [32]byte) ([32]byte, error) {
+		head, err := reg.ReadHead(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return reg.PresentKeyAt(ctx, head, account)
+	}, nil
 }

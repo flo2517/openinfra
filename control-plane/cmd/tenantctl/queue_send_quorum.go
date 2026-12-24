@@ -367,16 +367,17 @@ func readBundleFile(path string) (*queueregistry.Bundle, error) {
 }
 
 // runQueueCheckReplicas implements `tenantctl queue check-replicas --replicas-file <file>
-// --genesis-hex <hex>`: it reads the replica list, checks each line's form, and checks each
-// certificate's genesis, dates and signature under the provider's account key (QG76). It needs no
-// chain and no network. A bad line is named with the reason, as the send names it.
-//
-// The check uses the account key, which is the key a provider's certificate is signed by until a
-// rotation. A rotated provider is checked against its present key by the send, on the chain.
+// --genesis-hex <hex> [--present-keys-file <file>]`: it reads the replica list, checks each line's
+// form, and checks each certificate's genesis, dates and signature (QG76). It needs no chain and no
+// network. The signature is checked under the provider's present key when --present-keys-file names
+// it (a JSON object: provider hex to present key hex, read from the chain); without the file the
+// account key is used, which is right only for a provider that has not rotated (QG73). A bad line
+// is named with the reason, as the send names it.
 func runQueueCheckReplicas(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue check-replicas", flag.ContinueOnError)
 	replicasPath := fs.String("replicas-file", "", "the queue's replica list (required)")
 	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex (required)")
+	presentPath := fs.String("present-keys-file", "", "JSON object: provider hex to its present key hex, as the chain holds them (for rotated providers)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -391,9 +392,27 @@ func runQueueCheckReplicas(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	present := map[string]string{}
+	if *presentPath != "" {
+		raw, err := os.ReadFile(*presentPath)
+		if err != nil {
+			return fmt.Errorf("read --present-keys-file: %w", err)
+		}
+		if err := json.Unmarshal(raw, &present); err != nil {
+			return fmt.Errorf("--present-keys-file is not a JSON object of hex keys: %w", err)
+		}
+	}
 	now := time.Now()
 	for i, r := range routes {
-		if err := queuereplica.Verify(r.entry.Cert, genesis, r.entry.Provider, r.entry.Provider, now); err != nil {
+		key := r.entry.Provider
+		if pk, ok := present[hex.EncodeToString(r.entry.Provider[:])]; ok {
+			k, err := queueHex32("present key", pk)
+			if err != nil {
+				return fmt.Errorf("replica %d: %w", i, err)
+			}
+			key = k
+		}
+		if err := queuereplica.Verify(r.entry.Cert, genesis, r.entry.Provider, key, now); err != nil {
 			return fmt.Errorf("replica %d (%s): certificate: %w", i, hex.EncodeToString(r.entry.Provider[:4]), err)
 		}
 		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease)
