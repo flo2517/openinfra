@@ -288,6 +288,14 @@ type LeaseFacts struct {
 // Completed or Expired, or the finalized head has reached its end block. The second rule is LH41: a
 // lease that never started stays Created on chain with its end behind it, so the state alone never
 // ends it, and its held data would stay for ever. A lease with no end block (0) is judged by state only.
+// endedAt is leaseOver for a caller that already holds the finalized head (the peer records' MeshHead).
+func endedAt(facts LeaseFacts, finalized uint64) bool {
+	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		return true
+	}
+	return facts.End != 0 && finalized >= uint64(facts.End)
+}
+
 func leaseOver(ctx context.Context, chain ChainValidator, facts LeaseFacts) (bool, error) {
 	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
 		return true, nil
