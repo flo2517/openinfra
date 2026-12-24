@@ -1079,6 +1079,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1099,6 +1100,7 @@ mod caller_tests {
             None,
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1120,6 +1122,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1146,6 +1149,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1206,12 +1210,50 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
         .await;
         assert!(r.is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    /// DP39: the record keeps the finalized lease's resource hash as its commitment, so the chain
+    /// sweep can compare it with the lease. The block's own figures are rounded up.
+    #[tokio::test]
+    async fn the_record_keeps_the_finalized_leases_commitment() {
+        let engine = FakeEngine::default();
+        let st = store("caller-commitment");
+        let (e, a) = (live_epoch(), policy_on());
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &e, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let lease_hash = [0x5au8; 32];
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            lease_hash,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        let record = state.workload(&key).expect("record");
+        let deploy = record.verified_deploy.expect("the lease's commitment");
+        assert_eq!(deploy.commitment, lease_hash);
+        assert_eq!(record.chain, None);
+        // The local fingerprint is kept under its own name and is not the commitment.
+        assert_ne!(record.spec_hash, lease_hash);
     }
 
     /// DP14 part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
@@ -1238,6 +1280,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1305,6 +1348,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1375,6 +1419,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1436,6 +1481,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1487,6 +1533,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1593,6 +1640,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1656,6 +1704,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1740,6 +1789,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1752,6 +1802,7 @@ mod caller_tests {
             Some(&block()),
             "lease-2",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1770,6 +1821,7 @@ mod caller_tests {
             Some(&block()),
             "lease-3",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1797,6 +1849,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1857,6 +1910,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1904,6 +1958,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -1981,6 +2036,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2063,6 +2119,7 @@ mod caller_tests {
                 Some(&block()),
                 "lease-1",
                 LEASE_END,
+                [0x33u8; 32],
                 tenant,
                 1,
             ),
@@ -2099,6 +2156,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2145,6 +2203,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2174,6 +2233,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2187,6 +2247,7 @@ mod caller_tests {
             Some(&block()),
             "lease-2",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2215,6 +2276,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2258,6 +2320,7 @@ mod caller_tests {
             Some(&block()),
             "lease-3",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2282,6 +2345,7 @@ mod caller_tests {
             Some(&block()),
             "lease-1",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2295,6 +2359,7 @@ mod caller_tests {
             Some(&block()),
             "lease-2",
             LEASE_END,
+            [0x33u8; 32],
             tenant,
             1,
         )
@@ -2338,6 +2403,7 @@ async fn place(
     block: Option<&agent_api::proto::DatabaseBlock>,
     lease_id: &str,
     lease_end: i64,
+    resource_hash: [u8; 32],
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, agent_core::epoch_fence::EpochFence<String>)>, PgError> {
@@ -2348,6 +2414,7 @@ async fn place(
         block,
         lease_id,
         lease_end,
+        resource_hash,
         tenant,
         now_ms,
         &tenant_files(),

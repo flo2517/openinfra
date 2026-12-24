@@ -182,6 +182,22 @@ jobs:
         run: |
           cargo build --locked -p agent-snapshot --bin archive-to-file
           echo "OPENINFRA_ARCHIVE_TO_FILE=${PWD}/target/debug/archive-to-file" >> "${GITHUB_ENV}"
+      # The mailbox round trip (ADR-057 Amendment 8): the Go mailbox harness and the Rust
+      # driver run as two processes, and the Go tenant client opens what they hold. The
+      # round-trip test skips unless OPENINFRA_MAILBOX_INTEROP_BIN names the Go test binary,
+      # so CI builds it here and the run step fails if the binary path is missing.
+      - name: Build the mailbox round trip (Go harness and Rust driver)
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          (cd control-plane && go test -c -o "${RUNNER_TEMP}/mailbox-interop.test" ./internal/mailbox)
+          echo "OPENINFRA_MAILBOX_INTEROP_BIN=${RUNNER_TEMP}/mailbox-interop.test" >> "${GITHUB_ENV}"
+          (cd provider-agent && cargo test -p agent-snapshot --test mailbox_interop --locked --no-run)
+      - name: Run the mailbox round trip
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        run: |
+          test -x "${OPENINFRA_MAILBOX_INTEROP_BIN}" || { echo "::error::the mailbox harness binary is missing"; exit 1; }
+          cargo test -p agent-snapshot --test mailbox_interop --locked -- --nocapture
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
         working-directory: control-plane

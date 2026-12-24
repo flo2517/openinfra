@@ -161,3 +161,20 @@ agent-cli resume   # offers again
 - A lease can still be placed here in the moments before the withdrawal is final. It is served.
 - While paused, the Control Plane's dashboard shows no free CPU, memory or storage for this provider.
 - Withdrawing and offering again cost transaction fees.
+
+## Disk floor and largest pull
+
+An Agent refuses to start an image pull when the free space of Docker's root folder would fall under a floor.
+A pull needs the floor plus the largest pull the provider allows. Two settings control both:
+
+- `OPENINFRA_AGENT_DISK_FLOOR` (bytes): the free space the disk keeps. Unset, the default is the larger of 10 GiB
+  and 10% of the disk. A value under 2 GiB is raised to 2 GiB.
+- `OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES` (bytes): the most one image pull may move. Unset, the default is 10 GiB.
+
+Example for a 40 GB disk: the default floor (10 GiB) and largest pull (10 GiB) need 20 GiB free, so pulls stop
+once about half the disk is used. Set `OPENINFRA_AGENT_DISK_FLOOR=4294967296` (4 GiB) and
+`OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES=5368709120` (5 GiB), and a pull needs 9 GiB free.
+
+The Agent must see Docker's root folder to check the disk. In Compose the provider container mounts only its own
+state folder, so the check is skipped there, and the Agent logs one warning the first time a pull is asked for.
+A pull is then bounded by time only.
