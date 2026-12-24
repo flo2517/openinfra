@@ -37,6 +37,10 @@ use crate::log_observer::{LogSink, SessionStarter, StartError};
 /// Bytes a pump keeps for one line before it cuts it, and the cap on one read (bounded memory).
 const LINE_CAP: usize = 16 * 1024;
 const BYTE_CAP: usize = 64 * 1024;
+/// SG56: the most a session queues, whatever the grant says.
+const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// SG57: written in a lease's folder once its streams are made, so their loss is noticed.
+const CREATED_MARKER: &str = "created";
 /// How long one node's put may take before it counts as refused.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -104,13 +108,10 @@ impl LogStarter {
     }
 }
 
+/// SG55: every grant refusal is a refusal that may change while the container runs (a renewed or corrected
+/// part, a clock set right), so the observer tries again; none is final for the container.
 fn refusal(error: GrantRefusal) -> StartError {
-    match error {
-        GrantRefusal::NoFinalizedHeight | GrantRefusal::NotEnoughNodes => {
-            StartError::Refused(format!("{error:?}"))
-        }
-        other => StartError::Final(format!("{other:?}")),
-    }
+    StartError::Refused(format!("{error:?}"))
 }
 
 impl SessionStarter for LogStarter {
@@ -165,8 +166,9 @@ impl SessionStarter for LogStarter {
                 "fewer than a write quorum of the grant's nodes are listed".to_string(),
             ));
         }
-        let recipient = PublicKey::from_bytes(&part.recipient)
-            .map_err(|error| StartError::Final(format!("the recipient key is refused: {error}")))?;
+        let recipient = PublicKey::from_bytes(&part.recipient).map_err(|error| {
+            StartError::Refused(format!("the recipient key is refused: {error}"))
+        })?;
         let identity = ed25519_client_identity(&self.config.ed25519_seed)
             .map_err(|error| StartError::Final(format!("the client identity: {error}")))?;
         let node_count = targets.len();
@@ -185,9 +187,11 @@ impl SessionStarter for LogStarter {
         let sources_head = Arc::clone(&self.sources);
         let height_source = Arc::new(move || sources_head.finalized());
         // The grant was verified by check_live: its total byte bound is in the signed body.
-        let max_bytes = agent_storage::write::verify_grant(&part.grant)
+        // SG56: the queue is bounded by this Agent's own limit, whatever the grant (chosen by the tenant) says.
+        let granted_bytes = agent_storage::write::verify_grant(&part.grant)
             .map(|verified| usize::try_from(verified.body.max_total_bytes).unwrap_or(usize::MAX))
             .unwrap_or(usize::MAX);
+        let max_bytes = granted_bytes.min(DEFAULT_QUEUE_BYTES);
 
         let base = self.config.base_dir.join(lease_id.to_string());
         let signer = Arc::clone(&self.config.signer);
@@ -199,6 +203,13 @@ impl SessionStarter for LogStarter {
                 }
                 let dir = base.join(stream_folder(stream));
                 if !dir.join("chain.json").exists() {
+                    // SG57: a folder made before whose state is gone would restart at zero: refused.
+                    if base.join(CREATED_MARKER).exists() {
+                        return Err(agent_chain::observation_chain::ChainError::Store(
+                            "the stream folder was made before, and its state is gone: not restarted at zero"
+                                .to_string(),
+                        ));
+                    }
                     create_stream(&dir, lease_id, stream)?;
                 }
                 let writer = BatchWriter::open(
@@ -214,6 +225,10 @@ impl SessionStarter for LogStarter {
                     writer,
                     marker: dir.join("shutdown.marker"),
                 });
+            }
+            // SG57: the folder is recorded as made, so a later loss of its state is refused, not restarted.
+            if !base.join(CREATED_MARKER).exists() {
+                std::fs::write(base.join(CREATED_MARKER), b"")?;
             }
             Ok(writers)
         };
@@ -478,20 +493,20 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_at_or_past_its_expiry_height_is_final() {
+    fn a_grant_at_or_past_its_expiry_height_is_refused_so_it_is_tried_again() {
         let starter = starter(Some((EXPIRY, [0; 32])), Some(accepted_part()));
         assert!(matches!(
             starter.start(LEASE, "c1"),
-            Err(StartError::Final(_))
+            Err(StartError::Refused(_))
         ));
     }
 
     #[test]
-    fn a_grant_for_another_lease_is_final() {
+    fn a_grant_for_another_lease_is_refused_so_it_is_tried_again() {
         let starter = starter(Some((1, [0; 32])), Some(accepted_part()));
         assert!(matches!(
             starter.start(LEASE + 1, "c1"),
-            Err(StartError::Final(_))
+            Err(StartError::Refused(_))
         ));
     }
 
@@ -581,9 +596,9 @@ mod tests {
         );
     }
 
-    /// SG53: a grant whose tenant is not the lease's consumer is final for the container.
+    /// SG53: a grant whose tenant is not the lease's consumer is refused, and tried again.
     #[test]
-    fn a_grant_from_another_tenant_is_final() {
+    fn a_grant_from_another_tenant_is_refused_so_it_is_tried_again() {
         struct OtherConsumer;
         impl LogSources for OtherConsumer {
             fn grant_part(&self, _: u64) -> Result<Option<LogGrantPart>, String> {
@@ -609,7 +624,7 @@ mod tests {
         starter.sources = Arc::new(OtherConsumer);
         assert!(matches!(
             starter.start(LEASE, "c1"),
-            Err(StartError::Final(_))
+            Err(StartError::Refused(_))
         ));
     }
 }
