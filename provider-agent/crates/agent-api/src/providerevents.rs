@@ -2739,15 +2739,12 @@ mod tests {
     }
 
     /// The worker releases its handle once the emitter is dropped, which
-    /// happens asynchronously, so a reopen retries briefly on the lock.
+    /// happens asynchronously: the open waits for it on another thread.
     async fn reopen(path: &std::path::Path) -> LocalState {
-        for _ in 0..200 {
-            if let Ok(state) = LocalState::open(path) {
-                return state;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        LocalState::open(path).expect("reopen state")
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || LocalState::open(path).expect("reopen state"))
+            .await
+            .expect("the opening thread")
     }
 
     /// Waits until the worker has made `attempts` submissions, then a moment
