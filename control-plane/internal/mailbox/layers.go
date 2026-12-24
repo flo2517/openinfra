@@ -258,7 +258,13 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusNotFound, ErrUnknownLease.Error())
 		return
 	}
-	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+	over, err := leaseOver(r.Context(), s.validator, facts)
+	if err != nil {
+		s.log.Warn("PutLayers validation failed (finalized head unavailable); refusing", "lease_id", leaseID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
+		return
+	}
+	if over {
 		writeError(w, http.StatusConflict, ErrLeaseTerminal.Error())
 		return
 	}
@@ -344,7 +350,13 @@ func (s *Server) deleteLayersIfDone(ctx context.Context, chain ChainValidator, s
 	if err != nil {
 		return false, err
 	}
-	if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+	over := !exists
+	if exists {
+		if over, err = leaseOver(ctx, chain, facts); err != nil {
+			return false, err
+		}
+	}
+	if over {
 		return store.DeleteIfUnchanged(leaseID, notAfter), nil
 	}
 	return false, nil
