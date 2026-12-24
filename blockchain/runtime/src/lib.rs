@@ -1219,16 +1219,16 @@ parameter_types! {
     /// per-state floor as the other ADR-046 §3 deposits. The record's size
     /// is bounded by type.
     pub const BucketDeposit: u64 = 10;
-    /// ADR-080 §2: held from the tenant per node it commits data with.
-    /// Provisional until the owner confirms the amount.
+    /// ADR-080 §2: held from the tenant per node it commits data with, and
+    /// returned with the record. Set by the owner (2026-12-24).
     pub const CommitmentDeposit: u64 = 10;
     /// ADR-080 §2: held from the tenant per entry of a commitment's history,
-    /// until the entry is pruned. Provisional until the owner confirms it.
-    pub const CommitmentSpanDeposit: u64 = 1;
+    /// until the entry is pruned. Set by the owner (2026-12-24).
+    pub const CommitmentSpanDeposit: u64 = 3;
     /// ADR-080 §2: a node has a day to accept a proposal.
     pub const CommitmentProposalLifetime: u32 = 28_800;
     /// ADR-080 §2: how long the chain can still tell what a day of storage came
-    /// to. Provisional until the owner confirms it.
+    /// to, and so how long a day can be claimed. Set by the owner (2026-12-24).
     pub const StorageRetentionDays: u64 = 90;
     /// ADR-080 §4: a challenge asks at least 13 leaves of 4 KiB per commitment,
     /// so this bounds what one validator asks of a node at 13 MiB.

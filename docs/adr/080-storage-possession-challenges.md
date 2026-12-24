@@ -2,15 +2,13 @@
 
 ## Status
 
-Accepted, except the amounts left to the repository owner (2026-12-24), decided by the coordinator under
-their delegation, on the text revised after a security read. The owner's: the deposits, the penalty on the
-bond, pay counted by window and for the paying tenant's data, the 90 days, and the minimum number of
-validators (see "Open points"). Nothing that depends on them is paid or slashed until decided. Settles gate
-G2 of ADR-055 for objects. Refs #58.
+Accepted (2026-12-24), decided by the coordinator under the repository owner's delegation, on the text
+revised after a security read. The deposits, the penalty on the bond, the 90 days and the minimum number of
+validators were decided by the owner the same day (see "The owner's decisions"). What is left belongs to
+payment (ADR-081, see "Open points"). Nothing is paid and nothing is slashed. Settles gate G2 of ADR-055 for
+objects. Refs #58.
 
-The repository owner decided one point on 2026-12-22: a day without proof is not paid (ADR-081). Whether a
-failed challenge also costs part of the provider's bond is **open** (§6). The other points that change what
-is held or paid are listed under "Open points".
+The repository owner decided on 2026-12-22 that a day without proof is not paid (ADR-081).
 
 ## Context
 
@@ -232,12 +230,13 @@ Decided:
 - The provider disputes a round with `dispute_round`, under the existing rule (bond of 100, returned if no
   ruling comes in time).
 
-**Open: a penalty on the bond.** The existing slashing rule would apply to these rounds as it stands: three
-rounds in a row under 5000 with at least 4 submissions, then anyone calls `record_breach`, and after the
-1 day appeal window 150 of the node's bond (minimum 1000) is burned, at most about once a day. It would not
-repay the tenant. The owner has not accepted this for stored data. **Until they do, a challenge window round
-must not count toward a breach**: `record_breach` refuses it, and refuses any streak of `Storage` rounds
-older than `SpanRetention`, whose day record may be gone. `Storage` rounds outside the windows keep the
+**No penalty on the bond at first** (the owner, 2026-12-24): a node that fails already loses the day's pay,
+and a network fault cannot be told from cheating. The existing slashing rule would apply to these rounds as
+it stands: three rounds in a row under 5000 with at least 4 submissions, then anyone calls `record_breach`,
+and after the 1 day appeal window 150 of the node's bond (minimum 1000) is burned, at most about once a day.
+It would not repay the tenant. So **a challenge window round does not count toward a breach**:
+`record_breach` refuses it, and refuses any streak of `Storage` rounds older than `SpanRetention`, whose day
+record may be gone. `Storage` rounds outside the windows keep the
 rule they have today (ADR-036). A node with any commitment, even one of its own, has that exclusion in 1
 window in 12, not of its choosing; this is accepted.
 
@@ -247,7 +246,7 @@ There is no maintenance state.
 
 - A node that is off for two rounds of a challenge window is not paid for that day.
 - A node that is off for three rounds in a row (10 to 15 minutes) can already be slashed for the
-  `Availability` score (ADR-036), with or without storage. If the penalty of §6 is adopted, the same applies
+  `Availability` score (ADR-036), with or without storage. If a penalty of §6 is ever adopted, the same applies
   to a challenge window.
 - A stop shorter than one round (5 minutes) touches at most two rounds, so it cannot make three for a
   slash. It can fail a window.
@@ -309,22 +308,29 @@ The tenant's `repair`, which reads every copy in full, stays the only way to fin
 | Strangers connect to a validator's listener | Only a key the registry lists, for a node assigned to it, gets past TLS | Floods before TLS ends, as on any public port |
 | Strangers behind a node's own address take its places on a listener | A new connection of a source at its bound takes the place of its oldest one that has proved nothing | A shared address is the node's risk: it is scored as not connecting |
 
+## The owner's decisions (2026-12-24)
+
+| Point | Decided | Where |
+|---|---|---|
+| Commitment deposit | 10 per node, held from the tenant and returned with the record | `CommitmentDeposit` |
+| Span deposit | 3 per change of size, returned after 90 days. At 1 unit it was under the fee of about 2 that pruning costs | `CommitmentSpanDeposit` |
+| Penalty on the bond | None at first (§6) | the exclusion of §6 |
+| Time to claim a day | 90 days. After that the node loses the pay and the money returns to the tenant | `StorageRetentionDays`; ADR-081 builds the claim |
+| Validators before anything is paid | At least 5, run by 5 different people | a condition for turning payment on; the chain cannot tell who runs a validator |
+
+A tenant has 16 held per node when its commitment starts: 10, and 3 for each of the two spans paid ahead.
+
 ## Open points
 
-For the repository owner, because each changes what is held or paid:
+For ADR-081, before payment:
 
-1. **Penalty on the bond** for failed challenges (§6). If there is one: should it grow with the bytes a node
-   commits?
-2. **The commitment deposit**: provisionally the bucket deposit.
-3. **The day rule** of §4, which ADR-081 must take: counted by window, not by round, and a commitment of the
-   paying tenant at the agreed size.
-4. **How long a day can be claimed**: spans are kept 90 days once superseded, so an older day cannot be
-   proven and returns to the tenant.
-5. **The minimum number of active validators** by different operators before anything is paid.
-6. **A commitment ended while a deal runs.** Either side can end it alone, from the next window, and the
-   node can then lose a day it still holds the data for. To be settled in ADR-081 before payment; proposed:
-   ending the commitment of a running deal is ending the deal, with its one-day rule.
-7. **The deposit for each span.**
+1. **The day rule** of §4: counted by window, not by round, and a commitment of the paying tenant at the
+   agreed size.
+2. **A commitment ended while a deal runs.** Either side can end it alone, from the next window, and the
+   node can then lose a day it still holds the data for. Proposed: ending the commitment of a running deal is
+   ending the deal, with its one-day rule.
+
+A penalty on the bond can be proposed again later, with whether it grows with the bytes a node commits.
 
 ## Tests required
 
@@ -344,7 +350,7 @@ For the repository owner, because each changes what is held or paid:
 - a proposal expires and can be removed; the node can refuse it;
 - every span has a deposit until it is removed, and a node can end a commitment without paying one;
 - a streak older than the retention cannot be used in `record_breach`;
-- a challenge window round cannot be used in `record_breach` while §6 is open;
+- a challenge window round cannot be used in `record_breach`;
 - every commitment in force is sampled by every validator.
 
 ## Alternatives rejected

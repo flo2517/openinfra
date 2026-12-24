@@ -45,7 +45,7 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 
 ## Have a node challenged (ADR-080)
 
-A commitment records on chain what a node holds for you, and validators then ask the node to prove that it still does. It is for test networks: what is paid and what is held from you are not settled.
+A commitment records on chain what a node holds for you, and validators then ask the node to prove that it still does. It is for test networks: nothing pays the node yet. The deposit is 10 per node and 3 for each change of size, returned 90 days later.
 
 ```bash
 tenantctl object commit $base --root root.seed --nodes $nodes --wallet wallet.key --max-deposit <units>
