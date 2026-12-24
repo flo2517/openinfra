@@ -173,6 +173,14 @@ impl ChallengeGate {
         self
     }
 
+    /// Sets the view one challenge is checked against: the host:port the lease publishes and the
+    /// leases this Agent runs. The Agent publishes one address per lease, so the caller sets the
+    /// view for the lease a challenge names while it holds the gate, and admits it there.
+    pub fn set_lease_view(&mut self, address: &str, leases: std::collections::HashSet<u64>) {
+        self.identity.address = address.to_string();
+        self.identity.leases = leases;
+    }
+
     /// Admits a challenge from `gateway_account`, signed by `signature`.
     ///
     /// `entry` is the gateway's registry entry at finalized state, or `None` when

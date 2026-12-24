@@ -157,6 +157,92 @@ pub fn checked_frame(id: u64, ok: bool) -> Vec<u8> {
         .expect("an answer is far under the frame limit")
 }
 
+/// The relay's ask for a challenge answer (ADR-069 Amendment 6). Byte fields are hex on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerRequest {
+    pub id: u64,
+    pub lease: u64,
+    pub gateway: [u8; 32],
+    pub expires: u64,
+    pub msg: Vec<u8>,
+    pub sig: [u8; 64],
+}
+
+/// The most a challenge message may be: the fixed part and a full host:port.
+pub const MAX_CHALLENGE_MESSAGE: usize = 146 + 64;
+
+#[derive(Deserialize)]
+struct AnswerWire {
+    id: u64,
+    #[serde(default)]
+    lease: u64,
+    gateway: String,
+    #[serde(default)]
+    expires: u64,
+    msg: String,
+    sig: String,
+}
+
+/// The JSON of one answer request. `None` for any other op, or a field of the wrong size.
+pub fn parse_answer(json: &[u8]) -> Option<AnswerRequest> {
+    #[derive(Deserialize)]
+    struct Op {
+        op: String,
+    }
+    if serde_json::from_slice::<Op>(json).ok()?.op != "answer" {
+        return None;
+    }
+    let wire: AnswerWire = serde_json::from_slice(json).ok()?;
+    let gateway: [u8; 32] = hex::decode(&wire.gateway).ok()?.try_into().ok()?;
+    let msg = hex::decode(&wire.msg).ok()?;
+    if msg.is_empty() || msg.len() > MAX_CHALLENGE_MESSAGE {
+        return None;
+    }
+    let sig: [u8; 64] = hex::decode(&wire.sig).ok()?.try_into().ok()?;
+    Some(AnswerRequest {
+        id: wire.id,
+        lease: wire.lease,
+        gateway,
+        expires: wire.expires,
+        msg,
+        sig,
+    })
+}
+
+/// The op and id of any frame from the relay, so an op this Agent does not know can be answered
+/// (ADR-069 Amendment 6, point 8). `None` when the frame is not JSON with an op.
+pub fn envelope(json: &[u8]) -> Option<(String, u64)> {
+    #[derive(Deserialize)]
+    struct Env {
+        op: String,
+        #[serde(default)]
+        id: u64,
+    }
+    let env: Env = serde_json::from_slice(json).ok()?;
+    Some((env.op, env.id))
+}
+
+#[derive(Serialize)]
+struct AnsweredMessage {
+    op: &'static str,
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
+}
+
+/// The frame that answers a challenge: `ok` with the answer in hex, or `ok: false` with no answer.
+pub fn answered_frame(id: u64, answer: Option<&[u8]>) -> Vec<u8> {
+    let message = AnsweredMessage {
+        op: "answered",
+        id,
+        ok: answer.is_some(),
+        answer: answer.map(hex::encode),
+    };
+    frame(&serde_json::to_vec(&message).expect("an answer always serialises"))
+        .expect("an answer is far under the frame limit")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

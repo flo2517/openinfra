@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_chain::callerauth_leases::read_finalized_lease_window;
+use agent_chain::challenge_answer::GatewayChallenges;
 use agent_chain::delivery::SpecDelivery;
 use agent_chain::gateway_registry::read_gateway_entry;
 use agent_chain::hybridkem::PrivateKey;
@@ -262,6 +263,47 @@ fn leases_to_visit(local: Vec<u64>, ports: &PublishedPorts, relay: &RelayLink) -
     leases.into_iter().collect()
 }
 
+/// What the Agent answers endpoint-ownership challenges with (ADR-069 Amendment 6): its composite
+/// key, its chain's signing genesis, its account, and the finalized head the challenge gate starts
+/// from. The ingress pass does not start without all four.
+pub struct ChallengeSetup {
+    pub composite: agent_core::composite::CompositeKeyPair,
+    pub genesis: [u8; 32],
+    pub account: [u8; 32],
+    pub startup_head: u64,
+}
+
+/// The gate's budgets: the relay allows 60 challenges a minute per gateway and 600 in total, and the
+/// Agent allows the same, so one gateway cannot use up the whole relay's share.
+const CHALLENGES_PER_GATEWAY: u32 = 60;
+const CHALLENGES_TOTAL: u32 = 600;
+const CHALLENGE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Gives the relay its answerer: the gate for this Agent, with the finalized chain as the source of
+/// the gateway's registry entry and the head. Called from the ingress start, before any line is set.
+pub fn attach_challenges(relay: &RelayLink, setup: ChallengeSetup, chain: Arc<dyn ChainVerifier>) {
+    let gate = agent_core::challenge_gate::ChallengeGate::new(
+        agent_core::challenge_gate::AgentIdentity {
+            genesis: setup.genesis,
+            account: setup.account,
+            address: String::new(),
+            leases: std::collections::HashSet::new(),
+        },
+        setup.startup_head,
+        CHALLENGES_PER_GATEWAY,
+        CHALLENGES_TOTAL,
+        agent_core::challenge_gate::DEFAULT_MAX_AGE_BLOCKS,
+        CHALLENGE_WINDOW,
+    );
+    relay.set_answerer(Arc::new(GatewayChallenges::new(
+        gate,
+        setup.composite,
+        setup.genesis,
+        setup.account,
+        Some(chain),
+    )));
+}
+
 /// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
 /// is on. A failed chain or slot read keeps the existing lines; nothing is removed on a failure.
 pub fn spawn(
@@ -271,7 +313,14 @@ pub fn spawn(
     local: Arc<LocalState>,
     key: PrivateKey,
     account: [u8; 32],
+    challenge: Option<ChallengeSetup>,
 ) -> anyhow::Result<()> {
+    // ADR-069 Amendment 6: the ingress pass never runs without an answerer for the relay's challenges.
+    let challenge = challenge.ok_or_else(|| {
+        anyhow::anyhow!(
+            "ingress: the challenge key, genesis or head is missing; the ingress pass does not start"
+        )
+    })?;
     let own = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?);
     relay_user(config.relay_uid, own).map_err(|e| anyhow::anyhow!("ingress: {e}"))?;
     let mut floors = SlotFloors::open(&config.floors_path)
@@ -289,6 +338,7 @@ pub fn spawn(
         Arc::clone(&containers),
     )
     .map_err(|e| anyhow::anyhow!("ingress: the relay socket cannot be opened: {e}"))?;
+    attach_challenges(&relay, challenge, Arc::clone(&verifier));
     let published = relay.clone();
     // The live link is the only source: after a restart nothing is served until the relay is back
     // and holds a line, and the records name the Agent's own endpoint until then.
@@ -593,6 +643,179 @@ mod relay_tests {
         chain.0.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(LOOK_EVERY + Duration::from_millis(100)).await;
         assert!(relay.leases().is_empty());
+    }
+
+    /// A chain as the Agent reads it for a challenge: the gateway's registry record and the genesis.
+    struct ChallengeChain {
+        record: Vec<u8>,
+        genesis: [u8; 32],
+        /// The finalized head: the block the Go vector's challenge names, so it is fresh.
+        head: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for ChallengeChain {
+        fn source_name(&self) -> &'static str {
+            "fake-challenge"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            Ok(head(self.head))
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            unimplemented!("the challenge reads the registry and the head")
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            unimplemented!("the challenge reads the registry and the head")
+        }
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(Some(self.record.clone()))
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!("the challenge reads the registry and the head")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            Ok(self.genesis)
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!("the challenge signs nothing")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!("the challenge signs nothing")
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            unimplemented!("the challenge reads the registry and the head")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            20
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    async fn write_frame(s: &mut tokio::net::UnixStream, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(body);
+        s.write_all(&bytes).await.unwrap();
+    }
+
+    async fn read_frame(s: &mut tokio::net::UnixStream) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        s.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// A signed challenge that the relay forwards arrives on the socket through the glue's wiring, and
+    /// the proof that comes back verifies against the Go vector's message and public key.
+    #[tokio::test]
+    async fn a_signed_challenge_on_the_socket_gets_a_proof_from_the_glue() {
+        use agent_core::challenge_gate::auth_message;
+        use agent_core::composite::{CompositeKeyPair, ParamSet};
+        use agent_core::endpoint_proof::{verify, Challenge};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../agent-core/testdata/endpoint-proof-go.json"
+        ))
+        .unwrap();
+        let bytes = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let h32 = |k: &str| -> [u8; 32] { bytes(k).try_into().unwrap() };
+        let msg = bytes("message_hex");
+        let address = v["address"].as_str().unwrap().to_string();
+        let lease = v["lease"].as_u64().unwrap();
+        let challenge = Challenge::from_message(&msg).expect("the Go message parses");
+        assert_eq!(challenge.message().unwrap(), msg);
+
+        // The Agent's composite key is the one the Go vector was made with.
+        let composite = CompositeKeyPair::from_seed(ParamSet::Composite65, &[7u8; 64]).unwrap();
+        assert_eq!(
+            composite.public_key(),
+            bytes("public_key_hex"),
+            "the Agent's key is not the Go vector's"
+        );
+
+        // The gateway: its transport key is in the registry record, and it signs the auth message.
+        let gateway_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let transport = gateway_sk.verifying_key().to_bytes();
+        let gateway = [9u8; 32];
+        let mut record = vec![0u8];
+        record.extend_from_slice(&transport);
+        record.extend_from_slice(&100u64.to_le_bytes());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let expires = now + 30;
+        let auth = auth_message(&gateway, &transport, expires, &challenge).unwrap();
+        let sig = gateway_sk.sign(&auth).to_bytes();
+
+        let folder = tempfile::tempdir().unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let path = folder.path().join("ingress").join("relay.sock");
+        let relay = RelayLink::listen(&path, uid, Arc::new(UnreadContainer)).unwrap();
+        relay
+            .set(RelayLine {
+                lease,
+                host_port: address.clone(),
+                container: "10.88.0.5:8080".into(),
+                container_id: "c".into(),
+                container_port: 8080,
+                genesis: h32("genesis_hex"),
+                provider: h32("account_hex"),
+                gateway,
+                gateway_key: transport,
+                digest: [5; 32],
+                expires: i64::MAX,
+            })
+            .unwrap();
+        let chain = ChallengeChain {
+            record,
+            genesis: h32("genesis_hex"),
+            head: challenge.finalized_block,
+        };
+        // The glue's own wiring: the answerer the ingress start attaches.
+        attach_challenges(
+            &relay,
+            ChallengeSetup {
+                composite,
+                genesis: h32("genesis_hex"),
+                account: h32("account_hex"),
+                startup_head: 0,
+            },
+            Arc::new(chain),
+        );
+
+        let mut relay_side = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let _table = read_frame(&mut relay_side).await;
+        let request = serde_json::json!({
+            "op": "answer", "id": 1, "lease": lease,
+            "gateway": hex::encode(gateway), "expires": expires,
+            "msg": hex::encode(&msg), "sig": hex::encode(sig),
+        })
+        .to_string();
+        write_frame(&mut relay_side, request.as_bytes()).await;
+        let answered = read_frame(&mut relay_side).await;
+        assert_eq!(
+            (
+                answered["op"].as_str(),
+                answered["id"].as_u64(),
+                answered["ok"].as_bool()
+            ),
+            (Some("answered"), Some(1), Some(true)),
+            "the glue refused a valid challenge: {answered}"
+        );
+        let proof = hex::decode(answered["answer"].as_str().unwrap()).unwrap();
+        verify(&bytes("public_key_hex"), &challenge, &proof)
+            .expect("the proof verifies against the Go vector's public key and message");
     }
 
     #[test]

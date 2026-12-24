@@ -22,13 +22,17 @@ use tracing::{info, warn};
 
 use crate::ingress_wiring::{RunningContainer, RunningContainers};
 use crate::relay_wire::{
-    checked_frame, parse_check, remove_frame, set_frame, Check, RelayLine, RelayWireError,
-    MAX_RELAY_FRAME,
+    answered_frame, checked_frame, envelope, parse_answer, parse_check, remove_frame, set_frame,
+    AnswerRequest, Check, RelayLine, RelayWireError, MAX_RELAY_FRAME,
 };
 
 /// How long a check waits for Docker. The relay gives up after one second; no answer in time is
 /// a refusal.
 pub const CHECK_WITHIN: Duration = Duration::from_millis(800);
+
+/// How long one challenge answer may take, the chain read included. The relay waits 3 s; the
+/// answer runs on its own task, so it never delays a check.
+pub const ANSWER_WITHIN: Duration = Duration::from_millis(1500);
 /// How often the containers behind the lines are looked at.
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// The longest wait for Docker in that look.
@@ -57,6 +61,24 @@ struct State {
     links_taken: u64,
     /// The chain view is too old to serve from: the table stays empty.
     closed: bool,
+    /// Answers the relay's challenges. None: every challenge is refused.
+    answerer: Option<Arc<dyn ChallengeAnswerer>>,
+}
+
+/// The Agent's answer to one challenge the relay has checked (ADR-069 Amendment 6). It checks the
+/// gateway's signature and the Agent's own rules again, and signs only for a lease this Agent runs
+/// at the host:port it publishes for that lease. `None` refuses.
+#[async_trait::async_trait]
+pub trait ChallengeAnswerer: Send + Sync {
+    async fn answer(
+        &self,
+        lease: u64,
+        host_port: &str,
+        gateway: [u8; 32],
+        expires: u64,
+        msg: &[u8],
+        sig: &[u8; 64],
+    ) -> Option<Vec<u8>>;
 }
 
 impl State {
@@ -330,21 +352,71 @@ impl RelayLink {
     async fn read(self, id: u64, mut from: OwnedReadHalf) {
         let answering = Arc::new(Semaphore::new(CHECKS_AT_ONCE));
         loop {
-            let Some(check) = next_check(&mut from).await else {
+            let Some(request) = next_request(&mut from).await else {
                 break;
             };
-            match Arc::clone(&answering).try_acquire_owned() {
-                Ok(permit) => {
-                    let this = self.clone();
-                    tokio::spawn(async move {
-                        this.answer(id, check).await;
-                        drop(permit);
-                    });
-                }
-                Err(_) => self.reply(id, check.id, false),
+            match request {
+                Request::Check(check) => match Arc::clone(&answering).try_acquire_owned() {
+                    Ok(permit) => {
+                        let this = self.clone();
+                        tokio::spawn(async move {
+                            this.answer(id, check).await;
+                            drop(permit);
+                        });
+                    }
+                    Err(_) => self.reply(id, check.id, false),
+                },
+                Request::Answer(req) => match Arc::clone(&answering).try_acquire_owned() {
+                    Ok(permit) => {
+                        let this = self.clone();
+                        tokio::spawn(async move {
+                            this.answer_challenge(id, req).await;
+                            drop(permit);
+                        });
+                    }
+                    Err(_) => self.reply_answer(id, req.id, None),
+                },
+                // Point 8: an op this Agent does not know is answered ok: false, and the link stays open.
+                Request::Unknown(request) => self.reply_answer(id, request, None),
             }
         }
         self.lost(id);
+    }
+
+    async fn answer_challenge(self, id: u64, req: AnswerRequest) {
+        let answerer = self.state().answerer.clone();
+        let host_port = self.endpoint(req.lease).map(|(host_port, _)| host_port);
+        let answer = match (answerer, host_port) {
+            (Some(answerer), Some(host_port)) => tokio::time::timeout(
+                ANSWER_WITHIN,
+                answerer.answer(
+                    req.lease,
+                    &host_port,
+                    req.gateway,
+                    req.expires,
+                    &req.msg,
+                    &req.sig,
+                ),
+            )
+            .await
+            .ok()
+            .flatten(),
+            _ => None,
+        };
+        self.reply_answer(id, req.id, answer);
+    }
+
+    /// Writes the answer on the link it came from, if that link is still the held one.
+    fn reply_answer(&self, link: u64, request: u64, answer: Option<Vec<u8>>) {
+        let mut state = self.state();
+        if state.link.as_ref().is_some_and(|held| held.id == link) {
+            state.send(answered_frame(request, answer.as_deref()));
+        }
+    }
+
+    /// Installs the answerer. Until one is set, every challenge is refused.
+    pub fn set_answerer(&self, answerer: Arc<dyn ChallengeAnswerer>) {
+        self.state().answerer = Some(answerer);
     }
 
     async fn answer(self, id: u64, check: Check) {
@@ -441,8 +513,17 @@ fn is(found: &RunningContainer, port: u16, id: &str, address: &str) -> bool {
             .is_ok_and(|ip| address.parse() == Ok(SocketAddr::new(ip, port)))
 }
 
-/// The relay's next check, or `None` once the link is of no more use.
-async fn next_check(from: &mut OwnedReadHalf) -> Option<Check> {
+/// One frame from the relay.
+enum Request {
+    Check(Check),
+    Answer(AnswerRequest),
+    /// An op this Agent does not know, or a malformed request, answered with its id.
+    Unknown(u64),
+}
+
+/// The relay's next request, or `None` once the link is of no more use: a broken frame or a
+/// length the link does not accept.
+async fn next_request(from: &mut OwnedReadHalf) -> Option<Request> {
     let mut length = [0; 4];
     from.read_exact(&mut length).await.ok()?;
     let length = usize::try_from(u32::from_be_bytes(length)).ok()?;
@@ -451,7 +532,18 @@ async fn next_check(from: &mut OwnedReadHalf) -> Option<Check> {
     }
     let mut body = vec![0; length];
     from.read_exact(&mut body).await.ok()?;
-    parse_check(&body)
+    let (op, id) = envelope(&body)?;
+    Some(match op.as_str() {
+        "check" => match parse_check(&body) {
+            Some(check) => Request::Check(check),
+            None => Request::Unknown(id),
+        },
+        "answer" => match parse_answer(&body) {
+            Some(req) => Request::Answer(req),
+            None => Request::Unknown(id),
+        },
+        _ => Request::Unknown(id),
+    })
 }
 
 #[cfg(test)]
@@ -662,6 +754,88 @@ mod tests {
         let mut stranger = UnixStream::connect(&other.path).await.unwrap();
         assert_eq!(frame(&mut stranger).await, None);
         assert!(!other.link.connected());
+    }
+
+    /// Point 8: an op this Agent does not know is answered ok: false with its id, and the link stays open.
+    #[tokio::test]
+    async fn an_unknown_op_is_answered_and_the_link_stays_open() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        let mut relay = dial(&setup).await;
+        frame(&mut relay).await.unwrap();
+        let body = serde_json::json!({"op": "bogus", "id": 5}).to_string();
+        let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(body.as_bytes());
+        relay.write_all(&bytes).await.unwrap();
+        let answer = frame(&mut relay)
+            .await
+            .expect("an answer to the unknown op");
+        assert_eq!(
+            (
+                answer["op"].as_str(),
+                answer["id"].as_u64(),
+                answer["ok"].as_bool()
+            ),
+            (Some("answered"), Some(5), Some(false))
+        );
+        assert!(
+            ask(&mut relay, 6, "10.88.0.5:8080").await,
+            "the link stayed open"
+        );
+    }
+
+    /// A slow answerer: the chain read and the signature take longer than a check may.
+    struct SlowAnswer;
+
+    #[async_trait::async_trait]
+    impl ChallengeAnswerer for SlowAnswer {
+        async fn answer(
+            &self,
+            _lease: u64,
+            _host_port: &str,
+            _gateway: [u8; 32],
+            _expires: u64,
+            _msg: &[u8],
+            _sig: &[u8; 64],
+        ) -> Option<Vec<u8>> {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Some(vec![1, 2, 3])
+        }
+    }
+
+    /// A check is answered in time while a challenge is being signed: the answer runs on its own task.
+    #[tokio::test]
+    async fn a_check_is_answered_while_a_challenge_is_being_signed() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        setup.link.set_answerer(Arc::new(SlowAnswer));
+        let mut relay = dial(&setup).await;
+        frame(&mut relay).await.unwrap();
+        let body = serde_json::json!({
+            "op": "answer", "id": 7, "lease": 9,
+            "gateway": "05".repeat(32), "expires": 1_800_000_000u64,
+            "msg": "09".repeat(10), "sig": "07".repeat(64),
+        })
+        .to_string();
+        let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(body.as_bytes());
+        relay.write_all(&bytes).await.unwrap();
+        let started = std::time::Instant::now();
+        assert!(ask(&mut relay, 8, "10.88.0.5:8080").await);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "the check waited for the signature"
+        );
+        let answer = frame(&mut relay).await.expect("the challenge answer");
+        assert_eq!(
+            (
+                answer["op"].as_str(),
+                answer["id"].as_u64(),
+                answer["ok"].as_bool(),
+                answer["answer"].as_str()
+            ),
+            (Some("answered"), Some(7), Some(true), Some("010203"))
+        );
     }
 
     #[tokio::test]
