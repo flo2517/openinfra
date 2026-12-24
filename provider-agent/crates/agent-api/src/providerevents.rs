@@ -372,6 +372,24 @@ fn envelope_position(envelope: &sharedv1::EventEnvelope) -> Result<(u64, [u8; 32
 }
 
 /// The signed fields of an envelope, in the form `verify_entry` checks.
+/// The chain anchor an envelope carries, when it has one.
+fn envelope_anchor(envelope: &sharedv1::EventEnvelope) -> Result<Option<ChainAnchor>> {
+    envelope
+        .chain_anchor
+        .as_ref()
+        .map(|anchor| -> Result<ChainAnchor> {
+            Ok(ChainAnchor {
+                lease_id: anchor.lease_id,
+                block_hash: anchor
+                    .block_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("anchor block hash is not 32 bytes"))?,
+            })
+        })
+        .transpose()
+}
+
 fn signed_from_envelope(envelope: &sharedv1::EventEnvelope) -> Result<SignedEntry> {
     let (_, event_id) = envelope_position(envelope)?;
     Ok(SignedEntry {
@@ -499,6 +517,75 @@ impl Signer {
         format!("{}:{}", self.provider_id, workload_id).into_bytes()
     }
 
+    /// Whether a key is this Agent's: its current key, or one it held before a rotation (RA11).
+    async fn is_own_key(&self, key: &[u8; 32]) -> std::result::Result<bool, Failure> {
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if *key == own {
+            return Ok(true);
+        }
+        let retired = self
+            .identity
+            .retired_public_keys()
+            .await
+            .map_err(Failure::transient)?;
+        Ok(retired.contains(key))
+    }
+
+    /// RA11: an entry signed by a key this Agent has since replaced, and not yet
+    /// accepted, is signed again with the key in force before it is sent. Its id
+    /// covers neither the signature nor the signer, so its sequence and its chain
+    /// position stay as they are.
+    async fn resign_outbox(
+        &self,
+        subject: &[u8],
+        job_id: u64,
+        envelope: sharedv1::EventEnvelope,
+    ) -> std::result::Result<sharedv1::EventEnvelope, Failure> {
+        let signed = signed_from_envelope(&envelope).map_err(Failure::refused_from)?;
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if signed.signer_public_key == own {
+            return Ok(envelope);
+        }
+        if !self.is_own_key(&signed.signer_public_key).await? {
+            return Err(Failure::parked("outbox entry is not signed by this Agent"));
+        }
+        let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::refused_from)?;
+        let prev_event_hash: [u8; 32] = envelope
+            .prev_event_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| Failure::refused("outbox entry prev_event_hash is not 32 bytes"))?;
+        let chain_anchor = envelope_anchor(&envelope).map_err(Failure::refused_from)?;
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: subject,
+            sequence,
+            prev_event_hash,
+            event_type: &envelope.event_type,
+            payload: &envelope.payload,
+            chain_anchor,
+        };
+        let resigned = sign_entry(&*self.identity, &fields)
+            .await
+            .map_err(Failure::transient)?;
+        if resigned.event_id != event_id {
+            return Err(Failure::refused("re-signing changed the entry's id"));
+        }
+        let envelope = envelope_for(&resigned, &fields, now_timestamp());
+        self.heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .map_err(Failure::transient)?;
+        Ok(envelope)
+    }
+
     /// One attempt at a job. Order of work:
     ///
     /// 1. A signed entry not yet acknowledged for this subject is sent again,
@@ -518,6 +605,7 @@ impl Signer {
             .map_err(Failure::transient)?
         {
             let (outbox_job, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
+            let envelope = self.resign_outbox(&subject, outbox_job, envelope).await?;
             self.fork_check(&subject, &envelope).await?;
             let signed = self.send_outbox(&subject, &envelope).await?;
             if outbox_job == job.id {
@@ -883,10 +971,8 @@ impl Signer {
         let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::Parked)?;
         let signed = signed_from_envelope(&envelope).map_err(Failure::Parked)?;
         // EA13: a failure to read this Agent's own key is local, so it retries.
-        let own_key = decode_own_key(&self.identity)
-            .await
-            .map_err(Failure::transient)?;
-        if signed.signer_public_key != own_key {
+        // RA11: a key this Agent held before a rotation is its own too. The signature is verified below.
+        if !self.is_own_key(&signed.signer_public_key).await? {
             return Err(Failure::parked(
                 "control plane head is not signed by this Agent",
             ));
@@ -2391,6 +2477,147 @@ mod tests {
                 .unwrap()
                 .0,
             4
+        );
+    }
+
+    /// The identity after a rotation: the key in force, and the keys it replaced (RA11).
+    struct Rotated {
+        current: SeedIdentity,
+        retired: Vec<[u8; 32]>,
+    }
+
+    #[async_trait]
+    impl IdentityManager for Rotated {
+        async fn get_public_key(&self) -> Result<String, IdentityError> {
+            self.current.get_public_key().await
+        }
+        async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError> {
+            self.current.sign(message).await
+        }
+        async fn verify(
+            &self,
+            message: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, IdentityError> {
+            self.current.verify(message, signature, public_key).await
+        }
+        async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+            Ok(self.retired.clone())
+        }
+    }
+
+    fn public_key_of(seed: u8) -> [u8; 32] {
+        SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes()
+    }
+
+    fn emitter_rotated(
+        old: u8,
+        new: u8,
+        submitter: Arc<RecordingSubmitter>,
+        heads: Arc<dyn EventHeadStore>,
+        anchors: Arc<dyn LeaseAnchorSource>,
+    ) -> ProviderEventEmitter {
+        ProviderEventEmitter::with_settings(
+            Arc::new(Rotated {
+                current: SeedIdentity(SigningKey::from_bytes(&[new; 32])),
+                retired: vec![public_key_of(old)],
+            }),
+            "provider-a".to_string(),
+            submitter.clone(),
+            heads,
+            anchors,
+            submitter,
+            fast_settings(),
+        )
+    }
+
+    /// RA11 (#793): the Control Plane holds an entry signed by the key this Agent replaced. The next
+    /// entry is continued from it, and signed by the key in force.
+    #[tokio::test]
+    async fn an_entry_signed_by_a_replaced_key_is_continued_by_the_key_in_force() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(FixedAnchors { refuse: false });
+        let before = emitter_signed_by(
+            0x61,
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            anchors.clone(),
+        );
+        before.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+
+        let after = Arc::new(emitter_rotated(
+            0x61,
+            0x62,
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            anchors,
+        ));
+        let job = spawn_attest(&after, "STOPPED");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        job.abort();
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "the next entry is sent");
+        assert_eq!(sent[1].sequence, 2);
+        assert_eq!(
+            signed_from_envelope(&sent[1]).unwrap().signer_public_key,
+            public_key_of(0x62),
+            "signed by the key in force"
+        );
+    }
+
+    /// RA11 (#793): an entry that was signed by a replaced key and not yet accepted is signed again by the
+    /// key in force before it is sent. Its id, sequence and chain position stay the same.
+    #[tokio::test]
+    async fn an_unaccepted_entry_of_a_replaced_key_is_signed_again_before_it_is_sent() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        // The state a rotation leaves behind: the job is pending, and its outbox entry is signed by the
+        // key that was replaced. The Control Plane has not accepted it.
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "RUNNING", b"{}").unwrap())
+            .unwrap();
+        let replaced = SeedIdentity(SigningKey::from_bytes(&[0x71; 32]));
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: &subject,
+            sequence: 1,
+            prev_event_hash: [0; 32],
+            event_type: "RUNNING",
+            payload: b"{}",
+            chain_anchor: None,
+        };
+        let signed = sign_entry(&replaced, &fields).await.unwrap();
+        let envelope = envelope_for(&signed, &fields, now_timestamp());
+        heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                &subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .unwrap();
+
+        let _after = emitter_rotated(
+            0x71,
+            0x72,
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "the pending entry is sent at the next start");
+        assert_eq!(sent[0].sequence, 1);
+        assert_eq!(sent[0].event_id, envelope.event_id, "same entry, same id");
+        assert_eq!(
+            signed_from_envelope(&sent[0]).unwrap().signer_public_key,
+            public_key_of(0x72),
+            "re-signed by the key in force"
         );
     }
 

@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 #[async_trait]
 pub trait IdentityManager: Send + Sync {
     async fn get_public_key(&self) -> Result<String, IdentityError>;
+    /// The public keys this identity held before its current one, each once.
+    /// Their signatures on earlier entries still verify (RA11, #793). None by default.
+    async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+        Ok(Vec::new())
+    }
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError>;
     async fn verify(
         &self,
@@ -178,6 +183,8 @@ impl Ed25519IdentityManager {
             Some(identity) => identity,
             None => self.signing_key.verifying_key().to_bytes(),
         };
+        // The key being replaced stays known: the entries it signed still verify (RA11).
+        self.record_retired(&self.signing_key.verifying_key().to_bytes())?;
         // Written first: stopped between the two steps, the old key still
         // reads its own account and the next run finishes the rotation.
         let account_path = self.account_path();
@@ -190,6 +197,46 @@ impl Ed25519IdentityManager {
         // Left behind, it would only describe a key that is no longer "next".
         let _ = std::fs::remove_file(self.next_deadline_path());
         Self::new(self.key_path)
+    }
+
+    fn history_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".history")
+    }
+
+    /// The public keys this identity held before its current one, oldest first, each once.
+    pub fn retired_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+        let text = match std::fs::read_to_string(self.history_path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(IdentityError::KeyGenFailure),
+        };
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let mut key = [0; 32];
+            hex::decode_to_slice(line, &mut key).map_err(|_| IdentityError::InvalidKey)?;
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Appends a key to the history, durably. A key already there is not added twice.
+    fn record_retired(&self, key: &[u8; 32]) -> Result<(), IdentityError> {
+        if self.retired_keys()?.contains(key) {
+            return Ok(());
+        }
+        use std::io::Write;
+        let path = self.history_path();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|_| IdentityError::KeyGenFailure)?;
+        writeln!(file, "{}", hex::encode(key))
+            .and_then(|()| file.sync_all())
+            .map_err(|_| IdentityError::KeyGenFailure)?;
+        keyfile::sync_directory_of(&path).map_err(|_| IdentityError::KeyGenFailure)
     }
 
     pub fn mldsa_seed_path(&self) -> PathBuf {
@@ -289,6 +336,9 @@ fn load_error(error: KeyFileError) -> IdentityError {
 
 #[async_trait]
 impl IdentityManager for Ed25519IdentityManager {
+    async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+        self.retired_keys()
+    }
     async fn get_public_key(&self) -> Result<String, IdentityError> {
         let verifying_key = VerifyingKey::from(&self.signing_key);
         Ok(hex::encode(verifying_key.to_bytes()))
