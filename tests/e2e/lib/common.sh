@@ -695,6 +695,10 @@ start_extra_controlplane_worker() {
     export SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/bridge-key.pem"
     export CONTROL_PLANE_GRPC_ADDR="127.0.0.1:${grpc_port}"
     export CONTROL_PLANE_HTTP_ADDR="127.0.0.1:${http_port}"
+    # The OpenStack API defaults to 127.0.0.1:8087, which the main stack's
+    # Control Plane already holds (its Compose port). Give each extra worker
+    # its own port, derived from its dashboard port so it stays unique per i.
+    export OPENSTACK_API_HTTP_ADDR="127.0.0.1:$((http_port + 100))"
     export TLS_CERT_FILE="$repo_root/deployments/local/certs/server.crt"
     export TLS_KEY_FILE="$repo_root/deployments/local/certs/server.key"
     export TLS_CLIENT_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
