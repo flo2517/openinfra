@@ -394,11 +394,13 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	if s.statePath == "" {
 		return errors.New("--state is required: it keeps the revisions and the gateway of each slot")
 	}
+	step := func(format string, args ...any) { fmt.Printf("step: "+format+"\n", args...) }
 	chain, err := readIngressChain(ctx, cf, s.lease)
 	if err != nil {
 		return err
 	}
 	defer chain.wipe()
+	step("1/7 genesis pinned, lease %d read at block %d, consumer matches the wallet", s.lease, chain.head)
 	consumerKey, ck := chain.consumer, chain.ck
 	if !s.withdraw {
 		if chain.lease.State != leaseStateActive {
@@ -471,6 +473,7 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	if err != nil {
 		return err
 	}
+	step("2/7 slot %d chosen (revision %d); declaration signed with the composite key", slot, revision)
 	notAfter := uint64(time.Now().Add(s.validFor).Unix())
 	frame, put, err := buildIngressFrame(ingressBuild{
 		Genesis: chain.genesis, Lease: s.lease, Slot: uint8(slot), Revision: revision,
@@ -479,14 +482,17 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	if err != nil {
 		return err
 	}
+	step("3/7 declaration sealed to the provider's key; frame signed by the consumer; PUT signed")
 
 	status, reply, err := putIngressSlot(ctx, &http.Client{Timeout: 15 * time.Second}, s.mailbox, s.lease, slot, frame, put)
 	if err != nil {
 		return err
 	}
 	if status < 200 || status >= 300 {
+		step("4/7 mailbox refused the frame (HTTP %d)", status)
 		return fmt.Errorf("slot %d: %s", slot, explainIngressRefusal(status, reply))
 	}
+	step("4/7 mailbox accepted the frame (HTTP %d)", status)
 
 	state.Slots[strconv.Itoa(slot)] = ingressSlotRecord{
 		Gateway: gatewayHex, Revision: revision, Withdrawn: s.withdraw,
@@ -495,6 +501,7 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	if err := saveIngressState(s.statePath, state); err != nil {
 		return fmt.Errorf("the mailbox accepted slot %d, but the state file was not written: %w", slot, err)
 	}
+	step("5/7 state file written: slot %d, gateway %s, revision %d", slot, gatewayHex, revision)
 	if s.withdraw {
 		fmt.Printf("slot %d withdrawn: revision %d, the route stops at block %d (the head).\n", slot, revision, chain.head)
 	} else {
@@ -516,7 +523,16 @@ func chooseIngressSlot(s ingressSend, state ingressState, views []ingressSlotVie
 		return s.slot, nil
 	}
 	if s.withdraw {
-		return 0, errors.New("unpublish needs --slot: the slot to withdraw")
+		if s.gateway != ([32]byte{}) {
+			gw := hex.EncodeToString(s.gateway[:])
+			for n := 0; n < ingressSlotCount; n++ {
+				if r, ok := state.Slots[strconv.Itoa(n)]; ok && r.Gateway == gw && !r.Withdrawn {
+					return n, nil
+				}
+			}
+			return 0, errors.New("no declaration of this tool for that gateway in this lease: nothing to withdraw")
+		}
+		return 0, errors.New("withdraw needs --slot or --gateway: the declaration to withdraw")
 	}
 	if s.gateway != ([32]byte{}) {
 		gw := hex.EncodeToString(s.gateway[:])
@@ -567,6 +583,9 @@ func runIngressPublish(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
+	if *lease == 0 || *expiry == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || *gatewayHex == "" {
+		return errors.New("usage: tenantctl ingress declare --wallet <seed> --chain <rpc> --mailbox <url> --lease <id> --state <file> --gateway <hex32> --label <name> --port <n> --expiry <block> [--slot n] [--revision n] [--valid-for 12h]")
+	}
 	g, err := ingressHex32(*gatewayHex)
 	if err != nil {
 		return fmt.Errorf("--gateway: %w", err)
@@ -576,9 +595,6 @@ func runIngressPublish(args []string) error {
 	}
 	if *port == 0 || *port > 65535 {
 		return errors.New("--port must be 1 to 65535: the container port")
-	}
-	if *lease == 0 || *expiry == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" {
-		return errors.New("usage: tenantctl ingress publish --wallet <seed> --chain <rpc> --mailbox <url> --lease <id> --state <file> --gateway <hex32> --label <name> --port <n> --expiry <block> [--slot n] [--revision n] [--valid-for 12h]")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -594,12 +610,20 @@ func runIngressUnpublish(args []string) error {
 	flags := flag.NewFlagSet("tenantctl ingress unpublish", flag.ContinueOnError)
 	wallet, chainRPC, mailbox, statePath, lease, validFor, trustRPC, genesis := ingressCommonFlags(flags)
 	slot := flags.Int("slot", -1, "the slot to withdraw, 0 to 3")
+	gatewayHex := flags.String("gateway", "", "instead of --slot: the gateway whose declaration to withdraw (found in --state)")
 	revision := flags.Uint64("revision", 0, "the revision (default: above everything written for the slot)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *lease == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || *slot < 0 {
-		return errors.New("usage: tenantctl ingress unpublish --wallet <seed> --chain <rpc> --mailbox <url> --lease <id> --state <file> --slot <n> [--valid-for 24h]")
+	if *lease == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || (*slot < 0 && *gatewayHex == "") {
+		return errors.New("usage: tenantctl ingress withdraw --wallet <seed> --chain <rpc> --mailbox <url> --lease <id> --state <file> (--slot <n> | --gateway <hex32>) [--valid-for 24h]")
+	}
+	var gw [32]byte
+	if *gatewayHex != "" {
+		var err error
+		if gw, err = ingressHex32(*gatewayHex); err != nil {
+			return fmt.Errorf("--gateway: %w", err)
+		}
 	}
 	if !flagSet(flags, "valid-for") {
 		*validFor = ingressMaxValidFor // a withdrawal stays as long as the route allows
@@ -608,7 +632,7 @@ func runIngressUnpublish(args []string) error {
 	defer stop()
 	return runIngressSend(ctx, ingressChainFlags{wallet: wallet, chainRPC: chainRPC, trustRPC: trustRPC, genesis: genesis}, ingressSend{
 		mailbox: *mailbox, statePath: *statePath, lease: *lease, slot: *slot, revision: *revision,
-		validFor: *validFor, withdraw: true,
+		validFor: *validFor, withdraw: true, gateway: gw,
 	})
 }
 
@@ -666,4 +690,15 @@ func runIngressSlots(args []string) error {
 		fmt.Printf("slot %d: held, revision %d, frame valid until unix %d (%ds left); %s\n", n, v.Revision, v.NotAfter, left, known)
 	}
 	return nil
+}
+
+// runIngressShowCommand is `tenantctl ingress show`: a declaration file checked offline (--file,
+// as before), or the lease's mailbox slots (--mailbox and --lease).
+func runIngressShowCommand(args []string) error {
+	for _, a := range args {
+		if a == "--file" || strings.HasPrefix(a, "--file=") {
+			return runIngressShow(args)
+		}
+	}
+	return runIngressSlots(args)
 }
