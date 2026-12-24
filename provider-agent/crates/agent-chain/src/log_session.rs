@@ -13,6 +13,7 @@ use agent_core::observation::{DockerTime, Record, Stream};
 
 use crate::granted_store::{Backoff, Expiry, GrantedStore, Putter};
 use crate::observation_chain::{BatchWriter, ChainError};
+use crate::observation_pipeline::write_marker;
 use crate::observation_pipeline::{
     spawn_with_heads, HeightSource, Offer, PipelineConfig, PipelineError, PipelineSender,
     PipelineSlots, Running,
@@ -57,6 +58,8 @@ pub struct LeaseLogSession {
     /// The next sequence number of each stream (stdout, stderr). Shared by every container of the
     /// lease, so the numbers go on across containers and restarts (SG52).
     numbers: [AtomicU64; 2],
+    /// Each stream's index in `numbers` and its marker file, for the bound's exact count (SG52).
+    markers: Vec<(usize, std::path::PathBuf)>,
     store: Arc<GrantedStore>,
     running: Vec<Running<Arc<GrantedStore>>>,
     senders: Vec<(Stream, PipelineSender)>,
@@ -99,8 +102,15 @@ where
             numbers[index] = stream_writer.writer.next_sequence();
         }
     }
+    let markers = writers
+        .iter()
+        .filter_map(|stream_writer| {
+            stream_index(stream_writer.stream).map(|index| (index, stream_writer.marker.clone()))
+        })
+        .collect();
     let mut session = LeaseLogSession {
         numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
+        markers,
         store,
         running: Vec::new(),
         senders: Vec::new(),
@@ -197,6 +207,15 @@ impl LeaseLogSession {
         self.ended = true;
         let running = std::mem::take(&mut self.running);
         let store = Arc::clone(&self.store);
+        // What each stream offered, written if the bound cuts the drain (SG52): the exact count.
+        let bound_marks: Vec<(std::path::PathBuf, Option<u64>)> = self
+            .markers
+            .iter()
+            .map(|(index, path)| {
+                let next = self.numbers[*index].load(Ordering::SeqCst);
+                (path.clone(), next.checked_sub(1))
+            })
+            .collect();
         thread::spawn(move || {
             let (done_tx, done_rx) = mpsc::channel::<()>();
             thread::spawn(move || {
@@ -205,7 +224,13 @@ impl LeaseLogSession {
                 }
                 let _ = done_tx.send(());
             });
-            let _ = done_rx.recv_timeout(DRAIN_BOUND);
+            if done_rx.recv_timeout(DRAIN_BOUND).is_err() {
+                for (path, last) in &bound_marks {
+                    if let Err(error) = write_marker(path, "bound", *last, None) {
+                        tracing::warn!(%error, "tenant logs: the bound's marker was not written");
+                    }
+                }
+            }
             store.stop();
         });
     }
