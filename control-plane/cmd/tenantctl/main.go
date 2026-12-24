@@ -181,6 +181,8 @@ func run(args []string) error {
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
+	vmImageURL := flags.String("vm-image-url", "", "a VM workload (ADR-033): the qcow2 image as an https URL. Use it instead of --image, with --vm-image-sha256 and --requires-vm")
+	vmImageSHA := flags.String("vm-image-sha256", "", "a VM workload: the qcow2 image's SHA-256, 64 lowercase hex; the provider's Agent checks it before boot")
 	imageLayers := flags.String("image-layers", "", "ordinary container from the lease's image layers (ADR-077): the layers' manifest digest sha256:<hex>; --image must be pinned to it. The provider must have image layers on, or the workload does not start")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
@@ -249,8 +251,23 @@ func run(args []string) error {
 				return fmt.Errorf("--function-*: %w", err)
 			}
 		}
-	} else if *image == "" {
-		missing = append(missing, "--image")
+	} else if *image == "" && *vmImageURL == "" {
+		missing = append(missing, "--image (or --vm-image-url for a VM)")
+	}
+	// A VM and a container are never mixed: the spec's runtime and the chain's requires_vm must
+	// agree, so a provider cannot run the same signed item as the other kind.
+	if (*vmImageURL != "" || *vmImageSHA != "") && *image != "" {
+		return errors.New("a VM takes --vm-image-url, not --image")
+	}
+	if (*vmImageURL != "") != *requiresVM {
+		return errors.New("a VM needs both --vm-image-url and --requires-vm; a container takes --image and no --requires-vm")
+	}
+	var vm *tenantclient.VMInputs
+	if *vmImageURL != "" {
+		vm = &tenantclient.VMInputs{ImageURL: *vmImageURL, ImageSHA256: *vmImageSHA}
+		if err := tenantclient.ValidateVM(*vm); err != nil {
+			return fmt.Errorf("--vm-image-url / --vm-image-sha256: %w", err)
+		}
 	}
 	if *cpuMillicores == 0 {
 		missing = append(missing, "--cpu-millicores")
@@ -297,7 +314,7 @@ func run(args []string) error {
 	// ADR-052 Stage 0: the Agent refuses a tag-only image, because a tag can
 	// move after the spec is signed. Refuse it here too, before the wallet is
 	// read, with the same shape internal/workloadapi enforces (digestImage).
-	if function == nil && !pinnedImage.MatchString(*image) {
+	if function == nil && vm == nil && !pinnedImage.MatchString(*image) {
 		return errors.New("--image must be pinned as name@sha256:<64 lowercase hex>, not a tag (resolve it with: docker inspect --format '{{index .RepoDigests 0}}' <ref>)")
 	}
 
@@ -470,6 +487,7 @@ func run(args []string) error {
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:        workload,
 			Image:             *image,
+			VM:                vm,
 			ImageLayersDigest: *imageLayers,
 			Function:          function,
 			Database:          database,
@@ -477,7 +495,7 @@ func run(args []string) error {
 			MemoryMB:          specRAM,
 			EgressMbps:        int32(egress),
 			GPUCount:          int32(gpus),
-			Runtime:           agentv1.Runtime_RUNTIME_CONTAINER,
+			Runtime:           runtimeOf(vm),
 			Secrets:           secrets,
 			TSIPublicKey:      tsiPublicKey,
 			ImageSignatures:   imageSignatures,
@@ -733,4 +751,12 @@ func newWorkloadID() string {
 	raw[6] = (raw[6] & 0x0f) | 0x40 // version 4
 	raw[8] = (raw[8] & 0x3f) | 0x80 // variant
 	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+}
+
+// runtimeOf is the spec's runtime: VM for a VM workload, container otherwise.
+func runtimeOf(vm *tenantclient.VMInputs) agentv1.Runtime {
+	if vm != nil {
+		return agentv1.Runtime_RUNTIME_VM
+	}
+	return agentv1.Runtime_RUNTIME_CONTAINER
 }
