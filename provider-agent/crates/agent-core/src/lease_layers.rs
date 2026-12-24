@@ -276,6 +276,9 @@ impl LeaseEntry {
 #[derive(Debug, Default)]
 pub struct LeaseLayers {
     by_key: BTreeMap<LeaseKey, LeaseEntry>,
+    /// IL21: the blobs a try of a lease brought and verified, kept for its next try. In use until
+    /// the lease ends or is refused, or is accepted.
+    kept: BTreeMap<LeaseKey, BTreeSet<Digest>>,
     /// IL14: the chain and the commitment each lease's layers were stored for. A lease number is
     /// unique on one chain only: after a chain reset the same number is another lease.
     bindings: BTreeMap<LeaseKey, ([u8; 32], [u8; 32])>,
@@ -805,6 +808,18 @@ impl LeaseLayers {
         for key in keys {
             blobs.extend(self.end_lease(key, mirror).blobs);
         }
+        // IL21: the blobs kept for the lease's next try are given back with it.
+        let kept: Vec<LeaseKey> = self
+            .kept
+            .keys()
+            .filter(|key| key.lease == lease)
+            .copied()
+            .collect();
+        for key in kept {
+            if let Some(digests) = self.kept.remove(&key) {
+                blobs.extend(digests);
+            }
+        }
         EndedLease { blobs }
     }
 
@@ -907,7 +922,31 @@ impl LeaseLayers {
             .values()
             .flat_map(|entry| entry.covered.iter().cloned())
             .chain(self.fetching.keys().cloned())
+            .chain(self.kept.values().flat_map(|set| set.iter().cloned()))
             .collect()
+    }
+
+    /// IL21: keeps the blobs a try of `key` brought, for its next try. A lease that already ended
+    /// keeps none.
+    pub fn keep_verified(&mut self, key: LeaseKey, digests: &[Digest]) {
+        if self.ended_since(key.lease, 0) {
+            return;
+        }
+        self.kept
+            .entry(key)
+            .or_default()
+            .extend(digests.iter().cloned());
+    }
+
+    /// IL21: the lease's blobs are covered now (accepted), so nothing is kept for it.
+    pub fn forget_kept(&mut self, key: LeaseKey) {
+        self.kept.remove(&key);
+    }
+
+    /// The number of leases with kept blobs (test support, IL21).
+    #[cfg(test)]
+    pub fn kept_leases(&self) -> usize {
+        self.kept.len()
     }
 
     /// The lease a name belongs to, for the serve path's liveness check (FN7).
