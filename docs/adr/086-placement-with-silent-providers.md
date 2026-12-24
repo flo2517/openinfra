@@ -1,8 +1,14 @@
 # ADR-086: Placement when a provider is silent
 
+**Question for the owner.** Should a provider that no longer answers get new work last, and should a tenant whose
+workload does not start within 10 minutes be able to ask for another provider, for about 210 units per retry?
+**Recommendation: yes to both.** Providers pay nothing, a normal placement costs the same as today, and the
+tenant pays only when a placement failed.
+
 ## Status
 
-Proposed, 2026-12-24. Docs only, no code. Refs #50, #62. Extends ADR-038 (on-chain placement) and ADR-045
+Proposed, 2026-12-24. Docs only: nothing is coded before the owner decides, because this changes who gets
+work and what a retry costs the tenant. Refs #50, #62. Extends ADR-038 (on-chain placement) and ADR-045
 Amendment 7 (the tenant cancels a lease that has not started).
 
 ## Context
