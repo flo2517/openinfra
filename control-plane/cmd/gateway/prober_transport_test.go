@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ func TestTheStartedGatewayProberHasItsTransport(t *testing.T) {
 		Account: [32]byte{1},
 		Key:     ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x42}, ed25519.SeedSize)),
 	}
-	p, err := newProber(gw, time.Now, true, transport)
+	p, err := newProber(gw, time.Now, true, transport, filepath.Join(t.TempDir(), "pins.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

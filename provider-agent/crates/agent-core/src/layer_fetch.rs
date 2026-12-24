@@ -1234,6 +1234,15 @@ pub enum FunctionFetch {
     LeaseEnded,
     /// Refused for good, with the rule that refused it.
     Refused(String),
+    /// An object the fetch needs is on no holder. A retry, counted: after `MAX_MISSING_TRIES`
+    /// tries it is refused, naming the object.
+    Missing(String),
+    /// A node could not be reached. A retry until the bound of time passes (a node may come back),
+    /// then a refusal naming the node.
+    Unreachable(String),
+    /// IL18: a node answered and then stalled, timed out or failed. Counted as an unreachable node
+    /// (the same wait and the same outage clock), but it does not end an outage.
+    Stalled(String),
 }
 
 /// The digest part of a declared image: a function declares `name@sha256:<hex>`, and the layer
@@ -1306,6 +1315,19 @@ pub fn fetch_for_function_cancellable(
     {
         return Ok(());
     }
+    // IL19: the lease is read before the first byte too. An unknown read downloads nothing, so
+    // the try costs no download; a lease that ended costs none either.
+    match read_live() {
+        LiveRead::Live => {}
+        LiveRead::Ended => return Err(FunctionFetch::LeaseEnded),
+        LiveRead::Unknown => {
+            tracing::info!(
+                lease = key.lease,
+                "image layers: the lease read before the download is unknown; trying again"
+            );
+            return Err(FunctionFetch::NotYet);
+        }
+    }
     let fetched = fetch_image_blobs_owned(
         manifest_digest,
         sources,
@@ -1315,44 +1337,98 @@ pub fn fetch_for_function_cancellable(
         cancel,
         Some(key),
     )
-    .map_err(|error| match error {
-        LeaseImageError::Manifest(LayerFetchError::NotFound)
-        | LeaseImageError::Manifest(LayerFetchError::TimedOut)
-        | LeaseImageError::Manifest(LayerFetchError::Stalled)
-        | LeaseImageError::Manifest(LayerFetchError::Io(_)) => FunctionFetch::NotYet,
-        LeaseImageError::Blob {
-            error:
+    .map_err(|error| {
+        // A retry is not a refusal, but its cause must not be lost: log it here, where the
+        // error still has its detail (the outcome carries no reason).
+        let retry = matches!(
+            &error,
+            LeaseImageError::Manifest(
                 LayerFetchError::NotFound
-                | LayerFetchError::TimedOut
-                | LayerFetchError::Io(_)
-                | LayerFetchError::Stalled,
-            ..
-        } => FunctionFetch::NotYet,
-        LeaseImageError::Blob {
-            error: LayerFetchError::Cancelled,
-            ..
-        } => FunctionFetch::LeaseEnded,
-        LeaseImageError::Manifest(error) => {
-            FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Stalled
+                    | LayerFetchError::Io(_)
+            ) | LeaseImageError::Blob {
+                error: LayerFetchError::NotFound
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Io(_)
+                    | LayerFetchError::Stalled,
+                ..
+            } | LeaseImageError::Read(_)
+                | LeaseImageError::DiskFull(_)
+        );
+        if retry {
+            tracing::info!(
+                lease = key.lease,
+                cause = ?error,
+                "image layers: a fetch try failed; trying again"
+            );
         }
-        LeaseImageError::Blob { digest, error } => {
-            FunctionFetch::Refused(format!("layer {digest} was refused: {error:?}"))
+        match error {
+            LeaseImageError::Manifest(LayerFetchError::NotFound) => FunctionFetch::Missing(
+                format!("the image manifest {manifest_digest} is on no storage node"),
+            ),
+            LeaseImageError::Blob {
+                digest,
+                error: LayerFetchError::NotFound,
+            } => FunctionFetch::Missing(format!("layer {digest} is on no storage node")),
+            LeaseImageError::Manifest(LayerFetchError::Io(reason))
+                if reason.contains("could not be reached") =>
+            {
+                FunctionFetch::Unreachable(format!(
+                    "the image manifest {manifest_digest}: {reason}"
+                ))
+            }
+            LeaseImageError::Manifest(
+                error @ (LayerFetchError::TimedOut
+                | LayerFetchError::Stalled
+                | LayerFetchError::Io(_)),
+            ) => FunctionFetch::Stalled(format!("the image manifest {manifest_digest}: {error:?}")),
+            LeaseImageError::Blob {
+                digest,
+                error: LayerFetchError::Io(reason),
+            } if reason.contains("could not be reached") => {
+                FunctionFetch::Unreachable(format!("layer {digest}: {reason}"))
+            }
+            LeaseImageError::Blob { digest, error }
+                if matches!(
+                    error,
+                    LayerFetchError::TimedOut | LayerFetchError::Io(_) | LayerFetchError::Stalled
+                ) =>
+            {
+                FunctionFetch::Stalled(format!("layer {digest}: {error:?}"))
+            }
+            LeaseImageError::Blob {
+                error: LayerFetchError::Cancelled,
+                ..
+            } => FunctionFetch::LeaseEnded,
+            LeaseImageError::Manifest(error) => {
+                FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+            }
+            LeaseImageError::Blob { digest, error } => {
+                FunctionFetch::Refused(format!("layer {digest} was refused: {error:?}"))
+            }
+            LeaseImageError::Accept(error) => {
+                FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+            }
+            LeaseImageError::Read(_) => FunctionFetch::NotYet,
+            LeaseImageError::Limit(rule) => FunctionFetch::Refused(rule.to_string()),
+            LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
+            LeaseImageError::DiskFull(_) => FunctionFetch::NotYet,
+            LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
         }
-        LeaseImageError::Accept(error) => {
-            FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
-        }
-        LeaseImageError::Read(_) => FunctionFetch::NotYet,
-        LeaseImageError::Limit(rule) => FunctionFetch::Refused(rule.to_string()),
-        LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
-        LeaseImageError::DiskFull(_) => FunctionFetch::NotYet,
-        LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
     })?;
     // IW6: the finalized read happens just before the lock, with no lock held. Under the
     // lock only local state is checked: did this lease end since `since`?
     match read_live() {
         LiveRead::Live => {}
         LiveRead::Ended => return Err(FunctionFetch::LeaseEnded),
-        LiveRead::Unknown => return Err(FunctionFetch::NotYet),
+        LiveRead::Unknown => {
+            tracing::info!(
+                lease = key.lease,
+                "image layers: the finalized lease read is unknown; trying again"
+            );
+            return Err(FunctionFetch::NotYet);
+        }
     }
     let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
     if guard.ended_since(key.lease, since) {
@@ -2533,13 +2609,125 @@ mod lease_image_tests {
         assert!(registry.read().unwrap().serves_manifest(key(), &digest));
     }
 
+    /// IL17: the function sweep's fetch is unbounded: a blob that is only late is not yet, and
+    /// the sweep's own rule decides the end. Without the fix the sixth try refuses for good.
     #[test]
-    fn fetch_for_function_says_not_yet_when_a_blob_is_missing() {
+    fn a_function_is_not_refused_for_a_blob_that_is_only_late() {
+        let (manifest_digest, mut store, layer) = image();
+        store.remove(&layer);
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = LayerFunctionFetch {
+            sources: fixed_sources(vec![src(store)]),
+            dest_dir: dir.path().to_path_buf(),
+            limits: limits(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let k = key();
+        for _ in 0..(crate::lease_layers::MAX_MISSING_TRIES + 2) {
+            let result = crate::function_tie::FunctionImageFetch::fetch_for_function(
+                &fetch,
+                k.tenant,
+                k.lease,
+                &manifest_digest,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::function_tie::FunctionFetchError::NotYet(_))
+                ),
+                "a late blob must not be refused by the function sweep's fetch: {result:?}"
+            );
+        }
+    }
+
+    /// IL18: a node that answers and then stalls counts its tries with the unreachable ones, and
+    /// does not end an outage. Without the fix a stall counts nothing.
+    #[test]
+    fn a_stalled_node_is_counted_and_does_not_end_an_outage() {
+        let fetch = LayerFunctionFetch {
+            sources: fixed_sources(Vec::new()),
+            dest_dir: std::env::temp_dir(),
+            limits: limits(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let k = key();
+        let _ = fetch.answer(k, k.lease, FunctionFetch::Unreachable("down".into()), true);
+        for _ in 0..3 {
+            let answer = fetch.answer(k, k.lease, FunctionFetch::Stalled("slow".into()), true);
+            assert!(matches!(
+                answer,
+                crate::function_tie::FunctionFetchError::NotYet(_)
+            ));
+        }
+        let mut registry = fetch.registry.write().unwrap();
+        assert_eq!(
+            registry.fetches().unreachable_tries_of(k),
+            4,
+            "the stalls are counted"
+        );
+        assert!(
+            registry.fetches().outage_started(k),
+            "a stall does not end the outage"
+        );
+    }
+
+    /// A source over a store that counts the reads it serves.
+    struct CountingSource {
+        store: HashMap<String, Vec<u8>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LayerSource for CountingSource {
+        fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self
+                .store
+                .get(digest)
+                .map(|bytes| Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>))
+        }
+    }
+
+    /// IL19: the lease is read before the first byte. An unknown read reads nothing from the
+    /// sources, so a try costs no download; before the fix the whole image was read and then
+    /// deleted, and each try repeated it.
+    #[test]
+    fn an_unknown_lease_read_before_the_download_reads_no_source() {
+        let (manifest_digest, store, _layer) = image();
+        let source = Arc::new(CountingSource {
+            store,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let cancel = AtomicBool::new(false);
+        let source_ref: SourceRef = source.clone();
+        let result = fetch_for_function_cancellable(
+            key(),
+            &manifest_digest,
+            &[source_ref],
+            dir.path(),
+            limits(),
+            &registry,
+            &|| LiveRead::Unknown,
+            &cancel,
+        );
+        assert!(matches!(result, Err(FunctionFetch::NotYet)), "{result:?}");
+        assert_eq!(
+            source.reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a try with an unknown lease read read the sources"
+        );
+    }
+
+    #[test]
+    fn fetch_for_function_says_missing_when_a_blob_is_on_no_holder() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, mut store, layer) = image();
         store.remove(&layer);
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
-        assert_eq!(
+        assert!(matches!(
             fetch_for_function(
                 key(),
                 &manifest_digest,
@@ -2549,8 +2737,8 @@ mod lease_image_tests {
                 &registry,
                 &|| LiveRead::Live
             ),
-            Err(FunctionFetch::NotYet)
-        );
+            Err(FunctionFetch::Missing(_))
+        ));
     }
 
     #[test]
@@ -2835,13 +3023,27 @@ pub fn fixed_sources(sources: Vec<SourceRef>) -> Arc<dyn LayerSourceFactory> {
 }
 
 impl LayerFunctionFetch {
-    /// The fetch of one function's image for its lease, with a cancel flag (ID4).
+    /// The fetch of one function's image for its lease, with a cancel flag (ID4), on the ordinary
+    /// image path: missing and unreachable objects are counted and refused at their bounds.
     pub fn fetch_cancellable(
         &self,
         tenant: crate::TenantAccount,
         lease: u64,
         manifest_digest: &str,
         cancel: &AtomicBool,
+    ) -> Result<(), crate::function_tie::FunctionFetchError> {
+        self.fetch_bounded(tenant, lease, manifest_digest, cancel, true)
+    }
+
+    /// The fetch, with its bounds applied (`bounded`), or only reported (`!bounded`). The function
+    /// sweep asks unbounded (IL17): a late object is not yet, and the sweep's own rule decides.
+    fn fetch_bounded(
+        &self,
+        tenant: crate::TenantAccount,
+        lease: u64,
+        manifest_digest: &str,
+        cancel: &AtomicBool,
+        bounded: bool,
     ) -> Result<(), crate::function_tie::FunctionFetchError> {
         use crate::function_tie::FunctionFetchError as E;
         // ID5: the declaration names the image as `name@sha256:<hex>`; the fetch takes the
@@ -2854,7 +3056,10 @@ impl LayerFunctionFetch {
             .sources
             .sources_for(tenant, lease)
             .map_err(|error| match error {
-                SourceError::Retry(reason) => E::NotYet(reason),
+                    SourceError::Retry(reason) => {
+                    tracing::info!(lease, %reason, "image layers: the sources are not ready; trying again");
+                    E::NotYet(reason)
+                }
                 SourceError::Refuse(reason) => E::Refused(reason),
             })?;
         let live = || (self.live)(tenant, lease);
@@ -2868,24 +3073,109 @@ impl LayerFunctionFetch {
             &live,
             cancel,
         )
-        .map_err(|outcome| match outcome {
-            FunctionFetch::NotYet => E::NotYet("the layer copy is not there yet".to_string()),
+        .map_err(|outcome| self.answer(key, lease, outcome, bounded))
+    }
+
+    /// The answer to one fetch's outcome (IL11, IL16, IL17, IL18).
+    fn answer(
+        &self,
+        key: LeaseKey,
+        lease: u64,
+        outcome: FunctionFetch,
+        bounded: bool,
+    ) -> crate::function_tie::FunctionFetchError {
+        use crate::function_tie::FunctionFetchError as E;
+        if !bounded {
+            // IL17: nothing is counted or refused here; a late object is not yet.
+            return match outcome {
+                FunctionFetch::NotYet => E::NotYet("the layer copy is not there yet".to_string()),
+                FunctionFetch::LeaseEnded => E::LeaseEnded,
+                FunctionFetch::Refused(reason) => E::Refused(reason),
+                FunctionFetch::Missing(reason)
+                | FunctionFetch::Unreachable(reason)
+                | FunctionFetch::Stalled(reason) => E::NotYet(reason),
+            };
+        }
+        if !matches!(
+            outcome,
+            FunctionFetch::Unreachable(_) | FunctionFetch::Stalled(_)
+        ) {
+            // IL16: a try that is not unreachable ends the outage. IL18: a stall does not.
+            if let Ok(mut guard) = self.registry.write() {
+                guard.fetches().note_reachable(key);
+            }
+        }
+        match outcome {
+            FunctionFetch::NotYet => {
+                tracing::info!(
+                    lease,
+                    "image layers: the layer copy is not there yet; trying again"
+                );
+                E::NotYet("the layer copy is not there yet".to_string())
+            }
+            FunctionFetch::Unreachable(reason) | FunctionFetch::Stalled(reason) => {
+                let since = self
+                    .registry
+                    .write()
+                    .map(|mut guard| {
+                        guard.fetches().note_unreachable_try(key);
+                        guard
+                            .fetches()
+                            .note_unreachable(key, std::time::Instant::now())
+                    })
+                    .unwrap_or_else(|_| std::time::Instant::now());
+                match crate::lease_layers::unreachable_outcome(since.elapsed(), reason.clone()) {
+                    E::Refused(text) => E::Refused(text),
+                    _ => {
+                        tracing::info!(
+                            lease,
+                            elapsed_secs = since.elapsed().as_secs(),
+                            %reason,
+                            "image layers: a node did not answer or could not be reached; trying again"
+                        );
+                        E::NotYet(reason)
+                    }
+                }
+            }
+            FunctionFetch::Missing(reason) => {
+                let tries = self
+                    .registry
+                    .write()
+                    .map(|mut guard| guard.fetches().note_missing(key))
+                    .unwrap_or(1);
+                if tries >= crate::lease_layers::MAX_MISSING_TRIES {
+                    E::Refused(format!(
+                        "{reason}: the holders were asked {tries} times and none has it"
+                    ))
+                } else {
+                    tracing::info!(lease, tries, %reason, "image layers: an object is on no holder yet; trying again");
+                    E::NotYet(reason)
+                }
+            }
             FunctionFetch::LeaseEnded => E::LeaseEnded,
             FunctionFetch::Refused(reason) => E::Refused(reason),
-        })
+        }
     }
 }
 
 impl crate::function_tie::FunctionImageFetch for LayerFunctionFetch {
+    /// The function sweep's fetch: unbounded (IL17).
     fn fetch_for_function(
         &self,
         tenant: crate::TenantAccount,
         lease: u64,
         manifest_digest: &str,
     ) -> Result<(), crate::function_tie::FunctionFetchError> {
-        self.fetch_cancellable(tenant, lease, manifest_digest, &AtomicBool::new(false))
+        self.fetch_bounded(
+            tenant,
+            lease,
+            manifest_digest,
+            &AtomicBool::new(false),
+            false,
+        )
     }
 
+    /// The ordinary image's fetch: bounded.
     fn fetch_for_function_cancellable(
         &self,
         tenant: crate::TenantAccount,
@@ -2893,7 +3183,7 @@ impl crate::function_tie::FunctionImageFetch for LayerFunctionFetch {
         manifest_digest: &str,
         cancel: &AtomicBool,
     ) -> Result<(), crate::function_tie::FunctionFetchError> {
-        self.fetch_cancellable(tenant, lease, manifest_digest, cancel)
+        self.fetch_bounded(tenant, lease, manifest_digest, cancel, true)
     }
 }
 

@@ -369,6 +369,8 @@ services:
       - no-new-privileges:true
     environment:
       OPENINFRA_WORKLOAD_ALLOW: ${PROVIDER_AGENT_WORKLOAD_ALLOW:-}
+      # VH16/VH23: the VMMs' uid range, so the policy refuses their traffic. Empty when VMs are off.
+      OPENINFRA_AGENT_VM_ID_RANGE: ${OPENINFRA_AGENT_VM_ID_RANGE:-}
     healthcheck:
       test: ["CMD", "nft", "list", "table", "inet", "openinfra_isolation"]
       interval: 5s
