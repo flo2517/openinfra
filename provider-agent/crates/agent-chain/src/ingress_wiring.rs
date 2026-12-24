@@ -30,6 +30,13 @@ pub trait RunningContainers: Send + Sync {
     fn running(&self, lease: u64) -> Option<RunningContainer>;
 }
 
+/// The gateway's registry entry, read from the finalized chain. A read can fail; a failure keeps
+/// the lines that exist (the caller never removes on it).
+#[async_trait::async_trait]
+pub trait GatewayEntries: Send + Sync {
+    async fn entry(&self, gateway: &[u8; 32]) -> Result<Option<GatewayEntry>, String>;
+}
+
 /// One thing to tell the relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayAction {
@@ -92,7 +99,7 @@ pub fn line_for(
 /// Reads the lease's slots in order through the floors and plans the relay's actions.
 /// `gateway_entry` reads the registry for one gateway account (None when there is none).
 #[allow(clippy::too_many_arguments)]
-pub fn plan(
+pub async fn plan(
     fetch: &IngressSlotFetch,
     lease: u64,
     provider: [u8; 32],
@@ -101,7 +108,7 @@ pub fn plan(
     private_key: &PrivateKey,
     floors: &mut SlotFloors,
     published: &str,
-    gateway_entry: &dyn Fn(&[u8; 32]) -> Option<GatewayEntry>,
+    gateways: &dyn GatewayEntries,
     containers: &dyn RunningContainers,
 ) -> SlotPlan {
     let mut out = SlotPlan::default();
@@ -124,7 +131,15 @@ pub fn plan(
                 out.actions.push(RelayAction::Remove { lease, gateway });
             }
             Ok(ReadOutcome::Declared(ds)) => {
-                let entry = gateway_entry(&ds.declaration.gateway);
+                let entry = match gateways.entry(&ds.declaration.gateway).await {
+                    Ok(entry) => entry,
+                    Err(why) => {
+                        out.refused.push(format!(
+                            "slot {slot}: the registry read failed ({why}); existing lines are kept"
+                        ));
+                        continue;
+                    }
+                };
                 let container = containers.running(lease);
                 match line_for(
                     &ds,
@@ -160,10 +175,10 @@ pub struct PassInput<'a> {
 
 /// One pass for one lease: choose the lease's P, plan from the fetched slots, and send the actions
 /// to the relay. The relay socket is touched only when there is something to send.
-pub fn pass(
+pub async fn pass(
     input: PassInput<'_>,
     fetch: &IngressSlotFetch,
-    gateway_entry: &dyn Fn(&[u8; 32]) -> Option<GatewayEntry>,
+    gateways: &dyn GatewayEntries,
     containers: &dyn RunningContainers,
 ) -> io::Result<SlotPlan> {
     let port = input
@@ -180,9 +195,10 @@ pub fn pass(
         input.private_key,
         input.floors,
         &published,
-        gateway_entry,
+        gateways,
         containers,
-    );
+    )
+    .await;
     if !plan.actions.is_empty() {
         let mut conn = connect(input.relay_socket, input.relay_uid)?;
         send(&mut conn, &plan.actions)?;
@@ -338,8 +354,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pass_with_nothing_accepted_never_touches_the_relay_socket() {
+    struct NoEntries;
+    #[async_trait::async_trait]
+    impl GatewayEntries for NoEntries {
+        async fn entry(&self, _gateway: &[u8; 32]) -> Result<Option<GatewayEntry>, String> {
+            Ok(None)
+        }
+    }
+
+    struct Registry(Result<Option<GatewayEntry>, String>);
+    #[async_trait::async_trait]
+    impl GatewayEntries for Registry {
+        async fn entry(&self, _gateway: &[u8; 32]) -> Result<Option<GatewayEntry>, String> {
+            self.0.clone()
+        }
+    }
+
+    async fn run_pass(
+        floors: &mut SlotFloors,
+        fetch: &IngressSlotFetch,
+        private: &PrivateKey,
+        lease: u64,
+        reg: &Registry,
+    ) -> SlotPlan {
+        plan(
+            fetch,
+            lease,
+            [3; 32],
+            1_000,
+            100,
+            private,
+            floors,
+            PUBLISHED,
+            reg,
+            &Fixed(Some(container())),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_failed_registry_read_keeps_the_frame_and_the_line_comes_on_the_next_pass() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let dir = std::env::temp_dir().join(format!("wiring-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
+        let fetch = IngressSlotFetch {
+            genesis: d.genesis,
+            consumer: d.account,
+            frames: [Some(frame), None, None, None],
+        };
+        // Pass one: the registry is down. Nothing is sent, and the frame's floor has moved.
+        let first = run_pass(
+            &mut floors,
+            &fetch,
+            &private,
+            d.lease,
+            &Registry(Err("rpc down".into())),
+        )
+        .await;
+        assert!(first.actions.is_empty(), "a failed read sends nothing");
+        assert_eq!(first.refused.len(), 1);
+        // Pass two: the same frame, the registry answers. The line comes now.
+        let second = run_pass(
+            &mut floors,
+            &fetch,
+            &private,
+            d.lease,
+            &Registry(Ok(Some(entry()))),
+        )
+        .await;
+        assert_eq!(
+            second.refused,
+            Vec::<String>::new(),
+            "the same declaration is not stale"
+        );
+        assert!(
+            matches!(second.actions.as_slice(), [RelayAction::Set(_)]),
+            "the line comes on the next pass"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_pass_with_nothing_accepted_never_touches_the_relay_socket() {
         let dir = std::env::temp_dir().join(format!("wiring-pass-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
@@ -369,7 +466,7 @@ mod tests {
             relay_socket: &missing,
             relay_uid: 0,
         };
-        let plan = pass(input, &fetch, &|_| None, &Fixed(None)).unwrap();
+        let plan = pass(input, &fetch, &NoEntries, &Fixed(None)).await.unwrap();
         assert!(plan.actions.is_empty());
         assert_eq!(plan.refused.len(), 1);
         assert_eq!(
@@ -380,8 +477,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn empty_slots_plan_nothing() {
+    #[tokio::test]
+    async fn empty_slots_plan_nothing() {
         let dir = std::env::temp_dir().join(format!("wiring-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
@@ -400,9 +497,10 @@ mod tests {
             &key,
             &mut floors,
             PUBLISHED,
-            &|_| None,
+            &NoEntries,
             &Fixed(None),
-        );
+        )
+        .await;
         assert_eq!(p, SlotPlan::default());
         let _ = std::fs::remove_dir_all(&dir);
     }

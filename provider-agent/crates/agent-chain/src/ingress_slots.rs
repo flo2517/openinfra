@@ -520,7 +520,7 @@ pub fn read_slot(
     })))
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -659,7 +659,7 @@ mod tests {
     /// The signed declaration of the vector, sealed to a fresh Agent key and framed with its own
     /// revision. A changed revision or expiry would break the composite signature, so the tests use
     /// the vector as it is signed and vary the frame's not_after only.
-    fn sealed_frame(not_after: u64) -> (IngressDeclaration, Vec<u8>, PrivateKey) {
+    pub(crate) fn sealed_frame(not_after: u64) -> (IngressDeclaration, Vec<u8>, PrivateKey) {
         let v = vector("ingress-payload-go.json");
         let frame_vector = vector("ingress-declaration-go.json");
         let seed = hex::decode(frame_vector["seed"].as_str().unwrap()).unwrap();
