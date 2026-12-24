@@ -47,6 +47,8 @@ func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest,
 	case "stuck":
 		<-f.hang // ignores the caller's deadline: the call stays in flight (QG56)
 		return nil, errors.New("stuck")
+	case "slow":
+		time.Sleep(300 * time.Millisecond) // answers, late, with a valid signature (QG75)
 	}
 	e := queueentry.Entry{QueueID: in.QueueId, Sequence: in.Sequence, Group: in.Group,
 		PayloadHash: [32]byte(in.PayloadHash), CiphertextHash: [32]byte(in.CiphertextHash),
@@ -507,4 +509,39 @@ func TestDuplicateReplicaNameRefuses(t *testing.T) {
 	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, same, SignedW, f.pins, f.keys); err == nil {
 		t.Fatal("two replicas with one name must be refused (QG53)")
 	}
+}
+
+// QG75: a replica still running when the quorum is reached is settled by Settle. A slow one
+// that answers within the wait becomes confirmed; one that never answers stays pending, and
+// is reported as timed out, not as a failure.
+func TestSettleConfirmsASlowReplicaAndNamesAHungOneAsTimedOut(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[3].mode = "slow"
+	f.clients[4].mode = "hang"
+	p, _ := f.producer(t, true)
+	res, err := p.Append(context.Background(), f.entry, f.pub, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("W replies must confirm: %v", err)
+	}
+	p.Settle(&res, 2*time.Second)
+	slow := f.replicas[3].Name
+	hung := f.replicas[4].Name
+	if !contains(res.Acked, slow) {
+		t.Fatalf("the slow replica must be confirmed after Settle: %+v", res)
+	}
+	if len(res.Pending) != 1 || res.Pending[0] != hung {
+		t.Fatalf("only the hung replica may stay pending: %+v", res)
+	}
+	if _, failed := res.Failed[hung]; failed {
+		t.Fatalf("a replica that has not answered is timed out, not failed: %+v", res)
+	}
+}
+
+func contains(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
