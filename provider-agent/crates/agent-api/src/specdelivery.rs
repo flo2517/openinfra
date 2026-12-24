@@ -649,6 +649,22 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // -- IL31: image layers (field 17) are not combined with a function block (field 18) or a
+        // database block (field 19). Refused before any branch below, so the layers are never looked
+        // at for such a spec, and no fetch or deploy can start from it.
+        if request.image_layers.is_some() && request.function.is_some() {
+            return Err(
+                "the spec carries image layers (field 17) and a function block (field 18): this mix is refused"
+                    .to_string(),
+            );
+        }
+        if request.image_layers.is_some() && request.database.is_some() {
+            return Err(
+                "the spec carries image layers (field 17) and a database block (field 19): this mix is refused"
+                    .to_string(),
+            );
+        }
+
         // -- ADR-045 Amendment 5: a spec with a function block is a function, never
         // a workload. Returning here keeps it off the deploy path below.
         if let Some(block) = request.function.as_ref() {
@@ -2491,6 +2507,78 @@ mod tests {
             .await
             .expect_err("the source is off");
         assert!(refused.contains("source is off"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    fn mixed_layers_spec(digest: &str, function: bool, database: bool) -> Vec<u8> {
+        let request = DeployRequest {
+            workload_id: "tenant-wl-il31".to_string(),
+            image: format!("registry.example/app@{digest}"),
+            image_layers: Some(crate::proto::ImageLayers {
+                manifest_digest: digest.to_string(),
+            }),
+            function: function.then(Default::default),
+            database: database.then(Default::default),
+            ..Default::default()
+        };
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+        spec
+    }
+
+    #[tokio::test]
+    async fn il31_layers_with_a_function_block_are_refused_before_the_layers_are_read() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(mixed_layers_spec(&digest, true, false)))
+            .await
+            .expect_err("the mix is refused");
+        assert!(refused.contains("this mix is refused"), "{refused}");
+        assert!(refused.contains("field 18"), "{refused}");
+        assert!(
+            prepare.asked.lock().unwrap().is_empty(),
+            "the layers are not read"
+        );
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn il31_layers_with_a_database_block_are_refused_before_the_layers_are_read() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(mixed_layers_spec(&digest, false, true)))
+            .await
+            .expect_err("the mix is refused");
+        assert!(refused.contains("this mix is refused"), "{refused}");
+        assert!(refused.contains("field 19"), "{refused}");
+        assert!(
+            prepare.asked.lock().unwrap().is_empty(),
+            "the layers are not read"
+        );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
