@@ -720,6 +720,11 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 		return lease, nil
 	}
 	// A consumer also ends a lease it disputes (ADR-029 Amendment 2).
+	if lease.State == leaseStateCreated {
+		// Never activated, so the chain cannot complete it yet. A stop treats this as
+		// deferred closing work instead of a failed stop.
+		return FinalizedLease{}, fmt.Errorf("%w: lease %d cannot transition from state %d to Completed", ErrLeaseNotActivated, leaseID, lease.State)
+	}
 	if lease.State != leaseStateActive && lease.State != leaseStateDisputed {
 		return FinalizedLease{}, fmt.Errorf("lease %d cannot transition from state %d to Completed", leaseID, lease.State)
 	}
@@ -1394,3 +1399,7 @@ func equal32(left, right []byte) bool {
 	}
 	return different == 0
 }
+
+// ErrLeaseNotActivated: the lease exists on chain but was never activated (state
+// Created), so it cannot be completed.
+var ErrLeaseNotActivated = errors.New("lease was never activated on chain")

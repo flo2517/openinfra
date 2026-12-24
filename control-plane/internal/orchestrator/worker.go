@@ -59,6 +59,9 @@ type PersistentStore interface {
 	MarkFailed(context.Context, workloadapi.Workload, string, string) error
 	MarkDeploying(context.Context, workloadapi.Workload, uint64) error
 	MarkRunning(context.Context, workloadapi.Workload, string) error
+	// MarkStoppedLeaseDeferred ends a stop whose lease the chain still reads as
+	// Created: the container is already stopped, and the lease is closed later.
+	MarkStoppedLeaseDeferred(context.Context, workloadapi.Workload, uint64) error
 	MarkStopped(context.Context, workloadapi.Workload, uint64) error
 	// MarkStoppedWithoutLease is MarkStopped for a stop requested before
 	// any lease was recorded on the workload.
@@ -558,6 +561,12 @@ func (w *Worker) processOne(ctx context.Context) error {
 		chainCtx, chainCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer chainCancel()
 		if _, err := w.leases.EnsureLeaseCompleted(chainCtx, leaseID); err != nil {
+			if errors.Is(err, blockchainbridge.ErrLeaseNotActivated) {
+				// The container is stopped. Retrying here would hold the workload in
+				// STOPPING for as long as the chain keeps the lease Created, so it ends
+				// STOPPED and the janitor closes the lease in the background.
+				return w.store.MarkStoppedLeaseDeferred(ctx, item, leaseID)
+			}
 			return w.retry(ctx, item, "LEASE_COMPLETION_NOT_FINALIZED", err)
 		}
 		return w.store.MarkStopped(ctx, item, leaseID)

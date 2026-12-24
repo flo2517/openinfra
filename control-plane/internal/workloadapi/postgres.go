@@ -225,7 +225,7 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 
 	var active int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','COMPLETED','FAILED')`, candidate.OwnerID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR `+holdsOpenLeaseSQL+`)`, candidate.OwnerID).Scan(&active); err != nil {
 		return Workload{}, err
 	}
 	if active >= int64(maxActive) {
@@ -323,6 +323,13 @@ func (r *PostgresRepository) ListByProject(ctx context.Context, projectID string
 	return workloads, rows.Err()
 }
 
+// holdsOpenLeaseSQL is the one rule for when a workload still holds its owner's
+// quota place and its provider's reserved capacity: its lease is open on the
+// chain (not yet released), which is the case for a FAILED workload, and for a
+// STOPPED one whose close was deferred. Every quota count and capacity sum uses
+// this rule, so they cannot drift apart.
+const holdsOpenLeaseSQL = `((state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND lease_id IS NOT NULL AND lease_released_at IS NULL)`
+
 // ProviderReservedTotals sums reserved_cpu_millicores/ram_mb/storage_gb/
 // ingress_mbps/egress_mbps across every currently-open workload assigned
 // to providerID -- the exact aggregate AssignLease's own atomic capacity
@@ -336,7 +343,7 @@ func (r *PostgresRepository) ProviderReservedTotals(ctx context.Context, provide
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID).Scan(&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	return
 }
@@ -526,24 +533,29 @@ func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, con
 	return tx.Commit(ctx)
 }
 
-const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+// The worker has just seen the lease end, so the janitor has nothing left to do.
+const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),lease_released_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+
+// markStoppedDeferredSQL is markStoppedSQL for a stop whose lease the chain still reads
+// as Created: the workload is STOPPED and the lease is marked for the janitor to close.
+const markStoppedDeferredSQL = `UPDATE workloads SET state='STOPPED',lease_close_deferred=true,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, leaseID uint64) error {
-	return r.markStopped(ctx, item, &leaseID)
+	return r.markStopped(ctx, item, &leaseID, markStoppedSQL)
 }
 
 // MarkStoppedWithoutLease completes a stop requested before a lease was
 // recorded. It applies only while the row's lease_id is still NULL, and
 // records the same events as MarkStopped.
 func (r *PostgresRepository) MarkStoppedWithoutLease(ctx context.Context, item Workload) error {
-	return r.markStopped(ctx, item, nil)
+	return r.markStopped(ctx, item, nil, markStoppedSQL)
 }
 
 // markStopped is the shared STOPPING -> STOPPED transition; a nil leaseID
 // matches only a row with no lease.
-func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64) error {
+func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64, stopSQL string) error {
 	if r.eventLog == nil {
-		command, err := r.pool.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
+		command, err := r.pool.Exec(ctx, stopSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 		if err != nil {
 			return err
 		}
@@ -557,7 +569,7 @@ func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, lea
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	command, err := tx.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
+	command, err := tx.Exec(ctx, stopSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 	if err != nil {
 		return err
 	}
@@ -764,7 +776,7 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
 	if isSerializationFailure(err) {
@@ -869,35 +881,36 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 // hard-codes the same number.
 const OnChainLeaseFirstID uint64 = 1 << 32
 
-// FailedLease is a FAILED workload whose on-chain scheduling reservation has
-// not yet been released.
-type FailedLease struct {
+// OpenLease is the lease of a workload that no longer runs, not known to have
+// ended on chain.
+type OpenLease struct {
 	WorkloadID string
 	LeaseID    uint64
+	// KeepToTerm: the workload failed and its tenant did not ask for its stop.
+	KeepToTerm bool
 }
 
-// ListFailedOnChainLeases returns up to limit FAILED workloads holding a
-// chain-allocated lease whose capacity reservation the janitor has not
-// finished with (lease_released_at IS NULL), oldest failure first.
-func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit int) ([]FailedLease, error) {
+// ListOpenLeases returns up to limit STOPPED or FAILED workloads holding a lease
+// the janitor has not finished with (lease_released_at IS NULL), oldest first.
+func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]OpenLease, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id, lease_id
+		SELECT workload_id, lease_id, state = 'FAILED' AND stop_request_id IS NULL
 		FROM workloads
-		WHERE state = 'FAILED' AND lease_id >= $1 AND lease_released_at IS NULL
+		WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NOT NULL AND lease_released_at IS NULL
 		ORDER BY lease_checked_at ASC NULLS FIRST, updated_at
-		LIMIT $2`, int64(OnChainLeaseFirstID), limit)
+		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var leases []FailedLease
+	var leases []OpenLease
 	for rows.Next() {
-		var lease FailedLease
+		var lease OpenLease
 		var leaseID int64
-		if err := rows.Scan(&lease.WorkloadID, &leaseID); err != nil {
+		if err := rows.Scan(&lease.WorkloadID, &leaseID, &lease.KeepToTerm); err != nil {
 			return nil, err
 		}
 		lease.LeaseID = uint64(leaseID)
@@ -907,20 +920,20 @@ func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit 
 }
 
 // MarkLeaseReleased records that the janitor is finished with the workload's
-// on-chain lease. Idempotent; only a FAILED workload is ever marked.
+// on-chain lease. Idempotent; only a STOPPED or FAILED workload is ever marked.
 func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_released_at = now()
-		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
 	return err
 }
 
-// MarkLeaseChecked records that a sweep looked at a FAILED workload's lease without finishing with
+// MarkLeaseChecked records that a sweep looked at an ended workload's lease without finishing with
 // it. The sweep reads the least recently checked first.
 func (r *PostgresRepository) MarkLeaseChecked(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_checked_at = now()
-		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
 	return err
 }
 
@@ -1096,4 +1109,11 @@ func scanWorkload(row scanner) (Workload, error) {
 		w.WorkerLeaseUntil = *workerLeaseUntil
 	}
 	return w, nil
+}
+
+// MarkStoppedLeaseDeferred ends a stop whose lease the chain still reads as
+// Created. It records the same events as MarkStopped and sets
+// lease_close_deferred, which lets the janitor find the lease later.
+func (r *PostgresRepository) MarkStoppedLeaseDeferred(ctx context.Context, item Workload, leaseID uint64) error {
+	return r.markStopped(ctx, item, &leaseID, markStoppedDeferredSQL)
 }

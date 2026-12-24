@@ -32,6 +32,15 @@ const (
 	// (blockchain/pallets/scheduling/src/lib.rs).
 	abandonUnstartedLeaseCallIndex = 1
 
+	// cancelUnstartedLeaseCallIndex is cancel_unstarted_lease's EXPLICIT call
+	// index: #[pallet::call_index(6)] (blockchain/pallets/scheduling/src/lib.rs).
+	cancelUnstartedLeaseCallIndex = 6
+
+	// cancelFeeWindowBlocks mirrors the runtime's CancelFeeWindow, 10 * MINUTES
+	// at BLOCK_TIME_MS 3000 (blockchain/runtime/src/lib.rs). A cancel after the
+	// window returns the whole base deposit; before it the chain burns part of it.
+	cancelFeeWindowBlocks = 200
+
 	// deploymentTimeoutBlocks mirrors the runtime's DeploymentTimeout
 	// (blockchain/runtime/src/lib.rs, parameter_types!): the blocks after
 	// scheduling_at that must pass before a lease is abandonable. It is only
@@ -65,6 +74,10 @@ const (
 	// ReleaseReleased: the abandon landed -- the scheduling record is gone
 	// from FINALIZED storage and the capacity is back in the ledger.
 	ReleaseReleased
+	// ReleaseLeaseStarted: the lease is no longer Created (Active, Completed,
+	// Expired or Disputed). Only a Created lease can be cancelled or abandoned,
+	// so nothing is submitted here: EndStoppedLease decides how it ends.
+	ReleaseLeaseStarted
 )
 
 func (o ReleaseOutcome) String() string {
@@ -77,6 +90,8 @@ func (o ReleaseOutcome) String() string {
 		return "not-yet-due"
 	case ReleaseReleased:
 		return "released"
+	case ReleaseLeaseStarted:
+		return "lease-started"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(o))
 	}
@@ -84,7 +99,7 @@ func (o ReleaseOutcome) String() string {
 
 // Done reports whether the janitor is finished with the lease (no later
 // sweep can change anything).
-func (o ReleaseOutcome) Done() bool { return o != ReleaseNotYetDue }
+func (o ReleaseOutcome) Done() bool { return o != ReleaseNotYetDue && o != ReleaseLeaseStarted }
 
 // ReleaseResult carries the outcome and, for ReleaseNotYetDue, the wait.
 type ReleaseResult struct {
@@ -163,6 +178,20 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 		return ReleaseResult{Outcome: ReleaseDeploymentConfirmed}, nil
 	}
 	due := uint64(record.scheduledAt) + deploymentTimeoutBlocks
+	callIndex := byte(abandonUnstartedLeaseCallIndex)
+	lease, leaseFound, err := r.finalizedLease(ctx, leaseID)
+	if err != nil {
+		return ReleaseResult{}, err
+	}
+	if leaseFound && lease.State != leaseStateCreated {
+		return ReleaseResult{Outcome: ReleaseLeaseStarted}, nil
+	}
+	if leaseFound && lease.Consumer == r.Account() {
+		// This Control Plane is the consumer: cancel once the fee window has
+		// passed. The free abandon would wait for the deployment timeout.
+		due = uint64(record.scheduledAt) + cancelFeeWindowBlocks
+		callIndex = cancelUnstartedLeaseCallIndex
+	}
 	if head < due {
 		return ReleaseResult{Outcome: ReleaseNotYetDue, BlocksRemaining: due - head}, nil
 	}
@@ -186,10 +215,10 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	call := []byte{schedulingPalletIndex, abandonUnstartedLeaseCallIndex}
+	call := []byte{schedulingPalletIndex, callIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
 	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
-		return ReleaseResult{}, fmt.Errorf("submit abandon_unstarted_lease: %w", err)
+		return ReleaseResult{}, fmt.Errorf("submit %s: %w", unstartedCallName(callIndex), err)
 	}
 
 	for {
@@ -214,4 +243,12 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 		case <-time.After(r.pollInterval):
 		}
 	}
+}
+
+// unstartedCallName names the scheduling call a release submitted, for errors.
+func unstartedCallName(callIndex byte) string {
+	if callIndex == cancelUnstartedLeaseCallIndex {
+		return "cancel_unstarted_lease"
+	}
+	return "abandon_unstarted_lease"
 }
