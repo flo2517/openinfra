@@ -421,6 +421,17 @@ OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES (a positive number of bytes; any other valu
 of 10 GiB and 10 percent of the disk: a pull does not start unless the disk keeps that floor plus 10 GiB, and a pull
 that brings the disk under the floor is ended busy, the newest first. An Agent that cannot see the disk keeps the
 180 s limit on each pull. The give-up texts are one shared vector (protocol/testvectors/pull_given_up.json).
+Measured on the CI runner (run 51586973088, Docker on ubuntu-24.04, a 1 GiB data root): a pull cut after
+some layers finished does not keep them. The next try downloads and extracts those layers again, and the disk is
+given back in full at each cut. The measurement test measure_a_cut_pull_does_not_keep_its_finished_layers asserts
+this fact.
+
+Turns of a pull while others wait: the first turn of a deployment lasts 10 minutes. A pull a waiter cut busy is
+sent back; on its next turn it may hold the one long turn of the Agent, which lasts 20 minutes, so an image of up to
+about 18 minutes on a busy provider finishes in that turn. Only one pull holds the long turn at a time, and a
+sent-back pull that has waited 15 minutes goes first for it. A long turn that a waiter still ends is counted as
+given up: the image is too large for this provider's connection. The whole wait stays inside the Control Plane's
+limits (30 minutes for one busy wait, 90 minutes in all).
 
 The order of operations for a deploy is now:
 

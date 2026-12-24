@@ -2779,6 +2779,12 @@ fn join_line(line: &mut Vec<Waiter>, tenant: Option<[u8; 32]>, now: tokio::time:
     }
 }
 
+/// The growing turn: a deployment whose pull a waiter cut busy, when it was cut and when it was last asked.
+struct SentBack {
+    sent_at: tokio::time::Instant,
+    asked: tokio::time::Instant,
+}
+
 /// An image pull in progress, outside `operation_lock` (see `deploy_pulling_outside_lock`).
 struct PullEntry {
     tenant: Option<[u8; 32]>,
@@ -2788,6 +2794,8 @@ struct PullEntry {
     last_asked: tokio::time::Instant,
     /// CP12: whether this pull wants a cut at its last tick (a waiter's cut, or a slow pull's).
     wanted: bool,
+    /// The growing turn: whether this pull holds the long turn (see LONG_TURN_LIMIT).
+    long: bool,
 }
 
 /// CP14: the free and total bytes of a disk.
@@ -2850,6 +2858,13 @@ fn contended_pull_message(workload_id: &str) -> String {
     )
 }
 
+// The growing turn's long turn ended with someone still waiting: counted, since the image cannot finish here.
+fn too_large_pull_message(workload_id: &str) -> String {
+    format!(
+        "the image pull of workload {workload_id} ran for {LONG_TURN_LIMIT:?} while others waited; the image is too large for this provider's connection; the place is given up"
+    )
+}
+
 fn low_disk_pull_message(workload_id: &str) -> String {
     format!(
         "the Docker disk for the image pull of workload {workload_id} is under its free-space floor; try again"
@@ -2875,6 +2890,8 @@ enum PullCancel {
     Slow,
     /// CP13: someone waited and the pull ran CONTENDED_PULL_LIMIT. Busy, not counted.
     Contended,
+    /// The growing turn: someone waited and the long turn ran LONG_TURN_LIMIT. Counted: too large for this provider.
+    TooLarge,
     /// CP14: the Docker disk is under its floor. Busy, not counted.
     LowDisk,
 }
@@ -2898,9 +2915,18 @@ const WATCH_TICK: Duration = Duration::from_secs(5);
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
-/// CP13: a pull that someone waits for is ended busy ("try again", not counted) once it has run this long.
+/// CP13: a pull that someone waits for is ended busy ("try again", not counted) once its turn has run this long.
+/// The first turn of a deployment, and every turn of a pull that does not hold the long turn, is this long.
 /// The Control Plane gives up its own wait at 30 minutes, so a place is never held longer than that wait.
 const CONTENDED_PULL_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The growing turn: a pull sent back by a waiter may run this long on its next turn, while no other pull holds
+/// the long turn. One pull holds it at a time, so the other places keep CONTENDED_PULL_LIMIT. A long turn that
+/// someone still waits at its end is counted as given up: the image is too large for this provider's connection.
+const LONG_TURN_LIMIT: Duration = Duration::from_secs(20 * 60);
+/// A sent-back pull that has waited this long for the long turn goes before any other sent-back pull that asks.
+const LONG_TURN_PRIORITY_AGE: Duration = Duration::from_secs(15 * 60);
+/// A sent-back deployment counts as asking while it asked within this window (the Control Plane's longest busy backoff).
+const LONG_TURN_ASK_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// The longest a pull may run at all, with or without a waiter. The chain drops an unstarted lease
 /// DeploymentTimeout (4096 blocks) after scheduling, at least 102 minutes at the fastest legal block cadence
 /// (the runtime's own comment), so a pull past 90 minutes is lost work.
@@ -2984,6 +3010,10 @@ pub struct DockerExecutor {
     waiters: std::sync::Mutex<Vec<Waiter>>,
     /// CP12: when the last cut for a waiter or for the disk was taken.
     last_cut: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The growing turn: the workload holding the long turn, if any.
+    long_turn: std::sync::Mutex<Option<String>>,
+    /// The growing turn: the deployments whose pull a waiter cut busy, and when they were cut and asked.
+    sent_back: std::sync::Mutex<HashMap<String, SentBack>>,
     /// CP14: the most bytes one pull may move (see `max_pull_bytes_setting`).
     max_pull_bytes: u64,
     /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
@@ -3217,6 +3247,8 @@ impl DockerExecutor {
             pull_outcomes: Default::default(),
             waiters: Default::default(),
             last_cut: Default::default(),
+            long_turn: Default::default(),
+            sent_back: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3250,6 +3282,8 @@ impl DockerExecutor {
             pull_outcomes: Default::default(),
             waiters: Default::default(),
             last_cut: Default::default(),
+            long_turn: Default::default(),
+            sent_back: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -5436,6 +5470,7 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        self.touch_sent_back(&request.workload_id);
         let image_held = self.image_held_locally(&request).await;
         let pull = {
             let _guard = self.operation_lock.lock().await;
@@ -5522,12 +5557,16 @@ impl DockerExecutor {
         disk: Option<DiskSpace>,
     ) -> Option<(PullCancel, String)> {
         let now = tokio::time::Instant::now();
-        let last_asked = self
-            .pulls
-            .lock()
-            .expect("pulls lock")
-            .get(workload_id)
-            .map(|pull| pull.last_asked)?;
+        let (last_asked, long) = {
+            let pulls = self.pulls.lock().expect("pulls lock");
+            let pull = pulls.get(workload_id)?;
+            (pull.last_asked, pull.long)
+        };
+        let turn = if long {
+            LONG_TURN_LIMIT
+        } else {
+            CONTENDED_PULL_LIMIT
+        };
         if background && now.duration_since(last_asked) >= UNASKED_PULL_LIMIT {
             return Some((PullCancel::Abandoned, abandoned_pull_message(workload_id)));
         }
@@ -5567,8 +5606,12 @@ impl DockerExecutor {
         }
         let candidate = if disk.is_some_and(|space| space.free < disk_floor(space.total)) {
             Some((PullCancel::LowDisk, low_disk_pull_message(workload_id)))
-        } else if self.has_waiters(now) && age >= CONTENDED_PULL_LIMIT {
-            Some((PullCancel::Contended, contended_pull_message(workload_id)))
+        } else if self.has_waiters(now) && age >= turn {
+            if long {
+                Some((PullCancel::TooLarge, too_large_pull_message(workload_id)))
+            } else {
+                Some((PullCancel::Contended, contended_pull_message(workload_id)))
+            }
         } else {
             slow.map(|rate| (PullCancel::Slow, slow_pull_message(workload_id, rate)))
         };
@@ -5576,6 +5619,72 @@ impl DockerExecutor {
         let (state, reason) = candidate?;
         self.take_cut_turn(workload_id, state)
             .then_some((state, reason))
+    }
+
+    /// The growing turn: whether this pull takes the long turn at its start. Only a deployment a waiter cut busy
+    /// may take it, and only when no other pull holds it and no other sent-back deployment that has waited
+    /// LONG_TURN_PRIORITY_AGE is still asking (it goes first when the long turn is free).
+    fn take_long_turn(&self, workload_id: &str, now: tokio::time::Instant) -> bool {
+        let mut holder = self.long_turn.lock().expect("long turn lock");
+        if holder.as_deref() == Some(workload_id) {
+            return true;
+        }
+        if holder.is_some() {
+            return false;
+        }
+        let sent = self.sent_back.lock().expect("sent back lock");
+        if !sent.contains_key(workload_id) {
+            return false;
+        }
+        let running = self.pulls.lock().expect("pulls lock");
+        let overdue_ahead = sent.iter().any(|(id, back)| {
+            id != workload_id
+                && !running.contains_key(id)
+                && now.duration_since(back.sent_at) >= LONG_TURN_PRIORITY_AGE
+                && now.duration_since(back.asked) < LONG_TURN_ASK_WINDOW
+        });
+        if overdue_ahead {
+            return false;
+        }
+        *holder = Some(workload_id.to_string());
+        true
+    }
+
+    /// The growing turn: a pull ends. The long turn is released when this pull held it. A pull a waiter cut busy
+    /// is remembered as sent back, with the time of the cut; any other end forgets the deployment.
+    fn end_turn(&self, workload_id: &str, cut_busy: bool) {
+        let now = tokio::time::Instant::now();
+        {
+            let mut holder = self.long_turn.lock().expect("long turn lock");
+            if holder.as_deref() == Some(workload_id) {
+                *holder = None;
+            }
+        }
+        let mut sent = self.sent_back.lock().expect("sent back lock");
+        sent.retain(|_, back| now.duration_since(back.asked) < START_LIMIT_PULL);
+        if cut_busy {
+            sent.insert(
+                workload_id.to_string(),
+                SentBack {
+                    sent_at: now,
+                    asked: now,
+                },
+            );
+        } else {
+            sent.remove(workload_id);
+        }
+    }
+
+    /// The growing turn: a sent-back deployment asked again.
+    fn touch_sent_back(&self, workload_id: &str) {
+        if let Some(back) = self
+            .sent_back
+            .lock()
+            .expect("sent back lock")
+            .get_mut(workload_id)
+        {
+            back.asked = tokio::time::Instant::now();
+        }
     }
 
     /// CP13: a tenant whose pull the limit ended goes behind those who wait: it leaves the line and joins at
@@ -5877,6 +5986,7 @@ impl DockerExecutor {
                 since: tokio::time::Instant::now(),
                 last_asked: tokio::time::Instant::now(),
                 wanted: false,
+                long: false,
             },
         );
         Ok(Some(PullStart {
@@ -5905,6 +6015,10 @@ impl DockerExecutor {
                 self.pulls.lock().expect("pulls lock").remove(workload_id);
                 return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
             }
+        }
+        let long = self.take_long_turn(workload_id, tokio::time::Instant::now());
+        if let Some(entry) = self.pulls.lock().expect("pulls lock").get_mut(workload_id) {
+            entry.long = long;
         }
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
@@ -5936,6 +6050,7 @@ impl DockerExecutor {
             }
         };
         self.pulls.lock().expect("pulls lock").remove(workload_id);
+        self.end_turn(workload_id, *cancelled.borrow() == PullCancel::Contended);
         outcome
     }
 
@@ -8506,6 +8621,7 @@ mod tests {
                 lease_start_limit_message("{workload}"),
                 stalled_pull_message("{workload}", "30s"),
                 timed_out_pull_message("{workload}", "180s"),
+                too_large_pull_message("{workload}"),
             ]
         );
         assert_eq!(
@@ -8675,11 +8791,12 @@ mod tests {
         );
     }
 
-    /// A pull cut after some layers finished, then pulled again: the finished layers must be kept, so the second
-    /// pull reports them as already there and moves no bytes for them.
+    /// Measured on the CI runner (run 51586973088): a pull cut after some layers finished does not keep them. The
+    /// next try downloads and extracts them again, so the test asserts what Docker does. It turns red if Docker
+    /// starts to keep finished layers, which would change the rule in ADR-052.
     #[tokio::test]
     #[ignore = "needs a real Docker and a small data root: see .github/workflows/agent-pull-measure.yml"]
-    async fn measure_a_second_try_keeps_the_finished_layers() {
+    async fn measure_a_cut_pull_does_not_keep_its_finished_layers() {
         let (image, _root, cut) = measure_settings();
         let engine = BollardEngine::connect().expect("docker");
         let first = cut_pull_counted(&engine, &image, cut).await;
@@ -8694,9 +8811,12 @@ mod tests {
             second.completed
         );
         assert!(
-            second.kept >= first.completed,
-            "the finished layers of a cut pull are kept: the first try completed {}, the second kept {}",
-            first.completed,
+            first.completed >= 1,
+            "the first try finished no layer, so the measurement says nothing: {first:?}"
+        );
+        assert_eq!(
+            second.kept, 0,
+            "Docker keeps no finished layer of a cut pull; the second try kept {} layers",
             second.kept
         );
     }
@@ -9025,6 +9145,192 @@ mod tests {
                 "a waiter served by the first cut does not end the others: {result:?}"
             );
         }
+    }
+
+    const MEBI: u64 = 1024 * 1024;
+
+    /// Asks for a deployment until its pull is settled, as the Control Plane does: a busy answer is asked
+    /// again after 5 s. Returns the outcome, the busy answers (line refusals included), and the time from the first
+    /// ask. Asking longer than `max_wait` ends the ask, so a holder that never gets a long enough turn shows as a
+    /// failure, not a hang. A waiter passes `Duration::MAX`: it asks for as long as the test runs.
+    async fn ask_until_settled(
+        executor: Arc<DockerExecutor>,
+        req: DeployRequest,
+        owner: u8,
+        max_wait: Duration,
+    ) -> (Result<(), String>, u32, Duration) {
+        let began = tokio::time::Instant::now();
+        let mut busy = 0;
+        loop {
+            match executor
+                .deploy_pulling_outside_lock(req.clone(), Some(tenant(owner)))
+                .await
+            {
+                Ok(_) => return (Ok(()), busy, began.elapsed()),
+                Err(error) if error.downcast_ref::<agent_api::BusyRefusal>().is_some() => {
+                    busy += 1;
+                    if began.elapsed() > max_wait {
+                        let text = format!("still busy after {:?}", began.elapsed());
+                        return (Err(text), busy, began.elapsed());
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(error) => return (Err(format!("{error:#}")), busy, began.elapsed()),
+            }
+        }
+    }
+
+    /// Starts one honest pull of `minutes` (at 1 MiB a second) for `owner`. A holder waits until its pull runs;
+    /// a waiter is only asked, so it is refused while the places are full. Returns the ask and the image.
+    async fn start_pull(
+        executor: &Arc<DockerExecutor>,
+        engine: &Arc<FakeEngine>,
+        digit: char,
+        owner: u8,
+        minutes: u64,
+        holder: bool,
+    ) -> (
+        tokio::task::JoinHandle<(Result<(), String>, u32, Duration)>,
+        String,
+    ) {
+        let req = request_with_image(Uuid::new_v4(), digit);
+        engine.trickle_pulls_of(&req.image, MEBI, minutes * 60 * MEBI);
+        let image = req.image.clone();
+        let max_wait = if holder {
+            Duration::from_secs(3 * 60 * 60)
+        } else {
+            Duration::MAX
+        };
+        let handle = tokio::spawn(ask_until_settled(executor.clone(), req, owner, max_wait));
+        if holder {
+            wait_until_pulled(engine, &image).await;
+        }
+        (handle, image)
+    }
+
+    /// How many times this image's pull started: one per turn of its deployment.
+    fn pulls_of(engine: &FakeEngine, image: &str) -> usize {
+        engine
+            .pulls_started
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|started| started.as_str() == image)
+            .count()
+    }
+
+    /// The growing turn: an honest 18-minute image finishes while others wait. The first turn is cut at its
+    /// 10 minutes, busy. Sent back, its next turn is the long one, so it finishes in that one turn: one busy answer.
+    #[tokio::test(start_paused = true)]
+    async fn an_honest_eighteen_minute_image_finishes_on_its_long_turn_while_others_wait() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let (holder, holder_image) = start_pull(&executor, &engine, '1', 1, 18, true).await;
+        let _others = [
+            start_pull(&executor, &engine, '2', 2, 18, true).await.0,
+            start_pull(&executor, &engine, '3', 3, 18, true).await.0,
+        ];
+        let _waiter = start_pull(&executor, &engine, '4', 4, 18, false).await;
+        let (result, _busy, took) = holder.await.expect("the task ends");
+        assert!(
+            result.is_ok(),
+            "an honest 18-minute image finishes: {result:?}"
+        );
+        assert_eq!(
+            pulls_of(&engine, &holder_image),
+            2,
+            "two turns: the first is cut at 10 minutes, and the long turn finishes the image"
+        );
+        assert!(
+            took >= Duration::from_secs(18 * 60) && took < Duration::from_secs(30 * 60),
+            "finished after its first turn and its long turn, not later: {took:?}"
+        );
+    }
+
+    /// The growing turn: an image that needs more than the long turn fails on a busy provider, and the answer
+    /// says so. It is counted (given up), so the Control Plane does not ask it again as a busy answer.
+    #[tokio::test(start_paused = true)]
+    async fn an_image_longer_than_the_long_turn_fails_on_a_busy_provider_and_says_so() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let (holder, holder_image) = start_pull(&executor, &engine, '1', 1, 25, true).await;
+        let _others = [
+            start_pull(&executor, &engine, '2', 2, 25, true).await.0,
+            start_pull(&executor, &engine, '3', 3, 25, true).await.0,
+        ];
+        let _waiter = start_pull(&executor, &engine, '4', 4, 25, false).await;
+        // More asks than places, so a refused one is always waiting when the long turn reaches its end.
+        let _more = [
+            start_pull(&executor, &engine, '5', 5, 25, false).await.0,
+            start_pull(&executor, &engine, '6', 6, 25, false).await.0,
+        ];
+        let (result, _busy, took) = holder.await.expect("the task ends");
+        let text = result.expect_err("a 25-minute image does not finish on a busy provider");
+        assert!(
+            text.contains("too large for this provider's connection"),
+            "{text}"
+        );
+        assert!(text.contains("the place is given up"), "{text}");
+        assert!(
+            pulls_of(&engine, &holder_image) >= 2,
+            "the first turn was cut before the long one"
+        );
+        assert!(
+            text.contains("ran for 1200s"),
+            "the answer names the long turn it ran: {text}"
+        );
+        assert!(took >= LONG_TURN_LIMIT, "{took:?}");
+    }
+
+    /// The growing turn: a customer with five others in front starts within the Control Plane's 30 minutes.
+    /// The three places are full. Each cut pull goes to the back, so the customer is served after two others.
+    #[tokio::test(start_paused = true)]
+    async fn a_customer_with_five_others_in_front_starts_within_the_control_plane_wait() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let _holders = [
+            start_pull(&executor, &engine, '1', 1, 18, true).await.0,
+            start_pull(&executor, &engine, '2', 2, 18, true).await.0,
+            start_pull(&executor, &engine, '3', 3, 18, true).await.0,
+        ];
+        let _in_front = [
+            start_pull(&executor, &engine, '4', 4, 18, false).await.0,
+            start_pull(&executor, &engine, '5', 5, 18, false).await.0,
+        ];
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let customer = request_with_image(Uuid::new_v4(), '6');
+        engine.trickle_pulls_of(&customer.image, MEBI, 18 * 60 * MEBI);
+        let customer_image = customer.image.clone();
+        let _customer = tokio::spawn(ask_until_settled(
+            executor.clone(),
+            customer,
+            6,
+            Duration::MAX,
+        ));
+        let began = tokio::time::Instant::now();
+        let started = loop {
+            let pulled = engine
+                .pulls_started
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|image| image == &customer_image);
+            if pulled {
+                break began.elapsed();
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(40 * 60),
+                "the customer never started"
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        assert!(
+            started < Duration::from_secs(30 * 60),
+            "the customer starts within the Control Plane's 30 minutes: {started:?}"
+        );
     }
 
     /// The size bound: a pull that has moved more than MAX_PULL_BYTES is refused, one under it is not.
