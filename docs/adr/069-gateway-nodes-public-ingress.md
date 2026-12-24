@@ -497,7 +497,7 @@ to the tenant's container: the Agent publishes no port for a workload. This amen
 client reaches the workload through any gateway without authentication, so the preamble does not protect the content
 (the tenant's own TLS ends in the workload). It decides who may use the published port, the limits, and when the route closes.
 
-### 1. Who may connect (LH1)
+### 1. Who may connect
 
 Being registered is not enough: anyone can register a gateway, and the bond returns on deregistration (GT2).
 A connection is admitted only when all of these hold:
@@ -508,23 +508,26 @@ A connection is admitted only when all of these hold:
 - the gateway is registered at the Agent's finalized head, and its transport key in the registry is the key that signed the opening (§3);
 - the lease is Active and before its end, and the declaration has not expired.
 
-The declaration reaches the Agent once, inside the opening message, and afterwards only its digest is sent. A
+The declaration reaches the Agent through the exchange in section 3a, and afterwards only its digest identifies it. A
 withdrawal the Agent has not yet seen stays effective until the declaration's expiry, which is at most one day. This
 bound is stated, not hidden.
 
-### 2. Transport (LH4): plain TCP, with the signed opening
+### 2. Transport: plain TCP, with the signed opening
 
 Choice: (b), plain TCP. §2 is amended: the gateway authenticates the connection to the Agent with the signed opening
 below, not with TLS. A party on the path can take over an opened connection and sees its metadata (lease, ports,
 timing). It gets no more than a public client, because the tenant's own TLS still ends in the workload. The stronger
 option (a), TLS 1.3 with the pinned key and the opening also covering the TLS exporter, stays open for the reviewer.
 
-### 3. The opening and the signature (LH2, LH3, LH5)
+### 3. The opening and the signature
+
+**Byte order: the messages in this section are little-endian. The declaration (Amendment 2) and the records (Amendment 3) are big-endian. Each keeps its own order on purpose.**
+
 
 P carries two message kinds, told apart by the first byte. Each has its own domain and its own limits. Neither is
 ever forwarded to the container.
 
-- `0x01`: the endpoint proof of Amendment 1, unchanged, now answered on P (LH5).
+- `0x01`: the endpoint proof of Amendment 1, unchanged, now answered on P.
 - `0x02`: the gateway's opening, 73 bytes, all integers little-endian. The proxy then sends a 32-byte nonce, and the
   gateway answers with its 64-byte signature. Three steps on one connection:
 
@@ -532,7 +535,7 @@ ever forwarded to the container.
   |---|---|---|---|
   | opening | gateway | 1 | `0x02` |
   | opening | gateway | 8 | lease, u64 |
-  | opening | gateway | 32 | gateway account, Ed25519 public key |
+  | opening | gateway | 32 | the gateway's account id: a name to look up in the registry, never a key to verify with |
   | opening | gateway | 32 | declaration digest, SHA-256 of the declaration bytes the gateway holds |
   | nonce | proxy | 32 | fresh random bytes |
   | signature | gateway | 64 | Ed25519 by the gateway's transport key over the message below |
@@ -544,14 +547,14 @@ ever forwarded to the container.
   | domain | `openinfra/ingress-preamble/v1` followed by one zero byte (30 bytes) |
   | genesis hash | 32 |
   | gateway account | 32 |
-  | provider account | 32 |
+  | provider account | 32 | the provider's account id: a name, never a key to verify with (the signature is checked with its present key) |
   | lease | 8 (u64 LE) |
   | host_port (the address the gateway dialled, which is P) | 2 (u16 LE length) then ASCII bytes, at most 64 |
   | container port C | 2 (u16 LE) |
   | declaration digest | 32 |
   | nonce | 32 |
 
-- Nonce (LH2): the proxy chooses the nonce. After the opening it sends 32 fresh random bytes; the gateway signs them.
+- Nonce: the proxy chooses the nonce. After the opening it sends 32 fresh random bytes; the gateway signs them.
   A copied opening is useless on any other connection, and the design needs no stored nonces and no block window, so a restart
   changes nothing. The opening itself is accepted only within 5 s.
 - The transport key is read from the registry at the Agent's finalized head, never taken from the message.
@@ -559,7 +562,24 @@ ever forwarded to the container.
 The proxy checks the signature after the cheap checks (format, length, declaration digest, lease, C = declared port)
 and before any chain read beyond the cached view.
 
-### 4. Two ports, two fields (LH6)
+### 3a. The declaration, when the Agent does not have it
+
+The opening is 73 fixed bytes and carries only the declaration's digest. A declaration with its composite signature is
+several kilobytes, so it cannot ride in the opening. The exchange after the gateway's signature verifies is:
+
+1. The proxy answers `declaration unknown` (a single byte `0x03`) when the Agent's table does not hold that digest.
+2. The gateway sends the declaration: a u16 big-endian length, then the exact bytes, at most 8 KiB. (The declaration's
+   own integers stay big-endian, as in Amendment 2.)
+3. The proxy hands the declaration to the Agent, which checks it: the gateway named is the gateway that signed the
+   opening; the genesis; the consumer of the lease; the composite signature; the expiry; the revision against the highest kept.
+   On success the Agent updates its table and the proxy answers the opening again.
+4. The gateway then opens again on a new connection, so the nonce of section 3 is new.
+
+The digest is taken over the exact bytes sent, signature included. The same revision with other bytes is refused, as the
+gateway already refuses it. Limits: one costly check at a time per gateway, and at most 6 declarations per gateway per
+minute. The Agent runs one such check at a time for all gateways.
+
+### 4. Two ports, two fields
 
 The tenant declares the container port C. The Agent chooses the published port P per lease from a configured range.
 Record format version 2 (Amendment 3's record is version 1 and an old reader must refuse a version 2 record):
@@ -568,20 +588,20 @@ Record format version 2 (Amendment 3's record is version 1 and an old reader mus
 `port` equals the port in `host_port` and equals P, and `container_port` equals the declaration's port. The gateway
 compares C with the declaration before it opens a route.
 
-### 5. The right container, every time (LH7)
+### 5. The right container, every time
 
 The container id comes from the Agent's own record of the lease, never from a fresh lookup by name. The address must lie
 on a workload bridge. After connecting, and before any byte is forwarded, the proxy checks that the same container id is
 still running with the same address. A stop, restart or replacement of the container closes all of the lease's connections.
 
-### 6. Closing (LH8)
+### 6. Closing
 
 The proxy closes the lease's connections at once, and stops accepting, when any of these happens: the lease leaves Active
 or passes its end; the tenant stops the workload; the declaration expires or is replaced; the gateway leaves the registry
 or changes its key; the Agent's chain view is 20 finalized blocks behind or has made no progress for 60 s. Order: stop
 accepting, close connections, then stop the container. Bound: two finalized blocks plus one refresh.
 
-### 7. Limits (LH9)
+### 7. Limits
 
 Limits are counted at P, where the source is the gateway and not the visitor. Per-visitor limits stay in the gateway.
 
@@ -589,17 +609,19 @@ Limits are counted at P, where the source is the gateway and not the visitor. Pe
 - Per Agent: at most 256 connections in total.
 - Before the signature is checked: at most 32 pending openings in total and 4 per IPv6 /64 (or per IPv4 address).
 - An opening must finish within 5 s and must not exceed 256 bytes.
+- Endpoint proofs (`0x01`) each cost the Agent a signature with its key, so: at most 4 per address per minute, at most 32
+  in total per minute, and at most 8 in progress at a time. A small share of the Agent's work, never more.
 - Idle close after 60 s; maximum connection age 15 minutes (the gateway's own limit).
 - The registry is read from a cache. There is never one chain read per connection.
 
-### 8. The port (LH10)
+### 8. The port
 
 The configured range must not overlap the Agent's other ports, WireGuard's range or the system's ephemeral range. The
 proxy binds one configured address, never all addresses. The record is published only once P listens and the container runs;
 if P cannot be bound, nothing is published. P is kept on disk across restarts. A P is not given to another lease for one record
 lifetime (1 hour).
 
-### 9. A separate process (security's answer)
+### 9. A separate process
 
 The Agent holds the provider's key and reaches the Docker API, which is root-equivalent, and it has CAP_NET_ADMIN. A flood on a
 public port must not slow its heartbeats, stops or lease confirmations. So the relay is its own small binary, started
@@ -608,7 +630,27 @@ table over a local socket: lease, P, container address, C, admitted gateway, dec
 close one lease or everything. The relay closes everything if it loses the Agent. The challenge proof (`0x01`) is passed to
 the Agent, which signs the answer.
 
-### 10. Network isolation (LH11)
+### 9a. What the relay holds, and what it may ask
+
+The Agent gives the relay a table, and the relay reads neither the chain nor the registry itself. A line holds: the lease,
+P, the container id and address, C, the genesis, the provider account, the host_port as published (byte for byte), the
+gateway account, its transport key and the block it was read at, the declaration's digest and expiry, and the lease's end.
+The Agent removes a line as soon as any of these changes.
+
+The socket between the Agent and the relay is the new border. Its directory is mode 0700, the socket is owned by the
+Agent, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with bounded messages.
+
+A relay that is taken over can do only this: ask for an endpoint proof of a (lease, P) that the Agent's table holds
+(never of text it chooses), and open connections only to the addresses and ports of the table. A firewall rule for the
+relay's uid allows nothing else: not the other containers, the host's services, or the metadata addresses.
+
+### 9b. The container check, done by the Agent
+
+The relay has no Docker access. After it connects to the container and before the first byte, it asks the Agent: is lease
+L still container X, at address Y, running? The Agent answers from Docker at that moment, not from its table. If there is no
+answer within 1 s, the relay closes the connection. The Agent pushes "close lease L" at every stop, restart or replacement.
+
+### 10. Network isolation
 
 The relay reaches the workload bridge from the host side only. The isolation rules of ADR-079 are not loosened. The
 workloads must not reach the relay or the host through it. Before any real host, one live test is required in each direction.
@@ -617,7 +659,7 @@ workloads must not reach the relay or the host through it. Before any real host,
 
 The relay runs only when the Agent is started with the relay flag and a lease declares ingress. No port is opened by default.
 
-### Declared port and cost (LH12)
+### Declared port and cost
 
 - The declared container port C is in the tenant's ingress declaration (Amendment 2, §2). The signed spec revision has no such
   field, and this amendment does not add one.
@@ -633,6 +675,10 @@ A replayed opening; an opening for another lease, port, provider or chain; a reg
 deregistered gateway with a connection open; a lease that ends mid-connection; a container stopped whose address was given to
 another tenant; an Agent restart; the chain stopping; one gateway trying to take every place; bytes sent straight after the
 opening (forwarded once, none lost); no connection to the container before the checks pass.
+
+Also: a declaration larger than 8 KiB; a declaration with one changed byte (the digest is different
+and the Agent refuses it); a relay asking for a proof of a text outside the table; a socket from another uid; more than 6
+declarations a minute from one gateway.
 
 ### Test vectors
 

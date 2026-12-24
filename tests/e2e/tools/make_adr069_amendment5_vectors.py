@@ -100,8 +100,41 @@ neg.append({"name": "signature for another genesis", "message_hex": msg_g.hex(),
 msg_h = message(genesis, gateway_account, provider_account, lease, "192.0.2.10:40002", c_port, digest, nonce)
 neg.append({"name": "signature for another host_port", "message_hex": msg_h.hex(),
             "signature_hex": sig.hex(), "accept": False})
+# LH18 cases: another account, another digest, another transport key, malformed host_port,
+# a length that does not match, a wrong first byte, and openings of the wrong length.
+other_provider = bytes(range(200, 232))  # a different provider account
+other_seed = bytes(range(97, 129))
+other_path = os.path.join(WORK, "other.pem"); pkcs8_from_seed(other_seed, other_path)
+other_transport_pub = public_of(other_path)
+other_gateway = other_transport_pub  # a different account from the real gateway
+other_digest = hashlib.sha256(b"test declaration revision 2").digest()
+def raw_message(hp_bytes, hp_len_field=None, provider=provider_account, gw=gateway_account, dig=digest, cport=c_port):
+    ln = len(hp_bytes) if hp_len_field is None else hp_len_field
+    return (DOMAIN + genesis + gw + provider + struct.pack("<Q", lease)
+            + struct.pack("<H", ln) + hp_bytes + struct.pack("<H", cport) + dig + nonce)
+extra_neg = [
+    ("another gateway account", message(genesis, other_gateway, provider_account, lease, host_port, c_port, digest, nonce), sig),
+    ("another provider account", raw_message(host_port.encode(), provider=other_provider), sig),
+    ("another declaration digest", message(genesis, gateway_account, provider_account, lease, host_port, c_port, other_digest, nonce), sig),
+    ("signature from another transport key", msg, sign(other_path, msg)),
+    ("host_port of zero bytes", raw_message(b""), sign(transport_path, raw_message(b""))),
+    ("host_port of 65 bytes", raw_message(b"a" * 65), sign(transport_path, raw_message(b"a" * 65))),
+    ("host_port length field larger than the bytes", raw_message(host_port.encode(), hp_len_field=len(host_port) + 1), sig),
+]
+FORMAT_ONLY = {"host_port of zero bytes", "host_port of 65 bytes", "host_port length field larger than the bytes"}
+for name, m, sg in extra_neg:
+    refused_by = "format" if name in FORMAT_ONLY else "signature"
+    neg.append({"name": name, "message_hex": m.hex(), "signature_hex": sg.hex(), "accept": False, "refused_by": refused_by})
+    if refused_by == "signature":
+        assert not verify(pub_pem, m, sg), name
+op_bad = [
+    ("opening of 72 bytes", op[:72]),
+    ("opening of 74 bytes", op + b"\x00"),
+    ("opening with first byte 0x01", b"\x01" + op[1:]),
+]
 for n in neg:
-    assert not verify(pub_pem, bytes.fromhex(n["message_hex"]), bytes.fromhex(n["signature_hex"])), n["name"]
+    if n.get("refused_by", "signature") == "signature":
+        assert not verify(pub_pem, bytes.fromhex(n["message_hex"]), bytes.fromhex(n["signature_hex"])), n["name"]
 
 doc = {
     "amendment": "ADR-069 Amendment 5 (Proposed)",
@@ -125,6 +158,7 @@ doc = {
     "signature_hex": sig.hex(),
     "accept": True,
     "refusals": neg,
+    "malformed_openings": [{"name": n, "opening_hex": h.hex(), "accept": False} for n, h in op_bad],
 }
 with open(OUT, "w") as f:
     json.dump(doc, f, indent=2)
