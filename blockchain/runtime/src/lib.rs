@@ -496,7 +496,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // Amendment 1), in new storage. No call changes and no migration.
     // 43 -> 44: commitments of the storage nodes, their challenge windows and the
     // validators' service addresses (ADR-080), in new storage. No migration.
-    spec_version: 44,
+    // 44 -> 45: a dispute ruling names the score (ADR-018 Amendment 2), a silent
+    // seat counts for the score held (ADR-011 Amendment 3), and an ended lease
+    // says why (ADR-045 Amendment 10), in new storage. A lease of create_lease
+    // that never started can be closed (ADR-045 Amendment 11). No migration.
+    spec_version: 45,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -667,7 +671,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 26 -> 27: submit_proof leaves the call space. No other call is re-encoded.
     // 27 -> 28: bucket storage's calls 2 to 10 and network-validator's
     // set_service_address.
-    transaction_version: 28,
+    // 28 -> 29: network-validator's resolve_dispute takes the corrected score,
+    // and pallet-lease's close_unstarted_lease (call 7).
+    transaction_version: 29,
     system_version: 1,
 };
 

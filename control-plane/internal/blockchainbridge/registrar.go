@@ -524,8 +524,10 @@ const (
 	// spec_version 42 -> 43: a validator's suspension follows its account (ADR-018 Amendment 1). No call changes.
 	// spec_version 43 -> 44, transaction_version 27 -> 28: storage commitments and the validators' service
 	// addresses (ADR-080). The bridge signs none of their calls.
-	supportedSpecVersion        = 44
-	supportedTransactionVersion = 28
+	// spec_version 44 -> 45, transaction_version 28 -> 29: resolve_dispute takes the corrected score (ADR-018
+	// Amendment 2), an ended lease says why (ADR-045 Amendment 10), and close_unstarted_lease (Amendment 11).
+	supportedSpecVersion        = 45
+	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
