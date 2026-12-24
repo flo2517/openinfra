@@ -284,6 +284,24 @@ type LeaseFacts struct {
 // ChainValidator is the finalized-chain fact surface the mailbox validates
 // against (the blockchainbridge RPCClient's shape, narrowed to what this
 // package reads -- a test double stands in for the chain in unit tests).
+// leaseOver reports whether the lease has ended for the stores that hold data for it: its state is
+// Completed or Expired, or the finalized head has reached its end block. The second rule is LH41: a
+// lease that never started stays Created on chain with its end behind it, so the state alone never
+// ends it, and its held data would stay for ever. A lease with no end block (0) is judged by state only.
+func leaseOver(ctx context.Context, chain ChainValidator, facts LeaseFacts) (bool, error) {
+	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		return true, nil
+	}
+	if facts.End == 0 {
+		return false, nil
+	}
+	head, err := chain.FinalizedBlock(ctx)
+	if err != nil {
+		return false, err
+	}
+	return head >= uint64(facts.End), nil
+}
+
 type ChainValidator interface {
 	// Lease returns the lease's facts and whether the lease exists at the
 	// finalized head. The consumer comes from the SAME value read (no second
@@ -712,7 +730,13 @@ func (s *Server) deleteIfDone(ctx context.Context, chain ChainValidator, leaseID
 	if err != nil {
 		return false, err
 	}
-	if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+	over := !exists
+	if exists {
+		if over, err = leaseOver(ctx, chain, facts); err != nil {
+			return false, err
+		}
+	}
+	if over {
 		s.store.Delete(leaseID)
 		return true, nil
 	}

@@ -94,13 +94,16 @@ func run(args []string) error {
 	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https. Not behind a proxy on this machine: a proxy that ends TLS makes every request look loopback, so expose --tls-listen instead")
 	ingressDecls := flags.Bool("ingress-declarations", false, "serve the declaration route (/envelopes/{lease_id}/ingress/{slot}, ADR-069 Amendment 5, 3a): a tenant's signed route declarations for its gateways, in four slots per lease. Off by default: the route answers 404 and nothing is stored")
 	ingressLeases := flags.Int("ingress-max-leases", 1024, "with --ingress-declarations: the declaration store's held-lease bound. Puts beyond it are refused (503)")
-	ingressPerConsumer := flags.Int("ingress-per-consumer", 4, "with --ingress-declarations: the leases one consumer account may hold declarations for at once (429 past it)")
+	ingressPerConsumer := flags.Int("ingress-per-consumer", 16, "with --ingress-declarations: the leases one consumer account may hold declarations for at once (429 past it)")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n] [--tls-listen addr --tls-cert file --tls-key file]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if err := checkIngressSweep(*ingressDecls, *sweepSeconds); err != nil {
 		return err
 	}
 	if *chainEndpoint == "" {
@@ -342,4 +345,13 @@ func chainGenesis(ctx context.Context, rpc *blockchainbridge.RPCClient) ([32]byt
 	}
 	copy(genesis[:], b)
 	return genesis, nil
+}
+
+// checkIngressSweep refuses --ingress-declarations with --sweep-secs 0 (LH42): with no background
+// sweep, an ended lease's frames leave only when somebody reads a slot that still holds one (LH21).
+func checkIngressSweep(declarations bool, sweepSeconds int) error {
+	if declarations && sweepSeconds == 0 {
+		return errors.New("--ingress-declarations needs the background sweep: refuse --sweep-secs 0 with it (an ended lease's declarations would wait for a read)")
+	}
+	return nil
 }
