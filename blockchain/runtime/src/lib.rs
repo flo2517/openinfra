@@ -1825,8 +1825,8 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // directly, this bridge is the one read.
         pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
     }
-    fn close_unstarted_lease(lease_id: u64) {
-        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
+    fn close_unstarted_lease(lease_id: u64, reason: pallet_openinfra_lease::EndReason) {
+        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id, reason);
         // ADR-065 §1: the terminal hook never fires for a lease that did not
         // start, so it leaves its mesh network here.
         pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
@@ -2009,13 +2009,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn abandon_unstarted_lease() -> Weight {
         // Measured: a lease with max-shape delivery locators that is also a
         // member of a full mesh network, so every removal has a key to remove.
-        measured(226_000_000, 5_490, 16, 13)
+        measured(240_000_000, 5_490, 17, 14)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
     /// fee window.
     fn cancel_unstarted_lease() -> Weight {
-        measured(354_958_000, 5_838, 21, 16)
+        measured(366_958_000, 5_838, 22, 17)
     }
 
     fn confirm_deployed() -> Weight {
@@ -2086,7 +2086,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
 
     fn expire_lease() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
-        measured(229_000_000, 5_490, 16, 13)
+        measured(242_000_000, 5_490, 17, 14)
     }
 
     fn dispute_lease() -> Weight {
@@ -2097,13 +2097,13 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     fn resolve_lease_dispute() -> Weight {
         // Measured: Disputed -> Completed runs the terminal hook. Governance
         // adds its own weight on top.
-        measured(232_000_000, 5_567, 17, 14)
+        measured(290_000_000, 5_567, 18, 15)
     }
 
     fn request_completion() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
         // A Disputed lease takes the same arm.
-        measured(266_700_000, 5_490, 16, 13)
+        measured(278_700_000, 5_490, 17, 14)
     }
 }
 
@@ -2958,7 +2958,7 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
 
     fn complete_and_payout() -> Weight {
         // Also completes the lease, which leaves a full mesh network.
-        measured(605_293_000, 14_365, 36, 23)
+        measured(770_000_000, 14_365, 37, 24)
     }
 
     fn refund_escrow() -> Weight {
@@ -4439,6 +4439,26 @@ mod tests {
                 let _ = abandon(lease);
             }
             assert_eq!(held(), 1, "the last running lease keeps its GPU");
+
+            // ADR-045 Amendment 10: abandoning an ended lease does not change why it ended.
+            use pallet_openinfra_lease::EndReason;
+            let ends: Vec<_> = leases
+                .iter()
+                .map(|lease| {
+                    pallet_openinfra_lease::LeaseEnds::<Runtime>::get(lease).map(|end| end.reason)
+                })
+                .collect();
+            assert_eq!(
+                ends,
+                [
+                    Some(EndReason::CancelledBeforeStart),
+                    Some(EndReason::TenantStopped),
+                    Some(EndReason::GovernanceRuling),
+                    Some(EndReason::TermOver),
+                    None,
+                    Some(EndReason::AbandonedBeforeStart),
+                ]
+            );
         });
     }
 

@@ -14,7 +14,7 @@ use frame_support::{dispatch::DispatchResult, weights::Weight};
 // pallet-lease depends on no other pallet -- and it follows the
 // workspace precedent of pallet-escrow depending on pallet-provider-
 // registry's concrete types.
-use pallet_openinfra_lease::LeaseState;
+use pallet_openinfra_lease::{EndReason, LeaseState};
 
 pub trait WeightInfo {
     fn schedule_workload() -> Weight;
@@ -176,8 +176,8 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
     fn lease_state(lease_id: u64) -> Option<LeaseState>;
     /// Ends the term of a lease that never started (ADR-045 Amendment 2:
     /// after abandonment there is no lease left to activate). A no-op for
-    /// a lease in any other state.
-    fn close_unstarted_lease(lease_id: u64);
+    /// a lease in any other state. `reason` is what the lease's end record says.
+    fn close_unstarted_lease(lease_id: u64, reason: EndReason);
     /// The tenant cancelled this unstarted lease (ADR-045 Amendment 7):
     /// cleanup beyond what abandonment does, such as closing its escrow.
     /// Required, so that no runtime cancels a lease and keeps the tenant's
@@ -220,8 +220,8 @@ mod tests;
 #[allow(clippy::too_many_arguments)]
 pub mod pallet {
     use super::{
-        CandidateSource, CapacityLedger, EligibilitySource, EncryptionKeySource, LeaseCreator,
-        LeaseState, ReputationSource, WeightInfo,
+        CandidateSource, CapacityLedger, EligibilitySource, EncryptionKeySource, EndReason,
+        LeaseCreator, LeaseState, ReputationSource, WeightInfo,
     };
     use alloc::vec::Vec;
     use codec::Encode;
@@ -1377,7 +1377,7 @@ pub mod pallet {
                 Error::<T>::DeploymentTimeoutNotElapsed
             );
 
-            Self::release_unstarted(lease_id, &record);
+            Self::release_unstarted(lease_id, &record, EndReason::AbandonedBeforeStart);
             // ADR-046 §3/§4 (issue #230): the scheduling-side end of the
             // lease's life -- deposit released, pending slot freed. The
             // consumer lookup rides the record read above (the hash is
@@ -1434,7 +1434,7 @@ pub mod pallet {
                     .scheduled_at
                     .saturating_add(T::CancelFeeWindow::get());
 
-            Self::release_unstarted(lease_id, &record);
+            Self::release_unstarted(lease_id, &record, EndReason::CancelledBeforeStart);
             T::LeaseCreator::lease_cancelled(lease_id);
             let deposit_burned = if early {
                 Self::burn_base_deposit(&who, lease_id)?
@@ -1760,7 +1760,7 @@ pub mod pallet {
 
         /// Releases what an unstarted lease holds on the provider's side and
         /// ends its term: the part abandonment and cancellation share.
-        fn release_unstarted(lease_id: u64, record: &SchedulingRecord<T>) {
+        fn release_unstarted(lease_id: u64, record: &SchedulingRecord<T>, reason: EndReason) {
             // A lease can end (completed or expired) without ever being
             // confirmed; pallet-lease's terminal hook released its capacity
             // then. Only the record is left to remove.
@@ -1778,7 +1778,7 @@ pub mod pallet {
             Self::release_scheduled_gpus(lease_id, &record.provider);
             ScheduledLeases::<T>::remove(lease_id);
             // The lease can no longer be activated.
-            T::LeaseCreator::close_unstarted_lease(lease_id);
+            T::LeaseCreator::close_unstarted_lease(lease_id, reason);
             // ADR-045 §4 (issue #229 slice 2): the delivery locators die with
             // the scheduling record. This is the only end a lease that never
             // started gets: it stays `Created`, so the terminal hook (#252)
