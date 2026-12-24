@@ -23,6 +23,11 @@
 # the suite then skips the submit path. Nothing else changes.
 #
 # Needs a chain node at SUBSTRATE_RPC_URL (default http://127.0.0.1:9944).
+#
+# The suite stops the Compose providers (candidate-set fixture) and restarts them in its
+# cleanup. If the run is killed before cleanup, they stay stopped: start them again with
+#   docker compose --env-file .env -f deployments/docker-compose.yml start provider-agent
+# (and provider-agent-2 / provider-agent-3 if they were running before the suite).
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -187,11 +192,7 @@ while :; do
   lease_state="$(sed -n 's/^state: *//p' <<<"$status_out" | head -1)"
   lease_provider="$(sed -n 's/^provider: *//p' <<<"$status_out" | head -1)"
   if [[ -n "$lease_provider" && "$lease_provider" != "$provider_id" ]]; then
-    # The chain chose another active provider (a Compose Agent, or one left by an
-    # earlier run). The queue's replica 1 and its node follow the lease's provider,
-    # so the node that serves the lease is the one that holds it.
-    log "lease $lease went to provider $lease_provider; the queue's replica 1 follows the lease"
-    provider_id="$lease_provider"
+    fail "lease $lease went to provider $lease_provider, not this suite's own pull Agent $provider_id: the candidate-set fixture did not keep the other providers out (is a Compose provider still in the schedulable directory?)"
   fi
   [[ "$lease_state" == "Active" ]] && break
   if (( $(date +%s) > lease_wait_deadline )); then
@@ -247,7 +248,6 @@ for i in 1 2 3; do
     || fail "queue node $i did not admit the queue: $(tail -3 "$work/n$i.log")"
 done
 log "the queue is registered and admitted by all three nodes"
-
 
 # --- the messages --------------------------------------------------------------
 common=(--wallet "$tenant_seed" --agent "$queue_agent" --genesis-hex "$genesis"
