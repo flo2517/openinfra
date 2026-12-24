@@ -721,10 +721,10 @@ mod prepare_download_tests {
     ) -> String {
         for _ in 0..500 {
             match prepare.prepare(tenant, lease, digest).await {
-                Err(answer) if answer.contains("tried again") => {
+                Err(refusal) if refusal.reason().contains("tried again") => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await
                 }
-                Err(answer) => return answer,
+                Err(refusal) => return refusal.reason().to_string(),
                 Ok(reference) => panic!("a refused image was accepted: {reference}"),
             }
         }
@@ -759,7 +759,10 @@ mod prepare_download_tests {
         prepare.deploy_refused(tenant, 9, Some(first.clone())).await;
         let later = prepare.prepare(tenant, 9, &digest).await;
         assert!(
-            matches!(&later, Err(answer) if answer.contains("refused")),
+            matches!(
+                &later,
+                Err(agent_chain::delivery::DeployRefusal::Failed(reason)) if reason.contains("refused")
+            ),
             "a later head must see the refusal, got {later:?}"
         );
         assert_eq!(
