@@ -234,11 +234,6 @@ pub trait ContainerEngine: Send + Sync {
     async fn docker_root(&self) -> Option<std::path::PathBuf> {
         None
     }
-    /// IL44: true when the folder given as Docker's root is a probe that could not be compared with
-    /// Docker's own root, so its disk is believed, not verified. Image layers refuse that.
-    fn docker_root_unverified(&self) -> bool {
-        false
-    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -980,8 +975,6 @@ pub struct BollardEngine {
     image_bytes: std::sync::Mutex<HashMap<String, Option<u64>>>,
     /// CP14: Docker's root folder, once read; its disk is the one the pulls fill.
     disk_root: std::sync::Mutex<Option<std::path::PathBuf>>,
-    /// IL44: set when the probe could not be compared with Docker's root.
-    probe_unverified: std::sync::atomic::AtomicBool,
     /// CP14: the most bytes one pull may move (see `max_pull_bytes_setting`).
     max_pull_bytes: u64,
     /// ADR-079: what the isolation probe runs.
@@ -1066,7 +1059,6 @@ impl BollardEngine {
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
             image_bytes: Default::default(),
             disk_root: Default::default(),
-            probe_unverified: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
@@ -1094,7 +1086,6 @@ impl BollardEngine {
             docker,
             image_bytes: Default::default(),
             disk_root: Default::default(),
-            probe_unverified: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
@@ -1946,6 +1937,10 @@ impl BollardEngine {
         let Ok(inspect) = self.docker.inspect_container(&id, None).await else {
             return false;
         };
+        // IL46: the answer must be this container, not another one that the name happens to match.
+        if !container_id_matches(&id, inspect.id.as_deref().unwrap_or("")) {
+            return false;
+        }
         let mounts: Vec<ProbeMount> = inspect
             .mounts
             .unwrap_or_default()
@@ -1979,11 +1974,6 @@ impl BollardEngine {
 
 #[async_trait]
 impl ContainerEngine for BollardEngine {
-    fn docker_root_unverified(&self) -> bool {
-        self.probe_unverified
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
         self.ensure_pinned_image_present(image).await
     }
@@ -2031,11 +2021,12 @@ impl ContainerEngine for BollardEngine {
                             Some(root) => self.probe_is_docker_volume_now(&probe, root).await,
                             None => false,
                         };
+                        // IL46: not confirmed means the disk is unknown, nothing is cached, and the next
+                        // call asks Docker again.
                         if !verified {
-                            self.probe_unverified
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, and Docker does not confirm the probe folder as a local volume under it: image layers refuse to start"));
+                            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, and Docker does not confirm the probe folder as a local volume under it: the disk is unknown until it does"));
                         }
+                        confirmed_probe_root(verified, &probe)?;
                     }
                     (None, _) => {
                         warn!(probe = %probe.display(), "OPENINFRA_AGENT_DOCKER_DISK_PROBE cannot be read");
@@ -2993,6 +2984,22 @@ pub struct ProbeVolume {
     pub mountpoint: String,
 }
 
+/// IL46: a probe is used as the disk's root only when Docker confirmed it; otherwise the disk is unknown.
+pub fn confirmed_probe_root(verified: bool, probe: &std::path::Path) -> Option<std::path::PathBuf> {
+    verified.then(|| probe.to_path_buf())
+}
+
+/// IL46: the name read for this container is its own id: at least 12 hex digits, the start of the
+/// full id that Docker answered with.
+pub fn container_id_matches(name: &str, full_id: &str) -> bool {
+    name.len() >= 12
+        && name.bytes().all(|b| b.is_ascii_hexdigit())
+        && !full_id.is_empty()
+        && full_id
+            .to_ascii_lowercase()
+            .starts_with(&name.to_ascii_lowercase())
+}
+
 fn trim_path(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -3725,12 +3732,6 @@ impl DockerExecutor {
         let Some(root) = self.engine.docker_root().await else {
             return false;
         };
-        // IL44: with the layers on, a probe that could not be compared with Docker's root is refused:
-        // its disk is only believed, and the layers' room would be checked on a guessed disk.
-        if self.engine.docker_root_unverified() {
-            warn!("image layers are on, but the probe folder could not be compared with Docker's root: refusing to start; put the probe on Docker's disk and make Docker's root readable here, or turn the layers off");
-            return false;
-        }
         let Ok((_, total)) = agent_core::layer_fetch::filesystem_space(&root) else {
             return false;
         };
@@ -17965,5 +17966,65 @@ mod probe_tests {
             &[volume_mount(PROBE)],
             Some(&local_volume())
         ));
+    }
+}
+
+#[cfg(test)]
+mod container_id_tests {
+    use super::container_id_matches;
+
+    const FULL: &str = "9f2c1a7b3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4";
+
+    #[test]
+    fn the_short_id_of_this_container_matches() {
+        assert!(container_id_matches("9f2c1a7b3d4e", FULL));
+    }
+
+    #[test]
+    fn the_full_id_matches() {
+        assert!(container_id_matches(FULL, FULL));
+    }
+
+    #[test]
+    fn another_containers_id_with_a_shared_prefix_is_not_this_container() {
+        assert!(!container_id_matches("9f2c1a7b3d4f", FULL));
+    }
+
+    #[test]
+    fn a_name_shorter_than_twelve_digits_is_refused() {
+        assert!(!container_id_matches("9f2c1a7b3d4", FULL));
+    }
+
+    #[test]
+    fn a_name_that_is_not_hex_is_refused() {
+        assert!(!container_id_matches("provider-agent", FULL));
+        assert!(!container_id_matches("9f2c1a7b3d4z", FULL));
+    }
+
+    #[test]
+    fn an_empty_answer_from_docker_is_refused() {
+        assert!(!container_id_matches("9f2c1a7b3d4e", ""));
+    }
+}
+
+#[cfg(test)]
+mod confirmed_probe_tests {
+    use super::confirmed_probe_root;
+    use std::path::Path;
+
+    #[test]
+    fn a_confirmed_probe_is_the_disk_root() {
+        assert_eq!(
+            confirmed_probe_root(true, Path::new("/var/lib/openinfra-docker-probe")),
+            Some(Path::new("/var/lib/openinfra-docker-probe").to_path_buf())
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_probe_leaves_the_disk_unknown() {
+        assert_eq!(
+            confirmed_probe_root(false, Path::new("/var/lib/openinfra-docker-probe")),
+            None
+        );
     }
 }
