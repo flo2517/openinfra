@@ -48,27 +48,45 @@ func newGate(inner net.Listener, max, perSource int, full func()) *gate {
 type guest struct {
 	net.Conn
 	gate    *gate
-	source  netip.Prefix
+	sources []netip.Prefix
 	pending bool
 	key     *[32]byte
 }
 
-// sourceOf is what a connection is counted against.
-func sourceOf(address net.Addr) netip.Prefix {
+// sourcesOf is what a connection is counted against: an IPv4 address, or an
+// IPv6 /64 and the /56 and /48 around it, narrowest first.
+func sourcesOf(address net.Addr) []netip.Prefix {
 	parsed, err := netip.ParseAddrPort(address.String())
 	if err != nil {
-		return netip.Prefix{}
+		return []netip.Prefix{{}}
 	}
 	ip := parsed.Addr().Unmap()
-	bits := ip.BitLen()
+	widths := []int{ip.BitLen()}
 	if ip.Is6() {
-		bits = 64
+		widths = []int{64, 56, 48}
 	}
-	prefix, err := ip.Prefix(bits)
-	if err != nil {
-		return netip.Prefix{}
+	out := make([]netip.Prefix, 0, len(widths))
+	for _, bits := range widths {
+		prefix, err := ip.Prefix(bits)
+		if err != nil {
+			return []netip.Prefix{{}}
+		}
+		out = append(out, prefix)
 	}
-	return prefix
+	return out
+}
+
+// roomFor says whether another connection of these sources may be held. Each
+// wider prefix holds four times as many as the one inside it. g.mu is held.
+func (g *gate) roomFor(sources []netip.Prefix) bool {
+	bound := g.perSource
+	for _, source := range sources {
+		if g.sources[source] >= bound {
+			return false
+		}
+		bound *= 4
+	}
+	return true
 }
 
 func (g *gate) Accept() (net.Conn, error) {
@@ -77,14 +95,16 @@ func (g *gate) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		source := sourceOf(conn.RemoteAddr())
+		sources := sourcesOf(conn.RemoteAddr())
 		g.mu.Lock()
 		full := g.pending >= g.max
-		if !full && g.sources[source] < g.perSource {
+		if !full && g.roomFor(sources) {
 			g.pending++
-			g.sources[source]++
+			for _, source := range sources {
+				g.sources[source]++
+			}
 			g.mu.Unlock()
-			return &guest{Conn: conn, gate: g, source: source, pending: true}, nil
+			return &guest{Conn: conn, gate: g, sources: sources, pending: true}, nil
 		}
 		g.mu.Unlock()
 		_ = conn.Close()
@@ -101,8 +121,10 @@ func (g *gate) leave(c *guest) {
 	}
 	c.pending = false
 	g.pending--
-	if g.sources[c.source]--; g.sources[c.source] == 0 {
-		delete(g.sources, c.source)
+	for _, source := range c.sources {
+		if g.sources[source]--; g.sources[source] == 0 {
+			delete(g.sources, source)
+		}
 	}
 }
 

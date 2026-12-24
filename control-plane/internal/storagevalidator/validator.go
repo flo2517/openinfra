@@ -119,6 +119,9 @@ type pending struct {
 	statement []byte
 	sentAt    time.Time
 	settled   bool
+	// keptOut marks a node that had still to connect when the listener turned a
+	// connection away.
+	keptOut bool
 }
 
 // New makes a validator with a fresh TLS key.
@@ -170,6 +173,16 @@ func (v *Validator) turnedAway() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.fullAt = v.cfg.Now()
+	for _, p := range v.nodes {
+		p.note(v.fullAt)
+	}
+}
+
+// note marks the node if at falls while it had still to connect.
+func (p *pending) note(at time.Time) {
+	if !p.settled && p.message == nil && !at.Before(p.Opened) && !at.After(p.Opened.Add(connectWithin)) {
+		p.keptOut = true
+	}
 }
 
 // Expect adds a node to challenge. A later round replaces the one held for the
@@ -230,7 +243,7 @@ func (v *Validator) overdue(p *pending, now time.Time, over bool) error {
 		if err := v.challenge(p, now); err != nil {
 			return err
 		}
-		if !v.fullAt.Before(p.Opened) && !v.fullAt.After(p.Opened.Add(connectWithin)) {
+		if p.keptOut {
 			v.settle(p, false, "the listener was full", nil, nil)
 			v.done[len(v.done)-1].Abstain = true
 			break
