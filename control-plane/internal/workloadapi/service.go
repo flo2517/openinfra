@@ -329,6 +329,12 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 		if !ok {
 			continue
 		}
+		if entry.Phase == controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_FAILED && entry.ContainerId == "" {
+			// The deployment was cut before it created anything, by an error or by
+			// a restart of the Agent. The orchestrator is still trying, up to its
+			// own limit, and the Agent accepts the next try.
+			fromStates = []string{"RUNNING"}
+		}
 		if toState == "RUNNING" && s.overlayRequired {
 			// One that runs again goes back to the orchestrator, which attaches
 			// the overlay before RUNNING.
@@ -395,6 +401,8 @@ func (s *Service) runningConfirmed(ctx context.Context, workloadID, providerID s
 //   - DEPLOYING or RUNNING -> FAILED: the Agent lost or failed the
 //     container. An explicit, honest terminal state -- never silently
 //     dropped -- mirroring agent-core's own WorkloadPhase::Lost handling.
+//     A FAILED report without a container does not end a DEPLOYING workload:
+//     nothing was created yet, and the orchestrator's retries decide.
 //   - RUNNING, DEPLOYING, or STOPPING -> STOPPED: the Agent already
 //     stopped the workload on its own (most commonly ADR-028 §3's local
 //     lease-expiry enforcement while disconnected) before the Control

@@ -287,13 +287,15 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                         .await
                     };
                     let fetch_outcome = match &fetched {
-                        Ok(Ok(())) => "ok".to_string(),
+                        Ok(Ok(_)) => "ok".to_string(),
                         Ok(Err(error)) => format!("{error:?}"),
                         Err(error) => format!("join: {error}"),
                     };
                     tracing::info!(lease_id, outcome = %fetch_outcome, "image layers: fetch returned");
                     let result = match fetched {
-                        Ok(Ok(())) => match pull.pull_reference(tenant, lease_id, &digest).await {
+                        // IL34: the fetch's hold lives until this pull has ended, on every path.
+                        Ok(Ok(_hold)) => match pull.pull_reference(tenant, lease_id, &digest).await
+                        {
                             Ok(reference) => {
                                 failed_pulls.lock().map(|mut m| m.remove(&lease_id)).ok();
                                 Ok(reference)
@@ -704,7 +706,7 @@ mod prepare_download_tests {
             _tenant: TenantAccount,
             _lease: u64,
             _manifest_digest: &str,
-        ) -> Result<(), FunctionFetchError> {
+        ) -> Result<agent_core::function_tie::PullHold, FunctionFetchError> {
             self.downloads.fetch_add(1, Ordering::SeqCst);
             Err(FunctionFetchError::Refused(
                 "the manifest did not hash to its digest".to_string(),

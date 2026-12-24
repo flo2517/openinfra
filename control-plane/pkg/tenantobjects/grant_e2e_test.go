@@ -101,8 +101,6 @@ func TestE2EGrantedRead(t *testing.T) {
 	}
 	grant, _ := grantFile(t, env(t, "E2E_GRANT"))
 	_, wanted := grantFile(t, env(t, "E2E_BLOB_OF"))
-	id := Hash(wanted.Blobs[0].BlobId)
-
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	node, err := (&dialer{certificate: certificate, keys: Registry{RPC: rpc}}).dial(ctx, address)
@@ -111,38 +109,64 @@ func TestE2EGrantedRead(t *testing.T) {
 	}
 	defer node.close()
 
-	// Both reads a grant allows: the whole blob, and one leaf of it.
-	var hashes []Hash
-	stream, err := node.client.GetBlob(ctx, &storagev1.GetBlobRequest{BlobId: id[:], Grant: grant})
-	if err == nil {
-		var message *storagev1.GetBlobResponse
-		for count := 0; ; count++ {
-			if message, err = stream.Recv(); err != nil {
-				break
-			}
-			if count > 0 {
-				hashes = append(hashes, LeafHash(message.GetLeaf()))
+	// An object with a copy per holder has one blob for each holder, and this
+	// node holds only its own copy. The grant lists them all, so each one is
+	// asked for: the blob this node holds is the one it returns.
+	type readResult struct {
+		id        Hash
+		hashes    []Hash
+		get       error
+		challenge error
+	}
+	read := func(id Hash) readResult {
+		r := readResult{id: id}
+		// Both reads a grant allows: the whole blob, and one leaf of it.
+		stream, err := node.client.GetBlob(ctx, &storagev1.GetBlobRequest{BlobId: id[:], Grant: grant})
+		if err == nil {
+			var message *storagev1.GetBlobResponse
+			for count := 0; ; count++ {
+				if message, err = stream.Recv(); err != nil {
+					break
+				}
+				if count > 0 {
+					r.hashes = append(r.hashes, LeafHash(message.GetLeaf()))
+				}
 			}
 		}
+		r.get = err
+		_, r.challenge = node.client.ChallengeBlob(ctx, &storagev1.ChallengeBlobRequest{BlobId: id[:], Grant: grant})
+		return r
 	}
-	_, challengeErr := node.client.ChallengeBlob(ctx, &storagev1.ChallengeBlobRequest{BlobId: id[:], Grant: grant})
+	var reads []readResult
+	for _, granted := range wanted.Blobs {
+		reads = append(reads, read(Hash(granted.BlobId)))
+	}
 
 	switch env(t, "E2E_EXPECT") {
 	case "ok":
-		if rebuilt, ok := root(hashes); !ok || rebuilt != id {
-			t.Fatalf("the granted blob did not come back: %v", err)
-		}
-		if challengeErr != nil {
-			t.Fatalf("challenge: %v", challengeErr)
-		}
-	case "refused":
-		for what, got := range map[string]error{"get": err, "challenge": challengeErr} {
-			if status.Code(got) != codes.PermissionDenied {
-				t.Errorf("%s: %v, not a refusal", what, got)
+		var last readResult
+		found := false
+		for _, r := range reads {
+			last = r
+			if rebuilt, ok := root(r.hashes); ok && rebuilt == r.id && r.challenge == nil {
+				found = true
+				break
 			}
 		}
-		if len(hashes) != 0 {
-			t.Error("a refused read sent data")
+		if !found {
+			t.Fatalf("no granted blob came back from this node (%d granted; last read: %v, challenge: %v)",
+				len(reads), last.get, last.challenge)
+		}
+	case "refused":
+		for _, r := range reads {
+			for what, got := range map[string]error{"get": r.get, "challenge": r.challenge} {
+				if status.Code(got) != codes.PermissionDenied {
+					t.Errorf("blob %x, %s: %v, not a refusal", r.id[:], what, got)
+				}
+			}
+			if len(r.hashes) != 0 {
+				t.Errorf("blob %x: a refused read sent data", r.id[:])
+			}
 		}
 	default:
 		t.Fatal("E2E_EXPECT is `ok` or `refused`")

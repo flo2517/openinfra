@@ -476,6 +476,36 @@ func TestReconcileLeavesRunningToTheOrchestratorWithAnOverlay(t *testing.T) {
 	}
 }
 
+// An Agent killed while it starts a workload reports it failed, with no
+// container, as soon as it is back (suite 20). The orchestrator's next try would
+// succeed, so the report must not end the workload. A container that failed does.
+func TestReconcileLeavesADeploymentWithoutAContainerToTheOrchestrator(t *testing.T) {
+	failed := controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_FAILED
+	for _, tc := range []struct {
+		name, state, container, want string
+	}{
+		{"nothing was created", "DEPLOYING", "", "DEPLOYING"},
+		{"its container failed", "DEPLOYING", "container-1", "FAILED"},
+		{"it was running", "RUNNING", "", "FAILED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository := newMemoryRepository()
+			service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
+			workloadID := uuid.NewString()
+			seedWorkload(t, repository, workloadID, "provider-1", tc.state)
+
+			if err := service.ReconcileWorkloadStatus(context.Background(), "provider-1", []*controlplanev1.WorkloadStatusSummary{
+				{WorkloadId: workloadID, Phase: failed, ContainerId: tc.container},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := repository.byID[workloadID].State; got != tc.want {
+				t.Fatalf("state = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestReconcileWorkloadStatusConflictHandling is the acceptance
 // criterion's "conflict handling" case, verified against ADR-028 §4's own
 // specified resolution (agent-reported state wins, since it already
