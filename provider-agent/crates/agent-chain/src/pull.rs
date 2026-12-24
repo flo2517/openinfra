@@ -97,7 +97,7 @@ use std::time::Duration;
 
 use agent_core::local_state::{LocalState, WorkloadPhase};
 use async_trait::async_trait;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::abandon::AbandonSubmitter;
 use crate::codec::{self, LeaseState, SchedulingRecord};
@@ -524,6 +524,13 @@ impl PullWatcher {
         // a reorg can never make the watcher act on a lease that
         // disappears).
         let head = self.verifier.finalized_head().await?;
+        // Every cycle names the finalized head it read, so a frozen or late
+        // view shows in the log next to the refusals it causes.
+        debug!(
+            finalized_number = head.number,
+            finalized_hash = %format!("0x{}", hex::encode(head.hash)),
+            "pull watcher: scan at the finalized head"
+        );
         if head.number <= self.lock_state().last_scanned {
             return Ok(outcome);
         }
