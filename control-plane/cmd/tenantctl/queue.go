@@ -94,6 +94,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueAck(args[1:], out)
 	case "send":
 		return runQueueSend(args[1:], out)
+	case "check-replicas":
+		return runQueueCheckReplicas(args[1:], out)
 	case "create":
 		return runQueueCreate(args[1:], out)
 	case "setup":
