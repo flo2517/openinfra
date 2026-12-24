@@ -105,6 +105,23 @@ func newNotice(sequence uint64, p Payload) Notice {
 	return n
 }
 
+// Refusal is the Agent's own word that it refused the lease before it started
+// (ADR-039 Amendment 9). It names a closed reason, never a path, host or size.
+type Refusal struct {
+	Sequence uint64 `json:"sequence"`
+	Reason   string `json:"reason"`
+	Text     string `json:"text"`
+}
+
+func refusedText(reason string) string {
+	switch reason {
+	case "IMAGE_TOO_LARGE":
+		return "the image is larger than this provider accepts"
+	default:
+		return "refused for another reason"
+	}
+}
+
 type Result struct {
 	Format           string      `json:"format"`
 	Statement        string      `json:"statement"`
@@ -129,6 +146,7 @@ type Result struct {
 	WhoAsked         string      `json:"who_asked"`
 	Signers          []Signer    `json:"signers"`
 	Notices          []Notice    `json:"notices,omitempty"`
+	Refusal          *Refusal    `json:"refusal,omitempty"`
 	TenantCalls      TenantCalls `json:"tenant_calls"`
 	Limits           []string    `json:"limits"`
 }
@@ -234,6 +252,12 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 			if p.State == "NOTICE" {
 				result.Notices = append(result.Notices, newNotice(entry.Sequence, p))
 			}
+			if p.State == "REFUSED" {
+				// The first refusal is the one kept: the Agent writes one per lease.
+				if result.Refusal == nil {
+					result.Refusal = &Refusal{Sequence: entry.Sequence, Reason: p.RefusedReason, Text: refusedText(p.RefusedReason)}
+				}
+			}
 		}
 		check := "provider"
 		if export.ProviderKeyHistory {
@@ -268,10 +292,19 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		if stateAt < 0 {
 			stateAt = i
 		}
-		if payloads[i].State != "NOTICE" {
+		if payloads[i].State != "NOTICE" && payloads[i].State != "REFUSED" {
 			result.State = payloads[i].State
 			break
 		}
+	}
+	if result.State == "" && result.Refusal != nil {
+		// A lease refused before it started has no lifecycle entry: the refusal is its state.
+		for i, p := range payloads {
+			if p.State == "REFUSED" {
+				stateAt = i
+			}
+		}
+		result.State = "REFUSED"
 	}
 	if stateAt < 0 {
 		return Result{}, errors.New("attestobserve: the log has no state entry")
@@ -288,9 +321,20 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		}
 	}
 	neverRan := neverStarted(payloads, export, opt.Subject)
+	if result.Refusal != nil && lastRunning >= 0 {
+		// REFUSED and RUNNING for one lease contradict each other: never verified.
+		reasons = append(reasons, "the log has both a REFUSED and a RUNNING entry for this lease: not verified")
+	}
 	switch {
 	case neverRan:
 		// The lease never became active, so this log misses no RUNNING entry.
+	case result.Refusal != nil:
+		// A refusal is the Agent's own word that the lease never started.
+		// The refusal is the provider's word. The chain's fact is shown when they disagree.
+		reasons = append(reasons, "the provider says that it refused the lease ("+result.Refusal.Reason+"): it did not start")
+		if chainSaysStarted(export) {
+			reasons = append(reasons, "but the chain says that the lease started")
+		}
 	case lastRunning < 0:
 		reasons = append(reasons, "the log has no RUNNING entry: the deploy is not attested")
 	case payloads[lastRunning].CommitmentStatus != "verified":
@@ -533,6 +577,15 @@ func endRecordedAtAnchor(export blockchainbridge.TenantExport, want tenantcall.E
 
 // endedBeforeStart: the chain says, by the finalized head, that the lease was
 // cancelled or abandoned before its start.
+// chainSaysStarted: the chain's own state says the lease was activated .
+func chainSaysStarted(export blockchainbridge.TenantExport) bool {
+	switch export.HeadState {
+	case "active", "expired", "disputed", "completed":
+		return true
+	}
+	return false
+}
+
 func endedBeforeStart(export blockchainbridge.TenantExport) bool {
 	return export.HeadEndReason == tenantcall.EndCancelledBeforeStart.String() ||
 		export.HeadEndReason == tenantcall.EndAbandonedBeforeStart.String()

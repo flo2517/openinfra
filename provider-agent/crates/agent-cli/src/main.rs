@@ -1958,6 +1958,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // ADR-039 Amendment 9: the refusal sink is set on this clone once the emitter exists.
+    let refusal_executor = Arc::clone(&docker_executor);
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
 
@@ -2130,6 +2132,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         )),
         _ => None,
     };
+
+    // ADR-039 Amendment 9: a lease refused before it starts is written with the emitter, once.
+    if let Some(emitter) = provider_events.as_ref() {
+        refusal_executor.set_refusal_sink(
+            Arc::clone(emitter) as Arc<dyn agent_api::providerevents::RefusalSink>
+        );
+    }
 
     // ADR-028 Amendment 1: a lease's end is estimated again while its chain can be read.
     if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {

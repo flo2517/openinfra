@@ -28,6 +28,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
+use crate::attestation_payload::{refused, RefusalReason};
 use crate::openinfra::shared::v1 as sharedv1;
 
 /// The subject class for Agent attestations (ADR-039 Amendment 1).
@@ -1737,6 +1738,33 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
 
     fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
         self.record(workload_id, lease_id, "NOTICE", payload);
+    }
+}
+
+/// ADR-039 Amendment 9: the executor's final refusal of a lease that has not started. The executor
+/// asks for the signed entry, writes it durably with the lease's refusal, and then hands it over.
+pub trait RefusalSink: Send + Sync {
+    /// The signed REFUSED entry for this lease and reason, as bytes to store.
+    fn entry(&self, workload_id: &str, lease_id: u64, reason: RefusalReason) -> Result<Vec<u8>>;
+    /// The entry is durable as pending `id`: send it now. A restart sends it again if it is not accepted.
+    fn queued(&self, id: u64, workload_id: &str, lease_id: u64, reason: RefusalReason);
+}
+
+impl RefusalSink for ProviderEventEmitter {
+    fn entry(&self, workload_id: &str, lease_id: u64, reason: RefusalReason) -> Result<Vec<u8>> {
+        encode_job(workload_id, lease_id, "REFUSED", &refused(reason))
+    }
+
+    fn queued(&self, id: u64, workload_id: &str, lease_id: u64, reason: RefusalReason) {
+        if !self.admit() {
+            // Still pending: the next start sends it.
+            error!(
+                workload_id,
+                "attestation queue is full; the refusal waits for the next start"
+            );
+            return;
+        }
+        self.send(id, workload_id, lease_id, "REFUSED", refused(reason));
     }
 }
 
