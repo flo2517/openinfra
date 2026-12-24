@@ -47,6 +47,8 @@ var (
 	ErrGroupSchedulingDisabled = errors.New("tenantclient: on-chain scheduling is switched off on this chain (OnChainSchedulingEnabled is false); the group call would fail")
 	// ErrGroupMismatch: the chain's group record does not name this request's replicas.
 	ErrGroupMismatch = errors.New("tenantclient: the chain's group record does not match this request")
+	// ErrLeaseEnded reports a replica whose lease has ended: nothing is delivered to it.
+	ErrLeaseEnded = errors.New("tenantclient: the lease has ended")
 	// ErrGroupOtherTerms reports a group record placed with other terms under
 	// the same commitment (its request hash differs from this request's).
 	ErrGroupOtherTerms = errors.New("tenantclient: this group was placed with other terms")
@@ -153,14 +155,8 @@ func (c *Client) planGroup(ctx context.Context, opts GroupSubmitOptions) (groupP
 		}
 	}
 
-	if err := CheckGroupCall(ctx, c); err != nil {
-		return groupPlan{result: result}, err
-	}
 	version, err := c.RuntimeVersion(ctx)
 	if err != nil {
-		return groupPlan{result: result}, err
-	}
-	if err := c.EnsureVersion(ctx); err != nil {
 		return groupPlan{result: result}, err
 	}
 
@@ -252,6 +248,13 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	var submitted string
 	var sinceBlock uint64
 	if !placed {
+		// Scheduling must be on to place anything; a placed group is resumed without it.
+		if err := CheckGroupCall(ctx, c); err != nil {
+			return result, err
+		}
+		if err := c.EnsureVersion(ctx); err != nil {
+			return result, err
+		}
 		nonce, err := c.AccountNonce(ctx)
 		if err != nil {
 			return result, err
@@ -308,6 +311,24 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		return result, errors.Join(failures...)
 	}
 	return result, nil
+}
+
+// checkLeaseLive refuses a lease that has ended: a completed or expired lease,
+// or one whose end the finalized head has passed. A delivery to it would come
+// back accepted and would tell the tenant nothing is wrong.
+func (c *Client) checkLeaseLive(ctx context.Context, leaseID uint64, lease FinalizedLease) error {
+	const leaseStateExpired = 3
+	if lease.State == LeaseStateCompleted || lease.State == leaseStateExpired {
+		return fmt.Errorf("%w: lease %d is in state %d", ErrLeaseEnded, leaseID, lease.State)
+	}
+	head, err := blockchainbridge.FinalizedNumber(ctx, c.rpc)
+	if err != nil {
+		return fmt.Errorf("finalized block for lease %d: %w", leaseID, err)
+	}
+	if head >= uint64(lease.End) {
+		return fmt.Errorf("%w: lease %d ended at block %d, the finalized head is %d", ErrLeaseEnded, leaseID, lease.End, head)
+	}
+	return nil
 }
 
 // explainSubmission reports how the submitted extrinsic fared on chain, from its
@@ -406,6 +427,9 @@ func (c *Client) deliverGroupReplica(
 	}
 	if !found {
 		return replica, fmt.Errorf("lease %d does not exist at the finalized head", leaseID)
+	}
+	if err := c.checkLeaseLive(ctx, leaseID, lease); err != nil {
+		return replica, err
 	}
 	if lease.Consumer != c.Account() {
 		return replica, fmt.Errorf("%w: the lease names %x, this client's account is %x",
