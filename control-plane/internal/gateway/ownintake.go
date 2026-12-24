@@ -246,6 +246,19 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 	return in.cfg.Table.LeaseDown(lease, "the lease ended on the finalized chain")
 }
 
+// sameHolderState reports whether two holder states are the same.
+func sameHolderState(a, b ownname.HolderState) bool {
+	if a.Held != b.Held || a.Tenant != b.Tenant || len(a.Decls) != len(b.Decls) {
+		return false
+	}
+	for i := range a.Decls {
+		if a.Decls[i] != b.Decls[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // restore opens again every name that was routed when the state was last saved (DN38): after a
 // restart the table is empty, and without this the first to post would take a name that the
 // loaded entry still holds.
@@ -386,19 +399,22 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	// One lookup judges the new record and, when another account holds the name, the old
 	// record on the same answers (DN26).
-	tenant, decl, held := in.cfg.Table.Holder(d.FullName)
+	state := in.cfg.Table.StateOf(d.FullName)
 	accountHex := hex.EncodeToString(account[:])
 	wants := [][32]byte{h}
-	otherHolder := held && tenant != accountHex
+	otherHolder := state.Held && state.Tenant != accountHex
 	if otherHolder {
-		raw, err := hex.DecodeString(decl)
-		if err != nil || len(raw) != 32 {
-			w.WriteHeader(http.StatusConflict)
-			return
+		// DN41: a move must see every record the old account holds to be absent.
+		for _, dec := range state.Decls {
+			raw, err := hex.DecodeString(dec)
+			if err != nil || len(raw) != 32 {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			var oldH [32]byte
+			copy(oldH[:], raw)
+			wants = append(wants, oldH)
 		}
-		var oldH [32]byte
-		copy(oldH[:], raw)
-		wants = append(wants, oldH)
 	}
 	if in.cfg.RecordCheck == nil {
 		w.WriteHeader(http.StatusAccepted) // no record check is wired: accepted, nothing opened
@@ -418,15 +434,19 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted) // accepted, nothing opened yet
 		return
 	}
-	if otherHolder && outs[1] != ownname.AgreedAbsent {
-		w.WriteHeader(http.StatusConflict) // the old record still agrees: the name is not free
-		return
+	if otherHolder {
+		for _, o := range outs[1:] {
+			if o != ownname.AgreedAbsent {
+				w.WriteHeader(http.StatusConflict) // an old record still agrees: the name is not free
+				return
+			}
+		}
 	}
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
 	// The holder may have moved while the lookups ran: the check above is then void, and the
 	// request is retried rather than decided on stale state (DN26, DN35).
-	if t2, d2, h2 := in.cfg.Table.Holder(d.FullName); h2 != held || t2 != tenant || d2 != decl {
+	if now := in.cfg.Table.StateOf(d.FullName); !sameHolderState(now, state) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -440,17 +460,18 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := ownname.Entry{Tenant: accountHex, Lease: d.Lease, Declaration: hex.EncodeToString(h[:])}
 	switch {
-	case held && tenant == accountHex && decl == entry.Declaration:
-		// A renewal or a second lease with the same record: joins, never cuts.
+	case state.Held && !otherHolder:
+		// The same account: a renewal, a second lease, or a new record beside the old one. Never cuts (DN41).
 		err = in.cfg.Table.Open(d.FullName, entry)
-	case held:
-		err = in.cfg.Table.Replace(d.FullName, tenant, decl, entry)
+	case state.Held:
+		// A move: the new account's proof replaces every record of the old one (DN41).
+		err = in.cfg.Table.Replace(d.FullName, state, entry)
 	default:
-		err = in.cfg.Table.Replace(d.FullName, "", "", entry)
+		err = in.cfg.Table.Replace(d.FullName, ownname.HolderState{}, entry)
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, ownname.ErrTableFull), errors.Is(err, ownname.ErrLeaseFull):
+		case errors.Is(err, ownname.ErrTableFull), errors.Is(err, ownname.ErrLeaseFull), errors.Is(err, ownname.ErrRecordLimit):
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
 			w.WriteHeader(http.StatusConflict)
@@ -697,13 +718,9 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		}
 		delete(in.decls, key)
 		in.saveLocked()
-		others := in.hasEntryLocked(name)
 		in.mu.Unlock()
-		if others {
-			in.cfg.Table.RemoveLease(name, d.Lease)
-		} else {
-			in.cfg.Table.CloseName(name)
-		}
+		// Only this record of this lease goes; the name's other records keep serving (DN41).
+		in.cfg.Table.RemoveEntry(name, d.H, d.Lease)
 	}
 	if d.Expiry <= number {
 		end()
@@ -778,7 +795,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 	next := ownname.DecideName(d.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
 	switch next.Routed {
 	case "":
-		in.cfg.Table.CloseName(name)
+		in.cfg.Table.RemoveEntry(name, d.H, d.Lease) // this record alone (DN41)
 	case d.H:
 		_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
 	}

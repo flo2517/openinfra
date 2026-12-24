@@ -856,3 +856,73 @@ func TestOwnIntakeTwoLeasesOnOneNameEndSeparately(t *testing.T) {
 		t.Fatal("the name stayed open after its last lease ended")
 	}
 }
+
+// declarationAt is declaration with its own port and salt: a second record of one account.
+func (f *ownFixture) declarationAt(t *testing.T, name string, lease, revision uint64, port uint16, salt byte) []byte {
+	t.Helper()
+	d := ownname.Declaration{
+		FullName: name, Lease: lease, Port: port, Genesis: f.genesis,
+		Key: f.priv.PublicKey(), Gateway: f.gateway, Revision: revision, Expiry: 5000,
+	}
+	for i := range d.Salt {
+		d.Salt[i] = salt
+	}
+	msg, err := d.SignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Signature, err = f.priv.Sign(ownname.DeclarationContext, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := d.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sealed
+}
+
+// DN41: two records of one account serve one name, each with its own port and salt. When one
+// record's string is removed, only its own entry closes; the other keeps serving.
+func TestOwnIntakeTwoRecordsOfOneAccountEachEndAlone(t *testing.T) {
+	f := newOwnFixture(t)
+	f.leasePort = func(_ context.Context, lease uint64) (uint16, bool, error) {
+		if lease == 8 {
+			return 9443, true, nil
+		}
+		return 8443, true, nil
+	}
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declarationAt(t, "shop.example.com", 7, 1, 8443, 0x9)); code != http.StatusNoContent {
+		t.Fatalf("lease 7 answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declarationAt(t, "shop.example.com", 8, 1, 9443, 0x5)); code != http.StatusNoContent {
+		t.Fatalf("lease 8 answered %d", code)
+	}
+	if st := f.table.StateOf("shop.example.com"); len(st.Decls) != 2 {
+		t.Fatalf("the name holds %d records, want 2", len(st.Decls))
+	}
+	in.mu.Lock()
+	h8 := in.decls[dkey("shop.example.com", 8)].H
+	in.mu.Unlock()
+	in.cfg.RecordCheck = perHash(func(h [32]byte) ownname.Outcome {
+		if hex.EncodeToString(h[:]) == h8 {
+			return ownname.AgreedAbsent // lease 8's string is gone
+		}
+		return ownname.AgreedPresent
+	})
+	// A routed string that went absent keeps its name for one hour from the first absent answer
+	// (DN13): the first sweep sees the absence, the next one, two hours on, closes the record.
+	base := time.Now()
+	in.cfg.Now = func() time.Time { return base.Add(2 * time.Hour) }
+	in.Sweep(context.Background())
+	in.cfg.Now = func() time.Time { return base.Add(4 * time.Hour) }
+	in.Sweep(context.Background())
+	st := f.table.StateOf("shop.example.com")
+	if !st.Held || len(st.Decls) != 1 {
+		t.Fatalf("after one string went, the name holds %+v, want the other record only", st)
+	}
+	if _, _, ok := f.table.Holder("shop.example.com"); !ok {
+		t.Fatal("the other record's name closed with the first")
+	}
+}
