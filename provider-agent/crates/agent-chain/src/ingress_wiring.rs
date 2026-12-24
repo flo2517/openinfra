@@ -107,7 +107,8 @@ pub async fn plan(
     head_block: u64,
     private_key: &PrivateKey,
     floors: &mut SlotFloors,
-    published: &str,
+    public_ip: &str,
+    ports: &mut crate::published_ports::PublishedPorts,
     gateways: &dyn GatewayEntries,
     containers: &dyn RunningContainers,
 ) -> SlotPlan {
@@ -141,13 +142,41 @@ pub async fn plan(
                     }
                 };
                 let container = containers.running(lease);
+                // AW9: a declaration takes a port only once the gateway and the container are known.
+                let (Some(entry), Some(container)) = (entry, container) else {
+                    out.refused.push(format!(
+                        "slot {slot}: no registry entry or no running container; no line"
+                    ));
+                    continue;
+                };
+                // AW4: one lease has one container port; another C is refused.
+                if let Some(held) = ports.container_port(lease) {
+                    if held != ds.declaration.port {
+                        out.refused.push(format!(
+                            "slot {slot}: a second declaration with another container port is refused"
+                        ));
+                        continue;
+                    }
+                }
+                let port = match ports.port_for_at(lease, now) {
+                    Ok(port) => port,
+                    Err(e) => {
+                        out.refused.push(format!("slot {slot}: {e}"));
+                        continue;
+                    }
+                };
+                if let Err(e) = ports.set_container_port(lease, ds.declaration.port) {
+                    out.refused.push(format!("slot {slot}: {e}"));
+                    continue;
+                }
+                let published = format!("{public_ip}:{port}");
                 match line_for(
                     &ds,
                     lease,
                     provider,
-                    published,
-                    entry.as_ref(),
-                    container.as_ref(),
+                    &published,
+                    Some(&entry),
+                    Some(&container),
                 ) {
                     Ok(line) => out.actions.push(RelayAction::Set(Box::new(line))),
                     Err(why) => out.refused.push(format!("slot {slot}: {why}")),
@@ -181,11 +210,6 @@ pub async fn pass(
     gateways: &dyn GatewayEntries,
     containers: &dyn RunningContainers,
 ) -> io::Result<SlotPlan> {
-    let port = input
-        .ports
-        .port_for(input.lease)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let published = format!("{}:{port}", input.public_ip);
     let plan = plan(
         fetch,
         input.lease,
@@ -194,7 +218,8 @@ pub async fn pass(
         input.head_block,
         input.private_key,
         input.floors,
-        &published,
+        input.public_ip,
+        input.ports,
         gateways,
         containers,
     )
@@ -370,6 +395,18 @@ mod tests {
         }
     }
 
+    fn fresh_ports() -> crate::published_ports::PublishedPorts {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wiring-ports-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::published_ports::PublishedPorts::open(
+            &dir.join("ports.json"),
+            crate::published_ports::PortRange::parse("20000-20999").unwrap(),
+        )
+        .unwrap()
+    }
+
     async fn run_pass(
         floors: &mut SlotFloors,
         fetch: &IngressSlotFetch,
@@ -377,6 +414,7 @@ mod tests {
         lease: u64,
         reg: &Registry,
     ) -> SlotPlan {
+        let mut ports = fresh_ports();
         plan(
             fetch,
             lease,
@@ -385,7 +423,8 @@ mod tests {
             100,
             private,
             floors,
-            PUBLISHED,
+            "203.0.113.7",
+            &mut ports,
             reg,
             &Fixed(Some(container())),
         )
@@ -471,9 +510,54 @@ mod tests {
         assert_eq!(plan.refused.len(), 1);
         assert_eq!(
             ports.get(7),
-            Some(20000),
-            "the lease got its published port"
+            None,
+            "nothing accepted, so no port is taken (AW9)"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_declaration_with_another_container_port_is_refused() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let dir = std::env::temp_dir().join(format!("wiring-aw4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
+        let mut ports = crate::published_ports::PublishedPorts::open(
+            &dir.join("ports.json"),
+            crate::published_ports::PortRange::parse("20000-20999").unwrap(),
+        )
+        .unwrap();
+        ports
+            .set_container_port(d.lease, d.port.wrapping_add(1))
+            .unwrap();
+        let fetch = IngressSlotFetch {
+            genesis: d.genesis,
+            consumer: d.account,
+            frames: [Some(frame), None, None, None],
+        };
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            &private,
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        assert!(got.actions.is_empty(), "a second C sends nothing");
+        assert!(
+            got.refused
+                .iter()
+                .any(|r| r.contains("another container port")),
+            "AW4: {:?}",
+            got.refused
+        );
+        assert_eq!(ports.get(d.lease), None, "and takes no port");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -488,6 +572,7 @@ mod tests {
             consumer: [2; 32],
             frames: [None, None, None, None],
         };
+        let mut ports = fresh_ports();
         let p = plan(
             &fetch,
             7,
@@ -496,7 +581,8 @@ mod tests {
             100,
             &key,
             &mut floors,
-            PUBLISHED,
+            "203.0.113.7",
+            &mut ports,
             &NoEntries,
             &Fixed(None),
         )
