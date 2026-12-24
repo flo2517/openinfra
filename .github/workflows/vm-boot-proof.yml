@@ -5,12 +5,13 @@ on:
     paths:
       - ".github/workflows/vm-boot-proof.yml"
       - "provider-agent/crates/agent-executor/src/vm/**"
+      - "provider-agent/crates/agent-executor/vm-proof/**"
 permissions:
   contents: read
 jobs:
   boot:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Install the tools
@@ -89,6 +90,51 @@ jobs:
           sudo grep -q 'instance-id: wl-mount-check' /mnt/seedcheck/meta-data
           sudo grep -q 'gateway4: 10.0.0.1' /mnt/seedcheck/network-config
           sudo umount /mnt/seedcheck
+      - name: Print the API socket options and the kernel version
+        run: |
+          uname -r
+          cd "$RUNNER_TEMP/vm"
+          ./cloud-hypervisor --help | grep -i -A3 'api-socket' || echo "no api-socket option"
+
+      - name: Print the Landlock options of this cloud-hypervisor
+        run: |
+          cd "$RUNNER_TEMP/vm"
+          ./cloud-hypervisor --help | grep -i -A3 landlock || echo "no landlock option in this build"
+          uname -r
+          grep -E 'CONFIG_SECURITY_LANDLOCK|landlock' /boot/config-"$(uname -r)" 2>/dev/null || true
+          cat /sys/kernel/security/lsm 2>/dev/null || true
+      - name: Check which Landlock access syntax this cloud-hypervisor accepts
+        run: |
+          cd "$RUNNER_TEMP/vm"
+          for a in rw r ro readwrite read; do
+            echo "--- access=$a"
+            timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules "path=/tmp,access=$a" 2>&1 | head -4 || true
+          done
+          echo "--- bracket form, for comparison"
+          timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules "path=/tmp,access=[rw]" 2>&1 | head -4 || true
+      - name: Two-VM Landlock proof, confined and unconfined
+        run: |
+          set -u
+          P="$RUNNER_TEMP/landlock-proof"
+          rm -rf "$P" && mkdir -p "$P/root"
+          cp "$RUNNER_TEMP/vm/hypervisor-fw" "$P/root/fw.bin"
+          SCRIPT="$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/landlock_probe.py"
+          python3 -I "$SCRIPT" --prepare "$P/root" "$P/root/fw.bin"
+          echo "--- confined (VM 1 VMM rules)"
+          python3 -I "$SCRIPT" --confined "$P/root" "$P/root/fw.bin" | tee "$P/confined.jsonl"
+          echo "--- unconfined (same attempts, no Landlock)"
+          python3 -I "$SCRIPT" --unconfined "$P/root" "$P/root/fw.bin" | tee "$P/unconfined.jsonl"
+          echo "--- cloud-hypervisor parses the real rules for VM 1"
+          cd "$RUNNER_TEMP/vm"
+          timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock \
+            --landlock-rules "path=$P/root/vm1,access=rw" "path=$P/root/fw.bin,access=r" 2>&1 | head -4 || true
+          python3 -I "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/check_probe.py" "$P/confined.jsonl" "$P/unconfined.jsonl"
+
+      - name: Per-VM uid proof, distinct uids and a shared uid
+        run: |
+          bash "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/run_uid_proof.sh" \
+            "/tmp/uid-proof" "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof"
+
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
           cd "$RUNNER_TEMP/vm"
@@ -115,3 +161,64 @@ jobs:
           if [ -f vm.pid ]; then sudo kill "$(cat vm.pid)" 2>/dev/null || true; fi
           sleep 2
           sudo pgrep -af cloud-hypervisor || echo "no cloud-hypervisor process left"
+      - name: Build the Agent-path image (the HTTP server and the isolation probe, cloud-init on)
+        run: |
+          cd "$RUNNER_TEMP/vm"
+          cp ubuntu-24.04-minimal-cloudimg-amd64.img agent-image.img
+          sudo modprobe nbd max_part=8
+          sudo qemu-nbd -c /dev/nbd0 agent-image.img
+          sleep 2
+          sudo mkdir -p /mnt/guest
+          root=$(sudo lsblk -lno NAME,FSTYPE /dev/nbd0 | awk '$2 ~ /ext4/ {print "/dev/"$1; exit}')
+          sudo mount "$root" /mnt/guest
+          test -x /mnt/guest/usr/bin/python3 || { echo "the image has no python3"; exit 1; }
+          # The boot marker step disabled cloud-init in the base image this copy came from.
+          # Without cloud-init the seed's network config is never applied and the guest has no address.
+          sudo rm -f /mnt/guest/etc/cloud/cloud-init.disabled
+          G="$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/guest"
+          sudo install -m 0644 "$G/openinfra-serve.service" /mnt/guest/etc/systemd/system/openinfra-serve.service
+          sudo install -m 0644 "$G/openinfra-isolation.service" /mnt/guest/etc/systemd/system/openinfra-isolation.service
+          sudo install -m 0755 "$G/openinfra-isolation.py" /mnt/guest/usr/local/bin/openinfra-isolation.py
+          sudo ln -sf /etc/systemd/system/openinfra-serve.service /mnt/guest/etc/systemd/system/multi-user.target.wants/openinfra-serve.service
+          sudo ln -sf /etc/systemd/system/openinfra-isolation.service /mnt/guest/etc/systemd/system/multi-user.target.wants/openinfra-isolation.service
+          echo "$OPENINFRA_PROOF_SUBNET" | sudo tee /mnt/guest/etc/openinfra-proof-subnet >/dev/null
+          sudo umount /mnt/guest
+          sudo qemu-nbd -d /dev/nbd0
+          sha256sum agent-image.img
+        env:
+          OPENINFRA_PROOF_SUBNET: 10.200.0.0/24
+      - name: Put the Agent's binaries where the VMM user can reach them
+        run: |
+          sudo install -d -m 0755 /opt/openinfra-proof /var/lib/openinfra-vm-proof
+          sudo install -m 0755 "$RUNNER_TEMP/vm/cloud-hypervisor" /opt/openinfra-proof/cloud-hypervisor
+          sudo install -m 0644 "$RUNNER_TEMP/vm/hypervisor-fw" /opt/openinfra-proof/hypervisor-fw
+          sudo sysctl -w net.ipv4.ip_forward=1
+          getent group kvm || { echo "the kvm group is missing"; exit 1; }
+      - name: Load the isolation table with the Agent's own command
+        run: |
+          cd provider-agent
+          cargo build -q -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          sudo nft list table inet openinfra_isolation | head -5
+      - name: Deploy, serve, stop, restart and check isolation on the Agent path
+        run: |
+          cd provider-agent
+          cargo test -p agent-executor --lib --no-run -q
+          sha=$(sha256sum "$RUNNER_TEMP/vm/agent-image.img" | cut -d' ' -f1)
+          sudo env "PATH=$PATH" "HOME=$HOME" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            OPENINFRA_VM_PROOF_SOCKETS_DIR=/var/lib/openinfra-vm-proof \
+            OPENINFRA_AGENT_VM_SUBNET=10.200.0.0/24 \
+            OPENINFRA_AGENT_VM_ID_RANGE=1500000000-1500000063 \
+            OPENINFRA_AGENT_VM_FIRMWARE=/opt/openinfra-proof/hypervisor-fw \
+            OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR=/opt/openinfra-proof/cloud-hypervisor \
+            OPENINFRA_VM_PROOF_IMAGE="$RUNNER_TEMP/vm/agent-image.img" \
+            OPENINFRA_VM_PROOF_IMAGE_SHA256="$sha" \
+            cargo test -p agent-executor --lib vm::agent_path_proof -- --ignored --nocapture --test-threads=1
+      - name: Remove what the Agent-path run left behind
+        if: always()
+        run: |
+          sudo pgrep -af cloud-hypervisor || echo "no cloud-hypervisor process left"
+          sudo ip -br link | grep -E 'oinfra' || echo "no VM tap left"
+          sudo nft list tables | grep -E 'openinfra_vm' || echo "no VM firewall table left"
+          sudo ls -la /var/lib/openinfra-vm-proof || true

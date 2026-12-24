@@ -195,3 +195,80 @@ fails. It is not moved to the shared network, where the tenant's application wou
 - **Docker `internal` networks.** They remove internet access too.
 - **Rules inside each workload's namespace.** Leaves a window at start and needs a privileged helper
   per workload.
+
+## Amendment 1: VM addresses and isolation (Proposed)
+
+Status: Proposed. Accepted by the coordinator once security has read it.
+
+Virtual machines (ADR-033) get network access too, so they follow the same isolation as containers,
+with their own addressing.
+
+1. **Subnet.** The operator sets `OPENINFRA_AGENT_VM_SUBNET` to one IPv4 network, for example
+   `10.200.0.0/24`. There is no default: the VM backend refuses to start without it. The prefix is
+   `/16` to `/28`, the network address must be given, and the subnet must hold one `/30` per VM slot
+   the Agent may run (`max_vm_workloads`). A subnet that overlaps a network the host already has
+   (its interfaces, its containers' bridges included) is refused at start.
+2. **Per VM.** Each VM takes the `/30` of its slot. Its tap is its own, with no bridge, so guests share
+   no network segment. The Agent's end of the pair is the guest's gateway, and the guest's end is its
+   address.
+3. **Firewall.** The same isolation rules containers have apply to each tap: no connection to the
+   host or to its private, link-local (cloud metadata), reserved or documentation ranges, and no
+   connection to another guest. The rules also check the source: a tap may only send from its own
+   guest address (anti-spoofing). The rules are loaded before the VM starts. If they cannot be
+   loaded, the VM does not start.
+4. **Tests.** CI checks that a guest cannot reach the host's own services or a second guest.
+5. **Taps.** A VM's tap takes the container bridge prefix (`oinfra` plus eight hex digits), so the
+   shared isolation table (section 1) already applies to it.
+6. **Folders (VH2, VH9).** Each VM has its own folder under `/var/lib/openinfra-vm`, outside the
+   Agent's state directory (`.openinfra-state`, root-only). The folder holds the VM's socket, copy,
+   seed and guard file. It is named by the VM's tap name, not its workload id, because a Unix
+   socket path is limited to 108 bytes. It is mode 0700 and owned by the VM's own uid (item 10), and
+   the file handover is by descriptor. The slot record sits in the sockets root, which no VMM can write. A
+   folder under the state directory is refused.
+7. **Confinement (VH9).** The VMM runs under Landlock: `--landlock --landlock-rules` grants read and
+   write only on its own folder, and read only on its firmware. `/dev/kvm` and `/dev/net/tun` are
+   read and write. The Agent refuses the VM backend unless the binary lists `--landlock` and the
+   kernel's LSM list includes `landlock`. There is no unconfined fallback. Landlock is the second
+   layer: it does not restrict `connect()` to a pathname unix socket, so item 10 is what stops a VMM
+   from reaching another VM's socket.
+8. **Files (VH10).** The copy, the seed and the folder are created without following a link, and
+   their owner and mode are set through the open descriptor, never by path. The API socket is mode
+   0600. The VMM listens on a socket the Agent has made owner-only; passing the socket as a
+   descriptor (`--api-socket fd=N`, which cloud-hypervisor v55 accepts) is a later hardening, not
+   part of this amendment.
+10. **Per-VM ids.** Every slot runs as its own numeric uid and gid, which are START+slot from a range
+    the operator reserves: `OPENINFRA_AGENT_VM_ID_RANGE=START-END`. There is no default. The Agent
+    refuses to start the VM backend when the range starts below 1000, includes the nobody ids, holds
+    fewer ids than the slots, or overlaps a user, a group, or a subordinate range in `/etc/passwd`,
+    `/etc/group`, `/etc/subuid` or `/etc/subgid`. A uid is used again only after its VMM is dead and its
+    folder is gone; the slot record is removed last, so the slot is not reused before then. Because
+    no two VMs share a uid, one VMM cannot signal, read, or connect to another, even though every
+    VMM is started by the root Agent.
+11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
+    `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
+    without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
+12. **Proof.** On the boot-proof runner: (a) a Landlock probe, run confined and unconfined, shows the
+    rules refuse a write to the firmware and any open of another VM's copy, seed or folder, and the
+    same attempts succeed without Landlock; (b) a uid probe shows that with distinct uids a VM cannot
+    connect to, read from, or signal another VM, with or without Landlock, and that all three work when
+    the uids are shared.
+9. **Start and stop.** The guard is loaded before the VMM starts; a failed load, or any later failed
+   step, removes what was done. Remove deletes the guard tables, the seed, the guard file, the serial
+   log, the copy, the API socket and its lock (cloud-hypervisor writes `<socket>.lock`, which a killed
+   VMM does not remove), the slot record and the folder. A folder that still holds a file keeps its
+   slot record, so the uid is not reused.
+13. **VM config on the command line (cloud-hypervisor v55).** The VMM is started with its CPU, memory,
+    disk, seed, network, serial and firmware settings as command-line arguments. The Agent sends no
+    `vm.create`: v55 creates the VM at start-up from the command line, and a later `vm.create` is refused
+    with "VM is already created". The Agent then sends `vm.boot` only when the VM is not running. The
+    firmware is `OPENINFRA_AGENT_VM_FIRMWARE`, a file the Agent checks at start; v55 requires `--firmware`
+    or `--kernel` on the command line. The API is served under `/api/v1/`. The serial output goes to
+    `api.serial.log` in the VM's folder, so a failed boot can be read without a console.
+14. **Agent-path proof.** On the boot-proof runner, the Agent itself deploys a guest image (cloud-init on,
+    an HTTP server on port 8080 and an isolation probe). The proof checks that the guest answers HTTP,
+    that stop leaves nothing behind (no VMM, tap, guard table, folder or slot record), that a second start
+    reuses the freed slot and answers again, and that the isolation probe reports the host's port 9099
+    blocked and no other guest reachable on port 8080. The image copy must keep cloud-init on: a base
+    image with cloud-init disabled gives a guest with no address.
+    The `--api-socket` option of cloud-hypervisor takes `path=` or `fd=`; this amendment uses `path=`
+    (item 8).
