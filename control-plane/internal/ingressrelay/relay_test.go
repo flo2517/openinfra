@@ -221,7 +221,7 @@ func (h *harness) line(lease uint64) Line {
 	return Line{
 		Lease: lease, HostPort: "192.0.2.10:40001", Container: h.cont.ln.Addr().String(), ContainerID: "c1",
 		ContainerPort: 8080, Genesis: h.genesis, Provider: h.provider, Gateway: h.gateway,
-		GatewayKey: h.pub, Digest: h.digest,
+		GatewayKey: h.pub, Digest: h.digest, Expires: time.Now().Unix() + 3600,
 	}
 }
 
@@ -426,7 +426,7 @@ func TestTheAgentLinkSetsTheLineAndAnswersTheCheck(t *testing.T) {
 	rand.Read(gen[:])
 	rand.Read(dig[:])
 	line := Line{Lease: 9, HostPort: "192.0.2.10:40009", Container: cont.ln.Addr().String(), ContainerID: "cX",
-		ContainerPort: 8080, Genesis: gen, Provider: prov, Gateway: gw, GatewayKey: pub, Digest: dig}
+		ContainerPort: 8080, Genesis: gen, Provider: prov, Gateway: gw, GatewayKey: pub, Digest: dig, Expires: time.Now().Unix() + 3600}
 	go func() {
 		WriteSet(agentSide, line)
 		for {
@@ -543,5 +543,68 @@ func TestAReplacedLineIsNotAdmitted(t *testing.T) {
 	cn := &conn{lease: 1, gateway: h.gateway, client: nil, key: lineKey{lease: 1, gateway: h.gateway}, entry: old}
 	if h.relay.admit(cn) {
 		t.Fatal("an opening made against the replaced line was admitted")
+	}
+}
+
+// LH25 (rest): a line without an end is not taken; a changed expiry replaces the line; the line's
+// connections close at its expiry.
+func TestALineWithoutAnEndIsNotTaken(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	l := h.line(4)
+	l.Expires = 0
+	if err := h.relay.SetLine(l); err != ErrMalformed {
+		t.Fatalf("a line with no end = %v, want ErrMalformed", err)
+	}
+}
+
+func TestAChangedExpiryReplacesTheLine(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	l := h.line(5)
+	if err := h.relay.SetLine(l); err != nil {
+		t.Fatal(err)
+	}
+	later := l
+	later.Expires = l.Expires + 60
+	if err := h.relay.SetLine(later); err != nil {
+		t.Fatal(err)
+	}
+	h.relay.mu.Lock()
+	got := h.relay.entries[lineKey{lease: 5, gateway: l.Gateway}].line.Expires
+	h.relay.mu.Unlock()
+	if got != later.Expires {
+		t.Fatalf("a changed expiry was ignored: line keeps %d, want %d", got, later.Expires)
+	}
+}
+
+func TestALineIsDroppedAtItsExpiry(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	l := h.line(6)
+	l.Expires = time.Now().Unix() + 1
+	if err := h.relay.SetLine(l); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	h.relay.mu.Lock()
+	_, still := h.relay.entries[lineKey{lease: 6, gateway: l.Gateway}]
+	h.relay.mu.Unlock()
+	if still {
+		t.Fatal("the line outlived its expiry")
+	}
+}
+
+// LH34: when the Agent's link ends, Lost is closed, so the command can exit.
+func TestTheLostSignalFiresWhenTheAgentIsLost(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	select {
+	case <-h.relay.Lost():
+		t.Fatal("lost before the Agent's link ended")
+	default:
+	}
+	h.relay.MarkLost()
+	h.relay.MarkLost()
+	select {
+	case <-h.relay.Lost():
+	case <-time.After(time.Second):
+		t.Fatal("Lost did not fire")
 	}
 }
