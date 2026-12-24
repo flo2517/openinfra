@@ -6,10 +6,51 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/agentmanager"
 	"github.com/openinfra/network/internal/workloadapi"
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// busyThenFreeDispatcher refuses the first busyCalls deploys as busy, then deploys as usual.
+type busyThenFreeDispatcher struct {
+	*orderedDispatcher
+	busyCalls int
+	calls     int
+}
+
+func (d *busyThenFreeDispatcher) DeployAndConfirm(ctx context.Context, provider agentmanager.RegisteredProvider, request *agentv1.DeployRequest) (string, error) {
+	d.calls++
+	if d.calls <= d.busyCalls {
+		return "", status.Error(codes.ResourceExhausted, "this Agent has as many image pulls in progress as it allows; retry later")
+	}
+	return d.orderedDispatcher.DeployAndConfirm(ctx, provider, request)
+}
+
+// A workload refused as busy more times than MaxAttempts is never FAILED for it, and deploys once a
+// slot is free.
+func TestAgentBusyWorkloadDeploysOnceASlotIsFree(t *testing.T) {
+	item, provider := deployingFixture(t, 0)
+	leases := &activationLeases{}
+	dispatcher := &busyThenFreeDispatcher{orderedDispatcher: &orderedDispatcher{leases: leases}, busyCalls: 12}
+	store := &recordingStore{item: item}
+	worker := NewWorker(store, staticDirectory{provider}, leases, dispatcher, testRanker())
+	worker.SetRetryPolicy(RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BusyLimit: time.Hour})
+	for i := 1; i <= 12; i++ {
+		_ = worker.processOne(context.Background())
+		if store.action != "retry-busy" {
+			t.Fatalf("refusal %d recorded %q, want retry-busy", i, store.action)
+		}
+	}
+	leases.activate()
+	if err := worker.processOne(context.Background()); err != nil {
+		t.Fatalf("the deploy once a slot is free: %v", err)
+	}
+	if store.action != "mark-running" {
+		t.Fatalf("after a free slot the action was %q, want mark-running", store.action)
+	}
+}
 
 // An Agent refusal sent as ResourceExhausted is waited for without counting an attempt: a
 // workload refused more than MaxAttempts times is still not FAILED.
