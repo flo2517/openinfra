@@ -4,6 +4,8 @@
 
 use std::net::Ipv4Addr;
 
+use std::path::Path;
+
 use crate::ExecutorError;
 
 /// Smallest and largest prefix the operator's subnet may have.
@@ -110,6 +112,51 @@ fn mask(prefix: u8) -> u32 {
 pub fn overlaps(a: Ipv4Addr, a_prefix: u8, b: Ipv4Addr, b_prefix: u8) -> bool {
     let shorter = a_prefix.min(b_prefix);
     (u32::from(a) & mask(shorter)) == (u32::from(b) & mask(shorter))
+}
+
+/// The file that records a VM's slot, next to its sockets. It is the record of which
+/// slot a VM holds across an Agent restart, so a restarted Agent never hands a slot in
+/// use to a second VM.
+pub fn slot_file(socket_path: &Path) -> std::path::PathBuf {
+    socket_path.with_extension("slot")
+}
+
+/// The lowest slot below `capacity` that no `*.slot` file in `folder` holds. A slot file
+/// left by a crashed create also holds its slot: that is the safe side to err on.
+pub fn lowest_free_slot(folder: &Path, capacity: u64) -> Result<u32, ExecutorError> {
+    let mut taken = std::collections::BTreeSet::new();
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(0);
+        }
+        Err(error) => {
+            return Err(ExecutorError::Engine(format!(
+                "reading the VM slots in {}: {error}",
+                folder.display()
+            )))
+        }
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|error| ExecutorError::Engine(format!("reading a VM slot: {error}")))?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) != Some("slot") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).map_err(|error| {
+            ExecutorError::Engine(format!("reading {}: {error}", path.display()))
+        })?;
+        let slot: u32 = text.trim().parse().map_err(|_| {
+            ExecutorError::Engine(format!("{} does not hold a VM slot", path.display()))
+        })?;
+        taken.insert(slot);
+    }
+    (0..capacity.min(u64::from(u32::MAX)) as u32)
+        .find(|slot| !taken.contains(slot))
+        .ok_or_else(|| {
+            ExecutorError::InvalidRequest(format!("every one of the {capacity} VM slots is in use"))
+        })
 }
 
 /// The IPv4 networks of this host's interfaces, read with getifaddrs.

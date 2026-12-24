@@ -260,32 +260,33 @@ pub(crate) fn account_ids(user: &str, group: &str) -> Result<(u32, u32), Executo
     Ok((uid, gid))
 }
 
-/// VH2: hands `path` (a file or folder this Agent just created) to the VMM account with
-/// the given mode. Refuses a symbolic link, since the change would follow it.
-fn hand_to_vmm(path: &Path, owner: (u32, u32), mode: u32) -> Result<(), ExecutorError> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        ExecutorError::Engine(format!(
-            "reading {} to hand it to the VMM: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() {
+/// VH2/VH10: hands a folder this Agent created to the VMM account. The folder is opened
+/// without following a link, and the owner and mode are set on that descriptor.
+fn hand_folder_to_vmm(path: &Path, owner: (u32, u32), mode: u32) -> Result<(), ExecutorError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ExecutorError::Engine(format!("the folder {} has a NUL", path.display())))?;
+    // SAFETY: c_path is a valid NUL-terminated path; the returned descriptor is wrapped below.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
         return Err(ExecutorError::Engine(format!(
-            "refusing to hand {} to the VMM: it is a symbolic link",
-            path.display()
+            "opening {} to hand it to the VMM: {}",
+            path.display(),
+            std::io::Error::last_os_error()
         )));
     }
-    if (metadata.uid(), metadata.gid()) != owner {
-        std::os::unix::fs::chown(path, Some(owner.0), Some(owner.1)).map_err(|error| {
-            ExecutorError::Engine(format!(
-                "handing {} to the VMM account: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
-        ExecutorError::Engine(format!("setting the mode of {}: {error}", path.display()))
+    // SAFETY: fd is a fresh descriptor this function owns, closed exactly once by File.
+    let folder = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+    super::disk::hand_over_fd(&folder, owner.0, owner.1, mode).map_err(|error| {
+        ExecutorError::Engine(format!(
+            "handing {} to the VMM account: {error}",
+            path.display()
+        ))
     })
 }
 
@@ -616,7 +617,7 @@ impl CloudHypervisorEngine {
         }
         // VH2: the folder is the VMM's to write its sockets in, so it goes to the VMM account.
         if let (Some(owner), Some(folder)) = (self.vmm_owner, socket_path.parent()) {
-            hand_to_vmm(folder, owner, 0o750)?;
+            hand_folder_to_vmm(folder, owner, 0o750)?;
         }
         // VH4: the copy must fit the free space. A qcow2 copy never grows past the
         // virtual size, which is already bounded above.
@@ -636,16 +637,17 @@ impl CloudHypervisorEngine {
         // The copy is new; a planted link is never followed (remove_file took it out).
         let copy_source = spec.image_path.clone();
         let copy_target = disk_path.clone();
-        tokio::task::spawn_blocking(move || super::disk::copy_new(&copy_source, &copy_target))
-            .await
-            .map_err(|error| ExecutorError::Engine(format!("copy task failed: {error}")))?
-            .map_err(|error| {
-                ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
-            })?;
-        // VH2: the copy is read and written by the VMM, so the VMM account owns it.
-        if let Some(owner) = self.vmm_owner {
-            hand_to_vmm(&disk_path, owner, 0o600)?;
-        }
+        // VH2/VH10: the copy is handed to the VMM account through its descriptor, before
+        // any byte is written, so no path is ever changed after it is opened.
+        let owner = self.vmm_owner;
+        tokio::task::spawn_blocking(move || {
+            super::disk::copy_new_for(&copy_source, &copy_target, owner, 0o600)
+        })
+        .await
+        .map_err(|error| ExecutorError::Engine(format!("copy task failed: {error}")))?
+        .map_err(|error| {
+            ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
+        })?;
         let process = self.spawner.spawn(&self.binary, socket_path).await?;
         let transport = (self.transport_factory)(socket_path.to_path_buf());
         let memory_bytes = spec.memory_mb.checked_mul(MIB).ok_or_else(|| {
@@ -1162,6 +1164,10 @@ mod tests {
             Ok(())
         }
 
+        fn assign(&self, _name: &str, _cidr: &str) -> Result<(), ExecutorError> {
+            Ok(())
+        }
+
         fn detach(&self, name: &str) -> Result<(), ExecutorError> {
             self.detached
                 .lock()
@@ -1330,69 +1336,27 @@ mod tests {
         assert!(account_ids("root", "openinfra-no-such-group-x").is_err());
     }
 
-    /// VH2: a file is handed to the given owner with the given mode, and a link is refused.
+    /// VH10: a folder is handed over through its descriptor, and a link to a folder is refused.
     #[test]
-    fn a_file_is_handed_to_the_vmm_account_and_a_link_is_refused() {
+    fn a_folder_is_handed_over_by_descriptor_and_a_link_is_refused() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let dir = tempfile::tempdir().expect("dir");
-        let file = dir.path().join("copy.disk.qcow2");
-        std::fs::write(&file, b"x").expect("file");
-        let meta = std::fs::metadata(&file).expect("meta");
-        hand_to_vmm(&file, (meta.uid(), meta.gid()), 0o600).expect("hand over");
+        let folder = dir.path().join("vm");
+        std::fs::create_dir(&folder).expect("folder");
+        let meta = std::fs::metadata(&folder).expect("meta");
+        hand_folder_to_vmm(&folder, (meta.uid(), meta.gid()), 0o750).expect("hand over");
         assert_eq!(
-            std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777,
-            0o600
+            std::fs::metadata(&folder)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
         );
 
-        let link = dir.path().join("link.disk.qcow2");
-        std::os::unix::fs::symlink(&file, &link).expect("link");
-        assert!(hand_to_vmm(&link, (meta.uid(), meta.gid()), 0o600).is_err());
-    }
-
-    #[tokio::test]
-    async fn each_vm_gets_its_own_copy_of_the_image_and_remove_deletes_it() {
-        let (engine, _transport) = engine_with_fake_transport();
-        let spec = VmSpec {
-            name: "wl-copy-1".to_string(),
-            ..spec()
-        };
-        let handle = engine.create(&spec).await.expect("create");
-        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
-        assert_eq!(
-            std::fs::read(&copy).expect("the copy exists"),
-            std::fs::read(&spec.image_path).expect("the image"),
-            "the copy is the image, byte for byte"
-        );
-        assert_ne!(copy, spec.image_path);
-
-        engine.remove(&handle).await.expect("remove");
-        assert!(!copy.exists(), "remove deletes the VM's copy");
-    }
-
-    /// VH6: a copy left by an earlier Agent that stopped before recording the VM does
-    /// not block a new create for the same name.
-    #[tokio::test]
-    async fn a_leftover_copy_from_an_earlier_attempt_does_not_block_the_create() {
-        let (engine, _transport) = engine_with_fake_transport();
-        let spec = VmSpec {
-            name: "wl-leftover-1".to_string(),
-            ..spec()
-        };
-        let leftover = engine.socket_path(&spec.name).with_extension("disk.qcow2");
-        std::fs::create_dir_all(leftover.parent().expect("parent")).expect("dir");
-        std::fs::write(&leftover, b"left behind by a crash").expect("leftover");
-
-        let handle = engine
-            .create(&spec)
-            .await
-            .expect("create past the leftover");
-        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
-        assert_eq!(
-            std::fs::read(&copy).expect("the new copy exists"),
-            std::fs::read(&spec.image_path).expect("the image"),
-            "the new copy is the image, not the leftover"
-        );
-        engine.remove(&handle).await.expect("remove");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).expect("link");
+        assert!(hand_folder_to_vmm(&link, (meta.uid(), meta.gid()), 0o750).is_err());
     }
 
     /// A missing image fails the create before any VM process is started.

@@ -8,7 +8,6 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 const SECTOR: usize = 2048;
@@ -74,12 +73,27 @@ pub const EMPTY_USER_DATA: &str = "#cloud-config\n";
 
 /// Writes the seed to `path`, which must not exist yet. The file is read-only (0400).
 pub fn write_seed(path: &Path, files: &[(&str, &[u8])]) -> io::Result<()> {
+    write_seed_for(path, files, None)
+}
+
+/// As `write_seed`, and when `owner` is given the file goes to that account through its
+/// descriptor before anything is written (VH10).
+pub fn write_seed_for(
+    path: &Path,
+    files: &[(&str, &[u8])],
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let image = build_image(files)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o400)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    if let Some((uid, gid)) = owner {
+        super::disk::hand_over_fd(&file, uid, gid, 0o400)?;
+    }
     file.write_all(&image)?;
     file.sync_all()
 }

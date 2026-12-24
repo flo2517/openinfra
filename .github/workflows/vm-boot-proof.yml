@@ -89,6 +89,13 @@ jobs:
           sudo grep -q 'instance-id: wl-mount-check' /mnt/seedcheck/meta-data
           sudo grep -q 'gateway4: 10.0.0.1' /mnt/seedcheck/network-config
           sudo umount /mnt/seedcheck
+      - name: Print the Landlock options of this cloud-hypervisor
+        run: |
+          cd "$RUNNER_TEMP/vm"
+          ./cloud-hypervisor --help | grep -i -A3 landlock || echo "no landlock option in this build"
+          uname -r
+          grep -E 'CONFIG_SECURITY_LANDLOCK|landlock' /boot/config-"$(uname -r)" 2>/dev/null || true
+          cat /sys/kernel/security/lsm 2>/dev/null || true
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
           cd "$RUNNER_TEMP/vm"

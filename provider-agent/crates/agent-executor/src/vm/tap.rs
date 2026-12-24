@@ -98,6 +98,10 @@ pub trait TapBackend: Send + Sync {
     /// `tc ... replace` already has for the rate-limit side.
     fn attach(&self, name: &str) -> Result<(), ExecutorError>;
 
+    /// Gives the tap `name` its address (`cidr`, e.g. `10.200.0.1/30`). Must tolerate the
+    /// address already being there, as a retried create can reach it a second time.
+    fn assign(&self, name: &str, cidr: &str) -> Result<(), ExecutorError>;
+
     /// Removes `name` (`ip tuntap del ... mode tap`). Must tolerate the
     /// device already being gone -- mirrors `CloudHypervisorEngine::remove`'s
     /// own "a 404 vm.delete means already-removed" idempotency for the
@@ -151,6 +155,20 @@ impl TapBackend for SystemTapBackend {
                 up.status,
                 String::from_utf8_lossy(&up.stderr)
             )));
+        }
+        Ok(())
+    }
+
+    fn assign(&self, name: &str, cidr: &str) -> Result<(), ExecutorError> {
+        let add = self.run(&["addr", "add", cidr, "dev", name])?;
+        if !add.status.success() {
+            let stderr = String::from_utf8_lossy(&add.stderr);
+            if !stderr.contains("File exists") {
+                return Err(ExecutorError::Engine(format!(
+                    "ip addr add {cidr} dev {name} failed (status {}): {stderr}",
+                    add.status
+                )));
+            }
         }
         Ok(())
     }
