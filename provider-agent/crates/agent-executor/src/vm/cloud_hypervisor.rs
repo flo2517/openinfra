@@ -1176,7 +1176,7 @@ fn guard_file(socket_path: &Path) -> PathBuf {
 }
 
 /// VH13: the file that names the workload a VM key belongs to, in the sockets root.
-fn name_file(root: &Path, key: &str) -> PathBuf {
+pub(crate) fn name_file(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{key}.name"))
 }
 

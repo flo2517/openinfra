@@ -576,8 +576,12 @@ impl VmExecutor {
             // VH14: with cloud-hypervisor the VM boots as its VMM starts, so a start that failed to
             // answer may still have a running VM. Remove it now if we can; the handle stays on the
             // record, so a later stop or retire removes it if we cannot.
-            if let Err(cleanup) = self.engine.remove(&handle).await {
-                warn!(%handle, %cleanup, "could not remove a VM whose start failed; the record keeps its handle");
+            match self.engine.remove(&handle).await {
+                // VH20: a removed VM leaves no handle, so a retried deploy creates a new one.
+                Ok(()) | Err(ExecutorError::NotFound(_)) => record.vm_handle = None,
+                Err(cleanup) => {
+                    warn!(%handle, %cleanup, "could not remove a VM whose start failed; the record keeps its handle");
+                }
             }
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
@@ -619,10 +623,13 @@ impl VmExecutor {
         }
         // VH12: a VM record without a handle may still have a VMM (an Agent killed between spawn and
         // record), so the VM is removed by its key, which the workload id gives without the record.
-        let handle = record
-            .vm_handle
-            .clone()
-            .unwrap_or_else(|| handle_for_workload(workload_id));
+        let Some(handle) = record.vm_handle.clone() else {
+            // VH19: without a recorded handle, only a VM whose key names this workload is removed.
+            self.remove_unrecorded(workload_id).await?;
+            record.phase = WorkloadPhase::Stopped;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        };
         let failed = record.phase == WorkloadPhase::Failed;
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
@@ -641,6 +648,25 @@ impl VmExecutor {
         self.state.store_workload(&record)?;
         info!(%workload_id, %handle, "Cloud Hypervisor confirmed VM stopped");
         Ok(())
+    }
+
+    /// VH19: removes a VM of a workload whose record has no handle, but only when the name recorded for
+    /// its key is this workload's own name. Another name, or none, means nothing here is this
+    /// workload's, and nothing is removed. Called under the operation lock.
+    async fn remove_unrecorded(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        let key = handle_for_workload(workload_id);
+        let name = format!("openinfra-{workload_id}");
+        let held_by = std::fs::read_to_string(cloud_hypervisor::name_file(
+            &self.settings.vm_sockets_dir,
+            &key,
+        ));
+        if !matches!(held_by, Ok(ref held) if *held == name) {
+            return Ok(());
+        }
+        match self.engine.remove(&key).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The VM form of `Executor::retire`.
@@ -669,16 +695,18 @@ impl VmExecutor {
         self.state.retire_workload(workload_id)?;
         // VH12/VH14: a record without a handle is removed by its key, and a shutdown that fails
         // does not stop the remove.
-        let handle = record
-            .vm_handle
-            .clone()
-            .unwrap_or_else(|| handle_for_workload(workload_id));
-        if let Err(error) = self.shut_down(&handle).await {
-            warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
-        }
-        match self.engine.remove(&handle).await {
-            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-            Err(error) => return Err(error),
+        match record.vm_handle.clone() {
+            Some(handle) => {
+                if let Err(error) = self.shut_down(&handle).await {
+                    warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
+                }
+                match self.engine.remove(&handle).await {
+                    Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // VH19: without a recorded handle, only a VM whose key names this workload is removed.
+            None => self.remove_unrecorded(workload_id).await?,
         }
         record.vm_handle = None;
         record.phase = WorkloadPhase::Stopped;
@@ -1499,6 +1527,57 @@ mod tests {
             .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
             .await
             .expect("free slot");
+    }
+
+    // VH19: two workload ids whose VM keys collide (32 bits of a hash, found by a short search).
+    fn colliding_workload_ids() -> (String, String) {
+        let mut seen = HashMap::new();
+        for i in 0..2_000_000u32 {
+            let id = format!("collide-{i}");
+            if let Some(earlier) = seen.insert(handle_for_workload(&id), id.clone()) {
+                return (earlier, id);
+            }
+        }
+        panic!("no colliding workload ids in the first two million");
+    }
+
+    #[tokio::test]
+    async fn a_record_without_a_handle_removes_only_the_vm_its_name_holds() {
+        let (id_a, id_b) = colliding_workload_ids();
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, _digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let key = handle_for_workload(&id_a);
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        // The name recorded for the key is A's.
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &key),
+            format!("openinfra-{id_a}"),
+        )
+        .expect("name record");
+
+        // B has no handle of its own: its removal leaves A's VM alone.
+        vm_executor
+            .remove_unrecorded(&id_b)
+            .await
+            .expect("B's removal");
+        assert!(engine.removed.lock().expect("removed").is_empty());
+
+        // A's own removal goes through.
+        vm_executor
+            .remove_unrecorded(&id_a)
+            .await
+            .expect("A's removal");
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
     }
 
     #[tokio::test]
