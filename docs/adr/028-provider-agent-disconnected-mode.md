@@ -356,6 +356,12 @@ What the signed log says.
 - In doubt, nothing is signed. When the chain is read only long after the stop, and its blocks were slow in between, a stop that was on time can also stay without an entry.
 - This binds an honest Agent. A provider that lies about its own stop is not caught by it: what a pass means stays as Amendment 7 says.
 
+Who pays for the longer time.
+- **The tenant, at the same prices, and never more than its escrow holds.** The Agent measures the workload until it stops, and its statements carry that use as before. The chain bounds what it bills by the lease's limits over the chain seconds since funding, up to the end block, not by the planned length of the term. So the time that slow blocks add before the end block is billed like the rest, and use after the end block is not.
+- **An escrow sized for the planned time runs out before the end block.** `max_charge` is fixed when the escrow is funded, and the chain has no call that adds to it. With blocks of 4 seconds, the use a term can bill is a third more than planned. The rule for an exhausted escrow then applies as it stands: a notice, the provider's wait (`chain.exhausted_stop_secs`), and the stop. Nobody pays for that wait, as today.
+- **The provider bears the longer time where nothing pays it today:** a lease with no escrow, or a wait set to `0`. Point 4 limits it to one more planned term.
+- This amendment changes no price, no limit and no rule on the chain.
+
 Limits.
 - A chain that stands still, or cannot be read, for long enough near the end of a lease still ends the workload before its end block. This is §3's choice: with no chain, the clock decides.
 - The Control Plane's overlay network ends at its own estimate, made at deployment. It is not changed here.
