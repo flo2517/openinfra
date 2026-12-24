@@ -608,8 +608,42 @@ func TestSubmitGroupResumesAPlacedGroupWithoutSigningAgain(t *testing.T) {
 		t.Fatalf("a placed group must not be signed again: %d submissions", submitted)
 	}
 	mu.Lock()
-	defer mu.Unlock()
 	if hits != 4 {
+		mu.Unlock()
 		t.Fatalf("both runs deliver both replicas: want 4 envelopes, got %d", hits)
+	}
+	mu.Unlock()
+
+	// Scheduling switched off: a placed group still resumes, nothing is signed.
+	chain.mu.Lock()
+	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{0}
+	chain.mu.Unlock()
+	if _, err := SubmitGroup(ctx, client, opts); err != nil {
+		t.Fatalf("a placed group resumes with scheduling off: %v", err)
+	}
+	chain.mu.Lock()
+	submitted = len(chain.submitted)
+	chain.mu.Unlock()
+	if submitted != 1 {
+		t.Fatalf("no signature with scheduling off either: %d submissions", submitted)
+	}
+
+	// One replica's lease has completed: it is refused, not reported delivered.
+	chain.mu.Lock()
+	ended := append([]byte{}, chain.storage[blockchainbridge.LeaseStorageKey(leaseIDs[1])]...)
+	ended[104] = 2
+	chain.storage[blockchainbridge.LeaseStorageKey(leaseIDs[1])] = ended
+	chain.mu.Unlock()
+	mu.Lock()
+	before := hits
+	mu.Unlock()
+	_, err = SubmitGroup(ctx, client, opts)
+	if !errors.Is(err, ErrLeaseEnded) {
+		t.Fatalf("an ended lease must be refused, not delivered: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != before+1 {
+		t.Fatalf("only the live replica is delivered: %d new envelopes", hits-before)
 	}
 }
