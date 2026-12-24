@@ -118,6 +118,10 @@ func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvide
 	return connection, client, nil
 }
 
+// ErrAgentGaveUp reports that the Agent gave the image pull of this deployment up for good on this provider. The
+// deployment is not tried again here.
+var ErrAgentGaveUp = errors.New("the Agent gave the image pull up for this provider")
+
 func (c *Client) DeployAndConfirm(ctx context.Context, provider RegisteredProvider, request *agentv1.DeployRequest) (string, error) {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
@@ -131,6 +135,10 @@ func (c *Client) DeployAndConfirm(ctx context.Context, provider RegisteredProvid
 		return "", fmt.Errorf("deploy workload on Agent: %w", err)
 	}
 	if !response.Success {
+		// CP28 (c): an Agent that gave the image pull up for good says so; the Control Plane ends the attempt there.
+		if response.GaveUp {
+			return "", fmt.Errorf("%w: %s", ErrAgentGaveUp, response.Error)
+		}
 		return "", fmt.Errorf("Agent rejected deployment: %s", response.Error)
 	}
 	if response.ContainerId == "" {
