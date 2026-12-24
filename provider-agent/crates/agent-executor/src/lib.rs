@@ -199,6 +199,16 @@ pub struct ContainerUsage {
     pub memory_bytes: Option<u64>,
 }
 
+/// #880: a container's writable layer as Docker's inspect reports it at the moment of
+/// the sample. `started_at` tells a restarted container apart from the one before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritableLayer {
+    /// Bytes the writable layer holds now (Docker's `SizeRw`).
+    pub bytes: u64,
+    /// When the container last started, as Docker reports it.
+    pub started_at: String,
+}
+
 #[async_trait]
 pub trait ContainerEngine: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
@@ -243,6 +253,15 @@ pub trait ContainerEngine: Send + Sync {
         &self,
         _container_id: &str,
     ) -> Result<Option<ContainerUsage>, ExecutorError> {
+        Ok(None)
+    }
+    /// #880: the container's writable layer now. `None` means the engine cannot
+    /// measure it (the default, so test fakes need no change): no storage is
+    /// billed for that interval.
+    async fn writable_layer(
+        &self,
+        _container_id: &str,
+    ) -> Result<Option<WritableLayer>, ExecutorError> {
         Ok(None)
     }
     /// ADR-025 §3: applies this workload's reserved egress rate as a host-
@@ -1689,6 +1708,31 @@ impl ContainerEngine for BollardEngine {
         Ok(())
     }
 
+    async fn writable_layer(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<WritableLayer>, ExecutorError> {
+        // `size` makes Docker count the writable layer: one inspect, not a stats call.
+        let response = self
+            .docker
+            .inspect_container(
+                container_id,
+                Some(bollard::container::InspectContainerOptions { size: true }),
+            )
+            .await
+            .map_err(container_error)?;
+        let (Some(size_rw), Some(started_at)) = (
+            response.size_rw,
+            response.state.and_then(|state| state.started_at),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(WritableLayer {
+            bytes: u64::try_from(size_rw).unwrap_or(0),
+            started_at,
+        }))
+    }
+
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         let response = self
             .docker
@@ -2033,6 +2077,8 @@ pub struct DockerExecutor {
     usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
     /// #146: per-workload egress accumulators from the veth byte counter.
     network_meters: std::sync::Mutex<HashMap<String, usage_meter::NetworkMeter>>,
+    /// #880: per-workload writable-layer accumulators, same lifetime as the others.
+    storage_meters: std::sync::Mutex<HashMap<String, usage_meter::StorageMeter>>,
     /// One sample at a time per workload. A reading takes Docker a second or
     /// two: two of them applied out of order would count the same time twice.
     sampling: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -2119,6 +2165,7 @@ impl DockerExecutor {
             sampling: Default::default(),
             unmeasured_samples: Default::default(),
             network_meters: Default::default(),
+            storage_meters: Default::default(),
         };
         executor.recover().await?;
         Ok(executor)
@@ -2145,6 +2192,7 @@ impl DockerExecutor {
             sampling: Default::default(),
             unmeasured_samples: Default::default(),
             network_meters: Default::default(),
+            storage_meters: Default::default(),
         })
     }
 
@@ -4010,6 +4058,10 @@ impl Executor for DockerExecutor {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(workload_id);
+            self.storage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
         }
         let sampled_container = record.container_id.as_deref().filter(|_| !failed);
         let sampled = match sampled_container {
@@ -4050,6 +4102,18 @@ impl Executor for DockerExecutor {
             },
             None => None,
         };
+        // #880: the writable layer, measured as the rest is. A failed reading bills no
+        // storage for this interval; the next good reading covers it.
+        let layer = match sampled_container {
+            Some(container_id) => match self.engine.writable_layer(container_id).await {
+                Ok(layer) => layer,
+                Err(error) => {
+                    warn!(workload_id, error = %error, "storage sample failed; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
         // The statement carries the lease's running totals (ADR-029
         // Amendment 1). The meters only restart from zero with the Agent; the
         // totals do not.
@@ -4060,6 +4124,10 @@ impl Executor for DockerExecutor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut network_meters = self
                 .network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut storage_meters = self
+                .storage_meters
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let observed = sampled.map(|counters| {
@@ -4073,6 +4141,9 @@ impl Executor for DockerExecutor {
             let egress = egress_bytes.map(|bytes| {
                 usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
             });
+            let storage = layer.as_ref().map(|reading| {
+                usage_meter::observe_storage(storage_meters.get(workload_id).cloned(), now, reading)
+            });
             let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
             // The meters move only once the usage is in the totals.
             let totals = self.state.add_metering_usage(
@@ -4082,6 +4153,7 @@ impl Executor for DockerExecutor {
                     cpu_core_seconds: usage.cpu_core_seconds,
                     ram_mb_seconds: usage.ram_mb_seconds,
                     network_egress_mb: egress.map_or(0, |(_, mb)| mb),
+                    storage_gb_seconds: storage.as_ref().map_or(0, |(_, gb)| *gb),
                     ..UsageTotals::default()
                 },
             )?;
@@ -4090,6 +4162,9 @@ impl Executor for DockerExecutor {
             }
             if let Some((meter, _)) = egress {
                 network_meters.insert(workload_id.to_string(), meter);
+            }
+            if let Some((meter, _)) = storage {
+                storage_meters.insert(workload_id.to_string(), meter);
             }
             totals
         };
@@ -4321,6 +4396,8 @@ mod tests {
         bandwidth_readings: StdMutex<HashMap<String, Result<WorkloadBandwidth, String>>>,
         // #146: the next CPU and memory reading of every container.
         usage_reading: StdMutex<Option<ContainerUsage>>,
+        // #880: the writable layer the fake reports, when set.
+        writable_layer: StdMutex<Option<WritableLayer>>,
         fail_usage_reading: std::sync::atomic::AtomicBool,
         // How long the answer to each reading in turn takes.
         usage_reading_delays: StdMutex<std::collections::VecDeque<std::time::Duration>>,
@@ -4612,6 +4689,17 @@ mod tests {
                 .pop_front();
             tokio::time::sleep(delay.unwrap_or_default()).await;
             Ok(reading)
+        }
+
+        async fn writable_layer(
+            &self,
+            _container_id: &str,
+        ) -> Result<Option<WritableLayer>, ExecutorError> {
+            Ok(self
+                .writable_layer
+                .lock()
+                .expect("writable layer lock")
+                .clone())
         }
 
         async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
@@ -7693,6 +7781,60 @@ mod tests {
             used(second.usage_summary(&workload_id, now + 180, 3600).await),
             (35, 120)
         );
+    }
+
+    /// #880: what a container writes is measured and reaches the bill. 2 GiB held for
+    /// 10 s is 20 storage GB-seconds in the sample; a restarted container bills no
+    /// storage for the gap it spans.
+    #[tokio::test]
+    async fn a_written_layer_reaches_the_bill_as_storage_gb_seconds() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+            cpu_total_ns: 0,
+            memory_bytes: Some(0),
+        });
+        let set_layer = |bytes: u64, started_at: &str| {
+            *engine.writable_layer.lock().expect("writable layer lock") = Some(WritableLayer {
+                bytes,
+                started_at: started_at.to_string(),
+            });
+        };
+        let now = 1_700_000_000;
+        let exec = executor(engine.clone(), directory.path(), 2);
+        exec.deploy(workload).await.expect("deploy");
+
+        set_layer(0, "start-1");
+        let sample = exec
+            .usage_summary(&workload_id, now, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.storage_gb_seconds, 0);
+
+        set_layer(2 * GIB, "start-1");
+        let sample = exec
+            .usage_summary(&workload_id, now + 10, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.storage_gb_seconds, 20);
+
+        // The sample carries the lease's running total: the restart interval adds nothing.
+        set_layer(5 * GIB, "start-2");
+        let sample = exec
+            .usage_summary(&workload_id, now + 20, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.storage_gb_seconds, 20);
+
+        set_layer(5 * GIB, "start-2");
+        let sample = exec
+            .usage_summary(&workload_id, now + 30, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.storage_gb_seconds, 70);
     }
 
     /// Two callers sample one workload at once and the older reading comes back
