@@ -26,7 +26,7 @@ use bollard::container::{
     RemoveContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::{DeviceRequest, HostConfig};
+use bollard::models::{ContainerStateStatusEnum, DeviceRequest, HostConfig};
 use bollard::network::{CreateNetworkOptions, ListNetworksOptions};
 use bollard::Docker;
 use futures_util::StreamExt;
@@ -1921,19 +1921,39 @@ impl ContainerEngine for BollardEngine {
         container_id: &str,
         mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
-        // PZ12: the start counts as in flight from the gate check until Docker has
-        // answered, so a pass cannot take the volume in between.
-        let _starting = self
+        // The start counts as in flight on its volumes from here until Docker has
+        // said whether the container runs. The gate answers before any Docker call.
+        let starting = self
             .gate
             .begin_start(container_id, mounts.names())
             .map_err(|e| ExecutorError::Engine(e.to_string()))?;
         // ADR-079: whoever asks, a container starts only on a network the
-        // policy covers at that moment.
+        // policy covers at that moment. Nothing has started yet, so a caller that
+        // gives up here releases nothing a container could still use.
         self.verify_network_of(container_id).await?;
-        self.docker
-            .start_container::<String>(container_id, None)
-            .await
-            .map_err(|error| ExecutorError::Engine(error.to_string()))
+        // The start call runs in its own task, which owns the guard. The caller
+        // gets Docker's answer to the start call at once, so it can release what it
+        // holds (an operation lock, for one). A start that errored settles in the
+        // background, and the volumes stay held until Docker says whether the
+        // container runs. A caller that gives up does not release them either.
+        let docker = self.docker.clone();
+        let id = container_id.to_owned();
+        let (answer, received) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _starting = starting;
+            match docker.start_container::<String>(&id, None).await {
+                Ok(()) => {
+                    let _ = answer.send(Ok(()));
+                }
+                Err(error) => {
+                    let _ = answer.send(Err(ExecutorError::Engine(error.to_string())));
+                    settle_state(&docker, &id).await;
+                }
+            }
+        });
+        received.await.map_err(|_| {
+            ExecutorError::Engine("the start task ended without an answer".to_string())
+        })?
     }
 
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -2352,7 +2372,53 @@ fn parse_docker_timestamp(value: &str) -> Result<SystemTime, ExecutorError> {
         })
 }
 
-/// Tells "this container does not exist" apart from other engine failures.
+/// The pause between two state reads while a start settles.
+const START_SETTLE_STEP: Duration = Duration::from_secs(1);
+
+/// Whether Docker's state says whether the container runs. It runs, or nothing is
+/// running it: created, exited or dead.
+fn state_settles(running: Option<bool>, status: Option<&ContainerStateStatusEnum>) -> bool {
+    running == Some(true)
+        || matches!(
+            status,
+            Some(
+                ContainerStateStatusEnum::CREATED
+                    | ContainerStateStatusEnum::EXITED
+                    | ContainerStateStatusEnum::DEAD
+            )
+        )
+}
+
+/// Reads the container's state until it settles. A container that no longer exists
+/// is settled. There is no deadline: a container that may still run must not have
+/// its volumes read, so the volumes stay held until Docker answers.
+async fn settle_state(docker: &Docker, container_id: &str) {
+    let mut reads: u64 = 0;
+    loop {
+        match docker.inspect_container(container_id, None).await {
+            Ok(response) => {
+                let state = response.state.unwrap_or_default();
+                if state_settles(state.running, state.status.as_ref()) {
+                    return;
+                }
+            }
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return,
+            Err(_) => {}
+        }
+        reads += 1;
+        if reads.is_multiple_of(60) {
+            warn!(
+                container = %container_id,
+                reads,
+                "the start has not settled; its volumes stay held until Docker answers"
+            );
+        }
+        tokio::time::sleep(START_SETTLE_STEP).await;
+    }
+}
+
 fn container_error(error: bollard::errors::Error) -> ExecutorError {
     match error {
         bollard::errors::Error::DockerResponseServerError {
@@ -11775,6 +11841,173 @@ mod tests {
         engine.docker =
             Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
         engine
+    }
+
+    /// A Docker that refuses a start when `start_fails`, and reports the container's
+    /// state. The first inspect is the network check, which finds the container on no
+    /// network; each later inspect answers the next of `states`, and the last one
+    /// repeats.
+    async fn docker_start_server(
+        start_fails: bool,
+        start_delay: Duration,
+        states: Vec<&'static str>,
+    ) -> BollardEngine {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        assert!(!states.is_empty());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        tokio::spawn(async move {
+            let mut inspects = 0usize;
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).await.expect("read");
+                    assert!(read > 0, "request cut short");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let answer = if line.starts_with("POST") && line.contains("/start") {
+                    tokio::time::sleep(start_delay).await;
+                    if start_fails {
+                        let body = "{\"message\":\"boom\"}";
+                        format!("HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                            .to_string()
+                    }
+                } else if line.starts_with("GET") && line.contains("/json") {
+                    inspects += 1;
+                    let status = if inspects == 1 {
+                        "created"
+                    } else {
+                        states[(inspects - 2).min(states.len() - 1)]
+                    };
+                    let body = serde_json::json!({
+                        "Id": "c1",
+                        "State": { "Status": status, "Running": status == "running" },
+                        "HostConfig": { "NetworkMode": "none" }
+                    })
+                    .to_string();
+                    format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}"
+                        .to_string()
+                };
+                stream.write_all(answer.as_bytes()).await.expect("write");
+            }
+        });
+        let mut engine = BollardEngine::connect().expect("engine");
+        engine.docker =
+            Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
+        engine
+    }
+
+    /// Waits until the volume can be held again, which is when the start that held it
+    /// has settled. Fails when that does not happen in time.
+    async fn wait_until_released(engine: &BollardEngine, volume: &str) {
+        for _ in 0..50 {
+            if engine.gate.hold_volume(volume).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("the volume was not released after Docker said the container stopped");
+    }
+
+    /// A refused start returns at once, so the caller's locks are free, and its volumes
+    /// stay held while Docker still reports the container restarting.
+    #[tokio::test]
+    async fn a_refused_start_returns_at_once_and_holds_its_volumes_until_docker_settles() {
+        let engine = docker_start_server(
+            true,
+            Duration::ZERO,
+            vec!["restarting", "restarting", "exited"],
+        )
+        .await;
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        let began = std::time::Instant::now();
+        let started = engine.start("c1", mounts).await;
+        assert!(started.is_err(), "Docker refused the start");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "the refusal returns before Docker settles"
+        );
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "the volume stays held while Docker reports the container restarting"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "still held at 1.5 s, while the container is restarting"
+        );
+        wait_until_released(&engine, "data").await;
+    }
+
+    /// A caller that gives up while Docker has not answered the start does not release
+    /// the volumes: the start task holds them until Docker settles.
+    #[tokio::test]
+    async fn a_caller_that_gives_up_during_the_start_leaves_the_volumes_held_until_docker_answers()
+    {
+        let engine = docker_start_server(
+            true,
+            Duration::from_secs(2),
+            vec!["restarting", "restarting", "restarting", "exited"],
+        )
+        .await;
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(300), engine.start("c1", mounts)).await;
+        assert!(
+            gave_up.is_err(),
+            "the caller gave up before Docker answered the start"
+        );
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "the volume stays held while the start call is still open"
+        );
+        wait_until_released(&engine, "data").await;
+    }
+
+    /// A restart holds the executor's operation lock while it awaits the start. A start
+    /// that never settles (Docker keeps the container restarting) must not keep that lock:
+    /// a stop still finishes in time.
+    #[tokio::test]
+    async fn a_start_that_never_settles_does_not_block_a_stop() {
+        let engine = docker_start_server(true, Duration::ZERO, vec!["restarting"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let executor = DockerExecutor::with_engine(
+            Arc::new(engine),
+            open_local_state(dir.path()),
+            ExecutorSettings::default(),
+        )
+        .expect("executor");
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        let restart = async {
+            let _operation = executor.operation_lock.lock().await;
+            executor.engine.start("c1", mounts).await
+        };
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::timeout(Duration::from_secs(2), Executor::stop(&executor, "w1")).await
+        };
+        // Bounded, so that a lock held through the settle fails the stop instead of hanging.
+        let restart = tokio::time::timeout(Duration::from_secs(3), restart);
+        let (restarted, stopped) = tokio::join!(restart, stop);
+        assert!(
+            matches!(restarted, Ok(Err(_))),
+            "Docker's refusal of the start was answered at once"
+        );
+        assert!(
+            stopped.is_ok(),
+            "the stop finished in time, while the start has not settled"
+        );
     }
 
     #[tokio::test]

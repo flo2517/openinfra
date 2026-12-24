@@ -271,10 +271,10 @@ pub fn read_in_one_moment<T, E: Display>(
     if record.exists() {
         return Err(PauseError::RecordExists(record.path.clone()));
     }
-    // PZ11: the volume is held by name before the writers are listed, in every
+    // The volume is held by name before the writers are listed, in every
     // branch, so no container can start on it between the list and the read. It is
     // released when this function returns.
-    // PZ12: refused while a start on the volume has not answered Docker yet.
+    // Refused while a start on the volume has not answered Docker yet.
     gate.hold_volume(volume_name)
         .map_err(|e| PauseError::StartInFlight(e.0))?;
     let _volume_hold = VolumeHold {
@@ -406,7 +406,7 @@ fn pause_then_read<T, E: Display>(
             "the ceiling passed during a pause call".into(),
         ));
     }
-    // PZ11: the writers are listed again once the pauses are in, before the flush.
+    // The writers are listed again once the pauses are in, before the flush.
     recheck()?;
     flush.flush(volume).map_err(PauseError::Flush)?;
     if expired.load(Ordering::SeqCst) {
@@ -452,7 +452,7 @@ impl Drop for ResumeOnDrop<'_> {
     }
 }
 
-/// Holds the volume by name until dropped (PZ11). Taken before the writers are
+/// Holds the volume by name until dropped. Taken before the writers are
 /// listed, so a container that replaces a removed one cannot start on the volume
 /// while the pass reads it, on every path. The containers are held separately, by
 /// `Gate::hold`, once they are paused.
@@ -483,7 +483,7 @@ fn writers_of(mounts: &[Mount], workload_id: &str) -> Result<BTreeSet<String>, P
 }
 
 /// Lists the writers again and refuses the pass when one is not among the known
-/// ones: a container that started on the volume after the first list (PZ11).
+/// ones: a container that started on the volume after the first list.
 fn confirm_writers(
     rt: &dyn Runtime,
     volume: &Path,
@@ -718,7 +718,7 @@ mod tests {
 
     #[test]
     fn a_writer_that_starts_after_the_pauses_refuses_the_pass() {
-        // PZ11: a container that replaces a removed one can appear on the volume
+        // A container that replaces a removed one can appear on the volume
         // after the first list. The pass must notice it before the read.
         let (_d, record, volume) = setup();
         let gate = Gate::new();
@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn the_volume_is_held_while_its_writers_are_listed() {
-        // PZ11: the hold is taken before the first list, and again for the list after
+        // The hold is taken before the first list, and again for the list after
         // the pauses. A start on the volume is refused at both moments.
         let (_d, record, volume) = setup();
         let gate = Gate::new();
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn a_start_in_flight_refuses_the_pass_and_pauses_nothing() {
-        // PZ12: a start past its check, not yet answered by Docker, must stop the pass
+        // A start past its check, not yet answered by Docker, must stop the pass
         // before it pauses or reads anything.
         let (_d, record, volume) = setup();
         let gate = Gate::new();
