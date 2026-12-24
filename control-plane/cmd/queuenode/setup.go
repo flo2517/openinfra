@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/queuenode"
@@ -40,6 +41,20 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	if (s.NodeKeyFile == "") != (s.CertFile == "") {
 		return nil, nil, errors.New("--node-key-file and --certificate-file go together: pass both to sign confirmations, or neither")
 	}
+	signing := s.NodeKeyFile != ""
+	if signing {
+		// QG72: a signing node needs its own state directory. An empty one would clean to "." and
+		// start in the working directory, so the refusal is here, not left to the store.
+		if s.StateDir == "" {
+			return nil, nil, errors.New("--state-dir is required when the node signs (--node-key-file)")
+		}
+		if filepath.Clean(filepath.Dir(s.NodeKeyFile)) != filepath.Clean(s.StateDir) {
+			return nil, nil, errors.New("--node-key-file must sit in --state-dir (QG72)")
+		}
+		if within(filepath.Clean(s.StateDir), filepath.Clean(s.StoreDir)) || within(filepath.Clean(s.StoreDir), filepath.Clean(s.StateDir)) {
+			return nil, nil, errors.New("--state-dir and --store-dir must not contain one another: a copy of the store would bring its tips back (QG72)")
+		}
+	}
 	var signer *queuereplica.NodeSigner
 	var cert *queuereplica.Certificate
 	if s.NodeKeyFile != "" {
@@ -67,8 +82,12 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		fmt.Fprintln(s.Out, "queue node does not sign its confirmations: no --node-key-file and --certificate-file, so its replies never vote")
 	}
 	last := uint64(0)
+	stateDir := ""
+	if s.StateDir != "" {
+		stateDir = filepath.Clean(s.StateDir)
+	}
 	store, err := queuestore.Open(queuestore.Config{
-		Enabled: true, Dir: filepath.Clean(s.StoreDir), StateDir: filepath.Clean(s.StateDir), Now: time.Now,
+		Enabled: true, Dir: filepath.Clean(s.StoreDir), StateDir: stateDir, Now: time.Now,
 		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
 		Consumers: func(queueID []byte) [][32]byte {
 			a, ok := s.Admissions.Admitted(queueID)
@@ -96,7 +115,17 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		store.Close()
 		return nil, nil, err
 	}
+	if signing && !store.CaughtUp() && s.Out != nil {
+		// QG72: a signing node that is not caught up does not vote, and says so at start.
+		fmt.Fprintln(s.Out, "queue node is not caught up: it does not vote until its store is initialised (init-replica)")
+	}
 	return node, store, nil
+}
+
+// within reports whether path is dir or lies under it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // initReplica makes a new replica: it creates the node key in the state directory and marks the
