@@ -360,15 +360,30 @@ fn run_pump(
         let open = move |since: i64| container_log_frames(docker, id, since);
         let running = move || async move {
             match docker.inspect_container(id, None).await {
-                Ok(inspect) => inspect
-                    .state
-                    .and_then(|state| state.running)
-                    .unwrap_or(false),
-                Err(_) => false,
+                Ok(inspect) => match inspect.state.and_then(|state| state.running) {
+                    Some(true) => Liveness::Running,
+                    _ => Liveness::Stopped,
+                },
+                // Only "no such container" ends the pump; any other failure is a retry (SG59).
+                Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
+                    Liveness::Stopped
+                }
+                Err(error) => {
+                    tracing::warn!(container_id = id, %error, "tenant logs: cannot read the container's state; retrying");
+                    Liveness::Unknown
+                }
             }
         };
         pump_container(open, &container, &session, running, REOPEN_WAIT, stop).await;
     });
+}
+
+/// What the container's state says after a stream ends (SG59). Only `Stopped` ends the pump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    Running,
+    Stopped,
+    Unknown,
 }
 
 /// The waits before a reopen: the first, and the cap they double up to (SG59).
@@ -413,7 +428,7 @@ async fn pump_container<F, S, R, Fut>(
     F: FnMut(i64) -> S,
     S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
     R: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future<Output = Liveness>,
 {
     let mut stop = Some(stop);
     // Each stream's restart before the first attempt: where the session left the container (SG52).
@@ -434,6 +449,13 @@ async fn pump_container<F, S, R, Fut>(
                     .get_or_insert_with(|| session.restart_for(SLOTS[index], container))
                     .clone(),
             };
+            // A session restart's position seeds the last line too, so a cut before the next
+            // line does not count the lines at that same time from zero (SG67).
+            if let Restart::From(at) = &restarts[index] {
+                if !unknown[index] && !last[index].contains_key(container) {
+                    last[index].insert(container.to_string(), at.clone());
+                }
+            }
             if unknown[index] {
                 restarts[index] = Restart::Gap;
             }
@@ -491,20 +513,27 @@ async fn pump_container<F, S, R, Fut>(
                     .ok_or(agent_core::observation::ObservationError::Terminated)
             };
         let result = pump_lines(frames, push, &mut stop).await;
-        // A position that was never reached at the end of the logs is declared as a gap (SG52).
-        for (stream, filter) in SLOTS.iter().zip(filters.iter_mut()) {
-            if filter.finish() {
-                session.declare_gap(*stream);
+        // The session ended the pump (the lease went terminal): nothing more is offered (SG59).
+        if matches!(result, Ok(true)) {
+            return;
+        }
+        // A position never reached at a clean end of the logs is declared as a gap (SG52). After a
+        // failed attempt nothing is declared: the next attempt goes on from the same position (SG66).
+        if result.is_ok() {
+            for (stream, filter) in SLOTS.iter().zip(filters.iter_mut()) {
+                if filter.finish() {
+                    session.declare_gap(*stream);
+                }
             }
         }
         if stop.is_none() {
             // The stop came during the attempt: the lines read so far are in the session.
             return;
         }
-        match result {
+        match result.map(|_| ()) {
             Ok(()) => {
-                // The stream ended. It is reopened only while the container still runs (SG59).
-                if !running().await {
+                // The stream ended. It is reopened unless the container has stopped (SG59).
+                if running().await == Liveness::Stopped {
                     return;
                 }
                 tracing::warn!(
@@ -525,7 +554,12 @@ async fn pump_container<F, S, R, Fut>(
             _ = wait_for_stop(&mut stop) => true,
         };
         if stopped {
+            // The lines Docker still holds after the last one passed on are not read. Say so to the
+            // tenant as a gap on each stream, not only in the provider's log (SG59).
             tracing::warn!(container_id = container, "tenant logs: stopped while waiting to reopen; the lines after the last one read are not read");
+            for stream in SLOTS {
+                session.declare_gap(stream);
+            }
             return;
         }
         wait = (wait * 2).min(waits.max);
@@ -542,7 +576,7 @@ async fn pump_lines<S, F>(
     frames: S,
     push: F,
     stop: &mut Option<oneshot::Receiver<()>>,
-) -> Result<(), LogCaptureError>
+) -> Result<bool, LogCaptureError>
 where
     S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
     F: FnMut(
@@ -554,13 +588,14 @@ where
 {
     let pump = pump_container_logs_into(push, BYTE_CAP, frames, LINE_CAP, now_ms);
     tokio::pin!(pump);
+    // `Ok(true)` when the session itself ended the pump (the lease went terminal).
     tokio::select! {
-        result = &mut pump => result.map(|_| ()),
+        result = &mut pump => result.map(|summary| summary.stopped_by_termination),
         _ = wait_for_stop(stop) => match tokio::time::timeout(STOP_GRACE, &mut pump).await {
-            Ok(result) => result.map(|_| ()),
+            Ok(result) => result.map(|summary| summary.stopped_by_termination),
             Err(_) => {
                 tracing::warn!("tenant logs: the stop cut a log stream that was still running");
-                Ok(())
+                Ok(false)
             }
         },
     }
@@ -936,7 +971,15 @@ mod tests {
             tokio_stream::iter(frames)
         };
         let (_stop_tx, stop) = oneshot::channel();
-        pump_container(open, "c1", &session, || async { false }, TINY, stop).await;
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
         assert_eq!(attempts, 2, "the pump reopened once");
         assert_eq!(
             session.issued(Stream::Stdout),
@@ -965,7 +1008,13 @@ mod tests {
         let running = || {
             let call = calls.get();
             calls.set(call + 1);
-            async move { call == 0 }
+            async move {
+                if call == 0 {
+                    Liveness::Running
+                } else {
+                    Liveness::Stopped
+                }
+            }
         };
         let (_stop_tx, stop) = oneshot::channel();
         pump_container(open, "c1", &session, running, TINY, stop).await;
@@ -985,9 +1034,86 @@ mod tests {
             tokio_stream::iter(docker_lines(&lines, since))
         };
         let (_stop_tx, stop) = oneshot::channel();
-        pump_container(open, "c1", &session, || async { false }, TINY, stop).await;
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
         assert_eq!(attempts, 1, "no reopen once the container has stopped");
         assert_eq!(session.issued(Stream::Stdout), 3);
+    }
+
+    /// Failed reopens declare no loss (SG66): ten refused attempts, then the rest of the log, give
+    /// each line once and no gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_attempts_declare_no_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let lines: Vec<i64> = (1..=3).collect();
+        let mut attempts = 0;
+        let open = |since: i64| {
+            attempts += 1;
+            let frames: Vec<Result<LogFrame, LogCaptureError>> = match attempts {
+                1 => {
+                    let mut frames: Vec<_> =
+                        docker_lines(&lines, since).into_iter().take(2).collect();
+                    frames.push(Err(LogCaptureError::Source("cut".into())));
+                    frames
+                }
+                2..=10 => vec![Err(LogCaptureError::Source("docker down".into()))],
+                _ => docker_lines(&lines, since),
+            };
+            tokio_stream::iter(frames)
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
+        assert_eq!(attempts, 11, "ten failed attempts, then the rest");
+        assert_eq!(
+            session.issued(Stream::Stdout),
+            3,
+            "three lines, no gap declared for the failed attempts"
+        );
+    }
+
+    /// A state read that fails is a retry, not the end of the logs (SG59): the stream reopens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_state_reopens_instead_of_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let lines: Vec<i64> = (1..=3).collect();
+        let mut attempts = 0;
+        let open = |since: i64| {
+            attempts += 1;
+            tokio_stream::iter(docker_lines(&lines, since))
+        };
+        let calls = std::cell::Cell::new(0);
+        let running = || {
+            let call = calls.get();
+            calls.set(call + 1);
+            async move {
+                if call == 0 {
+                    Liveness::Unknown
+                } else {
+                    Liveness::Stopped
+                }
+            }
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(open, "c1", &session, running, TINY, stop).await;
+        assert_eq!(attempts, 2, "an unreadable state reopens once");
+        assert_eq!(session.issued(Stream::Stdout), 3, "no line written twice");
     }
 
     /// Any number of cuts in a row does not stop the pump while the container runs (SG59).
@@ -1008,7 +1134,15 @@ mod tests {
             tokio_stream::iter(frames)
         };
         let (_stop_tx, stop) = oneshot::channel();
-        pump_container(open, "c1", &session, || async { false }, TINY, stop).await;
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
         assert_eq!(
             session.issued(Stream::Stdout),
             30,
