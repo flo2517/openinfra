@@ -47,6 +47,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/openinfra/network/internal/tenantdbkeys"
+	"github.com/openinfra/network/internal/tenantsecrets"
 	"io"
 	"net/http"
 	"os"
@@ -136,6 +138,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "escrow" {
 		return runEscrow(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "database" {
+		return runDatabase(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "function" {
 		return runFunction(args[1:], os.Stdout)
 	}
@@ -192,6 +197,7 @@ func run(args []string) error {
 	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
 	functionMaxDurationMs := flags.Uint64("function-max-duration-ms", 0, "the function's max duration in ms (0 = the Agent's default, at most 300000)")
+	databaseDir := flags.String("database-dir", "", "a managed database (ADR-058): the directory of its keys, written by `tenantctl database create`; the spec carries the database block and its three secrets")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
@@ -330,6 +336,38 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	var database *tenantclient.DatabaseInputs
+	// A database's resources are its own block's (DP8 adds them to the workload's): the workload itself
+	// keeps the smallest limits the spec accepts, and the lease covers both.
+	specCPU, specRAM := float32(*cpuMillicores)/1000.0, int64(0)
+	if *databaseDir != "" {
+		// The keys are read from the directory they were written to, before anything is sent.
+		if function != nil || len(secrets) > 0 {
+			return errors.New("--database-dir takes no --function-* and no --secret: the database's three secrets come from its directory")
+		}
+		files, err := tenantdbkeys.ReadFiles(*databaseDir)
+		if err != nil {
+			return err
+		}
+		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
+			return errors.New("--storage-gb or --ram-mb is out of range for a database")
+		}
+		specCPU, specRAM = 0.001, 1
+		database = &tenantclient.DatabaseInputs{
+			Image:        *image,
+			StorageBytes: *storageGB << 30,
+			MemoryBytes:  int64(*ramMB) << 20,
+			NanoCPUs:     int64(*cpuMillicores) * 1_000_000,
+			PidsLimit:    256,
+			ServerKey:    files.Pin,
+			GroupID:      files.GroupID[:],
+		}
+		secrets = []tenantsecrets.Secret{
+			{Name: "server.crt", Value: files.ServerCertPEM},
+			{Name: "server.key", Value: files.ServerKeyPEM},
+			{Name: "scram_verifier", Value: files.Verifier},
+		}
+	}
 	// The TSI public key is derived from the seed file; the seed itself never
 	// leaves this process and is never logged (ADR-051 §3, ADR-050 §1).
 	var tsiPublicKey []byte
@@ -409,6 +447,9 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	if database == nil {
+		specRAM = ramV
+	}
 	egress, err := checkedInt("--egress-mbps", int64(*egressMbps), 0, 1<<31-1)
 	if err != nil {
 		return err
@@ -423,8 +464,9 @@ func run(args []string) error {
 			WorkloadID:      workload,
 			Image:           *image,
 			Function:        function,
-			CPUCores:        float32(*cpuMillicores) / 1000.0,
-			MemoryMB:        ramV,
+			Database:        database,
+			CPUCores:        specCPU,
+			MemoryMB:        specRAM,
 			EgressMbps:      int32(egress),
 			GPUCount:        int32(gpus),
 			Runtime:         agentv1.Runtime_RUNTIME_CONTAINER,
