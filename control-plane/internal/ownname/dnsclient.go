@@ -119,8 +119,18 @@ func (r NetResolver) IsCNAME(ctx context.Context, name string) (cname bool, answ
 // CheckName asks exactly three queriers for the record name and agrees the answer for want.
 // Any other number of queriers gives Unknown: the gateway is configured with three.
 func CheckName(ctx context.Context, queriers []Querier, recordName string, want [32]byte) Outcome {
+	return CheckNames(ctx, queriers, recordName, [][32]byte{want})[0]
+}
+
+// CheckNames judges several record hashes on one set of answers: each resolver is asked
+// once, and every hash is judged on the same replies (DN26: the same record, one lookup).
+func CheckNames(ctx context.Context, queriers []Querier, recordName string, wants [][32]byte) []Outcome {
+	out := make([]Outcome, len(wants))
 	if len(queriers) != Resolvers {
-		return Unknown
+		for i := range out {
+			out[i] = Unknown
+		}
+		return out
 	}
 	var replies [Resolvers]Reply
 	var wg sync.WaitGroup
@@ -132,5 +142,8 @@ func CheckName(ctx context.Context, queriers []Querier, recordName string, want 
 		}(i, q)
 	}
 	wg.Wait()
-	return Agree(replies, want)
+	for i, w := range wants {
+		out[i] = Agree(replies, w)
+	}
+	return out
 }

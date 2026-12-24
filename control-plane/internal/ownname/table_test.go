@@ -260,3 +260,40 @@ func TestCallbacksRunOutsideTheLock(t *testing.T) {
 	}
 	tbl.CloseName("shop.example.com")
 }
+
+func TestReplaceMovesOnlyTheExpectedHolder(t *testing.T) {
+	f := newFixture(100, 100)
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "old", Lease: 1, Declaration: "h1"})
+	// Wrong expectation: nothing changes and nothing is cut.
+	if err := f.t.Replace("shop.example.com", "someone", "h1", Entry{Tenant: "new", Lease: 2, Declaration: "h2"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("a replace against the wrong holder was accepted: %v", err)
+	}
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a refused replace cut %v", got)
+	}
+	if err := f.t.Replace("shop.example.com", "old", "h1", Entry{Tenant: "new", Lease: 2, Declaration: "h2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
+		t.Fatalf("the replace cut %v", got)
+	}
+	if tenant, _, _ := f.t.Holder("shop.example.com"); tenant != "new" {
+		t.Fatal("the name did not pass to the new holder")
+	}
+}
+
+func TestReplaceRefusedByLimitChangesNothing(t *testing.T) {
+	f := newFixture(100, 1)
+	_ = f.t.Open("a.example.com", Entry{Tenant: "old", Lease: 1, Declaration: "h1"})
+	_ = f.t.Open("b.example.com", Entry{Tenant: "y", Lease: 2, Declaration: "h2"})
+	// "y" is at its per-tenant limit of one name: taking a.example.com over would exceed it.
+	if err := f.t.Replace("a.example.com", "old", "h1", Entry{Tenant: "y", Lease: 3, Declaration: "h3"}); !errors.Is(err, ErrTableFull) {
+		t.Fatalf("a replace past the tenant limit was accepted: %v", err)
+	}
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a refused replace cut %v", got)
+	}
+	if tenant, _, _ := f.t.Holder("a.example.com"); tenant != "old" {
+		t.Fatal("a refused replace changed the holder")
+	}
+}
