@@ -834,8 +834,8 @@ mailbox, and only the pull path opens it.
 
 ## Amendment 9 — rotating the Agent's keys: the key the Control Plane follows, and the end rule (Proposed, 2026-12-24)
 
-Status: Proposed, for security review before any slice is built. It replaces the earlier draft of this amendment of
-the same date and changes no existing entry.
+Status: Accepted on security's review of 2026-12-24. It replaces the earlier draft of this amendment of the same date and
+changes no existing entry. Each slice below is built and read on its own.
 
 **Context.** An Agent holds three keys that a rotation can change: the Ed25519 identity key that signs its account
 on chain (ADR-049 Amendment 6, `agent-cli rotate-key`), the X25519 / X-Wing encryption key that tenants seal specs
@@ -876,9 +876,10 @@ the encryption key is published on chain by `set_encryption_key`. No TLS key is 
 3. The marker file is written, and the Agent adopts the next identity key only when the finalized chain shows it. If
    the chain does not show it by the call's deadline, a start stops waiting and goes on with the key in force, and
    the files stay. `rotate-key` then makes a new key.
-4. Under the marker, the encryption key and the ML-DSA seed are replaced (the replaced ones are kept under §5). Then
-   the new encryption key is published on chain, and the new provider statement is published. Both are signed by the
-   key in force.
+4. Under the marker, the encryption key and the ML-DSA seed are replaced (the replaced encryption key is kept under §5;
+   the replaced ML-DSA seed goes at once). The marker records which parts of this step are done, so that a restart does
+   not make another encryption key or keep another replaced seed. Then the new encryption key is published on chain, and
+   the new provider statement is published. Both are signed by the key in force.
 5. The marker is removed last.
 
 A crash at any step is finished by the next start, or by the next `rotate-key`. `rotate-key` finishes a pending
@@ -889,15 +890,18 @@ An Agent in `off` does not write to the chain, so it cannot land a rotation: `ro
 
 **4. What each reader does after a rotation.**
 - The event log: the Agent continues a head signed by a key it held before, when the signature verifies under that
-  key, and only when the head is its local head or its own outbox entry (the event-log rules of ADR-039, as they apply
-  to a rotation).
+  key, and only when the head is its local head or its own outbox entry. An entry that was accepted but whose answer was
+  lost is not sent again. An entry that was not accepted is signed again with the key in force, under a fresh chain
+  anchor, except a snapshot, which keeps its own.
 - The K9 reader, which checks the provider's attestations at an anchor: it accepts an entry signed by the key in force
-  at the entry's anchor block, or by a key the provider held before that block, each under its own rotation block.
+  at the entry's anchor block, or by a key that came into force after it. An entry signed by a key replaced at or before
+  its anchor block is refused.
 - Typed keys (attestation verification and the function call): each key a call names is checked against the key in
   force at the call's block.
 - Composite pins (the gateway and `--pin` for tenants' logs): a pin holds the composite public key in force. After the
   rotation the pin of the old composite key is no longer accepted, and the pinning party pins the new one.
-- Logs already stored under the old composite key stay verifiable, with the old public key kept as public data only.
+- Logs stored before the rotation verify under the old composite key only, which is kept as public data. Logs stored
+  after it are signed under the new composite key.
 - Metering evidence signed under the old key and not yet settled must be signed again under the key in force before it
   is settled. Otherwise it is not paid.
 
