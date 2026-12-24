@@ -40,8 +40,9 @@ func TestTheGovernanceViewNamesProposalsAndResults(t *testing.T) {
 	voting.Call, voting.CreatedAt = []byte{10, 1, 7}, 400
 	voting.Votes = []blockchainbridge.GovernanceVote{{Voter: [32]byte{2}, Approve: true}}
 	view := newGovernanceView(blockchainbridge.GovernanceHistory{
-		Block: 500,
-		Live:  []blockchainbridge.LiveGovernanceProposal{voting},
+		Block:       500,
+		SpecVersion: blockchainbridge.RuntimeNamesSpec,
+		Live:        []blockchainbridge.LiveGovernanceProposal{voting},
 		Ended: []blockchainbridge.EndedGovernanceProposal{{
 			ID: 3, CallIndex: [2]byte{21, 4}, Approved: true, Outcome: blockchainbridge.GovernanceFailed,
 			Error: "Governance.AlreadyAdmitted", Approvals: 3, Rejections: 1, CreatedAt: 100, EndedAt: 300,
@@ -210,5 +211,21 @@ func TestAnUnreadableChainAndAnOlderRuntimeGetDifferentReasons(t *testing.T) {
 		if strings.Contains(body["error"], "10.0.0.5") || strings.Contains(body["reason"], "connection") {
 			t.Fatalf("internal detail leaked: %v", body)
 		}
+	}
+}
+
+// On a chain at another version the page shows the bare numbers, not a name
+// from the table built for the runtime this build knows.
+func TestTheGovernanceViewDoesNotNameCallsOnAnotherVersion(t *testing.T) {
+	view := newGovernanceView(blockchainbridge.GovernanceHistory{
+		Block:       500,
+		SpecVersion: 43,
+		Ended: []blockchainbridge.EndedGovernanceProposal{{
+			ID: 3, CallIndex: [2]byte{0, 9}, Outcome: blockchainbridge.GovernanceFailed,
+		}},
+	}, time.Unix(0, 0))
+	got := view.Ended[0].Call
+	if got == "System.authorize_upgrade" || !strings.HasPrefix(got, "pallet 0 call 9") {
+		t.Fatalf("on spec 43 the call is named %q", got)
 	}
 }
