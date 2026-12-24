@@ -12,6 +12,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/openinfra/network/pkg/imagelayers"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
@@ -67,6 +68,9 @@ func checkRepairFlags(flags *flag.FlagSet, f objectFlags) error {
 func reencrypt(ctx context.Context, store *tenantobjects.Store, nodes []tenantobjects.NodeAddress,
 	f objectFlags, stdout, stderr io.Writer) error {
 	names := []string{f.name}
+	if !f.all && imagelayers.IsLayerObject(f.name) {
+		return errors.New("an image layer keeps one ciphertext: its layer part can name one blob and one key only")
+	}
 	if f.all {
 		objects, err := store.List()
 		if err != nil {
@@ -74,7 +78,11 @@ func reencrypt(ctx context.Context, store *tenantobjects.Store, nodes []tenantob
 		}
 		names = names[:0]
 		for _, object := range objects {
-			if object.BlobID != nil {
+			switch {
+			case object.BlobID == nil:
+			case imagelayers.IsLayerObject(object.Name):
+				fmt.Fprintf(stdout, "%q: an image layer, which keeps one ciphertext\n", object.Name)
+			default:
 				names = append(names, object.Name)
 			}
 		}
