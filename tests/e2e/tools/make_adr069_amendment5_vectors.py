@@ -100,7 +100,7 @@ neg.append({"name": "signature for another genesis", "message_hex": msg_g.hex(),
 msg_h = message(genesis, gateway_account, provider_account, lease, "192.0.2.10:40002", c_port, digest, nonce)
 neg.append({"name": "signature for another host_port", "message_hex": msg_h.hex(),
             "signature_hex": sig.hex(), "accept": False})
-# LH18 cases: another account, another digest, another transport key, malformed host_port,
+# Refusal cases: another account, another digest, another transport key, malformed host_port,
 # a length that does not match, a wrong first byte, and openings of the wrong length.
 other_provider = bytes(range(200, 232))  # a different provider account
 other_seed = bytes(range(97, 129))
