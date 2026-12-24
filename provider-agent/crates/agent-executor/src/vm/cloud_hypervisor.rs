@@ -277,6 +277,45 @@ impl Default for SystemVmmProcessSpawner {
     }
 }
 
+/// The oldest cloud-hypervisor this Agent will run. Older releases ignore some of the disk
+/// fields this Agent sets (image type, backing files), so an old binary would boot a disk
+/// without the checks that the fields ask for.
+pub const MINIMUM_CLOUD_HYPERVISOR: (u32, u32) = (55, 0);
+
+/// Reads the version from `cloud-hypervisor --version` output, e.g. "cloud-hypervisor v55.0".
+pub fn parse_cloud_hypervisor_version(text: &str) -> Option<(u32, u32)> {
+    let version = text
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('v'))?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Refuses a binary older than `MINIMUM_CLOUD_HYPERVISOR`, or one whose version cannot be read.
+pub async fn check_cloud_hypervisor_version(binary: &Path) -> Result<(), ExecutorError> {
+    let output = tokio::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("running {} --version: {error}", binary.display()))
+        })?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    match parse_cloud_hypervisor_version(&text) {
+        Some(version) if version >= MINIMUM_CLOUD_HYPERVISOR => Ok(()),
+        Some((major, minor)) => Err(ExecutorError::Engine(format!(
+            "cloud-hypervisor v{major}.{minor} is older than v{}.{}: refused",
+            MINIMUM_CLOUD_HYPERVISOR.0, MINIMUM_CLOUD_HYPERVISOR.1
+        ))),
+        None => Err(ExecutorError::Engine(format!(
+            "cloud-hypervisor's version cannot be read from {:?}: refused",
+            text.trim()
+        ))),
+    }
+}
+
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -434,6 +473,20 @@ impl CloudHypervisorEngine {
         }
     }
 
+    /// A socket folder no other test shares, so one test's VM copies never collide with
+    /// another's (a copy is created new, and a leftover is refused).
+    #[cfg(test)]
+    fn fresh_test_sockets_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "openinfra-vm-sockets-{}-{index}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     #[cfg(test)]
     fn for_test(spawner: Arc<dyn VmmProcessSpawner>, transport_factory: TransportFactory) -> Self {
         Self::for_test_full(
@@ -460,7 +513,7 @@ impl CloudHypervisorEngine {
     ) -> Self {
         Self::with_parts(
             PathBuf::from("cloud-hypervisor"),
-            std::env::temp_dir(),
+            Self::fresh_test_sockets_dir(),
             PathBuf::from("/usr/share/cloud-hypervisor/CLOUDHV.fd"),
             spawner,
             transport_factory,
@@ -487,9 +540,36 @@ impl CloudHypervisorEngine {
         // Each VM writes its own copy of the image. The cached image is
         // shared by every VM that boots it, so a guest that wrote to it
         // would change the image another tenant boots.
+        // VH3: the header is checked before anything is copied or booted.
+        super::disk::qcow2_virtual_size(&spec.image_path)?;
         let disk_path = disk_copy_path(socket_path);
-        tokio::fs::copy(&spec.image_path, &disk_path)
+        // VH1: the sockets folder is made here, before the copy, so a fresh host works.
+        if let Some(folder) = socket_path.parent() {
+            tokio::fs::create_dir_all(folder).await.map_err(|error| {
+                ExecutorError::Engine(format!("creating VM sockets dir: {error}"))
+            })?;
+        }
+        // VH4: the copy must fit the free space. A qcow2 copy never grows past the
+        // virtual size, which is already bounded above.
+        let needed = std::fs::metadata(&spec.image_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let folder = socket_path.parent().unwrap_or(Path::new("/"));
+        let free = super::image::free_bytes(folder).map_err(|error| {
+            ExecutorError::Engine(format!("checking free disk for VM {}: {error}", spec.name))
+        })?;
+        super::image::check_space(&spec.name, free, needed)?;
+        // VH6: no handle was recorded for this VM, so no VMM owns a copy or a socket
+        // left at its paths. A leftover from an Agent that stopped between the copy
+        // and the record would block this VM for good, so it is removed first.
+        remove_disk_copy(socket_path);
+        let _ = std::fs::remove_file(socket_path);
+        // The copy is new; a planted link is never followed (remove_file took it out).
+        let copy_source = spec.image_path.clone();
+        let copy_target = disk_path.clone();
+        tokio::task::spawn_blocking(move || super::disk::copy_new(&copy_source, &copy_target))
             .await
+            .map_err(|error| ExecutorError::Engine(format!("copy task failed: {error}")))?
             .map_err(|error| {
                 ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
             })?;
@@ -515,7 +595,12 @@ impl CloudHypervisorEngine {
             "cpus": {"boot_vcpus": spec.vcpus, "max_vcpus": spec.vcpus},
             "memory": {"size": memory_bytes},
             "payload": {"firmware": firmware.to_string_lossy()},
-            "disks": [{"path": disk_path.to_string_lossy(), "readonly": false}],
+            "disks": [{
+                "path": disk_path.to_string_lossy(),
+                "readonly": false,
+                "image_type": "Qcow2",
+                "backing_files": false
+            }],
             "net": [{"tap": tap_name}],
         });
         let body_bytes = serde_json::to_vec(&body).map_err(|error| {
@@ -1109,7 +1194,13 @@ mod tests {
             "openinfra-vm-image-{}-{index}.qcow2",
             std::process::id()
         ));
-        std::fs::write(&path, contents).expect("write the test image");
+        // A minimal qcow2 v3 header (1 GiB virtual size, no backing file), then the contents.
+        let mut bytes = vec![0u8; 80];
+        bytes[0..4].copy_from_slice(b"QFI\xfb");
+        bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+        bytes[24..32].copy_from_slice(&(1u64 << 30).to_be_bytes());
+        bytes.extend_from_slice(contents);
+        std::fs::write(&path, bytes).expect("write the test image");
         path
     }
 
@@ -1170,12 +1261,39 @@ mod tests {
         let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
         assert_eq!(
             std::fs::read(&copy).expect("the copy exists"),
-            b"image bytes"
+            std::fs::read(&spec.image_path).expect("the image"),
+            "the copy is the image, byte for byte"
         );
         assert_ne!(copy, spec.image_path);
 
         engine.remove(&handle).await.expect("remove");
         assert!(!copy.exists(), "remove deletes the VM's copy");
+    }
+
+    /// VH6: a copy left by an earlier Agent that stopped before recording the VM does
+    /// not block a new create for the same name.
+    #[tokio::test]
+    async fn a_leftover_copy_from_an_earlier_attempt_does_not_block_the_create() {
+        let (engine, _transport) = engine_with_fake_transport();
+        let spec = VmSpec {
+            name: "wl-leftover-1".to_string(),
+            ..spec()
+        };
+        let leftover = engine.socket_path(&spec.name).with_extension("disk.qcow2");
+        std::fs::create_dir_all(leftover.parent().expect("parent")).expect("dir");
+        std::fs::write(&leftover, b"left behind by a crash").expect("leftover");
+
+        let handle = engine
+            .create(&spec)
+            .await
+            .expect("create past the leftover");
+        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
+        assert_eq!(
+            std::fs::read(&copy).expect("the new copy exists"),
+            std::fs::read(&spec.image_path).expect("the image"),
+            "the new copy is the image, not the leftover"
+        );
+        engine.remove(&handle).await.expect("remove");
     }
 
     /// A missing image fails the create before any VM process is started.
@@ -1278,6 +1396,20 @@ mod tests {
     // FakeTapBackend/FakeCommandRunner doubles above -- see this module's
     // and vm::tap's top doc comments for exactly what this does and does
     // not prove (no real CAP_NET_ADMIN/kernel netlink socket here).
+
+    #[test]
+    fn the_version_is_read_and_an_old_one_is_refused() {
+        assert_eq!(
+            super::parse_cloud_hypervisor_version("cloud-hypervisor v55.0\n"),
+            Some((55, 0))
+        );
+        assert_eq!(
+            super::parse_cloud_hypervisor_version("cloud-hypervisor v54.9"),
+            Some((54, 9))
+        );
+        assert!((54, 9) < super::MINIMUM_CLOUD_HYPERVISOR);
+        assert_eq!(super::parse_cloud_hypervisor_version("garbage"), None);
+    }
 
     #[tokio::test]
     async fn create_attaches_the_tap_device_before_calling_vm_create() {
