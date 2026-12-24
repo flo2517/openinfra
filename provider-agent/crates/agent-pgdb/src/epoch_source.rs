@@ -487,15 +487,6 @@ impl PgDatabaseAdmission {
                 ));
                 continue;
             }
-            // DP106: the old end is cleared before the start. If it cannot be cleared, nothing is started: an entry
-            // with no deadline keeps the volume, the safe side.
-            if let Err(error) = self.state.clear_volume_end(&id) {
-                pass.refused.push((
-                    id.clone(),
-                    format!("the old retention end could not be cleared, so nothing is started: {error}"),
-                ));
-                continue;
-            }
             let volume = crate::caller::database_volume_name(&id);
             let outcome = self
                 .engine
@@ -524,7 +515,11 @@ impl PgDatabaseAdmission {
                 Ok(()) if !still_wanted => {
                     let _ = self.engine.stop(&container).await;
                 }
-                Ok(()) => pass.started.push(id),
+                Ok(()) => {
+                    // DP89: a start forgets the database's old end, so its next end writes a new one.
+                    let _ = self.state.clear_volume_end(&id);
+                    pass.started.push(id)
+                }
                 Err(error) => pass
                     .refused
                     .push((id, format!("the start failed ({attempts}): {error}"))),

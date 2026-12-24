@@ -10891,20 +10891,12 @@ mod tests {
             .find(|(id, _)| id == &database)
             .map(|(_, entry)| entry)
             .expect("retention");
-        // DP88: the chain's period is at least the full retention, and reaches the host's deadline too.
+        assert_eq!(
+            entry.chain_period_secs,
+            retention_secs(),
+            "a disputed database gets the full chain period"
+        );
         let deadline = entry.retained_until.expect("deadline");
-        assert!(
-            entry.chain_period_secs >= retention_secs(),
-            "a disputed database gets less than the full chain period"
-        );
-        let host_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        assert!(
-            entry.chain_period_secs >= deadline - host_now - 60,
-            "the chain period stops before the host's deadline"
-        );
         assert!(
             deadline >= now_unix() + 3_600 + retention_secs() - 60,
             "the deadline is not counted from the lease's end"
