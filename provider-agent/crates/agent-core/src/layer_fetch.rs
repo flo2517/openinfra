@@ -509,6 +509,51 @@ impl Reservation {
     }
 }
 
+/// IL29: the kept sets to give back so that a download of `needed` bytes fits, oldest first: the
+/// shortest prefix after which it fits, or none when no prefix makes it fit (then nothing is given
+/// back). The bytes counted are the files of the blobs no live lease or fetch and no other kept set
+/// needs.
+fn eviction_plan(
+    guard: &LeaseLayers,
+    owner: Option<LeaseKey>,
+    dir: &Path,
+    needed: u64,
+    stored: u64,
+    limit: u64,
+) -> Vec<LeaseKey> {
+    let idle = guard.idle_kept(owner);
+    if idle.is_empty() {
+        return Vec::new();
+    }
+    let uncounted = guard.digests_in_use_uncounted();
+    let mut chosen: Vec<LeaseKey> = Vec::new();
+    let mut chosen_digests: std::collections::BTreeSet<ImageDigest> = Default::default();
+    for (key, digests) in idle {
+        chosen.push(key);
+        chosen_digests.extend(digests);
+        let still_kept = guard.kept_digests_except(&chosen);
+        let freed: u64 = chosen_digests
+            .iter()
+            .filter(|d| !uncounted.contains(d) && !still_kept.contains(d))
+            .map(|d| {
+                let hex = d.as_str().trim_start_matches("sha256:");
+                fs::metadata(dir.join(hex))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        let after = stored.saturating_sub(freed);
+        let fits = after
+            .checked_add(guard.downloading_bytes())
+            .and_then(|sum| sum.checked_add(needed))
+            .is_some_and(|total| total <= limit);
+        if fits {
+            return chosen;
+        }
+    }
+    Vec::new()
+}
+
 /// The bytes the layer folder holds (regular files, partial downloads included). Unreadable
 /// entries count as zero: the disk check then errs on the side of admitting, and the
 /// per-download reservation still applies.
@@ -540,7 +585,8 @@ impl Drop for Reservation {
             (true, None) => {}
             // Not accepted, for a lease: the verified blobs are kept until the lease ends or is
             // refused (IL21).
-            (false, Some(key)) if self.keep => {
+            // IL27: a lease that has ended keeps nothing; its blobs go below with the rest.
+            (false, Some(key)) if self.keep && !guard.ended_since(key.lease, 0) => {
                 // IL25: the set this one replaces goes with it, unless another lease needs it.
                 let replaced = guard.keep_verified(key, &self.brought);
                 let in_use = guard.digests_in_use();
@@ -746,31 +792,26 @@ fn fetch_image_blobs_into(
         })
         .map(|(_, size)| *size)
         .sum();
-    let reserve = |registry: &Arc<RwLock<LeaseLayers>>| -> Result<(), String> {
-        registry
-            .write()
-            .map_err(|_| "records poisoned".to_string())?
-            .reserve_download(needed, stored_bytes(dest_dir), limits.disk_bytes)
-    };
-    // IL25: when the reservation does not fit, the kept sets of the other leases are given back
-    // first (those no fetch is using), and only then is the disk full.
-    // One reservation only: a successful `reserve` adds the bytes, so it is not called again.
-    let reserved = match reserve(registry) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let given = registry
-                .write()
-                .map(|mut guard| guard.evict_idle_kept(owner))
-                .unwrap_or_default();
-            let in_use = registry
-                .read()
-                .map(|guard| guard.digests_in_use())
-                .unwrap_or_default();
+    // IL28: the eviction plan, the give-back and the deletion of what no lease needs happen under
+    // the one write lock that reads the in-use set (the rule of IW5 and IW7).
+    let limit = limits.disk_bytes;
+    let mut guard = registry
+        .write()
+        .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
+    let stored = stored_bytes(dest_dir);
+    let mut attempt = guard.reserve_download(needed, stored, limit);
+    if attempt.is_err() {
+        // IL29: give back the oldest idle kept sets only when the download fits after them.
+        let plan = eviction_plan(&guard, owner, dest_dir, needed, stored, limit);
+        if !plan.is_empty() {
+            let given = guard.take_kept(&plan);
+            let in_use = guard.digests_in_use();
             remove_unused_blobs(dest_dir, &given, &in_use);
-            reserve(registry)
+            attempt = guard.reserve_download(needed, stored_bytes(dest_dir), limit);
         }
-    };
-    reserved.map_err(|reason| {
+    }
+    drop(guard);
+    attempt.map_err(|reason| {
         if total > limits.disk_bytes {
             LeaseImageError::DiskLimit(reason)
         } else {
@@ -4329,6 +4370,123 @@ mod il23_26_tests {
         assert!(
             !dir.path().join(sha256_hex(&big)).exists(),
             "a name in another lease's manifest kept the layer on disk after its lease ended"
+        );
+    }
+
+    /// IL27: a lease that ends while a try runs keeps nothing: the blobs the try brought are not
+    /// left on disk, in no set, after the lease has ended. Without the fix they stay until restart.
+    #[test]
+    fn il27_a_lease_that_ends_during_a_try_leaves_nothing_on_disk() {
+        struct EndsOnRead {
+            inner: HashMap<String, Vec<u8>>,
+            gone: String,
+            registry: Arc<RwLock<LeaseLayers>>,
+        }
+        impl LayerSource for EndsOnRead {
+            fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+                if digest == self.gone {
+                    self.registry.write().unwrap().end_lease_number(1, "mirror");
+                    return Ok(None);
+                }
+                Ok(self.inner.get(digest).map(|bytes| {
+                    Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>
+                }))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let small = layer(9, 10);
+        let (digest, store) = image_with_layers(&[layer(1, 50_000), small.clone()]);
+        let source: SourceRef = Arc::new(EndsOnRead {
+            inner: store,
+            gone: format!("sha256:{}", sha256_hex(&small)),
+            registry: Arc::clone(&registry),
+        });
+        let result = fetch_for_function_cancellable(
+            k(1, 1),
+            &digest,
+            &[source],
+            dir.path(),
+            lim(u64::MAX),
+            &registry,
+            &|| LiveRead::Live,
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "a lease that ended left files on disk"
+        );
+        assert_eq!(registry.read().unwrap().downloading_bytes(), 0);
+    }
+
+    /// IL29: an image that cannot fit gives no kept set back: nothing is freed that the download
+    /// would not use. Without the fix the kept set of another lease is emptied on every try.
+    #[test]
+    fn il29_an_image_that_cannot_fit_gives_no_kept_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let go = |key: LeaseKey, digest: &str, store: HashMap<String, Vec<u8>>, disk: u64| {
+            fetch_for_function_cancellable(
+                key,
+                digest,
+                &[src(store)],
+                dir.path(),
+                lim(disk),
+                &registry,
+                &|| LiveRead::Live,
+                &AtomicBool::new(false),
+            )
+            .map(|_| ())
+        };
+        let small = layer(9, 10);
+        let (first, mut first_store) = image_with_layers(&[layer(1, 30_000), small.clone()]);
+        first_store.remove(&format!("sha256:{}", sha256_hex(&small)));
+        assert!(go(k(1, 1), &first, first_store, 100_000).is_err());
+        let kept_before = registry.read().unwrap().kept_leases();
+        assert_eq!(kept_before, 1, "the first try keeps its blobs");
+        let (huge, huge_store) = image_with_layers(&[layer(2, 120_000)]);
+        assert!(go(k(2, 2), &huge, huge_store, 100_000).is_err());
+        assert_eq!(
+            registry.read().unwrap().kept_leases(),
+            kept_before,
+            "an image that cannot fit emptied another lease's kept set"
+        );
+    }
+
+    /// IL29: the oldest idle kept set is given back when that is enough for a download to fit, and
+    /// an honest tenant is then admitted.
+    #[test]
+    fn il29_the_oldest_kept_set_goes_first_and_only_as_far_as_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let go = |key: LeaseKey, digest: &str, store: HashMap<String, Vec<u8>>| {
+            fetch_for_function_cancellable(
+                key,
+                digest,
+                &[src(store)],
+                dir.path(),
+                lim(100_000),
+                &registry,
+                &|| LiveRead::Live,
+                &AtomicBool::new(false),
+            )
+            .map(|_| ())
+        };
+        for tenant in 1..=4u8 {
+            let small = layer(90 + tenant, 10);
+            let (digest, mut store) = image_with_layers(&[layer(tenant, 22_000), small.clone()]);
+            store.remove(&format!("sha256:{}", sha256_hex(&small)));
+            assert!(go(k(tenant, tenant as u64), &digest, store).is_err());
+        }
+        let (digest, store) = image_with_layers(&[layer(50, 30_000)]);
+        go(k(9, 99), &digest, store)
+            .expect("an honest tenant is admitted after the oldest kept set goes");
+        assert_eq!(
+            registry.read().unwrap().kept_leases(),
+            3,
+            "only the oldest kept set was given back"
         );
     }
 }

@@ -960,20 +960,45 @@ impl LeaseLayers {
         self.kept.get(&key).is_some_and(|set| set.contains(digest))
     }
 
-    /// IL25: gives back the kept sets of the leases other than `except` whose blobs no fetch is
-    /// using now. Returns the blobs given back, for the caller to remove when no lease needs them.
-    pub fn evict_idle_kept(&mut self, except: Option<LeaseKey>) -> Vec<Digest> {
-        let idle: Vec<LeaseKey> = self
+    /// IL29: the kept sets no fetch is using, the lowest lease number (the oldest) first, with
+    /// their blobs. The caller picks which to give back.
+    pub fn idle_kept(&self, except: Option<LeaseKey>) -> Vec<(LeaseKey, Vec<Digest>)> {
+        let mut idle: Vec<(LeaseKey, Vec<Digest>)> = self
             .kept
             .iter()
             .filter(|(key, set)| {
                 Some(**key) != except && !set.iter().any(|d| self.fetching.contains_key(d))
             })
-            .map(|(key, _)| *key)
+            .map(|(key, set)| (*key, set.iter().cloned().collect()))
             .collect();
+        idle.sort_by_key(|(key, _)| key.lease);
+        idle
+    }
+
+    /// IL29: the blobs in use by live leases and fetches, not counting the kept sets.
+    pub fn digests_in_use_uncounted(&self) -> BTreeSet<Digest> {
+        self.by_key
+            .values()
+            .flat_map(|entry| entry.covered.iter().cloned())
+            .chain(self.fetching.keys().cloned())
+            .collect()
+    }
+
+    /// IL29: the blobs kept by any lease not in `except`.
+    pub fn kept_digests_except(&self, except: &[LeaseKey]) -> BTreeSet<Digest> {
+        self.kept
+            .iter()
+            .filter(|(key, _)| !except.contains(key))
+            .flat_map(|(_, set)| set.iter().cloned())
+            .collect()
+    }
+
+    /// IL29: gives back the kept sets of these leases; returns their blobs for the caller to remove
+    /// when no lease needs them.
+    pub fn take_kept(&mut self, keys: &[LeaseKey]) -> Vec<Digest> {
         let mut given = Vec::new();
-        for key in idle {
-            if let Some(set) = self.kept.remove(&key) {
+        for key in keys {
+            if let Some(set) = self.kept.remove(key) {
                 given.extend(set);
             }
         }
