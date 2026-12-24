@@ -767,6 +767,10 @@ func (successfulDispatcher) StopAndConfirm(context.Context, agentmanager.Registe
 	return nil
 }
 
+func (successfulDispatcher) StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error {
+	return nil
+}
+
 // capturingDispatcher records the last DeployRequest it received so a
 // test can assert on Limits without needing a real Agent.
 type capturingDispatcher struct{ request *agentv1.DeployRequest }
@@ -776,6 +780,10 @@ func (d *capturingDispatcher) DeployAndConfirm(_ context.Context, _ agentmanager
 	return "container", nil
 }
 func (d *capturingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+	return nil
+}
+
+func (d *capturingDispatcher) StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error {
 	return nil
 }
 
@@ -790,6 +798,10 @@ func (d *reconcilingDispatcher) DeployAndConfirm(context.Context, agentmanager.R
 	return "persisted-container", nil
 }
 func (d *reconcilingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+	return nil
+}
+
+func (d *reconcilingDispatcher) StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error {
 	return nil
 }
 

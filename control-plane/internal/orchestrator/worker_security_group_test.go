@@ -10,6 +10,8 @@ import (
 	"github.com/openinfra/network/internal/openstackapi/neutron"
 	"github.com/openinfra/network/internal/workloadapi"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -257,10 +259,21 @@ func (o *failingOverlay) Revoke(context.Context, string) error { return nil }
 type stopCountingDispatcher struct {
 	reconcilingDispatcher
 	stops int
+	kept  int
+	// refuses is an Agent that does not know StopKeepingData.
+	refuses bool
 }
 
 func (d *stopCountingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
 	d.stops++
+	return nil
+}
+
+func (d *stopCountingDispatcher) StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error {
+	d.kept++
+	if d.refuses {
+		return status.Error(codes.PermissionDenied, "caller is not authorized")
+	}
 	return nil
 }
 
@@ -279,9 +292,15 @@ func TestAFailedOverlayAttachmentIsRetriedAndNeverStopsTheWorkload(t *testing.T)
 	if store.action != "retry" || store.retryCode != "OVERLAY_ATTACH_FAILED" {
 		t.Fatalf("got %s (%s), want a retry", store.action, store.retryCode)
 	}
+	if dispatcher.kept != 0 {
+		t.Fatal("the container is not stopped while attempts are left")
+	}
 	store.item.AttemptCount = worker.retryPolicy.MaxAttempts - 1
 	if err := worker.processOne(context.Background()); err == nil || store.action != "mark-failed" {
 		t.Fatalf("got %s (%v), want the failure after the last attempt", store.action, err)
+	}
+	if dispatcher.kept != 1 {
+		t.Fatalf("got %d stops that keep the data, want one after the last attempt", dispatcher.kept)
 	}
 	store.item.AttemptCount = 1
 	if err := worker.processOne(context.Background()); err != nil || store.action != "mark-running" {
@@ -289,5 +308,22 @@ func TestAFailedOverlayAttachmentIsRetriedAndNeverStopsTheWorkload(t *testing.T)
 	}
 	if dispatcher.stops != 0 {
 		t.Fatalf("the workload was stopped %d times", dispatcher.stops)
+	}
+}
+
+func TestAnAgentThatRefusesToStopAndKeepTheDataGetsNoFullStop(t *testing.T) {
+	item := containerDeployItem()
+	store := &recordingStore{item: item}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	dispatcher := &stopCountingDispatcher{refuses: true}
+	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
+	worker.SetOverlay(&failingOverlay{failures: 1})
+	store.item.AttemptCount = worker.retryPolicy.MaxAttempts - 1
+
+	if err := worker.processOne(context.Background()); err == nil || store.action != "mark-failed" {
+		t.Fatalf("got %s (%v), want the failure", store.action, err)
+	}
+	if dispatcher.kept != 1 || dispatcher.stops != 0 {
+		t.Fatalf("got %d stops that keep the data and %d full stops, want 1 and 0", dispatcher.kept, dispatcher.stops)
 	}
 }

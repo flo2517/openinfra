@@ -218,6 +218,24 @@ func (c *Client) FetchUsageSummary(ctx context.Context, provider RegisteredProvi
 	return response, nil
 }
 
+// StopKeepingData stops a workload for good and leaves its volumes on the
+// provider. An Agent that does not know the call refuses it and changes nothing.
+func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+	connection, client, err := c.ConnectVerified(ctx, provider)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID})
+	if err != nil {
+		return fmt.Errorf("stop workload on Agent and keep its data: %w", err)
+	}
+	if !response.Success {
+		return fmt.Errorf("Agent rejected the stop that keeps the data: %s", response.Error)
+	}
+	return nil
+}
+
 // StopAndConfirm is idempotent at the Agent boundary and returns only after
 // inspection reports the exact persisted workload container as completed.
 func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider, workloadID string) error {

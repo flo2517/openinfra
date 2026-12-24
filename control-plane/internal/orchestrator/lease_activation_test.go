@@ -99,6 +99,10 @@ func (d *orderedDispatcher) StopAndConfirm(context.Context, agentmanager.Registe
 	return nil
 }
 
+func (d *orderedDispatcher) StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error {
+	return nil
+}
+
 func deployingFixture(t *testing.T, attempts int) (workloadapi.Workload, agentmanager.SchedulableProvider) {
 	t.Helper()
 	definition, err := proto.Marshal(&sharedv1.WorkloadDefinition{

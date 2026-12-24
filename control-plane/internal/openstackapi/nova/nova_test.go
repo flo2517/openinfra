@@ -138,6 +138,10 @@ func (d *successfulDispatcher) StopAndConfirm(_ context.Context, _ agentmanager.
 	return nil
 }
 
+func (d *successfulDispatcher) StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error {
+	return nil
+}
+
 type testServer struct {
 	handler      http.Handler
 	pool         *pgxpool.Pool
