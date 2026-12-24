@@ -875,6 +875,8 @@ const OnChainLeaseFirstID uint64 = 1 << 32
 type OpenLease struct {
 	WorkloadID string
 	LeaseID    uint64
+	// KeepToTerm: the workload failed and its tenant did not ask for its stop.
+	KeepToTerm bool
 }
 
 // ListOpenLeases returns up to limit STOPPED or FAILED workloads holding a lease
@@ -884,7 +886,7 @@ func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]O
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id, lease_id
+		SELECT workload_id, lease_id, state = 'FAILED' AND stop_request_id IS NULL
 		FROM workloads
 		WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NOT NULL AND lease_released_at IS NULL
 		ORDER BY lease_checked_at ASC NULLS FIRST, updated_at
@@ -897,7 +899,7 @@ func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]O
 	for rows.Next() {
 		var lease OpenLease
 		var leaseID int64
-		if err := rows.Scan(&lease.WorkloadID, &leaseID); err != nil {
+		if err := rows.Scan(&lease.WorkloadID, &leaseID, &lease.KeepToTerm); err != nil {
 			return nil, err
 		}
 		lease.LeaseID = uint64(leaseID)

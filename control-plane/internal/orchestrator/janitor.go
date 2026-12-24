@@ -14,7 +14,9 @@ package orchestrator
 // It also ends the lease of a workload whose end the Agent announced in a
 // heartbeat. A stop the tenant asked for goes through the worker, which ends
 // the lease itself; without this sweep the other one would stay Active, with
-// its capacity, until its term. A lease with an escrow is left to its term.
+// its capacity, until its term. A lease with an escrow is left to its term. So
+// is the lease of a workload that failed, unless the tenant asked for its stop:
+// ending it would delete the tenant's volumes.
 //
 // Releasing is not privileged -- any account can call abandon -- so the
 // janitor is a convenience of this Control Plane, not an authority; a third
@@ -43,7 +45,7 @@ type OpenLeaseStore interface {
 // LeaseReleaser is the janitor's view of the bridge.
 type LeaseReleaser interface {
 	ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (blockchainbridge.ReleaseResult, error)
-	EndStoppedLease(ctx context.Context, leaseID uint64) (blockchainbridge.LeaseEnd, error)
+	EndStoppedLease(ctx context.Context, leaseID uint64, keepToTerm bool) (blockchainbridge.LeaseEnd, error)
 }
 
 const (
@@ -148,6 +150,6 @@ func (j *LeaseJanitor) close(ctx context.Context, lease workloadapi.OpenLease) (
 	}
 	endCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
 	defer cancel()
-	end, err := j.releaser.EndStoppedLease(endCtx, lease.LeaseID)
-	return end.String(), err == nil, err
+	end, err := j.releaser.EndStoppedLease(endCtx, lease.LeaseID, lease.KeepToTerm)
+	return end.String(), err == nil && end != blockchainbridge.LeaseKept, err
 }

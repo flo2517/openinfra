@@ -37,10 +37,16 @@ type scriptedReleaser struct {
 	called  []uint64
 	endErr  error
 	ended   []uint64
+	end     blockchainbridge.LeaseEnd
+	kept    []bool
 }
 
-func (s *scriptedReleaser) EndStoppedLease(_ context.Context, leaseID uint64) (blockchainbridge.LeaseEnd, error) {
+func (s *scriptedReleaser) EndStoppedLease(_ context.Context, leaseID uint64, keepToTerm bool) (blockchainbridge.LeaseEnd, error) {
 	s.ended = append(s.ended, leaseID)
+	s.kept = append(s.kept, keepToTerm)
+	if s.end != 0 {
+		return s.end, s.endErr
+	}
 	return blockchainbridge.LeaseEnded, s.endErr
 }
 
@@ -154,5 +160,20 @@ func TestJanitorEndsAnOffChainLease(t *testing.T) {
 		if marked := len(store.released) == 1; marked != (endErr == nil) {
 			t.Fatalf("marked = %t with error %v", marked, endErr)
 		}
+	}
+}
+
+// A failed workload's lease stays open, and is looked at again until its term.
+func TestJanitorLooksAgainAtALeaseThatIsKept(t *testing.T) {
+	store := &fakeOpenLeases{leases: []workloadapi.OpenLease{{WorkloadID: "a", LeaseID: 7, KeepToTerm: true}}}
+	releaser := &scriptedReleaser{end: blockchainbridge.LeaseKept}
+	if err := NewLeaseJanitor(store, releaser, 0).Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(releaser.kept) != 1 || !releaser.kept[0] {
+		t.Fatalf("kept = %v, want the store's word passed on", releaser.kept)
+	}
+	if len(store.released) != 0 || len(store.checked) != 1 {
+		t.Fatalf("released = %v, checked = %v", store.released, store.checked)
 	}
 }
