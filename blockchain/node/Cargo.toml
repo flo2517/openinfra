@@ -43,3 +43,5 @@ std = ["openinfra-runtime/std", "polkadot-sdk/std"]
 # Local testnet image only (ADR-049 Amendment 3): forwards the runtime's
 # `fast-governance`. Never enabled for release or the public testnet.
 fast-governance = ["openinfra-runtime/fast-governance"]
+# Storage commitments and challenges in minutes (tests/e2e suite 105).
+fast-challenges = ["openinfra-runtime/fast-challenges"]

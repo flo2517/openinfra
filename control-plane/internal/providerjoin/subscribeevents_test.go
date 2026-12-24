@@ -63,7 +63,7 @@ func (f *fakeSubscribeStream) Send(resp *controlplanev1.SubscribeEventsResponse)
 
 func newSubscribeTestService(t *testing.T, exporter EventExporter) *Service {
 	t.Helper()
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetEventExporter(exporter)
 	return service
 }
@@ -72,7 +72,7 @@ func TestSubscribeEventsFailsLoudlyWithoutAnExporter(t *testing.T) {
 	// SetEventExporter deliberately left unset: a witness must get an
 	// explicit "not configured" error, never a stream that looks like a
 	// complete (empty) history.
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	stream := &fakeSubscribeStream{ctx: wildcardScopeCtx()}
 
 	err := service.SubscribeEvents(&controlplanev1.SubscribeEventsRequest{

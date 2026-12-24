@@ -49,7 +49,8 @@ impl LeaseClock {
         }
     }
 
-    /// One look at every workload that is not over.
+    /// One look at every workload that is not over. The chain's time and head are
+    /// read once for all of them, so that a slow node does not delay the last.
     pub async fn poll(&self) {
         let records = match self.local_state.chain_workloads() {
             Ok(records) => records,
@@ -58,11 +59,22 @@ impl LeaseClock {
                 return;
             }
         };
-        for record in records {
-            if record.phase.is_over() || !self.local_state.is_named(&record) {
-                continue;
+        let records: Vec<_> = records
+            .into_iter()
+            .filter(|record| !record.phase.is_over() && self.local_state.is_named(record))
+            .collect();
+        if records.is_empty() {
+            return;
+        }
+        let (now_ms, head) = match self.chain_now().await {
+            Ok(read) => read,
+            Err(error) => {
+                debug!(%error, "lease clock: the chain was not read");
+                return;
             }
-            if let Err(error) = self.look(&record).await {
+        };
+        for record in records {
+            if let Err(error) = self.look(&record, now_ms, head).await {
                 debug!(
                     workload_id = %record.workload_id,
                     %error,
@@ -72,7 +84,19 @@ impl LeaseClock {
         }
     }
 
-    async fn look(&self, record: &WorkloadRecord) -> anyhow::Result<()> {
+    /// The time is read before the head: a chain that advances between the two
+    /// reads gives an earlier end, never a later one.
+    async fn chain_now(&self) -> anyhow::Result<(u64, u64)> {
+        let now = self
+            .verifier
+            .read_storage_finalized(&codec::timestamp_now_storage_key())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the chain has no time"))?;
+        let head = self.verifier.finalized_head().await?.number;
+        Ok((codec::decode_timestamp_now(&now)?, head))
+    }
+
+    async fn look(&self, record: &WorkloadRecord, now_ms: u64, head: u64) -> anyhow::Result<()> {
         let lease_id: u64 = record.lease_id.parse()?;
         let Some(lease) = self.verifier.read_lease(lease_id).await? else {
             return Ok(());
@@ -82,16 +106,10 @@ impl LeaseClock {
         {
             return Ok(());
         }
-        // The time is read before the head: a chain that advances between the
-        // two reads gives an earlier end, never a later one.
-        let now = self
-            .verifier
-            .read_storage_finalized(&codec::timestamp_now_storage_key())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("the chain has no time"))?;
-        let now_ms = codec::decode_timestamp_now(&now)?;
-        let head = self.verifier.finalized_head().await?.number;
         if head >= u64::from(lease.end) {
+            // From here on, its stop is the end of the term (ADR-028 Amendment 2).
+            self.local_state
+                .note_term_over(&record.workload_id, lease_id)?;
             return Ok(());
         }
         let estimate = estimates_lease_end(now_ms, head, lease.end).seconds;

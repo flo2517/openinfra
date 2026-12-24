@@ -3,6 +3,9 @@ name = "agent-cli"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+fast-challenges = ["agent-chain/fast-challenges"]
+
 [dependencies]
 ed25519-dalek = { version = "2.1" }
 sha2 = "0.10"

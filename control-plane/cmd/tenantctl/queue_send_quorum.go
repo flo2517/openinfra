@@ -293,6 +293,13 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 		if err != nil {
 			return "", err
 		}
+		// QG75: wait for the calls still running, for at most one replica's timeout, so the
+		// summary says what each replica did, not what it had not yet done.
+		wait := p.Timeout
+		if wait == 0 {
+			wait = queuequorum.DefaultReplicaTimeout
+		}
+		p.Settle(&res, wait)
 		for _, name := range res.Forked {
 			fmt.Fprintf(out, "warning: replica %s answered a different entry at this sequence (a fork); the quorum of %d stored the entry\n", name, len(res.Acked))
 		}
@@ -313,8 +320,7 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 			}
 			reason := "no answer"
 			if pending[r.Name] {
-				// The quorum was reached first; this replica may still confirm (QG75).
-				reason = "still running when the quorum was reached, not counted"
+				reason = "no answer within the replica timeout, not counted"
 			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
 				reason = err.Error()

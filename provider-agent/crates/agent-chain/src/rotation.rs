@@ -73,20 +73,29 @@ pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     let path = marker_path(key_path);
     std::fs::write(&path, b"rotation in progress\n")
         .and_then(|()| std::fs::File::open(&path)?.sync_all())
-        .and_then(|()| match path.parent() {
-            Some(dir) => std::fs::File::open(dir)?.sync_all(),
-            None => Ok(()),
+        .and_then(|()| {
+            // A bare file name has an empty parent, which opens as ENOENT: the current directory is the parent.
+            let dir = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => std::path::Path::new("."),
+            };
+            std::fs::File::open(dir)?.sync_all()
         })
         .map_err(|error| RotationError::Marker(error.to_string()))
 }
 
 /// Removes the marker once the encryption key is replaced (RA8). A marker already gone is not an error.
 pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
-    match std::fs::remove_file(marker_path(key_path)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(RotationError::Marker(error.to_string())),
+    let path = marker_path(key_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(RotationError::Marker(error.to_string())),
     }
+    // RA41: the removal is on disk only once the folder is, or a power cut can bring the marker back.
+    std::fs::File::open(agent_core::keyfile::folder_of(&path))
+        .and_then(|folder| folder.sync_all())
+        .map_err(|error| RotationError::Marker(error.to_string()))
 }
 
 /// How often a start re-reads the chain while a rotation may still land.
@@ -258,6 +267,28 @@ pub async fn present_key<V: ChainVerifier + ?Sized>(
     }
 }
 
+/// `Keys::Rotations[account]` at the finalized head: how many times the account has rotated, 0 before the first.
+pub async fn rotations_of<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    account: &[u8; 32],
+) -> Result<u64, ChainError> {
+    match verifier
+        .read_storage_finalized(&map_storage_key("Keys", "Rotations", account))
+        .await?
+    {
+        None => Ok(0),
+        Some(bytes) => {
+            let counter = u32::from_le_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChainError::Source("Keys.Rotations is not a u32".to_owned()))?,
+            );
+            Ok(u64::from(counter))
+        }
+    }
+}
+
 /// `Keys::act_as(identity, call)`: `call` dispatched as `identity`.
 pub fn act_as_call(identity: &[u8; 32], call: &[u8]) -> Vec<u8> {
     let mut wrapped = Vec::with_capacity(2 + 32 + call.len());
@@ -310,6 +341,93 @@ mod tests {
             poll_interval: Duration::from_millis(5),
             ..SubmitTiming::default()
         }
+    }
+
+    /// The default key path is `identity.key`, with no directory part, so the marker's parent is empty. The
+    /// directory sync must then use the current directory. It opened "" and failed with "No such file or
+    /// directory" after the rotation had landed, which left the Agent between two keys.
+    #[test]
+    fn a_marker_for_a_key_path_with_no_directory_part_is_written_and_cleared() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let key_path =
+            std::path::PathBuf::from(format!("marker-bare-key-{}.key", std::process::id()));
+        let _cleanup = Removed(marker_path(&key_path));
+        write_marker(&key_path).expect("the marker is written for a bare key path");
+        assert!(marker_exists(&key_path));
+        clear_marker(&key_path).expect("the marker is cleared");
+        assert!(!marker_exists(&key_path));
+    }
+
+    /// An operator stuck between two keys: the chain shows the new key, the key file still holds the old one,
+    /// and the `.next` key and the `.rotating` marker are on disk. The key path is a bare file name, as the
+    /// default is. The next run finishes the rotation and does not make a new one.
+    #[tokio::test]
+    async fn an_operator_stuck_between_two_keys_on_a_bare_key_path_is_finished_without_a_new_rotation(
+    ) {
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(entries) = std::fs::read_dir(".") {
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with(&self.0) {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        let stem = format!("stuck-bare-{}", std::process::id());
+        let _cleanup = Cleanup(stem.clone());
+        let key_path = std::path::PathBuf::from(format!("{stem}.key"));
+        let encryption = std::path::PathBuf::from(format!("{stem}-enc.key"));
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let next = identity
+            .next_key()
+            .expect("next")
+            .expect("kept")
+            .public_key();
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            next.to_vec(),
+        );
+        write_marker(&key_path).expect("the marker is written");
+        let submitted = chain.submission_count();
+
+        assert!(finish_unfinished(
+            &chain,
+            &key_path,
+            &encryption,
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("finished"));
+        let adopted = Ed25519IdentityManager::new(key_path.clone()).expect("reload");
+        assert_eq!(
+            adopted.get_public_key().await.expect("key"),
+            hex::encode(next)
+        );
+        assert!(!marker_exists(&key_path));
+        assert_eq!(
+            chain.submission_count(),
+            submitted,
+            "no new rotation was made"
+        );
     }
 
     #[tokio::test]

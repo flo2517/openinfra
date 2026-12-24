@@ -631,6 +631,18 @@ fn unstarted_restartable(record: &WorkloadRecord) -> bool {
         && !agent_core::local_state::is_database_record_id(&record.workload_id)
 }
 
+/// The error says whose image it is: a tenant whose deployment fails on it never named it.
+fn named_probe_pull(error: ExecutorError) -> ExecutorError {
+    match error {
+        ExecutorError::Engine(text)
+        | ExecutorError::PullStalled { text, .. }
+        | ExecutorError::PullTimedOut { text, .. } => ExecutorError::Engine(format!(
+            "the image of the Agent's own isolation probe is missing on this host: {text}"
+        )),
+        other => other,
+    }
+}
+
 /// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
 /// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
@@ -1205,6 +1217,24 @@ impl BollardEngine {
         self
     }
 
+    /// Makes sure the image of the isolation probe is on the Docker host. It is pulled only when it
+    /// is missing, so a host that has it needs no registry.
+    pub async fn ensure_probe_image(&self) -> Result<(), ExecutorError> {
+        match self.docker.inspect_image(&self.probe_image).await {
+            Ok(_) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => self.pull_probe_image().await,
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        }
+    }
+
+    async fn pull_probe_image(&self) -> Result<(), ExecutorError> {
+        self.pull_image(&self.probe_image)
+            .await
+            .map_err(named_probe_pull)
+    }
+
     /// Issue #154: pulls `image` (any reference bollard's `from_image`
     /// accepts -- `repo`, `repo:tag`, or `repo@sha256:digest`) into the
     /// local Docker daemon. No total time limit: a pull that keeps moving
@@ -1740,7 +1770,7 @@ impl BollardEngine {
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {
-                self.pull_image(&self.probe_image).await?;
+                self.pull_probe_image().await?;
                 self.create_checked(options, config, Writes::Unlimited)
                     .await?
                     .map_err(engine_error)?
@@ -9626,6 +9656,28 @@ mod tests {
     /// CP16: an engine stall or time limit comes out named for the deployment and as given up; any other text
     /// is left as it is.
     #[test]
+    fn every_failed_pull_of_the_probe_image_says_it_is_the_agents_own() {
+        let failures = [
+            ExecutorError::Engine("toomanyrequests".to_string()),
+            ExecutorError::PullStalled {
+                silence: "30s".to_string(),
+                text: "no progress for 30s".to_string(),
+            },
+            ExecutorError::PullTimedOut {
+                limit: "180s".to_string(),
+                text: "timed out after 180s".to_string(),
+            },
+        ];
+        for failure in failures {
+            let reason = failure.to_string();
+            let named = named_probe_pull(failure).to_string();
+            assert!(named.contains("the Agent's own isolation probe"), "{named}");
+            let detail = reason.rsplit(": ").next().unwrap_or(&reason);
+            assert!(named.contains(detail), "{named} lost {reason}");
+        }
+    }
+
+    #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
         let stall = ExecutorError::PullStalled {
             silence: "30s".to_string(),
@@ -16597,15 +16649,6 @@ mod tests {
         );
     }
 
-    /// The workloads marked at the end of their term, with their leases.
-    pub(crate) fn marks_of(state: &LocalState) -> Vec<(String, u64)> {
-        let marks = state.term_ends().expect("marks");
-        marks
-            .into_iter()
-            .map(|(id, lease, _)| (id, lease))
-            .collect()
-    }
-
     /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
     /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
     #[tokio::test]
@@ -16615,6 +16658,7 @@ mod tests {
             ("crashed", false),
             ("failed", false),
             ("off", false),
+            ("end not seen", false),
         ] {
             let directory = tempfile::tempdir().expect("directory");
             let engine = Arc::new(FakeEngine::default());
@@ -16644,6 +16688,11 @@ mod tests {
                 record.phase = WorkloadPhase::Failed;
             }
             executor.state.store_workload(&record).expect("store");
+            let seen = if case == "end not seen" { 6 } else { 7 };
+            executor
+                .state
+                .note_term_over(&workload_id, seen)
+                .expect("note");
             let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
             executor
                 .enforce_lease_expiry(at(1_700_000_100))
@@ -16659,7 +16708,11 @@ mod tests {
             } else {
                 vec![]
             };
-            assert_eq!(marks_of(&executor.state), expected, "{case}");
+            assert_eq!(
+                executor.state.term_ends().expect("marks"),
+                expected,
+                "{case}"
+            );
         }
     }
 
@@ -16989,29 +17042,107 @@ mod tests {
 
     /// ADR-028 Amendment 1. A term of 1200 blocks, one hour as planned, passes on
     /// a virtual clock with the two loops of the Agent. Each case gives the
-    /// second and the block at which the container stops.
+    /// second and the block at which the container stops, and whether that stop
+    /// is marked as the end of the term.
     #[tokio::test]
     async fn a_container_runs_to_its_leases_end_block_when_blocks_are_slow() {
         use agent_chain::codec::LeaseState::{Active, Created, Disputed};
         const NEVER: u64 = u64::MAX;
         let ours = [0x11; 32];
-        for (case, block_ms, stops_at, readable, provider, state, second, block) in [
-            ("as planned", 3_000, NEVER, true, ours, Active, 3_720, 1_240),
+        for (case, block_ms, stops_at, readable, provider, state, ahead, second, block, marked) in [
+            (
+                "as planned",
+                3_000,
+                NEVER,
+                true,
+                ours,
+                Active,
+                0,
+                3_720,
+                1_240,
+                true,
+            ),
             // The rule of ADR-028 §3 alone: 270 blocks are lost.
-            ("unreadable", 4_000, NEVER, false, ours, Active, 3_720, 930),
-            ("slow", 4_000, NEVER, true, ours, Active, 4_905, 1_226),
-            ("disputed", 4_000, NEVER, true, ours, Disputed, 4_905, 1_226),
+            (
+                "unreadable",
+                4_000,
+                NEVER,
+                false,
+                ours,
+                Active,
+                0,
+                3_720,
+                930,
+                false,
+            ),
+            (
+                "slow", 4_000, NEVER, true, ours, Active, 0, 4_905, 1_226, true,
+            ),
+            (
+                "disputed", 4_000, NEVER, true, ours, Disputed, 0, 4_905, 1_226, true,
+            ),
             // Block 600 came at 2400 s, with 600 blocks left at 3 s each.
-            ("stalled", 4_000, 600, true, ours, Active, 4_320, 600),
+            (
+                "stalled", 4_000, 600, true, ours, Active, 0, 4_320, 600, false,
+            ),
             // Twice the planned term, and the two minutes.
-            ("very slow", 9_000, NEVER, true, ours, Active, 7_320, 813),
-            ("fast", 2_000, NEVER, true, ours, Active, 3_720, 1_860),
-            ("another's", 4_000, NEVER, true, [9; 32], Active, 3_720, 930),
-            ("not started", 4_000, NEVER, true, ours, Created, 3_720, 930),
+            (
+                "very slow",
+                9_000,
+                NEVER,
+                true,
+                ours,
+                Active,
+                0,
+                7_320,
+                813,
+                false,
+            ),
+            (
+                "fast", 2_000, NEVER, true, ours, Active, 0, 3_720, 1_860, true,
+            ),
+            // A clock one hour ahead of the chain stops it before a tenth of the term.
+            (
+                "clock ahead",
+                3_000,
+                NEVER,
+                true,
+                ours,
+                Active,
+                3_600,
+                120,
+                40,
+                false,
+            ),
+            (
+                "another's",
+                4_000,
+                NEVER,
+                true,
+                [9; 32],
+                Active,
+                0,
+                3_720,
+                930,
+                false,
+            ),
+            (
+                "not started",
+                4_000,
+                NEVER,
+                true,
+                ours,
+                Created,
+                0,
+                3_720,
+                930,
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().expect("directory");
             let engine = Arc::new(FakeEngine::default());
             let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.enable_term_end_marks();
             let mut request = request(Uuid::new_v4(), Uuid::new_v4());
             request.lease_id = "7".to_string();
             request.lease_end = Some(prost_types::Timestamp {
@@ -17046,7 +17177,8 @@ mod tests {
                 if elapsed % 60 == 0 {
                     clock.poll().await;
                 }
-                let now = UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + elapsed);
+                let now =
+                    UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + elapsed + ahead);
                 if !executor
                     .enforce_lease_expiry(now)
                     .await
@@ -17058,7 +17190,66 @@ mod tests {
                 }
             }
             assert_eq!(stopped_at, Some((second, block)), "{case}");
+            // Signed later only when the end block was seen before the stop.
+            assert_eq!(
+                !executor.state.term_ends().expect("marks").is_empty(),
+                marked,
+                "{case}"
+            );
         }
+    }
+
+    /// ADR-028 Amendment 2: the Agent sees the end block, restarts, and only then
+    /// stops the container, with no chain to read any more.
+    #[tokio::test]
+    async fn a_restart_between_the_end_block_and_the_stop_keeps_the_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_id = "7".to_string();
+        request.lease_end = Some(prost_types::Timestamp {
+            seconds: CHAIN_START as i64 + 3_600,
+            nanos: 0,
+        });
+        let workload_id = request.workload_id.clone();
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.enable_term_end_marks();
+            executor.deploy(request).await.expect("deploy");
+            let chain = SlowChain {
+                lease: agent_chain::codec::Lease {
+                    provider: [0x11; 32],
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 0,
+                    end: 1_200,
+                    state: agent_chain::codec::LeaseState::Active,
+                },
+                block_ms: 3_000,
+                stops_at: u64::MAX,
+                readable: true,
+                elapsed_ms: 3_600_000.into(),
+            };
+            agent_api::leaseclock::LeaseClock::new(
+                Arc::new(chain),
+                Arc::clone(&executor.state),
+                [0x11; 32],
+            )
+            .poll()
+            .await;
+        }
+        let restarted = executor(engine, directory.path(), 1);
+        restarted.state.enable_term_end_marks();
+        restarted.recover().await.expect("recover");
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + 3_720);
+        assert_eq!(
+            restarted.enforce_lease_expiry(now).await.expect("sweep"),
+            vec![workload_id.clone()]
+        );
+        assert_eq!(
+            restarted.state.term_ends().expect("marks"),
+            vec![(workload_id, 7)]
+        );
     }
 
     #[tokio::test]
@@ -17214,6 +17405,67 @@ mod tests {
         engine.docker =
             Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
         engine
+    }
+
+    /// A Docker that has the probe image or not, and refuses every pull. Counts the pulls.
+    async fn docker_refusing_pulls(
+        has_image: bool,
+    ) -> (BollardEngine, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&pulls);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).await.expect("read");
+                    assert!(read > 0, "request cut short");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let (status, body) = if request.starts_with(b"POST") {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        "500 Internal Server Error",
+                        r#"{"message":"toomanyrequests"}"#,
+                    )
+                } else if has_image {
+                    ("200 OK", r#"{"Id":"sha256:probe"}"#)
+                } else {
+                    ("404 Not Found", r#"{"message":"No such image"}"#)
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.expect("write");
+            }
+        });
+        let mut engine = BollardEngine::connect().expect("engine");
+        engine.docker =
+            Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
+        (engine, pulls)
+    }
+
+    #[tokio::test]
+    async fn the_probe_image_is_pulled_only_when_it_is_missing() {
+        let (engine, pulls) = docker_refusing_pulls(true).await;
+        engine.ensure_probe_image().await.expect("already there");
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (engine, pulls) = docker_refusing_pulls(false).await;
+        let error = engine.ensure_probe_image().await.expect_err("refused");
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let text = error.to_string();
+        assert!(
+            text.contains("own isolation probe") && text.contains("toomanyrequests"),
+            "{text}"
+        );
     }
 
     /// A Docker that refuses a start when `start_fails`, and reports the container's
