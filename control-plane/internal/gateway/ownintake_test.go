@@ -7,9 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/ownname"
@@ -75,7 +78,7 @@ func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 		PresentKey: func(context.Context, [32]byte) ([32]byte, error) { return f.presentKey, nil },
 	}
 	if f.recordOK {
-		cfg.RecordCheck = func(context.Context, string, [32]byte) ownname.Outcome { return ownname.AgreedPresent }
+		cfg.RecordCheck = perHash(func([32]byte) ownname.Outcome { return ownname.AgreedPresent })
 	}
 	in, err := NewOwnIntake(cfg)
 	if err != nil {
@@ -297,12 +300,12 @@ func TestOwnIntakeHandsOverOnlyWhenTheOldRecordIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := holder.cfg
-	cfg.RecordCheck = func(_ context.Context, _ string, h [32]byte) ownname.Outcome {
+	cfg.RecordCheck = perHash(func(h [32]byte) ownname.Outcome {
 		if h == newH {
 			return ownname.AgreedPresent
 		}
 		return ownname.AgreedAbsent
-	}
+	})
 	handover, err := NewOwnIntake(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -361,12 +364,12 @@ func TestOwnIntakeAFailedCheckDoesNotTakeTheName(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := in.cfg
-	cfg.RecordCheck = func(_ context.Context, _ string, h [32]byte) ownname.Outcome {
+	cfg.RecordCheck = perHash(func(h [32]byte) ownname.Outcome {
 		if h == newH {
 			return ownname.AgreedPresent // the new record agrees; the old one cannot be checked
 		}
 		return ownname.Unknown
-	}
+	})
 	unknown, err := NewOwnIntake(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -482,6 +485,17 @@ func TestOwnIntakeRefusesANewPairWhenTheFloorIsFull(t *testing.T) {
 	}
 }
 
+// perHash adapts a per-hash judge to the record check: every hash is judged on the same call.
+func perHash(f func(h [32]byte) ownname.Outcome) OwnRecordCheck {
+	return func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {
+		out := make([]ownname.Outcome, len(wants))
+		for i, w := range wants {
+			out[i] = f(w)
+		}
+		return out
+	}
+}
+
 // DN32: a withdrawal for a name with no proof writes nothing.
 func TestOwnIntakeAWithdrawalWithNoProofWritesNothing(t *testing.T) {
 	f := newOwnFixture(t)
@@ -529,5 +543,170 @@ func TestOwnIntakeLeaseEndClearsItsPairs(t *testing.T) {
 	in.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("the floor kept %d pairs of an ended lease", n)
+	}
+}
+
+// DN27: a recorded name whose record is later absent closes only after the one-hour grace,
+// and a restart checks it again before it is served.
+func TestOwnSweepClosesAfterTheGraceAndAfterARestart(t *testing.T) {
+	f := newOwnFixture(t)
+	clock := time.Unix(1_000_000, 0)
+	path := filepath.Join(t.TempDir(), "state.json")
+	cfg := f.intake(t, true).cfg
+	cfg.StatePath = path
+	cfg.Now = func() time.Time { return clock }
+	in, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("declaration answered %d", code)
+	}
+	present := false
+	cfg.RecordCheck = func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {
+		out := make([]ownname.Outcome, len(wants))
+		for i := range wants {
+			if present {
+				out[i] = ownname.AgreedPresent
+			} else {
+				out[i] = ownname.AgreedAbsent
+			}
+		}
+		return out
+	}
+	in.cfg.RecordCheck = cfg.RecordCheck
+	in.cfg.Head = cfg.Head
+	in.Sweep(context.Background())
+	if f.table.Len() != 1 {
+		t.Fatal("an absent record closed the name at once, before the grace")
+	}
+	clock = clock.Add(61 * time.Minute)
+	in.Sweep(context.Background())
+	if f.table.Len() != 0 {
+		t.Fatal("the name stayed open after an hour of agreed absence")
+	}
+	// Restart: the record is present again. The name is served only after a sweep checks it.
+	present = true
+	restarted, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.table.Len() != 0 {
+		t.Fatal("a restart served a name before its record was checked")
+	}
+	restarted.Sweep(context.Background())
+	if f.table.Len() != 1 {
+		t.Fatal("a sweep after the restart did not open the name on its present record")
+	}
+}
+
+// DN26: the old holder and the new record are judged in one lookup.
+func TestOwnIntakeJudgesTheOldHolderInOneLookup(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first holder answered %d", code)
+	}
+	other, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer2 := [32]byte{}
+	copy(consumer2[:], other.PublicKey()[:32])
+	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2}
+	copy(f.presentKey[:], other.PublicKey()[:32])
+	f.priv = other
+	newDecl := ownname.Declaration{FullName: "shop.example.com", Key: other.PublicKey(), Lease: 7, Genesis: f.genesis, Gateway: f.gateway, Port: 8443, Revision: 2, Expiry: 5000}
+	for i := range newDecl.Salt {
+		newDecl.Salt[i] = 0x9
+	}
+	newH, err := newDecl.RecordHashOf(f.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	cfg := in.cfg
+	cfg.RecordCheck = func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {
+		calls++
+		out := make([]ownname.Outcome, len(wants))
+		for i, w := range wants {
+			if w == newH {
+				out[i] = ownname.AgreedPresent
+			} else {
+				out[i] = ownname.AgreedAbsent
+			}
+		}
+		return out
+	}
+	handover, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, handover.Handler(), f.declaration(t, "shop.example.com", 7, 2)); code != http.StatusNoContent {
+		t.Fatalf("hand-over answered %d", code)
+	}
+	if calls != 1 {
+		t.Fatalf("the hand-over made %d lookups, want one", calls)
+	}
+}
+
+// DN35: requests at the same time cannot pass the per-lease bound.
+func TestOwnIntakeConcurrentRequestsKeepThePairBound(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	var wg sync.WaitGroup
+	for i := 0; i < 3*maxOwnPairsPerLease; i++ {
+		name := "n" + strconv.Itoa(i) + ".example.com"
+		body := f.declaration(t, name, 7, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = ownPost(t, in.Handler(), body)
+		}()
+	}
+	wg.Wait()
+	in.mu.Lock()
+	n := 0
+	for _, r := range in.revisions {
+		if r.Lease == 7 {
+			n++
+		}
+	}
+	in.mu.Unlock()
+	if n > maxOwnPairsPerLease {
+		t.Fatalf("%d pairs for one lease, the bound is %d", n, maxOwnPairsPerLease)
+	}
+}
+
+// DN31: the per-account bound refuses a new pair for an account at its bound.
+func TestOwnIntakePerAccountBound(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	acc := hex.EncodeToString(f.priv.PublicKey()[:32])
+	in.mu.Lock()
+	for i := 0; i < maxOwnPairsPerAccount; i++ {
+		in.revisions[revKey(uint64(1000+i), "x.example.com")] = ownRev{Revision: 1, Lease: uint64(1000 + i), Account: acc}
+	}
+	in.mu.Unlock()
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusServiceUnavailable {
+		t.Fatalf("an account at its pair bound answered %d", code)
+	}
+}
+
+// DN34: a state file that cannot be read turns saves off, so a later save cannot overwrite it.
+func TestOwnIntakeAReadErrorTurnsSavesOff(t *testing.T) {
+	f := newOwnFixture(t)
+	dir := t.TempDir()
+	cfg := f.intake(t, true).cfg
+	cfg.StatePath = dir // a directory: reading it fails, and it is not a malformed file
+	in, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.saveOff {
+		t.Fatal("a state file that could not be read left saves on")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal("the unreadable state was touched")
 	}
 }
