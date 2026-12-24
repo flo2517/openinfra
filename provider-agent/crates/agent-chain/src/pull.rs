@@ -2071,6 +2071,20 @@ mod tests {
         DeliveryFixture,
         Vec<tokio::sync::watch::Sender<MailboxMode>>,
     ) {
+        let (fx, mut senders) = delivery_fixture_for_leases(seed_byte, vec![(7, modes)]).await;
+        (fx, senders.remove(0))
+    }
+
+    /// PQ19: the fixture with several scheduled leases of this provider. Each lease has its own
+    /// loopback mailboxes, one per mode, and its own on-chain locators. Returns one list of mode
+    /// setters per lease, in the order given.
+    async fn delivery_fixture_for_leases(
+        seed_byte: u8,
+        leases: Vec<(u64, Vec<MailboxMode>)>,
+    ) -> (
+        DeliveryFixture,
+        Vec<Vec<tokio::sync::watch::Sender<MailboxMode>>>,
+    ) {
         let (identity, account, identity_dir) = test_identity(seed_byte);
         let chain = Arc::new(TestChain::new());
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2092,66 +2106,7 @@ mod tests {
         let seed = [seed_byte; 32];
         let private = crate::hybridkem::PrivateKey::from_seed(&seed).expect("test seed parses");
 
-        // One loopback mailbox per mode: a minimal HTTP/1.1 responder (the
-        // request line's path decides nothing -- the mode does). Each mailbox
-        // has its own mode channel, so a test can steer them independently
-        // (the owner review's DoS tests: one mailbox mismatches or 410s while
-        // another holds the correct envelope).
-        assert!(
-            !modes.is_empty() && modes.len() <= 2,
-            "the on-chain DeliveryLocators bound is 2 (the codec refuses more)"
-        );
-        let mut mode_senders = Vec::with_capacity(modes.len());
-        let mut mailbox_urls = Vec::with_capacity(modes.len());
-        let mut mailbox_handles = Vec::with_capacity(modes.len());
-        for mode in modes {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mailbox");
-            let addr = listener.local_addr().expect("mailbox addr");
-            mailbox_urls.push(format!("http://{addr}"));
-            let (mode_tx, mode_rx) = tokio::sync::watch::channel(mode);
-            mode_senders.push(mode_tx);
-            let handle = tokio::spawn(async move {
-                let mut mode_rx = mode_rx;
-                loop {
-                    let Ok((mut socket, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let mode = mode_rx.borrow_and_update().clone();
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                        let mut buf = vec![0u8; 4096];
-                        let read = socket.read(&mut buf).await.unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buf[..read]).to_string();
-                        let (status, body): (&str, Vec<u8>) = match mode {
-                            MailboxMode::Envelope(envelope) => ("200 OK", envelope),
-                            MailboxMode::NotFound => ("404 Not Found", Vec::new()),
-                            MailboxMode::Gone => ("410 Gone", Vec::new()),
-                        };
-                        let mut response = format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .into_bytes();
-                        response.extend_from_slice(&body);
-                        let _ = socket.write_all(&response).await;
-                        let _ = socket.shutdown().await;
-                        tracing::debug!(%request, "loopback mailbox answered");
-                    });
-                }
-            });
-            mailbox_handles.push(handle);
-        }
-        let mailbox = tokio::spawn(async move {
-            for handle in mailbox_handles {
-                let _ = handle.await;
-            }
-        });
-
-        // The lease + its scheduled record + the chain clock + the on-chain
-        // delivery locator pointing at the mailbox.
-        let lease_id = 7u64;
+        // The spec and the lease that commits to it. Every lease here commits to the same spec.
         let spec = {
             // The pinned serialization's payload must scan as proto3 (a valid
             // top-level field), and the lease commits to its v2 hash.
@@ -2161,24 +2116,85 @@ mod tests {
         };
         let mut lease = active_lease(account);
         lease.resource_hash = codec::spec_hash_v2(&spec);
-        chain.with_lease(lease_id, &lease);
-        chain.with_scheduled(lease_id, &scheduled_record(account, 90));
         chain.storage.lock().unwrap().insert(
             codec::timestamp_now_storage_key(),
             1_700_000_000_000u64.to_le_bytes().to_vec(),
         );
-        // Every mailbox is an on-chain delivery locator (the tenant named
-        // them in schedule_workload; the codec's bound is 2).
-        let mut locator_value = codec::compact_encode(mailbox_urls.len() as u64);
-        for url in &mailbox_urls {
-            let mut locator = [0u8; 128];
-            locator[..url.len()].copy_from_slice(url.as_bytes());
-            locator_value.extend_from_slice(&locator);
+
+        // One loopback mailbox per mode, per lease: a minimal HTTP/1.1 responder (the
+        // request line's path decides nothing -- the mode does). Each mailbox
+        // has its own mode channel, so a test can steer them independently
+        // (the owner review's DoS tests: one mailbox mismatches or 410s while
+        // another holds the correct envelope).
+        let mut all_senders = Vec::with_capacity(leases.len());
+        let mut mailbox_handles = Vec::new();
+        for (lease_id, modes) in leases {
+            assert!(
+                !modes.is_empty() && modes.len() <= 2,
+                "the on-chain DeliveryLocators bound is 2 (the codec refuses more)"
+            );
+            let mut mode_senders = Vec::with_capacity(modes.len());
+            let mut mailbox_urls = Vec::with_capacity(modes.len());
+            for mode in modes {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mailbox");
+                let addr = listener.local_addr().expect("mailbox addr");
+                mailbox_urls.push(format!("http://{addr}"));
+                let (mode_tx, mode_rx) = tokio::sync::watch::channel(mode);
+                mode_senders.push(mode_tx);
+                mailbox_handles.push(tokio::spawn(async move {
+                    let mut mode_rx = mode_rx;
+                    loop {
+                        let Ok((mut socket, _)) = listener.accept().await else {
+                            return;
+                        };
+                        let mode = mode_rx.borrow_and_update().clone();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                            let mut buf = vec![0u8; 4096];
+                            let read = socket.read(&mut buf).await.unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let (status, body): (&str, Vec<u8>) = match mode {
+                                MailboxMode::Envelope(envelope) => ("200 OK", envelope),
+                                MailboxMode::NotFound => ("404 Not Found", Vec::new()),
+                                MailboxMode::Gone => ("410 Gone", Vec::new()),
+                            };
+                            let mut response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            response.extend_from_slice(&body);
+                            let _ = socket.write_all(&response).await;
+                            let _ = socket.shutdown().await;
+                            tracing::debug!(%request, "loopback mailbox answered");
+                        });
+                    }
+                }));
+            }
+            all_senders.push(mode_senders);
+
+            // The lease + its scheduled record + the on-chain delivery locators pointing at its
+            // mailboxes (the tenant named them in schedule_workload; the codec's bound is 2).
+            chain.with_lease(lease_id, &lease);
+            chain.with_scheduled(lease_id, &scheduled_record(account, 90));
+            let mut locator_value = codec::compact_encode(mailbox_urls.len() as u64);
+            for url in &mailbox_urls {
+                let mut locator = [0u8; 128];
+                locator[..url.len()].copy_from_slice(url.as_bytes());
+                locator_value.extend_from_slice(&locator);
+            }
+            chain.storage.lock().unwrap().insert(
+                codec::delivery_locators_storage_key(lease_id),
+                locator_value,
+            );
         }
-        chain.storage.lock().unwrap().insert(
-            codec::delivery_locators_storage_key(lease_id),
-            locator_value,
-        );
+        let mailbox = tokio::spawn(async move {
+            for handle in mailbox_handles {
+                let _ = handle.await;
+            }
+        });
 
         // The delivery component + the watcher wired to it.
         let handler = Arc::new(RecordingHandler {
@@ -2222,7 +2238,7 @@ mod tests {
                 _mailbox: mailbox,
                 _dirs: (dir, identity_dir),
             },
-            mode_senders,
+            all_senders,
         )
     }
 
@@ -2426,91 +2442,116 @@ mod tests {
         assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
     }
 
-    /// PQ18: a "come back soon" refusal is tried again after the short fixed wait, and that wait
-    /// does not grow. A failure doubles the wait (the test above); were this one doubled too, the
-    /// second try would come 10 s after the first and the check below would fail.
+    /// PQ18: a "come back soon" refusal waits 5 s before its next try, and the refusal after
+    /// that waits longer (a failure doubles its wait; the test above covers that).
     #[tokio::test]
-    async fn a_come_back_soon_refusal_is_tried_again_after_the_short_fixed_wait() {
+    async fn a_come_back_soon_refusal_waits_five_seconds_then_longer() {
         let spec = delivery_spec_bytes();
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x88; 32]).expect("test seed");
         let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
         let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
         let (fx, _senders) = delivery_fixture(0x88, vec![MailboxMode::Envelope(envelope)]).await;
-        let wait = crate::delivery::RETRY_FIRST + Duration::from_millis(200);
+        let short = crate::delivery::RETRY_FIRST + Duration::from_millis(200);
 
         fx.handler
             .later
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        fx.chain
+            .finalized_number
+            .store(101, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
         until_settled(&fx.watcher, 7).await;
 
-        // Refused "come back soon": the next try waits, as after a failure.
-        fx.chain
-            .finalized_number
-            .store(101, std::sync::atomic::Ordering::SeqCst);
-        let early = fx.watcher.scan_once().await.expect("scan");
-        assert_eq!(
-            early.specs_delivered, 0,
-            "the lease waits before its next try"
-        );
-
-        // The short wait is over, and the second refusal is again a short wait: not doubled.
-        tokio::time::sleep(wait).await;
+        // The first "come back soon" waits 5 s.
         fx.chain
             .finalized_number
             .store(102, std::sync::atomic::Ordering::SeqCst);
-        let outcome = fx.watcher.scan_once().await.expect("scan");
+        let early = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(
-            outcome.specs_delivered, 1,
-            "the second try comes after the short wait"
+            early.specs_delivered, 0,
+            "the lease waits 5 s before its next try"
         );
-        until_settled(&fx.watcher, 7).await;
 
-        // The hook is ready: the next try delivers, and nothing was recorded while it refused.
-        fx.handler
-            .later
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(short).await;
         fx.chain
             .finalized_number
             .store(103, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
-        assert_eq!(outcome.specs_delivered, 1, "the third try delivers");
+        assert_eq!(outcome.specs_delivered, 1, "the second try comes after 5 s");
         until_settled(&fx.watcher, 7).await;
-        assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
+
+        // The second "come back soon" waits longer: 5 s later it is still waiting.
+        tokio::time::sleep(short).await;
+        fx.chain
+            .finalized_number
+            .store(104, std::sync::atomic::Ordering::SeqCst);
+        let waiting = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            waiting.specs_delivered, 0,
+            "the second refusal waits longer than the first"
+        );
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
     }
 
-    /// PQ19: the scan's start moves only when a deploy was handed off. A pass that hands nothing
-    /// off keeps the start where it was, so the next free slot goes to the lease that waited.
+    /// PQ19: the scan's start follows the last lease handed off, across passes. Lease 7 has its
+    /// envelope; lease 8 has none yet. Pass 1 hands lease 7 off (the hook refuses "come back
+    /// soon", so 7 waits 5 s), and the start must then be 7, not 8: 8 was read but not handed off.
+    /// Pass 2 starts after 7, so 8 goes first and 7 is handed off last. With the old code the start
+    /// moved on every lease read, so pass 1 ended at 8 and the check below fails.
     #[tokio::test]
-    async fn only_a_hand_off_moves_the_scan_start() {
+    async fn the_scan_start_follows_the_last_hand_off_across_passes() {
         let spec = delivery_spec_bytes();
-        let private = crate::hybridkem::PrivateKey::from_seed(&[0x77; 32]).expect("test seed");
-        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
-        let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
-        let (fx, senders) = delivery_fixture(0x77, vec![MailboxMode::NotFound]).await;
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x99; 32]).expect("test seed");
+        let seal_for = |lease_id: u64| {
+            let info = crate::hybridkem::envelope_info(&[0xaa; 32], lease_id);
+            crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal")
+        };
+        let (fx, senders) = delivery_fixture_for_leases(
+            0x99,
+            vec![
+                (7, vec![MailboxMode::Envelope(seal_for(7))]),
+                (8, vec![MailboxMode::NotFound]),
+            ],
+        )
+        .await;
 
-        // Nothing to deploy yet: the lease is read, not handed off, and the start stays put.
-        let outcome = fx.watcher.scan_once().await.expect("scan");
-        assert_eq!(outcome.specs_delivered, 0);
-        assert_eq!(
-            fx.watcher.lock_state().last_scheduled_served,
-            None,
-            "a pass with no hand-off must not move the scan start"
-        );
-
-        // The envelope arrives: the lease is handed off, and only then does the start move.
-        senders[0]
-            .send(MailboxMode::Envelope(envelope))
-            .expect("mailbox mode channel live");
+        // Pass 1: lease 7 is handed off and refused "come back soon"; lease 8 has nothing yet.
+        fx.handler
+            .later
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         fx.chain
             .finalized_number
             .store(101, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
-        assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
-        assert_eq!(fx.watcher.lock_state().last_scheduled_served, Some(7));
+        assert_eq!(outcome.specs_delivered, 1, "pass 1 hands off lease 7 only");
         until_settled(&fx.watcher, 7).await;
+        assert_eq!(
+            fx.watcher.lock_state().last_scheduled_served,
+            Some(7),
+            "pass 1 ends at its last hand-off, not at the last lease it read"
+        );
+
+        // Pass 2, once lease 7's 5 s wait is over and lease 8's envelope has arrived.
+        tokio::time::sleep(crate::delivery::RETRY_FIRST + Duration::from_millis(200)).await;
+        fx.handler
+            .later
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        senders[1][0]
+            .send(MailboxMode::Envelope(seal_for(8)))
+            .expect("mailbox mode channel live");
+        fx.chain
+            .finalized_number
+            .store(102, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 2, "pass 2 hands off both leases");
+        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, 8).await;
+        assert_eq!(
+            fx.watcher.lock_state().last_scheduled_served,
+            Some(7),
+            "pass 2 began after lease 7, so lease 8 went first and lease 7 was handed off last"
+        );
     }
 
     #[tokio::test]
