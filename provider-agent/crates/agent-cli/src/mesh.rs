@@ -19,6 +19,7 @@ use agent_core::identity::IdentityManager;
 use agent_core::local_state::{LocalState, WorkloadPhase, WorkloadRecord, WorkloadRuntime};
 use agent_core::AgentConfig;
 use agent_mesh::addressing::port_range;
+use agent_mesh::cadence::Cadence;
 use agent_mesh::controller::{
     AccountId, Arrived, BlockHash, Controller, Head, LeaseState, Link, LocalLease, Membership,
     MeshChain, NetworkTag, Now, PeerRecords, Report, Turn,
@@ -27,10 +28,10 @@ use agent_mesh::protocol::HelperClient;
 use agent_mesh::reconcile::PeerState;
 use agent_mesh::secret::Key;
 use anyhow::Context;
-use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 
-/// Below ADR-065 §8's bound of 15 seconds, leaving room for a slow pass.
+/// A pass follows each finalized head; this is the longest without one. It is
+/// below ADR-065 §8's bound of 15 seconds, leaving room for a slow pass.
 const PERIOD: Duration = Duration::from_secs(10);
 // ADR-065 Amendment 1: its dialling figures hold only at this cadence.
 const _: () = assert!(PERIOD.as_secs() <= 15);
@@ -237,6 +238,7 @@ impl Mesh {
             self.directory.join(EXCHANGE_FILE),
         )
         .with_context(|| format!("mesh state in {}", self.directory.display()))?;
+        let chain = self.chain.clone();
         // Refusing to start is the loud answer to a state that cannot be read;
         // the helper then removes the interfaces nobody looks after.
         let mut controller = Controller::open(
@@ -253,11 +255,11 @@ impl Mesh {
         let local_state = self.local_state;
         tokio::spawn(async move {
             info!("the mesh controller is running (ADR-065)");
-            let mut ticks = tokio::time::interval(PERIOD);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // A pass at every new finalized head, and every PERIOD without one.
+            let mut cadence = Cadence::start(chain, PERIOD);
             let mut last = BTreeMap::new();
             loop {
-                ticks.tick().await;
+                cadence.next().await;
                 // The keys of workloads that wait for the operator's word on a
                 // change of chain stay as they are.
                 if local_state.check_new_work().is_err() {
