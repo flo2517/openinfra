@@ -492,7 +492,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // Amendment 7), in new storage. No call changes and no migration.
     // 41 -> 42: submit_proof and its storage are removed, with a migration that
     // clears it (ADR-047 Amendment 6).
-    spec_version: 42,
+    // 42 -> 43: a validator's suspension follows its account (ADR-018
+    // Amendment 1), in new storage. No call changes and no migration.
+    spec_version: 43,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
