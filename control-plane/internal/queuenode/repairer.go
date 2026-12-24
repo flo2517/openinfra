@@ -18,8 +18,10 @@ type RepairQuery struct {
 	Sequence   uint64
 	Challenge  [32]byte
 	ReplicaSet [][]byte // the provider accounts the admission committed to
-	MaxEntries uint32
-	MaxBytes   uint32
+	// Certificate is the caller's replica certificate (ADR-084 Amendment 2): the answering node checks it.
+	Certificate []byte
+	MaxEntries  uint32
+	MaxBytes    uint32
 }
 
 // RepairBody is one body a peer returned. The caller checks it, never trusts it.
@@ -55,6 +57,9 @@ type Repairer struct {
 	// PresentKey returns a provider's present node key at the checker's own finalized head
 	// (ADR-049 Amendment 6, QG73). An answer must be signed by that key. A failed read refuses.
 	PresentKey func(provider [32]byte) ([32]byte, error)
+	// CallerCert is this replica's own replica certificate, attached to every repair request. Its
+	// key signs the requests (the transport's business); it is never the provider's account key.
+	CallerCert []byte
 	// Producers are the producer's composite public keys from the policy. The body's signature
 	// is checked against the one whose short id is the producer.
 	Producers [][]byte
@@ -68,6 +73,11 @@ type RepairReport struct {
 	Stored   int
 	Last     uint64 // highest sequence stored or confirmed present
 }
+
+// ErrNotHeld reports that at least W peers answered that they do not hold a sequence, so no quorum
+// holds it. It is final for this replica (QG84): it was removed by retention everywhere, or never
+// stored, and no repair can bring it back. The replica must not loop on it.
+var ErrNotHeld = errors.New("repair: no quorum holds this sequence (removed by retention or never stored); not repairable here")
 
 // ErrRepairFork reports that a healthy replica quorum holds a different entry at a sequence the
 // replica already has. Both entries are kept on disk as a fork proof; nothing is chosen.
@@ -119,14 +129,21 @@ func (r *Repairer) Repair(ctx context.Context, queueID []byte, producer [32]byte
 				continue
 			}
 			// Keep both: Append records the proof of the conflict and refuses with ErrFork.
-			_ = r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext)
+			// A write error here is not a fork: it is reported as such, and the fork proof may be missing.
+			if err := r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext); err != nil && !errors.Is(err, queuestore.ErrFork) {
+				return rep, fmt.Errorf("repair: keep the quorum entry at sequence %d: %w", seq, err)
+			}
 			return rep, ErrRepairFork{Sequence: seq, LocalHash: localHash, QuorumHash: accepted.EntryHash,
 				LocalSignature: local.Signature, QuorumSignature: accepted.Signature}
 		}
-		if err := r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext); err != nil {
+		// A normal send may have stored the same entry meanwhile (QG90): that is the same entry, not an error.
+		err = r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext)
+		if err != nil && !errors.Is(err, queuestore.ErrAlreadyStored) {
 			return rep, fmt.Errorf("repair: store sequence %d: %w", seq, err)
 		}
-		rep.Stored++
+		if err == nil {
+			rep.Stored++
+		}
 		rep.Last = seq
 	}
 	return rep, nil
@@ -156,14 +173,18 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		}
 		set = append(set, queuestore.ReplicaRef{Key: key, Provider: prov})
 	}
-	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet}
+	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	var answers []queuestore.RepairAnswer
+	notHeld := 0 // peers that answered, and said they hold no such entry
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer
 	for _, p := range r.Peers {
 		pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
 		a, found, err := p.Answer(pctx, q)
 		pcancel()
+		if err == nil && !found {
+			notHeld++
+		}
 		if err != nil || !found {
 			continue
 		}
@@ -171,6 +192,9 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		bodyPeers = append(bodyPeers, p)
 	}
 	if len(answers) < r.W {
+		if notHeld >= r.W {
+			return queuestore.AcceptedRepair{}, fmt.Errorf("%w (sequence %d)", ErrNotHeld, seq)
+		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
 	}
 	var lastErr error

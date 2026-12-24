@@ -36,6 +36,8 @@ message RepairAnswerRequest {
   // The five provider accounts of the replica set. The node recomputes the admitted commitment
   // from them, and the caller must be one of them.
   repeated bytes replica_set = 5;
+  // The caller's replica certificate (ADR-084 Amendment 2): provider-signed, naming the node key that signs the request.
+  bytes replica_certificate = 6;
 }
 
 // found is false when this replica does not hold the sequence; then nothing else is set.
@@ -55,6 +57,7 @@ message RepairReadRequest {
   uint32 max_entries = 4;   // the node caps this too
   uint32 max_bytes = 5;     // the node caps this too; a body larger than the cap ends the run
   repeated bytes replica_set = 6; // as in RepairAnswerRequest
+  bytes replica_certificate = 7;  // as in RepairAnswerRequest
 }
 
 // The entries from from_sequence on, in order, with no hole. A body is only as trusted as

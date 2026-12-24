@@ -117,6 +117,9 @@ type Config struct {
 	Certificate *queuereplica.Certificate
 	// Repair, when set, starts the repair of chains this node is behind on (QG56).
 	Repair *AutoRepair
+	// PresentKey reads a provider's present key at the finalized head (ADR-049 Amendment 6). A repair
+	// request is refused when it cannot be read.
+	PresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 }
 
 // AdmissionStore returns the admission for a queue, if the owner has handed
@@ -186,6 +189,8 @@ type Node struct {
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
 	repairLimit repairLimits
+	// presents caches the members' present keys for the repair certificate check (chain reads are bounded).
+	presents presentCache
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.

@@ -18,6 +18,19 @@ Each validator instance's signing key (`deployments/local/validators/validator-k
 
 A freshly generated validator key starts at zero balance and cannot call `register_validator` (it reserves stake out of free balance) until funded. `deployments/scripts/bootstrap-network-validators.sh` runs at the end of `make dev-up`, after the stack is healthy: for each `networkvalidator*` service actually running, it funds the corresponding key from the dedicated dev funder account (`controlplane-admin fund-account`, a plain `pallet_balances::transfer_allow_death`, no elevated origin needed; since issue #312 the funding tooling signs with the genesis-endowed funder key -- `deployments/local/certs/funder-key.pem` -- and never the Control Plane's bridge/sudo key, which the Control Plane's own submissions use, so the two no longer race on one account's nonce sequence) and then registers it (`networkvalidator register <stake>`, signed by the validator's own key, never sudo-wrapped) with `VALIDATOR_STAKE` (default `2000`, twice `MinValidatorStake`). The script is idempotent -- it checks `networkvalidator status` first and skips any validator already registered, so re-running `make dev-up` never re-funds or re-registers.
 
+## Storage challenges
+
+A validator challenges the objects that storage nodes have committed to ([ADR-080](../docs/adr/080-storage-possession-challenges.md)) only when its operator sets both of these. With neither set it does not; with one alone it does not start.
+
+| Variable | Value |
+|---|---|
+| `VALIDATOR_STORAGE_LISTEN` | `host:port` this validator listens on. Storage nodes connect to it: the node dials the validator, so the node opens no port. |
+| `VALIDATOR_STORAGE_SERVICE_ADDRESS` | The public `host:port` the nodes reach it at. The validator records it on chain. A node dials only public addresses, except on a development chain. |
+
+Opening that port to the Internet is the operator's decision. A round of a node counts only with at least 4 submissions from its committee of 5, so fewer than 4 validators with challenges on produce no passed and no failed round. The node's side is described in [provider-agent.md](provider-agent.md) (`storage.challenges`).
+
+Nothing is paid and nothing is slashed for these rounds: use them on test networks only.
+
 ## Operations
 
 ```bash
