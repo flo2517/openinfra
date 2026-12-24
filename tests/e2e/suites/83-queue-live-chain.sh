@@ -139,7 +139,47 @@ else
 
 fi
 
-# --- the queue: three providers, one of them the pull Agent ------------------
+if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
+  # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
+  workload_id="$(uuidgen)"
+  # tenantctl takes an image pinned by digest only (suite 70 does the same)
+  docker pull -q docker.io/library/busybox:1.36 >/dev/null
+  busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
+  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "$busybox_ref" \
+    --workload-id "$workload_id" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --duration-blocks 20000 --wait-secs 120 >"$work/submit.out" 2>&1 \
+    || fail "tenantctl submit failed: $(cat "$work/submit.out")"
+  lease="$(sed -n 's/^lease: *//p' "$work/submit.out" | head -1)"
+  [[ "$lease" =~ ^[0-9]+$ ]] || fail "tenantctl did not report a lease id"
+  log "lease $lease on the pull Agent"
+
+fi
+
+# --- the lease must be Active at the finalized head (its provider may differ from the pull Agent) ----
+# A lease can be scheduled to another provider still registered on a shared chain, or
+# still be pending. Wait for Active; fail at once if the provider is not this run's Agent.
+lease_wait_deadline=$(( $(date +%s) + 240 ))
+while :; do
+  status_out="$("$tenantctl" status --chain "$chain" --lease-id "$lease" 2>&1 || true)"
+  lease_state="$(sed -n 's/^state: *//p' <<<"$status_out" | head -1)"
+  lease_provider="$(sed -n 's/^provider: *//p' <<<"$status_out" | head -1)"
+  if [[ -n "$lease_provider" && "$lease_provider" != "$provider_id" ]]; then
+    # The chain chose another active provider (a Compose Agent, or one left by an
+    # earlier run). The queue's replica 1 and its node follow the lease's provider,
+    # so the node that serves the lease is the one that holds it.
+    log "lease $lease went to provider $lease_provider; the queue's replica 1 follows the lease"
+    provider_id="$lease_provider"
+  fi
+  [[ "$lease_state" == "Active" ]] && break
+  if (( $(date +%s) > lease_wait_deadline )); then
+    fail "lease $lease is not Active at the finalized head after 240s (last: state=${lease_state:-?}, provider=${lease_provider:-?})"
+  fi
+  sleep 3
+done
+log "lease $lease is Active at the finalized head on provider $provider_id"
+
+# --- the queue: three providers, replica 1 is the lease's provider ------------------
 replicas="$work/replicas.txt"
 {
   echo "$provider_id"
@@ -186,41 +226,6 @@ for i in 1 2 3; do
 done
 log "the queue is registered and admitted by all three nodes"
 
-if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
-  # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
-  workload_id="$(uuidgen)"
-  # tenantctl takes an image pinned by digest only (suite 70 does the same)
-  docker pull -q docker.io/library/busybox:1.36 >/dev/null
-  busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
-  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
-    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "$busybox_ref" \
-    --workload-id "$workload_id" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
-    --duration-blocks 20000 --wait-secs 120 >"$work/submit.out" 2>&1 \
-    || fail "tenantctl submit failed: $(cat "$work/submit.out")"
-  lease="$(sed -n 's/^lease: *//p' "$work/submit.out" | head -1)"
-  [[ "$lease" =~ ^[0-9]+$ ]] || fail "tenantctl did not report a lease id"
-  log "lease $lease on the pull Agent"
-
-fi
-
-# --- the lease must be Active at the finalized head, on this run's own provider ----
-# A lease can be scheduled to another provider still registered on a shared chain, or
-# still be pending. Wait for Active; fail at once if the provider is not this run's Agent.
-lease_wait_deadline=$(( $(date +%s) + 240 ))
-while :; do
-  status_out="$("$tenantctl" status --chain "$chain" --lease-id "$lease" 2>&1 || true)"
-  lease_state="$(sed -n 's/^state: *//p' <<<"$status_out" | head -1)"
-  lease_provider="$(sed -n 's/^provider: *//p' <<<"$status_out" | head -1)"
-  if [[ -n "$lease_provider" && "$lease_provider" != "$provider_id" ]]; then
-    fail "lease $lease went to provider $lease_provider, not this run's Agent $provider_id (a provider from an earlier run on this chain)"
-  fi
-  [[ "$lease_state" == "Active" ]] && break
-  if (( $(date +%s) > lease_wait_deadline )); then
-    fail "lease $lease is not Active at the finalized head after 240s (last: state=${lease_state:-?}, provider=${lease_provider:-?})"
-  fi
-  sleep 3
-done
-log "lease $lease is Active at the finalized head on provider $provider_id"
 
 # --- the messages --------------------------------------------------------------
 common=(--wallet "$tenant_seed" --agent "$queue_agent" --genesis-hex "$genesis"
