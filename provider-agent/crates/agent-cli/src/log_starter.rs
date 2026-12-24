@@ -58,8 +58,8 @@ pub trait LogSources: Send + Sync {
     fn storage_nodes(&self) -> Result<Vec<StorageNode>, String>;
     /// The finalized height and its block hash, `None` when the chain cannot be read.
     fn finalized(&self) -> Option<(u64, [u8; 32])>;
-    /// The chain's genesis hash.
-    fn genesis(&self) -> [u8; 32];
+    /// The genesis the grant is checked against (the signing genesis, as delivery uses it).
+    fn genesis(&self) -> Result<[u8; 32], String>;
     /// The lease's consumer: the account whose key signs the grant (SG53).
     fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String>;
     /// The clock, in seconds since the Unix epoch (a grant's `not_after_unix` may only shorten).
@@ -128,7 +128,7 @@ impl SessionStarter for LogStarter {
             .sources
             .consumer(lease_id)
             .map_err(StartError::Refused)?;
-        let genesis = self.sources.genesis();
+        let genesis = self.sources.genesis().map_err(StartError::Refused)?;
         let finalized = self.sources.finalized();
         let now = self.sources.now_unix();
         let expiry = check_live(
@@ -396,8 +396,8 @@ mod tests {
         fn finalized(&self) -> Option<(u64, [u8; 32])> {
             self.finalized
         }
-        fn genesis(&self) -> [u8; 32] {
-            [9; 32]
+        fn genesis(&self) -> Result<[u8; 32], String> {
+            Ok([9; 32])
         }
         fn consumer(&self, _lease_id: u64) -> Result<[u8; 32], String> {
             Ok(crate::log_grant::tests::consumer())
@@ -595,8 +595,8 @@ mod tests {
             fn finalized(&self) -> Option<(u64, [u8; 32])> {
                 Some((1, [0; 32]))
             }
-            fn genesis(&self) -> [u8; 32] {
-                [9; 32]
+            fn genesis(&self) -> Result<[u8; 32], String> {
+                Ok([9; 32])
             }
             fn consumer(&self, _: u64) -> Result<[u8; 32], String> {
                 Ok([0xEE; 32])
