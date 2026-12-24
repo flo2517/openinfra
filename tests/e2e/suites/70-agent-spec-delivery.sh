@@ -1028,6 +1028,13 @@ else
   r1_refused() { r1_since_mark | grep -q "is not on record for its provider"; }
   wait_until 120 3 "row R1: the Agent to be refused" r1_refused \
     || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row R1: the Agent was not refused for the missing record (see $agent_dir/start.log)"; }
+  # The refusal is in the log. Drop the heartbeat entry the Agent wrote before it,
+  # so a live entry read after the join can only come from a heartbeat accepted
+  # after the join.
+  redis_exec DEL "openinfra:heartbeat:$provider_id" >/dev/null \
+    || fail "row R1: could not remove the Agent's heartbeat entry"
+  [[ "$(redis_exec EXISTS "openinfra:heartbeat:$provider_id" | tr -d '\r[:space:]')" == "0" ]] \
+    || fail "row R1: the Agent's heartbeat entry is still there after its removal"
 
   r1_joined() { r1_since_mark | grep -q "joined again: the new certificate is stored"; }
   wait_until 300 5 "row R1: the Agent to join again by itself" r1_joined \
