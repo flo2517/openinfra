@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_chain::granted_store::{Backoff, Expiry, QuorumPutter};
 use agent_chain::hybridkem::PublicKey;
@@ -364,6 +364,9 @@ fn run_pump(
 
 /// How many times a failed stream is reopened before the container is given up (SG59).
 const MAX_REOPENS: u32 = 20;
+/// A stream that has worked this long before it failed starts the count again, so reopens are
+/// counted per failure, not over the container's whole life (SG59).
+const REOPEN_RESET_AFTER: Duration = Duration::from_secs(60);
 /// The first wait before a reopen; it doubles up to `REOPEN_MAX_WAIT` (SG59).
 const REOPEN_FIRST_WAIT: Duration = Duration::from_millis(500);
 const REOPEN_MAX_WAIT: Duration = Duration::from_secs(30);
@@ -406,7 +409,9 @@ async fn pump_container<F, S>(
     let mut reopens = 0u32;
     let mut wait = REOPEN_FIRST_WAIT;
     let mut from_now = false;
+    let mut attempt_started;
     loop {
+        attempt_started = Instant::now();
         // Where each stream of this container resumes (SG52): from its own last sealed line, from
         // the start when the stream never sealed, or as a declared gap when no position is known.
         let now = session.restart_now();
@@ -480,9 +485,19 @@ async fn pump_container<F, S>(
             Ok(()) => return,
             Err(error) => error,
         };
+        // A stream that worked for a while before this failure is a new failure, not the next of a
+        // run of them, so the count starts again (SG59).
+        if attempt_started.elapsed() >= REOPEN_RESET_AFTER {
+            reopens = 0;
+            wait = REOPEN_FIRST_WAIT;
+        }
         reopens += 1;
         if reopens > MAX_REOPENS {
-            tracing::warn!(container_id = container, %error, "tenant logs: the stream failed too often; this container's logs stop");
+            // Given up: the loss is declared on each stream, and the Agent's log says so (SG59).
+            for stream in [Stream::Stdout, Stream::Stderr] {
+                session.declare_gap(stream);
+            }
+            tracing::error!(container_id = container, %error, reopens, "tenant logs: the stream failed too often; a gap is declared and this container's logs stop");
             return;
         }
         tracing::warn!(container_id = container, %error, reopens, "tenant logs: the stream failed; sealing, then reopening");
