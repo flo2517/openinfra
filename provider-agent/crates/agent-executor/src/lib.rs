@@ -890,7 +890,10 @@ impl BollardEngine {
         let pull = async {
             while let Some(event) = stream.next().await {
                 event.map_err(|error| {
-                    ExecutorError::Engine(format!("pulling image {image}: {error}"))
+                    ExecutorError::Engine(format!(
+                        "pulling image {image}: {}",
+                        function_target::pull_error_detail(&error)
+                    ))
                 })?;
             }
             Ok(())

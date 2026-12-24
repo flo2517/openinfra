@@ -336,6 +336,27 @@ pub const FETCH_BACKOFF: Duration = Duration::from_secs(5);
 /// it is tried a few times with a growing wait, not refused at once.
 pub const MAX_MISSING_TRIES: u32 = 6;
 
+/// How long a node may stay unreachable before a deployment is refused: a node can come back, so
+/// it is retried for this long, with the growing wait of [`missing_wait`], then refused naming it.
+pub const UNREACHABLE_BOUND: Duration = Duration::from_secs(30 * 60);
+
+/// The outcome of a fetch whose node was unreachable for `elapsed`: a retry, or a final refusal
+/// naming the node once the bound has passed.
+pub fn unreachable_outcome(
+    elapsed: Duration,
+    reason: String,
+) -> crate::function_tie::FunctionFetchError {
+    use crate::function_tie::FunctionFetchError as E;
+    if elapsed >= UNREACHABLE_BOUND {
+        E::Refused(format!(
+            "a storage node stayed unreachable for {} minutes: {reason}",
+            UNREACHABLE_BOUND.as_secs() / 60
+        ))
+    } else {
+        E::NotYet(reason)
+    }
+}
+
 /// The wait before the next try of a fetch that found its object on no holder: five seconds after
 /// the first try, doubling each time, capped at five minutes.
 pub fn missing_wait(tries: u32) -> Duration {
@@ -355,6 +376,8 @@ pub struct FetchSlots {
     not_before: BTreeMap<LeaseKey, Instant>,
     /// Tries per lease whose object was on no holder (see [`MAX_MISSING_TRIES`]).
     missing: BTreeMap<LeaseKey, u32>,
+    /// When each lease's node was first unreachable, cleared on success (see [`UNREACHABLE_BOUND`]).
+    unreachable_since: BTreeMap<LeaseKey, Instant>,
     /// RD3c: the reads abandoned for a lease, each with its helper's "finished" flag. While one
     /// is unfinished, its account starts no fetch, and the overall cap counts it.
     stuck: Vec<(LeaseKey, Arc<AtomicBool>)>,
@@ -447,6 +470,7 @@ impl FetchSlots {
         match result {
             Ok(reference) => {
                 self.missing.remove(&key);
+                self.unreachable_since.remove(&key);
                 self.ready.insert(key, reference);
             }
             Err(FunctionFetchError::Refused(reason)) => {
@@ -465,6 +489,11 @@ impl FetchSlots {
 
     /// IL11/IL12: a refusal for good decided outside a fetch (a deploy the Agent refused for
     /// good). The lease keeps no ready answer and starts nothing more.
+    /// When `key`'s node was first found unreachable (`now` the first time).
+    pub fn note_unreachable(&mut self, key: LeaseKey, now: Instant) -> Instant {
+        *self.unreachable_since.entry(key).or_insert(now)
+    }
+
     /// Counts one more try of `key` whose object was on no holder; returns the tries so far.
     pub fn note_missing(&mut self, key: LeaseKey) -> u32 {
         let tries = self.missing.entry(key).or_insert(0);
@@ -1653,5 +1682,44 @@ mod missing_object_tests {
         let hold = *slots.not_before.get(&k).expect("a hold after a retry");
         assert!(hold.duration_since(now) >= missing_wait(3) - Duration::from_millis(50));
         assert!(hold.duration_since(now) > FETCH_BACKOFF);
+    }
+}
+
+#[cfg(test)]
+mod unreachable_tests {
+    use super::*;
+    use crate::function_tie::FunctionFetchError as E;
+
+    #[test]
+    fn unreachable_retries_until_the_bound_then_refuses_naming_the_node() {
+        let reason = "layer sha256:aa: the node could not be reached".to_string();
+        assert!(matches!(
+            unreachable_outcome(Duration::from_secs(0), reason.clone()),
+            E::NotYet(_)
+        ));
+        assert!(matches!(
+            unreachable_outcome(UNREACHABLE_BOUND - Duration::from_secs(1), reason.clone()),
+            E::NotYet(_)
+        ));
+        match unreachable_outcome(UNREACHABLE_BOUND, reason.clone()) {
+            E::Refused(text) => {
+                assert!(text.contains("stayed unreachable for 30 minutes"), "{text}");
+                assert!(text.contains("could not be reached"), "{text}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreachable_since_is_kept_until_success() {
+        let mut slots = FetchSlots::default();
+        let key = LeaseKey {
+            tenant: TenantAccount::from_committed_lease([7; 32]),
+            lease: 1,
+        };
+        let first = Instant::now();
+        assert_eq!(slots.note_unreachable(key.clone(), first), first);
+        let later = first + Duration::from_secs(60);
+        assert_eq!(slots.note_unreachable(key.clone(), later), first);
     }
 }

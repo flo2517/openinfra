@@ -316,7 +316,13 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                     };
                     tracing::info!(lease_id, outcome = %fetch_outcome, "image layers: fetch returned");
                     let result = match fetched {
-                        Ok(Ok(())) => match pull.pull_reference(tenant, lease_id, &digest).await {
+                        Ok(Ok(())) => match {
+                            let pulled = pull.pull_reference(tenant, lease_id, &digest).await;
+                            if let Err(error) = &pulled {
+                                tracing::info!(lease_id, error = ?error, "image layers: the pull through the mirror failed");
+                            }
+                            pulled
+                        } {
                             Ok(reference) => {
                                 failed_pulls.lock().map(|mut m| m.remove(&lease_id)).ok();
                                 Ok(reference)

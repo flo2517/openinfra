@@ -1237,6 +1237,9 @@ pub enum FunctionFetch {
     /// An object the fetch needs is on no holder. A retry, counted: after `MAX_MISSING_TRIES`
     /// tries it is refused, naming the object.
     Missing(String),
+    /// A node could not be reached. A retry until the bound of time passes (a node may come back),
+    /// then a refusal naming the node.
+    Unreachable(String),
 }
 
 /// The digest part of a declared image: a function declares `name@sha256:<hex>`, and the layer
@@ -1352,9 +1355,20 @@ pub fn fetch_for_function_cancellable(
                 digest,
                 error: LayerFetchError::NotFound,
             } => FunctionFetch::Missing(format!("layer {digest} is on no storage node")),
+            LeaseImageError::Manifest(LayerFetchError::Io(reason))
+                if reason.contains("could not be reached") =>
+            {
+                FunctionFetch::Unreachable(format!("the image manifest {manifest_digest}: {reason}"))
+            }
             LeaseImageError::Manifest(LayerFetchError::TimedOut)
             | LeaseImageError::Manifest(LayerFetchError::Stalled)
             | LeaseImageError::Manifest(LayerFetchError::Io(_)) => FunctionFetch::NotYet,
+            LeaseImageError::Blob {
+                digest,
+                error: LayerFetchError::Io(reason),
+            } if reason.contains("could not be reached") => {
+                FunctionFetch::Unreachable(format!("layer {digest}: {reason}"))
+            }
             LeaseImageError::Blob {
                 error:
                     LayerFetchError::TimedOut
@@ -2575,12 +2589,12 @@ mod lease_image_tests {
     }
 
     #[test]
-    fn fetch_for_function_says_not_yet_when_a_blob_is_missing() {
+    fn fetch_for_function_says_missing_when_a_blob_is_on_no_holder() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, mut store, layer) = image();
         store.remove(&layer);
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
-        assert_eq!(
+        assert!(matches!(
             fetch_for_function(
                 key(),
                 &manifest_digest,
@@ -2590,8 +2604,8 @@ mod lease_image_tests {
                 &registry,
                 &|| LiveRead::Live
             ),
-            Err(FunctionFetch::NotYet)
-        );
+            Err(FunctionFetch::Missing(_))
+        ));
     }
 
     #[test]
@@ -2919,6 +2933,20 @@ impl LayerFunctionFetch {
                     "image layers: the layer copy is not there yet; trying again"
                 );
                 E::NotYet("the layer copy is not there yet".to_string())
+            }
+            FunctionFetch::Unreachable(reason) => {
+                let since = self
+                    .registry
+                    .write()
+                    .map(|mut guard| guard.fetches().note_unreachable(key, std::time::Instant::now()))
+                    .unwrap_or_else(|_| std::time::Instant::now());
+                match crate::lease_layers::unreachable_outcome(since.elapsed(), reason.clone()) {
+                    E::Refused(text) => E::Refused(text),
+                    _ => {
+                        tracing::info!(lease, elapsed_secs = since.elapsed().as_secs(), %reason, "image layers: a node could not be reached; trying again");
+                        E::NotYet(reason)
+                    }
+                }
             }
             FunctionFetch::Missing(reason) => {
                 let tries = self
