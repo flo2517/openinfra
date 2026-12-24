@@ -138,6 +138,10 @@ else
     || fail "pull agent failed to join/start"
   agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
     || fail "could not derive the pull agent's chain account"
+  # The chain names a provider by its account, and the lease names that account. The
+  # join returns the Control Plane's provider id, which is a different identifier:
+  # comparing the lease with it failed a lease that went to this suite's own Agent.
+  provider_id="$agent_chain_account"
   wait_until 180 5 "the pull agent's on-chain resource offer" \
     "$E2E_BIN_DIR/chainverify" offer --rpc "$chain" --account "$agent_chain_account" \
     || fail "the pull agent's on-chain resource offer never landed within 180s"
