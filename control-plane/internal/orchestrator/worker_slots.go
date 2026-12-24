@@ -214,7 +214,7 @@ func (w *Worker) startOne(ctx context.Context, inFlight *sync.WaitGroup, pool *s
 // unless the step's outcome could not be recorded. The release uses its own
 // context, so it still happens when ctx has ended for shutdown.
 func (w *Worker) runClaimed(ctx context.Context, item workloadapi.Workload) {
-	stepCtx, cancelStep := context.WithCancel(ctx)
+	stepCtx, cancelStep := context.WithTimeout(ctx, w.stepLimit)
 	renewed := make(chan struct{})
 	go func() {
 		defer close(renewed)
@@ -226,7 +226,11 @@ func (w *Worker) runClaimed(ctx context.Context, item workloadapi.Workload) {
 	if err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
 		slog.Error("workload orchestration step failed", "workload_id", item.WorkloadID, "error", logText(err.Error()))
 	}
-	if errors.Is(err, errOutcomeNotRecorded) && ctx.Err() == nil {
+	// The claim is released when the step succeeded, when its retry or its
+	// terminal failure was recorded, or at shutdown. Any other outcome is left
+	// to expire, so the next pass does not run the same failing step again.
+	var recorded recordedOutcome
+	if err != nil && !errors.As(err, &recorded) && ctx.Err() == nil {
 		slog.Error("workload step outcome not recorded; its claim is left to expire", "workload_id", item.WorkloadID)
 		return
 	}
@@ -257,7 +261,10 @@ func (w *Worker) keepClaim(ctx context.Context, item workloadapi.Workload, cance
 			return
 		case <-ticker.C:
 		}
-		if err := renewer.RenewClaim(ctx, item, w.claimDuration); err != nil {
+		renewCtx, cancelRenew := context.WithTimeout(ctx, 5*time.Second)
+		err := renewer.RenewClaim(renewCtx, item, w.claimDuration)
+		cancelRenew()
+		if err != nil {
 			if ctx.Err() == nil {
 				slog.Warn("workload claim lost; its step is stopped", "workload_id", item.WorkloadID, "error", err)
 				cancelStep()

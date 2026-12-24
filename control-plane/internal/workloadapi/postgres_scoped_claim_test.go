@@ -186,3 +186,23 @@ func TestOnlyTheHolderCanRenewAClaim(t *testing.T) {
 		t.Fatalf("another worker renewed the claim: %v", err)
 	}
 }
+
+// A stop starts the attempt count again, so failed attempts from a slow lease
+// do not count against the stop that follows.
+func TestAStopStartsTheAttemptCountAgain(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	owner := insertOwner(t, ctx, pool)
+	workloadID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `INSERT INTO workloads (workload_id,request_id,owner_id,request_hash,definition,image,state,attempt_count) VALUES ($1,$2,$3,$4,$5,$6,'REQUESTED',5)`,
+		workloadID, uuid.NewString(), owner, make([]byte, 32), []byte{1}, "example.invalid/image@sha256:"+fmt.Sprintf("%064d", 0)); err != nil {
+		t.Fatal(err)
+	}
+	repository := workloadapi.NewPostgresRepository(pool)
+	stopped, err := repository.RequestStop(ctx, workloadID, uuid.NewString(), owner, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopped.AttemptCount != 0 {
+		t.Fatalf("attempt count after a stop = %d, want 0", stopped.AttemptCount)
+	}
+}

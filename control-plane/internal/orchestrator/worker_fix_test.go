@@ -310,3 +310,88 @@ func TestSlotPoolCapsOwnersAndProvidersSeparately(t *testing.T) {
 		t.Fatal("a finished pool still reports caps")
 	}
 }
+
+// badIDDispatcher confirms a deployment with a container id of an unusual form.
+type badIDDispatcher struct{}
+
+func (badIDDispatcher) DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error) {
+	return "abc\x00def", nil
+}
+func (badIDDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+	return nil
+}
+
+// A container id of an unusual form is retried, never recorded as RUNNING.
+func TestAContainerIDOfAnUnusualFormIsRetriedNotRecorded(t *testing.T) {
+	_, definition := slotTestProvider(t)
+	base := &slotStore{stopped: make(chan string, 4)}
+	base.works = []workloadapi.Workload{deployingOn("odd-1", "tenant-a", "provider", "5", definition)}
+	worker := NewWorker(base, staticDirectory{defaultProvider(t)}, activeLeases{active: map[uint64]bool{5: true}}, badIDDispatcher{}, testRanker())
+	if err := worker.SetConcurrency(1, 2, 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	worker.interval = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		worker.Run(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		base.mu.Lock()
+		retried := slices.Contains(base.retried, "odd-1")
+		released := slices.Contains(base.released, "odd-1")
+		running := len(base.running)
+		base.mu.Unlock()
+		if retried && released {
+			if running != 0 {
+				t.Fatalf("a container id of an unusual form was recorded as RUNNING")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the unusual container id was not retried and released (retried=%v released=%v)", retried, released)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	waitRunDone(t, done)
+}
+
+// A step past its limit still has its retry recorded, and its claim released.
+func TestAStepPastItsLimitIsRecordedAndReleased(t *testing.T) {
+	_, definition := slotTestProvider(t)
+	base := &slotStore{stopped: make(chan string, 4)}
+	base.works = []workloadapi.Workload{deployingOn("long-1", "tenant-a", "provider", "6", definition)}
+	worker := NewWorker(base, staticDirectory{defaultProvider(t)}, activeLeases{active: map[uint64]bool{6: true}}, slowDispatcher{delay: 10 * time.Second}, testRanker())
+	if err := worker.SetConcurrency(1, 2, 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	worker.stepLimit = 50 * time.Millisecond
+	worker.interval = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		worker.Run(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		base.mu.Lock()
+		retried := slices.Contains(base.retried, "long-1")
+		released := slices.Contains(base.released, "long-1")
+		base.mu.Unlock()
+		if retried && released {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a step past its limit was not recorded and released (retried=%v released=%v)", retried, released)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	waitRunDone(t, done)
+}

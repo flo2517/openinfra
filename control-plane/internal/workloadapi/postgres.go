@@ -374,7 +374,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -388,6 +388,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		stored.State = state
 		stored.StopRequestID = requestID
 		stored.UpdatedAt = now
+		stored.AttemptCount = 0
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Workload{}, err
@@ -423,7 +424,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -437,6 +438,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		stored.State = state
 		stored.StopRequestID = requestID
 		stored.UpdatedAt = now
+		stored.AttemptCount = 0
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Workload{}, err
