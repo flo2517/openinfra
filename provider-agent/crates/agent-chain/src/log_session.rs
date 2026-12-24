@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use agent_core::observation::{LineStamp, Record, Stream};
+use agent_core::observation::{DockerTime, LineStamp, Record, Stream};
 
 use crate::granted_store::{Backoff, Expiry, GrantedStore, Putter};
 use crate::observation_chain::{BatchWriter, ChainError};
@@ -18,6 +18,7 @@ use crate::observation_pipeline::{
     spawn_with_heads, HeightSource, Offer, PipelineConfig, PipelineError, PipelineSender,
     PipelineSlots, Running,
 };
+use crate::observation_positions::{docker_time_now, Positions, Restart};
 
 /// Why a session did not start. The lease then has no logs, and the deploy is not affected.
 #[derive(Debug)]
@@ -63,6 +64,10 @@ pub struct LeaseLogSession {
     reserved: Mutex<[u64; 2]>,
     /// Each stream's index in `numbers` and its marker file, for the bound's exact count (SG52).
     markers: Vec<(usize, std::path::PathBuf)>,
+    /// Each stream's index, whether it had sealed history, and its positions at the start (SG52).
+    restart: Vec<(usize, bool, Positions)>,
+    /// The restart's time: lines Docker logged up to it are not offered again without a position.
+    restart_now: DockerTime,
     store: Arc<GrantedStore>,
     running: Vec<Running<Arc<GrantedStore>>>,
     senders: Vec<(Stream, PipelineSender)>,
@@ -119,10 +124,25 @@ where
             stream_index(stream_writer.stream).map(|index| (index, stream_writer.marker.clone()))
         })
         .collect();
+    let restart = writers
+        .iter()
+        .filter_map(|stream_writer| {
+            stream_index(stream_writer.stream).map(|index| {
+                (
+                    index,
+                    stream_writer.writer.recorded_last().is_some(),
+                    stream_writer.writer.positions().clone(),
+                )
+            })
+        })
+        .collect();
+    let restart_now = docker_time_now();
     let mut session = LeaseLogSession {
         numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
         reserved: Mutex::new(numbers),
         markers,
+        restart,
+        restart_now,
         store,
         running: Vec::new(),
         senders: Vec::new(),
@@ -188,22 +208,7 @@ impl LeaseLogSession {
         payload: Vec<u8>,
     ) -> Option<u64> {
         let index = stream_index(stream)?;
-        let mut reserved = self.reserved.lock().ok()?;
-        let sequence = self.numbers[index].load(Ordering::SeqCst);
-        if sequence >= reserved[index] {
-            // Reserve a block before its first number goes out. A marker that cannot be written
-            // refuses the line: no number is used for it.
-            let path = self
-                .markers
-                .iter()
-                .find(|(i, _)| *i == index)
-                .map(|(_, path)| path)?;
-            let to = sequence.saturating_add(RESERVE_BLOCK);
-            reserve_marker(path, to).ok()?;
-            reserved[index] = to;
-        }
-        self.numbers[index].store(sequence + 1, Ordering::SeqCst);
-        drop(reserved);
+        let sequence = self.take_number(index)?;
         let record = Record {
             stream,
             sequence,
@@ -215,6 +220,61 @@ impl LeaseLogSession {
             None => Offer::Dropped,
         };
         Some(sequence)
+    }
+
+    /// Issues the next number of a stream, reserving a block first when the marker has none left.
+    /// None when the reservation cannot be written: no number is used then.
+    fn take_number(&self, index: usize) -> Option<u64> {
+        let mut reserved = self.reserved.lock().ok()?;
+        let sequence = self.numbers[index].load(Ordering::SeqCst);
+        if sequence >= reserved[index] {
+            let path = self
+                .markers
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, path)| path)?;
+            let to = sequence.saturating_add(RESERVE_BLOCK);
+            reserve_marker(path, to).ok()?;
+            reserved[index] = to;
+        }
+        self.numbers[index].store(sequence + 1, Ordering::SeqCst);
+        Some(sequence)
+    }
+
+    /// How a container's stream resumes after a restart (SG52): from its own last sealed line, from
+    /// the start when the stream never sealed anything, or as a gap when no position is known.
+    pub fn restart_for(&self, stream: Stream, container: &str) -> Restart {
+        let Some(index) = stream_index(stream) else {
+            return Restart::Gap;
+        };
+        match self.restart.iter().find(|(i, _, _)| *i == index) {
+            Some((_, false, _)) => Restart::Fresh,
+            Some((_, true, positions)) => match positions.get(container) {
+                Some(at) => Restart::From(at.clone()),
+                None => Restart::Gap,
+            },
+            None => Restart::Gap,
+        }
+    }
+
+    /// The restart's time (SG52).
+    pub fn restart_now(&self) -> DockerTime {
+        self.restart_now
+    }
+
+    /// Declares one gap of unknown size, on one reserved number of a stream (SG52). Its number is
+    /// the next one, so the lines after it carry on in order. False when it could not be queued.
+    pub fn declare_gap(&self, stream: Stream) -> bool {
+        let Some(index) = stream_index(stream) else {
+            return false;
+        };
+        let Some(sequence) = self.take_number(index) else {
+            return false;
+        };
+        match self.senders.iter().find(|(s, _)| *s == stream) {
+            Some((_, sender)) => sender.offer_unknown_gap(sequence, sequence) == Offer::Queued,
+            None => false,
+        }
     }
 
     /// Queues one record on its stream's pipeline, without waiting. A full or closed queue drops it.
@@ -384,7 +444,9 @@ impl<T> SessionRegistry<T> {
 mod tests {
     use super::*;
     use crate::observation_pipeline::{Marker, Resume};
+    use crate::observation_positions::Restart;
     use agent_core::observation::GapRecord;
+    use agent_core::observation::{DockerTime, LineStamp};
     use std::time::{Duration, Instant};
 
     use agent_core::composite::{CompositeKeyPair, ParamSet};
@@ -422,7 +484,17 @@ mod tests {
         }
     }
 
-    fn spec(enabled: bool, has_grant: bool, putter: NeverAnswers) -> SessionSpec<NeverAnswers> {
+    /// A store that takes every object at once, so batches are sealed and recorded.
+    struct Accepts;
+
+    #[async_trait::async_trait]
+    impl Putter for Accepts {
+        async fn put_object(&self, _: &str, _: &[u8]) -> Result<(), GrantedRefusal> {
+            Ok(())
+        }
+    }
+
+    fn spec<P: Putter>(enabled: bool, has_grant: bool, putter: P) -> SessionSpec<P> {
         SessionSpec {
             lease_id: LEASE,
             enabled,
@@ -708,5 +780,122 @@ mod tests {
                 gap: None
             }
         );
+    }
+
+    fn open_on(
+        dir: &std::path::Path,
+        recipient: &crate::hybridkem::PublicKey,
+        signer: &Arc<CompositeKeyPair>,
+    ) -> LeaseLogSession {
+        let slots = PipelineSlots::new(4);
+        for _ in 0..200 {
+            let attempt = start_session(spec(true, true, Accepts), &slots, |store| {
+                let writer = BatchWriter::open(
+                    store,
+                    dir.to_path_buf(),
+                    true,
+                    recipient.clone(),
+                    GENESIS,
+                    Arc::clone(signer),
+                )?;
+                Ok(vec![StreamWriter {
+                    stream: Stream::Stdout,
+                    writer,
+                    marker: dir.join("marker"),
+                }])
+            });
+            match attempt {
+                Ok(Some(session)) => return session,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        panic!("the folder never reopened");
+    }
+
+    fn stamped(container: &str, seconds: i64) -> Option<LineStamp> {
+        Some(LineStamp {
+            container: Arc::from(container),
+            time: DockerTime { seconds, nanos: 0 },
+        })
+    }
+
+    /// Writes three stamped lines of "c1" and ends the run, so a restart has positions to read.
+    async fn a_run_with_c1_lines(dir: &std::path::Path) {
+        create_stream(dir, LEASE, Stream::Stdout).unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let session = open_on(dir, &recipient, &signer);
+        session.offer_line(Stream::Stdout, 1_000, stamped("c1", 10), b"a".to_vec());
+        session.offer_line(Stream::Stdout, 1_000, stamped("c1", 10), b"b".to_vec());
+        session.offer_line(Stream::Stdout, 1_000, stamped("c1", 11), b"c".to_vec());
+        session.stop();
+        // The run's end is written in the background; reopening the folder waits until it is.
+        open_on(dir, &recipient, &signer).stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_resumes_each_container_from_its_own_position() {
+        let dir = tempfile::tempdir().unwrap();
+        a_run_with_c1_lines(dir.path()).await;
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let session = open_on(dir.path(), &recipient, &signer);
+        match session.restart_for(Stream::Stdout, "c1") {
+            Restart::From(at) => {
+                assert_eq!(
+                    at.time,
+                    DockerTime {
+                        seconds: 11,
+                        nanos: 0
+                    }
+                );
+                assert_eq!(at.count, 1);
+            }
+            other => panic!("expected the position, got {other:?}"),
+        }
+        assert_eq!(
+            session.restart_for(Stream::Stdout, "c2"),
+            Restart::Gap,
+            "another container has no position here"
+        );
+        session.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_or_truncated_position_file_makes_every_container_a_gap() {
+        for damage in ["delete", "truncate"] {
+            let dir = tempfile::tempdir().unwrap();
+            a_run_with_c1_lines(dir.path()).await;
+            let path = dir
+                .path()
+                .join(crate::observation_positions::POSITIONS_FILE);
+            match damage {
+                "delete" => std::fs::remove_file(&path).unwrap(),
+                _ => {
+                    let bytes = std::fs::read(&path).unwrap();
+                    std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+                }
+            }
+            let (recipient, _secret) = generate_keypair().unwrap();
+            let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+            let session = open_on(dir.path(), &recipient, &signer);
+            assert_eq!(
+                session.restart_for(Stream::Stdout, "c1"),
+                Restart::Gap,
+                "{damage}: the container is a gap, not a guess"
+            );
+            session.stop();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_that_never_sealed_starts_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        create_stream(dir.path(), LEASE, Stream::Stdout).unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let session = open_on(dir.path(), &recipient, &signer);
+        assert_eq!(session.restart_for(Stream::Stdout, "c1"), Restart::Fresh);
+        session.stop();
     }
 }
