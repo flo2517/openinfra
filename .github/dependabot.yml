@@ -1,22 +1,45 @@
+# One grouped update per ecosystem, once a month, with at most one open
+# pull request per entry, so the update queue stays small. Dependabot may still
+# open one pull request per directory listed when a directory has updates.
 version: 2
 updates:
   - package-ecosystem: gomod
-    directory: /control-plane
+    directories:
+      - /control-plane
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      go-modules:
+        patterns: ["*"]
   - package-ecosystem: cargo
-    directory: /provider-agent
+    directories:
+      - /provider-agent
+      - /blockchain
     schedule:
-      interval: weekly
-  - package-ecosystem: cargo
-    directory: /blockchain
-    schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      cargo-crates:
+        patterns: ["*"]
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /control-plane
+      - /provider-agent
+      - /blockchain
+      - /deployments/runtime-reference
+      - /tests/e2e/fn-image
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      docker-images:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      github-actions:
+        patterns: ["*"]
