@@ -204,3 +204,48 @@ func TestTheIngressPathParsesOnlyFourSlots(t *testing.T) {
 		}
 	}
 }
+
+// TestTheSweepClearsEndedLeasesAndExpiredFrames: LH21. Nobody has to GET a slot for it to go.
+func TestTheSweepClearsEndedLeasesAndExpiredFrames(t *testing.T) {
+	handler, validator, server := ingressServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	validator.withLease(6, LeaseStateActive, false)
+	f5, p5 := signedIngress(testKey(), 5, 0, 1, futureNotAfter(3600), sealedBytes())
+	f6, p6 := signedIngress(testKey(), 6, 0, 1, futureNotAfter(3600), sealedBytes())
+	if putIngressFrame(handler, 5, 0, f5, p5).Code != http.StatusOK || putIngressFrame(handler, 6, 0, f6, p6).Code != http.StatusOK {
+		t.Fatal("setup PUTs refused")
+	}
+	setLeaseState(validator, 5, LeaseStateCompleted)
+	server.SweepOnce(t.Context())
+	if server.ingress.Len() != 1 {
+		t.Fatalf("after the sweep %d leases remain, want 1 (the live one)", server.ingress.Len())
+	}
+	if got := getIngressSlot(handler, 6, 0); got.Code != http.StatusOK {
+		t.Fatalf("the live lease lost its declaration: %d", got.Code)
+	}
+}
+
+// TestASlotsNotAfterMayNotShrink: LH22's check at PUT. A withdrawal lasts at least as long as
+// every earlier frame of its slot.
+func TestASlotsNotAfterMayNotShrink(t *testing.T) {
+	handler, validator, _ := ingressServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	long, longPut := signedIngress(testKey(), 5, 0, 1, futureNotAfter(20000), sealedBytes())
+	if putIngressFrame(handler, 5, 0, long, longPut).Code != http.StatusOK {
+		t.Fatal("the first frame was refused")
+	}
+	short, shortPut := signedIngress(testKey(), 5, 0, 2, futureNotAfter(3600), sealedBytes())
+	if rec := putIngressFrame(handler, 5, 0, short, shortPut); rec.Code != http.StatusBadRequest {
+		t.Fatalf("a shorter later frame = %d, want 400", rec.Code)
+	}
+}
+
+// TestAFrameLastsAtMostOneDay: LH23. The route no longer accepts a 30-day declaration.
+func TestAFrameLastsAtMostOneDay(t *testing.T) {
+	handler, validator, _ := ingressServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	frame, put := signedIngress(testKey(), 5, 0, 1, futureNotAfter(2*24*3600), sealedBytes())
+	if rec := putIngressFrame(handler, 5, 0, frame, put); rec.Code != http.StatusBadRequest {
+		t.Fatalf("a two-day frame = %d, want 400", rec.Code)
+	}
+}

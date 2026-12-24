@@ -737,6 +737,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx, chain)
 	deleted += s.sweepPeerRecords(ctx, chain)
 	deleted += s.sweepLayers(ctx, chain)
+	deleted += s.sweepIngress(ctx, chain)
 	deleted += s.sweepSecretUpdates(ctx, chain)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, chain, leaseID)

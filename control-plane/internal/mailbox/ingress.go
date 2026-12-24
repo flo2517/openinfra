@@ -1,6 +1,7 @@
 package mailbox
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -28,8 +29,9 @@ import (
 const (
 	// MaxIngressBytes bounds one declaration frame (section 3a: 8 KiB per declaration).
 	MaxIngressBytes = 8 << 10
-	// maxIngressLifetime is the longest a frame may run from now. It matches the layers route.
-	maxIngressLifetime = 30 * 24 * 3600
+	// maxIngressLifetime is the longest a frame may run from now: one day, the lifetime a
+	// declaration has in the amendment (MaxIngressExpiryBlocks, 28800 blocks of 3 s).
+	maxIngressLifetime = 24 * 3600
 	// defaultIngressLeases and defaultIngressPerConsumer bound the store (as for the layers).
 	defaultIngressLeases      = 1024
 	defaultIngressPerConsumer = 16
@@ -48,7 +50,10 @@ var (
 	// ErrIngressExpired reports a frame whose not_after has already passed.
 	ErrIngressExpired = errors.New("mailbox: the declaration's not_after has already passed")
 	// ErrIngressLifetime reports a not_after beyond the route's maximum lifetime.
-	ErrIngressLifetime = errors.New("mailbox: the declaration's not_after is beyond the maximum lifetime (30 days)")
+	ErrIngressLifetime = errors.New("mailbox: the declaration's not_after is beyond the maximum lifetime (one day)")
+	// ErrIngressNotAfter reports a frame whose not_after is earlier than one the slot already held:
+	// a withdrawal must last at least as long as every earlier frame of its slot.
+	ErrIngressNotAfter = errors.New("mailbox: a declaration's not_after may not be earlier than the slot's earlier frames")
 	// ErrIngressConsumerLimit reports a consumer already holding its share of leases.
 	ErrIngressConsumerLimit = errors.New("mailbox: this consumer already holds its maximum number of declaration leases")
 	// ErrIngressConsumer reports a write by an account other than the lease's consumer.
@@ -76,9 +81,11 @@ func IngressPath(path string) (leaseID uint64, slot uint8, ok bool) {
 type ingressSlot struct {
 	// revision is the slot's floor: the highest revision accepted, kept until the lease ends.
 	revision uint64
-	frame    []byte
-	notAfter uint64
-	held     bool
+	// lastNotAfter is the latest not_after the slot has accepted; a later frame may not be shorter.
+	lastNotAfter uint64
+	frame        []byte
+	notAfter     uint64
+	held         bool
 }
 
 type ingressLease struct {
@@ -129,7 +136,11 @@ func (st *IngressStore) Put(leaseID uint64, slot uint8, consumer [32]byte, revis
 	if revision <= s.revision {
 		return ErrIngressRevision
 	}
+	if notAfter < s.lastNotAfter {
+		return ErrIngressNotAfter
+	}
 	s.revision = revision
+	s.lastNotAfter = notAfter
 	s.frame = frame
 	s.notAfter = notAfter
 	s.held = true
@@ -281,6 +292,8 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 			status = http.StatusTooManyRequests
 		case errors.Is(err, ErrIngressConsumer):
 			status = http.StatusForbidden
+		case errors.Is(err, ErrIngressNotAfter):
+			status = http.StatusBadRequest
 		}
 		writeError(w, status, err.Error())
 		return
@@ -310,4 +323,56 @@ func (s *Server) getIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 	w.Header().Set("Content-Length", strconv.Itoa(len(frame)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(frame)
+}
+
+// sweepIngress drops the expired frames of every slot and every lease the chain says has
+// ended, floors included (LH21: an ended lease's slots do not wait for a GET). It returns the
+// number of leases and frames removed. A lease whose check fails is kept for the next sweep.
+func (s *Server) sweepIngress(ctx context.Context, chain ChainValidator) int {
+	if s.ingress == nil {
+		return 0
+	}
+	now := uint64(time.Now().Unix())
+	removed := s.ingress.ExpireFrames(now)
+	for _, leaseID := range s.ingress.LeaseIDs() {
+		facts, exists, err := chain.Lease(ctx, leaseID)
+		if err != nil {
+			s.log.Warn("sweep: declaration check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			continue
+		}
+		if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+			if s.ingress.DeleteLease(leaseID) {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+// ExpireFrames drops the frames whose not_after has passed at now, keeping each slot's floor.
+func (st *IngressStore) ExpireFrames(now uint64) int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	removed := 0
+	for _, lease := range st.leases {
+		for i := range lease.slots {
+			s := &lease.slots[i]
+			if s.held && s.notAfter <= now {
+				s.held, s.frame = false, nil
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+// LeaseIDs lists the leases the store holds.
+func (st *IngressStore) LeaseIDs() []uint64 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ids := make([]uint64, 0, len(st.leases))
+	for id := range st.leases {
+		ids = append(ids, id)
+	}
+	return ids
 }
