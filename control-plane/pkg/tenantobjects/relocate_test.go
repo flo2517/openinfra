@@ -81,7 +81,7 @@ func TestARepairFollowsAMovedNodeAndCopiesNothing(t *testing.T) {
 	if holders := loaded.Objects["a"].Holders; !slices.Contains(holders, after) || slices.Contains(holders, before) {
 		t.Fatalf("holders: %v", holders)
 	}
-	if loaded.RecordDates[after] != 100 || loaded.Version != datedIndexVersion {
+	if loaded.RecordDates[after] != 100 || loaded.Version != copiesIndexVersion {
 		t.Fatalf("version %d, dates %v", loaded.Version, loaded.RecordDates)
 	}
 
