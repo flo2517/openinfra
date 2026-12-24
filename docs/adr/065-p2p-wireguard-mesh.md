@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (by the repository owner, in-session on 2026-12-21: the owner chose *« Accepter tel quel »* on the question *« Acceptes-tu l'ADR-065 pour que je construise le mesh P2P ? »*). This settles the five open questions at the end in the direction the Decision already takes. Delivery follows the slices below; until slice 4 passes, K8 is still reported as not passing.
+Accepted (by the repository owner, in-session on 2026-12-21: the owner chose *« Accepter tel quel »* on the question *« Acceptes-tu l'ADR-065 pour que je construise le mesh P2P ? »*). This settles the five open questions at the end in the direction the Decision already takes. Delivery follows the slices below; until slice 4 passes, K8 is still reported as not passing. Slice 4 passed on 2026-12-23 (suite 99, CI run 51451725613, head `06c3abbb`): K8 passes, with the limits recorded in `ROADMAP.md` (v4.0).
 
 This is the mesh part of the gate ADR-012 §6 names **ADR-020** ("P2P mesh and DHT discovery"), narrowed by ADR-043 §5. It covers issue #53 and kill-test row K8. It does **not** cover ingress gateways (#54), DNS (#55) or DHT discovery (#56), which stay gated.
 
