@@ -88,6 +88,7 @@ func run(args []string) error {
 	snapshotReturns := flags.Bool("snapshot-returns", false, "serve the snapshot return route (/snapshot-returns/, ADR-057 Amendment 8). Off by default: the route answers 404 and nothing is stored until the Agent sends returns. It needs the chain RPC")
 	snapshotReturnsMaxLeases := flags.Int("snapshot-returns-max-leases", mailbox.DefaultMaxSnapshotReturnLeases, "with --snapshot-returns: how many leases the return route holds records for in all (at least 4). One provider's share is a quarter of this at most")
 	snapshotReturnsPerProvider := flags.Int("snapshot-returns-leases-per-provider", mailbox.DefaultSnapshotReturnLeasesPerProvider, "with --snapshot-returns: how many leases one provider may hold return places for at once (from 1 up to a quarter of --snapshot-returns-max-leases). The byte budget stays the real limit")
+	snapshotOrdersHighest := flags.String("snapshot-orders-highest", "", "with --snapshot-orders: the file that keeps each lease's highest sequence across restarts. Required with --snapshot-orders: a restart must not reopen a sequence that was used")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
@@ -158,7 +159,12 @@ func run(args []string) error {
 		return err
 	}
 	if *snapshotOrders {
-		server.EnableSnapshotOrders(mailbox.DefaultMaxSnapshotLeases)
+		if *snapshotOrdersHighest == "" {
+			return errors.New("--snapshot-orders needs --snapshot-orders-highest: the highest sequence per lease must survive a restart")
+		}
+		if err := server.EnableSnapshotOrdersDurable(mailbox.DefaultMaxSnapshotLeases, *snapshotOrdersHighest); err != nil {
+			return err
+		}
 	}
 	if *snapshotReturns {
 		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)

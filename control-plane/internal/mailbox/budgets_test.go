@@ -90,7 +90,7 @@ func TestCachingValidatorReusesLeaseFacts(t *testing.T) {
 func TestSweepReadsEachLeaseOnce(t *testing.T) {
 	server, validator, _, _ := testServer(t)
 	validator.withLease(5, LeaseStateActive, false)
-	server.EnableSnapshotOrders(4)
+	server.enableSnapshotOrdersInMemory(4)
 	if rec := put(server, 5, validEnvelope()); rec.Code != http.StatusOK {
 		t.Fatalf("envelope: status = %d", rec.Code)
 	}
