@@ -158,6 +158,15 @@ func (c *RPCClient) BlockHash(ctx context.Context, number uint64) (string, error
 	return hash, nil
 }
 
+// GenesisHash names the chain: signed statements and transactions carry it.
+func (c *RPCClient) GenesisHash(ctx context.Context) ([32]byte, error) {
+	genesis, err := c.BlockHash(ctx, 0)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return fixedHash(genesis)
+}
+
 func (c *RPCClient) FinalizedHead(ctx context.Context) (string, error) {
 	var hash string
 	if err := c.call(ctx, "chain_getFinalizedHead", []any{}, &hash); err != nil {

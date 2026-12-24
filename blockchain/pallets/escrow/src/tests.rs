@@ -65,10 +65,10 @@ const FIXTURE_EGRESS: u64 = 512;
 const FIXTURE_INGRESS: u64 = 256;
 const FIXTURE_GPU: u64 = 0;
 const FIXTURE_SCHEMA_VERSION: u16 = 1;
-const FIXTURE_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
+const FIXTURE_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d76330045454545454545454545454545454545454545454545454545454545454545450000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
 const FIXTURE_PUBLIC_KEY_HEX: &str =
     "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
-const FIXTURE_SIGNATURE_HEX: &str = "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d871781a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d23900";
+const FIXTURE_SIGNATURE_HEX: &str = "24b200481de77c70d488f72f471ea45b8ed1446bb96a9136680b84fc24da2efd8ae54da452cb673da74cd543098da10d713d696e4de4ca11c16c76a1960a1807";
 
 /// The provider's real, registered signing key -- deterministic so tests
 /// are reproducible.
@@ -3640,7 +3640,7 @@ fn hex32(hex: &str) -> [u8; 32] {
 /// The off-chain canonical layout, built exactly the way
 /// `provider-agent/crates/agent-api/src/lib.rs`'s `metering_signed_bytes`
 /// builds it (and `control-plane/internal/metering/signing.go` mirrors):
-/// domain ++ be_u32-prefixed workload_id/lease_id strings ++ big-endian
+/// domain ++ genesis hash ++ be_u32-prefixed workload_id/lease_id strings ++ big-endian
 /// integers. Deliberately independent of the pallet's own builder: a test
 /// that signed with the builder's output and checked it against the
 /// builder would prove nothing.
@@ -3660,10 +3660,12 @@ fn off_chain_signed_bytes(
     gpu: u64,
     final_statement: bool,
 ) -> Vec<u8> {
-    const OFF_CHAIN_DOMAIN: &[u8] = b"openinfra-metering-v2\0";
+    const OFF_CHAIN_DOMAIN: &[u8] = b"openinfra-metering-v3\0";
     let lease_id_string = lease_id.to_string();
     let mut signed = Vec::new();
     signed.extend_from_slice(OFF_CHAIN_DOMAIN);
+    // The genesis hash of FRAME's test chains.
+    signed.extend_from_slice(&[0x45; 32]);
     signed.extend_from_slice(&(workload_id.len() as u32).to_be_bytes());
     signed.extend_from_slice(workload_id.as_bytes());
     signed.extend_from_slice(&(lease_id_string.len() as u32).to_be_bytes());
@@ -3736,7 +3738,7 @@ fn metering_signing_payload_matches_the_pinned_off_chain_fixture() {
                 false,
             )
         );
-        assert_eq!(crate::METERING_SIGNING_DOMAIN, b"openinfra-metering-v2\0");
+        assert_eq!(crate::METERING_SIGNING_DOMAIN, b"openinfra-metering-v3\0");
     });
 }
 
@@ -4869,9 +4871,63 @@ fn a_statement_signed_in_the_old_format_is_refused() {
         assert_ok!(fund(1_000));
         let mut evidence = periodic(normal_evidence());
         let payload = Escrow::metering_signing_payload(&evidence);
-        let mut old = b"openinfra-metering-v1\0".to_vec();
-        old.extend_from_slice(&payload[crate::METERING_SIGNING_DOMAIN.len()..]);
+        let mut old = b"openinfra-metering-v2\0".to_vec();
+        old.extend_from_slice(&payload[crate::METERING_SIGNING_DOMAIN.len() + 32..]);
         evidence.signature = provider_pair().sign(&old).0;
+        assert_noop!(stream(evidence), crate::Error::<Test>::InvalidSignature);
+    });
+}
+
+/// The upgrade to the layout that names the chain, for a lease already over: its
+/// final statement in the old form is refused, and the same totals signed again
+/// pay the provider in full, up to the payer's refund.
+#[test]
+fn a_lease_over_at_the_upgrade_is_paid_from_the_totals_signed_again() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        end_lease(LEASE);
+        let mut lost = normal_evidence();
+        let payload = Escrow::metering_signing_payload(&lost);
+        let mut old = b"openinfra-metering-v2\0".to_vec();
+        old.extend_from_slice(&payload[crate::METERING_SIGNING_DOMAIN.len() + 32..]);
+        lost.signature = provider_pair().sign(&old).0;
+        assert_noop!(
+            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, lost),
+            crate::Error::<Test>::InvalidSignature
+        );
+
+        System::set_block_number(System::block_number() + RefundWindow::get() - 1);
+        assert_noop!(
+            Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE),
+            crate::Error::<Test>::RefundWindowNotElapsed
+        );
+        let mut again = normal_evidence();
+        again.sequence += 1;
+        again.signature = provider_pair()
+            .sign(&Escrow::metering_signing_payload(&again))
+            .0;
+        let before = Balances::total_balance(&PROVIDER);
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            again
+        ));
+        let owed = Escrow::escrows(LEASE).unwrap().cumulative_charged;
+        pass_dispute_window();
+        assert_ok!(Escrow::release_payout(RuntimeOrigin::signed(OTHER), LEASE));
+        assert_eq!(owed, 10 * 2 + 20 + 5 * 3 + (3 + 2) * 5);
+        assert_eq!(Balances::total_balance(&PROVIDER) - before, owed);
+    });
+}
+
+#[test]
+fn a_statement_signed_for_another_chain_is_refused() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        let mut evidence = periodic(normal_evidence());
+        let mut other = Escrow::metering_signing_payload(&evidence);
+        other[crate::METERING_SIGNING_DOMAIN.len()] ^= 1;
+        evidence.signature = provider_pair().sign(&other).0;
         assert_noop!(stream(evidence), crate::Error::<Test>::InvalidSignature);
     });
 }
