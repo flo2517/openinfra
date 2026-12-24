@@ -873,7 +873,7 @@ These extend rules 1 to 10. Where they differ from the text above, these govern.
 
 **Retention in the mailbox.** The mailbox keeps the last three records per lease, by order sequence (rule 4), and drops them 201,600 finalized blocks after the lease's end (rule 5). The record names no volume, so the count is per lease, not per volume. Within these bounds, the mailbox's own byte limit per lease still applies: a record that would exceed it is refused, and the snapshot has no manifest (rule 8).
 
-**What the tenant checks before it signs.** After it opens the record and the manifest:
+**What the tenant checks before it signs (replaced by Amendment 9, except the first check, the signature, which stays).** After it opens the record and the manifest:
 - the record's composite signature verifies under the lease's provider key read from the finalized chain;
 - the record's `chain_genesis`, `lease_id`, `snapshot_id`, `order_sequence` and provider key id match the tenant's own order;
 - `format_version` is `1`; `chain_genesis` and `snapshot_id` match the order; `tenant_key_id` and `tenant_tsi_public_key` are the tenant's own TSI key; `serialization` is `ARCHIVE_V1`; `block_size` is 4096; `consistency` is the order's; `parent_snapshot_id` is empty;
@@ -913,9 +913,14 @@ Little-endian throughout:
 
 `magic[8] "OISNAPSM" | u16 format=1 | snapshot_id[32] | chain_genesis[32] | u64 lease_id | u64 order_sequence | volume_id[32] | u8 serialization=1 | u32 block_size=4096 | u64 stream_len | content_root[32] | pass_salt[32] | u8 consistency | u8 reserved=0 | u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)`
 
-A decoder refuses a wrong magic or format, a serialization, block size, consistency or reserved byte it does not know, a stream length out of range, a chunk count that is not the canonical cut of the stream, a chunk whose index is not its position, and trailing bytes. An encoder refuses exactly what the decoder refuses.
+A decoder refuses a wrong magic or format, a serialization, block size, consistency or reserved byte it does not know, a stream length out of range, a chunk count that is not the canonical cut of the stream, a chunk whose index is not its position, a chunk whose length is not its cut, and trailing bytes. An encoder refuses exactly what the decoder refuses.
+
+The length of each chunk is the sealed size of the blocks its place in the cut holds: 4112 bytes per block (4096 bytes of plaintext and a 16-byte tag), 256 blocks in every chunk but the last, which holds the rest. Both readers check this.
 
 ## What the tenant's client checks before it signs
+
+This list replaces the list under Amendment 8's "What the tenant checks before it signs", except that Amendment 8's first check, the signature of the return record, stays.
+
 
 1. It opens the return record and decodes the summary (rule 1).
 2. The chain genesis, lease id, snapshot id, order sequence and volume id match its own order.
