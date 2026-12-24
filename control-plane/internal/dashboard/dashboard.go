@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"math"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/frontendrelease"
 	"github.com/openinfra/network/internal/metering"
 	"github.com/openinfra/network/internal/userauth"
@@ -39,12 +41,25 @@ type RateLimiter interface {
 }
 
 type Server struct {
-	pool    *pgxpool.Pool
-	redis   redis.UniversalClient
-	chain   *blockchainbridge.RPCClient
-	wallet  *walletlogin.Service
-	users   userauth.Repository
-	limiter RateLimiter
+	// trusted names the proxies whose X-Forwarded-For header the per-client
+	// limits believe. Empty by default: the peer address is used.
+	trusted clientaddr.Trusted
+	// overviews caches the public overview for a few seconds.
+	overviews overviewCache
+	pool      *pgxpool.Pool
+	redis     redis.UniversalClient
+	chain     *blockchainbridge.RPCClient
+	wallet    *walletlogin.Service
+	users     userauth.Repository
+	limiter   RateLimiter
+	// overviewLimiter counts the builds of the public overview. It is separate
+	// from limiter (login), so a console that refreshes every few seconds does
+	// not use up the login budget.
+	overviewLimiter RateLimiter
+	// overviewBuilds shares one build per page and caps the builds running at
+	// once. buildOverview replaces loadOverview in tests; nil means loadOverview.
+	overviewBuilds overviewBuildSet
+	buildOverview  func(context.Context, overviewPagination) (Overview, error)
 	// userLimiter is the per-user request budget applied to every
 	// authenticated tenant and operator route (see requireRole). It is keyed
 	// by user ID, so it shares one budget with the gRPC interceptor and the
@@ -264,6 +279,20 @@ func New(pool *pgxpool.Pool, redisClient redis.UniversalClient, chain *blockchai
 // authenticated tenant and operator route. It is a separate method rather
 // than a constructor argument because the auth limiter passed to New is
 // keyed by client IP, a different policy from this one.
+// WithOverviewLimiter sets the limiter for rebuilds of the public overview.
+// Without one the overview is not limited, which is the test default only.
+func (s *Server) WithOverviewLimiter(limiter RateLimiter) *Server {
+	s.overviewLimiter = limiter
+	return s
+}
+
+// WithTrustedProxies sets the proxies whose X-Forwarded-For header the per-client
+// rate limits believe. With none set, the peer address is used.
+func (s *Server) WithTrustedProxies(trusted clientaddr.Trusted) *Server {
+	s.trusted = trusted
+	return s
+}
+
 func (s *Server) WithUserLimiter(limiter RateLimiter) *Server {
 	s.userLimiter = limiter
 	return s
@@ -383,15 +412,191 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
+// overviewCacheTime is how long one overview is reused. The page is public, so a
+// burst of requests must not each rebuild it from storage and the chain.
+const overviewCacheTime = 3 * time.Second
+
+// overviewCacheLimit bounds the cache: it is cleared when it grows past this.
+const overviewCacheLimit = 64
+
+type cachedOverview struct {
+	at     time.Time
+	result Overview
+}
+
+// overviewCache holds recent overviews by page. The zero value is ready to use.
+type overviewCache struct {
+	mu      sync.Mutex
+	entries map[overviewPagination]cachedOverview
+}
+
+func (c *overviewCache) get(now time.Time, pagination overviewPagination) (Overview, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[pagination]
+	if !ok || now.Sub(entry.at) >= overviewCacheTime {
+		return Overview{}, false
+	}
+	return entry.result, true
+}
+
+// getStale returns a cached page that is no more than overviewStaleTime old. It
+// is used only when the builds are full.
+func (c *overviewCache) getStale(now time.Time, pagination overviewPagination) (Overview, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[pagination]
+	if !ok || now.Sub(entry.at) >= overviewStaleTime {
+		return Overview{}, false
+	}
+	return entry.result, true
+}
+
+func (c *overviewCache) put(now time.Time, pagination overviewPagination, result Overview) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil || len(c.entries) >= overviewCacheLimit {
+		c.entries = make(map[overviewPagination]cachedOverview)
+	}
+	c.entries[pagination] = cachedOverview{at: now, result: result}
+}
+
+// overviewBuildTime bounds one overview build.
+const overviewBuildTime = 3 * time.Second
+
+// overviewMaxBuilds caps the overview builds running at once. A build never
+// waits for a slot: past the cap a visitor gets a page that is slightly older,
+// or a 503 with a retry delay.
+const overviewMaxBuilds = 4
+
+// overviewStaleTime is how old a cached page may be and still be served when
+// the builds are full.
+const overviewStaleTime = 60 * time.Second
+
+// overviewRetryAfter is the delay, in seconds, sent with a 503 when the builds
+// are full.
+const overviewRetryAfter = 3
+
+var errOverviewBusy = errors.New("overview builds are busy")
+
+// errOverviewBuildFailed is what visitors get when the build they waited for
+// ended without a result, for example because it panicked.
+var errOverviewBuildFailed = errors.New("overview build failed")
+
+type overviewBuild struct {
+	done   chan struct{}
+	result Overview
+	err    error
+}
+
+// overviewBuildSet tracks the builds in progress. The zero value is ready to use.
+type overviewBuildSet struct {
+	mu       sync.Mutex
+	inflight map[overviewPagination]*overviewBuild
+	running  int
+}
+
+// buildShared returns the page for pagination. A page is built at most once at
+// a time: visitors who arrive while it is being built wait for that build and
+// share its result. A new build starts only if fewer than overviewMaxBuilds
+// are running, otherwise it returns errOverviewBusy at once.
+func (s *Server) buildShared(parent context.Context, pagination overviewPagination) (Overview, error) {
+	set := &s.overviewBuilds
+	set.mu.Lock()
+	if set.inflight == nil {
+		set.inflight = make(map[overviewPagination]*overviewBuild)
+	}
+	if b, ok := set.inflight[pagination]; ok {
+		set.mu.Unlock()
+		<-b.done
+		return b.result, b.err
+	}
+	// A build may have ended between the caller's cache read and this lock.
+	if result, ok := s.overviews.get(s.now(), pagination); ok {
+		set.mu.Unlock()
+		return result, nil
+	}
+	if set.running >= overviewMaxBuilds {
+		set.mu.Unlock()
+		return Overview{}, errOverviewBusy
+	}
+	b := &overviewBuild{done: make(chan struct{})}
+	set.inflight[pagination] = b
+	set.running++
+	set.mu.Unlock()
+
+	// The build's outcome is recorded and its slot released in a defer, so a
+	// panicking build cannot leave the page in flight or the slot taken. The
+	// failure is set first, so a panic reports a failure to the visitors who wait.
+	result, err := Overview{}, errOverviewBuildFailed
+	func() {
+		defer func() {
+			set.mu.Lock()
+			delete(set.inflight, pagination)
+			set.running--
+			set.mu.Unlock()
+			b.result, b.err = result, err
+			close(b.done)
+		}()
+		// The build outlives the visitor who started it, so a visitor who hangs
+		// up cannot leave a half-built page for everyone else. It is bounded in time.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), overviewBuildTime)
+		defer cancel()
+		build := s.loadOverview
+		if s.buildOverview != nil {
+			build = s.buildOverview
+		}
+		result, err = build(ctx, pagination)
+		if err == nil && ctx.Err() == nil {
+			s.overviews.put(s.now(), pagination, result)
+		}
+	}()
+	return result, err
+}
+
+// overview serves the public page. A cached page costs nothing, so the limit
+// counts only the rebuilds.
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	defer cancel()
-	result, err := s.loadOverview(ctx, parseOverviewPagination(r))
-	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authoritative provider data unavailable"})
+	pagination := parseOverviewPagination(r)
+	if result, ok := s.overviews.get(s.now(), pagination); ok {
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	if !s.allowOverviewBuild(w, r) {
+		return
+	}
+	result, err := s.buildShared(r.Context(), pagination)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, result)
+	case errors.Is(err, errOverviewBusy):
+		if stale, ok := s.overviews.getStale(s.now(), pagination); ok {
+			writeJSON(w, http.StatusOK, stale)
+			return
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(overviewRetryAfter))
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "overview is busy, retry shortly"})
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authoritative provider data unavailable"})
+	}
+}
+
+// allowOverviewBuild limits the rebuilds of the public overview per client.
+// If the limiter itself is unavailable the page is still built: the page is
+// public and read-only, and a limiter outage must not blank it.
+func (s *Server) allowOverviewBuild(w http.ResponseWriter, r *http.Request) bool {
+	if s.overviewLimiter == nil {
+		return true
+	}
+	allowed, err := s.overviewLimiter.Allow(r.Context(), "overview:"+s.trusted.LimitKey(r))
+	if err != nil {
+		return true
+	}
+	if !allowed {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+		return false
+	}
+	return true
 }
 
 func (s *Server) loadOverview(ctx context.Context, pagination overviewPagination) (Overview, error) {

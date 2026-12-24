@@ -23,6 +23,7 @@ config.yaml
 data/
 deployments/local/certs/
 deployments/local/chain/
+deployments/local/sudo/
 deployments/local/validators/
 **/postgres-data/
 **/redis-data/
@@ -50,4 +51,5 @@ deployments/testnet/material/
 /out/
 
 # Local go build output of the admin command (never commit)
+/control-plane/controlplane
 /control-plane/controlplane-admin

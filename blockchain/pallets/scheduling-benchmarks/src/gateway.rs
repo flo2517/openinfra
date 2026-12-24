@@ -1,4 +1,4 @@
-//! `pallet-gateway`'s three extrinsics (ADR-069), with the longest endpoint the
+//! `pallet-gateway`'s extrinsics (ADR-069), with the longest endpoint the
 //! runtime allows.
 
 use frame_benchmarking::v2::*;
@@ -57,6 +57,24 @@ mod suite {
         _(RawOrigin::Signed(gateway.clone()));
 
         assert!(!pallet_gateway::Gateways::<T>::contains_key(&gateway));
+    }
+
+    #[benchmark]
+    fn update() {
+        let gateway = candidate::<T>();
+        assert_ok!(pallet_gateway::Pallet::<T>::register(
+            RawOrigin::Signed(gateway.clone()).into(),
+            endpoint::<T>(),
+            [1; 32],
+        ));
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(gateway.clone()), endpoint::<T>(), [2; 32]);
+
+        assert_eq!(
+            pallet_gateway::Gateways::<T>::get(&gateway).map(|record| record.transport_key),
+            Some([2; 32])
+        );
     }
 
     #[benchmark]

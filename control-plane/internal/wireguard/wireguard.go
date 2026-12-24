@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,9 @@ import (
 
 	"golang.org/x/crypto/curve25519"
 )
+
+// containerIDPattern is a Docker container ID or name: hex or name characters, starting with a letter or digit.
+var containerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 var (
 	ErrLeaseRequired = errors.New("an active lease is required for overlay allocation")
@@ -226,6 +230,14 @@ func (m *Manager) reservePortLocked() (int, error) {
 	return 0, ErrPortExhausted
 }
 
+// The overlay's default ports. They are outside the Agent mesh's default range
+// (ADR-065), so both can run on one host during the release that keeps the
+// overlay.
+const (
+	DefaultFirstPort = 52000
+	DefaultLastPort  = 52179
+)
+
 func overlayAddress(port int) string {
 	return fmt.Sprintf("10.254.%d.%d/32", (port/250)%250, port%250+1)
 }
@@ -272,7 +284,12 @@ func (b *CommandBackend) Configure(ctx context.Context, peer PeerConfig) error {
 		file.Close()
 		return err
 	}
-	if _, err := file.Write(peer.PrivateKey); err != nil {
+	// wg reads the key file as base64 text: the raw 32 bytes would be refused.
+	if len(peer.PrivateKey) != 32 {
+		file.Close()
+		return errors.New("WireGuard private key must be 32 bytes")
+	}
+	if _, err := file.WriteString(base64.StdEncoding.EncodeToString(peer.PrivateKey)); err != nil {
 		file.Close()
 		return err
 	}
@@ -289,7 +306,12 @@ func (b *CommandBackend) AttachNamespace(ctx context.Context, peer PeerConfig) e
 	// The provider-side runtime resolves the container PID and moves/configures
 	// the workload interface. This command is intentionally explicit and
 	// inspectable; no Docker socket is exposed to workloads.
-	return b.run(ctx, "openinfra-wireguard-attach", peer.ContainerID, peer.Address)
+	// The ID is checked against the form Docker uses, and passed after "--", so an
+	// Agent-supplied value can never be read as an option of the helper.
+	if !containerIDPattern.MatchString(peer.ContainerID) {
+		return errors.New("container ID is not in a valid form")
+	}
+	return b.run(ctx, "openinfra-wireguard-attach", "--", peer.ContainerID, peer.Address)
 }
 func (b *CommandBackend) DetachNamespace(ctx context.Context, peer PeerConfig) error {
 	return b.run(ctx, "openinfra-wireguard-detach", peer.ContainerID, peer.Address)
