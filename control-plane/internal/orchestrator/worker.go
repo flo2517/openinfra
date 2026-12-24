@@ -641,8 +641,6 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	return recordedOutcome{cause}
 }
 
-// ErrAgentBusy reports that the Agent cannot start a deployment now: its image pull limits are
-// full. The Agent sends this as ResourceExhausted, and nothing was started.
 // agentPullingMessage starts the Agent's answer while the image pull of this deployment is still
 // going on. The Agent sends it as ResourceExhausted, like a full pull limit; the message tells them apart.
 const agentPullingMessage = "the image pull for this deployment is in progress"
@@ -651,6 +649,8 @@ const agentPullingMessage = "the image pull for this deployment is in progress"
 // started and no attempt is counted: the place is freed and the deployment is asked again shortly.
 var ErrAgentPulling = errors.New("the Agent is still pulling this deployment's image")
 
+// ErrAgentBusy reports that the Agent cannot start a deployment now: its image pull limits are
+// full. The Agent sends this as ResourceExhausted, and nothing was started.
 var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its image pulls are full")
 
 // agentDeployError marks a deploy the Agent refused as busy, so retry waits for it without counting

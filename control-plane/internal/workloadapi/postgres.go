@@ -1106,8 +1106,8 @@ const busyWaitSQL = `UPDATE workloads SET next_attempt_at=now()+$2::interval, er
 // Agent's pull limits. A wait keeps its start while the code stays one of these.
 var busyCodes = map[string]bool{"REGISTRAR_BUSY": true, "AGENT_BUSY": true, "AGENT_PULLING": true}
 
-// RetryBusy reschedules item after a busy refusal, recorded under code (REGISTRAR_BUSY or
-// AGENT_BUSY). Only the first refusal of a wait (the workload's error_code was not a busy code)
+// RetryBusy reschedules item after a busy refusal, recorded under code (REGISTRAR_BUSY,
+// AGENT_BUSY or AGENT_PULLING). Only the first refusal of a wait (the workload's error_code was not a busy code)
 // appends an event, so a long wait leaves one entry rather than one per retry. The message is
 // stored as every other retry's is (storedText).
 func (r *PostgresRepository) RetryBusy(ctx context.Context, item Workload, code, message string, delay time.Duration) error {
