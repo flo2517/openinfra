@@ -33,7 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::Code;
 
-use crate::answers;
+use crate::answers::{self, Kept};
 use crate::challenge::{
     answer_statement, challenge_statement, deadline, tls_statement, Challenge, Commitment, Sums,
 };
@@ -112,7 +112,7 @@ pub struct Responder {
     /// Only for a test network.
     allow_private_addresses: bool,
     /// Where the answered challenges are recorded, for a dispute.
-    answers: Option<PathBuf>,
+    answers: Option<answers::Answers>,
 }
 
 impl Responder {
@@ -131,10 +131,11 @@ impl Responder {
         }
     }
 
-    /// Records each challenge answered, and the answer, under `dir`.
+    /// Records each challenge answered, and the answer, under `dir`, in
+    /// `max_bytes` at most.
     #[must_use]
-    pub fn keeping(mut self, dir: PathBuf) -> Self {
-        self.answers = Some(dir);
+    pub fn keeping(mut self, dir: PathBuf, max_bytes: u64) -> Self {
+        self.answers = Some(answers::Answers::new(dir, max_bytes));
         self
     }
 
@@ -238,7 +239,7 @@ impl Responder {
         // Recorded before anything is sent: a validator that cuts the answer
         // short must not leave the node with nothing to show. An answer is
         // worth more than its record: a failed write does not hold it back.
-        if let Some(dir) = &self.answers {
+        if let Some(kept) = &self.answers {
             let sent: Vec<u8> = answers
                 .iter()
                 .flat_map(prost::Message::encode_length_delimited_to_vec)
@@ -252,9 +253,18 @@ impl Responder {
                 node_signature: &signature,
                 sent: &sent,
             };
-            match answers::keep(dir, &record) {
-                Ok(true) => {}
-                Ok(false) => {
+            match kept.keep(&record) {
+                Ok(Kept::Yes { removed: 0 }) => {}
+                Ok(Kept::Yes { removed }) => tracing::info!(
+                    removed,
+                    "the storage answer records are at storage.answers_max_bytes: \
+                     the oldest ones made room"
+                ),
+                Ok(Kept::NoRoom) => tracing::warn!(
+                    "a storage answer is larger than a validator's share of \
+                     storage.answers_max_bytes: it was not recorded for a dispute"
+                ),
+                Ok(Kept::TooMany) => {
                     return Err(AttendError::Refused(
                         "too many different challenges in one round".into(),
                     ))

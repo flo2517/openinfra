@@ -199,10 +199,12 @@ stops when the Control Plane does. So the connection goes the other way.
   proofs, one per signed challenge and at most 8 per validator and round, and kept 4 days: a dispute window
   and the time governance has to rule come to about 2 days and 6 hours. A node drawn once in 12 windows by
   5 validators writes about 120 records a day of 200 samples each, about 100 MB a day and 400 MB at rest.
-  Samples grow with the number of commitments, 13 each, so 256 of them make it about 1.6 GB a day, and
-  validators that change their challenge could multiply either by up to 8. The records are outside the
-  storage quota and **there is no cap in bytes**: on a full disk the write fails, a warning is logged and
-  the node still answers, without a record.
+  Samples grow with the number of commitments, 13 each, so the Agent's limit of 64 makes it about 400 MB a
+  day and 1.6 GB at rest, and validators that change their challenge could multiply either by up to 8.
+  The records are outside the storage quota and have **a cap in bytes set by the operator**, 2 GiB by
+  default. Each validator with a record has the same share of it, a fifth at most, and only its own oldest
+  records make room for its new one, so that one that misbehaves never pushes out another's. The node goes
+  on answering. A record larger than a share is not written, and a warning says so.
 - A node that has not connected 60 seconds after the round's first block is finalized scores 0 with that
   validator.
 

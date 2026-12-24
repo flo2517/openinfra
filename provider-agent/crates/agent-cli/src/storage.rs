@@ -254,7 +254,7 @@ pub(crate) async fn start(
                             Arc::clone(&store),
                             test_network,
                         )
-                        .keeping(path.join("answers")),
+                        .keeping(path.join("answers"), config.storage.answers_max_bytes),
                     ),
                     Arc::clone(&records),
                     Arc::clone(chain),

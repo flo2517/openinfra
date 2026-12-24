@@ -205,6 +205,10 @@ pub struct StorageSettings {
     /// The smallest commitment the node accepts, in bytes of challenge leaves.
     /// It has no default: with `challenges` on it has to be set.
     pub commitment_min_bytes: Option<u64>,
+    /// The most bytes the records of answered challenges take, outside
+    /// `quota_bytes`: 2 GiB by default. Each validator has the same share of
+    /// it, at most a fifth, and its oldest records make room.
+    pub answers_max_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -240,6 +244,7 @@ impl Default for StorageSettings {
             challenges: false,
             challenge_round_blocks: 100,
             commitment_min_bytes: None,
+            answers_max_bytes: 2 << 30,
         }
     }
 }
