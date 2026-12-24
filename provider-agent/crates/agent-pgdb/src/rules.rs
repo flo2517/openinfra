@@ -19,6 +19,19 @@ pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 /// The Agent's own access file, in the secret mount (DP16 revision 3): applied at every start with
 /// `-c hba_file=`, so the entrypoint's appended line is in a file nobody reads.
 pub const HBA_FILE_NAME: &str = "pg_hba.conf";
+/// The backup role (ADR-058 amendment 4): made at init with no password; accepted only by a client certificate.
+pub const BACKUP_ROLE: &str = "openinfra_backup";
+/// The database's own authority, under the secrets mount: it signs the server's and the job's certificates.
+pub const DATABASE_CA_NAME: &str = "database-ca.crt";
+
+/// Names the Agent keeps for itself: the backup role's prefix, and the access file's own words (BR1).
+pub fn reserved_name(name: &str) -> bool {
+    name.starts_with("openinfra_")
+        || matches!(
+            name,
+            "all" | "replication" | "sameuser" | "samerole" | "samegroup"
+        )
+}
 /// The tenant's server certificate and key, from the tenant's sealed secrets (DP16 revision 3).
 pub const SERVER_CERT_NAME: &str = "server.crt";
 pub const SERVER_KEY_NAME: &str = "server.key";
@@ -321,6 +334,7 @@ pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, Pg
     validate_scram_verifier(verifier)?;
     Ok(format!(
         "CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}';\n\
+         CREATE ROLE \"{BACKUP_ROLE}\" LOGIN REPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;\n\
          CREATE DATABASE \"{database}\" OWNER \"{role}\";\n\
          REVOKE CONNECT ON DATABASE \"{database}\" FROM PUBLIC;\n\
          GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\";\n\
@@ -341,6 +355,11 @@ pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     };
+    if reserved_name(database) || reserved_name(role) {
+        return Err(PgError::Refused(
+            "names that start with openinfra_ or are access-file words are reserved (ADR-058 amendment 4, BR1)".into(),
+        ));
+    }
     if !identifier(database) || !identifier(role) {
         return Err(PgError::Refused(
             "the database and role names must be lower-case plain identifiers".into(),
@@ -372,6 +391,7 @@ pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
         "# Written by the Agent (DP16 revision 4, section 4). Applied with -c hba_file=.\n\
          local all {ADMIN_USER} scram-sha-256\n\
          hostssl \"{database}\" \"{role}\" samenet scram-sha-256\n\
+         hostssl replication \"{BACKUP_ROLE}\" samenet cert clientcert=verify-full\n\
          host all all all reject\n\
          local all all reject\n"
     ))
@@ -389,6 +409,9 @@ pub fn server_command() -> Vec<String> {
         format!("ssl_cert_file={dir}/{SERVER_CERT_NAME}"),
         "-c".to_string(),
         format!("ssl_key_file={dir}/{SERVER_KEY_NAME}"),
+        // Client certificates (the backup role) are checked against the database's own authority.
+        "-c".to_string(),
+        format!("ssl_ca_file={dir}/{DATABASE_CA_NAME}"),
         "-c".to_string(),
         "ssl_groups=X25519".to_string(),
         "-c".to_string(),
@@ -396,6 +419,11 @@ pub fn server_command() -> Vec<String> {
         "-c".to_string(),
         // A failing init statement must not put its text, with the verifier, in the server log (DL13).
         "log_min_error_statement=panic".to_string(),
+        // Amendment 4, item 4: one replication session at a time, and no replication slot (a slot holds WAL).
+        "-c".to_string(),
+        "max_wal_senders=1".to_string(),
+        "-c".to_string(),
+        "max_replication_slots=0".to_string(),
     ]
 }
 
@@ -827,5 +855,83 @@ mod pem_text_tests {
         assert!(!is_only_one_pem_block(&format!(
             "{BLOCK}-----BEGIN PRIVATE KEY-----"
         )));
+    }
+}
+
+#[cfg(test)]
+mod backup_role_tests {
+    use super::*;
+
+    fn verifier() -> String {
+        format!(
+            "SCRAM-SHA-256$4096:{}${}:{}",
+            "c2FsdHNhbHRzYWx0c2FsdA==",
+            "A".repeat(43) + "=",
+            "A".repeat(43) + "="
+        )
+    }
+
+    #[test]
+    fn reserved_names_are_refused_in_both_checks() {
+        for name in [
+            "openinfra_backup",
+            "openinfra_anything",
+            "all",
+            "replication",
+            "sameuser",
+            "samerole",
+            "samegroup",
+        ] {
+            assert!(
+                init_sql("tenantdb", name, &verifier()).is_err(),
+                "role {name} must be refused at init"
+            );
+            assert!(
+                hba_conf("tenantdb", name).is_err(),
+                "role {name} must be refused in the access file"
+            );
+            assert!(
+                hba_conf(name, "tenant_app").is_err(),
+                "database {name} must be refused in the access file"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backup_line_follows_the_tenant_line_and_precedes_the_rejects() {
+        let conf = hba_conf("tenantdb", "tenant_app").expect("hba");
+        let tenant = conf
+            .find("hostssl \"tenantdb\" \"tenant_app\" samenet")
+            .expect("tenant line");
+        let backup = conf
+            .find("hostssl replication \"openinfra_backup\" samenet cert clientcert=verify-full")
+            .expect("backup line");
+        let reject = conf.find("host all all all reject").expect("reject");
+        assert!(tenant < backup && backup < reject, "order: {conf}");
+    }
+
+    #[test]
+    fn the_backup_role_is_made_at_init_with_no_password() {
+        let sql = init_sql("tenantdb", "tenant_app", &verifier()).expect("sql");
+        let line = sql
+            .lines()
+            .find(|l| l.contains("\"openinfra_backup\""))
+            .expect("backup role line");
+        assert!(line.starts_with("CREATE ROLE \"openinfra_backup\" LOGIN REPLICATION"));
+        assert!(
+            !line.contains("PASSWORD"),
+            "the backup role has no password: {line}"
+        );
+        assert!(
+            !line.contains("CONNECTION LIMIT"),
+            "not applied to replication: {line}"
+        );
+    }
+
+    #[test]
+    fn the_server_allows_one_replication_session_and_no_slot() {
+        let command = server_command().join(" ");
+        assert!(command.contains("max_wal_senders=1"));
+        assert!(command.contains("max_replication_slots=0"));
     }
 }

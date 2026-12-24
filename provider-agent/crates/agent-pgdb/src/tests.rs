@@ -842,8 +842,40 @@ mod backup_job_tests {
             job.network.as_ref().map(|n| n.name().to_string()),
             Some(granted_network().name().to_string())
         );
-        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=scram-sha-256"));
+        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=none"));
+        assert!(job
+            .env
+            .iter()
+            .any(|e| e == &format!("PGSSLCERT={SECRETS_MOUNT_PATH}/job.crt")));
         assert_eq!(job.disk_quota, Some(s.disk_limits));
+    }
+
+    #[tokio::test]
+    async fn the_job_streams_a_tar_with_fetch_and_verifies_the_server() {
+        // DP24, reproduced with PostgreSQL's own pg_basebackup: `-X stream` with a tar on stdout is
+        // refused, so the job uses `-X fetch`, and the server's certificate is verified.
+        let engine = FakeEngine::default();
+        let job = backup_job(
+            &engine,
+            &spec(),
+            &writer(3),
+            &good_placement(),
+            0,
+            "pg-host",
+            "backup_job",
+            std::path::PathBuf::from("/tmp/unused"),
+        )
+        .await
+        .unwrap();
+        let x = job.cmd.iter().position(|a| a == "-X").expect("-X");
+        assert_eq!(job.cmd[x + 1], "fetch");
+        assert!(!job.cmd.iter().any(|a| a == "stream"));
+        assert!(job.cmd.iter().any(|a| a == "-Ft") && job.cmd.iter().any(|a| a == "-D"));
+        assert!(job.env.iter().any(|e| e == "PGSSLMODE=verify-full"));
+        assert!(job
+            .env
+            .iter()
+            .any(|e| e == &format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/database-ca.crt")));
     }
 
     #[tokio::test]
