@@ -98,11 +98,102 @@ fn sum(entries: &[Commitment]) -> Option<Commitment> {
     }
 }
 
+/// What the commitment tree needs of one blob, which a node keeps from the
+/// time it accepts a commitment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub blob_id: Hash,
+    /// The root of the blob's challenge tree.
+    pub root: Hash,
+    pub leaves: u64,
+}
+
+/// Where leaf `index` of a commitment is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Place {
+    /// The place in `entries` of the blob that holds the leaf.
+    pub blob: usize,
+    /// The leaf's place in that blob.
+    pub local: u64,
+    /// From the blob's entry to the commitment root.
+    pub path: Vec<Step>,
+}
+
+/// The sums of one tenant's commitment tree, without the blobs' leaves.
+pub struct Sums {
+    entries: Vec<Entry>,
+    sums: Vec<Commitment>,
+    commitment: Commitment,
+}
+
+impl Sums {
+    /// Sorts the entries by blob id. `None` for none, a blob listed twice or an
+    /// empty one.
+    pub fn new(mut entries: Vec<Entry>) -> Option<Self> {
+        entries.sort_by_key(|e| e.blob_id);
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].blob_id == pair[1].blob_id)
+            || entries.iter().any(|e| e.leaves == 0)
+        {
+            return None;
+        }
+        let sums: Vec<Commitment> = entries.iter().map(|e| entry(&e.root, e.leaves)).collect();
+        let commitment = sum(&sums)?;
+        Some(Self {
+            entries,
+            sums,
+            commitment,
+        })
+    }
+
+    pub fn commitment(&self) -> Commitment {
+        self.commitment
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Where leaf `index` is, counted across the blobs in order. `None` past
+    /// the end.
+    pub fn locate(&self, mut index: u64) -> Option<Place> {
+        if index >= self.commitment.leaves {
+            return None;
+        }
+        let (mut first, mut entries) = (0, &self.sums[..]);
+        let mut path = Vec::new();
+        while entries.len() > 1 {
+            let k = merkle::split(entries.len());
+            let (left, right) = (sum(&entries[..k])?, sum(&entries[k..])?);
+            let onto_left = index < left.leaves;
+            let sibling = if onto_left { right } else { left };
+            path.push(Step {
+                hash: sibling.root,
+                leaves: sibling.leaves,
+                left: !onto_left,
+            });
+            if onto_left {
+                entries = &entries[..k];
+            } else {
+                index -= left.leaves;
+                first += k;
+                entries = &entries[k..];
+            }
+        }
+        path.reverse();
+        Some(Place {
+            blob: first,
+            local: index,
+            path,
+        })
+    }
+}
+
 /// The commitment tree of one tenant's blobs on one node.
 pub struct Tree {
     blobs: Vec<Blob>,
-    entries: Vec<Commitment>,
-    commitment: Commitment,
+    sums: Sums,
 }
 
 /// Where the proof of one leaf of a commitment comes from.
@@ -123,58 +214,35 @@ impl Tree {
     /// Sorts the blobs by id. `None` for no blob or a blob listed twice.
     pub fn new(mut blobs: Vec<Blob>) -> Option<Self> {
         blobs.sort_by_key(|blob| blob.id);
-        if blobs.windows(2).any(|pair| pair[0].id == pair[1].id) {
-            return None;
-        }
-        let entries: Vec<Commitment> = blobs
+        let entries = blobs
             .iter()
-            .map(|blob| entry(&blob.root(), blob.leaf_count()))
+            .map(|blob| Entry {
+                blob_id: blob.id,
+                root: blob.root(),
+                leaves: blob.leaf_count(),
+            })
             .collect();
-        let commitment = sum(&entries)?;
         Some(Self {
             blobs,
-            entries,
-            commitment,
+            sums: Sums::new(entries)?,
         })
     }
 
     pub fn commitment(&self) -> Commitment {
-        self.commitment
+        self.sums.commitment()
     }
 
     /// The proof of leaf `index`, counted across the blobs in order. `None` past
     /// the end.
-    pub fn prove(&self, mut index: u64) -> Option<Proof> {
-        if index >= self.commitment.leaves {
-            return None;
-        }
-        let (mut blobs, mut entries) = (&self.blobs[..], &self.entries[..]);
-        let mut path = Vec::new();
-        while entries.len() > 1 {
-            let k = merkle::split(entries.len());
-            let (left, right) = (sum(&entries[..k])?, sum(&entries[k..])?);
-            let onto_left = index < left.leaves;
-            let sibling = if onto_left { right } else { left };
-            path.push(Step {
-                hash: sibling.root,
-                leaves: sibling.leaves,
-                left: !onto_left,
-            });
-            if onto_left {
-                (blobs, entries) = (&blobs[..k], &entries[..k]);
-            } else {
-                index -= left.leaves;
-                (blobs, entries) = (&blobs[k..], &entries[k..]);
-            }
-        }
-        path.reverse();
-        let blob = blobs.first()?;
+    pub fn prove(&self, index: u64) -> Option<Proof> {
+        let place = self.sums.locate(index)?;
+        let blob = self.blobs.get(place.blob)?;
         Some(Proof {
             blob_id: blob.id,
-            local: index,
-            blob_path: merkle::path(&blob.leaves, usize::try_from(index).ok()?)?,
+            local: place.local,
+            blob_path: merkle::path(&blob.leaves, usize::try_from(place.local).ok()?)?,
             blob_leaves: blob.leaf_count(),
-            path,
+            path: place.path,
         })
     }
 }
@@ -285,4 +353,47 @@ impl Challenge {
 /// asked, a part counting whole.
 pub fn deadline(samples: usize) -> Duration {
     Duration::from_secs(10 * samples.div_ceil((1 << 20) / LEAF_BYTES) as u64)
+}
+
+// The bytes each side signs (ADR-080 §5). Every field has a fixed length and
+// integers are little-endian.
+
+/// What a validator signs of the challenge it sends.
+pub fn challenge_statement(c: &Challenge, round: u64, time_unix: u64) -> Vec<u8> {
+    let mut out = b"openinfra-storage-validator-challenge-v1".to_vec();
+    out.extend_from_slice(&c.genesis);
+    out.extend_from_slice(&round.to_le_bytes());
+    for part in [&c.node, &c.validator, &c.nonce] {
+        out.extend_from_slice(part);
+    }
+    out.extend_from_slice(&time_unix.to_le_bytes());
+    out
+}
+
+/// What a node signs: the signed challenge it answers, and `leaves`, the
+/// SHA-256 of the leaves it sent in the order of the samples.
+pub fn answer_statement(challenge: &[u8], validator_signature: &[u8], leaves: &Hash) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(challenge);
+    hasher.update(validator_signature);
+    let signed: Hash = hasher.finalize().into();
+    let mut out = b"openinfra-storage-node-answer-v1".to_vec();
+    out.extend_from_slice(&signed);
+    out.extend_from_slice(leaves);
+    out
+}
+
+/// What binds a validator's TLS key to its account.
+pub fn tls_statement(
+    genesis: &Hash,
+    validator: &Hash,
+    tls_key: &Hash,
+    expires_unix: u64,
+) -> Vec<u8> {
+    let mut out = b"openinfra-validator-tls-v1".to_vec();
+    for part in [genesis, validator, tls_key] {
+        out.extend_from_slice(part);
+    }
+    out.extend_from_slice(&expires_unix.to_le_bytes());
+    out
 }

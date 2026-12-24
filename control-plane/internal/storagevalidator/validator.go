@@ -102,8 +102,6 @@ type Validator struct {
 	nodes map[Hash]*pending
 	// done are the outcomes not yet taken.
 	done []Outcome
-	// fullAt is when a connection was last turned away for lack of room.
-	fullAt time.Time
 	// maxPending and maxPendingPerSource are the listener's bounds.
 	maxPending, maxPendingPerSource int
 }
@@ -172,9 +170,9 @@ func (v *Validator) SetKey(key ed25519.PrivateKey) error {
 func (v *Validator) turnedAway() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.fullAt = v.cfg.Now()
+	at := v.cfg.Now()
 	for _, p := range v.nodes {
-		p.note(v.fullAt)
+		p.note(at)
 	}
 }
 
