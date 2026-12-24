@@ -64,24 +64,68 @@ func TestCloseNeverActivatedAbsentLeaseIsDone(t *testing.T) {
 }
 
 // A scheduled lease this Control Plane is the consumer of is cancelled with
-// cancel_unstarted_lease, and is done once its scheduling record is gone.
-func TestCloseNeverActivatedOwnScheduledLeaseIsCancelled(t *testing.T) {
-	chain := &fakeScheduleChain{storage: map[string][]byte{}, head: 900}
-	registrar := newScheduleTestRegistrar(t, chain)
-	chain.put(leaseStorageKey(releaseLease), leaseRecord(providerAccount(0x42), registrar.Account(), [32]byte{}))
-	installSchedulingRecord(chain, releaseLease, 900)
-	chain.onSubmit = func(c *fakeScheduleChain) { c.del(ScheduledLeasesStorageKey(releaseLease)) }
+// cancel_unstarted_lease once the cancel-fee window has passed (LJ4), so the
+// whole deposit comes back; before the window nothing is submitted.
+func TestCloseNeverActivatedOwnScheduledLeaseWaitsForTheFeeWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		head          uint64
+		wantDone      bool
+		wantSubmitted int
+	}{
+		{"one block before the window", 900 + cancelFeeWindowBlocks - 1, false, 0},
+		{"at the window", 900 + cancelFeeWindowBlocks, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &fakeScheduleChain{storage: map[string][]byte{}, head: tc.head}
+			registrar := newScheduleTestRegistrar(t, chain)
+			chain.put(leaseStorageKey(releaseLease), leaseRecord(providerAccount(0x42), registrar.Account(), [32]byte{}))
+			installSchedulingRecord(chain, releaseLease, 900)
+			chain.onSubmit = func(c *fakeScheduleChain) { c.del(ScheduledLeasesStorageKey(releaseLease)) }
 
-	done, err := registrar.CloseNeverActivatedLease(context.Background(), releaseLease)
-	if err != nil {
-		t.Fatal(err)
+			done, err := registrar.CloseNeverActivatedLease(context.Background(), releaseLease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done != tc.wantDone || len(chain.submitted) != tc.wantSubmitted {
+				t.Fatalf("done = %v, submitted %d; want done %v, submitted %d", done, len(chain.submitted), tc.wantDone, tc.wantSubmitted)
+			}
+			if tc.wantSubmitted == 1 {
+				want := binary.LittleEndian.AppendUint64([]byte{schedulingPalletIndex, cancelUnstartedLeaseCallIndex}, releaseLease)
+				if !bytes.Contains(chain.submitted[0], want) {
+					t.Fatalf("submitted extrinsic does not carry cancel_unstarted_lease(%d) bytes %x", releaseLease, want)
+				}
+			}
+		})
 	}
-	if !done || len(chain.submitted) != 1 {
-		t.Fatalf("done = %v, submitted %d; want done after one submission", done, len(chain.submitted))
-	}
-	want := binary.LittleEndian.AppendUint64([]byte{schedulingPalletIndex, cancelUnstartedLeaseCallIndex}, releaseLease)
-	if !bytes.Contains(chain.submitted[0], want) {
-		t.Fatalf("submitted extrinsic does not carry cancel_unstarted_lease(%d) bytes %x", releaseLease, want)
+}
+
+// A scheduled lease with a deployment confirmation is not touched before its
+// end; once the end has passed it is done and nothing is submitted (LJ3).
+func TestCloseNeverActivatedConfirmedLeaseIsDoneOnlyAfterItsEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		head     uint64
+		wantDone bool
+	}{
+		{"before its end", 119, false},
+		{"at its end", 120, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &fakeScheduleChain{storage: map[string][]byte{}, head: tc.head}
+			registrar := newScheduleTestRegistrar(t, chain)
+			chain.put(leaseStorageKey(releaseLease), leaseRecord(providerAccount(0x42), registrar.Account(), [32]byte{}))
+			installSchedulingRecord(chain, releaseLease, 100)
+			confirmDeployment(chain, releaseLease, 101)
+
+			done, err := registrar.CloseNeverActivatedLease(context.Background(), releaseLease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done != tc.wantDone || len(chain.submitted) != 0 {
+				t.Fatalf("done = %v (want %v), submitted %d; a confirmed lease is never submitted for", done, tc.wantDone, len(chain.submitted))
+			}
+		})
 	}
 }
 
@@ -150,4 +194,23 @@ func TestCancelUnstartedLeaseCallIndexMatchesThePallet(t *testing.T) {
 		}
 	}
 	t.Fatal("cancel_unstarted_lease has no explicit call_index above it")
+}
+
+// Source drift guard: the cancel-fee window must match the runtime's
+// CancelFeeWindow (10 * MINUTES) at its block time.
+func TestCancelFeeWindowMatchesTheRuntime(t *testing.T) {
+	runtime, err := os.ReadFile(filepath.Join("..", "..", "..", "blockchain", "runtime", "src", "lib.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(runtime)
+	for _, want := range []string{"pub const BLOCK_TIME_MS: u64 = 3_000;", "pub const CancelFeeWindow: u32 = 10 * MINUTES;"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("runtime no longer has %q; cancelFeeWindowBlocks = %d must be recomputed", want, cancelFeeWindowBlocks)
+		}
+	}
+	const blockTimeMs, minutes = 3000, 60000 / 3000
+	if cancelFeeWindowBlocks != 10*minutes || 60000%blockTimeMs != 0 {
+		t.Fatalf("cancelFeeWindowBlocks = %d, runtime gives %d", cancelFeeWindowBlocks, 10*minutes)
+	}
 }

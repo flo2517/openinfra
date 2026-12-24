@@ -225,7 +225,7 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 
 	var active int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','COMPLETED','FAILED')`, candidate.OwnerID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR (state = 'STOPPED' AND lease_close_deferred AND lease_released_at IS NULL))`, candidate.OwnerID).Scan(&active); err != nil {
 		return Workload{}, err
 	}
 	if active >= int64(maxActive) {
@@ -925,7 +925,7 @@ func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID s
 func (r *PostgresRepository) MarkLeaseChecked(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_checked_at = now()
-		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+		WHERE workload_id = $1 AND (state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND lease_released_at IS NULL`, workloadID)
 	return err
 }
 
