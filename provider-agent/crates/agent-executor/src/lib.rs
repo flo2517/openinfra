@@ -5029,6 +5029,43 @@ mod tests {
         request(Uuid::new_v4(), Uuid::new_v4())
     }
 
+    /// DP44: the lease-end erase removes a database's own folder and its CA key folder, and nothing else.
+    #[test]
+    fn the_erase_at_a_databases_end_removes_its_ca_folder_and_keeps_a_neighbour() {
+        let root = tempfile::tempdir().expect("secrets root");
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            secrets_dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = Arc::new(FakeEngine::default());
+        let executor =
+            DockerExecutor::with_engine(engine, open_local_state(directory.path()), settings)
+                .expect("executor");
+
+        let database = Uuid::new_v4();
+        let database_id = format!("pgdb-{database}");
+        let ca = agent_core::local_state::database_ca_folder(&database.to_string());
+        let neighbour = Uuid::new_v4().to_string();
+        for folder in [database_id.as_str(), ca.as_str(), neighbour.as_str()] {
+            let dir = root.path().join(folder);
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join("file"), b"secret").expect("file");
+        }
+
+        executor.erase_secrets(&database_id);
+
+        assert!(
+            !root.path().join(&database_id).exists(),
+            "the database folder stays"
+        );
+        assert!(!root.path().join(&ca).exists(), "the CA key folder stays");
+        assert!(
+            root.path().join(&neighbour).join("file").exists(),
+            "a neighbour's folder was erased"
+        );
+    }
+
     #[tokio::test]
     async fn a_tenants_workloads_share_a_network_nobody_else_is_on() {
         let directory = tempfile::tempdir().expect("directory");
