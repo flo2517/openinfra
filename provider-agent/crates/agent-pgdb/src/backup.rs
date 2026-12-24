@@ -7,7 +7,8 @@
 //! allows writes. A refused fence refuses the backup; there is no clean-stop fallback for a
 //! writer that is not current.
 
-use crate::rules::{BACKUP_ROLE, DATABASE_CA_NAME};
+use crate::rules::BACKUP_ROLE;
+use crate::SERVER_CERT_NAME;
 use crate::{validate_image, PgError, PgSpec, Placement, SECRETS_MOUNT_PATH};
 use agent_core::epoch_fence::EpochFence;
 use agent_executor::{ContainerEngine, ContainerSpec};
@@ -83,7 +84,7 @@ pub async fn backup_job(
             // under the database's name.
             "PGSSLMODE=verify-full".to_string(),
             // The database's own authority, not the server's certificate: the server certificate is signed by it.
-            format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{DATABASE_CA_NAME}"),
+            format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{SERVER_CERT_NAME}"),
         ],
         cmd: vec![
             "pg_basebackup".into(),
