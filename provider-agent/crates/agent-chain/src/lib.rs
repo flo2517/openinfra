@@ -65,6 +65,7 @@ pub mod partial;
 pub mod payout;
 pub mod peer_mailbox;
 pub mod peer_record;
+pub mod published_ports;
 pub mod pull;
 pub mod register;
 pub mod relay_opening;
