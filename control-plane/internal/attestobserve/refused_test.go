@@ -109,14 +109,14 @@ func TestAnUnreadableRefusalGivesNoVerdict(t *testing.T) {
 	}
 }
 
-// EN3: a refused lease is closed before its start, so in every normal case its log has no STOP. The reader
-// shows the refusal, and it does not accuse the provider of a cut file. Through the reader's real path.
+// A refused lease that is closed before its start stays "created" on the chain, so the reader
+// reads it as refused, not as a cut file. Through the reader's real path.
 func TestARefusedLeaseThatIsClosedBeforeItsStartIsReadAsRefused(t *testing.T) {
 	for _, reason := range []string{"abandoned-before-start", "cancelled-before-start"} {
 		p := newSigner(t)
 		entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", refusedJSON})
 		export := activeExport(p)
-		ended(&export, "completed", reason, "90")
+		ended(&export, "created", reason, "90")
 		export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
 		got, err := Observe(entries, export, opts(p.PublicKey()))
 		if err != nil {
@@ -131,7 +131,7 @@ func TestARefusedLeaseThatIsClosedBeforeItsStartIsReadAsRefused(t *testing.T) {
 	}
 }
 
-// EN5: the provider's word is named as its own, and the chain's fact is shown when they disagree.
+// The provider's word is named as its own, and the chain's fact is shown when they disagree.
 func TestTheRefusalIsTheProvidersWordAndAnActivatedLeaseSaysSo(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", refusedJSON})

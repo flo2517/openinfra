@@ -330,7 +330,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		// The lease never became active, so this log misses no RUNNING entry.
 	case result.Refusal != nil:
 		// A refusal is the Agent's own word that the lease never started.
-		// EN5: the refusal is the provider's word. The chain's fact is shown when they disagree.
+		// The refusal is the provider's word. The chain's fact is shown when they disagree.
 		reasons = append(reasons, "the provider says that it refused the lease ("+result.Refusal.Reason+"): it did not start")
 		if chainSaysStarted(export) {
 			reasons = append(reasons, "but the chain says that the lease started")
@@ -361,10 +361,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	overWithoutEntry := stop < 0 && termOverAtHead(export)
 	switch export.HeadState {
 	case "completed":
-		// EN3: a refused lease is closed before it starts, and the Agent writes no STOP for it. A
-		// refusal with no RUNNING, on a lease the chain says ended before its start, is complete.
-		refusedBeforeStart := result.Refusal != nil && lastRunning < 0 && endedBeforeStart(export)
-		if stop < 0 && !overWithoutEntry && !refusedBeforeStart {
+		if stop < 0 && !overWithoutEntry {
 			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s, no later than its term's end, but the log has no STOPPED entry: the file is cut or incomplete", export.HeadNumber)
 		}
 	case "expired", "disputed":
@@ -580,10 +577,10 @@ func endRecordedAtAnchor(export blockchainbridge.TenantExport, want tenantcall.E
 
 // endedBeforeStart: the chain says, by the finalized head, that the lease was
 // cancelled or abandoned before its start.
-// chainSaysStarted: the chain's own state says the lease was activated (EN5).
+// chainSaysStarted: the chain's own state says the lease was activated .
 func chainSaysStarted(export blockchainbridge.TenantExport) bool {
 	switch export.HeadState {
-	case "active", "expired", "disputed":
+	case "active", "expired", "disputed", "completed":
 		return true
 	}
 	return false

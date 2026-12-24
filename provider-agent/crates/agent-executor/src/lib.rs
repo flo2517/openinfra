@@ -6786,7 +6786,7 @@ impl DockerExecutor {
     /// pull. When the workload has no container yet, returns the image to pull and the receiver
     /// that a Stop of the workload fires, after taking the pull's slot. A workload that cannot
     /// pull now is refused as busy before anything is reserved or written.
-    /// EN4 (ADR-039 Amendment 9): a lease this Agent refused before it started is refused for good, on
+    /// ADR-039 Amendment 9: a lease this Agent refused before it started is refused for good, on
     /// every path and after a restart. Its refusal is stored, so a later delivery of the same lease gets a
     /// final answer (GaveUpRefusal) and nothing is reserved or started.
     fn refuse_if_refused_for_good(&self, request: &DeployRequest) -> Result<()> {
