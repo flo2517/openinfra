@@ -1,9 +1,11 @@
 package workloadapi_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/workloadapi"
 )
 
@@ -58,5 +60,38 @@ func TestRetryBusyKeepsTheAttemptCountAndTheWaitStart(t *testing.T) {
 	}
 	if _, waiting, err := repository.BusyWaitSince(ctx, item.WorkloadID); err != nil || waiting {
 		t.Fatalf("after a non-busy retry the wait is still open (waiting %v, err %v)", waiting, err)
+	}
+}
+
+// With the event log on, one wait leaves one BUSY_WAIT entry: the first refusal starts it,
+// and every further refusal of the same wait adds nothing.
+func TestBusyWaitWritesOneEventPerWait(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	signer := newEventlogFakeSigner(t)
+	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	repository := workloadapi.NewPostgresRepository(pool)
+	repository.SetEventLog(eventLogRepository, signer)
+	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 10)
+
+	workerRound := item
+	for round := 0; round < 3; round++ {
+		if err := repository.RetryBusy(ctx, workerRound, "registrar busy", 0); err != nil {
+			t.Fatalf("RetryBusy round %d: %v", round, err)
+		}
+		claimed, err := repository.ClaimNext(ctx, "worker-after-busy", time.Minute)
+		if err != nil {
+			t.Fatalf("ClaimNext round %d: %v", round, err)
+		}
+		workerRound = claimed
+	}
+
+	busy := 0
+	for _, eventType := range readEventTypes(t, ctx, eventLogRepository, item.WorkloadID) {
+		if strings.HasPrefix(eventType, "BUSY_WAIT:") {
+			busy++
+		}
+	}
+	if busy != 1 {
+		t.Fatalf("three refusals of one wait wrote %d BUSY_WAIT entries, want 1", busy)
 	}
 }
