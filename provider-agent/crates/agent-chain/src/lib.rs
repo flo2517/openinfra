@@ -59,6 +59,7 @@ pub mod observation_head;
 pub mod observation_pipeline;
 pub mod observation_seal;
 pub mod offer;
+pub mod order_channel;
 pub mod partial;
 pub mod payout;
 pub mod peer_mailbox;
