@@ -45,6 +45,7 @@
 //! `ExecutionWindow` blocks) or `expire` (permissionless cleanup once a
 //! window has closed). Every transition emits a public event; events carry
 //! the call hash and account ids, never anything else (ADR-049 §9).
+//! What ended stays readable in [`EndedProposals`] (ADR-049 Amendment 7).
 //!
 //! # Bounds
 //!
@@ -226,6 +227,52 @@ pub struct Proposal<AccountId, BlockNumber, Hash, MaxCall: Get<u32>, MaxVotes: G
     pub votes: BoundedVec<(AccountId, bool), MaxVotes>,
 }
 
+/// How a proposal ended.
+#[derive(
+    Clone,
+    Copy,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    Eq,
+    MaxEncodedLen,
+    PartialEq,
+    Debug,
+    TypeInfo,
+)]
+pub enum ProposalOutcome {
+    /// Its call ran and succeeded. `as_root`: it is one of
+    /// [`Config::RootCalls`].
+    Executed { as_root: bool },
+    /// Its call ran and returned `error`, so it changed nothing.
+    Failed { as_root: bool, error: DispatchError },
+    /// Its window closed: too few approvals, or approved and never executed.
+    Expired,
+    /// The runtime was upgraded before it could be executed.
+    Outdated,
+}
+
+/// What stays on chain of a proposal that ended (ADR-049 Amendment 7).
+#[derive(
+    Clone, Encode, Decode, DecodeWithMemTracking, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+)]
+pub struct EndedProposal<BlockNumber, Hash> {
+    pub proposal_id: u32,
+    /// Pallet index and call index of the proposed call, in the runtime of
+    /// `created_at`.
+    pub call_index: [u8; 2],
+    /// Hash of the SCALE-encoded call, as in the events. The `propose`
+    /// extrinsic in block `created_at` holds the call itself.
+    pub call_hash: Hash,
+    pub outcome: ProposalOutcome,
+    /// Votes cast for and against, including those of voters that have left
+    /// the electorate since.
+    pub approvals: u32,
+    pub rejections: u32,
+    pub created_at: BlockNumber,
+    pub ended_at: BlockNumber,
+}
+
 #[frame_support::pallet]
 pub mod pallet {
     use super::*;
@@ -316,6 +363,11 @@ pub mod pallet {
         #[pallet::constant]
         type MaxVotes: Get<u32>;
 
+        /// Ended proposals kept in each half of [`EndedProposals`]. Changing
+        /// it moves the slots: it needs a migration.
+        #[pallet::constant]
+        type MaxEndedProposals: Get<u32>;
+
         type WeightInfo: WeightInfo;
     }
 
@@ -332,8 +384,8 @@ pub mod pallet {
     pub type NextProposalId<T: Config> = StorageValue<_, u32, ValueQuery>;
 
     /// Live proposals (voting, or approved and not yet executed/expired).
-    /// Executed and expired proposals are removed -- the events are the
-    /// permanent record.
+    /// Executed and expired proposals are removed; [`EndedProposals`] keeps
+    /// their result.
     #[pallet::storage]
     pub type Proposals<T: Config> =
         StorageMap<_, Blake2_128Concat, u32, ProposalOf<T>, OptionQuery>;
@@ -375,6 +427,31 @@ pub mod pallet {
     #[pallet::storage]
     pub type ActiveProposals<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    /// The last [`Config::MaxEndedProposals`] approved proposals that ended
+    /// (`true`), and as many that were never approved (`false`), each by
+    /// `n % MaxEndedProposals` for the n-th that ended, from 0; the oldest is
+    /// overwritten. Kept apart because one validator alone can let any number
+    /// of its own proposals expire: that must not push out what was decided.
+    #[pallet::storage]
+    pub type EndedProposals<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        (bool, u32),
+        EndedProposal<BlockNumberFor<T>, <T as frame_system::Config>::Hash>,
+        OptionQuery,
+    >;
+
+    /// How many approved (`true`) and never approved (`false`) proposals have
+    /// ended since [`EndedProposals`] exists.
+    #[pallet::storage]
+    pub type EndedProposalCount<T: Config> = StorageMap<_, Blake2_128Concat, bool, u32, ValueQuery>;
+
+    /// Last block of the runtime version before the one now running, unset until
+    /// the first upgrade that has this pallet. A proposal made up to it was
+    /// written for another runtime.
+    #[pallet::storage]
+    pub type RuntimeSince<T: Config> = StorageValue<_, BlockNumberFor<T>, OptionQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -473,10 +550,20 @@ pub mod pallet {
         TooManyMembers,
         /// Only a member that is not an active validator can be removed.
         StillActive,
+        /// The runtime was upgraded since the proposal was made: propose it
+        /// again.
+        RuntimeChanged,
     }
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            // Runs before the new block is initialized: the number read here is
+            // still the block before it.
+            RuntimeSince::<T>::put(frame_system::Pallet::<T>::block_number());
+            T::DbWeight::get().reads_writes(1, 1)
+        }
+
         fn integrity_test() {
             assert!(
                 !T::VotingPeriod::get().is_zero(),
@@ -492,6 +579,7 @@ pub mod pallet {
                 "a 0 floor would admit a 0-of-0 quorum"
             );
             assert!(T::MaxVotes::get() > 0);
+            assert!(T::MaxEndedProposals::get() > 0);
         }
     }
 
@@ -563,6 +651,7 @@ pub mod pallet {
                 proposal.status == ProposalStatus::Voting,
                 Error::<T>::NotVoting
             );
+            ensure!(!Self::is_stale(&proposal), Error::<T>::RuntimeChanged);
 
             let now = frame_system::Pallet::<T>::block_number();
             ensure!(
@@ -629,6 +718,7 @@ pub mod pallet {
             else {
                 return Err(Error::<T>::NotApproved.into());
             };
+            ensure!(!Self::is_stale(&proposal), Error::<T>::RuntimeChanged);
             let now = frame_system::Pallet::<T>::block_number();
             ensure!(now >= executable_at, Error::<T>::TimelockActive);
             ensure!(now < expires_at, Error::<T>::ExecutionWindowClosed);
@@ -664,6 +754,14 @@ pub mod pallet {
             } else {
                 call.dispatch(T::CallOrigin::from(GovernanceOrigin::Governance))
             };
+            let outcome = match &result {
+                Ok(_) => ProposalOutcome::Executed { as_root },
+                Err(e) => ProposalOutcome::Failed {
+                    as_root,
+                    error: e.error,
+                },
+            };
+            Self::archive(proposal_id, &proposal, outcome);
             Self::deposit_event(Event::Executed {
                 proposal_id,
                 call_hash: proposal.call_hash,
@@ -683,7 +781,8 @@ pub mod pallet {
 
         /// Remove a proposal whose window has closed: a proposal still
         /// collecting votes at its voting deadline, or an approved one at
-        /// the end of its execution window. Permissionless; frees the
+        /// the end of its execution window. A proposal made before the last
+        /// runtime upgrade is removable at once. Permissionless; frees the
         /// proposer's slot.
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::expire())]
@@ -697,12 +796,19 @@ pub mod pallet {
                 }
                 ProposalStatus::Approved { expires_at, .. } => expires_at,
             };
+            let stale = Self::is_stale(&proposal);
             ensure!(
-                frame_system::Pallet::<T>::block_number() >= deadline,
+                stale || frame_system::Pallet::<T>::block_number() >= deadline,
                 Error::<T>::NotExpired
             );
 
             Self::remove_proposal(proposal_id, &proposal.proposer);
+            let outcome = if stale {
+                ProposalOutcome::Outdated
+            } else {
+                ProposalOutcome::Expired
+            };
+            Self::archive(proposal_id, &proposal, outcome);
             Self::deposit_event(Event::Expired { proposal_id });
             Ok(())
         }
@@ -791,6 +897,11 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Made before the runtime version now running.
+        fn is_stale(proposal: &ProposalOf<T>) -> bool {
+            RuntimeSince::<T>::get().is_some_and(|since| proposal.created_at <= since)
+        }
+
         fn admitted_for(who: &T::AccountId, proposal_id: u32) -> bool {
             Members::<T>::get(who).is_some_and(|first| first <= proposal_id)
         }
@@ -854,6 +965,32 @@ pub mod pallet {
                     validator: who.clone(),
                 });
             }
+        }
+
+        /// Keep the result of a proposal that just ended, over the oldest one
+        /// of its half when that is full.
+        fn archive(proposal_id: u32, proposal: &ProposalOf<T>, outcome: ProposalOutcome) {
+            let approved = matches!(proposal.status, ProposalStatus::Approved { .. });
+            let approvals = proposal.votes.iter().filter(|(_, yes)| *yes).count() as u32;
+            // One end per proposal id, itself a `u32`: the count cannot saturate.
+            let ended = EndedProposalCount::<T>::get(approved);
+            EndedProposalCount::<T>::insert(approved, ended.saturating_add(1));
+            let slot = ended
+                .checked_rem(T::MaxEndedProposals::get())
+                .unwrap_or_default();
+            EndedProposals::<T>::insert(
+                (approved, slot),
+                EndedProposal {
+                    proposal_id,
+                    call_index: proposal.call.first_chunk().copied().unwrap_or_default(),
+                    call_hash: proposal.call_hash,
+                    outcome,
+                    approvals,
+                    rejections: (proposal.votes.len() as u32).saturating_sub(approvals),
+                    created_at: proposal.created_at,
+                    ended_at: frame_system::Pallet::<T>::block_number(),
+                },
+            );
         }
 
         fn remove_proposal(proposal_id: u32, proposer: &T::AccountId) {

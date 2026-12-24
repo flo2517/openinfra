@@ -164,6 +164,7 @@ type Repository interface {
 	// comments for what this PR does and does not implement.
 	InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error)
 	GetDispute(ctx context.Context, disputeID string) (Dispute, error)
+	ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error)
 	ListDisputesForInvoiceLine(ctx context.Context, invoiceLineID string) ([]Dispute, error)
 	InvoiceLineExists(ctx context.Context, invoiceLineID string) (bool, error)
 }
@@ -223,6 +224,8 @@ type Service struct {
 	// epoch gates billing (ADR-078): the zero value is unset, so an
 	// unconfigured service records evidence but charges nothing.
 	epoch Epoch
+	// genesisHash names the chain whose statements are accepted.
+	genesisHash [32]byte
 }
 
 func NewService(repository Repository) *Service {
@@ -233,6 +236,14 @@ func NewService(repository Repository) *Service {
 // service for chaining. The default, unset epoch charges nothing.
 func (s *Service) WithEpoch(epoch Epoch) *Service {
 	s.epoch = epoch
+	return s
+}
+
+// WithGenesis sets the genesis block hash of the chain the leases are on: only
+// statements signed for that chain are accepted (ADR-029 Amendment 3). Unset,
+// the service takes only those of Agents that follow no chain.
+func (s *Service) WithGenesis(genesisHash [32]byte) *Service {
+	s.genesisHash = genesisHash
 	return s
 }
 
@@ -273,7 +284,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		}
 		return Result{}, err
 	}
-	if !verifySignature(publicKey, summary, response.Signature) {
+	if !verifySignature(publicKey, s.genesisHash, summary, response.Signature) {
 		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeInvalidSignature, "signature does not verify against the provider's registered public key")
 	}
 	// ADR-050 stage 1, dual-accept: the Ed25519 signature above is still
@@ -290,7 +301,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			return Result{}, err
 		}
 		if len(compositeKey) > 0 {
-			if !verifyCompositeSignature(compositeKey, summary, response.CompositeSignature) {
+			if !verifyCompositeSignature(compositeKey, s.genesisHash, summary, response.CompositeSignature) {
 				return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeInvalidSignature, "composite signature does not verify against the provider's registered composite key")
 			}
 			compositeSignature = response.CompositeSignature
@@ -341,7 +352,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		return ChargeForPeriod(s.epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
-	hash := evidenceHash(signedBytes(summary))
+	hash := evidenceHash(signedBytes(s.genesisHash, summary))
 	result, err := s.repository.AcceptEvidence(ctx, AcceptRequest{
 		ProviderID:    providerID,
 		WorkloadID:    summary.WorkloadId,
@@ -412,7 +423,7 @@ func (s *Service) reject(ctx context.Context, providerID string, summary *shared
 		if sequence != 0 {
 			rejection.Sequence = &sequence
 		}
-		hash := evidenceHash(signedBytes(summary))
+		hash := evidenceHash(signedBytes(s.genesisHash, summary))
 		rejection.EvidenceHash = &hash
 	}
 	if err := s.repository.RecordRejection(ctx, rejection); err != nil {
@@ -454,11 +465,33 @@ type Dispute struct {
 	Reason        string
 	Status        DisputeStatus
 	RaisedAt      time.Time
+	// Reused is true when a payer's repeat was answered with the dispute that
+	// was already open on the line, rather than a new one (MU11). It is not
+	// stored.
+	Reused bool `json:"-"`
 }
+
+// ErrDisputeLimitReached is returned when the tenant already holds the maximum
+// number of open disputes. The database enforces the limit (migration 000034).
+var ErrDisputeLimitReached = errors.New("metering: the tenant has too many open disputes")
 
 var ErrInvoiceLineNotFound = errors.New("metering: invoice line not found")
 var ErrInvalidDisputeParty = errors.New("metering: raised_by must be payer, provider, or operator")
 var ErrEmptyDisputeReason = errors.New("metering: dispute reason is required")
+
+// ErrDisputeNotFound is returned when no dispute has the given id.
+var ErrDisputeNotFound = errors.New("metering: dispute not found")
+
+// ErrDisputeNotOpen is returned when a dispute was already resolved.
+var ErrDisputeNotOpen = errors.New("metering: dispute is not open")
+
+// ErrDisputeResolverIsConsumer is returned when the tenant of an invoice line
+// tries to decide a dispute on that line.
+var ErrDisputeResolverIsConsumer = errors.New("metering: the tenant of an invoice line cannot decide its dispute")
+
+// ErrInvalidDisputeOutcome is returned for an outcome other than the two
+// resolved statuses.
+var ErrInvalidDisputeOutcome = errors.New("metering: outcome must be resolved_pay_provider or resolved_refund_payer")
 
 // RaiseDispute records a new, always-open dispute against
 // `invoiceLineID`. It never resolves an existing dispute and never
@@ -484,6 +517,16 @@ func (s *Service) RaiseDispute(ctx context.Context, invoiceLineID string, raised
 		Reason:        reason,
 		Status:        DisputeStatusOpen,
 	})
+}
+
+// ResolveDispute records how an open dispute was decided. The outcome is
+// stored only: moving money on the outcome is the on-chain resolve_dispute
+// path, which this method does not reach.
+func (s *Service) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error) {
+	if outcome != DisputeStatusResolvedPayProvider && outcome != DisputeStatusResolvedRefundPayer {
+		return Dispute{}, ErrInvalidDisputeOutcome
+	}
+	return s.repository.ResolveDispute(ctx, disputeID, outcome, actorID, record)
 }
 
 // ListDisputes returns every dispute ever raised against

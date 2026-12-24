@@ -120,7 +120,7 @@ func (f *postgresFixture) signedResponse(sequence, periodEnd uint64) *agentv1.Ge
 		CpuCoreSeconds: 10, RamMbSeconds: 20, StorageGbSeconds: 30,
 		NetworkEgressMb: 5, NetworkIngressMb: 5, GpuSeconds: 0,
 	}
-	signature := ed25519.Sign(f.privateKey, signedBytes(summary))
+	signature := ed25519.Sign(f.privateKey, signedBytes([32]byte{}, summary))
 	return &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: signature}
 }
 
@@ -303,7 +303,7 @@ func TestPostgresStoresTheSignedFinalFlag(t *testing.T) {
 	for sequence, final := range []bool{false, true} {
 		response := f.signedResponse(uint64(sequence+1), uint64(f.now.Unix()))
 		response.Summary.FinalStatement = final
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil || result.Outcome != OutcomeAccepted {
 			t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
@@ -340,7 +340,7 @@ func TestPostgresAcceptsEvidenceOfAnUnleasedWorkload(t *testing.T) {
 		CpuCoreSeconds:        10, RamMbSeconds: 20, StorageGbSeconds: 30,
 		NetworkEgressMb: 5, NetworkIngressMb: 5, GpuSeconds: 0,
 	}
-	signature := ed25519.Sign(f.privateKey, signedBytes(summary))
+	signature := ed25519.Sign(f.privateKey, signedBytes([32]byte{}, summary))
 	result, err := f.service.RecordUsage(ctx, f.providerID, &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: signature})
 	if err != nil {
 		t.Fatalf("RecordUsage: %v", err)
@@ -371,7 +371,7 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 	}
 
 	response := f.signedResponse(1, uint64(f.now.Unix()))
-	response.CompositeSignature, err = composite.Sign(CompositeContext, signedBytes(response.Summary))
+	response.CompositeSignature, err = composite.Sign(CompositeContext, signedBytes([32]byte{}, response.Summary))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 	// A legacy submission for the same provider stores NULL.
 	legacyResponse := f.signedResponse(2, uint64(f.now.Unix()))
 	legacyResponse.Summary.CpuCoreSeconds += 1
-	legacyResponse.Signature = ed25519.Sign(f.privateKey, signedBytes(legacyResponse.Summary))
+	legacyResponse.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, legacyResponse.Summary))
 	legacy, err := f.service.RecordUsage(ctx, f.providerID, legacyResponse)
 	if err != nil || legacy.Outcome != OutcomeAccepted {
 		t.Fatalf("legacy RecordUsage = %+v, %v", legacy, err)
@@ -420,7 +420,7 @@ func TestPostgresBillsWhatTotalsAdd(t *testing.T) {
 		t.Helper()
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil {
 			t.Fatalf("RecordUsage: %v", err)
@@ -472,7 +472,7 @@ func TestPostgresRowsFromBeforeTotalsCountAsZero(t *testing.T) {
 		t.Helper()
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil {
 			t.Fatalf("RecordUsage: %v", err)
@@ -506,7 +506,7 @@ func TestPostgresTotalsOfAnotherWorkloadUnderTheSameLeaseDoNotCount(t *testing.T
 		t.Helper()
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil {
 			t.Fatalf("RecordUsage: %v", err)
@@ -575,12 +575,22 @@ func TestPostgresCollectableWorkloadsFollowTheFinalStatement(t *testing.T) {
 
 	response := f.signedResponse(1, uint64(f.now.Unix()))
 	response.Summary.FinalStatement = true
-	response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+	response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 	if result, err := f.service.RecordUsage(ctx, f.providerID, response); err != nil || result.Outcome != OutcomeAccepted {
 		t.Fatalf("final statement: outcome=%s err=%v", result.Outcome, err)
 	}
 	if contains(list(), f.workloadID) {
 		t.Fatalf("a workload with an accepted final statement must stop being collected")
+	}
+
+	// MU10: a lookup by id returns only the workloads still eligible: this one has
+	// its final statement, so it is not looked up again.
+	found, err := repository.LookupWorkloads(ctx, []string{f.workloadID})
+	if err != nil {
+		t.Fatalf("LookupWorkloads: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("a workload with its final statement must not be looked up, got %v", found)
 	}
 
 	// A second workload stopped two hours ago, with no final statement, is
@@ -620,7 +630,7 @@ func TestPostgresDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
 
 	second := f.signedResponse(2, uint64(f.now.Unix())+10)
 	second.Summary.CpuCoreSeconds += 100
-	second.Signature = ed25519.Sign(f.privateKey, signedBytes(second.Summary))
+	second.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, second.Summary))
 	next, err := f.service.RecordUsage(ctx, f.providerID, second)
 	if err != nil || next.Outcome != OutcomeAccepted {
 		t.Fatalf("second statement: outcome=%v err=%v", next.Outcome, err)
@@ -669,7 +679,7 @@ func TestPostgresUnchangedStatementsAreNotStored(t *testing.T) {
 
 	moved := f.signedResponse(2, uint64(f.now.Unix())+120)
 	moved.Summary.CpuCoreSeconds += 7
-	moved.Signature = ed25519.Sign(f.privateKey, signedBytes(moved.Summary))
+	moved.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, moved.Summary))
 	next, err := f.service.RecordUsage(ctx, f.providerID, moved)
 	if err != nil || next.Outcome != OutcomeAccepted {
 		t.Fatalf("a moved total after an unchanged statement: outcome=%v err=%v", next.Outcome, err)

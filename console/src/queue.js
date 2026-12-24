@@ -9,7 +9,7 @@
 // The bool must be 0 or 1; anything else, truncation or trailing bytes throws.
 
 import { ScaleReader, hexToBytes } from './scale.js';
-import { twox128, blake2_128 } from './hash.js';
+import { twox128, blake2_128, blake2b } from './hash.js';
 import { toHex } from './storage-keys.js';
 
 const encoder = new TextEncoder();
@@ -28,6 +28,24 @@ function concatBytes(...parts) {
 
 function requireLen(bytes, n, label) {
   if (!(bytes instanceof Uint8Array) || bytes.length !== n) throw new Error(`${label} : ${n} octets attendus`);
+}
+
+// queue_id_hash = blake2b-256("openinfra/queue-id/v1" || owner || u32 LE length || queue_id),
+// the same value tenantctl prints as queue_id_hash (control-plane/pkg/tenantclient). The page
+// takes the raw queue id the owner gave tenantctl and derives the storage key from it here.
+const QUEUE_ID_DOMAIN = new TextEncoder().encode('openinfra/queue-id/v1');
+
+export function queueIdHashOf(owner, rawQueueId) {
+  if (owner.length !== 32) throw new Error('le compte doit faire 32 octets');
+  if (rawQueueId.length < 1 || rawQueueId.length > 64) throw new Error('identifiant de file : 1 à 64 octets');
+  const length = new Uint8Array(4);
+  new DataView(length.buffer).setUint32(0, rawQueueId.length, true);
+  const input = new Uint8Array(QUEUE_ID_DOMAIN.length + 32 + 4 + rawQueueId.length);
+  input.set(QUEUE_ID_DOMAIN, 0);
+  input.set(owner, QUEUE_ID_DOMAIN.length);
+  input.set(length, QUEUE_ID_DOMAIN.length + 32);
+  input.set(rawQueueId, QUEUE_ID_DOMAIN.length + 36);
+  return blake2b(input, 32);
 }
 
 export function queueKey(owner, queueIdHash) {

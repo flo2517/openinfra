@@ -215,6 +215,8 @@ pub mod pallet {
         InvalidProofSignature,
         ProofSignatureTooLong,
         ProofSequenceOverflow,
+        /// The sequence is not the one after the last accepted proof's.
+        ProofSequenceGap,
     }
 
     #[pallet::call]
@@ -292,10 +294,13 @@ pub mod pallet {
                 T::ProviderInspector::is_registered(&provider),
                 Error::<T>::ProviderNotRegistered
             );
-            ensure!(
-                sequence > LastProofSequence::<T>::get(&provider),
-                Error::<T>::ProofSequenceReplay
-            );
+            // Exactly the next one.
+            let last = LastProofSequence::<T>::get(&provider);
+            let next = last
+                .checked_add(1)
+                .ok_or(Error::<T>::ProofSequenceOverflow)?;
+            ensure!(sequence > last, Error::<T>::ProofSequenceReplay);
+            ensure!(sequence == next, Error::<T>::ProofSequenceGap);
             ensure!(
                 total_samples > 0 && total_samples <= T::MaxProofSamples::get(),
                 Error::<T>::InvalidProofSamples
@@ -329,7 +334,10 @@ pub mod pallet {
                     signature,
                 },
             );
-            LastHeartbeat::<T>::insert(&provider, observed_at);
+            // An observation older than the last heartbeat does not move it back.
+            LastHeartbeat::<T>::mutate(&provider, |last| {
+                *last = Some(last.map_or(observed_at, |last| last.max(observed_at)));
+            });
             Self::deposit_event(Event::ProofAccepted {
                 provider,
                 sequence,

@@ -21,6 +21,7 @@ use crate::network_mailboxes;
 use agent_core::endpoint_publisher::{
     self as publisher, Connection, DeadlineStream, MailboxUrl, PublishAction, TlsConnect,
 };
+use agent_core::storage_record::StorageRecord;
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
@@ -168,7 +169,7 @@ fn own_targets(urls: &str, ca_files: &str, allow_http: bool) -> Result<Vec<Targe
 /// The TLS side of an `https://` mailbox: the certificates in `ca_bundle` are the
 /// only authorities, with the Agent's one TLS policy (ADR-048: TLS 1.3, X25519,
 /// Ed25519 certificates).
-fn tls_connector(ca_bundle: &[u8]) -> Result<Arc<TlsConnect>> {
+pub(crate) fn tls_connector(ca_bundle: &[u8]) -> Result<Arc<TlsConnect>> {
     let roots = crate::mtls::load_root_store(ca_bundle)?;
     anyhow::ensure!(!roots.is_empty(), "the bundle holds no PEM certificate");
     let config = Arc::new(
@@ -238,7 +239,7 @@ fn write_last_signed(path: &Path, signed_at: u64) -> Result<()> {
 
 /// The record the publisher holds and last sent.
 struct Held {
-    provider: [u8; 32],
+    path: String,
     wire: Vec<u8>,
     signed_at: u64,
     /// PB7: one entry per mailbox (same order as the targets). One mailbox that
@@ -335,15 +336,70 @@ pub fn spawn<G, Fut>(
             }
         });
     }
+    let key = SigningKey::from_bytes(&identity_seed);
+    let (ingress_kbps, egress_kbps) = (settings.ingress_kbps, settings.egress_kbps);
+    let sign = move |chain_genesis, signed_at| {
+        let (wire, provider) = publisher::sign_record(
+            &key,
+            chain_genesis,
+            signed_at,
+            &endpoint,
+            ingress_kbps,
+            egress_kbps,
+            served_pin,
+        )?;
+        Ok((format!("/endpoint-records/{}", hex::encode(provider)), wire))
+    };
+    publish_records("endpoint", settings.targets, state_path, genesis, sign);
+}
+
+/// Publishes the storage node record of ADR-068 Amendment 3 to the same
+/// mailboxes, as `spawn` does the endpoint record. `account` is the provider's
+/// account, which after a key rotation is not the key that signs.
+pub fn spawn_storage<G, Fut>(
+    settings: Settings,
+    identity_seed: [u8; 32],
+    account: [u8; 32],
+    address: String,
+    state_path: PathBuf,
+    genesis: G,
+) where
+    G: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<[u8; 32]>> + Send,
+{
+    let key = SigningKey::from_bytes(&identity_seed);
+    let path = format!("/storage-records/{}", hex::encode(account));
+    let sign = move |chain_genesis, signed_at| {
+        let record = StorageRecord {
+            chain_genesis,
+            provider_account: account,
+            provider_public_key: key.verifying_key().to_bytes(),
+            signed_at,
+            address: address.clone(),
+        };
+        Ok((path.clone(), record.sign(&key)?))
+    };
+    publish_records("storage", settings.targets, state_path, genesis, sign);
+}
+
+/// The publisher itself: `sign` gives the path on a mailbox and the signed
+/// bytes of a record of this `kind`, for a genesis and a `signed_at`.
+fn publish_records<G, Fut, S>(
+    kind: &'static str,
+    targets: Vec<Target>,
+    state_path: PathBuf,
+    genesis: G,
+    sign: S,
+) where
+    G: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<[u8; 32]>> + Send,
+    S: Fn([u8; 32], u64) -> Result<(String, Vec<u8>)> + Send + 'static,
+{
     tokio::spawn(async move {
         let chain_genesis = await_genesis(genesis, GENESIS_RETRY).await;
-        let key = SigningKey::from_bytes(&identity_seed);
         let mut held: Option<Held> = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(TICK_SECS));
-        info!(
-            mailboxes = settings.targets.len(),
-            "endpoint publisher started"
-        );
+        info!(kind, mailboxes = targets.len(), "record publisher started");
         loop {
             ticker.tick().await;
             let now = unix_now();
@@ -367,37 +423,30 @@ pub fn spawn<G, Fut>(
                     // accept yet. Signing again would only extend that. Wait for the
                     // clock (PB5), and say so.
                     error!(
+                        kind,
                         saved = last,
                         now,
-                        "endpoint publisher: the saved signed_at is ahead of the clock; not signing until it catches up"
+                        "record publisher: the saved signed_at is ahead of the clock; not signing until it catches up"
                     );
                     continue;
                 }
                 let signed_at = publisher::next_signed_at(now, last);
                 // Save before any byte is sent: a restart must not reuse it.
                 if let Err(error) = write_last_signed(&state_path, signed_at) {
-                    warn!(%error, "endpoint publisher: signed_at could not be saved; not publishing");
+                    warn!(kind, %error, "record publisher: signed_at could not be saved; not publishing");
                     continue;
                 }
-                match publisher::sign_record(
-                    &key,
-                    chain_genesis,
-                    signed_at,
-                    &endpoint,
-                    settings.ingress_kbps,
-                    settings.egress_kbps,
-                    served_pin,
-                ) {
-                    Ok((wire, provider)) => {
+                match sign(chain_genesis, signed_at) {
+                    Ok((path, wire)) => {
                         held = Some(Held {
-                            provider,
+                            path,
                             wire,
                             signed_at,
-                            mailboxes: vec![PutState::NEW; settings.targets.len()],
+                            mailboxes: vec![PutState::NEW; targets.len()],
                         })
                     }
                     Err(error) => {
-                        warn!(?error, "endpoint publisher: the record could not be signed");
+                        warn!(kind, %error, "record publisher: the record could not be signed");
                         continue;
                     }
                 }
@@ -410,12 +459,12 @@ pub fn spawn<G, Fut>(
             // addresses are tried, and the whole attempt is bounded by PUT_TIMEOUT.
             // A mailbox is due when its own last PUT is a resend interval old.
             let mut puts = Vec::new();
-            for (index, target) in settings.targets.iter().enumerate() {
+            for (index, target) in targets.iter().enumerate() {
                 if now < record.mailboxes[index].next_try {
                     continue;
                 }
                 let mailbox = target.url.clone();
-                let provider = record.provider;
+                let path = record.path.clone();
                 let wire = record.wire.clone();
                 let host = mailbox.host_header.clone();
                 let tls = target.tls.clone();
@@ -423,9 +472,9 @@ pub fn spawn<G, Fut>(
                     index,
                     host,
                     tokio::task::spawn_blocking(move || {
-                        publisher::publish_to_mailbox(
+                        publisher::put_to_mailbox_at(
                             &mailbox,
-                            &provider,
+                            &path,
                             &wire,
                             PUT_TIMEOUT,
                             tls.as_deref(),
@@ -441,15 +490,15 @@ pub fn spawn<G, Fut>(
                 {
                     Ok(Ok(Ok(()))) => true,
                     Ok(Ok(Err(error))) => {
-                        warn!(mailbox = %host, %error, "endpoint publisher: a mailbox refused or was unreachable; retrying after a backoff");
+                        warn!(kind, mailbox = %host, %error, "record publisher: a mailbox refused or was unreachable; retrying after a backoff");
                         false
                     }
                     Ok(Err(error)) => {
-                        warn!(mailbox = %host, %error, "endpoint publisher: the PUT task failed");
+                        warn!(kind, mailbox = %host, %error, "record publisher: the PUT task failed");
                         false
                     }
                     Err(_) => {
-                        warn!(mailbox = %host, "endpoint publisher: a mailbox did not answer in time");
+                        warn!(kind, mailbox = %host, "record publisher: a mailbox did not answer in time");
                         false
                     }
                 };
@@ -627,6 +676,74 @@ mod tests {
         assert_eq!(record.endpoint, "203.0.113.7:7443");
         assert_eq!(record.key_pin, [7u8; 32]);
         assert_eq!((record.ingress_kbps, record.egress_kbps), (1000, 500));
+    }
+
+    /// ADR-068 Amendment 3: the same publisher carries the storage record,
+    /// under the account, which is not the signing key after a rotation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_publisher_sends_the_storage_record_under_the_account() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let head = request.windows(4).position(|w| w == b"\r\n\r\n");
+                let whole = head.is_some_and(|end| {
+                    String::from_utf8_lossy(&request[..end])
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .is_some_and(|length| request.len() >= end + 4 + length)
+                });
+                if whole || n == 0 {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            let _ = seen_tx.send(request);
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            targets: own_targets(&format!("http://127.0.0.1:{port}"), "", true).unwrap(),
+            off_the_published_list: false,
+            ingress_kbps: 0,
+            egress_kbps: 0,
+        };
+        let account = [0xacu8; 32];
+        spawn_storage(
+            settings,
+            [9u8; 32],
+            account,
+            "203.0.113.7:50060".to_string(),
+            state_dir.path().join("storage-signed-at"),
+            || async { Ok([0x47u8; 32]) },
+        );
+        let request =
+            tokio::task::spawn_blocking(move || seen_rx.recv_timeout(Duration::from_secs(15)))
+                .await
+                .unwrap()
+                .expect("the mailbox must receive the PUT");
+        let line = format!("PUT /storage-records/{} ", hex::encode(account));
+        assert!(request.starts_with(line.as_bytes()));
+        let body = request
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|end| &request[end + 4..])
+            .unwrap();
+        let record = StorageRecord::verify(body, [0x47u8; 32], unix_now())
+            .expect("the mailbox's record must verify");
+        let key = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(record.provider_public_key, key);
+        assert_eq!(record.provider_account, account);
+        assert_eq!(record.address, "203.0.113.7:50060");
     }
 
     fn mailbox_authority() -> (rcgen::Certificate, rcgen::KeyPair) {

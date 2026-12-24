@@ -15,6 +15,7 @@ pub mod tenant;
 pub use tenant::TenantAccount;
 pub mod alarm;
 pub mod callerauth;
+pub mod chain_change;
 pub mod challenge_gate;
 pub mod composite;
 pub mod disconnect;
@@ -42,6 +43,7 @@ pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
+pub mod storage_record;
 pub mod tenant_metrics;
 pub mod trusted_file;
 
@@ -186,6 +188,13 @@ pub struct StorageSettings {
     /// a tenant with a `grant_key_id` allows may then store on this node. Off
     /// by default, and it needs a `chain_mode` other than `off`.
     pub write_grants: bool,
+    /// `host:port` at which tenants reach this node, to be published so that
+    /// they can find it (ADR-068 Amendment 3). Unset, nothing is published.
+    /// A published address is public for good.
+    pub advertised_address: Option<String>,
+    /// Publish an `advertised_address` that is private or loopback: for a test
+    /// network only. Off by default.
+    pub allow_private_address: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -212,6 +221,8 @@ impl Default for StorageSettings {
             max_concurrent_streams: 16,
             tenants: Vec::new(),
             write_grants: false,
+            advertised_address: None,
+            allow_private_address: false,
         }
     }
 }
@@ -437,6 +448,10 @@ pub struct AgentSettings {
     pub listen_address: String,
     #[serde(default)]
     pub advertised_endpoint: String,
+    /// ADR-069 Amendment 3: publish a signed lease endpoint record for each lease this Agent
+    /// serves. Off by default. `agent-cli start --lease-records` also needs it.
+    #[serde(default)]
+    pub lease_records: bool,
     // Operator-declared sustained network capacity, megabits per second
     // (see protocol/proto Bandwidth for the exact unit convention). Unlike
     // CPU/RAM/storage, real link speed generally isn't auto-detectable in
@@ -698,16 +713,22 @@ pub struct ChainSettings {
     #[serde(default = "default_float_threshold")]
     pub float_threshold: u64,
     /// ADR-045 §4's operator-configured mailboxes (issue #229 slice 2):
-    /// base URLs (`http://host[:port]`) the pull watcher polls IN ADDITION
+    /// base URLs (`http://host[:port]` or `https://host[:port]`) the pull
+    /// watcher polls IN ADDITION
     /// to the lease's own on-chain `delivery` locators. Empty (the default)
     /// = poll only the locators the tenant named in `schedule_workload`.
     /// Validated at construction (agent-chain's `SpecDelivery::new`): a
     /// malformed entry is a startup refusal, never a silently-skipped
-    /// mailbox. This Agent dials `http://` only (the envelope's security
-    /// does not ride the transport; an `https://` locator is refused loudly
-    /// -- ADR-048's no-implicit-transport-default posture).
+    /// mailbox. An `https://` entry is verified against `mailbox_ca_files`
+    /// alone (ADR-048: TLS 1.3, Ed25519 certificates); an on-chain locator is
+    /// `http://` only. The secret-sync pass does not dial `https://` yet.
     #[serde(default)]
     pub mailboxes: Vec<String>,
+    /// The PEM certificates that vouch for the `https://` entries of
+    /// `mailboxes`: one file for each mailbox, in the same order, or one for
+    /// all of them.
+    #[serde(default)]
+    pub mailbox_ca_files: Vec<PathBuf>,
     /// Issue #300 (ADR-045 §4's "a locator names a public service
     /// endpoint"): the explicit dev/E2E opt-in that lets the lease's
     /// ON-CHAIN delivery locators name NON-PUBLIC addresses (loopback,
@@ -786,6 +807,11 @@ pub struct ChainSettings {
     /// verify|pull` only.
     #[serde(default = "default_exhausted_stop_secs")]
     pub exhausted_stop_secs: u64,
+    /// Workloads of another chain are stopped without asking the operator
+    /// first (`agent-cli confirm-chain`). For test stacks whose chain starts
+    /// over: with a wrong chain spec it stops every running workload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_other_chain_workloads: bool,
     /// ADR-029 Amendment 1: how long the Agent leaves the escrow of a stopped,
     /// failed or lost workload open before it closes it itself. A failed or
     /// lost workload is removed for good at that point, so this is also how
@@ -897,6 +923,21 @@ fn default_float_threshold() -> u64 {
     DEFAULT_FLOAT_THRESHOLD
 }
 
+impl ChainSettings {
+    /// What `mailbox_ca_files` hold, in order.
+    pub fn mailbox_ca_bundles(&self) -> std::io::Result<Vec<Vec<u8>>> {
+        self.mailbox_ca_files
+            .iter()
+            .map(|path| {
+                std::fs::read(path).map_err(|error| {
+                    let what = format!("chain.mailbox_ca_files {}: {error}", path.display());
+                    std::io::Error::new(error.kind(), what)
+                })
+            })
+            .collect()
+    }
+}
+
 impl Default for ChainSettings {
     fn default() -> Self {
         Self {
@@ -913,6 +954,7 @@ impl Default for ChainSettings {
             verification_timeout_secs: default_verification_timeout_secs(),
             float_threshold: default_float_threshold(),
             mailboxes: Vec::new(),
+            mailbox_ca_files: Vec::new(),
             allow_non_public_locators_dev: false,
             encryption_key_path: default_encryption_key_path(),
             bond_amount: None,
@@ -920,6 +962,7 @@ impl Default for ChainSettings {
             payout_release_daily_limit: default_payout_release_daily_limit(),
             payment: None,
             exhausted_stop_secs: default_exhausted_stop_secs(),
+            stop_other_chain_workloads: false,
             close_escrow_wait_secs: default_close_escrow_wait_secs(),
             partial_statement_secs: default_partial_statement_secs(),
             partial_statement_min_charge: default_partial_statement_min_charge(),
@@ -1166,6 +1209,7 @@ impl Default for AgentConfig {
                 agent_version: "0.1.0".to_string(),
                 listen_address: default_listen_address(),
                 advertised_endpoint: String::new(),
+                lease_records: false,
                 bandwidth_ingress_mbps: 0,
                 bandwidth_egress_mbps: 0,
                 zone: String::new(),

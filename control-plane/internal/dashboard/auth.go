@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -231,7 +230,7 @@ func (s *Server) allowRate(ctx context.Context, w http.ResponseWriter, r *http.R
 	if s.limiter == nil {
 		return true
 	}
-	allowed, err := s.limiter.Allow(ctx, action+":"+clientIP(r))
+	allowed, err := s.limiter.Allow(ctx, action+":"+s.trusted.LimitKey(r))
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limiter unavailable"})
 		return false
@@ -241,12 +240,4 @@ func (s *Server) allowRate(ctx context.Context, w http.ResponseWriter, r *http.R
 		return false
 	}
 	return true
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }

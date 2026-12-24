@@ -150,11 +150,18 @@ scenario_network_partition() {
   network_name="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$agent_cid" | grep -v docker-executor | head -1)"
   [[ -n "$network_name" ]] || fail "could not determine provider-agent's default network"
 
-  provider_id="$(psql_exec "SELECT provider_id FROM providers ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]')"
+  # The provider of THIS container, by its endpoint. The newest provider row in
+  # the table is often another suite's disposable Agent, which this container
+  # never heartbeats for (run 51441345330 and the native replay: "never resumed
+  # heartbeating" for the wrong provider).
+  provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://provider-agent:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]')"
   [[ -n "$provider_id" ]] || fail "no provider registered to observe through the partition"
 
   log "disconnecting $agent_cid from $network_name"
-  register_cleanup "docker network connect \"$network_name\" \"$agent_cid\" >/dev/null 2>&1 || true"
+  # Compose gives the Agent the network alias provider-agent. The Control Plane dials the Agent at
+  # https://provider-agent:50052 (the endpoint it stored), so a reconnect must restore the alias,
+  # or the Control Plane cannot reach the Agent again (run 51441345330: stops and deploys stuck).
+  register_cleanup "docker network connect --alias provider-agent \"$network_name\" \"$agent_cid\" >/dev/null 2>&1 || true"
   docker network disconnect "$network_name" "$agent_cid"
 
   # Heartbeats stop reaching the Control Plane; the Redis TTL cache (a
@@ -165,7 +172,7 @@ scenario_network_partition() {
     || log "heartbeat TTL had not expired within 60s of the partition (non-fatal, cache TTL may simply be longer than this window)"
 
   log "reconnecting $agent_cid to $network_name"
-  docker network connect "$network_name" "$agent_cid"
+  docker network connect --alias provider-agent "$network_name" "$agent_cid"
 
   wait_until 60 3 "heartbeat TTL for $provider_id recovers after reconnect" \
     heartbeat_ttl_positive "$provider_id" \
@@ -182,7 +189,11 @@ scenario_network_partition() {
 scenario_redis_loss() {
   log "=== scenario: Redis loss ==="
   local provider_id
-  provider_id="$(psql_exec "SELECT provider_id FROM providers ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]')"
+  # The provider of THIS container, by its endpoint. The newest provider row in
+  # the table is often another suite's disposable Agent, which this container
+  # never heartbeats for (run 51441345330 and the native replay: "never resumed
+  # heartbeating" for the wrong provider).
+  provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://provider-agent:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]')"
   [[ -n "$provider_id" ]] || fail "no provider registered to observe through the Redis outage"
 
   register_cleanup "\"\${compose[@]}\" start redis >/dev/null 2>&1 || true; wait_service_healthy redis 60 || true"

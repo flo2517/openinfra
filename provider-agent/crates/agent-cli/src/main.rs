@@ -7,6 +7,8 @@ mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
+mod image_layers_source;
+mod lease_records;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
@@ -114,7 +116,12 @@ enum Commands {
     },
     Join,
     Heartbeat,
-    Start,
+    Start {
+        /// ADR-069 Amendment 3: publish the signed lease endpoint records. Needs
+        /// agent.lease_records in config.yaml too; off otherwise.
+        #[arg(long)]
+        lease_records: bool,
+    },
     /// ADR-053 Amendment 4: prints (or writes) the provider's key statement, the
     /// composite key bound to the chain's genesis and signed by it. It reads only
     /// the local identity, so it needs no chain.
@@ -125,6 +132,16 @@ enum Commands {
         /// Write the statement to this file (mode 0600) instead of printing hex.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Confirms that the chain really changed, for example a testnet that
+    /// started over, to an Agent that found workloads of another chain. It then
+    /// stops them, keeps their data until their lease's end and at least 24
+    /// hours, and takes new work. The Agent keeps running.
+    ConfirmChain {
+        /// The genesis hash of the chain the Agent is on now, from its log: 32
+        /// bytes, hex, with or without 0x.
+        #[arg(long)]
+        genesis_hex: String,
     },
     Doctor,
     Status,
@@ -471,6 +488,67 @@ async fn handle_activate() -> Result<()> {
     }
 }
 
+/// The `host:port` the storage record carries. An address that no tenant would
+/// dial is refused: published, it would serve nobody and show the inside of the
+/// operator's network for good.
+fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<String> {
+    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
+        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    anyhow::ensure!(
+        allow_private || agent_core::lease_endpoint_record::is_public(&address),
+        "storage.advertised_address: {address} is not a public address, so no tenant would use it; \
+         set storage.allow_private_address only on a test network"
+    );
+    Ok(address)
+}
+
+/// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
+/// address and keeps it in the mailboxes. Nothing is published without it.
+async fn publish_storage_address(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let Some(advertised) = config.storage.advertised_address.as_deref() else {
+        return Ok(());
+    };
+    let address = storage_address(advertised, config.storage.allow_private_address)?;
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        tracing::error!(
+            "storage.advertised_address is set, but publishing it needs a chain (chain_mode) and mailboxes: it is NOT published"
+        );
+        return Ok(());
+    };
+    let account = identity_manager.account().await?;
+    info!(
+        %address,
+        "storage node: this address is published; it is public for good"
+    );
+    let state_path = PathBuf::from(format!(
+        "{}-storage-signed-at",
+        config.executor.state_path.display()
+    ));
+    endpoint_publish::spawn_storage(
+        settings,
+        identity_manager.ed25519_seed(),
+        account,
+        address,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
+}
+
 /// `agent-cli account`: prints the chain account (bare 64-char hex, the
 /// form `controlplane-admin fund-account` and the dev funding script take).
 /// Purely local -- the identity key is read, its public half printed; no
@@ -634,7 +712,7 @@ async fn run_bond_once(
 /// How this process reaches the Agent's local state for a bond step.
 enum BondStateAccess {
     /// This process holds the state and writes the marker itself.
-    Writer(LocalState),
+    Writer(Box<LocalState>),
     /// A running Agent holds the state directory for its whole life. It records
     /// the marker itself on its next auto-bond tick, once it sees the bond.
     HeldByAgent,
@@ -646,7 +724,7 @@ enum BondStateAccess {
 /// running Agent is the normal case in the stack, so it is named, not an error.
 fn open_bond_state_access(path: &std::path::Path) -> BondStateAccess {
     match LocalState::open_bounded(path) {
-        Ok(state) => BondStateAccess::Writer(state),
+        Ok(state) => BondStateAccess::Writer(Box::new(state)),
         Err(error) if agent_core::local_state::is_lock_held_elsewhere(&error) => {
             BondStateAccess::HeldByAgent
         }
@@ -760,11 +838,19 @@ fn image_layers_switch_for_start(
     enabled: bool,
     pull_mode: bool,
     bind: &str,
-    source_dir: Option<&str>,
+    storage: bool,
+    dev_dir: Option<&str>,
     disk_limit_bytes: Option<u64>,
 ) -> Result<Option<agent_core::image_layers_switch::ImageLayersSettings>, String> {
+    // One source at a time: the storage source and the dev directory are never both set.
+    if storage && dev_dir.is_some() {
+        return Err(
+            "both the storage source and the dev directory source are set: refusing to start"
+                .to_string(),
+        );
+    }
     if enabled {
-        if let Some(dir) = source_dir {
+        if let Some(dir) = dev_dir {
             agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir))
                 .map_err(|error| format!("image layers source: {error}"))?;
         }
@@ -773,9 +859,37 @@ fn image_layers_switch_for_start(
         enabled,
         pull_mode,
         bind,
-        source_configured: false,
+        source_configured: storage || dev_dir.is_some(),
         disk_limit_bytes,
     })
+}
+
+/// The image-wide entry limit (ADR-077, archive limits), from
+/// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
+fn image_layers_max_entries() -> Option<u64> {
+    env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
+/// The storage source is on with OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true.
+fn storage_source_on() -> bool {
+    matches!(
+        env::var("OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE").as_deref(),
+        Ok("true")
+    )
+}
+
+/// The dev directory source: only with an explicit OPENINFRA_AGENT_IMAGE_LAYERS_DEV_DIR_SOURCE=true
+/// and the directory itself. Without the explicit setting the directory is ignored.
+fn dev_dir_source() -> Option<String> {
+    if !matches!(
+        env::var("OPENINFRA_AGENT_IMAGE_LAYERS_DEV_DIR_SOURCE").as_deref(),
+        Ok("true")
+    ) {
+        return None;
+    }
+    env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok()
 }
 
 #[cfg(test)]
@@ -783,18 +897,49 @@ mod image_layers_start_tests {
     use super::*;
 
     #[test]
-    fn a_source_directory_with_the_switch_on_still_refuses_to_start() {
+    fn with_no_source_the_switch_on_still_refuses_to_start() {
+        let refused =
+            image_layers_switch_for_start(true, true, "127.0.0.1:5055", false, None, Some(1 << 30))
+                .expect_err("LS1: no source is configured, so the start is refused");
+        assert!(refused.contains("source"), "{refused}");
+    }
+
+    #[test]
+    fn the_dev_directory_source_starts_only_when_set_explicitly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().to_str().expect("utf8");
+        let started = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            false,
+            Some(source),
+            Some(1 << 30),
+        );
+        assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    #[test]
+    fn the_storage_source_starts_the_switch() {
+        let started =
+            image_layers_switch_for_start(true, true, "127.0.0.1:5055", true, None, Some(1 << 30));
+        assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    #[test]
+    fn storage_and_the_dev_directory_together_refuse_to_start() {
         let dir = tempfile::tempdir().expect("dir");
         let source = dir.path().to_str().expect("utf8");
         let refused = image_layers_switch_for_start(
             true,
             true,
             "127.0.0.1:5055",
+            true,
             Some(source),
             Some(1 << 30),
         )
-        .expect_err("LS1: no source is wired, so the start is refused");
-        assert!(refused.contains("source"), "{refused}");
+        .expect_err("both sources set");
+        assert!(refused.contains("both"), "{refused}");
     }
 
     #[test]
@@ -803,6 +948,7 @@ mod image_layers_start_tests {
             true,
             true,
             "127.0.0.1:5055",
+            false,
             Some("/nonexistent/openinfra-layers"),
             Some(1 << 30),
         )
@@ -816,6 +962,7 @@ mod image_layers_start_tests {
             false,
             true,
             "127.0.0.1:5055",
+            false,
             Some("/nonexistent"),
             None,
         );
@@ -886,25 +1033,50 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
 /// fetched or tied. `None` when no source directory is configured.
 fn function_image_fetch(
     records: &agent_executor::ImageLayerRecords,
+    factory: Arc<dyn agent_core::layer_fetch::LayerSourceFactory>,
 ) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
-    let source_dir = env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok()?;
-    let source = agent_core::layer_dir_source::DirLayerSource::new(source_dir).ok()?;
     let limits = agent_core::layer_fetch::ImageLimits {
         disk_bytes: records.disk_limit_bytes,
+        max_entries: image_layers_max_entries()
+            .unwrap_or(agent_core::layer_fetch::ImageLimits::default().max_entries),
         ..Default::default()
     };
     let live: agent_core::layer_liveness::LeaseLiveness = records
         .liveness
         .clone()
         .unwrap_or_else(|| Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown));
+    Some(Arc::new(
+        agent_core::function_wiring::function_fetch_with_factory(
+            factory,
+            records.blob_dir.clone(),
+            limits,
+            records.records.clone(),
+            live,
+        ),
+    ))
+}
+
+/// The source factory for this Agent's image layers, or `None` when no source is on. The
+/// storage source asks the lease's part per deployment; the dev directory is one fixed list.
+fn image_layer_factory(
+    delivery: Option<Arc<agent_chain::delivery::SpecDelivery>>,
+    verifier: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    provider: Option<[u8; 32]>,
+    seed: [u8; 32],
+) -> Option<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>> {
+    if storage_source_on() {
+        return Some(Arc::new(image_layers_source::StorageLayerFactory::new(
+            delivery,
+            verifier,
+            provider,
+            seed,
+            tokio::runtime::Handle::current(),
+        )));
+    }
+    let dir = dev_dir_source()?;
+    let source = agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir)).ok()?;
     let sources: Vec<agent_core::layer_fetch::SourceRef> = vec![Arc::new(source)];
-    Some(Arc::new(agent_core::function_wiring::function_fetch(
-        sources,
-        records.blob_dir.clone(),
-        limits,
-        records.records.clone(),
-        live,
-    )))
+    Some(agent_core::layer_fetch::fixed_sources(sources))
 }
 
 async fn start_image_layers_mirror(
@@ -921,15 +1093,22 @@ async fn start_image_layers_mirror(
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
     let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    if let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES") {
+        raw.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!(
+                "image layers: OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES is not a number"
+            )
+        })?;
+    }
     // ADR-077 switch: every requirement is checked before anything starts. No layer source
     // exists yet, so an on switch refuses to start here.
+    let dev_dir = dev_dir_source();
     let settings = image_layers_switch_for_start(
         enabled,
         pull_mode,
         &bind,
-        env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV)
-            .ok()
-            .as_deref(),
+        storage_source_on(),
+        dev_dir.as_deref(),
         disk_limit_bytes,
     )
     .map_err(|reason| anyhow::anyhow!("image layers: {reason}"))?;
@@ -944,7 +1123,7 @@ async fn start_image_layers_mirror(
     let leases = Arc::new(std::sync::RwLock::new(
         agent_core::lease_layers::LeaseLayers::new(),
     ));
-    std::fs::create_dir_all(&blob_dir)
+    agent_core::layer_blob_store::create_private_dir(&blob_dir)
         .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;
     // FN7 piece 1: the mirror serves the verified blobs of the folder, and only the blobs that a
     // lease's manifest names are served (the lease decision is in the mirror).
@@ -967,7 +1146,7 @@ async fn start_image_layers_mirror(
     Ok(Some((task, records)))
 }
 
-async fn handle_start(dev: bool) -> Result<()> {
+async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
     // on one that no other account can write.
     let config = if dev {
@@ -1037,6 +1216,37 @@ async fn handle_start(dev: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    if chain_verifier.is_some() {
+        local_state.expect_chain();
+    }
+    // ADR-075 Amendment 2: the epoch timer reads the finalized epoch of every managed database this
+    // Agent holds. Behind OPENINFRA_AGENT_MANAGED_DATABASES, off by default: with the switch off nothing
+    // is read.
+    if let Some(verifier) = chain_verifier.clone() {
+        let switch = agent_pgdb::epoch_source::managed_databases_switch(
+            std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if switch {
+            match verifier.signing_genesis_hash().await {
+                Ok(genesis) => {
+                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                        true,
+                        verifier,
+                        genesis,
+                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+                        local_state.clone(),
+                        std::time::Duration::from_secs(5),
+                    );
+                    info!("the managed database epoch timer is on");
+                }
+                Err(error) => {
+                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
+                }
+            }
+        }
+    }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
@@ -1052,6 +1262,18 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        agent_chain::chain_records::start(
+            Arc::clone(verifier),
+            account,
+            Arc::clone(&local_state),
+            agent_chain::chain_records::OperatorChoice {
+                state_path: config.executor.state_path.clone(),
+                without_asking: config.chain.stop_other_chain_workloads,
+            },
+        )
+        .await;
+    }
     // ADR-077 LS3/LS8: the liveness answer is read from the finalized chain, for this provider.
     let image_layers_liveness = match (chain_verifier.clone(), chain_account) {
         (Some(chain), Some(provider)) => Some(agent_core::layer_liveness::liveness_closure(
@@ -1064,6 +1286,14 @@ async fn handle_start(dev: bool) -> Result<()> {
         )),
         _ => None,
     };
+    let mut layer_delivery: Option<Arc<agent_chain::delivery::SpecDelivery>> = None;
+    // ADR-077 field 17: the storage factory is set once the delivery component exists.
+    let layer_source_slot: Arc<
+        std::sync::OnceLock<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>>,
+    > = Arc::new(std::sync::OnceLock::new());
+    // ADR-077 storage source inputs, taken before the verifier and identity move below.
+    let layer_verifier = chain_verifier.clone();
+    let layer_seed = identity_manager.ed25519_seed();
     let image_layers =
         start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
     // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
@@ -1431,10 +1661,13 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
     }
     let docker_executor = {
-        let executor = DockerExecutor::connect_with_gate(
+        let executor = DockerExecutor::connect_with_gate_and_mirror(
             Arc::clone(&local_state),
             executor_settings,
             pause_gate.clone(),
+            image_layers
+                .as_ref()
+                .map(|(_, records)| records.mirror.clone()),
         )
         .await?
         .with_gpu_devices(enumerated_gpu_refs(
@@ -1627,9 +1860,14 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Duration::from_secs(config.chain.exhausted_stop_secs),
             );
             if let Some(emitter) = provider_events.as_ref() {
-                watch = watch.with_notices(
-                    Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
-                );
+                watch =
+                    watch
+                        .with_notices(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
+                        )
+                        .with_stops(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::StopSink>
+                        );
             }
             tokio::spawn(watch.run());
         }
@@ -1637,11 +1875,19 @@ async fn handle_start(dev: bool) -> Result<()> {
 
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
-                Arc::clone(verifier),
-                identity_manager.clone(),
-                account,
-            ));
+            // ADR-039 Amendment 6: an abandonment is written to the signed log
+            // when attestation is on.
+            let abandon_submitter = Arc::new(
+                agent_chain::abandon::AbandonSubmitter::with_timing_and_sink(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    account,
+                    agent_chain::submit::SubmitTiming::default(),
+                    provider_events.as_ref().map(|emitter| {
+                        Arc::clone(emitter) as Arc<dyn agent_chain::abandon::AbandonedSink>
+                    }),
+                ),
+            );
             // The delivery component: the Agent's X-Wing seed opens the
             // envelopes; the operator-configured mailboxes (config) are
             // polled IN ADDITION to each lease's on-chain delivery locators
@@ -1711,6 +1957,46 @@ async fn handle_start(dev: bool) -> Result<()> {
                     if let Some(settings) = config.chain.payment.clone() {
                         handler = handler.with_payment_terms(settings, account);
                     }
+                    // ADR-077 field 17: only with the image layers source on.
+                    if let Some((_, records)) = image_layers.as_ref() {
+                        let docker = agent_executor::function_target::connect().map_err(|e| {
+                            anyhow::anyhow!("connect to Docker for the image layers: {e}")
+                        })?;
+                        let limits = agent_core::layer_fetch::ImageLimits {
+                            disk_bytes: records.disk_limit_bytes,
+                            max_entries: image_layers_max_entries().unwrap_or(
+                                agent_core::layer_fetch::ImageLimits::default().max_entries,
+                            ),
+                            ..Default::default()
+                        };
+                        let live: agent_core::layer_liveness::LeaseLiveness =
+                            records.liveness.clone().unwrap_or_else(|| {
+                                Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown)
+                            });
+                        let fetch = agent_core::function_wiring::function_fetch_with_factory(
+                            Arc::new(image_layers_source::SlotFactory {
+                                slot: Arc::clone(&layer_source_slot),
+                            }),
+                            records.blob_dir.clone(),
+                            limits,
+                            records.records.clone(),
+                            live,
+                        );
+                        let pull = agent_executor::function_target::DockerFunctionPull::new(
+                            docker,
+                            records.records.clone(),
+                            records.mirror.clone(),
+                        );
+                        handler = handler.with_image_layers(Arc::new(
+                            image_layers_source::OrdinaryImagePrepare::new(
+                                Arc::new(fetch),
+                                pull,
+                                records.records.clone(),
+                                records.mirror.clone(),
+                                records.blob_dir.clone(),
+                            ),
+                        ));
+                    }
                     let handler = Arc::new(handler);
                     restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
@@ -1724,6 +2010,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                                     .chain
                                     .allow_non_public_locators_dev,
                                 resolver: None,
+                                operator_ca: config.chain.mailbox_ca_bundles()?,
                             },
                         )
                         .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
@@ -1732,6 +2019,15 @@ async fn handle_start(dev: bool) -> Result<()> {
                 }
                 None => None,
             };
+            layer_delivery = delivery.clone();
+            if let Some(factory) = image_layer_factory(
+                layer_delivery.clone(),
+                layer_verifier.clone(),
+                chain_account,
+                layer_seed,
+            ) {
+                let _ = layer_source_slot.set(factory);
+            }
             // ADR-051 §4: the secret-sync pass, off by default. It shares the
             // delivery component (on-chain locators) and the Agent's X-Wing key.
             if config.secret_sync.enabled {
@@ -1807,8 +2103,22 @@ async fn handle_start(dev: bool) -> Result<()> {
 
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
+    if !config.storage.enabled && config.storage.advertised_address.is_some() {
+        warn!("storage.advertised_address is set but storage.enabled is not: nothing is published");
+    }
     if config.storage.enabled {
+        // Checked before the node serves: a published address is for good.
+        if let Some(advertised) = config.storage.advertised_address.as_deref() {
+            storage_address(advertised, config.storage.allow_private_address)?;
+        }
         storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
+        publish_storage_address(
+            &config,
+            &identity_manager,
+            chain_verifier.clone(),
+            published_mailboxes.as_ref(),
+        )
+        .await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
@@ -1819,6 +2129,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     let function_sweep_chain = chain_verifier.clone();
     // The endpoint-record publisher's inputs, taken before the server state moves them.
     let publisher_chain = chain_verifier.clone();
+    let lease_chain = chain_verifier.clone();
+    let lease_records_on = config.agent.lease_records;
+    let lease_endpoint = config.agent.advertised_endpoint.clone();
+    let lease_key_path = config.security.key_path.clone();
+    let lease_state_path = config.executor.state_path.clone();
     let publisher_endpoint = config.agent.advertised_endpoint.clone();
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
@@ -1860,6 +2175,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             ),
             Ok(None) => {}
             Err(error) => warn!(error = %format!("{error:#}"), "the endpoint mailboxes are malformed; the endpoint publisher is off in dev mode"),
+        }
+        if lease_records_flag || lease_records_on {
+            warn!("lease records are NOT published on the --dev plaintext listener: they need TLS");
         }
         tonic::transport::Server::builder()
             .add_service(service)
@@ -1932,6 +2250,50 @@ async fn handle_start(dev: bool) -> Result<()> {
                 ),
             }
         }
+        // ADR-069 Amendment 3: the signed lease endpoint records. Off unless the config key
+        // and --lease-records are both set. They need a chain, and an advertised endpoint.
+        match (lease_records_on, lease_records_flag) {
+            (false, false) => {}
+            (true, false) | (false, true) => error!(
+                "lease records are NOT published: both agent.lease_records in config.yaml and --lease-records are needed"
+            ),
+            (true, true) => match (lease_chain, lease_records::Settings::load(published_mailboxes.as_ref())) {
+                (Some(_), Ok(Some(_))) if chain_account.is_none() => error!("lease records are NOT published: the provider account is not known"),
+                (_, Err(error)) => error!(error = %format!("{error:#}"), "lease records are NOT published: the mailbox list is malformed"),
+                (_, Ok(None)) => error!("lease records are NOT published: the chain spec publishes no mailbox"),
+                (None, Ok(Some(_))) => error!("lease records are NOT published: they need a chain (chain_mode)"),
+                (Some(chain), Ok(Some(settings))) => {
+                    match agent_core::endpoint_publisher::record_endpoint(&lease_endpoint) {
+                        Err(error) => error!(%error, "lease records are NOT published: the advertised endpoint is refused"),
+                        Ok(host_port) => {
+                            let seed = Ed25519IdentityManager::new(lease_key_path.clone())?.ed25519_seed();
+                            let pin = endpoint_publish::tls_key_pin(
+                                std::str::from_utf8(&certificate)
+                                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+                            )?;
+                            let store_path = PathBuf::from(format!(
+                                "{}-lease-signed-at",
+                                lease_state_path.display()
+                            ));
+                            let inputs = lease_records::Inputs {
+                                account: chain_account.unwrap_or_default(),
+                                seed,
+                                key_fingerprint: pin,
+                                host_port,
+                                store_path,
+                            };
+                            let local = Arc::clone(&local_state);
+                            lease_records::spawn(
+                                settings,
+                                inputs,
+                                chain,
+                                Box::new(move || lease_records::local_lease_ids(&local)),
+                            )?;
+                        }
+                    }
+                }
+            },
+        }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
             Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
@@ -1991,26 +2353,44 @@ async fn handle_start(dev: bool) -> Result<()> {
                     Arc::clone(&function_service),
                     tie_layers.clone(),
                 );
-                for stored in local_state.functions()? {
-                    // No tenant after a restart: the grant lives in memory only (ADR-077), so
-                    // these functions are refused until the tenant's image is fetched again.
-                    let declaration = agent_core::invocation_service::FunctionDeclaration {
-                        image_digest: stored.image_digest.clone(),
-                        memory_mb: stored.memory_mb,
-                        max_duration_ms: stored.max_duration_ms,
-                        tenant: None,
+                let stored_functions = Arc::clone(&local_state);
+                let restored_ties = Arc::clone(&pending_ties);
+                tokio::spawn(async move {
+                    // Which leases are this chain's is known once the chain is.
+                    while stored_functions.awaits_chain() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    let functions = match stored_functions.functions() {
+                        Ok(functions) => functions,
+                        Err(error) => {
+                            error!(%error, "the stored functions could not be read: none is restored");
+                            return;
+                        }
                     };
-                    registry
-                        .register(stored.lease_id, &declaration, stored.lease_end_unix)
-                        .map_err(anyhow::Error::msg)?;
-                    pending_ties.enqueue(
-                        stored.lease_id,
-                        agent_api::functionsweep::PendingTie::new(
-                            declaration,
-                            stored.lease_end_unix,
-                        ),
-                    );
-                }
+                    for stored in functions {
+                        // No tenant after a restart: the grant lives in memory only (ADR-077), so
+                        // these functions are refused until the tenant's image is fetched again.
+                        let declaration = agent_core::invocation_service::FunctionDeclaration {
+                            image_digest: stored.image_digest.clone(),
+                            memory_mb: stored.memory_mb,
+                            max_duration_ms: stored.max_duration_ms,
+                            tenant: None,
+                        };
+                        if let Err(reason) =
+                            registry.register(stored.lease_id, &declaration, stored.lease_end_unix)
+                        {
+                            error!(lease_id = stored.lease_id, %reason, "a stored function could not be restored");
+                            continue;
+                        }
+                        restored_ties.enqueue(
+                            stored.lease_id,
+                            agent_api::functionsweep::PendingTie::new(
+                                declaration,
+                                stored.lease_end_unix,
+                            ),
+                        );
+                    }
+                });
             }
             let expiry = Arc::clone(&function_service);
             let expiry_state = Arc::clone(&local_state);
@@ -2023,7 +2403,15 @@ async fn handle_start(dev: bool) -> Result<()> {
             if let Some(chain) = function_sweep_chain.clone() {
                 let tie_fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch> = image_layers
                     .as_ref()
-                    .and_then(|(_, records)| function_image_fetch(records))
+                    .and_then(|(_, records)| {
+                        image_layer_factory(
+                            layer_delivery.clone(),
+                            layer_verifier.clone(),
+                            chain_account,
+                            layer_seed,
+                        )
+                        .and_then(|factory| function_image_fetch(records, factory))
+                    })
                     .unwrap_or_else(|| Arc::new(agent_core::function_tie::NotWiredFetch));
                 let tie_pull: Arc<dyn agent_api::functionsweep::FunctionImagePull> =
                     match image_layers.as_ref() {
@@ -2775,7 +3163,7 @@ async fn handle_join(dev: bool) -> Result<()> {
         // The leaf certificate is the join's own write: it reuses the bond step's
         // handle when there is one, and otherwise opens the state as before.
         let state = match bond_access {
-            BondStateAccess::Writer(state) => state,
+            BondStateAccess::Writer(state) => *state,
             _ => LocalState::open_bounded(&config.executor.state_path)?,
         };
         state.store_leaf_certificate(&LeafCertificate {
@@ -2947,13 +3335,31 @@ async fn ensure_join_verifier(
 
 /// ADR-053 Amendment 4: signs the provider's key statement with the local
 /// composite identity, bound to the given genesis.
+fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
+    hex::decode(genesis_hex.trim_start_matches("0x"))
+        .map_err(|error| anyhow::anyhow!("--genesis-hex is not hex: {error}"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("--genesis-hex must be 32 bytes"))
+}
+
+fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
+    let genesis = parse_genesis(genesis_hex)?;
+    let state_path = load_config()?.executor.state_path;
+    let pending = agent_core::chain_change::confirm(&state_path, genesis)?;
+    println!(
+        "confirmed: the Agent will stop {} workload(s) of another chain and keep their data until \
+         their lease's end, and at least 24 hours",
+        pending.workloads.len()
+    );
+    for (workload_id, lease_id) in pending.workloads {
+        println!("  workload {workload_id} (lease {lease_id} of the other chain)");
+    }
+    Ok(())
+}
+
 fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
     let config = load_config()?;
-    let genesis_bytes = hex::decode(genesis_hex.trim_start_matches("0x"))
-        .map_err(|error| anyhow::anyhow!("--genesis-hex is not hex: {error}"))?;
-    let genesis: [u8; 32] = genesis_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("--genesis-hex must be 32 bytes"))?;
+    let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
     let statement = agent_core::provider_key_statement::sign_statement(&key, &genesis)?;
@@ -3257,6 +3663,7 @@ async fn workload_bandwidth_usage(
     agent_executor::collect_workload_bandwidth(state, &engine)
         .await
         .into_iter()
+        .filter(|(workload_id, _)| !agent_core::local_state::is_database_record_id(workload_id))
         .filter_map(|(workload_id, reading)| {
             let window_started_at = match reading
                 .window_started_at
@@ -3306,6 +3713,9 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
+        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // workload of that id, so it is left out of the heartbeat instead of confusing its view.
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
             workload_id: record.workload_id,
             phase: map_workload_phase(record.phase) as i32,
@@ -3331,6 +3741,10 @@ fn map_workload_phase(
         WorkloadPhase::Stopped => Wire::Stopped,
         WorkloadPhase::Failed => Wire::Failed,
         WorkloadPhase::Lost => Wire::Lost,
+        // A retained database volume is an ended database: the Control Plane sees it as stopped.
+        WorkloadPhase::Retained => Wire::Stopped,
+        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
 
@@ -3863,10 +4277,21 @@ fn spawn_secret_sync(
         "{}-secret-versions",
         config.executor.state_path.display()
     ));
-    let versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
+    let mut versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
         .map_err(|_| anyhow::anyhow!("secret-sync: the version store could not be opened"))?;
     let secrets_dir = config.executor.secrets_dir.clone();
-    let mailboxes = config.chain.mailboxes.clone();
+    // This pass dials plain http only: an https mailbox is left to the others.
+    let (mailboxes, https): (Vec<String>, Vec<String>) =
+        config.chain.mailboxes.iter().cloned().partition(|url| {
+            !url.get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        });
+    if !https.is_empty() {
+        warn!(
+            skipped = https.len(),
+            "secret-sync: https operator mailboxes are not dialled by this pass"
+        );
+    }
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
@@ -3886,13 +4311,12 @@ fn spawn_secret_sync(
             // The pass waits until the chain has bound its genesis (the light source binds
             // it after its sync). The update's signature covers the genesis, so no value
             // is compared here.
-            if agent_chain::verifier::bound_genesis_for_sync(&*verifier)
-                .await
-                .is_none()
-            {
+            let Some(genesis) = agent_chain::verifier::bound_genesis_for_sync(&*verifier).await
+            else {
                 warn!("secret-sync: the chain reports no genesis: pass skipped");
                 continue;
-            }
+            };
+            versions = versions.on_chain(genesis);
             let bindings = match local_state.rotation_bindings() {
                 Ok(bindings) => bindings,
                 Err(_) => {
@@ -3908,6 +4332,19 @@ fn spawn_secret_sync(
             let due: Vec<_> = bindings
                 .into_iter()
                 .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
+                // The versions of an adopted lease come along first: without them an
+                // older secret would be taken again.
+                .filter(|(lease, _)| match local_state.lease_was_adopted(*lease) {
+                    Ok(false) => true,
+                    Ok(true) if versions.adopt_lease(*lease).is_ok() => true,
+                    _ => {
+                        warn!(
+                            lease_id = *lease,
+                            "secret-sync: the lease's versions could not be read: skipped"
+                        );
+                        false
+                    }
+                })
                 .collect();
             // Each lease's locators are resolved on their own task, at most SYNC_THREADS at
             // once and each under a deadline, so one slow lookup does not hold up the others.
@@ -4029,9 +4466,67 @@ fn spawn_secret_sync(
     Ok(())
 }
 
+/// Whether the log output gets colour codes. Colour only on a terminal: a log
+/// redirected to a file keeps each `field=value` pair whole, which the end-to-end
+/// suites grep for. `NO_COLOR` (no-color.org) turns colour off as well.
+fn log_colour_enabled(stdout_is_terminal: bool, no_color_set: bool) -> bool {
+    stdout_is_terminal && !no_color_set
+}
+
+/// The log filter: `RUST_LOG` when it is set and valid, INFO otherwise. This is what
+/// `tracing_subscriber::fmt::init()` does without the env-filter feature, which the
+/// Agent does not enable; the coloured builder above would otherwise drop `RUST_LOG`.
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::filter::Targets {
+    use std::str::FromStr;
+    use tracing_subscriber::filter::Targets;
+    match rust_log {
+        Some(value) => Targets::from_str(value).unwrap_or_else(|error| {
+            eprintln!("Ignoring `RUST_LOG={value:?}`: {error}");
+            Targets::new().with_default(tracing::Level::INFO)
+        }),
+        None => Targets::new().with_default(tracing::Level::INFO),
+    }
+}
+
+#[cfg(test)]
+mod log_colour_tests {
+    use super::{log_colour_enabled, log_filter};
+    use tracing::Level;
+
+    #[test]
+    fn log_filter_follows_rust_log_and_defaults_to_info() {
+        let unset = log_filter(None);
+        assert!(unset.would_enable("agent_cli", &Level::INFO));
+        assert!(!unset.would_enable("agent_cli", &Level::DEBUG));
+        let debug = log_filter(Some("debug"));
+        assert!(debug.would_enable("agent_cli", &Level::DEBUG));
+    }
+
+    #[test]
+    fn colour_only_on_a_terminal_and_without_no_color() {
+        assert!(log_colour_enabled(true, false));
+        assert!(!log_colour_enabled(false, false));
+        assert!(!log_colour_enabled(true, true));
+        assert!(!log_colour_enabled(false, true));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let colour = log_colour_enabled(
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        no_color,
+    );
+    use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _, Layer as _};
+    let rust_log = std::env::var("RUST_LOG").ok();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(colour)
+                .with_filter(log_filter(rust_log.as_deref())),
+        )
+        .init();
     // Must run before any TLS config is built (mtls::build_server_config,
     // or handle_join/handle_heartbeat's ClientTlsConfig) -- see
     // mtls::install_default_crypto_provider's doc comment for why this
@@ -4049,7 +4544,8 @@ async fn main() -> Result<()> {
         Commands::ProviderKeyStatement { genesis_hex, out } => {
             handle_provider_key_statement(&genesis_hex, out.as_deref())?
         }
-        Commands::Start => handle_start(cli.dev).await?,
+        Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
+        Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
         Commands::Bond { amount } => handle_bond(amount).await?,
@@ -4115,6 +4611,23 @@ mod provider_events_flag_tests {
         assert!(!provider_events_flag(Some("1")));
         assert!(!provider_events_flag(Some("TRUE")));
         assert!(provider_events_flag(Some("true")));
+    }
+}
+
+#[cfg(test)]
+mod storage_address_tests {
+    use super::storage_address;
+
+    #[test]
+    fn a_private_storage_address_is_published_only_on_a_test_network() {
+        assert_eq!(
+            storage_address("https://Node.Example.org:50060/", false).unwrap(),
+            "node.example.org:50060"
+        );
+        for private in ["127.0.0.1:50060", "192.168.1.10:50060", "localhost:50060"] {
+            assert!(storage_address(private, false).is_err(), "{private}");
+            assert_eq!(storage_address(private, true).unwrap(), private);
+        }
     }
 }
 
@@ -4869,10 +5382,10 @@ mod tests {
             .expect("the one-shot builds the configured source in off mode");
         // One handle for the one-shot, as in production: the marker is read
         // back through the same handle, never through a reopened directory.
-        let access = BondStateAccess::Writer(
+        let access = BondStateAccess::Writer(Box::new(
             LocalState::open_bounded(&config.executor.state_path)
                 .expect("open the one-shot's local state"),
-        );
+        ));
         run_bond_once(
             &config,
             &identity,

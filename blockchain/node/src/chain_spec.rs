@@ -318,18 +318,28 @@ fn chain_spec(
         .map_err(|_| "development sudo public key must contain 32 bytes".to_string())?;
     let sudo_account = AccountId::from(public_key);
 
+    // ADR-049 §7 (issue #336): the account the Control Plane signs with. It is
+    // not the sudo key, which only pauses the escrows. Unset: the sudo
+    // account takes its place, for a chain that runs without a Control Plane.
+    let bridge_account = match std::env::var("OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE") {
+        Ok(path) => Some(
+            account_from_public_key_file(&path)
+                .map_err(|error| format!("development bridge public key: {error}"))?,
+        ),
+        Err(_) => None,
+    };
+
     // Issue #312 (bridge-signer nonce contention): the dev funding
     // tooling (deployments/scripts/fund-dev-providers.sh and
     // bootstrap-network-validators.sh, both via `controlplane-admin
     // fund-account`) signs with its OWN genesis-endowed account instead
-    // of the bridge/sudo key above, so funding transfers no longer race
+    // of the bridge key above, so funding transfers no longer race
     // the Control Plane's bridge-key submissions for one account's
     // nonce sequence. The funder's public key is read from
     // OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE when set -- the Compose dev
     // stack sets it (deployments/docker-compose.yml, mounted from the
     // funder-public.hex generate-dev-certs.sh generates next to the
-    // bridge key); when it is unset the genesis is exactly the
-    // bridge-only one it was before (the other spec consumers -- the CI
+    // bridge key); when it is unset no funder is endowed (the other spec consumers -- the CI
     // benchmark job, the standalone deployments/local/blockchain-testnet
     // stack -- leave it unset and are unaffected). The funder is an
     // ordinary account -- no sudo, no pallet origin -- it exists solely
@@ -342,15 +352,13 @@ fn chain_spec(
         );
     }
 
-    // The dev genesis endowments: the bridge/sudo account always, the
-    // issue #312 funder account when its public key was provided. Both
-    // receive the same 1,000,000-unit float the funding scripts already
-    // budget against.
-    let mut balance_endowments = vec![serde_json::json!([sudo_account.clone(), 1_000_000])];
-    // The fees go to the funder, or to the sudo account without one: both
-    // exist at genesis, and with no treasury nothing could be settled.
+    let mut balance_endowments =
+        operator_endowments(&sudo_account, bridge_account.as_ref()).map_err(str::to_string)?;
+    // The fees go to the funder, or to the bridge without one: both exist at
+    // genesis, and with no treasury nothing could be settled.
     let treasury_account = funder_account
         .clone()
+        .or(bridge_account)
         .unwrap_or_else(|| sudo_account.clone());
     if let Some(funder_account) = funder_account {
         balance_endowments.push(serde_json::json!([funder_account, 1_000_000]));
@@ -392,6 +400,25 @@ fn chain_spec(
     .build())
 }
 
+/// The dev genesis endowments besides the funder's: the 1,000,000-unit float the
+/// funding scripts budget against for the bridge, and enough for the fees of
+/// its calls for a sudo key of its own.
+fn operator_endowments(
+    sudo: &AccountId,
+    bridge: Option<&AccountId>,
+) -> Result<Vec<serde_json::Value>, &'static str> {
+    match bridge {
+        Some(bridge) if bridge == sudo => {
+            Err("the development bridge key must not be the sudo key (ADR-049 §7)")
+        }
+        Some(bridge) => Ok(vec![
+            serde_json::json!([bridge, 1_000_000]),
+            serde_json::json!([sudo, 10_000]),
+        ]),
+        None => Ok(vec![serde_json::json!([sudo, 1_000_000])]),
+    }
+}
+
 /// Reads a 32-byte hex public key from `path` and returns it as an
 /// `AccountId` -- the dev chain specs' public-key-file idiom. The sudo
 /// key (required, read inline above) and the issue #312 funder key
@@ -415,8 +442,9 @@ fn account_from_public_key_file(path: &str) -> Result<AccountId, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_from_public_key_file, parse_governance_members, parse_public_testnet_allocation,
-        parse_public_testnet_authorities, public_testnet_chain_spec_from, AccountId,
+        account_from_public_key_file, operator_endowments, parse_governance_members,
+        parse_public_testnet_allocation, parse_public_testnet_authorities,
+        public_testnet_chain_spec_from, AccountId,
     };
 
     fn three_members() -> String {
@@ -433,6 +461,23 @@ mod tests {
         ));
         std::fs::write(&path, contents).expect("write the temp key file");
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn the_bridge_is_endowed_apart_from_the_sudo_key_and_never_is_it() {
+        let (sudo, bridge) = (AccountId::from([1; 32]), AccountId::from([2; 32]));
+        assert_eq!(
+            operator_endowments(&sudo, Some(&bridge)).unwrap(),
+            [
+                serde_json::json!([bridge, 1_000_000]),
+                serde_json::json!([sudo, 10_000])
+            ]
+        );
+        assert_eq!(
+            operator_endowments(&sudo, None).unwrap(),
+            [serde_json::json!([sudo, 1_000_000])]
+        );
+        assert!(operator_endowments(&sudo, Some(&sudo)).is_err());
     }
 
     #[test]

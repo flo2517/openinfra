@@ -29,7 +29,10 @@
 //! every envelope sealed to the old key becomes unreadable. This module
 //! publishes the key whose seed the Agent holds. [`replace_key_pair`] (run by
 //! `rotate-key`) takes a new one and keeps the replaced seed beside it, so
-//! that running leases can still be opened; delete that file to erase them.
+//! that running leases can still be opened. To erase them, stop the Agent,
+//! then delete that file: a running Agent keeps the replaced seed in memory
+//! until it restarts, and only a restart drops it (the reload that would drop
+//! it from a running Agent is not built yet).
 //!
 //! **Key file.** A 32-byte raw seed at the configured path (default
 //! `encryption.key`, next to `identity.key` in the Agent's working

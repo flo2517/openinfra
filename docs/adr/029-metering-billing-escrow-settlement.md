@@ -940,3 +940,29 @@ The Control Plane's settlement relay (`docs/51-streaming-payments-design.md`, sl
 program ever started it. A late or lost statement needs no relay either: each one carries the totals
 since the lease began, so the next one covers it (Amendment 1), and the Agent retries the closing
 one. The calls stay open to any signer, so anyone who holds a signed statement can still submit it.
+
+## Amendment 3 (2026-12-23): a statement names its chain
+
+**Status: Accepted 2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs.**
+
+The signed bytes of a metering statement (§6) start with the genesis block hash of the chain the
+lease is on, right after the domain, and the domain becomes `openinfra-metering-v3`. The rest of
+the layout is unchanged, and so is the `MeteringSummary` that a call carries.
+
+- `pallet-escrow` builds the bytes with its own chain's genesis hash, so a statement holds on one
+  chain only.
+- The Provider Agent signs with the genesis hash its chain client is pinned to. It returns no
+  statement while that hash can't be read. An Agent with `chain_mode: off` follows no chain and
+  signs with 32 zero bytes, which no chain takes; its provider is not paid either way (Amendment 2 §8).
+- `control-plane/internal/metering` and the tenant SDKs take the genesis hash as an input.
+  `sdk/vectors/metering-statement.json` pins the bytes for all of them.
+
+**Upgrade.** No call and no storage changes shape. A statement signed under v2 is no longer
+accepted, and no amount depends on it: a statement carries the totals since the lease began
+(Amendment 1 §6), so the next one covers it.
+
+A lease that is over at the upgrade has no next periodic statement. Its Agent signs a new final one
+on every try to close the escrow (§6 of Amendment 1), with the same totals and the next sequence, so
+the updated Agent signs it in the new form. An Agent spends no try while the chain runs a version it
+was not built for. The provider must update its Agent before the payer's refund opens, a day after
+the end of the lease, as for any runtime upgrade.

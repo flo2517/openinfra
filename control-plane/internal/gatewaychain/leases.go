@@ -24,10 +24,9 @@ var ErrNoPinnedHead = errors.New("no finalized head is pinned to this decision")
 
 // Leases is a gateway.LeaseReader over the chain.
 //
-// Published is always empty here. The endpoint of a lease is not on chain: it is
-// the signed off-chain record of ADR-069 Amendment 3, which has its own reader and
-// is not built yet. An empty Published makes the caller refuse every declaration
-// (GR1), so until then the gateway routes nothing. That is the fail-closed answer.
+// The lease's endpoint is not on chain: it is the signed off-chain record of
+// ADR-069 Amendment 3. The caller checks only the lease's state and consumer; the
+// join compares the declared port with the record's port, from the same finalized view.
 type Leases struct {
 	Chain LeaseChain
 }
