@@ -2696,6 +2696,7 @@ mod tests {
         let mut record = state.workload(&request.workload_id).expect("record");
         record.lease_id = "7".to_string();
         state.store_workload(&record).expect("store");
+        state.note_term_over(&request.workload_id, 7).expect("note");
 
         let stopped = vm_executor
             .enforce_lease_expiry(UNIX_EPOCH + std::time::Duration::from_secs(1_700_001_000))
@@ -2705,7 +2706,7 @@ mod tests {
         assert_eq!(stopped, vec![request.workload_id.clone()]);
         // It ran until its term ended (ADR-039 Amendment 7).
         assert_eq!(
-            crate::tests::marks_of(state),
+            state.term_ends().expect("marks"),
             vec![(request.workload_id.clone(), 7)]
         );
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);

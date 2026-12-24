@@ -352,7 +352,7 @@ Decision.
 
 What the signed log says.
 - The `LEASE_END` notice (ADR-039 Amendment 5) names the end block. An estimate that moves does not change that block, so no second notice is written.
-- The `LEASE_ENDED` entry (ADR-039 Amendment 7) is now signed only when the container surely ran until the end block. The Agent keeps the time of the stop with its mark. At a finalized head past the end, the end block is at least 3 seconds old for each block since but one; when the stop is not after that moment, the entry is not written and the mark is dropped. So a container stopped too early (points 3 and 4, or a chain that could not be read) gets no `LEASE_ENDED`, and its log has no STOPPED entry. `observe` does not change: it never shows a verified end of term for such a stop, since there is no entry to verify.
+- The `LEASE_ENDED` entry (ADR-039 Amendment 7) is now signed only when the container surely ran until the end block. (Amendment 2 replaces the comparison of times that follows.) The Agent keeps the time of the stop with its mark. At a finalized head past the end, the end block is at least 3 seconds old for each block since but one; when the stop is not after that moment, the entry is not written and the mark is dropped. So a container stopped too early (points 3 and 4, or a chain that could not be read) gets no `LEASE_ENDED`, and its log has no STOPPED entry. `observe` does not change: it never shows a verified end of term for such a stop, since there is no entry to verify.
 - In doubt, nothing is signed. When the chain is read only long after the stop, and its blocks were slow in between, a stop that was on time can also stay without an entry.
 - This binds an honest Agent. A provider that lies about its own stop is not caught by it: what a pass means stays as Amendment 7 says.
 
@@ -375,3 +375,24 @@ Tests.
 - Agent, on a virtual clock with a term of 1200 blocks: blocks of 3 seconds stop it as before; blocks of 4 seconds stop it after its end block; an unreadable chain, a Created lease and another provider's lease keep the first estimate; a chain that stands still at block 600 stops it 2 minutes after the last estimate; blocks of 9 seconds stop it at the limit; blocks of 2 seconds never stop it earlier.
 - Agent, stored state: never earlier, never past the limit, also after a restart, and not undone by an older copy of the record.
 - Agent, signed entry: written for a stop after the end block; not written for one before it, nor in doubt.
+
+## Amendment 2 — the end of a term is signed only when the chain had shown it before the stop (Proposed, 2026-12-24)
+
+Status: Proposed. Changes one condition of Amendment 1 ("What the signed log says") and nothing that stops a workload.
+
+Context. The stop at the end of a term follows the Agent's clock (§3). Amendment 1 signs `LEASE_ENDED` when the time of the stop, on that clock, is past the time of the end block, on the chain's. A clock that runs ahead by more than the 2 minutes of tolerance stops the workload early and gives the stop a late time, both by the same amount, so the comparison cannot see it.
+
+Decision.
+1. **No clock decides the signature.** Each minute, the Agent notes on disk each lease whose end is at or before the finalized head it read. The pull watcher notes the same for a lease that reads Expired. A stop at the end of the term is marked for the signed entry only when that note was there before the stop. The Agent's clock, the chain's time and the time of the stop no longer count.
+2. **A normal stop always has the note.** The stop comes 2 minutes after the estimated end and the chain is read every minute.
+3. **A stop without the note writes nothing**, and the Agent logs a warning that says so. This happens when the chain cannot be read around the end of the lease, when the clock is ahead, and at the limit of Amendment 1 point 4.
+4. **A restart changes nothing.** The note is on disk, so an Agent restarted between seeing the end and stopping the workload still marks the stop.
+5. **The reader blames nobody for a missing entry.** For a lease whose term is over and whose log has no stop entry, `observe` says `not known`, that this shows no fault of the provider or of the tenant, and keeps `not verified` as its verdict. That includes a lease completed after its end block, which was refused before as a cut log. A lease completed at or before its end block with no stop entry is still refused.
+6. **The chain's time and head are read once for each look**, then each lease. A slow node with many workloads then delays the last estimate less.
+
+What stays. A clock that runs ahead still stops the workload early: §3 lets the clock decide, with 2 minutes of tolerance, so that an Agent with no chain stops on time. The tenant is not billed for time that did not run, and the log claims nothing. The Control Plane already refuses heartbeats from a clock more than 2 minutes off.
+
+Tests.
+- Agent, on the virtual clock of Amendment 1: a clock one hour ahead stops the workload at block 40 of 1200 and marks nothing; stops after the end block are marked; an unreadable chain, a chain that stands still and the limit mark nothing.
+- Agent, stored state: no mark without the note, nor with the note of another lease or workload; the note survives a restart between the end and the stop.
+- Reader: active and expired leases past their end, and a lease completed after it, read `not known`; a lease completed before its end is refused; a lease still running reads as before.

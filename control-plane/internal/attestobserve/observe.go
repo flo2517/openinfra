@@ -295,10 +295,11 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	}
 
 	// The lease's state at the finalized head decides whether the log is cut.
+	overWithoutEntry := stop < 0 && termOverAtHead(export)
 	switch export.HeadState {
 	case "completed":
-		if stop < 0 {
-			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s but the log has no STOPPED entry: the file is cut or incomplete, or the lease was completed after its term ended and before the Agent could write that end", export.HeadNumber)
+		if stop < 0 && !overWithoutEntry {
+			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s, no later than its term's end, but the log has no STOPPED entry: the file is cut or incomplete", export.HeadNumber)
 		}
 	case "expired", "disputed":
 		// A dispute gets no stop entry. The end of a term gets one from an Agent that knows ADR-039
@@ -371,6 +372,9 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		if result.WhoAsked != "consumer-signed" && result.WhoAsked != TermEnded {
 			reasons = append(reasons, "who asked: "+result.WhoAsked+", not the tenant's own signed request")
 		}
+	} else if overWithoutEntry {
+		result.StopReasonCheck = TermEndNotKnown
+		reasons = append(reasons, result.StopReasonCheck)
 	} else {
 		reasons = append(reasons, "the log has no STOPPED entry, so no stop reason is shown")
 	}
@@ -438,6 +442,31 @@ func endedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
 		return false, errors.New("attestobserve: the export's anchor number is not a number")
 	}
 	return end <= anchorNumber, nil
+}
+
+// TermEndNotKnown is the reading of a log with no stop entry for a lease whose
+// term is over (ADR-028 Amendment 2).
+const TermEndNotKnown = "not known: the lease's term is over and the log has no stop entry. " +
+	"The Agent writes none when it had not seen the end block before it stopped the workload, for example when it could not read the chain. " +
+	"This shows no fault of the provider or of the tenant, and not when the workload stopped"
+
+// termOverAtHead: the lease started, and its term is over at the export's
+// finalized head. A lease completed at or before its end does not count: its
+// stop has its own entry, and a log without it is cut.
+func termOverAtHead(export blockchainbridge.TenantExport) bool {
+	end, err := strconv.ParseUint(export.End, 10, 64)
+	if err != nil {
+		return false
+	}
+	switch export.HeadState {
+	case "active", "expired", "disputed":
+		head, err := strconv.ParseUint(export.HeadNumber, 10, 64)
+		return err == nil && head >= end
+	case "completed":
+		terminal, err := strconv.ParseUint(export.HeadTerminalBlock, 10, 64)
+		return err == nil && terminal > end
+	}
+	return false
 }
 
 // TermEnded is who_asked for a lease whose term ended.

@@ -490,6 +490,9 @@ impl PullWatcher {
                 continue;
             }
             let stop_result = if lease.state == LeaseState::Expired {
+                self.local_state
+                    .note_term_over(&record.workload_id, lease_id)
+                    .map_err(|error| error.to_string())?;
                 stop.stop_at_term(&record.workload_id).await
             } else {
                 stop.stop_workload(&record.workload_id).await
