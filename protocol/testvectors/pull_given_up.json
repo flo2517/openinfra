@@ -3,7 +3,9 @@
   "counted": [
     "the image pull of workload {workload} moved 0 bytes a second, under 262144, while others waited; the place is given up",
     "no request came for the image pull of workload {workload} for 90s; the deployment is given up for now",
-    "the image pull of workload {workload} ran for 5400s, longer than a lease may wait to start; the place is given up"
+    "the image pull of workload {workload} ran for 5400s, longer than a lease may wait to start; the place is given up",
+    "the image pull of workload {workload} made no progress for 30s; the place is given up",
+    "the image pull of workload {workload} timed out after 180s; the place is given up"
   ],
   "busy": [
     "the image pull of workload {workload} has run for 600s while others waited; try again",
