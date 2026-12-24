@@ -202,11 +202,12 @@ impl VmExecutor {
         let engine = Arc::new(cloud_hypervisor::CloudHypervisorEngine::connect(
             settings.cloud_hypervisor_binary.clone(),
             settings.vm_sockets_dir.clone(),
-            firmware,
+            firmware.clone(),
             cloud_hypervisor::VmmSecurityPolicy {
                 setpriv_binary: settings.setpriv_binary.clone(),
                 kvm_group: settings.vmm_kvm_group.clone(),
                 seccomp: true,
+                firmware: firmware.clone(),
             },
             Some(cloud_hypervisor::VmNetwork {
                 subnet,

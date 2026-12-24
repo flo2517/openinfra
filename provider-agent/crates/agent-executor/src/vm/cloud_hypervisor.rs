@@ -172,6 +172,10 @@ pub struct VmmSecurityPolicy {
     /// Explicit, not left to `cloud-hypervisor`'s own default, so a
     /// future upstream default change cannot silently disable it here.
     pub seccomp: bool,
+    /// The firmware every VMM boots. cloud-hypervisor v55 refuses to start without
+    /// `--firmware` or `--kernel` on its command line, so it is passed here (the VM's own
+    /// config still goes in `vm.create`).
+    pub firmware: PathBuf,
 }
 
 impl Default for VmmSecurityPolicy {
@@ -180,6 +184,7 @@ impl Default for VmmSecurityPolicy {
             setpriv_binary: PathBuf::from("setpriv"),
             kvm_group: "kvm".to_string(),
             seccomp: true,
+            firmware: PathBuf::from("/usr/share/cloud-hypervisor/hypervisor-fw"),
         }
     }
 }
@@ -239,6 +244,8 @@ impl VmmSecurityPolicy {
             .arg(binary)
             .arg("--seccomp")
             .arg(if self.seccomp { "true" } else { "false" })
+            .arg("--firmware")
+            .arg(&self.firmware)
             .arg("--landlock")
             .arg("--landlock-rules")
             .args(&rules)
@@ -1262,6 +1269,8 @@ mod tests {
                 "/usr/local/bin/cloud-hypervisor",
                 "--seccomp",
                 "true",
+                "--firmware",
+                "/usr/share/cloud-hypervisor/hypervisor-fw",
                 "--landlock",
                 "--landlock-rules",
                 "path=/tmp/wl-1,access=rw",
@@ -1279,6 +1288,7 @@ mod tests {
             setpriv_binary: PathBuf::from("/usr/bin/setpriv"),
             kvm_group: "kvm-restricted".to_string(),
             seccomp: true,
+            firmware: PathBuf::from("/opt/fw/hypervisor-fw"),
         };
         let command = policy
             .build(
