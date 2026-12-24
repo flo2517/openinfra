@@ -5354,6 +5354,18 @@ impl DockerExecutor {
                         }
                     }
                 }
+                // #1307 UC3: an Agent killed between Docker's create and the save of the container's id leaves a
+                // container that the record does not name, under this workload's name. Every retry would meet that
+                // name. A container of that name that never started is removed first; a running one is not.
+                if record.container_id.is_none()
+                    && record.vm_handle.is_none()
+                    && !agent_core::local_state::is_database_record_id(&record.workload_id)
+                    && matches!(self.engine.never_started(&spec.name).await, Ok(true))
+                {
+                    if let Err(error) = self.engine.remove_unless_running(&spec.name).await {
+                        warn!(workload_id = %record.workload_id, %error, "failed to remove a never-started container of the workload's name");
+                    }
+                }
                 let container_id = match self.engine.create(&spec).await {
                     Ok(container_id) => container_id,
                     Err(error) => {
@@ -7072,6 +7084,8 @@ mod tests {
         // Docker cannot say whether a container ever started.
         fail_never_started: std::sync::atomic::AtomicBool,
         observations: StdMutex<HashMap<String, ContainerObservation>>,
+        // The container each name was given to, as Docker keeps one name per container (#1307, UC3).
+        names: StdMutex<HashMap<String, String>>,
         // ADR-025 §2: per-container_id canned bandwidth outcome -- `Ok`
         // for a configured reading, `Err` (or simply absent) to exercise
         // collect_workload_bandwidth's skip-and-warn degrade path.
@@ -7154,6 +7168,15 @@ mod tests {
 
         fn hang_pulls_of(&self, image: &str) {
             self.hanging_pulls.lock().unwrap().push(image.to_string());
+        }
+
+        fn resolve(&self, container_or_name: &str) -> String {
+            self.names
+                .lock()
+                .expect("names lock")
+                .get(container_or_name)
+                .cloned()
+                .unwrap_or_else(|| container_or_name.to_string())
         }
 
         fn exists(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -7307,6 +7330,20 @@ mod tests {
             if is_set(&self.fail_create) {
                 return Err(ExecutorError::Engine("image pull failed".to_string()));
             }
+            if let Some(existing) = self
+                .names
+                .lock()
+                .expect("names lock")
+                .get(&spec.name)
+                .cloned()
+            {
+                if self.exists(&existing).is_ok() {
+                    return Err(ExecutorError::Engine(format!(
+                        "Conflict: the name {} is already in use",
+                        spec.name
+                    )));
+                }
+            }
             self.created
                 .lock()
                 .expect("created lock")
@@ -7322,6 +7359,10 @@ mod tests {
                     status: "created".to_string(),
                 },
             );
+            self.names
+                .lock()
+                .expect("names lock")
+                .insert(spec.name.clone(), id.clone());
             Ok(id)
         }
 
@@ -7391,9 +7432,10 @@ mod tests {
             if is_set(&self.fail_never_started) {
                 return Err(ExecutorError::Engine("daemon unavailable".to_string()));
             }
-            self.exists(container_id)?;
+            let container_id = self.resolve(container_id);
+            self.exists(&container_id)?;
             let started = self.started.lock().expect("started lock");
-            Ok(!started.iter().any(|id| id == container_id))
+            Ok(!started.contains(&container_id))
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -7409,18 +7451,19 @@ mod tests {
         }
 
         async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+            let container_id = self.resolve(container_id);
             let running = self
                 .observations
                 .lock()
                 .expect("observations lock")
-                .get(container_id)
+                .get(&container_id)
                 .is_some_and(|observation| observation.running);
             if running {
                 return Err(ExecutorError::Engine(
                     "cannot remove a running container".to_string(),
                 ));
             }
-            self.remove(container_id).await
+            self.remove(&container_id).await
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -11746,6 +11789,76 @@ mod tests {
             !secrets_dir.exists(),
             "the removed container's secrets are erased (UC2)"
         );
+    }
+
+    /// #1307 UC3: an Agent killed between Docker's create and the save of the container's id. The record names no
+    /// container, but Docker holds the workload's name for one that never started: the retry removes it and runs.
+    #[tokio::test]
+    async fn a_never_started_container_of_the_workloads_name_is_removed_before_the_retry() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req.clone(), None).await;
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        let mut record = restarted.state.workload(&workload_id).expect("record");
+        record.container_id = None;
+        record.phase = WorkloadPhase::Failed;
+        restarted.save_workload(&record).expect("save");
+
+        restarted
+            .deploy(req)
+            .await
+            .expect("the deployment is tried again");
+
+        assert!(
+            engine.removed.lock().expect("removed").contains(&unstarted),
+            "the never-started container of the name is removed (UC3)"
+        );
+        let started = engine.started.lock().expect("started").clone();
+        assert_eq!(started.len(), 1);
+        assert_ne!(started[0], unstarted);
+        assert_eq!(
+            restarted
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running
+        );
+    }
+
+    /// #1307 UC3: a container of the workload's name that runs is never removed. The name conflict stays a failure.
+    #[tokio::test]
+    async fn a_running_container_of_the_workloads_name_is_not_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req.clone(), None).await;
+        engine
+            .started
+            .lock()
+            .expect("started")
+            .push(unstarted.clone());
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .get_mut(&unstarted)
+            .expect("the container")
+            .running = true;
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        let mut record = restarted.state.workload(&workload_id).expect("record");
+        record.container_id = None;
+        record.phase = WorkloadPhase::Failed;
+        restarted.save_workload(&record).expect("save");
+
+        assert!(
+            restarted.deploy(req).await.is_err(),
+            "the name is still taken"
+        );
+        assert!(!engine.removed.lock().expect("removed").contains(&unstarted));
     }
 
     #[tokio::test]
