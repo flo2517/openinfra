@@ -1205,7 +1205,7 @@ mod tests {
         async fn signing_genesis_hash(
             &self,
         ) -> Result<[u8; 32], agent_chain::verifier::ChainError> {
-            unimplemented!()
+            Ok([0x42; 32])
         }
         async fn account_nonce(
             &self,
