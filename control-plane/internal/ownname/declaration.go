@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 // Declaration is version 2 of a tenant's declaration for an own-domain name
@@ -56,6 +58,17 @@ func (d Declaration) SignedBytes() ([]byte, error) {
 	binary.Write(&b, binary.BigEndian, d.Revision) // 9
 	binary.Write(&b, binary.BigEndian, d.Expiry)   // 10
 	return b.Bytes(), nil
+}
+
+// Verify checks the composite signature over SignedBytes. The context passed to the
+// composite signature (ADR-050) is DeclarationContext, the same 24 bytes that field 1
+// carries, so the context is in the signed message and is also the signature context.
+func (d Declaration) Verify() error {
+	msg, err := d.SignedBytes()
+	if err != nil {
+		return err
+	}
+	return compositesig.Verify(d.Key, DeclarationContext, msg, d.Signature)
 }
 
 // Encode returns the sealed declaration: the signed bytes, then the signature.

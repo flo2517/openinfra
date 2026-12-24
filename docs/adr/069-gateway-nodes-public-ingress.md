@@ -269,6 +269,11 @@ label and the suffix. Check 2 of §3 is replaced by the record check of ADR-082 
 suffix rules of §5 do not apply to these names. The gateway routes an own-domain name only while that record
 check agrees, as the table in ADR-082 Amendment 1 says.
 
+The composite signature of field 11 is made under the same 24 bytes as field 1, `openinfra/declaration/v2`: that
+string is both the signing context passed to the composite signature (ADR-050) and the first field of the signed
+bytes. A signature under any other context is refused. Verifiers check the signature with that context and the
+signed bytes of fields 1 to 10.
+
 ## Amendment 3: the endpoint of a lease, as a signed off-chain record (Accepted, 2026-12-23)
 
 Status: Accepted (2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs). It adds no public port, no deposit and no charge. Replaces the on-chain version of 2026-12-22, which is withdrawn. Nothing here is wired yet. Depends on the ADR-013 endpoint record (Amendment 1, PR #784) for the wire style and the address rules, and on the chain reads named below.

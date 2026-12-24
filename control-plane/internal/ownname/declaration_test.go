@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 func sampleDeclaration() Declaration {
@@ -115,5 +117,39 @@ func TestDeclarationVector(t *testing.T) {
 	}
 	if hex.EncodeToString(h[:]) != v.HHex {
 		t.Fatalf("h %x, want %s", h, v.HHex)
+	}
+}
+
+// The composite signature is made under DeclarationContext, the same 24 bytes as
+// field 1. A signature under any other context is refused (ADR-069 section 8).
+func TestDeclarationSignatureUsesTheDeclarationContext(t *testing.T) {
+	priv, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sampleDeclaration()
+	d.Key = priv.PublicKey()
+	msg, err := d.SignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(msg, []byte(DeclarationContext)) {
+		t.Fatal("field 1 is not the declaration context")
+	}
+	sig, err := priv.Sign(DeclarationContext, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Signature = sig
+	if err := d.Verify(); err != nil {
+		t.Fatalf("a signature under the declaration context was refused: %v", err)
+	}
+	other, err := priv.Sign("openinfra/gateway-ingress/v1", msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Signature = other
+	if err := d.Verify(); err == nil {
+		t.Fatal("a signature under another context was accepted")
 	}
 }
