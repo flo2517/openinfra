@@ -528,22 +528,26 @@ func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, con
 
 const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
+// markStoppedDeferredSQL is markStoppedSQL for a stop whose lease the chain still reads
+// as Created: the workload is STOPPED and the lease is marked for the janitor to close.
+const markStoppedDeferredSQL = `UPDATE workloads SET state='STOPPED',lease_close_deferred=true,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+
 func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, leaseID uint64) error {
-	return r.markStopped(ctx, item, &leaseID)
+	return r.markStopped(ctx, item, &leaseID, markStoppedSQL)
 }
 
 // MarkStoppedWithoutLease completes a stop requested before a lease was
 // recorded. It applies only while the row's lease_id is still NULL, and
 // records the same events as MarkStopped.
 func (r *PostgresRepository) MarkStoppedWithoutLease(ctx context.Context, item Workload) error {
-	return r.markStopped(ctx, item, nil)
+	return r.markStopped(ctx, item, nil, markStoppedSQL)
 }
 
 // markStopped is the shared STOPPING -> STOPPED transition; a nil leaseID
 // matches only a row with no lease.
-func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64) error {
+func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64, stopSQL string) error {
 	if r.eventLog == nil {
-		command, err := r.pool.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
+		command, err := r.pool.Exec(ctx, stopSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 		if err != nil {
 			return err
 		}
@@ -557,7 +561,7 @@ func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, lea
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	command, err := tx.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
+	command, err := tx.Exec(ctx, stopSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 	if err != nil {
 		return err
 	}
@@ -907,11 +911,12 @@ func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit 
 }
 
 // MarkLeaseReleased records that the janitor is finished with the workload's
-// on-chain lease. Idempotent; only a FAILED workload is ever marked.
+// on-chain lease. Idempotent; only a FAILED workload, or a STOPPED one whose
+// stop deferred its lease, is ever marked.
 func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_released_at = now()
-		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+		WHERE workload_id = $1 AND (state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND lease_released_at IS NULL`, workloadID)
 	return err
 }
 
@@ -1087,4 +1092,39 @@ func scanWorkload(row scanner) (Workload, error) {
 		w.WorkerLeaseUntil = *workerLeaseUntil
 	}
 	return w, nil
+}
+
+// MarkStoppedLeaseDeferred ends a stop whose lease the chain still reads as
+// Created. It records the same events as MarkStopped and sets
+// lease_close_deferred, which lets the janitor find the lease later.
+func (r *PostgresRepository) MarkStoppedLeaseDeferred(ctx context.Context, item Workload, leaseID uint64) error {
+	return r.markStopped(ctx, item, &leaseID, markStoppedDeferredSQL)
+}
+
+// ListDeferredStopLeases returns up to limit STOPPED workloads whose stop
+// deferred their lease and whose lease the janitor has not finished with.
+func (r *PostgresRepository) ListDeferredStopLeases(ctx context.Context, limit int) ([]FailedLease, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id, lease_id
+		FROM workloads
+		WHERE state = 'STOPPED' AND lease_close_deferred AND lease_released_at IS NULL
+		ORDER BY updated_at
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var leases []FailedLease
+	for rows.Next() {
+		var workloadID string
+		var leaseID int64
+		if err := rows.Scan(&workloadID, &leaseID); err != nil {
+			return nil, err
+		}
+		leases = append(leases, FailedLease{WorkloadID: workloadID, LeaseID: uint64(leaseID)})
+	}
+	return leases, rows.Err()
 }
