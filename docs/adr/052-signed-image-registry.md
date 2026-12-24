@@ -526,9 +526,4 @@ The rule for a pull that someone waits for:
   another provider; the place is given up". It does not wait for the cut gap.
 - A pull that nobody waits for is not ended, and a waiter that comes after 20 minutes gets a busy answer, not a count.
 
-The accepted limit: five accounts that each keep a long image running can hold an honest image back for most of an
-hour. The model in the security review (not this code) gives 107 minutes for an honest 18-minute image with five
-such accounts (one deployment each), and 18 minutes for one account with four deployments. The measured start of an honest account on the chain path with five hostile
-accounts at 300 KiB a second is 20 minutes, against about 12 without the ten more. From five accounts on, no rule of
-this kind keeps the wait under 90 minutes; the answer there is the cost of a lease and of kept layers (ADR-077), which
-the accepting reviewer has accepted as the limit.
+The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
