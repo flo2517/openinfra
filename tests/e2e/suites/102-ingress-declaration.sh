@@ -166,7 +166,7 @@ restart_pull_agent() {
   pid="$(cat "$agent_dir/agent.pid" 2>/dev/null || true)"
   [[ -n "$pid" ]] && relay_root kill "$pid" 2>/dev/null || true
   [[ -n "$pid" ]] && wait "$pid" 2>/dev/null || true
-  rm -f "$relay_socket"
+  relay_root rm -f "$relay_socket"
   eval "$(agent_server_tls_env)"
   ( cd "$agent_dir" || exit 1
     exec >>"$stack_dir/agent-start.log" 2>&1
@@ -181,10 +181,10 @@ restart_pull_agent() {
   register_cleanup "relay_root kill $! >/dev/null 2>&1 || true"
 }
 restart_pull_agent
-wait_until 60 1 "the Agent's relay socket" test -S "$relay_socket" \
+wait_until 60 1 "the Agent's relay socket" relay_root test -S "$relay_socket" \
   || { tail -n 40 "$agent_dir/start.log" >&2; fail "the Agent did not open its relay socket"; }
 # The Agent made the socket in the relay's group; the relay's user reads and writes it through that group.
-chmod 0660 "$relay_socket" || fail "could not set the relay socket mode"
+relay_root chmod 0660 "$relay_socket" || fail "could not set the relay socket mode"
 # The relay is a process of its own user, on the one published port of this lease (one relay, one lease).
 ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay_port}" \
     --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay.log" 2>&1 &

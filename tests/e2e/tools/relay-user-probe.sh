@@ -38,10 +38,10 @@ agent_log="$(mktemp)"
 relay_run_agent "$relay_user" python3 -c "$agent_py" "$sock" >"$agent_log" 2>&1 &
 agent_pid=$!
 for _ in $(seq 1 150); do
-  [[ -S "$sock" ]] && break
+  relay_root test -S "$sock" && break
   sleep 0.2
 done
-if [[ ! -S "$sock" ]]; then
+if ! relay_root test -S "$sock"; then
   echo "PROBE FAIL: the Agent did not open its socket" >&2
   echo "--- caller: $(id)" >&2
   echo "--- folder: $(ls -ld "$dir" 2>&1)" >&2
