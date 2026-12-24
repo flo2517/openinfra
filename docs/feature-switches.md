@@ -43,6 +43,8 @@ Rules used on this page:
 | `provider_snapshot_emission` (Agent configuration key) | Agent configuration file | off | The Agent emits provider-attested snapshot entries at `provider_snapshot_interval` (ADR-039 §8, #213). | **Needs a security review before use.** | No E2E suite on main. |
 | `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR` (and `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND`) | Agent environment | off | The Agent starts a loopback OCI mirror for image layers (ADR-077). | **Needs a security review before use.** | Suite 98 sets it. No passing run cited on this page. |
 | `OPENINFRA_AGENT_VM_ENABLED` (and `[executor] vm_enabled`) | Agent environment | off | The Agent runs VM workloads (ADR-033). | A KVM host (issues #167 and #176 are open). | No suite on main. |
+
+**Operators of the VM backend:** the Agent starts each VMM in its own process group, so a Ctrl-C to a foreground Agent does not end a running VM. systemd does not respect that: its default `KillMode=control-group` stops every process of the unit, VMMs included, when the unit stops or restarts. The Agent's unit must set `KillMode=process`, so that only the Agent gets the signal and its VMs keep running through a restart until their leases end.
 | `OPENINFRA_WORKLOAD_ALLOW` | `agent-cli network-policy` argument or environment | empty (no extra ranges) | Opens the listed CIDR ranges to workloads when the policy is loaded with `nft`. Run it on the Docker host. | The host has the capability to load the policy. | No suite on main. |
 | `OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV` | Agent environment; Compose sets `true` | off | Development setting for the disk quota. | Development only. Not for a real provider. | Used by the development stack and suite helpers. |
 
