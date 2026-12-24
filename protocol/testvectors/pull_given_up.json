@@ -9,7 +9,7 @@
   ],
   "busy": [
     "the image pull of workload {workload} has run for 600s while others waited; try again",
-    "the Docker disk for the image pull of workload {workload} is under its free-space floor; try again",
+    "the Docker disk for the image pull of workload {workload} is under its free-space floor; try again; the provider sets the floor with OPENINFRA_AGENT_DISK_FLOOR and the largest pull with OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES",
     "the image pull of workload {workload} gave its place to a newer deployment; try again"
   ]
 }
