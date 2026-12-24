@@ -164,7 +164,14 @@ impl<'a> Driver<'a> {
             return Ok(None);
         }
         let held = self.held_leases(finalized, lease_end);
-        if let Some(lease) = held.iter().copied().find(|lease| self.due(*lease, now)) {
+        // The due entry that has waited longest goes first: one never sent, then the earliest
+        // wait. A fixed order would let the lowest lease take every round.
+        let due = held
+            .iter()
+            .copied()
+            .filter(|lease| self.due(*lease, now))
+            .min_by_key(|lease| self.backoff.get(lease).map(|b| b.next));
+        if let Some(lease) = due {
             if let Some(entry) = self.load_held(lease) {
                 if self.resend(lease, &entry, now) {
                     return Ok(Some(lease));
@@ -912,6 +919,48 @@ mod tests {
             3,
             "1 first send, 1 resend, 1 lease 2"
         );
+    }
+
+    #[test]
+    fn a_refused_entry_does_not_keep_another_held_entry_from_its_turn() {
+        // Two held entries; the lowest lease keeps being refused. The other one must still be
+        // sent in the next round, instead of the lowest lease taking every round.
+        let all_refused = Route {
+            refuse: Some(PutError::Later("the store is full".into())),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut first = fresh(&all_refused, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
+        let soon = t0 + Duration::from_secs(1);
+        assert_eq!(
+            first.round(&[(TENANT_B, 2)], &end_far, soon).unwrap(),
+            Some(2)
+        );
+        drop(first);
+
+        // From here only lease 1 is refused; lease 2 can be sent.
+        let refusing_one = Route {
+            refuse: Some(PutError::Later("the store is full".into())),
+            refuse_only: Some(1),
+            ..Route::default()
+        };
+        let mut second = fresh(&refusing_one, &spool, &runner, &k, Duration::ZERO, t0);
+        let later = t0 + Duration::from_secs(2);
+        let ready = [(TENANT_A, 1), (TENANT_B, 2)];
+        // Lease 1 is tried first and refused; no new pass is left for this round.
+        assert_eq!(second.round(&ready, &end_far, later).unwrap(), None);
+        // Lease 1 is in its backoff now, so lease 2's held entry is sent.
+        let next = t0 + Duration::from_secs(3);
+        assert_eq!(second.round(&ready, &end_far, next).unwrap(), Some(2));
+        assert!(spool.load(1).unwrap().is_some(), "lease 1 stays held");
+        assert!(spool.load(2).unwrap().is_none(), "lease 2 was taken");
     }
 
     #[test]
