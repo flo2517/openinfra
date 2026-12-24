@@ -102,6 +102,7 @@ type fakeValidator struct {
 	consumers  map[uint64][32]byte
 	exists     map[uint64]bool
 	confirmed  map[uint64]bool
+	ends       map[uint64]uint32
 	failReads  bool
 	stateReads int
 	genesis    [32]byte
@@ -131,6 +132,7 @@ func newFakeValidator() *fakeValidator {
 		consumers: map[uint64][32]byte{},
 		exists:    map[uint64]bool{},
 		confirmed: map[uint64]bool{},
+		ends:      map[uint64]uint32{},
 		genesis:   testGenesis,
 	}
 }
@@ -156,6 +158,14 @@ func (v *fakeValidator) withLeaseAndConsumer(leaseID uint64, state byte, confirm
 	v.states[leaseID] = state
 	v.consumers[leaseID] = consumer
 	v.confirmed[leaseID] = confirmed
+	v.ends[leaseID] = ^uint32(0)
+}
+
+// withEnd scripts the lease's end block (the lease is past it from that block on).
+func (v *fakeValidator) withEnd(leaseID uint64, end uint32) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.ends[leaseID] = end
 }
 
 func (v *fakeValidator) Lease(_ context.Context, leaseID uint64) (LeaseFacts, bool, error) {
