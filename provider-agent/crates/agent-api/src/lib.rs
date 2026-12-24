@@ -79,12 +79,30 @@ fn record_read_error(error: LocalStateError) -> Status {
     }
 }
 
+/// A deployment the Agent cannot start now (its image pull limits are full). Nothing was reserved,
+/// written or sent to Docker, so the same request can be sent again as it is.
+#[derive(Debug)]
+pub struct BusyRefusal(pub String);
+
+impl std::fmt::Display for BusyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BusyRefusal {}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
         Some(LocalStateError::WorkloadNotFound(_))
     ) {
         return Status::not_found(error.to_string());
+    }
+    // A deployment the Agent cannot start now is sent as ResourceExhausted, so the Control Plane
+    // can wait for it without counting an attempt.
+    if let Some(BusyRefusal(reason)) = error.downcast_ref::<BusyRefusal>() {
+        return Status::resource_exhausted(reason.clone());
     }
     Status::internal(format!("Executor error: {error:?}"))
 }
@@ -149,7 +167,8 @@ const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
 pub enum AgentEvent {
     CmdDeploy {
         request: DeployRequest,
-        responder: oneshot::Sender<Result<String, String>>,
+        // The typed error is kept (not a string) so a busy refusal reaches the RPC as its own status.
+        responder: oneshot::Sender<anyhow::Result<String>>,
     },
     CmdStop {
         workload_id: String,
@@ -196,8 +215,22 @@ pub struct UsageSample {
     pub final_statement: bool,
 }
 
+/// The rest of a deployment whose place has been taken (see `Executor::begin_deploy`).
+pub type DeployFinish =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+
 #[async_trait]
 pub trait Executor: Send + Sync {
+    /// Takes the deployment's place, then returns the rest of it, so the caller can take its next
+    /// event before a slow step (an image pull) finishes. A caller that waits for this before it
+    /// handles the next event keeps the order of one workload's events. The default takes no place
+    /// early: the whole deploy is the returned future.
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish
+    where
+        Self: 'static,
+    {
+        Box::pin(async move { self.deploy(req).await })
+    }
     async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String>;
     /// `deploy` for a request whose tenant the Agent verified itself
     /// (`VerifiedSpec::tenant`). The default ignores the tenant, so the
@@ -918,11 +951,18 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     error: "".to_string(),
                 }))
             }
-            Ok(Ok(Err(e))) => Ok(Response::new(DeployResponse {
-                success: false,
-                container_id: "".to_string(),
-                error: e,
-            })),
+            // PQ6: a busy refusal is a gRPC ResourceExhausted, so the Control Plane waits for it
+            // without counting an attempt. Any other refusal stays a response, as before.
+            Ok(Ok(Err(e))) => {
+                if let Some(BusyRefusal(reason)) = e.downcast_ref::<BusyRefusal>() {
+                    return Err(Status::resource_exhausted(reason.clone()));
+                }
+                Ok(Response::new(DeployResponse {
+                    success: false,
+                    container_id: "".to_string(),
+                    error: e.to_string(),
+                }))
+            }
             Ok(Err(_)) => Err(Status::internal(
                 "Responder dropped without sending response",
             )),
@@ -2117,6 +2157,64 @@ mod tests {
             provider_events: Some(emitter),
         };
         (server, identity_dir)
+    }
+
+    /// PQ6: a busy refusal from the executor reaches the Control Plane as ResourceExhausted on the
+    /// Deploy RPC, not as a response with success false, which the Control Plane would count.
+    #[tokio::test]
+    async fn a_busy_refusal_is_sent_as_resource_exhausted_on_the_rpc() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err(anyhow::Error::new(BusyRefusal(
+                    "this Agent has as many image pulls in progress as it allows; retry later"
+                        .to_string(),
+                ))));
+            }
+        });
+        let status = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-busy",
+                "b",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect_err("a busy refusal is an RPC error, not a response");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+
+    /// Any other refusal stays a response with success false, as before.
+    #[tokio::test]
+    async fn another_refusal_stays_a_response_not_an_rpc_error() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err(anyhow::anyhow!("image is not pinned")));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-refused",
+                "c",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("a refusal is a response")
+        .into_inner();
+        assert!(!response.success);
+        assert!(response.error.contains("not pinned"));
     }
 
     #[tokio::test]
@@ -5393,5 +5491,24 @@ mod image_signature_carrier_tests {
             verify_image_signature(&carried.publisher_public_key, &digest, &carried.signature),
             Ok(())
         );
+    }
+}
+
+#[cfg(test)]
+mod busy_refusal_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_refusal_is_sent_as_resource_exhausted() {
+        let status = executor_status_error(anyhow::Error::new(BusyRefusal(
+            "this Agent has as many image pulls in progress as it allows; retry later".to_string(),
+        )));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[test]
+    fn other_executor_errors_stay_internal() {
+        let status = executor_status_error(anyhow::anyhow!("boom"));
+        assert_eq!(status.code(), tonic::Code::Internal);
     }
 }
