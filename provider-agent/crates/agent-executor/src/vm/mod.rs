@@ -455,7 +455,9 @@ impl VmExecutor {
             .await
         };
         tokio::select! {
-            result = download => result,
+            // A stop cancels first, so a download that is ready at the same
+            // moment does not outlive its workload's stop.
+            biased;
             _ = cancel.wait_for(|stopped| *stopped) => Err(ExecutorError::InvalidRequest(format!(
                 "workload {} was stopped while its image was downloading",
                 request.workload_id
@@ -464,6 +466,7 @@ impl VmExecutor {
                 "the lease of workload {} ended while its image was downloading",
                 request.workload_id
             ))),
+            result = download => result,
         }
     }
 
@@ -475,8 +478,8 @@ impl VmExecutor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if map.contains_key(workload_id) {
-            return Err(ExecutorError::InvalidRequest(format!(
-                "workload {workload_id} is already being deployed"
+            return Err(ExecutorError::Engine(format!(
+                "workload {workload_id} is already being deployed; try again"
             )));
         }
         let cancel = Arc::new(watch::channel(false).0);
@@ -533,6 +536,14 @@ impl VmExecutor {
             }
         };
         let _guard = self.operation_lock.lock().await;
+        // A stop may have fired after the download finished, and a record that
+        // is Failed but still has a VM does not show it: the cancel is read here.
+        if *claim.cancel.borrow() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was stopped while its image was downloading",
+                request.workload_id
+            )));
+        }
         drop(claim);
         let record = self.state.workload(&request.workload_id)?;
         if live_at_start && request.lease_end <= now_unix() {
@@ -1440,10 +1451,10 @@ mod tests {
             .deploy(request(workload, Uuid::new_v4(), &digest))
             .await;
         match second {
-            Err(ExecutorError::InvalidRequest(message)) => {
-                assert!(message.contains("already being deployed"), "{message}")
+            Err(ExecutorError::Engine(message)) => {
+                assert!(message.contains("try again"), "{message}")
             }
-            other => panic!("expected a refusal, got {other:?}"),
+            other => panic!("expected a try-again answer, got {other:?}"),
         }
 
         release.notify_one();
