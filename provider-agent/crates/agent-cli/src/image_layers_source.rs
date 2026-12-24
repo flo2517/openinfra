@@ -94,13 +94,21 @@ impl StorageLayerFactory {
             ));
         }
         let grant = decode_read_grant(&part.grant).map_err(SourceError::Refuse)?;
-        let mut nodes = Vec::with_capacity(part.nodes.len());
+        // IL20: one node that cannot be used is left out and logged; the others hold the same
+        // image. Only when none is left does the part wait (see `keep_usable`).
+        let mut collected: Vec<(String, Result<NodeTarget, String>)> =
+            Vec::with_capacity(part.nodes.len());
         for node in &part.nodes {
-            let address = agent_chain::storage_node_key::check_node_address_with(
+            let address = match agent_chain::storage_node_key::check_node_address_with(
                 &node.address,
                 self.allow_non_public,
-            )
-            .map_err(SourceError::Refuse)?;
+            ) {
+                Ok(address) => address,
+                Err(reason) => {
+                    collected.push((node.address.clone(), Err(reason)));
+                    continue;
+                }
+            };
             let public_key = match agent_chain::storage_node_key::storage_node_key(
                 verifier.as_ref(),
                 &node.account,
@@ -112,16 +120,22 @@ impl StorageLayerFactory {
                     return Err(retry("the storage node's key could not be read yet"))
                 }
                 Err(_) => {
-                    return Err(refuse(
-                        "a storage node in the part is not in the finalized registry",
-                    ))
+                    collected.push((
+                        node.address.clone(),
+                        Err("it is not in the finalized registry".to_string()),
+                    ));
+                    continue;
                 }
             };
-            nodes.push(NodeTarget {
-                address: address.to_string(),
-                public_key,
-            });
+            collected.push((
+                node.address.clone(),
+                Ok(NodeTarget {
+                    address: address.to_string(),
+                    public_key,
+                }),
+            ));
         }
+        let nodes = keep_usable(lease, collected)?;
         let locators = part
             .layers
             .iter()
@@ -824,5 +838,55 @@ mod prepare_download_tests {
             1,
             "the same refused image was downloaded again"
         );
+    }
+}
+
+/// IL20: the nodes of a part that can be used now. A node that cannot be used is left out and
+/// logged; when none is left the part waits, since a node may come back. Never final here.
+pub fn keep_usable<T>(
+    lease: u64,
+    nodes: Vec<(String, Result<T, String>)>,
+) -> Result<Vec<T>, SourceError> {
+    let mut kept = Vec::with_capacity(nodes.len());
+    for (address, outcome) in nodes {
+        match outcome {
+            Ok(target) => kept.push(target),
+            Err(reason) => {
+                tracing::warn!(lease, node = %address, %reason, "image layers: a storage node of the part is left out");
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Err(SourceError::Retry(
+            "no storage node of the part can be used yet; the part waits".to_string(),
+        ));
+    }
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod usable_node_tests {
+    use super::*;
+
+    #[test]
+    fn a_part_with_one_node_gone_is_served_by_the_others() {
+        let kept = keep_usable(
+            7,
+            vec![
+                ("10.0.0.1:9000".to_string(), Err("removed".to_string())),
+                ("203.0.113.5:9000".to_string(), Ok(5u8)),
+            ],
+        )
+        .expect("one usable node serves");
+        assert_eq!(kept, vec![5]);
+    }
+
+    #[test]
+    fn a_function_whose_only_node_is_gone_waits() {
+        let result = keep_usable::<u8>(
+            7,
+            vec![("10.0.0.1:9000".to_string(), Err("removed".to_string()))],
+        );
+        assert!(matches!(result, Err(SourceError::Retry(_))), "{result:?}");
     }
 }

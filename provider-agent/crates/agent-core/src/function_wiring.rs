@@ -71,13 +71,25 @@ mod tests {
     fn an_image_the_directory_lacks_is_not_yet_whatever_the_liveness_says() {
         let dir = tempfile::tempdir().expect("dir");
         let digest = format!("sha256:{}", "a".repeat(64));
-        for answer in [LiveRead::Live, LiveRead::Ended, LiveRead::Unknown] {
+        // IL19: an ended lease is read first, so it answers LeaseEnded; the others are not yet.
+        for (answer, expected_not_yet) in [
+            (LiveRead::Live, true),
+            (LiveRead::Ended, false),
+            (LiveRead::Unknown, true),
+        ] {
             let live: LeaseLiveness = Arc::new(move |_, _| answer);
             let result = fetch(dir.path(), live).fetch_for_function(tenant(), 42, &digest);
-            assert!(
-                matches!(result, Err(FunctionFetchError::NotYet(_))),
-                "{result:?}"
-            );
+            if expected_not_yet {
+                assert!(
+                    matches!(result, Err(FunctionFetchError::NotYet(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(FunctionFetchError::LeaseEnded)),
+                    "{result:?}"
+                );
+            }
         }
     }
 

@@ -1315,6 +1315,19 @@ pub fn fetch_for_function_cancellable(
     {
         return Ok(());
     }
+    // IL19: the lease is read before the first byte too. An unknown read downloads nothing, so
+    // the try costs no download; a lease that ended costs none either.
+    match read_live() {
+        LiveRead::Live => {}
+        LiveRead::Ended => return Err(FunctionFetch::LeaseEnded),
+        LiveRead::Unknown => {
+            tracing::info!(
+                lease = key.lease,
+                "image layers: the lease read before the download is unknown; trying again"
+            );
+            return Err(FunctionFetch::NotYet);
+        }
+    }
     let fetched = fetch_image_blobs_owned(
         manifest_digest,
         sources,
@@ -2657,6 +2670,54 @@ mod lease_image_tests {
         assert!(
             registry.fetches().outage_started(k),
             "a stall does not end the outage"
+        );
+    }
+
+    /// A source over a store that counts the reads it serves.
+    struct CountingSource {
+        store: HashMap<String, Vec<u8>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LayerSource for CountingSource {
+        fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self
+                .store
+                .get(digest)
+                .map(|bytes| Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>))
+        }
+    }
+
+    /// IL19: the lease is read before the first byte. An unknown read reads nothing from the
+    /// sources, so a try costs no download; before the fix the whole image was read and then
+    /// deleted, and each try repeated it.
+    #[test]
+    fn an_unknown_lease_read_before_the_download_reads_no_source() {
+        let (manifest_digest, store, _layer) = image();
+        let source = Arc::new(CountingSource {
+            store,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let cancel = AtomicBool::new(false);
+        let source_ref: SourceRef = source.clone();
+        let result = fetch_for_function_cancellable(
+            key(),
+            &manifest_digest,
+            &[source_ref],
+            dir.path(),
+            limits(),
+            &registry,
+            &|| LiveRead::Unknown,
+            &cancel,
+        );
+        assert!(matches!(result, Err(FunctionFetch::NotYet)), "{result:?}");
+        assert_eq!(
+            source.reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a try with an unknown lease read read the sources"
         );
     }
 

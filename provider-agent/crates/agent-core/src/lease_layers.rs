@@ -380,6 +380,8 @@ pub struct FetchSlots {
     unreachable_since: BTreeMap<LeaseKey, Instant>,
     /// Tries per lease whose node was unreachable: they wait as [`missing_wait`] does (IL16).
     unreachable_tries: BTreeMap<LeaseKey, u32>,
+    /// Tries per lease that ended not yet, for any cause: one growing wait (IL19).
+    not_yet_tries: BTreeMap<LeaseKey, u32>,
     /// RD3c: the reads abandoned for a lease, each with its helper's "finished" flag. While one
     /// is unfinished, its account starts no fetch, and the overall cap counts it.
     stuck: Vec<(LeaseKey, Arc<AtomicBool>)>,
@@ -472,6 +474,7 @@ impl FetchSlots {
         match result {
             Ok(reference) => {
                 self.missing.remove(&key);
+                self.not_yet_tries.remove(&key);
                 self.note_reachable(key);
                 self.ready.insert(key, reference);
             }
@@ -479,12 +482,11 @@ impl FetchSlots {
                 self.refused.insert(key, reason);
             }
             Err(FunctionFetchError::NotYet(_)) => {
-                // IL16: an unreachable node and a missing object both wait the growing way.
-                let wait = self
-                    .unreachable_tries
-                    .get(&key)
-                    .or_else(|| self.missing.get(&key))
-                    .map_or(FETCH_BACKOFF, |tries| missing_wait(*tries));
+                // IL19: one growing wait for every not-yet cause, so a cause that is not named
+                // anywhere still waits the growing way, and never retries every few seconds.
+                let tries = self.not_yet_tries.entry(key).or_insert(0);
+                let wait = missing_wait(*tries);
+                *tries += 1;
                 self.not_before.insert(key, Instant::now() + wait);
             }
             Err(FunctionFetchError::LeaseEnded) => {}
@@ -556,6 +558,7 @@ impl FetchSlots {
         self.missing.retain(|key, _| key.lease != lease);
         self.unreachable_since.retain(|key, _| key.lease != lease);
         self.unreachable_tries.retain(|key, _| key.lease != lease);
+        self.not_yet_tries.retain(|key, _| key.lease != lease);
     }
 
     /// Every lease the slots hold anything for (RD2: a lease with a fetch running and no record
@@ -1699,20 +1702,18 @@ mod missing_object_tests {
         let mut slots = FetchSlots::default();
         let k = key(9);
         let now = Instant::now();
-        let flag = match slots.ask(k, now) {
-            FetchAnswer::Start(flag) => flag,
-            other => panic!("expected a start, got {other:?}"),
-        };
-        for _ in 0..3 {
+        let flag = Arc::new(AtomicBool::new(false));
+        for _ in 0..4 {
+            slots.running.insert(k, (Arc::clone(&flag), now));
             slots.note_missing(k);
+            slots.finish(
+                k,
+                &flag,
+                Err(FunctionFetchError::NotYet(
+                    "the image manifest is on no storage node".into(),
+                )),
+            );
         }
-        slots.finish(
-            k,
-            &flag,
-            Err(FunctionFetchError::NotYet(
-                "the image manifest is on no storage node".into(),
-            )),
-        );
         let hold = *slots.not_before.get(&k).expect("a hold after a retry");
         assert!(hold.duration_since(now) >= missing_wait(3) - Duration::from_millis(50));
         assert!(hold.duration_since(now) > FETCH_BACKOFF);
@@ -1730,21 +1731,22 @@ mod unreachable_tests {
         }
     }
 
+    /// IL19: a try that ends not yet waits the growing way whatever its cause; a cause that is
+    /// named nowhere (here, an unreachable node) is no exception. Without the rule a flat 5 s.
     #[test]
     fn unreachable_tries_wait_the_growing_way_not_the_flat_backoff() {
         let mut slots = FetchSlots::default();
         let key = key_of(1);
-        let token = Arc::new(AtomicBool::new(false));
-        for _ in 0..3 {
+        let flag = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        for _ in 0..4 {
+            slots.running.insert(key, (Arc::clone(&flag), now));
             slots.note_unreachable_try(key);
+            slots.finish(key, &flag, Err(FunctionFetchError::NotYet("down".into())));
         }
-        slots
-            .running
-            .insert(key, (Arc::clone(&token), Instant::now()));
-        slots.finish(key, &token, Err(FunctionFetchError::NotYet("down".into())));
-        let hold = slots.not_before[&key].duration_since(Instant::now());
+        let hold = slots.not_before[&key].duration_since(now);
         assert!(
-            hold >= missing_wait(3) - Duration::from_secs(1),
+            hold >= missing_wait(3) - Duration::from_millis(50),
             "held {hold:?}, expected the growing wait {:?}",
             missing_wait(3)
         );
