@@ -13,6 +13,7 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -44,7 +45,7 @@ type wireLine struct {
 	Gateway       string `json:"gateway"`
 	GatewayKey    string `json:"gateway_key"`
 	Digest        string `json:"digest"`
-	Expires       int64  `json:"expires,omitempty"`
+	Expires       int64  `json:"expires"` // always sent: 0 would mean no end, which the relay refuses (LH25)
 }
 
 func writeFrame(w io.Writer, m wireMsg) error {
@@ -231,7 +232,12 @@ func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAd
 		l.pmu.Unlock()
 	}()
 	l.wmu.Lock()
+	// LH35: a check's write to the Agent cannot hold the link past the check timeout.
+	if d := l.relay.lim.CheckTimeout; d > 0 {
+		_ = l.conn.SetWriteDeadline(time.Now().Add(d))
+	}
 	err := writeFrame(l.conn, wireMsg{Op: "check", ID: id, Lease: lease, ContainerID: containerID, ContainerAddr: containerAddr})
+	_ = l.conn.SetWriteDeadline(time.Time{})
 	l.wmu.Unlock()
 	if err != nil {
 		return false, err
@@ -272,7 +278,8 @@ func EncodeLine(l Line) wireLine {
 		ContainerPort: l.ContainerPort,
 		Genesis:       hex.EncodeToString(l.Genesis[:]), Provider: hex.EncodeToString(l.Provider[:]),
 		Gateway: hex.EncodeToString(l.Gateway[:]), GatewayKey: hex.EncodeToString(l.GatewayKey),
-		Digest: hex.EncodeToString(l.Digest[:]),
+		Digest:  hex.EncodeToString(l.Digest[:]),
+		Expires: l.Expires,
 	}
 }
 
