@@ -442,3 +442,10 @@ ALTER TABLE workloads DROP COLUMN IF EXISTS lease_close_deferred;
 ```sql
 DROP INDEX IF EXISTS workloads_pulling_owner_provider;
 ```
+
+## 000040_busy_wait_order.sql
+
+```sql
+DROP INDEX IF EXISTS workloads_busy_provider;
+ALTER TABLE workloads DROP COLUMN IF EXISTS pull_given_up;
+```
