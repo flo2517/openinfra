@@ -104,7 +104,7 @@ func TestTheCommittedFramesVectorIsReproduced(t *testing.T) {
 func TestAFailedCheckWriteClosesTheLink(t *testing.T) {
 	gwSide, agentSide := net.Pipe()
 	defer agentSide.Close()
-	l := &link{conn: gwSide, waiting: map[uint64]chan bool{}}
+	l := &link{conn: gwSide, waiting: map[uint64]chan wireMsg{}}
 	l.relay = New(Limits{CheckTimeout: 50 * time.Millisecond}, l)
 	agentSide.Close() // the write cannot finish
 	if _, err := l.Check(context.Background(), 9, "c-9", "10.88.0.5:8080"); err == nil {

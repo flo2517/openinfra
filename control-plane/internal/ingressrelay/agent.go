@@ -32,6 +32,12 @@ type wireMsg struct {
 	Line          *wireLine `json:"line,omitempty"`
 	ContainerID   string    `json:"container_id,omitempty"`
 	ContainerAddr string    `json:"container_addr,omitempty"`
+	// The challenge answer: the gateway's expiry, the challenge message and the gateway's
+	// signature (hex for the byte fields), and the Agent's answer.
+	Expires uint64 `json:"expires,omitempty"`
+	Msg     string `json:"msg,omitempty"`
+	Sig     string `json:"sig,omitempty"`
+	Answer  string `json:"answer,omitempty"`
 }
 
 type wireLine struct {
@@ -122,7 +128,7 @@ type link struct {
 	wmu     sync.Mutex
 	pmu     sync.Mutex
 	next    uint64
-	waiting map[uint64]chan bool
+	waiting map[uint64]chan wireMsg
 }
 
 // ConnectAgent opens the Agent's socket. The socket's owner must be expectedUID, and its
@@ -163,7 +169,7 @@ func parentDir(path string) string {
 // Attach runs the relay's side of the link: it reads the Agent's updates and answers checks.
 // When the Agent is lost, every connection is closed (section 9a).
 func Attach(conn net.Conn, lim Limits) *Relay {
-	l := &link{conn: conn, waiting: map[uint64]chan bool{}}
+	l := &link{conn: conn, waiting: map[uint64]chan wireMsg{}}
 	r := New(lim, l)
 	l.relay = r
 	go l.read()
@@ -211,13 +217,13 @@ func (l *link) read() {
 			l.relay.RemoveGateway(m.Lease, gw)
 		case "closeall":
 			l.relay.CloseAll()
-		case "checked":
+		case "checked", "answered":
 			l.pmu.Lock()
 			ch, ok := l.waiting[m.ID]
 			delete(l.waiting, m.ID)
 			l.pmu.Unlock()
 			if ok {
-				ch <- m.OK
+				ch <- m
 			}
 		default:
 			return
@@ -225,40 +231,75 @@ func (l *link) read() {
 	}
 }
 
-// Check implements Checker: it asks the Agent, and a timeout or a broken link is a no.
-func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAddr string) (bool, error) {
+// register makes a reply slot for a new request on the link.
+func (l *link) register() (uint64, chan wireMsg) {
 	l.pmu.Lock()
+	defer l.pmu.Unlock()
 	l.next++
-	id := l.next
-	ch := make(chan bool, 1)
-	l.waiting[id] = ch
+	ch := make(chan wireMsg, 1)
+	l.waiting[l.next] = ch
+	return l.next, ch
+}
+
+func (l *link) unregister(id uint64) {
+	l.pmu.Lock()
+	delete(l.waiting, id)
 	l.pmu.Unlock()
-	defer func() {
-		l.pmu.Lock()
-		delete(l.waiting, id)
-		l.pmu.Unlock()
-	}()
+}
+
+// send writes one request frame on the link.
+func (l *link) send(m wireMsg) error {
 	l.wmu.Lock()
-	// LH35: a check's write to the Agent cannot hold the link past the check timeout.
+	defer l.wmu.Unlock()
+	// LH35: a write to the Agent cannot hold the link past the check timeout.
 	if d := l.relay.lim.CheckTimeout; d > 0 {
 		_ = l.conn.SetWriteDeadline(time.Now().Add(d))
 	}
-	err := writeFrame(l.conn, wireMsg{Op: "check", ID: id, Lease: lease, ContainerID: containerID, ContainerAddr: containerAddr})
+	err := writeFrame(l.conn, m)
 	_ = l.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		// RL2: a partial frame would shift everything after it, so the link is closed; the read
 		// loop then marks the relay lost.
 		_ = l.conn.Close()
 	}
-	l.wmu.Unlock()
-	if err != nil {
+	return err
+}
+
+// Check implements Checker: it asks the Agent, and a timeout or a broken link is a no.
+func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAddr string) (bool, error) {
+	id, ch := l.register()
+	defer l.unregister(id)
+	if err := l.send(wireMsg{Op: "check", ID: id, Lease: lease, ContainerID: containerID, ContainerAddr: containerAddr}); err != nil {
 		return false, err
 	}
 	select {
-	case ok := <-ch:
-		return ok, nil
+	case m := <-ch:
+		return m.OK, nil
 	case <-ctx.Done():
 		return false, ctx.Err()
+	}
+}
+
+// Answer implements Answerer: the Agent signs the challenge only for a lease it runs and a host:port
+// declared for it. A timeout, a refusal or a broken link is no answer.
+func (l *link) Answer(ctx context.Context, lease uint64, gateway [32]byte, expires uint64, msg, sig []byte) ([]byte, error) {
+	id, ch := l.register()
+	defer l.unregister(id)
+	err := l.send(wireMsg{
+		Op: "answer", ID: id, Lease: lease, Gateway: hex.EncodeToString(gateway[:]), Expires: expires,
+		Msg: hex.EncodeToString(msg), Sig: hex.EncodeToString(sig),
+	})
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case m := <-ch:
+		if !m.OK || m.Answer == "" {
+			return nil, errors.New("ingressrelay: the Agent did not answer the challenge")
+		}
+		return hex.DecodeString(m.Answer)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
