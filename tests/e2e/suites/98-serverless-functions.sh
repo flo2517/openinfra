@@ -166,9 +166,12 @@ invoke_as() {
 owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == ok:hi\|* ]]; }
 # Once the lease has ended and the sweep has removed its function, the Agent answers
 # NotFound with this exact text. A refusal with any other text does not count.
+# A stopped lease is refused by the tenant gate before the function is looked up (the lease is no
+# longer active), with the gate's generic refusal. A lease whose function is removed while still
+# active gets NotFound. Either refusal means the function is not served; a success is a failure.
 owner_call_not_found() {
   ! invoke_as "$owner_seed" "$lease" hi >/dev/null 2>&1 \
-    && grep -q 'code = NotFound desc = no such function on this Agent' "$test_dir/invoke.err"
+    && grep -qE 'code = NotFound desc = no such function on this Agent|code = PermissionDenied desc = caller is not authorized for this RPC' "$test_dir/invoke.err"
 }
 
 # --- step 1: the owner deploys one function under its own lease and calls it --
@@ -182,12 +185,13 @@ dump_placement() {
   tail -n 40 "$agent_dir/start.log" 2>/dev/null || echo "(no Agent log)"
 }
 set +e
+# The lease covers PER_FUNCTION_CONCURRENCY (4) slots of the function memory (FC2): 4 x 128 MB of RAM.
 "$E2E_BIN_DIR/tenantctl" submit \
   --wallet "$owner_seed" --chain "$chain_rpc" \
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --function-image "$E2E_FUNCTION_IMAGE" --function-memory-mb 128 --function-max-duration-ms 5000 \
   --workload-id "$(uuidgen)" --zone "$run_zone" \
-  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 \
+  --cpu-millicores 500 --ram-mb 512 --storage-gb 1 --duration-blocks 20000 \
   --wait-secs 120 >"$submit_out" 2>&1
 submit_rc=$?
 set -e
@@ -216,16 +220,24 @@ grep -q 'code = PermissionDenied desc = caller is not authorized for this RPC' "
 log "step 2 ok: the second tenant's call on lease $lease was refused"
 
 # count_starts <kind>: how many "function container started" lines the Agent logged with that start.
-count_starts() { grep -cE "function container started.*start=\"?$1\"?" "$agent_dir/start.log" 2>/dev/null || true; }
+# The Agent colours its log fields, so the codes are stripped before matching.
+count_starts() { sed "s/\x1b\[[0-9;]*m//g" "$agent_dir/start.log" 2>/dev/null | grep -cE "function container started.*start=\"?$1\"?" || true; }
 
 # --- step 3: each call starts its own container (cold); no warm start exists ---
+# The step 1 start may still be on its way to the file: wait for it before taking the baseline.
+step1_start_logged() { [[ "$(count_starts cold)" -ge 1 ]]; }
+wait_until 15 1 "the step 1 container start logged" step1_start_logged \
+  || { cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 3: the step 1 container start was never logged (log kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
 cold_before="$(count_starts cold)"
 first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 [[ "$first" == ok:hi\|* && "$second" == ok:hi\|* ]] \
   || fail "step 3: repeated calls did not both return ok:hi| (got '$first' then '$second')"
-[[ "$(count_starts cold)" -eq $((cold_before + 2)) ]] \
-  || fail "step 3: the two calls did not each log a container start (see $agent_dir/start.log)"
+# The Agent logs asynchronously: a start can reach the file a moment after the call returns.
+# Wait for the lines, then fail with the log kept.
+two_cold_starts_logged() { [[ "$(count_starts cold)" -eq $((cold_before + 2)) ]]; }
+wait_until 15 1 "two cold container starts logged" two_cold_starts_logged \
+  || { cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 3: the two calls did not each log a container start (log kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
 [[ "$(count_starts warm)" -eq 0 ]] || fail "step 3: a warm start was logged, which this build does not produce"
 log "step 3 ok: each of the two calls logged its own cold container start; no warm start in this build"
 
@@ -253,8 +265,8 @@ log "step 4 ok: after SIGKILL and restart the owner's call returned ok:hi|, logg
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \
   || fail "step 5: tenantctl stop failed for lease $lease"
 wait_until 180 5 "step 5: the stopped lease's function is gone" owner_call_not_found \
-  || fail "step 5: the owner's call on stopped lease $lease did not end in NotFound: $(cat "$test_dir/invoke.err" 2>/dev/null)"
-log "step 5 ok: after stop, the owner's call on lease $lease ends in NotFound: no such function on this Agent"
+  || { cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 5: the owner's call on stopped lease $lease was not refused: $(cat "$test_dir/invoke.err" 2>/dev/null) (log kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
+log "step 5 ok: after stop, the owner's call on lease $lease is refused: it is not served"
 
 # --- FN13: layers a real builder writes pass the unpacked-size check ----------
 # Builds one tiny image with docker buildx and one with buildah, when they are installed, and runs
@@ -295,6 +307,9 @@ PY
         layer_fetch::layer_deploy_tests::layer_file_is_counted -- --ignored --exact --nocapture \
         >"$fn13_dir/$label-$number.log" 2>&1 \
       || fail "FN13: layer $number of the $label image is refused by the unpacked-size check (see $fn13_dir/$label-$number.log)"
+    # cargo exits 0 when the name matches no test, so the run must have counted exactly one.
+    grep -qE '^test result: ok\. 1 passed; 0 failed' "$fn13_dir/$label-$number.log" \
+      || fail "FN13: the named test did not run for layer $number of the $label image (no test matched; see $fn13_dir/$label-$number.log)"
   done
   fn13_verified="$fn13_verified $label"
   log "FN13: the $count layer(s) of the $label image pass the unpacked-size check"
