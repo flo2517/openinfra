@@ -197,6 +197,8 @@ pub(crate) fn spawn(
     tokio::spawn(async move {
         // The last round looked at: each is attended once.
         let mut looked = None;
+        // A duty that cannot be read is tried again, and said once per round.
+        let mut told = None;
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
             let now = async {
@@ -241,7 +243,12 @@ pub(crate) fn spawn(
                         }
                     });
                 }
-                Err(error) => warn!(round, %error, "storage challenge: the duty could not be read"),
+                Err(error) if told != Some(round) => {
+                    told = Some(round);
+                    let error = format!("{error:#}");
+                    warn!(round, %error, "storage challenge: the duty could not be read");
+                }
+                Err(_) => {}
             }
         }
     });
