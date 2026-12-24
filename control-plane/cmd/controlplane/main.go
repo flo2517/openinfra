@@ -394,6 +394,7 @@ func run() error {
 		// under-deliver once its traffic is encapsulated. SetOverlay flips
 		// both itself; there is no separate ranker call to make here.
 		worker.SetOverlay(overlay)
+		workloadService.RequireOverlay()
 		slog.Info("WireGuard workload overlay enabled", "interface", interfaceName, "first_port", firstPort, "last_port", lastPort)
 	}
 	// ADR-035 §3 / issue #170: without this, DEPLOYING dispatch never

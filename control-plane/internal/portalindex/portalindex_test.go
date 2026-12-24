@@ -108,6 +108,23 @@ func TestProjectFailedRecordsOnlyTheCode(t *testing.T) {
 	}
 }
 
+// A workload reported failed that runs again has no error left.
+func TestProjectClearsTheErrorOnceItRunsAgain(t *testing.T) {
+	signer := newTestSigner(t)
+	for _, again := range []string{"RUNNING", "DEPLOYING"} {
+		view, err := Project(chain(signer,
+			step{eventType: "FAILED", payload: []byte("AGENT_REPORTED_LOST")},
+			step{eventType: again},
+		), trusted(signer))
+		if err != nil {
+			t.Fatalf("Project: %v", err)
+		}
+		if view.State != again || view.ErrorCode != "" {
+			t.Fatalf("unexpected view: %+v", view)
+		}
+	}
+}
+
 func TestRetryDoesNotChangeState(t *testing.T) {
 	signer := newTestSigner(t)
 	entries := chain(signer,

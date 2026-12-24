@@ -71,3 +71,41 @@ func TestReconcileWorkloadStatusRefusesRunningWithoutChainCheck(t *testing.T) {
 		t.Fatalf("state without a chain check = %s, want DEPLOYING", got)
 	}
 }
+
+// A workload that its Agent reported failed and that runs again: RUNNING once its
+// lease is Active, or DEPLOYING when the orchestrator has an overlay to attach.
+func TestReconcileWorkloadStatusTakesBackAWorkloadThatRunsAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, state, want string
+		active, overlay         bool
+	}{
+		{"runs again", "AGENT_REPORTED_FAILED", "FAILED", "RUNNING", true, false},
+		{"was lost", "AGENT_REPORTED_LOST", "FAILED", "RUNNING", true, false},
+		{"its lease is not active", "AGENT_REPORTED_FAILED", "FAILED", "FAILED", false, false},
+		{"the orchestrator gave up", "AGENT_DEPLOY_FAILED", "FAILED", "FAILED", true, false},
+		{"an overlay is attached first", "AGENT_REPORTED_FAILED", "FAILED", "DEPLOYING", true, true},
+		{"an overlay is still to attach", "", "DEPLOYING", "DEPLOYING", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository := newMemoryRepository()
+			service := NewService(repository).WithLeaseActiveChecker(&scriptedLeaseChecker{active: tc.active})
+			if tc.overlay {
+				service.RequireOverlay()
+			}
+			workloadID := uuid.NewString()
+			seedWorkload(t, repository, workloadID, "provider-1", tc.state)
+			seeded := repository.byID[workloadID]
+			seeded.LeaseID, seeded.ErrorCode = "42", tc.code
+			repository.byID[workloadID] = seeded
+
+			if err := service.ReconcileWorkloadStatus(context.Background(), "provider-1", []*controlplanev1.WorkloadStatusSummary{
+				{WorkloadId: workloadID, Phase: controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_RUNNING, ContainerId: "container-1"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := repository.byID[workloadID].State; got != tc.want {
+				t.Fatalf("state = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

@@ -163,7 +163,9 @@ type Repository interface {
 	// simply no-ops and is retried, from fresh state, on the next
 	// heartbeat or worker tick).
 	ReconcileFromAgent(ctx context.Context, workloadID, providerID string, fromStates []string, toState, containerID, errorCode string) (applied bool, err error)
-	// DeployingLease returns the lease of a DEPLOYING workload that providerID owns, if any.
+	// DeployingLease returns the lease of a workload that providerID owns and that
+	// a RUNNING report may move, if any: DEPLOYING, or FAILED on its Agent's report
+	// alone.
 	DeployingLease(ctx context.Context, workloadID, providerID string) (leaseID uint64, found bool, err error)
 }
 
@@ -198,6 +200,9 @@ type Service struct {
 	// a configured value below 1 is rejected rather than read as "no
 	// limit", so a misconfigured operator fails closed.
 	maxActiveWorkloads int
+	// overlayRequired: only the orchestrator, which attaches the overlay, may
+	// move a workload to RUNNING. See RequireOverlay.
+	overlayRequired bool
 }
 
 func NewService(repository Repository) *Service {
@@ -227,6 +232,11 @@ const MaxGPUsPerWorkload = 16
 // EnableGPUWorkloads lifts ADR-054's GpuCount rejection. Call it only when
 // the orchestrator schedules on-chain: nothing else places a GPU.
 func (s *Service) EnableGPUWorkloads() { s.gpuWorkloads = true }
+
+// RequireOverlay is called when workloads get a WireGuard overlay. A container
+// that runs is then not enough for RUNNING (ADR-010), so an Agent's heartbeat no
+// longer moves a workload there: the orchestrator does, once it is attached.
+func (s *Service) RequireOverlay() { s.overlayRequired = true }
 
 // SetVMImageAllowlist installs the operator-configured VM guest-image
 // allowlist (ADR-033 §7). See the vmImageAllowlist field's doc comment for
@@ -319,7 +329,12 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 		if !ok {
 			continue
 		}
-		if toState == "RUNNING" {
+		if toState == "RUNNING" && s.overlayRequired {
+			// One that runs again goes back to the orchestrator, which attaches
+			// the overlay before RUNNING.
+			fromStates, toState = []string{"FAILED"}, "DEPLOYING"
+		}
+		if toState == "RUNNING" || toState == "DEPLOYING" {
 			// A container running is not yet a lease being active. The workload stays
 			// DEPLOYING until finalized storage shows the lease Active; the next
 			// heartbeat looks again.
@@ -342,7 +357,8 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 }
 
 // runningConfirmed reports whether a RUNNING report may be applied: the workload
-// is DEPLOYING for this provider and its lease is Active in finalized storage.
+// is DEPLOYING for this provider, or failed on its report alone, and its lease is
+// Active in finalized storage.
 // A missing chain check is an error, so a misconfigured Control Plane never
 // reports RUNNING unchecked.
 func (s *Service) runningConfirmed(ctx context.Context, workloadID, providerID string) (bool, error) {
@@ -370,7 +386,12 @@ func (s *Service) runningConfirmed(ctx context.Context, workloadID, providerID s
 //     workload was still being deployed; the Agent's own heartbeat is now
 //     the authoritative confirmation it is actually running (the same
 //     meaning DeployAndConfirm's synchronous confirmation already carries,
-//     just arriving asynchronously via heartbeat instead).
+//     just arriving asynchronously via heartbeat instead). Not applied when
+//     workloads get an overlay (RequireOverlay).
+//   - FAILED -> RUNNING: the Agent itself had reported the workload failed or
+//     lost, and it runs again. Not when its stop was requested or its lease
+//     given back, nor in the first minutes (runsAgainSQL). DEPLOYING instead
+//     when workloads get an overlay.
 //   - DEPLOYING or RUNNING -> FAILED: the Agent lost or failed the
 //     container. An explicit, honest terminal state -- never silently
 //     dropped -- mirroring agent-core's own WorkloadPhase::Lost handling.
@@ -387,7 +408,7 @@ func (s *Service) runningConfirmed(ctx context.Context, workloadID, providerID s
 func reconciliationTransition(phase controlplanev1.AgentWorkloadPhase) (fromStates []string, toState, errorCode string, ok bool) {
 	switch phase {
 	case controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_RUNNING:
-		return []string{"DEPLOYING"}, "RUNNING", "", true
+		return []string{"DEPLOYING", "FAILED"}, "RUNNING", "", true
 	case controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_FAILED:
 		return []string{"DEPLOYING", "RUNNING"}, "FAILED", "AGENT_REPORTED_FAILED", true
 	case controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_LOST:
