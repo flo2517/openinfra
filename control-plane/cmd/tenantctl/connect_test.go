@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -53,8 +54,8 @@ func TestConnectPrintsTheStringAndKeepsThePasswordOff(t *testing.T) {
 	}
 }
 
-// The submit option gives a container three sealed secrets, with the password only in its own secret.
-func TestConnectionSecretsNameTheThreeValues(t *testing.T) {
+// The submit option gives a container four sealed secrets, with the password only in its own secret.
+func TestConnectionSecretsNameTheFourValues(t *testing.T) {
 	dir, password := databaseDirForTest(t)
 	secrets, err := connectionSecrets(dir, "10.254.0.2")
 	if err != nil {
@@ -64,13 +65,19 @@ func TestConnectionSecretsNameTheThreeValues(t *testing.T) {
 	for _, s := range secrets {
 		names[s.Name] = string(s.Value)
 	}
-	for _, name := range []string{connectionSecretName, pinSecretName, passwordSecretName} {
+	for _, name := range []string{connectionSecretName, pinSecretName, passwordSecretName, rootSecretName} {
 		if names[name] == "" {
 			t.Fatalf("the secret %s is missing", name)
 		}
 	}
 	if names[passwordSecretName] != password {
 		t.Fatalf("the password secret does not hold the password")
+	}
+	if !strings.Contains(names[connectionSecretName], "sslrootcert="+url.QueryEscape(containerRootPath)) {
+		t.Fatalf("the container's string does not name the mounted root certificate: %s", names[connectionSecretName])
+	}
+	if !strings.Contains(names[rootSecretName], "BEGIN CERTIFICATE") {
+		t.Fatalf("the root secret is not a certificate")
 	}
 	if strings.Contains(names[connectionSecretName], password) {
 		t.Fatalf("the connection string secret holds the password")

@@ -523,6 +523,9 @@ func run(args []string) error {
 		if err := recordConnectedLease(*connectDir, result.LeaseID, *connectAddress); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: the lease is not recorded in %s: %v\n", *connectDir, err)
 		}
+		if err := os.WriteFile(joinPath(*connectDir, currentAddressFile), []byte(*connectAddress+"\n"), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the current address is not recorded in %s: %v\n", *connectDir, err)
+		}
 	}
 	if result.SpecHash != ([32]byte{}) {
 		fmt.Printf("spec_hash:    %x\n", result.SpecHash)

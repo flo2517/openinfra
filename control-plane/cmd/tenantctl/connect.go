@@ -20,6 +20,12 @@ import (
 	"github.com/openinfra/network/pkg/tenantclient"
 )
 
+// The lease states after Active (pallet-lease; tenantclient names Created, Active and Completed).
+const (
+	leaseStateExpired  = 3
+	leaseStateDisputed = 4
+)
+
 // connectMaxSlots is the number of slots a mesh network has (ADR-065 §5).
 const connectMaxSlots = 16
 
@@ -31,9 +37,13 @@ const (
 	connectionSecretName = "db-connection"
 	pinSecretName        = "db-pin"
 	passwordSecretName   = "db-password"
+	rootSecretName       = "db-root"
+	// The path the Agent mounts the db-root secret at in a customer's container (ADR-051 §3).
+	containerRootPath = "/run/openinfra/secrets/" + rootSecretName
 )
 
-const connectUsage = `usage: tenantctl database connect --dir <database-directory> [--lease <n> --chain <json-rpc> --account <hex32>] [--address <private-ipv4>] [--show-password]`
+const connectUsage = `usage: tenantctl database connect --dir <database-directory> [--lease <n> --chain <json-rpc> --account <hex32>] [--address <private-ipv4>] [--show-password] [--updated <lease>]
+The string uses hostaddr, which needs a libpq built with OpenSSL 3.5 or later; other drivers refuse it, and that refusal must not be answered by lowering sslmode.`
 
 // runConnect prints the connection string of a managed database. Its address is the slot's overlay address on
 // the network the database's lease joined (ADR-065 §5): --lease finds the slot on the chain, with --account to
@@ -49,12 +59,16 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (as for mesh status)")
 	address := flags.String("address", "", "the database's private address, instead of the chain's (an override)")
 	showPassword := flags.Bool("show-password", false, "also print the password (never printed otherwise)")
+	updated := flags.Uint64("updated", 0, "confirm that a lease's container now holds the current string (after its secret-update)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *dir == "" {
 		fmt.Fprintln(stderr, connectUsage)
 		return errors.New("--dir is required")
+	}
+	if *updated != 0 {
+		return confirmUpdate(*dir, *updated, stdout)
 	}
 	var report movedReport
 	chainAddress := ""
@@ -100,13 +114,22 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := os.WriteFile(filepath.Join(*dir, currentAddressFile), []byte(chosen+"\n"), 0o600); err != nil {
+		return err
+	}
 	fmt.Fprintln(stdout, line)
 	if *showPassword {
 		fmt.Fprintf(stdout, "password: %s\n", password)
 	}
+	// The file a container's secret is updated from holds the form the container uses: its root certificate is
+	// the mounted secret, not the tenant's local file (DP98).
+	containerForm, _, err := connectionLineFor(*dir, chosen, containerRootPath)
+	if err != nil {
+		return err
+	}
 	report.dir = *dir
 	report.current = chosen
-	report.line = line
+	report.line = containerForm
 	report.version = uint64(time.Now().Unix())
 	return reportMovedContainers(report, stdout)
 }
@@ -164,7 +187,12 @@ func leaseIsOver(ctx context.Context, client *tenantclient.Client, lease uint64)
 	if err != nil {
 		return false, err
 	}
-	return !found || record.State != leaseStateActive || uint64(record.End) <= head, nil
+	// Over: gone, past its end, or completed, expired or disputed. A lease still Created or Active is not over.
+	if !found {
+		return true, nil
+	}
+	ended := record.State == tenantclient.LeaseStateCompleted || record.State == leaseStateExpired || record.State == leaseStateDisputed
+	return ended || uint64(record.End) <= head, nil
 }
 
 // connectedLeasesFile records the customer containers given this database's string: one line per lease, with
@@ -239,9 +267,14 @@ func reportMovedContainers(r movedReport, out io.Writer) error {
 	return scanner.Err()
 }
 
-// connectionLine builds the string from the directory: the name the server certificate carries, the
-// address, and the root certificate the tenant keeps there. It returns the password separately.
+// connectionLine builds the string for printing: the root certificate is the tenant's local file.
 func connectionLine(dir, address string) (string, string, error) {
+	return connectionLineFor(dir, address, filepath.Join(dir, "root.pem"))
+}
+
+// connectionLineFor builds the string from the directory: the name the server certificate carries, the
+// address, and the root certificate at rootPath. It returns the password separately.
+func connectionLineFor(dir, address, rootPath string) (string, string, error) {
 	serverCert, err := os.ReadFile(filepath.Join(dir, "server.crt"))
 	if err != nil {
 		return "", "", fmt.Errorf("the server certificate: %w", err)
@@ -254,15 +287,62 @@ func connectionLine(dir, address string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	root := filepath.Join(dir, "root.pem")
-	return tenantdbkeys.ConnectionString(databaseUser, name, address, databaseName, root), password, nil
+	return tenantdbkeys.ConnectionString(databaseUser, name, address, databaseName, rootPath), password, nil
 }
 
-// connectionSecrets are the three secrets of a connecting container, read from a database directory: the
-// connection string without the password, the pin, and the password. They go to the Agent sealed in the
-// spec, like any --secret (ADR-051 §3), so the chain and the provider's disk never see them in clear.
+// confirmUpdate records that a lease's container holds the current string, after its secret was updated: the
+// container is no longer listed. The record keeps the address it now holds.
+func confirmUpdate(dir string, lease uint64, out io.Writer) error {
+	path := filepath.Join(dir, connectedLeasesFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("no connected leases are recorded in %s: %w", dir, err)
+	}
+	current, err := currentAddress(dir)
+	if err != nil {
+		return err
+	}
+	var kept []string
+	found := false
+	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == strconv.FormatUint(lease, 10) {
+			found = true
+			kept = append(kept, fmt.Sprintf("%d %s", lease, current))
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !found {
+		return fmt.Errorf("lease %d is not recorded in %s", lease, dir)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(kept, "\n")+"\n"), 0o600); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(dir, fmt.Sprintf("connection-%d.txt", lease)))
+	fmt.Fprintf(out, "lease %d is recorded as holding the current string\n", lease)
+	return nil
+}
+
+// currentAddress is the address the directory's database was last connected with: the one in the last
+// --lease or --address run, kept in a file by runConnect.
+func currentAddress(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, currentAddressFile))
+	if err != nil {
+		return "", fmt.Errorf("the database's current address is not recorded: run database connect first: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// currentAddressFile holds the address the last database connect printed (0600).
+const currentAddressFile = "current-address.txt"
+
+// connectionSecrets are the four secrets of a connecting container, read from a database directory: the
+// connection string without the password, the pin, the password, and the root certificate. The string names the
+// root certificate at its mounted path, so the container's client checks the server against it (DP98). They go to
+// the Agent sealed in the spec, like any --secret (ADR-051 §3), so the chain and the provider's disk never see them.
 func connectionSecrets(dir, address string) ([]tenantsecrets.Secret, error) {
-	line, password, err := connectionLine(dir, address)
+	line, _, err := connectionLineFor(dir, address, containerRootPath)
 	if err != nil {
 		return nil, err
 	}
@@ -270,9 +350,23 @@ func connectionSecrets(dir, address string) ([]tenantsecrets.Secret, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the pin: %w", err)
 	}
+	_, password, err := connectionLine(dir, address)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.ReadFile(filepath.Join(dir, "root.pem"))
+	if err != nil {
+		return nil, fmt.Errorf("the root certificate: %w", err)
+	}
 	return []tenantsecrets.Secret{
 		{Name: connectionSecretName, Value: []byte(line)},
 		{Name: pinSecretName, Value: pin},
 		{Name: passwordSecretName, Value: []byte(password)},
+		{Name: rootSecretName, Value: root},
 	}, nil
+}
+
+// joinPath joins a directory and a file name, as the connect files are named.
+func joinPath(dir, name string) string {
+	return filepath.Join(dir, name)
 }
