@@ -224,7 +224,18 @@ impl<'a> Driver<'a> {
                     tracing::warn!(
                         lease,
                         sequence,
-                        "some mailboxes refused the entry for good; the others took it"
+                        "some mailboxes did not take the entry; the others took it"
+                    );
+                }
+                Done::Stored {
+                    lease,
+                    sequence,
+                    outcome: Stored::Held,
+                } => {
+                    tracing::warn!(
+                        lease,
+                        sequence,
+                        "a mailbox holds a different entry at this sequence; the sent copy is kept"
                     );
                 }
                 Done::Stored {
