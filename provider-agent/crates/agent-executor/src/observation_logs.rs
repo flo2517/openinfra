@@ -136,7 +136,9 @@ impl LineSplitter {
         } else {
             self.partial.push(byte);
             if self.partial.len() >= self.max_line_bytes {
-                out.push((self.stamp.take(), std::mem::take(&mut self.partial)));
+                // Every piece of a cut line carries the line's time, so a long line never reads as
+                // unstamped (SG52). The stamp is cleared only at the line's end.
+                out.push((self.stamp, std::mem::take(&mut self.partial)));
                 self.header_mode = false;
             }
         }
@@ -433,7 +435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_line_keeps_its_time_on_the_first_piece_only() {
+    async fn a_cut_line_keeps_its_time_on_every_piece() {
         let lines = stamped_lines(
             vec![frame(Stream::Stdout, b"2026-12-24T14:00:00Z abcdef\n")],
             4,
@@ -441,8 +443,9 @@ mod tests {
         .await;
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].1, "abcd");
+        assert_eq!(lines[1].1, "ef");
         assert!(lines[0].0.is_some());
-        assert_eq!(lines[1], (None, "ef".to_string()));
+        assert_eq!(lines[0].0, lines[1].0, "a long line is never unstamped");
     }
 
     #[tokio::test]
