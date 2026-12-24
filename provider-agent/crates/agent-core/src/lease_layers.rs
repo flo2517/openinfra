@@ -512,6 +512,18 @@ impl FetchSlots {
         self.unreachable_tries.remove(&key);
     }
 
+    /// The unreachable or stalled tries of `key` so far (test support, IL16/IL18).
+    #[cfg(test)]
+    pub fn unreachable_tries_of(&self, key: LeaseKey) -> u32 {
+        self.unreachable_tries.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Whether an outage of `key` has started and not ended (test support, IL16/IL18).
+    #[cfg(test)]
+    pub fn outage_started(&self, key: LeaseKey) -> bool {
+        self.unreachable_since.contains_key(&key)
+    }
+
     /// Counts one more try of `key` whose object was on no holder; returns the tries so far.
     pub fn note_missing(&mut self, key: LeaseKey) -> u32 {
         let tries = self.missing.entry(key).or_insert(0);
