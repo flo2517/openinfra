@@ -162,4 +162,4 @@ other_out="$(ingress declare --wallet "$other_seed" --intake "http://127.0.0.1:$
 grep -q "gateway answered 409" <<<"$other_out" || fail "the other wallet's declaration was not refused as 409: $other_out"
 log "a declaration by another wallet for lease $lease: refused (409)"
 
-log "suite 83: check 7 (declare, show, withdraw, refusal) passed on lease $lease"
+log "suite 102: check 7 (declare, show, withdraw, refusal) passed on lease $lease"
