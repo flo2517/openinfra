@@ -57,3 +57,21 @@ func errorName(pallet, code byte) string {
 	}
 	return fmt.Sprintf("pallet %d error %d", pallet, code)
 }
+
+// errorNameAt42 names a module error with the names of spec RuntimeNamesSpec.
+func errorNameAt42(pallet, code byte) string {
+	return errorName(pallet, code)
+}
+
+// errorNamer returns the module error namer for a chain at spec version spec.
+// On any other version the names are not used: the bare indices are shown and
+// the reason is given, as CallNameAt does for calls.
+func errorNamer(spec uint32) func(pallet, code byte) string {
+	if spec == RuntimeNamesSpec {
+		return errorNameAt42
+	}
+	return func(pallet, code byte) string {
+		return fmt.Sprintf("pallet %d error %d (names are for spec %d, the chain runs spec %d)",
+			pallet, code, RuntimeNamesSpec, spec)
+	}
+}

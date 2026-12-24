@@ -156,7 +156,7 @@ func (c *RPCClient) FinalizedGovernanceHistory(ctx context.Context) (GovernanceH
 		return history, err
 	}
 	err = c.eachGovernanceEntry(ctx, "EndedProposals", 5, head, func(key, value []byte) error {
-		ended, err := decodeEndedGovernanceProposal(value)
+		ended, err := decodeEndedGovernanceProposal(value, errorNamer(history.SpecVersion))
 		if err != nil {
 			return fmt.Errorf("decode Governance.EndedProposals[%x]: %w", key, err)
 		}
@@ -253,7 +253,8 @@ func (c *RPCClient) eachGovernanceEntry(ctx context.Context, item string, keySiz
 // approvals(u32) ++ rejections(u32) ++ created_at(u32) ++ ended_at(u32), and
 // refuses trailing bytes. The outcome is 0 = Executed{as_root bool} |
 // 1 = Failed{as_root bool, DispatchError} | 2 = Expired | 3 = Outdated.
-func decodeEndedGovernanceProposal(data []byte) (EndedGovernanceProposal, error) {
+// Module error names are chosen by namer (see errorNamer).
+func decodeEndedGovernanceProposal(data []byte, namer func(pallet, code byte) string) (EndedGovernanceProposal, error) {
 	var p EndedGovernanceProposal
 	if len(data) < 39 {
 		return p, errors.New("ended proposal record is truncated")
@@ -272,7 +273,7 @@ func decodeEndedGovernanceProposal(data []byte) (EndedGovernanceProposal, error)
 		p.Outcome = GovernanceExecuted
 		if outcome == 1 {
 			p.Outcome = GovernanceFailed
-			reason, size, err := decodeDispatchError(rest)
+			reason, size, err := decodeDispatchErrorWith(rest, namer)
 			if err != nil {
 				return p, err
 			}
@@ -311,6 +312,12 @@ var (
 // module error is the pallet index and four bytes, of which the first is the
 // error's index.
 func decodeDispatchError(data []byte) (string, int, error) {
+	return decodeDispatchErrorWith(data, errorNameAt42)
+}
+
+// decodeDispatchErrorWith is decodeDispatchError with module errors named by
+// namer.
+func decodeDispatchErrorWith(data []byte, namer func(pallet, code byte) string) (string, int, error) {
 	if len(data) == 0 || int(data[0]) >= len(dispatchErrorNames) {
 		return "", 0, errors.New("unknown dispatch error")
 	}
@@ -321,7 +328,7 @@ func decodeDispatchError(data []byte) (string, int, error) {
 		if len(data) < 6 {
 			return "", 0, errors.New("module error is truncated")
 		}
-		return errorName(data[1], data[2]), 6, nil
+		return namer(data[1], data[2]), 6, nil
 	case "Token":
 		inner = tokenErrorNames
 	case "Arithmetic":

@@ -282,6 +282,22 @@ func TestAnOlderRuntimeIsReportedAsNotKeepingHistory(t *testing.T) {
 	}
 }
 
+// A module error means another error on another runtime, so its name is used
+// only on the version the names were generated for.
+func TestErrorNamesAreUsedOnlyOnTheirOwnVersion(t *testing.T) {
+	if got := errorNamer(RuntimeNamesSpec)(17, 0); got != "Escrow.Paused" {
+		t.Fatalf("on spec %d the error is named %q", RuntimeNamesSpec, got)
+	}
+	got := errorNamer(43)(17, 0)
+	if got == "Escrow.Paused" || !strings.HasPrefix(got, "pallet 17 error 0") || !strings.Contains(got, "spec 43") {
+		t.Fatalf("on spec 43 the error is named %q, want the bare indices and the reason", got)
+	}
+	data := []byte{3, 17, 0, 0, 0, 0, 9}
+	if name, size, err := decodeDispatchErrorWith(data, errorNamer(43)); err != nil || size != 6 || !strings.HasPrefix(name, "pallet 17 error 0") {
+		t.Fatalf("dispatch error on spec 43: %q, %d, %v", name, size, err)
+	}
+}
+
 // A call index means another call on another runtime, so the names are used
 // only on the version they were generated for.
 func TestCallNamesAreUsedOnlyOnTheirOwnVersion(t *testing.T) {
