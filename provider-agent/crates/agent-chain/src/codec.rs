@@ -1709,3 +1709,23 @@ mod tests {
     const GO_HASHED_PAYLOAD_HEX: &str =
         "8a0d1414f3755e2e8634c58a5678f7461511c85d1f7d3459d915c6c8196375d0";
 }
+
+#[cfg(test)]
+mod field_17_admission_tests {
+    use super::*;
+
+    /// ADR-077 (field 17): a spec carrying image layers passes the spec check with the list the
+    /// delivery admits, and is refused as unsupported without field 17 in that list. The refusal
+    /// while the image layers source is off is tested in specdelivery.
+    #[test]
+    fn a_spec_with_image_layers_passes_the_check_only_with_field_17_supported() {
+        // The salt prefix, then one top-level field 17 (wire type 2) of one byte.
+        let mut spec = vec![0u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x8a, 0x01, 0x01, 0x00]);
+        assert!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS).is_ok(),
+            "field 17 is not admitted by the supported list"
+        );
+        assert!(admit_spec_fields(&spec, &[1, 2, 16, 18, 20]).is_err());
+    }
+}

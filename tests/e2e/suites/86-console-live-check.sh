@@ -95,7 +95,9 @@ SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/funder-key.pem" SU
   || fail "funding the queue wallet: $(cat "$test_dir/queue-fund.log")"
 producer="$("$tenantctl" image-key new --out "$test_dir/queue-producer.key" 2>/dev/null | awk '/^publisher_public_key:/{print $2}')"
 [[ "$producer" =~ ^[0-9a-f]{3968}$ ]] || fail "tenantctl image-key new gave no composite public key"
-queue_id="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
+# The queue id is derived from the owner and a random nonce (ADR-073 Amendment 3):
+# create prints the id it derived, which the page check then uses.
+queue_nonce="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
 replicas="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
 printf '%s\n' "$replicas" >"$test_dir/queue-replicas.txt"
 printf 'owner=%s\nproducer=%s\nconsumer=%s\nreplication_factor=1\nwrite_quorum=1\nretention_days=7\nmax_receives=3\n' \
@@ -107,13 +109,15 @@ created=0
 for attempt in 1 2 3 4 5 6; do
   if "$tenantctl" queue create --wallet "$test_dir/queue-wallet.key" --chain "$chain_rpc" \
       --replicas-file "$test_dir/queue-replicas.txt" --policy-file "$test_dir/queue-policy.txt" \
-      --queue-id-hex "$queue_id" --trust-rpc >"$create_log" 2>&1; then
+      --nonce-hex "$queue_nonce" --trust-rpc >"$create_log" 2>&1; then
     created=1
     break
   fi
   sleep 10
 done
 [[ "$created" -eq 1 ]] || fail "tenantctl queue create: $(cat "$create_log")"
+queue_id="$(sed -n 's/^queue_id: //p' "$create_log")"
+[[ ${#queue_id} -eq 64 ]] || fail "tenantctl queue create printed no queue id: $(cat "$create_log")"
 queue_commitment="$(awk '/^commitment:/{print $2}' "$create_log")"
 [[ "$queue_commitment" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl queue create printed no commitment"
 records="$test_dir/console-records.json"

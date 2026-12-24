@@ -117,11 +117,12 @@ use crate::verifier::{ChainError, ChainVerifier};
 
 /// DeployRequest fields this build understands (agent.proto). No must-understand block is
 /// supported yet, so every v3 spec (one carrying 17, 18 or 19) is refused.
-/// The DeployRequest fields this build supports. Field 17 is not one of them until
-/// the mirror is wired: a spec carrying it is refused (ADR-077, F17-1). Field 18 is the
-/// function block (ADR-045 Amendment 5): it is admitted only to the function table.
+/// The DeployRequest fields this build supports. Field 17 (image layers, ADR-077) is admitted
+/// here, and the spec is then refused in `specdelivery` with a named reason unless the image
+/// layers source is on (off by default). Field 18 is the function block (ADR-045 Amendment 5):
+/// it is admitted only to the function table.
 pub const SUPPORTED_DEPLOY_FIELDS: &[u32] =
-    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 18, 20];
+    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 20];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
 /// refused, never buffered (the mailbox enforces the same bound on Put;

@@ -5,7 +5,8 @@
     "no request came for the image pull of workload {workload} for 90s; the deployment is given up for now",
     "the image pull of workload {workload} ran for 5400s, longer than a lease may wait to start; the place is given up",
     "the image pull of workload {workload} made no progress for 30s; the place is given up",
-    "the image pull of workload {workload} timed out after 180s; the place is given up"
+    "the image pull of workload {workload} timed out after 180s; the place is given up",
+    "the image pull of workload {workload} did not finish within 20 minutes while others waited; this provider is too busy or too slow for this image now; try another provider; the place is given up"
   ],
   "busy": [
     "the image pull of workload {workload} has run for 600s while others waited; try again",

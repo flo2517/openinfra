@@ -1,0 +1,387 @@
+package queuequorum
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
+	"github.com/openinfra/network/internal/queuestore"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// ErrSignedDisabled is returned while signed replication is off. It is the default.
+var ErrSignedDisabled = errors.New("signed replication is disabled (off by default)")
+
+// The ADR-084 rule 6 profile: W=3 of R=5. The signed producer accepts no other.
+const (
+	SignedReplicas = 5
+	SignedW        = 3
+)
+
+// Limits. DefaultReplicaTimeout bounds one replica's call (QG52). MaxWaiting bounds the entries
+// one replica may hold at once, in flight or waiting in its lane (QG60): past it the replica is
+// reported as behind at once. StallLimit is how long the finalized head may stay where it is
+// before the producer refuses to vote (QG59).
+const (
+	DefaultReplicaTimeout = 10 * time.Second
+	MaxWaiting            = 16
+	StallLimit            = 2 * time.Minute
+	keyReadTimeout        = 3 * time.Second
+)
+
+// SignedReplica is one queue node reached over gRPC. A reply counts only when ConfirmAppend
+// verifies its signature under the provider the replica set names (ADR-084 amendment 1,
+// QG26, QG47).
+type SignedReplica struct {
+	Name   string
+	Client queuev1.QueueServiceClient
+	// Key is the node key the replica set lists; Provider the account whose certificate
+	// names it. Cert is verified on every append under the provider's present key (QG27).
+	Key      [32]byte
+	Provider [32]byte
+	Cert     queuereplica.Certificate
+}
+
+// KeyReader reads the present keys of several accounts at one finalized head (QG59). It returns
+// the head's block number with the keys, so the producer can see whether the head moves. An
+// account that signs for itself has no entry of its own: the reader fills it in.
+type KeyReader interface {
+	KeysAtFinalized(ctx context.Context, accounts [][32]byte) (height uint64, keys map[[32]byte][32]byte, err error)
+}
+
+// SignedProducer writes to R signed replicas with write quorum W, pinned per provider. Each
+// replica has one lane (QG56): an entry is sent to a replica only after the previous call to it
+// has returned, bounded by one timeout, and at most MaxWaiting entries are held per replica (QG60).
+type SignedProducer struct {
+	Genesis  [32]byte
+	QueueID  []byte
+	Version  uint32
+	Replicas []SignedReplica
+	W        int
+	Pins     *Pins
+	Keys     KeyReader
+	Timeout  time.Duration
+	now      func() time.Time
+
+	mu         sync.Mutex
+	lastHeight uint64
+	lastMove   time.Time
+	pending    map[string]*atomic.Int32
+	lanes      map[string]chan struct{}
+}
+
+// SignedResult names what happened to each replica (QG54, QG57).
+type SignedResult struct {
+	Acked  []string // only replicas whose own signature verified
+	Forked []string // a replica answered AlreadyExists: a second entry at this sequence
+	Failed map[string]error
+}
+
+// NewSignedProducer builds the signed producer only when enabled, and only with pins bound to
+// this chain, queue and version (QG37, QG58) and a key reader (QG27). It refuses any set that is
+// not the W=3 of R=5 profile, a repeated name or node key, a certificate for another key, provider
+// or chain, and a set with fewer distinct providers than W (QG53, QG54).
+func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, version uint32, replicas []SignedReplica, w int, pins *Pins, keys KeyReader) (*SignedProducer, error) {
+	if !enabled {
+		return nil, ErrSignedDisabled
+	}
+	if pins == nil {
+		return nil, errors.New("signed producer needs its pin file open (QG37)")
+	}
+	if !pins.Binds(genesis, queueID, version) {
+		return nil, errors.New("the pin file is bound to another chain, queue or version (QG58)")
+	}
+	if keys == nil {
+		return nil, errors.New("signed producer needs a finalized key reader (QG27)")
+	}
+	if len(replicas) != SignedReplicas || w != SignedW {
+		return nil, fmt.Errorf("the signed profile is W=%d of R=%d (ADR-084 rule 6), got W=%d of R=%d", SignedW, SignedReplicas, w, len(replicas))
+	}
+	names := map[string]bool{}
+	nodeKeys := map[[32]byte]bool{}
+	providers := map[[32]byte]bool{}
+	pending := map[string]*atomic.Int32{}
+	lanes := map[string]chan struct{}{}
+	for _, r := range replicas {
+		if r.Client == nil {
+			return nil, fmt.Errorf("replica %s has no client", r.Name)
+		}
+		if names[r.Name] {
+			return nil, fmt.Errorf("replica name %q is listed twice (QG53)", r.Name)
+		}
+		names[r.Name] = true
+		if r.Cert.NodeKey != r.Key || r.Cert.Provider != r.Provider || r.Cert.Genesis != genesis {
+			return nil, fmt.Errorf("replica %s: its certificate names another key, provider or chain (QG27)", r.Name)
+		}
+		if nodeKeys[r.Key] {
+			return nil, fmt.Errorf("replica %s: its node key is listed twice", r.Name)
+		}
+		nodeKeys[r.Key] = true
+		providers[r.Provider] = true
+		pending[r.Name] = new(atomic.Int32)
+		lanes[r.Name] = make(chan struct{}, 1)
+	}
+	if len(providers) < w {
+		return nil, fmt.Errorf("the set has %d distinct providers, fewer than W=%d: it could never confirm (QG54)", len(providers), w)
+	}
+	return &SignedProducer{Genesis: genesis, QueueID: append([]byte(nil), queueID...), Version: version,
+		Replicas: replicas, W: w, Pins: pins, Keys: keys, Timeout: DefaultReplicaTimeout, now: time.Now,
+		pending: pending, lanes: lanes}, nil
+}
+
+// CheckClock refuses to run when the producer's clock and the finalized block's time differ by
+// more than maxSkew (QG-wanted, 23:50). A stopped clock would accept ended certificates.
+func (p *SignedProducer) CheckClock(chainTime time.Time, maxSkew time.Duration) error {
+	d := p.now().Sub(chainTime)
+	if d < 0 {
+		d = -d
+	}
+	if d > maxSkew {
+		return fmt.Errorf("the producer's clock is %s away from the finalized block's time: refusing to run", d)
+	}
+	return nil
+}
+
+// asked is one replica's answer, sent to the producer's collector.
+type asked struct {
+	name  string
+	reply queuestore.ReplicaReply
+}
+
+// Append sends the entry to the replicas and returns as soon as ConfirmAppend finds W providers
+// with a valid signed durable, caught-up confirmation (QG52). A replica whose lane is full or
+// whose previous call is still in flight is reported as behind (QG56, QG60). Nothing is sent when
+// the entry is not this queue's (QG58), its ciphertext does not match, the finalized keys cannot be
+// read at one head, or the head has stopped moving (QG59).
+func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, signature, ciphertext []byte) (SignedResult, error) {
+	res := SignedResult{Failed: map[string]error{}}
+	if err := e.Validate(); err != nil {
+		return res, err
+	}
+	if !bytes.Equal(e.QueueID, p.QueueID) {
+		return res, errors.New("the entry is for another queue; the pins of this queue refuse it (QG58)")
+	}
+	if sha256.Sum256(ciphertext) != e.CiphertextHash {
+		return res, errors.New("ciphertext does not match ciphertext_hash; nothing was sent")
+	}
+	if e.Sequence > 1 && !p.Pins.HasVersion() && !p.Pins.NewVersionAllowed() {
+		return res, errors.New("this version has no pins yet and the entry is above sequence 1: a new version needs its explicit act (QG58)")
+	}
+	entryHash, err := queueentry.EntryHash(e)
+	if err != nil {
+		return res, err
+	}
+
+	// QG59: every provider's present key at one finalized head, with a time limit.
+	accounts := make([][32]byte, 0, len(p.Replicas))
+	for _, r := range p.Replicas {
+		accounts = append(accounts, r.Provider)
+	}
+	keyCtx, cancel := context.WithTimeout(ctx, keyReadTimeout)
+	height, keys, err := p.Keys.KeysAtFinalized(keyCtx, accounts)
+	cancel()
+	if err != nil {
+		return res, fmt.Errorf("finalized keys not readable: nothing was sent: %w", err)
+	}
+	if err := p.checkHead(height); err != nil {
+		return res, err
+	}
+
+	now := p.now()
+	req := &queuev1.AppendRequest{
+		QueueId:           e.QueueID,
+		ProducerKey:       e.ProducerKey[:],
+		Sequence:          e.Sequence,
+		PrevEntryHash:     e.PrevEntryHash[:],
+		Group:             e.Group,
+		PayloadHash:       e.PayloadHash[:],
+		CiphertextHash:    e.CiphertextHash[:],
+		Deadline:          e.Deadline,
+		ProducerSignature: signature,
+		Ciphertext:        ciphertext,
+	}
+	refs := make([]queuestore.ReplicaRef, 0, len(p.Replicas))
+	for _, r := range p.Replicas {
+		refs = append(refs, queuestore.ReplicaRef{Key: r.Key, Provider: r.Provider})
+	}
+
+	results := make(chan asked, len(p.Replicas))
+	callCtx := context.WithoutCancel(ctx) // a caller's cancel does not stop a node from storing
+	started := 0
+	for _, r := range p.Replicas {
+		if err := p.checkReplica(r, keys, now); err != nil {
+			res.Failed[r.Name] = err
+			continue
+		}
+		started++
+		go p.sendOne(callCtx, r, req, entryHash, e.Sequence, results)
+	}
+
+	var replies []queuestore.ReplicaReply
+	for n := 0; n < started; n++ {
+		select {
+		case a := <-results:
+			replies = append(replies, a.reply)
+			switch {
+			case a.reply.Err != nil && status.Code(a.reply.Err) == codes.AlreadyExists:
+				res.Forked = append(res.Forked, a.name)
+				res.Failed[a.name] = a.reply.Err
+			case a.reply.Err != nil:
+				res.Failed[a.name] = a.reply.Err
+			case !p.signatureVerifies(a.name, a.reply):
+				res.Failed[a.name] = errors.New("reply signature does not verify under the replica's node key (QG57)")
+			default:
+				res.Acked = append(res.Acked, a.name)
+			}
+			if queuestore.ConfirmAppend(p.W, p.Genesis, refs, entryHash, e.Sequence, replies) == nil {
+				sortResult(&res)
+				return res, nil
+			}
+		case <-ctx.Done():
+			sortResult(&res)
+			return res, fmt.Errorf("%w: caller stopped after %d of %d replies: %v", queuestore.ErrNoQuorum, len(replies), started, ctx.Err())
+		}
+	}
+	sortResult(&res)
+	return res, fmt.Errorf("%w: %d valid signed confirmations, need %d; failed %s; forked %v",
+		queuestore.ErrNoQuorum, len(res.Acked), p.W, failedNames(res.Failed), res.Forked)
+}
+
+// sendOne runs in its own goroutine. It waits for the replica's lane (QG56), refuses at once when
+// the replica already holds MaxWaiting entries (QG60), and logs a fork that arrives after the
+// producer has returned (QG57).
+func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queuev1.AppendRequest,
+	entryHash [32]byte, sequence uint64, results chan<- asked) {
+	pend := p.pending[r.Name]
+	if pend.Add(1) > MaxWaiting {
+		pend.Add(-1)
+		results <- asked{name: r.Name, reply: queuestore.ReplicaReply{Key: r.Key, EntryHash: entryHash, Sequence: sequence,
+			Err: errors.New("behind: the replica holds its maximum of waiting entries (QG60)")}}
+		return
+	}
+	defer pend.Add(-1)
+	lane := p.lanes[r.Name]
+	select {
+	case lane <- struct{}{}:
+	case <-time.After(p.timeout()):
+		results <- asked{name: r.Name, reply: queuestore.ReplicaReply{Key: r.Key, EntryHash: entryHash, Sequence: sequence,
+			Err: errors.New("behind: the previous entry to this replica is still in flight (QG56)")}}
+		return
+	}
+	defer func() { <-lane }()
+	c, cancel := context.WithTimeout(ctx, p.timeout())
+	defer cancel()
+	reply := p.askOne(c, r, req, entryHash, sequence)
+	if reply.Err != nil && status.Code(reply.Err) == codes.AlreadyExists {
+		log.Printf("queuequorum: replica %s reports a fork at sequence %d", r.Name, sequence)
+	}
+	results <- asked{name: r.Name, reply: reply}
+}
+
+// checkHead refuses a finalized head that has not moved for StallLimit (QG59): a frozen head hides
+// a rotation for as long as it lasts.
+func (p *SignedProducer) checkHead(height uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	if p.lastMove.IsZero() || height != p.lastHeight {
+		p.lastHeight = height
+		p.lastMove = now
+		return nil
+	}
+	if now.Sub(p.lastMove) > StallLimit {
+		return fmt.Errorf("the finalized head has been at %d for %s: refusing to vote on possibly stale keys (QG59)", height, now.Sub(p.lastMove))
+	}
+	return nil
+}
+
+// checkReplica is the per-append gate of QG27 and QG37: the certificate must verify under the
+// provider's present key read at the one finalized head, and the node key must be the pinned one.
+// A failure is no vote for this append.
+func (p *SignedProducer) checkReplica(r SignedReplica, keys map[[32]byte][32]byte, now time.Time) error {
+	present, ok := keys[r.Provider]
+	if !ok {
+		return errors.New("present key missing from the finalized read (QG59)")
+	}
+	if err := queuereplica.Verify(r.Cert, p.Genesis, r.Provider, present, now); err != nil {
+		return err
+	}
+	pinned, ok := p.Pins.Lookup(p.Version, r.Provider)
+	if !ok {
+		// The pin is on disk before this key's first vote can count (QG55a).
+		return p.Pins.Pin(p.Version, r.Provider, r.Key)
+	}
+	if pinned != r.Key {
+		return errors.New("node key is not the pinned key of this provider: no vote until repair (QG37)")
+	}
+	return nil
+}
+
+// signatureVerifies checks a reply's signature itself, so a reply is named as acknowledged only
+// when its own signature verifies (QG57). ConfirmAppend makes the vote decision.
+func (p *SignedProducer) signatureVerifies(name string, reply queuestore.ReplicaReply) bool {
+	for _, r := range p.Replicas {
+		if r.Name != name {
+			continue
+		}
+		if reply.Status != queuestore.StatusConfirmed {
+			return false
+		}
+		msg := queuestore.ConfirmMessage(p.Genesis, r.Provider, reply.EntryHash, reply.Sequence, reply.Status)
+		return ed25519.Verify(ed25519.PublicKey(r.Key[:]), msg, reply.Signature)
+	}
+	return false
+}
+
+// askOne asks one replica and turns its answer into a reply for ConfirmAppend. A failed call is a
+// reply with Err set, which casts no vote.
+func (p *SignedProducer) askOne(ctx context.Context, rep SignedReplica, req *queuev1.AppendRequest,
+	entryHash [32]byte, sequence uint64) queuestore.ReplicaReply {
+	out := queuestore.ReplicaReply{Key: rep.Key, EntryHash: entryHash, Sequence: sequence}
+	resp, err := rep.Client.Append(ctx, req)
+	if err != nil {
+		out.Err = err
+		return out
+	}
+	out.Status = byte(resp.GetStatus())
+	out.Signature = resp.GetSignature()
+	return out
+}
+
+func (p *SignedProducer) timeout() time.Duration {
+	if p.Timeout <= 0 {
+		return DefaultReplicaTimeout
+	}
+	return p.Timeout
+}
+
+func failedNames(m map[string]error) string {
+	names := make([]string, 0, len(m))
+	for n := range m {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, n := range names {
+		parts = append(parts, n+": "+m[n].Error())
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func sortResult(r *SignedResult) {
+	sort.Strings(r.Acked)
+	sort.Strings(r.Forked)
+}

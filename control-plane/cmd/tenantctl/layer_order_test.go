@@ -162,3 +162,43 @@ func TestAGoodImageIsAccepted(t *testing.T) {
 		t.Fatalf("the good image must come out in the config's order, got %v", got)
 	}
 }
+
+func TestTheLayerNotNamedByTheConfigIsReported(t *testing.T) {
+	dir := t.TempDir()
+	a, idA := writeGzipLayer(t, dir, "a", []byte("first layer"), 1)
+	b, _ := writeGzipLayer(t, dir, "b", []byte("left out"), 1)
+	ordered, err := orderLayersByDiffIDs([]imagelayers.Layer{a, b}, []string{idA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := leftOutLayers([]imagelayers.Layer{a, b}, ordered)
+	if len(left) != 1 || left[0].Digest != b.Digest {
+		t.Fatalf("the file the config does not name must be reported by its name, got %v", left)
+	}
+}
+
+func TestUnpackedTotalCountsARepeatedLayerAtEachPosition(t *testing.T) {
+	dir := t.TempDir()
+	a, idA := writeGzipLayer(t, dir, "a", bytes.Repeat([]byte("x"), 100), 1)
+	ordered, err := orderLayersByDiffIDs([]imagelayers.Layer{a}, []string{idA, idA, idA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	total, err := unpackedTotal(ordered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 300 {
+		t.Fatalf("a layer repeated three times unpacks to 300 bytes for the Agent, got %d", total)
+	}
+}
+
+func TestTheUnpackedWarningIsAboveTheAgentsDefault(t *testing.T) {
+	if w := unpackedWarning(unpackedWarnBytes); w != "" {
+		t.Fatalf("an image at the default is not warned about, got %q", w)
+	}
+	w := unpackedWarning(unpackedWarnBytes + 1)
+	if !strings.Contains(w, "1 GiB") || !strings.Contains(w, "may refuse") {
+		t.Fatalf("an image above the default must be warned about, got %q", w)
+	}
+}
