@@ -148,9 +148,11 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	for _, p := range r.ReplicaSet {
 		var prov [32]byte
 		copy(prov[:], p)
+		// QG88: an unreadable key is no vote, not a failed repair. That provider's answers have no
+		// member key to match, so they count for nothing, and the other providers still can.
 		key, err := r.PresentKey(prov)
 		if err != nil {
-			return queuestore.AcceptedRepair{}, fmt.Errorf("repair: present key for a provider: %w", err)
+			continue
 		}
 		set = append(set, queuestore.ReplicaRef{Key: key, Provider: prov})
 	}

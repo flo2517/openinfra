@@ -2,6 +2,8 @@ package queuenode
 
 import (
 	"errors"
+	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,13 +24,52 @@ const (
 	RepairReadMaxBytes   = 1 << 20
 )
 
+// Limits on the repair routes (QG83): one minute window per caller account and per node. A
+// repair round asks each peer once per sequence, so these are well above a healthy repair.
+const (
+	repairPerNodePerMinute   = 600
+	repairPerCallerPerMinute = 200
+)
+
+// repairLimits is the node's own limiter for the repair routes. It keeps the caller accounts it sees.
+type repairLimits struct {
+	mu     sync.Mutex
+	node   []time.Time
+	perKey map[[32]byte][]time.Time
+}
+
+// allow reports whether one more repair request from caller fits the windows, and records it if so.
+func (l *repairLimits) allow(now time.Time, caller [32]byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cut := now.Add(-time.Minute)
+	l.node = prune(l.node, cut)
+	if l.perKey == nil {
+		l.perKey = map[[32]byte][]time.Time{}
+	}
+	l.perKey[caller] = prune(l.perKey[caller], cut)
+	if len(l.node) >= repairPerNodePerMinute || len(l.perKey[caller]) >= repairPerCallerPerMinute {
+		return false
+	}
+	l.node = append(l.node, now)
+	l.perKey[caller] = append(l.perKey[caller], now)
+	return true
+}
+
 // repairCaller is the check every repair route shares: the queue must be admitted, the request's
 // replica set must be the one the admission committed to, and the caller must be one of its
 // providers. The producer's own caller identity is not checked here yet (open point).
 func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, caller [32]byte) (*queueregistry.Admitted, error) {
-	a, err := n.admit(queueID)
-	if err != nil {
-		return nil, admitError(err)
+	if !n.repairLimit.allow(n.cfg.Now(), caller) {
+		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
+	}
+	// QG83: the membership check runs on the admitted record in memory, before any chain read.
+	if n.cfg.Admissions == nil {
+		return nil, status.Error(codes.PermissionDenied, "no queue admission is configured")
+	}
+	a, ok := n.cfg.Admissions.Admitted(queueID)
+	if !ok {
+		return nil, status.Error(codes.PermissionDenied, "queue is not admitted to this node")
 	}
 	providers := make([][32]byte, 0, len(replicaSet))
 	listed := false
@@ -52,6 +93,9 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, caller [32]byte
 	}
 	if !listed {
 		return nil, status.Error(codes.PermissionDenied, "caller is not a provider of this queue's replica set")
+	}
+	if err := a.Current(n.cfg.Registry); err != nil {
+		return nil, admitError(err)
 	}
 	return a, nil
 }

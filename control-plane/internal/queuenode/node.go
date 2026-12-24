@@ -77,7 +77,7 @@ const (
 )
 
 // replayPaths are the operations that consume a signed request.
-var replayPaths = map[string]bool{PathReceive: true, PathAck: true}
+var replayPaths = map[string]bool{PathReceive: true, PathAck: true, PathRepairAnswer: true, PathRepairRead: true}
 
 // LeaseChecker reads the consumer of a lease from finalized chain state. The
 // production implementation is a bounded chain reader with the node's own RPC
@@ -180,6 +180,8 @@ type Node struct {
 	listener net.Listener
 	server   *grpc.Server
 	held     queryLimiter
+	// repairLimit bounds the repair routes per caller and per node (QG83).
+	repairLimit repairLimits
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.

@@ -304,3 +304,28 @@ func TestRepairStopsAtAHoleAndAtAFork(t *testing.T) {
 		t.Fatal("fork not kept on disk as a proof")
 	}
 }
+
+// QG88: one provider whose present key cannot be read must not stop the repair: its vote is lost,
+// and the other providers still make the quorum.
+func TestRepairSurvivesAnUnreadableProviderKey(t *testing.T) {
+	w := newRepairWorld(t, 2)
+	store := newBehindStore(t)
+	r := w.behind(t, store)
+	unreadable := w.peers[0].prov
+	r.PresentKey = func(p [32]byte) ([32]byte, error) {
+		if p == unreadable {
+			return [32]byte{}, errors.New("rpc down for this key")
+		}
+		k, ok := w.present[p]
+		if !ok {
+			return [32]byte{}, errors.New("no present key")
+		}
+		return k, nil
+	}
+	if _, err := r.Repair(context.Background(), w.queueID, w.producerKey(), 1, 2); err != nil {
+		t.Fatalf("one unreadable key stopped the repair: %v", err)
+	}
+	if store.Tip(w.queueID, w.producerKey()) != 2 {
+		t.Fatal("repair did not finish")
+	}
+}
