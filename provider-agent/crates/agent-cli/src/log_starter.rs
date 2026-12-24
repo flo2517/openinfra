@@ -24,7 +24,7 @@ use agent_chain::observation_pipeline::{PipelineConfig, PipelineSlots};
 use agent_core::composite::CompositeKeyPair;
 use agent_core::observation::Stream;
 use agent_executor::observation_logs::{
-    container_log_frames, pump_container_logs_into, LogCaptureError, LogFrame,
+    container_log_frames, pump_container_logs_into, DockerTime, LogCaptureError, LogFrame,
 };
 use agent_storage::client::NodeTarget;
 use agent_storage::reader::ed25519_client_identity;
@@ -347,7 +347,7 @@ fn run_pump(
     runtime.block_on(async {
         let frames = container_log_frames(&docker, &container);
         // The session numbers the lines, across containers (SG52). Metrics are not logs and are refused.
-        let push = |stream: Stream, received_at: u64, payload: Vec<u8>| {
+        let push = |stream: Stream, received_at: u64, _stamp: Option<DockerTime>, payload: Vec<u8>| {
             session
                 .offer_line(stream, received_at, payload)
                 .ok_or(agent_core::observation::ObservationError::Terminated)
@@ -371,7 +371,12 @@ async fn pump_lines<S, F>(
 ) -> Result<(), LogCaptureError>
 where
     S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
-    F: FnMut(Stream, u64, Vec<u8>) -> Result<u64, agent_core::observation::ObservationError>,
+    F: FnMut(
+        Stream,
+        u64,
+        Option<DockerTime>,
+        Vec<u8>,
+    ) -> Result<u64, agent_core::observation::ObservationError>,
 {
     let pump = pump_container_logs_into(push, BYTE_CAP, frames, LINE_CAP, now_ms);
     tokio::pin!(pump);
@@ -563,11 +568,12 @@ mod tests {
         let frames = tokio_stream::wrappers::ReceiverStream::new(rx);
         let offered = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&offered);
-        let push = move |_stream: Stream, _at: u64, payload: Vec<u8>| {
-            let mut lines = sink.lock().unwrap_or_else(|p| p.into_inner());
-            lines.push(String::from_utf8_lossy(&payload).into_owned());
-            Ok(lines.len() as u64 - 1)
-        };
+        let push =
+            move |_stream: Stream, _at: u64, _stamp: Option<DockerTime>, payload: Vec<u8>| {
+                let mut lines = sink.lock().unwrap_or_else(|p| p.into_inner());
+                lines.push(String::from_utf8_lossy(&payload).into_owned());
+                Ok(lines.len() as u64 - 1)
+            };
         tx.send(Ok(LogFrame {
             stream: Stream::Stdout,
             bytes: b"first\n".to_vec(),
