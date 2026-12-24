@@ -3354,6 +3354,8 @@ async fn handle_join(dev: bool) -> Result<()> {
         .try_into()
         .context("this Agent's public key is not 32 bytes")?;
 
+    // The whole join has one bound: every attempt's chain wait ends at this one deadline.
+    let join_deadline = tokio::time::Instant::now() + JOIN_CHAIN_READY_BOUND;
     let mut joined_response = None;
     for attempt in 1..=JOIN_MAX_ATTEMPTS {
         // The genesis, key in force and counter come from this Agent's own chain, read for this attempt (formats §3). An
@@ -3363,6 +3365,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             &config,
             account,
             own_key,
+            join_deadline,
         )
         .await
         {
@@ -3903,11 +3906,22 @@ async fn join_chain_inputs(
     config: &AgentConfig,
     account: [u8; 32],
     own_key: [u8; 32],
+    join_deadline: tokio::time::Instant,
 ) -> Result<([u8; 32], u64)> {
     // One client serves the whole join and is kept over errors: a light client walks from genesis at each start, so a new
     // one would begin again at zero. Only a client that could not be built is built again.
     if slot.is_none() {
-        *slot = Some(agent_chain::build_verifier_any_mode(&config.chain).await?);
+        let built = agent_chain::build_verifier_any_mode(&config.chain)
+            .await
+            .map_err(|error| match error {
+                agent_chain::ChainError::ChainSpec(_) | agent_chain::ChainError::Source(_) => {
+                    anyhow::Error::new(JoinRefusal(format!(
+                        "this Agent's chain source cannot be built, and waiting cannot change that: {error}"
+                    )))
+                }
+                other => anyhow::Error::from(other),
+            })?;
+        *slot = Some(built);
     }
     let verifier = slot
         .clone()
@@ -3915,16 +3929,15 @@ async fn join_chain_inputs(
     // A client that is still syncing is waited for, so a head that is still behind is never read as the present one.
     // readiness() alone does not prove that: a client at genesis can pass it, so the finalized head's own clock must be
     // close to this one as well. Only after the bound does the join refuse.
+    let remaining = join_deadline.saturating_duration_since(tokio::time::Instant::now());
     wait_until_ready(
         || async {
-            verifier
-                .readiness()
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            verifier.readiness().await?;
             chain_caught_up(verifier.as_ref()).await
         },
-        JOIN_CHAIN_READY_BOUND,
+        remaining,
         Duration::from_secs(5),
+        chain_refusal,
     )
     .await?;
     let genesis = verifier.signing_genesis_hash().await?;
@@ -3962,7 +3975,7 @@ fn check_chain_clock(chain_ms: u64, local_ms: u64) -> Result<()> {
 /// How long one join waits for its chain to be ready (a light client's first sync takes minutes).
 const JOIN_CHAIN_READY_BOUND: Duration = Duration::from_secs(600);
 
-/// How far the finalized head's clock may trail this one before the join waits for the chain to catch up (RA73).
+/// How far the finalized head's clock may trail this one before the join waits for the chain to catch up.
 const JOIN_MAX_CHAIN_LAG: Duration = Duration::from_secs(300);
 
 /// A refusal that ends the join at once, with its own words: a key the chain has replaced, or a Control Plane that follows
@@ -3978,11 +3991,30 @@ impl std::fmt::Display for JoinRefusal {
 
 impl std::error::Error for JoinRefusal {}
 
+/// A readiness failure that waiting cannot change ends the join at once: a runtime version this Agent was not built
+/// for, or an eclipse refusal. Other failures (no finalized head yet, a head that lags or stalls) are waited for.
+fn chain_refusal(error: &anyhow::Error) -> Option<anyhow::Error> {
+    let fatal = matches!(
+        error.downcast_ref::<agent_chain::ChainError>(),
+        Some(agent_chain::ChainError::Readiness(
+            agent_chain::verifier::ReadinessRefusal::SpecVersionMismatch { .. }
+                | agent_chain::verifier::ReadinessRefusal::TransactionVersionMismatch { .. }
+                | agent_chain::verifier::ReadinessRefusal::EclipseRisk { .. },
+        ))
+    );
+    fatal.then(|| {
+        anyhow::Error::new(JoinRefusal(format!(
+            "this Agent's chain cannot serve the join, and waiting cannot change that: {error}"
+        )))
+    })
+}
+
 /// Polls `probe` until it succeeds, every `interval`, for at most `bound`. Each failure is reported with its own words.
 async fn wait_until_ready<F, Fut, E>(
     mut probe: F,
     bound: Duration,
     interval: Duration,
+    refusal: impl Fn(&E) -> Option<anyhow::Error>,
 ) -> Result<()>
 where
     F: FnMut() -> Fut,
@@ -3994,6 +4026,9 @@ where
         match probe().await {
             Ok(()) => return Ok(()),
             Err(error) => {
+                if let Some(refused) = refusal(&error) {
+                    return Err(refused);
+                }
                 if tokio::time::Instant::now() >= deadline {
                     anyhow::bail!(
                         "this Agent's chain is not ready after {} s: {error}",
@@ -6631,6 +6666,7 @@ mod join_chain_wait {
             },
             Duration::from_secs(5),
             Duration::from_millis(1),
+            |_: &&str| None,
         )
         .await;
         assert!(result.is_ok());
@@ -6651,6 +6687,7 @@ mod join_chain_wait {
             },
             Duration::ZERO,
             Duration::from_millis(1),
+            |_: &&str| None,
         )
         .await;
         let error = result.expect_err("a chain that never syncs must end the wait");
@@ -6876,5 +6913,68 @@ mod join_answer {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains(&format!("id: {id}")));
+    }
+}
+
+#[cfg(test)]
+mod join_chain_refusals {
+    use super::{chain_refusal, wait_until_ready, JoinRefusal};
+    use agent_chain::verifier::ReadinessRefusal;
+    use agent_chain::ChainError;
+    use std::time::Duration;
+
+    fn readiness(refusal: ReadinessRefusal) -> anyhow::Error {
+        anyhow::Error::from(ChainError::Readiness(refusal))
+    }
+
+    #[test]
+    fn a_runtime_or_eclipse_refusal_ends_the_join_and_a_sync_gap_is_waited_for() {
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::SpecVersionMismatch {
+                expected: 1,
+                actual: 2,
+            }))
+            .is_some()
+        );
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::TransactionVersionMismatch {
+                expected: 1,
+                actual: 2,
+            }))
+            .is_some()
+        );
+        assert!(chain_refusal(&readiness(ReadinessRefusal::EclipseRisk {
+            boot_peers: 1,
+            minimum: 2,
+            pinned: false,
+        }))
+        .is_some());
+        assert!(chain_refusal(&readiness(ReadinessRefusal::NoFinalizedHead)).is_none());
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::FinalityLag { lag: 9, max: 3 })).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stops_the_wait_at_its_first_probe() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                calls.set(calls.get() + 1);
+                async {
+                    Err::<(), _>(readiness(ReadinessRefusal::SpecVersionMismatch {
+                        expected: 1,
+                        actual: 2,
+                    }))
+                }
+            },
+            Duration::from_secs(600),
+            Duration::from_millis(1),
+            chain_refusal,
+        )
+        .await;
+        let error = result.expect_err("a refusal ends the wait");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls.get(), 1, "a refusal is never waited out");
     }
 }
