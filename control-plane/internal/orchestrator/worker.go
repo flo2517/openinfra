@@ -507,6 +507,9 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		slog.Info("workload deployment attempt started", "workload_id", item.WorkloadID, "attempt", item.AttemptCount+1)
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
+			if errors.Is(err, agentmanager.ErrAgentGaveUp) {
+				return w.giveUpOnProvider(ctx, item, err)
+			}
 			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", agentDeployError(err))
 		}
 		// An Agent chooses this text. One of an unusual form is retried here,
@@ -646,6 +649,18 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 	}
 	return recordedOutcome{cause}
+}
+
+// giveUpOnProvider ends a workload whose Agent gave its image pull up for good (CP28 (c)): the attempt is
+// counted once and the workload is FAILED with the Agent's own text, with no further try on this provider.
+func (w *Worker) giveUpOnProvider(ctx context.Context, item workloadapi.Workload, cause error) error {
+	terminal := fmt.Errorf("%w; no further try on this provider (AGENT_GAVE_UP): submit a new workload to another provider or with a smaller image", cause)
+	recordCtx, cancelRecord := recordContext(ctx)
+	defer cancelRecord()
+	if err := w.store.MarkFailed(recordCtx, item, "AGENT_GAVE_UP", terminal.Error()); err != nil {
+		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
+	}
+	return recordedOutcome{terminal}
 }
 
 // agentPullingMessage starts the Agent's answer while the image pull of this deployment is still

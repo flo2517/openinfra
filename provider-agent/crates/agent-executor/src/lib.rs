@@ -557,25 +557,34 @@ impl PullProgress {
     }
 }
 
-/// CP16: the Agent's stall and time-limit texts name the workload and say the place is given up, so the Control
-/// Plane counts them as given up. The engine's own texts name the image; this one names the deployment.
+/// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
+/// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
-    if let ExecutorError::Engine(text) = &error {
-        if let Some(named) = stall_named(workload_id, text) {
-            return ExecutorError::Engine(named);
+    match error {
+        ExecutorError::PullStalled { silence, .. } => {
+            ExecutorError::Engine(stalled_pull_message(workload_id, &silence))
         }
+        ExecutorError::PullTimedOut { limit, .. } => {
+            ExecutorError::Engine(timed_out_pull_message(workload_id, &limit))
+        }
+        other => other,
     }
-    error
 }
 
-fn stall_named(workload_id: &str, text: &str) -> Option<String> {
-    if let Some(rest) = text.strip_prefix("no progress for ") {
-        let silence = rest.split(' ').next()?;
-        return Some(stalled_pull_message(workload_id, silence));
+/// CP29: only two ends cannot get better on this provider, so only they are final: an image too large for it
+/// (CP28 (c), InvalidRequest, never smaller) and a pull too long for its lease to start. Every other end is one
+/// counted try of ten: a slow, too-long or abandoned pull, or a stall, can come from other tenants or a passing fault.
+fn final_end(state: &PullCancel, error: &ExecutorError) -> bool {
+    matches!(state, PullCancel::StartLimit) || matches!(error, ExecutorError::InvalidRequest(_))
+}
+
+/// What a refused pull tells the Control Plane. Only a final end sets gave_up, through GaveUpRefusal.
+fn pull_refusal(state: &PullCancel, error: ExecutorError) -> anyhow::Error {
+    if final_end(state, &error) {
+        agent_api::GaveUpRefusal(error.to_string()).into()
+    } else {
+        error.into()
     }
-    let rest = text.strip_prefix("timed out after ")?;
-    let limit = rest.split(' ').next()?;
-    Some(timed_out_pull_message(workload_id, limit))
 }
 
 fn stalled_pull_message(workload_id: &str, silence: &str) -> String {
@@ -631,9 +640,10 @@ where
     );
     match tokio::time::timeout(IMAGE_PULL_TIMEOUT_NO_DISK, pull).await {
         Ok(result) => result,
-        Err(_) => Err(ExecutorError::Engine(format!(
-            "timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"
-        ))),
+        Err(_) => Err(ExecutorError::PullTimedOut {
+            limit: format!("{IMAGE_PULL_TIMEOUT_NO_DISK:?}"),
+            text: format!("timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"),
+        }),
     }
 }
 
@@ -1154,10 +1164,13 @@ impl BollardEngine {
                             last_status = %progress.last_status,
                             "image pull made no progress; failing it"
                         );
-                        return Err(ExecutorError::Engine(format!(
-                            "no progress for {silence:?} pulling image {image} (last status: {})",
-                            progress.last_status
-                        )));
+                        return Err(ExecutorError::PullStalled {
+                            silence: format!("{silence:?}"),
+                            text: format!(
+                                "no progress for {silence:?} pulling image {image} (last status: {})",
+                                progress.last_status
+                            ),
+                        });
                     }
                     Ok(None) => return Ok(()),
                     Ok(Some(event)) => {
@@ -2721,6 +2734,12 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// CP16: an image pull made no progress for `silence`. Named for its deployment; one counted try of ten.
+    #[error("{text}")]
+    PullStalled { silence: String, text: String },
+    /// CP16: an image pull ran past its time limit. Named for its deployment; one counted try of ten.
+    #[error("{text}")]
+    PullTimedOut { limit: String, text: String },
     /// The engine has no container or VM for this handle.
     #[error("no such container or VM: {0}")]
     NotFound(String),
@@ -2939,6 +2958,8 @@ enum PullCancel {
     Abandoned,
     /// CP2b: moved under MIN_PULL_RATE while others waited, after RATE_FLOOR_AGE.
     Slow,
+    /// START_LIMIT_PULL: the pull ran longer than a lease may wait to start.
+    StartLimit,
     /// CP13: someone waited and the pull ran CONTENDED_PULL_LIMIT. Busy, not counted.
     Contended,
     /// CP14: the Docker disk is under its floor. Busy, not counted.
@@ -5588,7 +5609,7 @@ impl DockerExecutor {
                 }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
-                return Err(error.into());
+                return Err(pull_refusal(&state.borrow(), error));
             }
         }
         let _guard = self.operation_lock.lock().await;
@@ -5621,7 +5642,10 @@ impl DockerExecutor {
         }
         let age = now.duration_since(started);
         if age >= START_LIMIT_PULL {
-            return Some((PullCancel::Slow, lease_start_limit_message(workload_id)));
+            return Some((
+                PullCancel::StartLimit,
+                lease_start_limit_message(workload_id),
+            ));
         }
         // CP7: while extracting, nothing downloads: no rate applies, and the samples start again after it.
         // CP2b: while others wait, the rate of the last RATE_WINDOW decides.
@@ -6282,10 +6306,13 @@ impl Executor for DockerExecutor {
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        matches!(
-            error.downcast_ref::<ExecutorError>(),
-            Some(ExecutorError::InvalidRequest(_))
-        )
+        // CP31: a final pull end (an image too large, a start limit) is GaveUpRefusal on the pull path, and it is
+        // refused for good on the mailbox path as well.
+        error.is::<agent_api::GaveUpRefusal>()
+            || matches!(
+                error.downcast_ref::<ExecutorError>(),
+                Some(ExecutorError::InvalidRequest(_))
+            )
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
@@ -8783,29 +8810,130 @@ mod tests {
     /// is left as it is.
     #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
-        let stall = ExecutorError::Engine(
-            "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)"
-                .to_string(),
-        );
+        let stall = ExecutorError::PullStalled {
+            silence: "30s".to_string(),
+            text: "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)".to_string(),
+        };
         match named_give_up("w1", stall) {
-            ExecutorError::Engine(text) => {
-                assert_eq!(text, stalled_pull_message("w1", "30s"));
-                assert!(text.contains("given up"), "{text}");
-            }
-            other => panic!("a stall stays an engine error: {other:?}"),
+            ExecutorError::Engine(text) => assert_eq!(text, stalled_pull_message("w1", "30s")),
+            other => panic!("a stall is a counted end: {other:?}"),
         }
-        let limit = ExecutorError::Engine(
-            "timed out after 180s pulling image registry.example/app:1".to_string(),
-        );
+        let limit = ExecutorError::PullTimedOut {
+            limit: "180s".to_string(),
+            text: "timed out after 180s pulling image registry.example/app:1".to_string(),
+        };
         match named_give_up("w1", limit) {
             ExecutorError::Engine(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
-            other => panic!("a time limit stays an engine error: {other:?}"),
+            other => panic!("a time limit is a counted end: {other:?}"),
         }
         let other = ExecutorError::Engine("pulling image x: connection reset".to_string());
         match named_give_up("w1", other) {
             ExecutorError::Engine(text) => assert_eq!(text, "pulling image x: connection reset"),
             other => panic!("unchanged: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refused_pull_reaches_the_control_plane_as_final_only_when_its_end_is() {
+        // CP28 (c): an image too large is final on the Agent's answer, from its first try.
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; never smaller".to_string(),
+            ),
+        );
+        assert!(too_large.is::<agent_api::GaveUpRefusal>());
+        // A start limit is final too.
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long".to_string()),
+        );
+        assert!(start.is::<agent_api::GaveUpRefusal>());
+        // CP29: the others stay one counted try of ten: the answer is a plain refusal.
+        for (state, error) in [
+            (PullCancel::Slow, ExecutorError::Engine("slow".to_string())),
+            (
+                PullCancel::TooLong,
+                ExecutorError::Engine("too long".to_string()),
+            ),
+            (
+                PullCancel::Abandoned,
+                ExecutorError::Engine("abandoned".to_string()),
+            ),
+            (
+                PullCancel::Running,
+                ExecutorError::Engine(stalled_pull_message("w", "30s")),
+            ),
+        ] {
+            assert!(
+                !pull_refusal(&state, error).is::<agent_api::GaveUpRefusal>(),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_stays_refused_for_good_on_the_mailbox_path() {
+        // CP31: the pull path answers an image too large as GaveUpRefusal (CP28 (c)). The mailbox path asks the
+        // executor's refused_for_good for that same error, and it must still be refused for good there.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let docker = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; the image is too large for this Agent, and the same image is never smaller".to_string(),
+            ),
+        );
+        assert!(
+            docker.refused_for_good(&too_large),
+            "CP31: an image too large must be refused for good on the mailbox path"
+        );
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long to start".to_string()),
+        );
+        assert!(
+            docker.refused_for_good(&start),
+            "a start limit is final on the mailbox path too"
+        );
+        // The counted ends that stay one try of ten are not refused for good.
+        let slow = pull_refusal(&PullCancel::Slow, ExecutorError::Engine("slow".to_string()));
+        assert!(!docker.refused_for_good(&slow));
+    }
+
+    #[test]
+    fn only_a_size_refusal_or_a_start_limit_is_a_final_end() {
+        // CP29: every other counted end is one counted try of ten, as before. Others can cause it, or a passing fault.
+        assert!(!final_end(
+            &PullCancel::Slow,
+            &ExecutorError::Engine("slow".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::TooLong,
+            &ExecutorError::Engine("too long".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Abandoned,
+            &ExecutorError::Engine("abandoned".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("a stall".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("the place is given up".to_string())
+        ));
+        // CP28 (c): an image too large is final from the first try, and so is a pull too long for its lease to start.
+        assert!(final_end(
+            &PullCancel::Running,
+            &ExecutorError::InvalidRequest("too large".to_string())
+        ));
+        assert!(final_end(
+            &PullCancel::StartLimit,
+            &ExecutorError::Engine("too long to start".to_string())
+        ));
     }
 
     /// CP14 (4): the Docker measurements, run only on a real Docker in CI (.github/workflows/agent-pull-measure.yml).
@@ -8992,7 +9120,7 @@ mod tests {
         };
         let cut = bounded_pull(false, "image", slow()).await;
         match cut {
-            Err(ExecutorError::Engine(text)) => {
+            Err(ExecutorError::PullTimedOut { text, .. }) => {
                 assert!(text.contains("timed out after 180s"), "{text}")
             }
             other => panic!("a pull of 200 s is cut at 180 s without the disk: {other:?}"),
