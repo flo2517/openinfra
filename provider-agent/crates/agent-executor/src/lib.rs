@@ -9299,6 +9299,52 @@ mod tests {
         assert_eq!(calls[1].0, container_id);
     }
 
+    /// The managed database's step (`managed_started`): the groups are applied again on every start, and a
+    /// failure leaves the tenant record Failed, so nothing is Running without its groups.
+    #[tokio::test]
+    async fn managed_started_applies_the_groups_on_every_start_and_a_failure_leaves_the_record_failed(
+    ) {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let workload_id = request.workload_id.clone();
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let calls = || engine.security_group_calls.lock().expect("calls").len();
+        assert_eq!(calls(), 1);
+
+        // A start of the managed container: the record is Starting again, so its groups are owed again.
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        executor.state.store_workload(&record).expect("store");
+        executor
+            .managed_started(&container_id)
+            .await
+            .expect("groups applied");
+        assert_eq!(calls(), 2, "the groups are applied again on the start");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+
+        // A start whose groups fail: the record is Failed, and the step says so.
+        engine
+            .security_group_failures
+            .lock()
+            .expect("failures")
+            .insert(container_id.clone(), "no enforcement".to_string());
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        executor.state.store_workload(&record).expect("store");
+        assert!(executor.managed_started(&container_id).await.is_err());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
     #[tokio::test]
     async fn deploy_rejects_negative_egress_mbps() {
         let directory = tempfile::tempdir().expect("directory");
