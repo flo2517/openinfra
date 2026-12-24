@@ -51,7 +51,7 @@ fn request(workload_id: &str, sha256: &str) -> VmDeployRequest {
         + 3600;
     VmDeployRequest {
         workload_id: workload_id.to_string(),
-        lease_id: format!("lease-{workload_id}"),
+        lease_id: workload_id.to_string(),
         vcpus: 1,
         memory_mb: 512,
         vm_image_url: "https://images.invalid/proof.qcow2".to_string(),
@@ -175,7 +175,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
     let _host_listener = TcpListener::bind(("0.0.0.0", HOST_PORT)).expect("host listener");
 
     // 1. Deploy. The guest answers HTTP on its port.
-    let first = "proof-a";
+    let first = "5f0c2a10-0000-4000-8000-00000000000a";
     executor
         .deploy(request(first, &sha256))
         .await
@@ -195,7 +195,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
     eprintln!("proof: nothing left after stop of {first}");
 
     // 3. Second start: the freed slot (and its uid) comes back, and the guest serves again.
-    let second = "proof-b";
+    let second = "5f0c2a10-0000-4000-8000-00000000000b";
     executor
         .deploy(request(second, &sha256))
         .await
@@ -210,7 +210,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
 
     // 4. Isolation: a third guest runs beside it. Its probe must reach neither the host's
     // listener nor the second guest's port.
-    let third = "proof-c";
+    let third = "5f0c2a10-0000-4000-8000-00000000000c";
     executor
         .deploy(request(third, &sha256))
         .await
