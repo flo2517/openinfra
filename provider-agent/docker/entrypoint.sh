@@ -70,18 +70,16 @@ EOF
   # ADR-044 Amendment 2: a provider is paid only through the Agent's own statements,
   # which run in chain_mode verify or pull and need a chain spec file, so the default
   # is pull and it needs OPENINFRA_AGENT_CHAIN_SPEC_PATH (a mounted chain spec file).
-  # OPENINFRA_AGENT_CHAIN_MODE=verify picks verify; OPENINFRA_AGENT_CHAIN_MODE=off is the
-  # explicit rollback (no chain section, the provider is not paid): the dev stack sets it
-  # for its first start, and make dev-up moves the config to pull once the chain exists.
+  # OPENINFRA_AGENT_CHAIN_MODE=verify picks verify. OPENINFRA_AGENT_CHAIN_MODE=off is the
+  # rollback: the provider is not paid. A join reads the Agent's own chain in every mode
+  #, so an off Agent still needs OPENINFRA_AGENT_CHAIN_SPEC_PATH to join: with the
+  # spec it writes chain_mode off and joins, without it the join cannot read a chain.
+  # make dev-up exports the spec before the Agent's first config is written.
   chain_spec_path=${OPENINFRA_AGENT_CHAIN_SPEC_PATH:-}
   chain_mode=${OPENINFRA_AGENT_CHAIN_MODE:-}
   case "$chain_mode" in ""|off|verify|pull) ;; *) echo "entrypoint: OPENINFRA_AGENT_CHAIN_MODE must be off, verify or pull, got '$chain_mode'" >&2; exit 1 ;; esac
-  if [[ "$chain_mode" == "off" ]]; then
-    if [[ -n "$chain_spec_path" ]]; then
-      echo "entrypoint: OPENINFRA_AGENT_CHAIN_MODE=off cannot be combined with OPENINFRA_AGENT_CHAIN_SPEC_PATH: drop one of them" >&2
-      exit 1
-    fi
-    echo "entrypoint: WARNING: chain_mode off was asked for, so this provider will not be paid: the Agent signs no usage statement, collects no held charge and closes no escrow. Set OPENINFRA_AGENT_CHAIN_SPEC_PATH to get a pull config (ADR-044 Amendment 2)." >&2
+  if [[ "$chain_mode" == "off" && -z "$chain_spec_path" ]]; then
+    echo "entrypoint: WARNING: chain_mode off was asked for, so this provider will not be paid: the Agent signs no usage statement, collects no held charge and closes no escrow. Without OPENINFRA_AGENT_CHAIN_SPEC_PATH it also cannot join, because a join reads the Agent's own chain (ADR-044 Amendment 2)." >&2
   elif [[ -n "$chain_spec_path" ]]; then
     require_match OPENINFRA_AGENT_CHAIN_SPEC_PATH "$chain_spec_path" "$path_re"
     [[ "$chain_spec_path" != *..* ]] || { echo "entrypoint: OPENINFRA_AGENT_CHAIN_SPEC_PATH must not contain .." >&2; exit 1; }
@@ -92,6 +90,9 @@ chain:
   source: light_client
   chain_spec_path: "$chain_spec_path"
 EOF
+    if [[ "$chain_mode" == "off" ]]; then
+      echo "entrypoint: WARNING: chain_mode off was asked for, so this provider will not be paid: the Agent signs no usage statement, collects no held charge and closes no escrow. Its join reads its own chain from the spec; the offer and the workloads wait for chain_mode pull (ADR-044 Amendment 2)." >&2
+    fi
   elif [[ -n "$chain_mode" ]]; then
     echo "entrypoint: OPENINFRA_AGENT_CHAIN_MODE=$chain_mode needs OPENINFRA_AGENT_CHAIN_SPEC_PATH (the chain spec file)" >&2
     exit 1

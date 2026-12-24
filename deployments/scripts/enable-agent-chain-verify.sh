@@ -166,33 +166,11 @@ if not any(v.get("target") == "/run/openinfra-chain" for v in volumes):
     sys.exit("the agent service does not mount /run/openinfra-chain")
 ' || { echo "enable-agent-chain-verify: is deployments/docker-compose.yml's slice-3 wiring present?" >&2; exit 1; }
 
-# 2. Peer id from the node's own startup log (see the helper's comment in
-#    tests/e2e/lib/common.sh for why discovery, not pinning).
-peer_id="$("${compose[@]}" logs blockchain-node 2>/dev/null \
-  | sed -n 's/.*Local node identity is: //p' \
-  | sed 's/[[:space:]]*$//' \
-  | tail -1)"
-[[ "$peer_id" =~ ^1[A-HJ-NP-Za-km-z1-9]{44,53}$ ]] \
-  || { echo "enable-agent-chain-verify: blockchain-node's p2p peer id was not found in its logs" >&2; exit 1; }
-boot_node="/dns4/blockchain-node/tcp/30333/p2p/$peer_id"
+# 2. Export the spec (the same export as make dev-up runs in every mode).
+#    The helper checks the running node itself and writes $spec_out.
+"$repo_root/deployments/scripts/export-dev-agent-chain-spec.sh"
 
-# 3. Export the spec from the running stack's own node image, so the spec's
-#    embedded runtime WASM matches the chain exactly. RAW genesis export (no
-#    --rpc-endpoint): smoldot computes the state root from genesis.raw itself
-#    -- the mode slice 1's live integration ran on. The #274 checkpoint
-#    question is closed: smoldot's lightSyncState format is BABE-only (no
-#    node can produce one for this Aura chain) and unnecessary -- smoldot
-#    warp-syncs from the boot peers' GRANDPA proofs on its own (see
-#    provider-agent/crates/agent-chain/tests/light_sync_state_checkpoint.rs).
-node_image="$(docker inspect --format '{{.Config.Image}}' "$("${compose[@]}" ps -q blockchain-node)")"
-mkdir -p "$(dirname "$spec_out")"
-"$repo_root/deployments/scripts/export-agent-chain-spec.sh" \
-  --chain openinfra-dev \
-  --node-image "$node_image" \
-  --boot-node "$boot_node" \
-  --out "$spec_out"
-
-# 4. Flip the config (flip_config above).
+# 3. Flip the config (flip_config above).
 flip_config "$config_file" "$mode" "$container_spec_path"
 
 echo

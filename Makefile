@@ -136,6 +136,15 @@ dev-up:
 	if [ -n "$$agent_services" ]; then \
 		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) up -d --build $$agent_services; \
 	fi
+	# A join reads the Provider Agent's own chain in every chain mode, so the chain spec is
+	# exported now, before any Agent config is written. The Agent's first start exits without the
+	# spec (its entrypoint writes config.yaml only with one), so it is restarted here: from now on
+	# its config carries the chain section, with chain_mode off until the switch below moves it.
+	deployments/scripts/export-dev-agent-chain-spec.sh || { \
+		echo "dev-up: could not export the Provider Agent's chain spec (see above): a join cannot read its chain without it. Rerun make dev-up once the cause is addressed." >&2; \
+		exit 1; \
+	}
+	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) restart provider-agent || exit 1
 	test -x deployments/scripts/bootstrap-network-validators.sh
 	# Runs after the core services are up and healthy, so a failure here is
 	# not "nothing came up" -- postgres/redis/blockchain-node/control-plane
