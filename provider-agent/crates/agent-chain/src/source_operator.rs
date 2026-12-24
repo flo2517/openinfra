@@ -179,9 +179,8 @@ fn operator_tls_config(ca_path: &Path) -> Result<rustls::ClientConfig, ChainErro
     let ca_pem = std::fs::read(ca_path).map_err(|error| {
         ChainError::EndpointRefused(format!("read operator_node_tls_ca_path: {error}"))
     })?;
-    tls13_config(&ca_pem).map_err(|error| {
-        ChainError::EndpointRefused(format!("operator_node_tls_ca_path: {error}"))
-    })
+    tls13_config(&ca_pem)
+        .map_err(|error| ChainError::EndpointRefused(format!("operator_node_tls_ca_path: {error}")))
 }
 
 /// The Agent's TLS client policy (ADR-048 §2) with `ca_pem` as the only
