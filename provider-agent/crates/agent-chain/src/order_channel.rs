@@ -26,6 +26,15 @@ pub enum OrderChannelError {
     Transport,
 }
 
+/// What the mailboxes said about one sequence: every body held there, in mailbox order, and whether
+/// some mailbox did not answer. A mailbox that did not answer may hold the order as well, so the
+/// caller must not read the bodies alone as the whole answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Replies {
+    pub bodies: Vec<Vec<u8>>,
+    pub silent: bool,
+}
+
 /// What one mailbox answered for one sequence.
 enum Reply {
     Body(Vec<u8>),
@@ -79,7 +88,7 @@ impl OrderChannel {
         sequence: u64,
         limit: usize,
         deadline: Instant,
-    ) -> Result<Vec<Vec<u8>>, OrderChannelError> {
+    ) -> Result<Replies, OrderChannelError> {
         let overall = tokio::time::Instant::from_std(deadline);
         let path = format!("/snapshot-orders/{lease_id}/{sequence}");
         let count = self.candidates.len();
@@ -99,7 +108,7 @@ impl OrderChannel {
             }
         }
         if !bodies.is_empty() {
-            return Ok(bodies);
+            return Ok(Replies { bodies, silent });
         }
         if silent {
             if tokio::time::Instant::now() >= overall {
@@ -107,7 +116,7 @@ impl OrderChannel {
             }
             return Err(OrderChannelError::Transport);
         }
-        Ok(Vec::new())
+        Ok(Replies::default())
     }
 
     async fn one(&self, candidate: &Candidate, path: &str, limit: usize) -> Result<Reply, String> {
@@ -280,7 +289,11 @@ mod tests {
             (200, b"sealed".to_vec()),
         )]));
         let order_channel = channel(&[empty, holds]);
-        let got = order_channel.fetch(7, 3, 64, far_deadline()).await.unwrap();
+        let got = order_channel
+            .fetch(7, 3, 64, far_deadline())
+            .await
+            .unwrap()
+            .bodies;
         assert_eq!(got, vec![b"sealed".to_vec()]);
     }
 
@@ -325,8 +338,27 @@ mod tests {
             (200, b"sealed".to_vec()),
         )]));
         let order_channel = channel(&[damaged, good]);
-        let got = order_channel.fetch(7, 3, 64, far_deadline()).await.unwrap();
+        let got = order_channel
+            .fetch(7, 3, 64, far_deadline())
+            .await
+            .unwrap()
+            .bodies;
         assert_eq!(got, vec![b"damaged".to_vec(), b"sealed".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_body_beside_a_silent_mailbox_is_reported_with_the_silence() {
+        // The damaged body is an answer, but the silent mailbox may hold the order: the caller
+        // must learn of the silence, not read the damaged body as the whole picture.
+        let damaged = serve(BTreeMap::from([(
+            "/snapshot-orders/7/3".to_owned(),
+            (200, b"damaged".to_vec()),
+        )]));
+        let order_channel = channel(&[damaged, silent()]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        let got = order_channel.fetch(7, 3, 64, deadline).await.unwrap();
+        assert_eq!(got.bodies, vec![b"damaged".to_vec()]);
+        assert!(got.silent);
     }
 
     #[tokio::test]
@@ -339,7 +371,11 @@ mod tests {
         let started = Instant::now();
         let deadline = started + std::time::Duration::from_secs(3);
         let got = order_channel.fetch(7, 3, 64, deadline).await.unwrap();
-        assert_eq!(got, vec![b"sealed".to_vec()]);
+        assert_eq!(got.bodies, vec![b"sealed".to_vec()]);
+        assert!(
+            got.silent,
+            "the silent mailbox must be reported beside the body"
+        );
         assert!(
             Instant::now() < deadline,
             "the second mailbox answered in time"
@@ -350,7 +386,11 @@ mod tests {
     async fn no_mailbox_holding_the_sequence_is_absent_not_an_error() {
         let order_channel = channel(&[serve(BTreeMap::new())]);
         assert_eq!(
-            order_channel.fetch(7, 3, 64, far_deadline()).await.unwrap(),
+            order_channel
+                .fetch(7, 3, 64, far_deadline())
+                .await
+                .unwrap()
+                .bodies,
             Vec::<Vec<u8>>::new()
         );
     }

@@ -63,7 +63,7 @@ pub const MAX_FETCHES_PER_ROUND: usize = 16;
 pub enum MailboxError {
     /// The connection, the write, the read or the timeout failed.
     Transport,
-    /// The read's overall deadline passed before the reply was complete (SO6).
+    /// The read's overall deadline passed before the reply was complete.
     DeadlineExceeded,
     /// The reply is not a 200 or 404 with an exact, bounded body.
     BadReply,
@@ -72,14 +72,14 @@ pub enum MailboxError {
 /// Where a lease's sealed orders are read from. The production source is the agent-chain order
 /// channel, which goes through the Agent's mailbox channel; the fixed-address reader is for tests.
 pub trait OrderFetch: Sync {
-    /// The sealed envelopes held at `lease_id`/`sequence`, one per mailbox that holds one. An
-    /// empty list means there is none. The read must finish by `deadline` (SO6).
+    /// The sealed envelopes held at `lease_id`/`sequence`, one per mailbox that holds one, and
+    /// whether some mailbox did not answer. The read must finish by `deadline`.
     fn fetch(
         &self,
         lease_id: u64,
         sequence: u64,
         deadline: Instant,
-    ) -> impl Future<Output = Result<Vec<Vec<u8>>, MailboxError>> + Send;
+    ) -> impl Future<Output = Result<agent_chain::order_channel::Replies, MailboxError>> + Send;
 }
 
 impl OrderFetch for agent_chain::order_channel::OrderChannel {
@@ -88,7 +88,7 @@ impl OrderFetch for agent_chain::order_channel::OrderChannel {
         lease_id: u64,
         sequence: u64,
         deadline: Instant,
-    ) -> Result<Vec<Vec<u8>>, MailboxError> {
+    ) -> Result<agent_chain::order_channel::Replies, MailboxError> {
         agent_chain::order_channel::OrderChannel::fetch(
             self,
             lease_id,
@@ -143,7 +143,7 @@ mod fixed_address {
         }
 
         /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none. The whole
-        /// read, connect included, must finish by `deadline` (SO6): a slow reply cannot hold the
+        /// read, connect included, must finish by `deadline`: a slow reply cannot hold the
         /// call past it, however it trickles.
         pub fn fetch(
             &self,
@@ -256,10 +256,13 @@ mod fixed_address {
             lease_id: u64,
             sequence: u64,
             deadline: Instant,
-        ) -> Result<Vec<Vec<u8>>, MailboxError> {
-            Ok(OrderMailbox::fetch(self, lease_id, sequence, deadline)?
-                .into_iter()
-                .collect())
+        ) -> Result<agent_chain::order_channel::Replies, MailboxError> {
+            Ok(agent_chain::order_channel::Replies {
+                bodies: OrderMailbox::fetch(self, lease_id, sequence, deadline)?
+                    .into_iter()
+                    .collect(),
+                silent: false,
+            })
         }
     }
 }
@@ -281,7 +284,7 @@ pub struct Target<'a> {
     pub lowest_held: Option<u64>,
 }
 
-/// What one position of the mailbox holds, as far as the reader can tell (SO3).
+/// What one position of the mailbox holds, as far as the reader can tell.
 #[derive(Debug, PartialEq, Eq)]
 enum Position {
     /// A valid order the caller will accept on its order checks.
@@ -304,11 +307,13 @@ pub struct Scan {
     pub advance_to: Option<u64>,
 }
 
-/// One position and its checks. A read that fails is an error (SO1); anything else is a
+/// One position and its checks. A read that fails is an error; anything else is a
 /// `Position`.
 /// Judges every envelope the mailboxes hold at a position. A valid order wins. A position that
 /// holds only expired signed orders is dead. Anything else that a mailbox holds there is skipped,
 /// so one damaged reply never hides another mailbox's good one. No envelope at all is absent.
+/// A mailbox that did not answer may hold the order, so without a valid or expired signed order
+/// the position is a transport error: the scan stops rather than passing it.
 async fn check_position<F: OrderFetch>(
     mailbox: &F,
     key: &PrivateKey,
@@ -316,19 +321,33 @@ async fn check_position<F: OrderFetch>(
     sequence: u64,
     deadline: Instant,
 ) -> Result<Position, MailboxError> {
-    let envelopes = mailbox.fetch(t.lease_id, sequence, deadline).await?;
-    if envelopes.is_empty() {
-        return Ok(Position::Absent);
+    let replies = mailbox.fetch(t.lease_id, sequence, deadline).await?;
+    if replies.bodies.is_empty() {
+        // A mailbox that did not answer may hold the order, so the position is not absent.
+        return if replies.silent {
+            Err(MailboxError::Transport)
+        } else {
+            Ok(Position::Absent)
+        };
     }
     let mut dead = false;
-    for envelope in &envelopes {
+    for envelope in &replies.bodies {
         match judge(key, t, sequence, envelope) {
             Position::Order(order) => return Ok(Position::Order(order)),
             Position::Dead => dead = true,
             Position::Absent | Position::Skip => {}
         }
     }
-    Ok(if dead { Position::Dead } else { Position::Skip })
+    // A signed, expired order is dead whatever a silent mailbox holds. Without one, a silent
+    // mailbox may hold a valid order here, so the lease's scan stops instead of passing this
+    // position (the ledger does not move).
+    if dead {
+        return Ok(Position::Dead);
+    }
+    if replies.silent {
+        return Err(MailboxError::Transport);
+    }
+    Ok(Position::Skip)
 }
 
 /// Judges one envelope a mailbox held at a position: an order the caller accepts, a signed
@@ -382,7 +401,7 @@ fn judge(key: &PrivateKey, t: &Target<'_>, sequence: u64, envelope_bytes: &[u8])
 /// Scans one lease from its next sequence, spending at most `budget` fetches. Absent and
 /// skipped positions count against [`MAX_LOOKAHEAD`]; dead positions do not, so a run of
 /// expired orders can be passed, but the fetch budget still bounds them. A read that fails
-/// stops the scan with an error (SO1).
+/// stops the scan with an error.
 async fn scan<F: OrderFetch>(
     mailbox: &F,
     key: &PrivateKey,
@@ -465,7 +484,7 @@ pub async fn read_next_order<F: OrderFetch>(
 }
 
 /// One round over several leases, at most [`MAX_FETCHES_PER_ROUND`] fetches in all, and one
-/// deadline for the round (SO6). The round starts at `start` and wraps (SO5): the caller
+/// deadline for the round. The round starts at `start` and wraps: the caller
 /// advances `start` each round, so no lease is always the last one read. Each lease's result
 /// is its own; a lease that does not fit in the budget is not read this round.
 pub async fn read_round<F: OrderFetch>(
@@ -832,8 +851,21 @@ mod tests {
         assert_eq!(got.sequence, 2);
     }
 
-    /// Mailboxes that hold these envelopes at the position, as the channel reports them.
-    struct Held(Vec<Vec<u8>>);
+    /// The envelopes the mailboxes hold at the position, and whether one of them did not answer,
+    /// as the channel reports them.
+    struct Held {
+        bodies: Vec<Vec<u8>>,
+        silent: bool,
+    }
+
+    impl Held {
+        fn answered(bodies: Vec<Vec<u8>>) -> Self {
+            Held {
+                bodies,
+                silent: false,
+            }
+        }
+    }
 
     impl OrderFetch for Held {
         async fn fetch(
@@ -841,8 +873,11 @@ mod tests {
             _lease_id: u64,
             _sequence: u64,
             _deadline: Instant,
-        ) -> Result<Vec<Vec<u8>>, MailboxError> {
-            Ok(self.0.clone())
+        ) -> Result<agent_chain::order_channel::Replies, MailboxError> {
+            Ok(agent_chain::order_channel::Replies {
+                bodies: self.bodies.clone(),
+                silent: self.silent,
+            })
         }
     }
 
@@ -851,10 +886,70 @@ mod tests {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
         let valid = live_order(&tenant, 7, 1);
-        let held = Held(vec![
+        let held = Held::answered(vec![
             b"damaged envelope".to_vec(),
             sealed_order(&public, &valid),
         ]);
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ))
+        .unwrap()
+        .order
+        .unwrap();
+        assert_eq!(got.sequence, 1);
+    }
+
+    #[test]
+    fn a_silent_mailbox_beside_a_damaged_reply_stops_the_scan_instead_of_passing_the_position() {
+        // The silent mailbox may hold the order at sequence 1. Passing that position for the
+        // damaged reply would let a later sequence run ahead of it.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (_public, private) = provider();
+        let held = Held {
+            bodies: vec![b"damaged envelope".to_vec()],
+            silent: true,
+        };
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ));
+        assert!(matches!(got, Err(MailboxError::Transport)), "got {got:?}");
+    }
+
+    #[test]
+    fn a_silent_mailbox_alone_stops_the_scan() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (_public, private) = provider();
+        let held = Held {
+            bodies: Vec::new(),
+            silent: true,
+        };
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ));
+        assert!(matches!(got, Err(MailboxError::Transport)), "got {got:?}");
+    }
+
+    #[test]
+    fn a_valid_order_beside_a_silent_mailbox_is_still_read() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let valid = live_order(&tenant, 7, 1);
+        let held = Held {
+            bodies: vec![sealed_order(&public, &valid)],
+            silent: true,
+        };
         let key = tenant.public_key();
         let got = block(super::read_next_order(
             &held,
