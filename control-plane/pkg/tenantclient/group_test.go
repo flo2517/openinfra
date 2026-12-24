@@ -266,3 +266,55 @@ func TestGroupCommitmentMatchesTheIndependentVectors(t *testing.T) {
 		}
 	}
 }
+
+// A submitted group that the chain refuses writes no record. The client must
+// say so by the pallet's error name, not report a bare timeout.
+func TestSubmitGroupNamesThePalletErrorWhenTheChainRefusesIt(t *testing.T) {
+	ctx := context.Background()
+	chain := newFakeChain()
+	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
+	server := httptest.NewServer(chain.handler())
+	defer server.Close()
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = 0x43
+	}
+	client, err := NewClient(server.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked [32]byte
+	client.extrinsicOutcome = func(_ context.Context, hash [32]byte, since uint64) (string, error) {
+		asked = hash
+		return "included in block 101 and failed: Scheduling.InsufficientDistinctProviders", nil
+	}
+	salt := make([]byte, SaltLen)
+	_, err = SubmitGroup(ctx, client, GroupSubmitOptions{
+		Replicas:     []SpecInputs{groupSpec("e2e00000-0000-4000-8000-0000000000a3")},
+		Salts:        [][]byte{salt},
+		Params:       groupParams("https://mailbox.example:8081"),
+		WaitTimeout:  50 * time.Millisecond,
+		PollInterval: 5 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("a refused group must be an error")
+	}
+	if !strings.Contains(err.Error(), "Scheduling.InsufficientDistinctProviders") {
+		t.Fatalf("the error must name the pallet error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "the extrinsic was included in block 101 and failed") {
+		t.Fatalf("the error must say the extrinsic failed on chain: %v", err)
+	}
+	if asked == ([32]byte{}) {
+		t.Fatal("the outcome lookup must receive the submitted extrinsic's hash")
+	}
+	chain.mu.Lock()
+	submitted := len(chain.submitted)
+	chain.mu.Unlock()
+	if submitted != 1 {
+		t.Fatalf("exactly one extrinsic must be submitted, got %d", submitted)
+	}
+	if strings.Contains(err.Error(), "wait for the group record") {
+		t.Fatalf("a named refusal must not be reported as a wait: %v", err)
+	}
+}

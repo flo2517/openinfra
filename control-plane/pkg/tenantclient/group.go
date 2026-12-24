@@ -14,9 +14,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -218,7 +220,12 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	if err != nil {
 		return result, err
 	}
-	if _, err := c.SignAndSubmit(ctx, call, nonce, version, genesis); err != nil {
+	sinceBlock, err := blockchainbridge.FinalizedNumber(ctx, c.rpc)
+	if err != nil {
+		return result, fmt.Errorf("finalized block before submit: %w", err)
+	}
+	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
 		return result, fmt.Errorf("submit schedule_replica_group: %w", err)
 	}
 
@@ -231,6 +238,12 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		poll = time.Second
 	}
 	leases, err := c.waitForScheduledGroup(ctx, result.Commitment, hashes, timeout, poll)
+	if errors.Is(err, ErrTimedOut) {
+		// No record: the call was refused or never included. Say which, by the
+		// pallet's error name when the block shows one.
+		return result, fmt.Errorf("the group record did not appear: %s (the request was submitted; re-running with the SAME salts is the same request)",
+			c.explainSubmission(ctx, submitted, sinceBlock))
+	}
 	if err != nil {
 		return result, fmt.Errorf("wait for the group record: %w (the request was submitted; re-running with the SAME salts is the same request)", err)
 	}
@@ -249,6 +262,31 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		result.Replicas[i] = replica
 	}
 	return result, nil
+}
+
+// explainSubmission reports how the submitted extrinsic fared on chain, from its
+// first finalized block after sinceBlock: its pallet error by name when it
+// failed, or why no outcome is known yet.
+func (c *Client) explainSubmission(ctx context.Context, submitted string, sinceBlock uint64) string {
+	raw, err := hex.DecodeString(strings.TrimPrefix(submitted, "0x"))
+	if err != nil || len(raw) != 32 {
+		return "the node returned an unreadable extrinsic hash " + submitted
+	}
+	var hash [32]byte
+	copy(hash[:], raw)
+	octx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	outcome := c.extrinsicOutcome
+	if outcome == nil {
+		outcome = func(ctx context.Context, hash [32]byte, since uint64) (string, error) {
+			return blockchainbridge.ExtrinsicOutcome(ctx, c.rpc, hash, since)
+		}
+	}
+	text, err := outcome(octx, hash, sinceBlock)
+	if err != nil {
+		return "no finalized outcome for the extrinsic (" + err.Error() + ")"
+	}
+	return "the extrinsic was " + text
 }
 
 // waitForScheduledGroup polls the group record at the finalized head until it
