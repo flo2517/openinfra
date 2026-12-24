@@ -143,7 +143,8 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		manifest.Layers = manifest.Layers[1:]
+		// The config blob stays in the list: the Agent reads it with the layers, from the
+		// same part, so publish-part must name it too (the spec carries only the manifest digest).
 		// PL1: the digest of the exact bytes written, which is the digest the Agent checks.
 		// The bytes are stored on the same nodes before the list is written, so a failed upload
 		// leaves no list and no part can be published from it (ADR-077, section 1).
