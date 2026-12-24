@@ -946,3 +946,30 @@ mod restart_tests {
         assert_eq!(interrupted_action(true), InterruptedAction::KeepAndRefuse);
     }
 }
+
+#[cfg(test)]
+mod reserved_names_tests {
+    /// DP45: the database's own names and the names the Agent reserves must be the same three.
+    #[test]
+    fn the_database_names_are_the_reserved_ones() {
+        let mut ours = [
+            super::SERVER_CERT_NAME,
+            super::SERVER_KEY_NAME,
+            super::SCRAM_VERIFIER_NAME,
+        ];
+        let mut reserved = agent_core::DATABASE_ONLY_SECRET_NAMES;
+        ours.sort_unstable();
+        reserved.sort_unstable();
+        assert_eq!(ours, reserved);
+    }
+
+    /// DP44: the executor erases the CA folder by the same name the database uses for it.
+    #[test]
+    fn the_ca_folder_name_is_the_one_the_executor_erases() {
+        let uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(
+            crate::ca::database_ca_secret_key(uuid),
+            agent_core::local_state::database_ca_folder(&uuid.to_string())
+        );
+    }
+}

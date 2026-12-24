@@ -322,11 +322,7 @@ mod tests {
 
 /// The store key of a database's CA. Its own key: the database's own mount never holds the CA key.
 pub fn database_ca_secret_key(workload: Uuid) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("openinfra-database-ca:{workload}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    format!("pgdb-{}", Uuid::from_bytes(bytes))
+    agent_core::local_state::database_ca_folder(&workload.to_string())
 }
 
 /// The backup job's secrets: its client certificate and key, and the tenant's server certificate as

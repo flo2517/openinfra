@@ -2614,6 +2614,16 @@ impl DockerExecutor {
         if let Err(error) = self.secret_store.erase(workload_id) {
             error!(%workload_id, %error, "failed to erase the workload's secrets");
         }
+        // DP44: a managed database's CA key lives in its own folder, named from the database's id.
+        if agent_core::local_state::is_database_record_id(workload_id) {
+            let uuid = workload_id
+                .strip_prefix(agent_core::local_state::DATABASE_RECORD_PREFIX)
+                .unwrap_or(workload_id);
+            let ca = agent_core::local_state::database_ca_folder(uuid);
+            if let Err(error) = self.secret_store.erase(&ca) {
+                error!(%workload_id, %error, "failed to erase the database's CA key");
+            }
+        }
     }
 
     async fn stop_and_remove(&self, container_id: &str) -> Result<(), ExecutorError> {

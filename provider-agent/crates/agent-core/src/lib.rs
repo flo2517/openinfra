@@ -142,6 +142,11 @@ pub struct SecretSyncSettings {
 }
 
 /// The shortest pass interval. A tighter loop would hammer every mailbox.
+/// DP45: the names a managed database's server key and verifier use. They are mounted only into the
+/// database's own mount, never into the ordinary container of the same workload, and a workload with
+/// no database may not name them (agent-pgdb's constants must match: its tests check that).
+pub const DATABASE_ONLY_SECRET_NAMES: [&str; 3] = ["server.crt", "server.key", "scram_verifier"];
+
 pub const MIN_SECRET_SYNC_INTERVAL_SECS: u64 = 10;
 
 fn default_secret_sync_interval_secs() -> u64 {
