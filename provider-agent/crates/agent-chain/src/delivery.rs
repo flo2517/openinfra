@@ -638,6 +638,45 @@ impl SpecDelivery {
     /// The four ingress slots of a lease, each the frame of the newest revision any candidate
     /// mailbox holds (ADR-069 Amendment 5, section 3a). None when the lease is not live here.
     /// The same signed request and bounded read as every other part (fetch_envelope).
+    /// Fetches several leases side by side (AW8): at most `INGRESS_LEASE_CONCURRENCY` at a time, each
+    /// under `INGRESS_LEASE_LIMIT`. Each lease's result is sent as soon as it is ready, so a lease
+    /// that is done (a withdrawal, say) is never held behind a slow one. A lease that cannot finish
+    /// is an error for that lease only.
+    pub fn fetch_ingress_slots_each(
+        self: &Arc<Self>,
+        leases: &[u64],
+        this_provider: [u8; 32],
+        out: tokio::sync::mpsc::UnboundedSender<(
+            u64,
+            Result<Option<IngressSlotFetch>, ChainError>,
+        )>,
+    ) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(INGRESS_LEASE_CONCURRENCY));
+        for &lease in leases {
+            let this = Arc::clone(self);
+            let gate = Arc::clone(&gate);
+            let out = out.clone();
+            tokio::spawn(async move {
+                let _permit = gate
+                    .acquire_owned()
+                    .await
+                    .expect("the gate is never closed");
+                let outcome = match tokio::time::timeout(
+                    INGRESS_LEASE_LIMIT,
+                    this.fetch_ingress_slots(lease, this_provider),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(ChainError::Rpc(format!(
+                        "ingress slots for lease {lease} did not finish in time"
+                    ))),
+                };
+                let _ = out.send((lease, outcome));
+            });
+        }
+    }
+
     pub async fn fetch_ingress_slots(
         &self,
         lease_id: u64,
@@ -676,7 +715,20 @@ impl SpecDelivery {
                         continue;
                     }
                 };
-                match self.fetch_envelope(base, &path, request).await? {
+                // AW8: a mailbox that never answers costs this slot one bounded wait, not the lease.
+                let fetched = match tokio::time::timeout(
+                    INGRESS_MAILBOX_LIMIT,
+                    self.fetch_envelope(base, &path, request),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        warn!(lease_id, slot, locator = %base, "ingress slot mailbox did not answer in time; skipped");
+                        continue;
+                    }
+                };
+                match fetched {
                     Fetch::Envelope(frame) => {
                         // RW6: a frame counts only once its signature checks out for this lease
                         // and slot; then the newest of the checked frames is kept.
@@ -1538,6 +1590,11 @@ fn trim_nul_terminator(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
+/// AW8 limits: one mailbox, one lease, and how many leases are fetched at once.
+pub const INGRESS_MAILBOX_LIMIT: Duration = Duration::from_secs(5);
+pub const INGRESS_LEASE_LIMIT: Duration = Duration::from_secs(30);
+pub const INGRESS_LEASE_CONCURRENCY: usize = 4;
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2223,5 +2280,105 @@ mod tests {
         let specs = handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1, "exactly one verified delivery");
         assert_eq!(specs[0].spec_bytes, spec, "the exact committed bytes");
+    }
+
+    #[tokio::test]
+    async fn aw8_a_mailbox_that_never_answers_costs_its_lease_one_bounded_wait() {
+        let lease_id = 7u64;
+        let (chain, private, _envelope) = scheduled_lease(lease_id, &[0xa5; 64]);
+        // Accepted by the OS backlog, never answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let delivery = Arc::new(
+            SpecDelivery::new(
+                chain as Arc<dyn ChainVerifier>,
+                private,
+                vec![url],
+                handler as Arc<dyn VerifiedSpecHandler>,
+            )
+            .expect("delivery builds"),
+        );
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        delivery.fetch_ingress_slots_each(&[lease_id], [0x11; 32], tx);
+        let (lease, outcome) = rx.recv().await.expect("the lease answers");
+        assert_eq!(lease, lease_id);
+        // Four slots, each waiting at most one mailbox limit, under the lease limit.
+        assert!(
+            started.elapsed() <= INGRESS_LEASE_LIMIT,
+            "{:?}",
+            started.elapsed()
+        );
+        let fetch = outcome
+            .expect("the lease answers with what it has")
+            .expect("still this provider's lease");
+        assert!(fetch.frames.iter().all(|f| f.is_none()));
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn aw8_a_slow_lease_does_not_hold_another_lease_back() {
+        let (chain, private, _envelope) = scheduled_lease(7, &[0xa5; 64]);
+        // Lease 8 is ended: its answer needs no mailbox at all.
+        chain.with_lease(
+            8,
+            &Lease {
+                provider: [0x11; 32],
+                consumer: [0x22; 32],
+                resource_hash: [0; 32],
+                start: 90,
+                end: 5000,
+                state: LeaseState::Completed,
+            },
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let delivery = Arc::new(
+            SpecDelivery::new(
+                chain as Arc<dyn ChainVerifier>,
+                private,
+                vec![url],
+                handler as Arc<dyn VerifiedSpecHandler>,
+            )
+            .expect("delivery builds"),
+        );
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        delivery.fetch_ingress_slots_each(&[7, 8], [0x11; 32], tx);
+        // Lease 8 is answered at once, while lease 7 still waits on its silent mailbox.
+        let (first, outcome) = rx.recv().await.expect("an answer");
+        assert_eq!(
+            first, 8,
+            "the ended lease is not held behind the silent one"
+        );
+        assert!(
+            matches!(outcome, Ok(None)),
+            "{:?}",
+            outcome.as_ref().map(|o| o.is_some())
+        );
+        assert!(
+            started.elapsed() < INGRESS_MAILBOX_LIMIT,
+            "{:?}",
+            started.elapsed()
+        );
+        let (second, _) = rx.recv().await.expect("lease 7 answers too");
+        assert_eq!(second, 7);
+        drop(listener);
     }
 }

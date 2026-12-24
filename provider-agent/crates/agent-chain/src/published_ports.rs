@@ -59,6 +59,9 @@ struct Saved {
     /// Freed ports and the time each was freed (AW6).
     #[serde(default)]
     freed: Vec<(u16, u64)>,
+    /// The gateways the relay was sent a line for, per lease (AW3).
+    #[serde(default)]
+    lines: BTreeMap<u64, std::collections::BTreeSet<[u8; 32]>>,
 }
 
 /// The lease-to-port choices, kept on disk next to the slot floors.
@@ -69,6 +72,7 @@ pub struct PublishedPorts {
     leases: BTreeMap<u64, u16>,
     containers: BTreeMap<u64, u16>,
     freed: Vec<(u16, u64)>,
+    lines: BTreeMap<u64, std::collections::BTreeSet<[u8; 32]>>,
 }
 
 impl PublishedPorts {
@@ -88,6 +92,7 @@ impl PublishedPorts {
                 leases: BTreeMap::new(),
                 containers: BTreeMap::new(),
                 freed: Vec::new(),
+                lines: BTreeMap::new(),
             },
             Err(e) => return Err(PortError::Io(e.to_string())),
         };
@@ -97,6 +102,7 @@ impl PublishedPorts {
             leases: saved.leases,
             containers: saved.containers,
             freed: saved.freed,
+            lines: saved.lines,
         })
     }
 
@@ -164,6 +170,7 @@ impl PublishedPorts {
             return Ok(());
         };
         let container = self.containers.remove(&lease);
+        let lines = self.lines.remove(&lease);
         self.freed.push((port, now));
         if let Err(e) = self.save() {
             self.freed.pop();
@@ -171,9 +178,72 @@ impl PublishedPorts {
             if let Some(c) = container {
                 self.containers.insert(lease, c);
             }
+            if let Some(l) = lines {
+                self.lines.insert(lease, l);
+            }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The gateways the relay holds a line for this lease (AW3).
+    pub fn held_gateways(&self, lease: u64) -> Vec<[u8; 32]> {
+        self.lines
+            .get(&lease)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Records that the relay now holds a line for (lease, gateway). Called after a successful send.
+    pub fn add_line(&mut self, lease: u64, gateway: [u8; 32]) -> Result<(), PortError> {
+        if self.lines.entry(lease).or_default().insert(gateway) {
+            if let Err(e) = self.save() {
+                if let Some(set) = self.lines.get_mut(&lease) {
+                    set.remove(&gateway);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records that the relay no longer holds a line for (lease, gateway). Called after a successful send.
+    /// When the last line of a lease goes, its saved container port goes with it (AW11): C lives as
+    /// long as one accepted declaration stands.
+    pub fn drop_line(&mut self, lease: u64, gateway: [u8; 32]) -> Result<(), PortError> {
+        let removed = match self.lines.get_mut(&lease) {
+            Some(set) => set.remove(&gateway),
+            None => false,
+        };
+        let emptied = self.lines.get(&lease).is_some_and(|s| s.is_empty());
+        if emptied {
+            self.lines.remove(&lease);
+        }
+        let forgotten = if emptied {
+            self.containers.remove(&lease)
+        } else {
+            None
+        };
+        if removed || emptied {
+            if let Err(e) = self.save() {
+                self.lines.entry(lease).or_default().insert(gateway);
+                if let Some(c) = forgotten {
+                    self.containers.insert(lease, c);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The container ports saved for leases that still hold a line (AW10): read back at start, so
+    /// the first records after a restart are already version 2.
+    pub fn saved_containers(&self) -> Vec<(u64, u16)> {
+        self.containers
+            .iter()
+            .filter(|(lease, _)| self.lines.get(lease).is_some_and(|set| !set.is_empty()))
+            .map(|(lease, port)| (*lease, *port))
+            .collect()
     }
 
     fn save(&self) -> Result<(), PortError> {
@@ -182,6 +252,7 @@ impl PublishedPorts {
             leases: self.leases.clone(),
             containers: self.containers.clone(),
             freed: self.freed.clone(),
+            lines: self.lines.clone(),
         };
         let bytes = serde_json::to_vec(&saved).map_err(|e| PortError::Io(e.to_string()))?;
         let tmp = self.path.with_extension("json.tmp");
@@ -354,6 +425,68 @@ mod tests {
             "a withdrawal frees its port with the range full (AW9)"
         );
         assert_eq!(p.get(8), Some(20001), "the other lease keeps its port");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn aw3_the_gateways_held_per_lease_survive_a_restart() {
+        let d = dir("lines");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20999").unwrap();
+        {
+            let mut p = PublishedPorts::open(&path, r).unwrap();
+            p.add_line(7, [1; 32]).unwrap();
+            p.add_line(7, [2; 32]).unwrap();
+        }
+        let mut again = PublishedPorts::open(&path, r).unwrap();
+        assert_eq!(again.held_gateways(7), vec![[1; 32], [2; 32]]);
+        again.drop_line(7, [1; 32]).unwrap();
+        again.drop_line(7, [2; 32]).unwrap();
+        assert!(again.held_gateways(7).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn aw11_the_container_port_goes_with_the_last_line_and_not_before() {
+        let d = dir("aw11");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20999").unwrap();
+        {
+            let mut p = PublishedPorts::open(&path, r).unwrap();
+            p.add_line(7, [1; 32]).unwrap();
+            p.add_line(7, [2; 32]).unwrap();
+            p.set_container_port(7, 80).unwrap();
+            p.drop_line(7, [1; 32]).unwrap();
+            assert_eq!(p.container_port(7), Some(80), "another line still stands");
+            p.drop_line(7, [2; 32]).unwrap();
+            assert_eq!(
+                p.container_port(7),
+                None,
+                "the last line is gone, so C is forgotten"
+            );
+        }
+        let again = PublishedPorts::open(&path, r).unwrap();
+        assert_eq!(
+            again.container_port(7),
+            None,
+            "and stays forgotten after a restart"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn aw10_saved_container_ports_are_read_back_only_for_leases_with_a_line() {
+        let d = dir("aw10");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20999").unwrap();
+        {
+            let mut p = PublishedPorts::open(&path, r).unwrap();
+            p.add_line(7, [1; 32]).unwrap();
+            p.set_container_port(7, 8080).unwrap();
+            p.set_container_port(8, 9090).unwrap();
+        }
+        let again = PublishedPorts::open(&path, r).unwrap();
+        assert_eq!(again.saved_containers(), vec![(7, 8080)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
