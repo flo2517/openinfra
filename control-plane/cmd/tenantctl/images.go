@@ -145,6 +145,13 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		}
 		manifest.Layers = manifest.Layers[1:]
 		// PL1: the digest of the exact bytes written, which is the digest the Agent checks.
+		// The bytes are stored on the same nodes before the list is written, so a failed upload
+		// leaves no list and no part can be published from it (ADR-077, section 1).
+		entry, err := imagelayers.PushManifest(ctx, objectStoreAdapter{store: store}, manifestPath, digest, nodes)
+		if err != nil {
+			return err
+		}
+		manifest.CanonicalManifest = &entry
 		if _, err := fmt.Fprintf(stdout, "canonical manifest %s digest %s\n", manifestPath, digest); err != nil {
 			return err
 		}
