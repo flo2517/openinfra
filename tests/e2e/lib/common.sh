@@ -1007,15 +1007,19 @@ export_dev_chain_spec() {
 # limit that a shared runner reaches: Docker Hub in run 51621686390, public.ecr.aws in run 51644727038
 # (suite 60: six refused pulls, so no container and no confirmation). So the image is brought to the
 # host here, from the first of three registries that gives it. The digest is the same in all three.
+# Docker finds an image by its name too, so the name must be one that the Agent's own engine holds:
+# suite 99's Agents have an engine each, with no way to a registry once they run.
 probe_from_public_registry() {
   local config="$1" digest="sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
   local repository image="" output
+  local engine=(docker)
+  [[ -z "${E2E_AGENT_DOCKER_HOST:-}" ]] || engine=(docker -H "$E2E_AGENT_DOCKER_HOST")
   for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
-    if docker image inspect "$repository@$digest" >/dev/null 2>&1; then image="$repository@$digest"; break; fi
+    if "${engine[@]}" image inspect "$repository@$digest" >/dev/null 2>&1; then image="$repository@$digest"; break; fi
   done
   if [[ -z "$image" ]]; then
     for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
-      if output="$(docker pull -q "$repository@$digest" 2>&1)"; then image="$repository@$digest"; break; fi
+      if output="$("${engine[@]}" pull -q "$repository@$digest" 2>&1)"; then image="$repository@$digest"; break; fi
       echo "isolation probe image: $repository refused the pull: $(tail -n 1 <<<"$output")" >&2
     done
   fi

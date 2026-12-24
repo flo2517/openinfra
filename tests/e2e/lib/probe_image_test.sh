@@ -9,8 +9,12 @@ trap 'rm -rf "$work"' EXIT
 # Only the function under test is loaded: common.sh itself needs a stack.
 eval "$(sed -n '/^probe_from_public_registry()/,/^}/p' "$here/common.sh")"
 
+unset E2E_AGENT_DOCKER_HOST
 on_host="" refusing=""
 docker() {
+  local engine=""
+  if [[ "$1" == -H ]]; then engine="$2"; shift 2; fi
+  [[ "$engine" == "${E2E_AGENT_DOCKER_HOST:-}" ]] || { echo "asked another engine than the Agent's" >&2; return 9; }
   case "$1" in
     image) [[ -n "$on_host" && "$3" == "$on_host"/* ]] ;;
     pull)
@@ -47,5 +51,9 @@ refusing="public.ecr.aws mirror.gcr.io docker.io"
 check "no registry gives it" 1 "" 3
 on_host="mirror.gcr.io"
 check "an image already on the host is not pulled" 0 mirror.gcr.io 0
+# Suite 99: the Agent's engine holds the image under one name and reaches no registry.
+on_host="docker.io"
+E2E_AGENT_DOCKER_HOST="unix:///machine/docker.sock"
+check "an Agent with its own engine uses the name that engine holds" 0 docker.io 0
 
 exit "$((failures > 0))"
