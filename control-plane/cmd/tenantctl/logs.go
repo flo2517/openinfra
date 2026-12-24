@@ -269,6 +269,8 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 	var chain observationbatch.Chain
 	var breakErr error
 	var found logReport
+	var timeline []timedRecord
+	var unknownGaps []observationbatch.Gap
 	for _, sealed := range batches {
 		// Advance a copy, and keep it only when the batch also covers its range exactly.
 		trial := chain
@@ -284,13 +286,23 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 		chain = trial
 		found.Spans = append(found.Spans, linkSpan{First: opened.Header.FirstSequence, Last: opened.Header.LastSequence, Link: observationbatch.Link(sealed)})
 		for _, record := range opened.Records {
+			timeline = append(timeline, timedRecord{Sequence: record.Sequence, AtMs: record.ReceivedAtMs})
 			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, payloadText(record.Payload, raw))
 		}
 		for _, gap := range opened.Gaps {
 			found.Gaps = append(found.Gaps, gap)
+			if gap.Unknown() {
+				// Shown once every batch is read, so the times on both sides are known (SG52).
+				unknownGaps = append(unknownGaps, gap)
+				continue
+			}
 			fmt.Fprintf(report, "declared gap: sequences %d through %d were not recorded (%d records, %d bytes dropped)\n",
 				gap.FirstSequence, gap.LastSequence, gap.DroppedRecords, gap.DroppedBytes)
 		}
+	}
+	for _, gap := range unknownGaps {
+		fmt.Fprintf(report, "declared gap: sequences %d through %d: %s\n",
+			gap.FirstSequence, gap.LastSequence, unknownGapWording(timeline, gap))
 	}
 	from, fromStart, started := chain.Coverage()
 	last, receivedAtMs, hasRecords := chain.Verified()
@@ -1166,4 +1178,38 @@ func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string
 		}
 	}
 	return nil
+}
+
+// timedRecord is a verified record's sequence and the time it was received, in Unix milliseconds.
+type timedRecord struct {
+	Sequence uint64
+	AtMs     uint64
+}
+
+// unknownGapWording says what is known about a gap of unknown size (SG52): it is shown by the times
+// of the verified records on either side of it, never by a number of lines.
+func unknownGapWording(timeline []timedRecord, gap observationbatch.Gap) string {
+	var before, after *timedRecord
+	for i := range timeline {
+		record := &timeline[i]
+		if record.Sequence < gap.FirstSequence {
+			before = record
+		}
+		if record.Sequence > gap.LastSequence && after == nil {
+			after = record
+		}
+	}
+	at := func(ms uint64) string {
+		return time.UnixMilli(int64(ms)).UTC().Format(time.RFC3339)
+	}
+	switch {
+	case before != nil && after != nil:
+		return fmt.Sprintf("an unknown number of lines may be missing between %s and %s", at(before.AtMs), at(after.AtMs))
+	case before != nil:
+		return fmt.Sprintf("an unknown number of lines may be missing after %s", at(before.AtMs))
+	case after != nil:
+		return fmt.Sprintf("an unknown number of lines may be missing before %s", at(after.AtMs))
+	default:
+		return "an unknown number of lines may be missing, with no verified record on either side"
+	}
 }

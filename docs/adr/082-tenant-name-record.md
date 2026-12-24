@@ -72,7 +72,7 @@ Nothing here opens a listener. The public listener needs its own security read a
 1. Own-domain names use a new declaration version. It carries the full name and the salt in place of the
    label and the suffix. ADR-069 §3 check 2 is replaced by the record check below, and the label and suffix
    rules of ADR-069 §5 do not apply to these names.
-   A full name is lower case, in ASCII form (A-labels), without a final dot, at most 253 bytes, with labels of
+   A full name is lower case, in ASCII form (A-labels), without a final dot, at most 242 bytes (so that the record name fits in 253), with labels of
    at most 63 bytes. A name not in this form is refused, never corrected. The bare domain (`example.com`) is
    allowed.
 2. The gateway routes on the name only. It never holds the customer's private key and never reads content.

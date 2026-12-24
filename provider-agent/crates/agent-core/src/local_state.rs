@@ -84,6 +84,8 @@ const COMMITMENT_TREE: &str = "lease-commitments-v1";
 /// Key = workload id; value = the chain the record named before.
 const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
+/// DP76: a database whose container was ever created. Kept apart from the retention entries.
+const CREATED_TREE: &str = "database-container-created-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
@@ -189,6 +191,9 @@ pub struct VolumeRetention {
     #[serde(default)]
     pub volume_bytes: i64,
 }
+
+/// Every retention entry by workload id, an undecodable one as its own error (DP80c).
+pub type RetentionEntries = Vec<(String, Result<VolumeRetention, LocalStateError>)>;
 
 /// ADR-033 §3: which execution model owns a `WorkloadRecord`. Docker
 /// (`max_workloads`) and VM (`max_vm_workloads`) capacity are counted
@@ -730,6 +735,7 @@ pub struct LocalState {
     lease_missing: sled::Tree,
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
+    created: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
@@ -773,6 +779,7 @@ impl LocalState {
         let commitments = database.open_tree(COMMITMENT_TREE)?;
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
+        let created = database.open_tree(CREATED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         Ok(Self {
@@ -802,6 +809,7 @@ impl LocalState {
             lease_missing,
             chain: RwLock::new(ChainScope::Off),
             retention,
+            created,
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
@@ -2019,6 +2027,19 @@ impl LocalState {
     /// later deploy cannot swap in another tenant's TSI key.
     /// Records a pending database placement's volume (ADR-075 Amendment 1), before anything is
     /// created. A later lease-end stop sets its deadline with `retain_volume_until`.
+    /// DP76: records that a container was created for this database. A database whose container is later
+    /// gone still ran, so its volume keeps the retention period.
+    pub fn note_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.created.insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.created.flush()?;
+        Ok(())
+    }
+
+    /// DP76: whether a container was ever created for this database on this Agent.
+    pub fn container_was_created(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.created.get(workload_id.as_bytes())?.is_some())
+    }
+
     pub fn begin_volume_retention(
         &self,
         workload_id: &str,
@@ -2157,6 +2178,21 @@ impl LocalState {
     }
 
     /// The retained-volume entries, with their workload ids.
+    /// DP80c: every retention entry, an undecodable one as its own error, so that one bad entry does not stop
+    /// the rest from being read.
+    pub fn volume_retention_entries(&self) -> Result<RetentionEntries, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.retention.iter() {
+            let (key, value) = item?;
+            let workload_id = String::from_utf8_lossy(&key).into_owned();
+            out.push((
+                workload_id,
+                serde_json::from_slice(&value).map_err(LocalStateError::from),
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn volume_retentions(&self) -> Result<Vec<(String, VolumeRetention)>, LocalStateError> {
         let mut out = Vec::new();
         for item in self.retention.iter() {

@@ -23,6 +23,11 @@
 # the suite then skips the submit path. Nothing else changes.
 #
 # Needs a chain node at SUBSTRATE_RPC_URL (default http://127.0.0.1:9944).
+#
+# The suite stops the Compose providers (candidate-set fixture) and restarts them in its
+# cleanup. If the run is killed before cleanup, they stay stopped: start them again with
+#   docker compose --env-file .env -f deployments/docker-compose.yml start provider-agent
+# (and provider-agent-2 / provider-agent-3 if they were running before the suite).
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -50,6 +55,7 @@ ensure_chainverify_tool
 log "building tenantctl and queuenode"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
 queuenode="$E2E_BIN_DIR/queuenode"
 
@@ -109,6 +115,22 @@ else
     >"$work/mailbox.log" 2>&1 &
   mailbox_pid=$!
   register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+  # Readiness, as suite 70 does: the mailbox answers 404 for an unknown lease. Without this
+  # wait the first submit can race the listener and get "connection refused".
+  mailbox_ready=0
+  for _ in $(seq 1 15); do
+    if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+      mailbox_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$mailbox_ready" != 1 ]]; then
+    echo "mailbox state: $(kill -0 "$mailbox_pid" 2>/dev/null && echo alive || echo exited); its log:" >&2
+    tail -n 20 "$work/mailbox.log" >&2 || true
+    ss -ltnp 2>/dev/null | grep ":${mailbox_port}" >&2 || true
+    fail "the mailbox did not answer on 127.0.0.1:${mailbox_port}"
+  fi
 
   agent_dir="$(mktemp -d)"
   agent_port=50194
@@ -116,13 +138,97 @@ else
     || fail "pull agent failed to join/start"
   agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
     || fail "could not derive the pull agent's chain account"
+  # The chain names a provider by its account, and the lease names that account. The
+  # join returns the Control Plane's provider id, which is a different identifier:
+  # comparing the lease with it failed a lease that went to this suite's own Agent.
+  provider_id="$agent_chain_account"
   wait_until 180 5 "the pull agent's on-chain resource offer" \
     "$E2E_BIN_DIR/chainverify" offer --rpc "$chain" --account "$agent_chain_account" \
     || fail "the pull agent's on-chain resource offer never landed within 180s"
 
 fi
 
-# --- the queue: three providers, one of them the pull Agent ------------------
+# --- the candidate set: the suite's own pull Agent must be the only schedulable provider
+# The Compose Agents are stopped and their heartbeat TTL must expire (suite 70's fixture).
+# Otherwise the chain may give the lease to a Compose Agent, whose address policy refuses
+# this suite's loopback mailbox, so the lease stays Created.
+declare -a stopped_services=()
+# Cleanup for any Agent this suite pauses or stops, however the suite ends: start it, then resume it.
+# Registered before the first pause, and it reads the list at run time, so a failure between pause and stop
+# still restores that Agent.
+restore_compose_agents() {
+  local svc
+  "${compose[@]}" start "$@" >/dev/null 2>&1 || true
+  for svc in "$@"; do
+    "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent resume >/dev/null 2>&1 || true
+  done
+}
+restore_stopped_compose_agents() {
+  if (( ${#stopped_services[@]} > 0 )); then
+    restore_compose_agents "${stopped_services[@]}"
+  fi
+}
+register_cleanup restore_stopped_compose_agents
+for svc in provider-agent provider-agent-2 provider-agent-3; do
+  "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  # Withdraw the Agent's offer from the finalized chain first (pause returns once the offer is
+  # gone, about 12 s here). The pause outlives a restart, so the cleanup resumes it.
+  "${compose[@]}" exec -T "$svc" /usr/local/bin/openinfra-agent pause >/dev/null 2>&1 \
+    || fail "could not pause $svc: its offer may still be on chain"
+  stopped_services+=("$svc")
+  "${compose[@]}" stop "$svc" >/dev/null \
+    || fail "could not stop $svc -- the suite's candidate-set fixture needs it down"
+  svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
+  if [[ "$svc_provider_id" =~ ^[0-9a-f]{64}$ ]]; then
+    wait_until 120 5 "provider $svc's heartbeat TTL expires (drops it from the schedulable directory)" \
+      heartbeat_ttl_expired "$svc_provider_id" \
+      || fail "provider $svc's heartbeat never expired after stop -- is it really stopped?"
+  fi
+done
+if [[ ${#stopped_services[@]} -gt 0 ]]; then
+  log "stopped for this suite: ${stopped_services[*]} (cleanup restarts and resumes them)"
+fi
+
+if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
+  # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
+  workload_id="$(uuidgen)"
+  # tenantctl takes an image pinned by digest only (suite 70 does the same)
+  # registry.k8s.io/pause, not busybox: the submit gives the workload no command, so busybox's
+  # default `sh` reads EOF and exits at once, and the Agent then refuses the deploy with "did not
+  # reach the required state" (suite 70 has the same note). pause sits idle.
+  docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+  pause_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "$pause_ref" \
+    --workload-id "$workload_id" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --duration-blocks 20000 --wait-secs 120 >"$work/submit.out" 2>&1 \
+    || fail "tenantctl submit failed: $(cat "$work/submit.out")"
+  lease="$(sed -n 's/^lease: *//p' "$work/submit.out" | head -1)"
+  [[ "$lease" =~ ^[0-9]+$ ]] || fail "tenantctl did not report a lease id"
+  log "lease $lease on the pull Agent"
+
+fi
+
+# --- the lease must be Active at the finalized head (its provider may differ from the pull Agent) ----
+# A lease can be scheduled to another provider still registered on a shared chain, or
+# still be pending. Wait for Active; fail at once if the provider is not this run's Agent.
+lease_wait_deadline=$(( $(date +%s) + 240 ))
+while :; do
+  status_out="$("$tenantctl" status --chain "$chain" --lease-id "$lease" 2>&1 || true)"
+  lease_state="$(sed -n 's/^state: *//p' <<<"$status_out" | head -1)"
+  lease_provider="$(sed -n 's/^provider: *//p' <<<"$status_out" | head -1)"
+  if [[ -n "$lease_provider" && "$lease_provider" != "$provider_id" ]]; then
+    fail "lease $lease went to provider $lease_provider, not this suite's own pull Agent $provider_id: the candidate-set fixture did not keep the other providers out (is a Compose provider still in the schedulable directory?)"
+  fi
+  [[ "$lease_state" == "Active" ]] && break
+  if (( $(date +%s) > lease_wait_deadline )); then
+    fail "lease $lease is not Active at the finalized head after 240s (last: state=${lease_state:-?}, provider=${lease_provider:-?})"
+  fi
+  sleep 3
+done
+log "lease $lease is Active at the finalized head on provider $provider_id"
+
+# --- the queue: three providers, replica 1 is the lease's provider ------------------
 replicas="$work/replicas.txt"
 {
   echo "$provider_id"
@@ -168,20 +274,6 @@ for i in 1 2 3; do
     || fail "queue node $i did not admit the queue: $(tail -3 "$work/n$i.log")"
 done
 log "the queue is registered and admitted by all three nodes"
-
-if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
-  # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
-  workload_id="$(uuidgen)"
-  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
-    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "docker.io/library/busybox:1.36" \
-    --workload-id "$workload_id" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
-    --duration-blocks 20000 --wait-secs 120 >"$work/submit.out" 2>&1 \
-    || fail "tenantctl submit failed: $(cat "$work/submit.out")"
-  lease="$(sed -n 's/^lease: *//p' "$work/submit.out" | head -1)"
-  [[ "$lease" =~ ^[0-9]+$ ]] || fail "tenantctl did not report a lease id"
-  log "lease $lease on the pull Agent"
-
-fi
 
 # --- the messages --------------------------------------------------------------
 common=(--wallet "$tenant_seed" --agent "$queue_agent" --genesis-hex "$genesis"

@@ -29,8 +29,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::observation_positions::{
+    advance, load as load_positions_file, save_before_seal, Positions,
+};
 use agent_core::composite::CompositeKeyPair;
-use agent_core::observation::{GapRecord, Record, Stream};
+use agent_core::observation::{GapRecord, LineStamp, Record, Stream};
 use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
@@ -428,6 +431,9 @@ pub struct BatchWriter<S: BatchStore> {
     genesis: [u8; 32],
     signer: std::sync::Arc<CompositeKeyPair>,
     state: ChainState,
+    /// Where each container's lines were last sealed (SG52). A container with no entry is unknown,
+    /// and the restart declares a gap for it. Kept in step with the recorded state.
+    positions: Positions,
     /// The segment this run writes in (OW1b), opened by the first batch of the run. Its
     /// predecessor is named by that first batch only: cleared once a batch of the segment is
     /// sealed into the pending file.
@@ -460,6 +466,13 @@ impl Drop for StreamLock {
 }
 
 impl<S: BatchStore> BatchWriter<S> {
+    /// The sequence number the next record of this stream must carry: one past the last recorded.
+    /// A session numbers its lines from here, so a container that starts later continues the
+    /// stream instead of restarting it (SG52).
+    pub fn next_sequence(&self) -> u64 {
+        self.state.next_sequence()
+    }
+
     /// Gives the store back and releases the folder lock, so the folder can be opened again.
     pub fn into_store(self) -> S {
         let BatchWriter { store, lock, .. } = self;
@@ -504,6 +517,7 @@ impl<S: BatchStore> BatchWriter<S> {
             genesis,
             signer,
             state,
+            positions: Positions::new(),
             run_segment: None,
             last_head_height: None,
             start_head_written: false,
@@ -515,11 +529,28 @@ impl<S: BatchStore> BatchWriter<S> {
         if enabled {
             writer.recover()?;
         }
+        writer.reload_positions();
         Ok(writer)
     }
 
     fn pending_path(&self) -> PathBuf {
         self.dir.join(PENDING_FILE)
+    }
+
+    /// The last sequence recorded, if any batch was recorded.
+    pub fn recorded_last(&self) -> Option<u64> {
+        self.state.started.then_some(self.state.last_sequence)
+    }
+
+    /// The positions of the recorded state (SG52). Empty when unknown: then each container is
+    /// unknown and its restart declares a gap.
+    pub fn positions(&self) -> &Positions {
+        &self.positions
+    }
+
+    /// Takes the positions from the file that matches the recorded state. Unknown is empty.
+    fn reload_positions(&mut self) {
+        self.positions = load_positions_file(&self.dir, self.recorded_last()).unwrap_or_default();
     }
 
     /// Test only: the next segment this writer opens takes this id, so a test can name the
@@ -587,6 +618,7 @@ impl<S: BatchStore> BatchWriter<S> {
         };
         self.save_state(&advanced)?;
         self.state = advanced;
+        self.reload_positions();
         fs::remove_file(&path)?;
         Ok(())
     }
@@ -599,6 +631,20 @@ impl<S: BatchStore> BatchWriter<S> {
         records: &[Record],
         gaps: &[GapRecord],
     ) -> Result<WrittenBatch, ChainError> {
+        self.write_stamped(header, records, gaps, &[])
+    }
+
+    /// As [`BatchWriter::write`], with the Docker time of each record (SG52). `stamps` is empty or
+    /// has one entry per record. The times are carried here for the position of the last sealed
+    /// line; the sealed bytes do not change.
+    pub fn write_stamped(
+        &mut self,
+        header: BatchHeader,
+        records: &[Record],
+        gaps: &[GapRecord],
+        stamps: &[Option<LineStamp>],
+    ) -> Result<WrittenBatch, ChainError> {
+        debug_assert!(stamps.is_empty() || stamps.len() == records.len());
         if !self.enabled {
             return Err(ChainError::Disabled);
         }
@@ -633,6 +679,16 @@ impl<S: BatchStore> BatchWriter<S> {
             &self.state.link(),
             records,
             gaps,
+        )?;
+        // The positions before and after this batch are on disk before its bytes, so a crash at any
+        // point leaves a file that matches the recorded state (SG52).
+        let after = advance(&self.positions, records, stamps);
+        save_before_seal(
+            &self.dir,
+            self.recorded_last(),
+            &self.positions,
+            header.last_sequence,
+            &after,
         )?;
         write_atomic(&self.pending_path(), &encode_sealed(&sealed))?;
         // The predecessor is in the pending bytes now; later batches of the segment carry none.

@@ -101,6 +101,19 @@ type SignedResult struct {
 	Acked  []string // only replicas whose own signature verified
 	Forked []string // a replica answered AlreadyExists: a second entry at this sequence
 	Failed map[string]error
+	// Pending names the replicas whose call was still running when Append returned at its quorum
+	// (QG75). They are neither confirmed nor failed here; they may still confirm later.
+	Pending []string
+
+	// late holds what Settle needs to read the calls still running after Append returned (QG75).
+	late *lateCalls
+}
+
+// lateCalls is the channel the replica calls answer on, and the names still owed an answer.
+type lateCalls struct {
+	results <-chan asked
+	owed    map[string]bool
+	started []string
 }
 
 // NewSignedProducer builds the signed producer only when enabled, and only with pins bound to
@@ -236,6 +249,7 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 	results := make(chan asked, len(p.Replicas))
 	callCtx := context.WithoutCancel(ctx) // a caller's cancel does not stop a node from storing
 	started := 0
+	var startedNames []string
 	for _, r := range p.Replicas {
 		if r.Unavailable != nil {
 			res.Failed[r.Name] = r.Unavailable
@@ -246,6 +260,7 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 			continue
 		}
 		started++
+		startedNames = append(startedNames, r.Name)
 		p.inflight.Add(1)
 		go func(r SignedReplica) {
 			defer p.inflight.Done()
@@ -254,9 +269,11 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 	}
 
 	var replies []queuestore.ReplicaReply
+	answered := map[string]bool{}
 	for n := 0; n < started; n++ {
 		select {
 		case a := <-results:
+			answered[a.name] = true
 			replies = append(replies, a.reply)
 			switch {
 			case a.reply.Err != nil && status.Code(a.reply.Err) == codes.AlreadyExists:
@@ -270,17 +287,100 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 				res.Acked = append(res.Acked, a.name)
 			}
 			if queuestore.ConfirmAppend(p.W, p.Genesis, refs, entryHash, e.Sequence, replies) == nil {
+				res.Pending = pendingNames(startedNames, answered)
+				attachLate(&res, results, startedNames, answered)
 				sortResult(&res)
 				return res, nil
 			}
 		case <-ctx.Done():
+			res.Pending = pendingNames(startedNames, answered)
+			attachLate(&res, results, startedNames, answered)
 			sortResult(&res)
 			return res, fmt.Errorf("%w: caller stopped after %d of %d replies: %v", queuestore.ErrNoQuorum, len(replies), started, ctx.Err())
 		}
 	}
+	res.Pending = pendingNames(startedNames, answered)
+	attachLate(&res, results, startedNames, answered)
 	sortResult(&res)
 	return res, fmt.Errorf("%w: %d valid signed confirmations, need %d; failed %s; forked %v",
 		queuestore.ErrNoQuorum, len(res.Acked), p.W, failedNames(res.Failed), res.Forked)
+}
+
+// attachLate keeps the channel of the calls that have not answered, so Settle can read them.
+func attachLate(res *SignedResult, results <-chan asked, started []string, answered map[string]bool) {
+	owed := map[string]bool{}
+	for _, n := range started {
+		if !answered[n] {
+			owed[n] = true
+		}
+	}
+	if len(owed) > 0 {
+		res.late = &lateCalls{results: results, owed: owed, started: started}
+	}
+}
+
+// Settle reads the replies of the calls still running when Append returned, for up to wait, and
+// moves each one to Acked or Failed (QG75). A call that does not answer in time stays in Pending,
+// and the caller reports it as timed out, not as a failure. Settle changes no quorum decision: a
+// late reply counts as a vote only in the result, never as a second write.
+func (p *SignedProducer) Settle(res *SignedResult, wait time.Duration) {
+	if res.late == nil {
+		return
+	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	for len(res.late.owed) > 0 {
+		select {
+		case a := <-res.late.results:
+			if !res.late.owed[a.name] {
+				continue
+			}
+			delete(res.late.owed, a.name)
+			p.classify(res, a)
+		case <-deadline.C:
+			res.Pending = owedNames(res.late.started, res.late.owed)
+			return
+		}
+	}
+	res.Pending = nil
+}
+
+// classify records one reply in the result, with the rules Append uses.
+func (p *SignedProducer) classify(res *SignedResult, a asked) {
+	switch {
+	case a.reply.Err != nil && status.Code(a.reply.Err) == codes.AlreadyExists:
+		res.Forked = append(res.Forked, a.name)
+		res.Failed[a.name] = a.reply.Err
+	case a.reply.Err != nil:
+		res.Failed[a.name] = a.reply.Err
+	case !p.signatureVerifies(a.name, a.reply):
+		res.Failed[a.name] = errors.New("reply signature does not verify under the replica's node key (QG57)")
+	default:
+		res.Acked = append(res.Acked, a.name)
+	}
+	sortResult(res)
+}
+
+// owedNames lists, in start order, the replicas that still owe an answer.
+func owedNames(started []string, owed map[string]bool) []string {
+	var out []string
+	for _, n := range started {
+		if owed[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// pendingNames lists the started replicas that had not answered yet.
+func pendingNames(started []string, answered map[string]bool) []string {
+	var out []string
+	for _, n := range started {
+		if !answered[n] {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // Drain waits up to wait for the replica calls Append left running after it reached its quorum
