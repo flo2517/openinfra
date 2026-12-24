@@ -31,6 +31,8 @@ struct State {
     slow: Option<Duration>,
     /// The lease whose membership is never answered.
     hung: Option<u64>,
+    /// The next read of this kind, for this lease, is answered too late.
+    late: Option<(&'static str, u64)>,
 }
 
 /// One fake for the chain, the mailboxes and the helper.
@@ -99,6 +101,12 @@ impl Fake {
         self.with(|s| std::mem::take(&mut s.requests))
     }
 
+    async fn late(&self, kind: &'static str, lease_id: u64) {
+        if self.with(|s| s.late.take_if(|late| *late == (kind, lease_id)).is_some()) {
+            tokio::time::sleep(READ_LIMIT * 2).await;
+        }
+    }
+
     async fn wait(&self) {
         if let Some(slow) = self.with(|s| s.slow) {
             tokio::time::sleep(slow).await;
@@ -125,6 +133,7 @@ impl MeshChain for Fake {
         if self.with(|s| s.hung == Some(id)) {
             std::future::pending::<()>().await;
         }
+        self.late("membership", id).await;
         self.wait().await;
         Ok(self.with(|s| s.memberships.get(&id).cloned()))
     }
@@ -135,6 +144,7 @@ impl MeshChain for Fake {
         consumer: AccountId,
         tag: NetworkTag,
     ) -> Result<Vec<Option<u64>>, String> {
+        self.late("slots", 0).await;
         Ok(self.with(|s| {
             let mut slots = vec![None; 16];
             for (id, m) in &s.memberships {
@@ -147,6 +157,7 @@ impl MeshChain for Fake {
     }
 
     async fn lease(&self, _: BlockHash, id: u64) -> Result<Option<LeaseState>, String> {
+        self.late("lease", id).await;
         self.wait().await;
         Ok(self.with(|s| s.leases.get(&id).copied()))
     }
@@ -1085,6 +1096,32 @@ async fn one_lease_that_cannot_be_read_does_not_hold_up_another() {
         matches!(reports[&OTHER], Report::Meshed { .. }),
         "{reports:?}"
     );
+}
+
+/// One read over the limit, whichever it is, takes no peer off: only a view
+/// that stays unread past the outage grace does (above).
+#[tokio::test(start_paused = true)]
+async fn one_late_read_keeps_every_peer() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    connected(&world, &mut controller).await;
+    for read in [
+        ("membership", OWN),
+        ("lease", OWN),
+        ("slots", 0),
+        ("membership", OTHER),
+        ("lease", OTHER),
+    ] {
+        world.fake.with(|s| s.late = Some(read));
+        let report = world.pass_at(&mut controller, 10).await;
+        assert!(world.fake.with(|s| s.late.is_none()), "{read:?} not made");
+        assert!(matches!(report, Report::Failed(_)), "{read:?}: {report:?}");
+        assert_eq!(on_interface(&world), [1], "{read:?}");
+        let fewer = |r: &Request| matches!(r, Request::SetPeers { peers, .. } if peers.is_empty());
+        assert!(!world.fake.requests().iter().any(fewer), "{read:?}");
+        let report = only(world.pass_at(&mut controller, 10).await);
+        assert_eq!(report.link, Link::Connected, "{read:?}");
+    }
 }
 
 /// ADR-065 §6, with passes as the Agent makes them: how long after the block
