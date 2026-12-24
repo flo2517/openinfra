@@ -349,15 +349,46 @@ func TestTheLeasesPerProviderIsAnOperatorSettingWithinTheLeaseBound(t *testing.T
 		t.Fatal("configuring the leases per provider with the route off must fail")
 	}
 	s.EnableSnapshotReturns(chain, chain.genesis, 8)
-	for _, bad := range []int{0, 9} {
+	// A quarter of the 8-lease bound is 2: 0 and 3 are refused, 2 is accepted.
+	for _, bad := range []int{0, 3} {
 		if err := s.ConfigureSnapshotReturnLeasesPerProvider(bad); err == nil {
 			t.Fatalf("leases per provider %d must be refused", bad)
 		}
 	}
-	if err := s.ConfigureSnapshotReturnLeasesPerProvider(4); err != nil {
+	if err := s.ConfigureSnapshotReturnLeasesPerProvider(2); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.returns.store.maxPerProvider; got != 4 {
-		t.Fatalf("leases per provider = %d, want 4", got)
+	if got := s.returns.store.maxPerProvider; got != 2 {
+		t.Fatalf("leases per provider = %d, want 2", got)
+	}
+}
+
+func TestOneProviderAtItsLimitLeavesRoomForAnother(t *testing.T) {
+	store := NewSnapshotReturnStore(8)
+	store.maxPerProvider = 2
+	greedy := [32]byte{0x01}
+	other := [32]byte{0x02}
+	for _, lease := range []uint64{1, 2} {
+		if err := store.Put(lease, 1, []byte{1}, greedy, 500, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Put(3, 1, []byte{1}, greedy, 500, 1000); err != ErrReturnProviderLeases {
+		t.Fatalf("a provider past its limit = %v, want ErrReturnProviderLeases", err)
+	}
+	// Another provider still gets places: the total is not full.
+	for _, lease := range []uint64{4, 5} {
+		if err := store.Put(lease, 1, []byte{1}, other, 500, 1000); err != nil {
+			t.Fatalf("another provider's lease %d = %v, want nil", lease, err)
+		}
+	}
+}
+
+func TestTheRouteTotalDefaultsToFourThousandNinetySix(t *testing.T) {
+	if DefaultMaxSnapshotReturnLeases != 4096 {
+		t.Fatalf("the default route total = %d, want 4096", DefaultMaxSnapshotReturnLeases)
+	}
+	if got := DefaultMaxSnapshotReturnLeases / 4; got < DefaultSnapshotReturnLeasesPerProvider {
+		t.Fatalf("a quarter of the total = %d, below the default per-provider %d", got, DefaultSnapshotReturnLeasesPerProvider)
 	}
 }

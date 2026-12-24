@@ -57,7 +57,7 @@ const (
 	// MaxSnapshotReturnBytesPerLease bounds what one lease's held records may use.
 	MaxSnapshotReturnBytesPerLease = 4 << 20
 	// DefaultMaxSnapshotReturnLeases is the number of leases the route holds records for.
-	DefaultMaxSnapshotReturnLeases = 256
+	DefaultMaxSnapshotReturnLeases = 4096
 )
 
 // snapshotReturnBuckets are the sealed plaintext sizes a record may name (Amendment 8, padding).
@@ -324,14 +324,16 @@ func (s *Server) sweepSnapshotReturns(ctx context.Context, chain ChainValidator)
 
 // ConfigureSnapshotReturnLeasesPerProvider sets how many leases one provider may hold places for at
 // once. It is an operator setting: call it after EnableSnapshotReturns. The value must be at least 1
-// and no more than the store's lease bound.
+// and no more than a quarter of the store's lease bound, so one provider at its limit always leaves
+// most of the places for the others.
 func (s *Server) ConfigureSnapshotReturnLeasesPerProvider(n int) error {
 	if s.returns == nil {
 		return errors.New("mailbox: the snapshot return route is not on")
 	}
 	store := s.returns.store
-	if n < 1 || n > store.maxLeases {
-		return fmt.Errorf("mailbox: leases per provider must be between 1 and %d (the store's lease bound)", store.maxLeases)
+	limit := store.maxLeases / 4
+	if n < 1 || n > limit {
+		return fmt.Errorf("mailbox: leases per provider must be between 1 and %d (a quarter of the store's %d-lease bound)", limit, store.maxLeases)
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
