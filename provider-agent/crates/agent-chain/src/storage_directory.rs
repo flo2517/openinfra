@@ -1,22 +1,38 @@
-//! The reading side of the storage directory: what the mailboxes say about where storage
-//! nodes are, merged into one listing. It is the Rust counterpart of the Go directory's
-//! listing (ADR-068 Amendment 3). A mailbox is believed about nothing: every record is
-//! checked by the caller's verifier (the record's signature, its date and the account's
-//! present key), and a record that does not check out is left aside and counted. A mailbox
-//! can still withhold a record or serve an older one, so what the mailboxes disagree about is
-//! reported as a problem, never hidden.
+//! The reading side of the storage directory: which storage nodes are live, and what the
+//! mailboxes say about them, merged into one listing. It is the Rust counterpart of the Go
+//! directory's listing (ADR-068 Amendment 3).
 //!
-//! This module reads no chain and dials nothing: the page source and the verifier are the
-//! caller's, so the merge can be tested with fakes.
+//! A node is live when the finalized provider registry holds it, not suspended or removed. Its
+//! key is the one the registry holds at the finalized head, read through `storage_node_key`:
+//! after a key rotation that is the new key. A mailbox record is accepted only when it verifies
+//! under its own key and that key is the node's current key. A record signed by the key before a
+//! rotation is therefore left aside and counted, even though its own signature is valid.
+//!
+//! A mailbox is believed about nothing else: a page that fails fails that mailbox only, a list
+//! that goes backwards or never ends is cut and reported, and what the mailboxes disagree about
+//! is reported as a problem, never hidden. This module dials nothing; the page source is the
+//! caller's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Records per page the directory asks for.
+use agent_core::storage_record::StorageRecord;
+use async_trait::async_trait;
+
+use crate::bond::providers_storage_key;
+use crate::storage_node_key::{storage_node_key, NodeKeyError};
+use crate::verifier::ChainVerifier;
+
+/// Records per mailbox page the directory asks for.
 pub const PAGE_SIZE: usize = 256;
-/// Pages one listing reads at most: a mailbox holds at most 4096 records.
+/// Pages one mailbox listing reads at most: a mailbox holds at most 4096 records.
 pub const MAX_PAGES: usize = 32;
-/// Bytes one page may carry: 256 records of 1024 bytes, in hex.
+/// Bytes one mailbox page may carry: 256 records of 1024 bytes, in hex.
 pub const MAX_PAGE_BYTES: usize = 1 << 20;
+/// Provider keys read per chain page, and pages read at most.
+const PROVIDER_PAGE_COUNT: u32 = 256;
+const PROVIDER_MAX_PAGES: usize = 64;
+/// A provider storage key is the map's prefix, a 16-byte hash and the 32-byte account.
+const PROVIDER_KEY_LEN: usize = 32 + 16 + 32;
 
 /// One page of a mailbox's list, as the mailbox answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,28 +45,123 @@ pub struct Page {
     pub complete: bool,
 }
 
-/// A record the caller's verifier accepted.
+/// Reads the pages of one mailbox. `after` is the cursor of the page wanted (none for the
+/// first). A failed page fails that mailbox's whole listing.
+#[async_trait]
+pub trait PageSource: Send + Sync {
+    async fn page(&self, after: Option<&str>) -> Result<Page, String>;
+}
+
+/// A record the caller's verifier accepted: its account, the key the account holds now (the
+/// key the record was signed by), its time and its address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub account: [u8; 32],
+    pub key: [u8; 32],
     pub signed_at: u64,
     pub address: String,
 }
 
-/// What one mailbox holds: the newest valid record of each account, and what is wrong with
-/// its answer.
+/// What one mailbox holds: the newest valid record of each account, and what is wrong with its
+/// answer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MailboxListing {
     pub held: BTreeMap<[u8; 32], Verified>,
     pub problems: Vec<String>,
 }
 
-/// Reads every page of one mailbox. `page` answers one page after the cursor (none for the
-/// first); a failed page fails the mailbox's whole listing. `verify` checks one record given
-/// as bytes.
-pub fn read_mailbox(
+/// A storage node the finalized registry holds as live, with the key it must present now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveNode {
+    pub account: [u8; 32],
+    pub key: [u8; 32],
+}
+
+/// The live nodes, and what was wrong reading the registry.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveNodes {
+    pub nodes: Vec<LiveNode>,
+    pub problems: Vec<String>,
+}
+
+/// The merged listing of every mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Listing {
+    /// The newest valid record of each account, in account order.
+    pub records: Vec<([u8; 32], Verified)>,
+    /// Why the records may not be all of them, or not the latest. Empty means every mailbox
+    /// answered completely, with the same accounts and addresses.
+    pub problems: Vec<String>,
+}
+
+/// The live storage nodes at the finalized head. A node whose record is suspended, removed or
+/// not a provider at all is left out. The account is taken from each registry key, and the key
+/// from the registry record at the same head.
+pub async fn live_nodes(verifier: &dyn ChainVerifier) -> Result<LiveNodes, String> {
+    let prefix = &providers_storage_key(&[0u8; 32])[..32];
+    let mut accounts = BTreeSet::new();
+    let mut odd_keys = 0usize;
+    let mut cursor: Option<Vec<u8>> = None;
+    for _ in 0..PROVIDER_MAX_PAGES {
+        let page = verifier
+            .read_storage_keys_paged(prefix, PROVIDER_PAGE_COUNT, cursor.as_deref())
+            .await
+            .map_err(|error| format!("the provider list could not be read: {error}"))?;
+        let full = page.len() >= PROVIDER_PAGE_COUNT as usize;
+        let Some(last) = page.last().cloned() else {
+            break;
+        };
+        for key in page {
+            // Sources differ on whether the start key is included.
+            if cursor.as_ref().is_some_and(|before| key <= *before) {
+                continue;
+            }
+            match account_of_provider_key(&key) {
+                Some(account) => {
+                    accounts.insert(account);
+                }
+                None => odd_keys += 1,
+            }
+        }
+        cursor = Some(last);
+        if !full {
+            break;
+        }
+    }
+    let mut out = LiveNodes::default();
+    if odd_keys > 0 {
+        out.problems.push(format!(
+            "{odd_keys} provider key(s) of another shape were skipped"
+        ));
+    }
+    for account in accounts {
+        match storage_node_key(verifier, &account).await {
+            Ok(key) => out.nodes.push(LiveNode { account, key }),
+            Err(NodeKeyError::NotRegistered | NodeKeyError::Inactive) => {}
+            Err(NodeKeyError::Record) => out
+                .problems
+                .push("a provider record has the wrong size and is not used".to_owned()),
+            Err(NodeKeyError::Chain) => {
+                return Err("a provider record could not be read at the finalized head".to_owned())
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The account of a provider storage key, when the key is exactly the key of that account.
+fn account_of_provider_key(key: &[u8]) -> Option<[u8; 32]> {
+    if key.len() != PROVIDER_KEY_LEN {
+        return None;
+    }
+    let account: [u8; 32] = key[PROVIDER_KEY_LEN - 32..].try_into().ok()?;
+    (providers_storage_key(&account) == key).then_some(account)
+}
+
+/// Reads every page of one mailbox. `verify` checks one record given as bytes.
+pub async fn read_mailbox(
     name: &str,
-    mut page: impl FnMut(Option<&str>) -> Result<Page, String>,
+    source: &dyn PageSource,
     verify: impl Fn(&[u8]) -> Option<Verified>,
 ) -> Result<MailboxListing, String> {
     let mut out = MailboxListing::default();
@@ -64,11 +175,10 @@ pub fn read_mailbox(
             ));
             break;
         }
-        let answer = page(after.as_deref())?;
+        let answer = source.page(after.as_deref()).await?;
         incomplete |= !answer.complete;
         for text in &answer.records {
-            let checked = hex_decode(text).and_then(|wire| verify(&wire));
-            match checked {
+            match hex_decode(text).and_then(|wire| verify(&wire)) {
                 None => invalid += 1,
                 Some(record) => match out.held.get(&record.account) {
                     Some(before) if before.signed_at >= record.signed_at => {}
@@ -104,14 +214,25 @@ pub fn read_mailbox(
     Ok(out)
 }
 
-/// The merged listing of every mailbox.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Listing {
-    /// The newest valid record of each account, in account order.
-    pub records: Vec<([u8; 32], Verified)>,
-    /// Why the records may not be all of them, or not the latest. Empty means every mailbox
-    /// answered completely, with the same accounts and addresses.
-    pub problems: Vec<String>,
+/// Accepts a record only if it verifies under its own key and that key is the node's key at the
+/// finalized head.
+fn verify_current(
+    wire: &[u8],
+    chain_genesis: [u8; 32],
+    now: u64,
+    current: &BTreeMap<[u8; 32], [u8; 32]>,
+) -> Option<Verified> {
+    let record = StorageRecord::verify(wire, chain_genesis, now).ok()?;
+    let key = *current.get(&record.provider_account)?;
+    if record.provider_public_key != key {
+        return None;
+    }
+    Some(Verified {
+        account: record.provider_account,
+        key,
+        signed_at: record.signed_at,
+        address: record.address,
+    })
 }
 
 /// Merges the mailboxes' answers. A mailbox that failed is a problem, not a veto; the listing
@@ -168,8 +289,34 @@ pub fn merge(answers: Vec<(String, Result<MailboxListing, String>)>) -> Result<L
     Ok(listing)
 }
 
-/// The distinct addresses of a listing, so that an address named by many accounts is
-/// dialled once.
+/// The live nodes' records, merged across the mailboxes. Each record is accepted only under the
+/// node's key at the finalized head, and the listing carries that key.
+pub async fn list(
+    verifier: &dyn ChainVerifier,
+    mailboxes: &[(String, &dyn PageSource)],
+    chain_genesis: [u8; 32],
+    now: u64,
+) -> Result<Listing, String> {
+    let live = live_nodes(verifier).await?;
+    let current: BTreeMap<[u8; 32], [u8; 32]> = live
+        .nodes
+        .iter()
+        .map(|node| (node.account, node.key))
+        .collect();
+    let mut answers = Vec::with_capacity(mailboxes.len());
+    for (name, source) in mailboxes {
+        let verify = |wire: &[u8]| verify_current(wire, chain_genesis, now, &current);
+        answers.push((name.clone(), read_mailbox(name, *source, verify).await));
+    }
+    let mut listing = merge(answers)?;
+    let mut problems = live.problems;
+    problems.append(&mut listing.problems);
+    listing.problems = problems;
+    Ok(listing)
+}
+
+/// The distinct addresses of a listing, so that an address named by many accounts is dialled
+/// once.
 pub fn distinct_addresses(listing: &Listing) -> Vec<String> {
     let set: BTreeSet<&str> = listing
         .records
@@ -196,11 +343,156 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verifier::{ChainError, FinalizedHead, LagStatus, RuntimeVersionInfo};
+    use ed25519_dalek::SigningKey;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
 
-    fn record_hex(account: u8, signed_at: u64, address: &str) -> String {
-        // The fake's wire is "<account>|<time>|<address>", hex-encoded, for the fake verifier.
-        let wire = format!("{account}|{signed_at}|{address}");
-        wire.bytes().map(|b| format!("{b:02x}")).collect()
+    const GENESIS: [u8; 32] = [42; 32];
+    const NOW: u64 = 1_700_000_000;
+
+    /// A finalized registry: storage key to value.
+    struct Chain {
+        storage: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    }
+
+    impl Chain {
+        fn new() -> Self {
+            Chain {
+                storage: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        /// Registers `account` with `key` and a status byte (0 active, 3 suspended, 4 removed).
+        fn register(&self, account: [u8; 32], key: [u8; 32], status: u8) {
+            let mut value = vec![0u8; 32];
+            value.extend_from_slice(&key);
+            value.push(status);
+            self.storage
+                .lock()
+                .unwrap()
+                .insert(providers_storage_key(&account), value);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for Chain {
+        fn source_name(&self) -> &'static str {
+            "mock"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            Ok(FinalizedHead {
+                hash: [7u8; 32],
+                number: 100,
+            })
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            Ok(RuntimeVersionInfo {
+                spec_version: 1,
+                transaction_version: 1,
+            })
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            Ok(LagStatus {
+                finalized: FinalizedHead {
+                    hash: [7u8; 32],
+                    number: 100,
+                },
+                announced: None,
+                finalized_head_stale: None,
+            })
+        }
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(self.storage.lock().unwrap().get(key).cloned())
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            prefix: &[u8],
+            count: u32,
+            start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            let storage = self.storage.lock().unwrap();
+            Ok(storage
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .filter(|key| start_key.is_none_or(|start| key.as_slice() > start))
+                .take(count as usize)
+                .cloned()
+                .collect())
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            Ok(GENESIS)
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            Ok(0)
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            Ok(())
+        }
+        fn expected_runtime_version(&self) -> crate::verifier::ExpectedRuntimeVersion {
+            crate::verifier::ExpectedRuntimeVersion {
+                spec_version: 1,
+                transaction_version: 1,
+            }
+        }
+        fn max_finality_lag(&self) -> u64 {
+            20
+        }
+        fn max_finality_stale(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(60)
+        }
+    }
+
+    /// Serves the given pages in order.
+    struct Scripted(Mutex<VecDeque<Page>>);
+
+    #[async_trait::async_trait]
+    impl PageSource for Scripted {
+        async fn page(&self, _after: Option<&str>) -> Result<Page, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "no more pages".to_owned())
+        }
+    }
+
+    fn scripted(pages: Vec<Page>) -> Scripted {
+        Scripted(Mutex::new(pages.into()))
+    }
+
+    fn page(records: Vec<String>, next: &str, complete: bool) -> Page {
+        Page {
+            records,
+            next: next.to_owned(),
+            complete,
+        }
+    }
+
+    fn signer(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// A real signed record of `account`, made by `key`, as hex.
+    fn signed_hex(key: &SigningKey, account: [u8; 32], signed_at: u64, address: &str) -> String {
+        let wire = StorageRecord {
+            chain_genesis: GENESIS,
+            provider_account: account,
+            provider_public_key: key.verifying_key().to_bytes(),
+            signed_at,
+            address: address.to_owned(),
+        }
+        .sign(key)
+        .unwrap();
+        wire.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A fake record for the merge tests: "<account>|<time>|<address>", verified by its text.
+    fn fake_hex(account: u8, signed_at: u64, address: &str) -> String {
+        format!("{account}|{signed_at}|{address}")
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     fn verify_fake(wire: &[u8]) -> Option<Verified> {
@@ -211,49 +503,49 @@ mod tests {
         let address = parts.next()?.to_owned();
         Some(Verified {
             account: [account; 32],
+            key: [account; 32],
             signed_at,
             address,
         })
     }
 
-    fn one_page(records: Vec<String>, next: &str, complete: bool) -> Page {
-        Page {
-            records,
-            next: next.to_owned(),
-            complete,
-        }
+    #[test]
+    fn the_provider_key_of_an_account_is_recognised_and_only_that_one() {
+        let prefix = &providers_storage_key(&[0u8; 32])[..32];
+        let key = providers_storage_key(&[3u8; 32]);
+        assert!(key.starts_with(prefix));
+        assert_eq!(account_of_provider_key(&key), Some([3u8; 32]));
+        assert_eq!(account_of_provider_key(&key[..40]), None);
     }
 
-    #[test]
-    fn the_newest_valid_record_of_each_account_is_kept() {
-        let mut pages = vec![Ok(one_page(
+    #[tokio::test]
+    async fn the_newest_valid_record_of_each_account_is_kept() {
+        let source = scripted(vec![page(
             vec![
-                record_hex(1, 10, "10.1.1.1:9000"),
-                record_hex(1, 30, "10.1.1.2:9000"),
-                record_hex(1, 20, "10.1.1.3:9000"),
+                fake_hex(1, 10, "10.1.1.1:9000"),
+                fake_hex(1, 30, "10.1.1.2:9000"),
+                fake_hex(1, 20, "10.1.1.3:9000"),
             ],
             "",
             true,
-        ))]
-        .into_iter();
-        let held = read_mailbox("a", |_| pages.next().unwrap(), verify_fake).unwrap();
+        )]);
+        let held = read_mailbox("a", &source, verify_fake).await.unwrap();
         assert_eq!(held.held[&[1u8; 32]].address, "10.1.1.2:9000");
         assert!(held.problems.is_empty());
     }
 
-    #[test]
-    fn a_record_that_does_not_check_out_is_left_aside_and_reported() {
-        let mut pages = vec![Ok(one_page(
+    #[tokio::test]
+    async fn a_record_that_does_not_check_out_is_left_aside_and_reported() {
+        let source = scripted(vec![page(
             vec![
-                record_hex(1, 10, "10.1.1.1:9000"),
+                fake_hex(1, 10, "10.1.1.1:9000"),
                 "zz".to_owned(),
                 "0a0b".to_owned(),
             ],
             "",
             true,
-        ))]
-        .into_iter();
-        let held = read_mailbox("a", |_| pages.next().unwrap(), verify_fake).unwrap();
+        )]);
+        let held = read_mailbox("a", &source, verify_fake).await.unwrap();
         assert_eq!(held.held.len(), 1);
         assert!(held
             .problems
@@ -261,62 +553,45 @@ mod tests {
             .any(|p| p.contains("2 record(s) did not check out")));
     }
 
-    #[test]
-    fn a_list_that_goes_backwards_stops_and_says_so() {
-        let mut pages = vec![
-            Ok(one_page(
-                vec![record_hex(1, 10, "10.1.1.1:9000")],
-                "k2",
-                false,
-            )),
-            Ok(one_page(
-                vec![record_hex(2, 10, "10.1.1.2:9000")],
-                "k1",
-                false,
-            )),
-        ]
-        .into_iter();
-        let held = read_mailbox("a", |_| pages.next().unwrap(), verify_fake).unwrap();
+    #[tokio::test]
+    async fn a_list_that_goes_backwards_stops_and_says_so() {
+        let source = scripted(vec![
+            page(vec![fake_hex(1, 10, "10.1.1.1:9000")], "k2", false),
+            page(vec![fake_hex(2, 10, "10.1.1.2:9000")], "k1", false),
+        ]);
+        let held = read_mailbox("a", &source, verify_fake).await.unwrap();
         assert_eq!(held.held.len(), 2, "the second page's records are kept");
         assert!(held.problems.iter().any(|p| p.contains("goes backwards")));
     }
 
-    #[test]
-    fn a_list_that_never_ends_is_cut_at_the_page_bound() {
-        let mut reads = 0usize;
-        let held = read_mailbox(
-            "a",
-            |after| {
-                reads += 1;
-                // Zero-padded, so that the cursors order as numbers, as the mailboxes' do.
-                let next = format!(
-                    "k{:04}",
-                    after.map_or(0, |a| a[1..].parse::<usize>().unwrap() + 1)
-                );
-                Ok(one_page(Vec::new(), &next, true))
-            },
-            verify_fake,
-        )
-        .unwrap();
-        assert_eq!(reads, MAX_PAGES);
+    #[tokio::test]
+    async fn a_list_that_never_ends_is_cut_at_the_page_bound() {
+        let pages: Vec<Page> = (1..=MAX_PAGES + 8)
+            .map(|i| page(Vec::new(), &format!("k{i:04}"), true))
+            .collect();
+        let source = scripted(pages);
+        let held = read_mailbox("a", &source, verify_fake).await.unwrap();
         assert!(held.problems.iter().any(|p| p.contains("does not end")));
+        assert_eq!(
+            source.0.lock().unwrap().len(),
+            8,
+            "exactly MAX_PAGES pages were read"
+        );
     }
 
-    #[test]
-    fn a_failed_page_fails_that_mailbox_only() {
-        let answers = vec![
-            ("a".to_owned(), Err("it answered 500".to_owned())),
-            (
-                "b".to_owned(),
-                read_mailbox(
-                    "b",
-                    |_| Ok(one_page(vec![record_hex(3, 5, "10.3.3.3:9000")], "", true)),
-                    verify_fake,
-                ),
-            ),
+    #[tokio::test]
+    async fn a_failed_mailbox_fails_only_itself() {
+        let chain = Chain::new();
+        let good = scripted(vec![page(vec![fake_hex(3, 5, "10.3.3.3:9000")], "", true)]);
+        let failing = Scripted(Mutex::new(VecDeque::new()));
+        let mailboxes: Vec<(String, &dyn PageSource)> = vec![
+            ("a".to_owned(), &failing as &dyn PageSource),
+            ("b".to_owned(), &good as &dyn PageSource),
         ];
-        let listing = merge(answers).unwrap();
-        assert_eq!(listing.records.len(), 1);
+        let listing = list(&chain, &mailboxes, GENESIS, NOW).await;
+        // No live node, so no record can be accepted: the listing is empty, not an error.
+        let listing = listing.unwrap();
+        assert!(listing.records.is_empty());
         assert!(listing
             .problems
             .iter()
@@ -331,26 +606,18 @@ mod tests {
 
     #[test]
     fn a_mailbox_that_lacks_or_differs_is_reported_and_the_newest_is_used() {
-        let a = read_mailbox(
-            "a",
-            |_| {
-                Ok(one_page(
-                    vec![
-                        record_hex(1, 50, "10.1.1.9:9000"),
-                        record_hex(2, 5, "10.2.2.2:9000"),
-                    ],
-                    "",
-                    true,
-                ))
-            },
-            verify_fake,
-        );
-        let b = read_mailbox(
-            "b",
-            |_| Ok(one_page(vec![record_hex(1, 10, "10.1.1.1:9000")], "", true)),
-            verify_fake,
-        );
-        let listing = merge(vec![("a".to_owned(), a), ("b".to_owned(), b)]).unwrap();
+        let a = MailboxListing {
+            held: BTreeMap::from([
+                ([1u8; 32], verify_fake(b"1|50|10.1.1.9:9000").unwrap()),
+                ([2u8; 32], verify_fake(b"2|5|10.2.2.2:9000").unwrap()),
+            ]),
+            problems: Vec::new(),
+        };
+        let b = MailboxListing {
+            held: BTreeMap::from([([1u8; 32], verify_fake(b"1|10|10.1.1.1:9000").unwrap())]),
+            problems: Vec::new(),
+        };
+        let listing = merge(vec![("a".to_owned(), Ok(a)), ("b".to_owned(), Ok(b))]).unwrap();
         assert_eq!(listing.records.len(), 2);
         assert_eq!(
             listing.records[0].1.address, "10.1.1.9:9000",
@@ -368,25 +635,81 @@ mod tests {
 
     #[test]
     fn an_address_named_by_many_accounts_is_dialled_once() {
-        let a = read_mailbox(
-            "a",
-            |_| {
-                Ok(one_page(
-                    vec![
-                        record_hex(1, 1, "10.9.9.9:9000"),
-                        record_hex(2, 1, "10.9.9.9:9000"),
-                        record_hex(3, 1, "10.8.8.8:9000"),
-                    ],
-                    "",
-                    true,
-                ))
-            },
-            verify_fake,
-        );
-        let listing = merge(vec![("a".to_owned(), a)]).unwrap();
+        let listing = Listing {
+            records: vec![
+                ([1u8; 32], verify_fake(b"1|1|10.9.9.9:9000").unwrap()),
+                ([2u8; 32], verify_fake(b"2|1|10.9.9.9:9000").unwrap()),
+                ([3u8; 32], verify_fake(b"3|1|10.8.8.8:9000").unwrap()),
+            ],
+            problems: Vec::new(),
+        };
         assert_eq!(
             distinct_addresses(&listing),
             vec!["10.8.8.8:9000", "10.9.9.9:9000"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_rotated_node_is_listed_under_its_current_key_only() {
+        let chain = Chain::new();
+        let account = [1u8; 32];
+        let old = signer(9);
+        let new = signer(2);
+        chain.register(account, new.verifying_key().to_bytes(), 0);
+        // A suspended node and a removed node are not live, whatever their mailbox says.
+        chain.register([5u8; 32], signer(5).verifying_key().to_bytes(), 3);
+        chain.register([6u8; 32], signer(6).verifying_key().to_bytes(), 4);
+
+        let live = live_nodes(&chain).await.unwrap();
+        assert_eq!(
+            live.nodes,
+            vec![LiveNode {
+                account,
+                key: new.verifying_key().to_bytes(),
+            }]
+        );
+
+        // The mailbox holds the record of the old key, which is newer, and of the new key.
+        let source = scripted(vec![page(
+            vec![
+                signed_hex(&old, account, NOW - 30, "93.184.216.40:7000"),
+                signed_hex(&new, account, NOW - 60, "93.184.216.41:7000"),
+            ],
+            "",
+            true,
+        )]);
+        let mailboxes: Vec<(String, &dyn PageSource)> =
+            vec![("m1".to_owned(), &source as &dyn PageSource)];
+        let listing = list(&chain, &mailboxes, GENESIS, NOW).await.unwrap();
+
+        assert_eq!(listing.records.len(), 1);
+        let (listed, record) = &listing.records[0];
+        assert_eq!(*listed, account);
+        assert_eq!(record.key, new.verifying_key().to_bytes());
+        assert_eq!(
+            record.address, "93.184.216.41:7000",
+            "the old key's record is not taken"
+        );
+        assert!(listing
+            .problems
+            .iter()
+            .any(|p| p == "m1: 1 record(s) did not check out and were left aside"));
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_holding_only_the_old_key_lists_nothing_for_the_node() {
+        let chain = Chain::new();
+        let account = [1u8; 32];
+        let old = signer(9);
+        chain.register(account, signer(2).verifying_key().to_bytes(), 0);
+        let source = scripted(vec![page(
+            vec![signed_hex(&old, account, NOW - 30, "93.184.216.40:7000")],
+            "",
+            true,
+        )]);
+        let mailboxes: Vec<(String, &dyn PageSource)> =
+            vec![("m1".to_owned(), &source as &dyn PageSource)];
+        let listing = list(&chain, &mailboxes, GENESIS, NOW).await.unwrap();
+        assert!(listing.records.is_empty());
     }
 }
