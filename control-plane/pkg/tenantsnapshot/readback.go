@@ -10,6 +10,10 @@ import (
 	"github.com/openinfra/network/internal/compositesig"
 )
 
+// ErrStreamTooLarge is returned when a summary names a stream longer than the caller's maximum. It is
+// refused before any chunk is fetched.
+var ErrStreamTooLarge = errors.New("tenantsnapshot: the summary's stream is larger than the maximum")
+
 // ErrNoFinalizedHead is returned when the finalized height the manifest would record is 0.
 var ErrNoFinalizedHead = errors.New("tenantsnapshot: the finalized height is not known")
 
@@ -20,7 +24,9 @@ var ErrSummaryOrder = errors.New("tenantsnapshot: pass summary does not match th
 // unless every check passes, in this order:
 //
 //  1. The summary names the order's chain, lease, snapshot, sequence and volume, its consistency is
-//     the order's, and the tenant key is the order's. The finalized height is known (not 0).
+//     the order's, and the tenant key is the order's. The finalized height is known (not 0). The stream
+//     is no longer than maxStream, the caller's own bound (the volume's size, or the grant's maximum
+//     bytes), so a summary cannot make the tenant read more than the caller allowed.
 //  2. The chunk list is the canonical cut of the stream. The list is copied at entry, so the caller
 //     and fetch cannot change what is checked or signed.
 //  3. Every chunk is read back through fetch, its digest is checked, every block is decrypted with
@@ -36,12 +42,15 @@ var ErrSummaryOrder = errors.New("tenantsnapshot: pass summary does not match th
 //
 // It returns the manifest, its encoded bytes and the signature.
 func BuildManifest(order Order, key *compositesig.PrivateKey, dek [32]byte, sum SummaryV1,
-	finalizedHead uint64, fetch func(uint32) ([]byte, error)) (ManifestV1, []byte, []byte, error) {
+	finalizedHead, maxStream uint64, fetch func(uint32) ([]byte, error)) (ManifestV1, []byte, []byte, error) {
 	if err := matchOrder(order, key, sum); err != nil {
 		return ManifestV1{}, nil, nil, err
 	}
 	if finalizedHead == 0 {
 		return ManifestV1{}, nil, nil, ErrNoFinalizedHead
+	}
+	if sum.StreamLen > maxStream {
+		return ManifestV1{}, nil, nil, ErrStreamTooLarge
 	}
 	sum.Chunks = slices.Clone(sum.Chunks)
 	if err := sum.check(); err != nil {
