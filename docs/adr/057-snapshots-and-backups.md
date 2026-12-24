@@ -221,8 +221,8 @@ Steps 1–6 run before the restored volume is marked ready.
 4. The Agent uploads chunks to storage nodes under ADR-055 §5.2 (`w = 2` acknowledgements). It then returns
    the **unsigned** manifest and chunk list to the tenant's client, through the mailbox return path and not
    through the Control Plane. The Agent never holds a TSI signing key. The tenant's client checks the chunk
-   digests against storage, re-verifies §3.3 steps 1–2 and a sample of chunks, then signs the manifest with
-   its TSI (§3.3). Only the tenant's signature makes a snapshot valid, so the Agent cannot publish a manifest
+   digests against storage, decrypts every chunk and recomputes the root under §3.3 steps 5–6 (a sample would not
+   prove the root, Amendment 8), then signs the manifest with its TSI (§3.3). Only the tenant's signature makes a snapshot valid, so the Agent cannot publish a manifest
    on the tenant's behalf.
 5. The tenant's client commits the signed manifest (§4.3). It then reports the snapshot as `PENDING_FINALITY`
    until the commitment is finalized.
@@ -829,17 +829,17 @@ After the Agent uploads a snapshot's chunks (§4.1 step 4), the tenant needs the
 1. **Who signs.** The Agent signs the return record with its provider composite key (ADR-050 stage 1), the key of the lease's provider on chain. The tenant never gives the Agent a signing key (§4.1 step 4), and the record is not the tenant's evidence: only the tenant's TSI signature on the manifest makes a snapshot valid (§3.3).
 2. **What the record names.** `format_version` `1`; `chain_genesis`; `lease_id`; `snapshot_id`; `order_sequence`, the sequence of the order that produced it; `sealed_manifest_hash`, the SHA-256 of the sealed manifest bytes; and either the sealed manifest itself, or, when it does not fit a mailbox entry, the storage blob id and size of the sealed manifest, stored with the chunks at `w = 2`. The record also names the provider's composite key id.
 3. **Sealed under the snapshot's own key.** The sealed manifest is encrypted with ChaCha20-Poly1305 under a key derived from the snapshot's DEK: `manifest_key = HKDF-SHA256(ikm = DEK, salt = empty, info = "openinfra-snapshot-manifest-seal-v1" ‖ chain_genesis ‖ snapshot_id)`, with a random 12-byte nonce, and the associated data `lease_id ‖ snapshot_id ‖ order_sequence`. The order carries no tenant encryption key, so the DEK is the only key the tenant and the Agent share: the tenant holds the DEK it generated for the order (§4.1 step 1), and the Agent holds it during the pass. A mailbox sees only ciphertext.
-4. **One slot per lease.** The mailbox keeps one record per lease, the one with the highest `order_sequence`. A record whose sequence is not above the held one is refused. Nothing is kept for a snapshot whose order is not in the lease's mailbox.
-5. **Removed at the lease's end.** The mailbox drops the lease's record once the finalized head reaches the lease's end, under the same rule as the order store (Amendment 4).
+4. **Three records per lease.** The mailbox keeps the last three records of each lease, by `order_sequence`. A record whose sequence is not above the newest one held is refused. Nothing is kept for a snapshot whose order is not in the lease's mailbox.
+5. **Accepted for seven days after the lease's end.** The mailbox accepts the lease's records up to 201,600 finalized blocks after the lease's end, which is seven days at the 3-second block time (`BLOCK_TIME_SECS`). Once that count is reached it drops the lease's records and refuses any later one.
 6. **What the tenant checks.** The tenant opens the record only if the composite signature verifies under the lease's provider key read from the finalized chain, the genesis and lease id match the tenant's own order, the `snapshot_id` is one it ordered, and `order_sequence` is the sequence it signed. A record for another lease, another snapshot or an older sequence is refused.
 7. **Size.** The sealed manifest is bounded by the mailbox entry limit. Above it, the blob path of rule 2 is used. A manifest above the archive's total limit (`MAX_TOTAL`) is never produced (Amendment 6 and the size rule of §4.1).
 8. **A failed return keeps the snapshot pending.** The Agent does not resume or pause anything for it: the workload has already resumed (the pass and its pause end before the upload). A return that fails leaves the snapshot without a manifest, and the tenant reports it `PENDING_FINALITY` or fails it, never complete (§4.1).
 
 ## Not decided here
 
-- The mailbox route and its HTTP shape, and the byte encoding of the record (proto under `protocol/proto/`, with consumer analysis, as §3.3 says).
+- The mailbox route and its HTTP shape. The record's byte layout is given under Changes, so no proto message is needed for it.
 - Whether a blob-path manifest is read through the storage client's ordinary `Put` and `Get`, which the storage slice decides.
-- The retention of a sealed manifest after the tenant has committed the signed one. Until decided, the record stays until the lease ends.
+- The retention of a sealed manifest after the tenant has committed the signed one. Until decided, the record stays for the seven days of rule 5.
 
 ## Consequences
 
@@ -859,19 +859,21 @@ After the Agent uploads a snapshot's chunks (§4.1 step 4), the tenant needs the
 
 These extend rules 1 to 10. Where they differ from the text above, these govern.
 
-**Signature checked before storing.** The return record is signed with the provider's composite key under the context `SHA-256("openinfra-snapshot-manifest-return-v1\0" ‖ chain_genesis ‖ lease_id ‖ snapshot_id ‖ order_sequence ‖ sealed_manifest_hash ‖ bucket ‖ blob id ‖ blob size ‖ provider key id)`. The signature covers every field, including the blob id and its size, which are empty when the sealed manifest is inline. The mailbox verifies it under the lease's provider key, read from the finalized chain, before it touches the slot. A record that fails the check is refused, and the held record is left unchanged.
+**Fixed layout.** The return record is a fixed byte layout, little-endian, with no optional fields: `format_version` u16 = 1 ‖ `chain_genesis`[32] ‖ `lease_id` u64 ‖ `snapshot_id`[32] ‖ `order_sequence` u64 ‖ `sealed_manifest_hash`[32] ‖ `bucket` u32 (bytes) ‖ `storage` u8 (0 inline, 1 blob) ‖ `blob_id`[32] ‖ `blob_size` u64 ‖ `provider_key_id`[32] (blake2b-256 of the composite public key, ADR-050 §1) ‖ composite signature. When `storage` is 0, `blob_id` and `blob_size` are zero-filled. A decoder refuses any `format_version` other than 1, any `storage` value other than 0 or 1, and trailing bytes.
+
+**Signature checked before storing.** The return record is signed with the provider's composite key, over `SHA-256("openinfra-snapshot-manifest-return-v1\0" ‖ every field above, in order, except the signature)`. The signature therefore covers the format version, the storage tag, and the blob id and size, which are zero-filled when the sealed manifest is inline. The mailbox verifies it under the lease's provider key, read from the finalized chain, before it touches the held records. A record that fails the check is refused, and the held records are left unchanged.
 
 **Padding.** The sealed plaintext is padded to the smallest bucket of `{4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB, 64 MiB}` that holds it. A bucket above the mailbox's entry limit is stored as a blob, padded to its bucket too. **What stays visible to a mailbox:** the lease id, the snapshot id, the order sequence, the provider key id, the hashes, the blob id, and the bucket, which is a volume-size class of four-fold steps. **What stays hidden:** the stream length, the chunk count, and every chunk length, which all sit inside the sealed manifest.
 
-**Retention in the mailbox.** The mailbox keeps the last three records per lease and volume, by order sequence. A record whose sequence is not above the newest one held is refused. For seven days after the lease's end, that is 201,600 finalized blocks at 3 s, the mailbox keeps the records, then drops them. Within these bounds, the mailbox's own byte limit per lease still applies: a record that would exceed it is refused, and the snapshot has no manifest (rule 8).
+**Retention in the mailbox.** The mailbox keeps the last three records per lease, by order sequence (rule 4), and drops them 201,600 finalized blocks after the lease's end (rule 5). The record names no volume, so the count is per lease, not per volume. Within these bounds, the mailbox's own byte limit per lease still applies: a record that would exceed it is refused, and the snapshot has no manifest (rule 8).
 
 **What the tenant checks before it signs.** After it opens the record and the manifest:
 - the record's composite signature verifies under the lease's provider key read from the finalized chain;
 - the record's `chain_genesis`, `lease_id`, `snapshot_id`, `order_sequence` and provider key id match the tenant's own order;
-- `format_version` is `1`; `chain_genesis` and `snapshot_id` match the order; `tenant_key_id` and `tenant_tsi_public_key` are the tenant's own TSI key; `serialization` is `ARCHIVE_V1`; `block_size` is 4096; `consistency` is the order's; `parent_snapshot_id` is empty; `created_at_block` is not above the finalized head it can read;
+- `format_version` is `1`; `chain_genesis` and `snapshot_id` match the order; `tenant_key_id` and `tenant_tsi_public_key` are the tenant's own TSI key; `serialization` is `ARCHIVE_V1`; `block_size` is 4096; `consistency` is the order's; `parent_snapshot_id` is empty;
 - `chunks[]` are indexes `0` to `n − 1`, each in order, and each `ciphertext_len` is the length its position implies; their sum is consistent with `stream_len`;
-- the chunks named in the manifest are present at storage with the `ciphertext_digest` each one names, and a sample is re-verified under §3.3 steps 1 and 2;
-- `content_root` recomputes from the chunk digests.
+- `commit_salt` and `created_at_block` are set by the tenant itself: it re-encodes the manifest with its own values when it signs, and the values the Agent returned for them are not used. `created_at_block` is no higher than the finalized head the tenant reads;
+- every chunk is fetched and its `ciphertext_digest` checked, and every block is decrypted with its AEAD tag verified, so the plaintext tree recomputes to `content_root` (§3.3 steps 5 and 6). `content_root` is over the plaintext blocks and the digests are over the ciphertext, so no sample of digests proves the root. The tenant's client therefore reads and decrypts every chunk before it signs, because its signature is what makes the snapshot valid. **Cost for 1 GiB (estimate, not measured):** about 1 GiB of ciphertext downloaded from storage, read from one replica, plus about 1 GiB of ChaCha20-Poly1305 decryption and SHA-256 hashing on one core, which is a few seconds of CPU at typical speeds. The download bounds the time, not the hashing.
 
 Only then does the tenant sign the manifest (§4.1 step 4).
 
