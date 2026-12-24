@@ -811,3 +811,38 @@ Checks 3 to 7 of Amendment 4, the ledger, the DEK unwrap and the replay rule are
 
 **Implementation status (checked against main, 2026-12-23).** Built: (c), the per-volume lock in the caller (`caller.rs`, `VolumeBusy`); the CRASH-only rule (`run.rs` refuses any other mode before the ledger write); the `tenant_public_key` field 20 on `DeployRequest` (`agent.proto`). Not built: (a), the transport: no `snapshot_order_v1` kind exists and no Agent loop is started; the order route on the mailbox (`/snapshot-orders/`) is a separate, switched-off route; (b) step 5, the Agent's storage of the tenant key in the workload record, is not implemented. Until those land, no Agent accepts an order, so rules 4 to 7 hold on paper only.
 
+
+## Amendment 8 (Proposed): the manifest return record
+
+Status: **Proposed**, for the security read before any code. An addition to Amendment 7. It fills the mailbox return path that §4.1 step 4 names and that no code has yet. It changes no signed bytes of the manifest, the order or the commitment.
+
+## Why
+
+After the Agent uploads a snapshot's chunks (§4.1 step 4), the tenant needs the **unsigned** manifest and chunk list to sign and commit it. The return path must not be the Control Plane (§4.1), and it must not let a mailbox operator substitute an old or foreign manifest, or learn the volume's sizes.
+
+## What the manifest reveals
+
+`stream_len`, `ciphertext_len` per chunk, and the chunk count are the sizes of the volume. A mailbox operator must not learn them, so the manifest is **sealed to the tenant** before it is returned. `content_root`, the digests and the tenant's public key are not secret, but they travel inside the sealed bytes, so nothing in the record is readable to the mailbox except the lease, the snapshot identity and the hash of the sealed bytes.
+
+## The rule
+
+1. **Who signs.** The Agent signs the return record with its provider composite key (ADR-050 stage 1), the key of the lease's provider on chain. The tenant never gives the Agent a signing key (§4.1 step 4), and the record is not the tenant's evidence: only the tenant's TSI signature on the manifest makes a snapshot valid (§3.3).
+2. **What the record names.** `format_version` `1`; `chain_genesis`; `lease_id`; `snapshot_id`; `order_sequence`, the sequence of the order that produced it; `sealed_manifest_hash`, the SHA-256 of the sealed manifest bytes; and either the sealed manifest itself, or, when it does not fit a mailbox entry, the storage blob id and size of the sealed manifest, stored with the chunks at `w = 2`. The record also names the provider's composite key id.
+3. **Sealed to the tenant.** The manifest is sealed with the hybrid KEM of ADR-050 stage 0 to the tenant's KEM public key, with the context `chain_genesis ‖ lease_id ‖ snapshot_id` as the info. A mailbox sees only ciphertext, and a record can be opened only by the tenant the order names.
+4. **One slot per lease.** The mailbox keeps one record per lease, the one with the highest `order_sequence`. A record whose sequence is not above the held one is refused. Nothing is kept for a snapshot whose order is not in the lease's mailbox.
+5. **Removed at the lease's end.** The mailbox drops the lease's record once the finalized head reaches the lease's end, under the same rule as the order store (Amendment 4).
+6. **What the tenant checks.** The tenant opens the record only if the composite signature verifies under the lease's provider key read from the finalized chain, the genesis and lease id match the tenant's own order, the `snapshot_id` is one it ordered, and `order_sequence` is the sequence it signed. A record for another lease, another snapshot or an older sequence is refused.
+7. **Size.** The sealed manifest is bounded by the mailbox entry limit. Above it, the blob path of rule 2 is used. A manifest above the archive's total limit (`MAX_TOTAL`) is never produced (Amendment 6 and the size rule of §4.1).
+8. **A failed return keeps the snapshot pending.** The Agent does not resume or pause anything for it: the workload has already resumed (the pass and its pause end before the upload). A return that fails leaves the snapshot without a manifest, and the tenant reports it `PENDING_FINALITY` or fails it, never complete (§4.1).
+
+## Not decided here
+
+- The mailbox route and its HTTP shape, and the byte encoding of the record (proto under `protocol/proto/`, with consumer analysis, as §3.3 says).
+- Whether a blob-path manifest is read through the storage client's ordinary `Put` and `Get`, which the storage slice decides.
+- The retention of a sealed manifest after the tenant has committed the signed one. Until decided, the record stays until the lease ends.
+
+## Consequences
+
+- The tenant receives a manifest it can open only with its own key, from a record it can tie to its order and to the lease's provider.
+- The mailbox operator learns the lease, the snapshot identity, the sequence and the size of the record, but not the volume's size.
+- The Agent gains one signed write per snapshot, to the lease's mailboxes. It is a separate write path, with its own route and its own checks, and it is not part of the restore.
