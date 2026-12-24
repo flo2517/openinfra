@@ -206,7 +206,7 @@ jobs:
             "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
             OPENINFRA_VM_PROOF_SOCKETS_DIR=/var/lib/openinfra-vm-proof \
             OPENINFRA_AGENT_VM_SUBNET=10.200.0.0/24 \
-            OPENINFRA_AGENT_VM_ID_RANGE=200000-200063 \
+            OPENINFRA_AGENT_VM_ID_RANGE=1500000000-1500000063 \
             OPENINFRA_AGENT_VM_FIRMWARE=/opt/openinfra-proof/hypervisor-fw \
             OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR=/opt/openinfra-proof/cloud-hypervisor \
             OPENINFRA_VM_PROOF_IMAGE="$RUNNER_TEMP/vm/agent-image.img" \
