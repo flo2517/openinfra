@@ -175,7 +175,8 @@ enum Commands {
     /// `resume`, also after a restart. Workloads already placed run on. Works
     /// with the Agent running or stopped, in any chain mode.
     Pause,
-    /// Ends a pause: the provider offers its capacity again.
+    /// Ends a pause: the provider offers its capacity again (not with
+    /// `chain_mode: off`, which offers nothing).
     Resume,
     Doctor,
     Status,
@@ -183,7 +184,8 @@ enum Commands {
     /// (pallet-provider-registry's `bond_stake`, signed with the Agent's own
     /// key) as a ONE-SHOT -- in ANY chain mode, `off` included. The `off`
     /// promise holds: the daemon's chain loop stays mode-gated (an `off`
-    /// daemon builds no chain connection at all); this command is the
+    /// daemon builds a chain connection only to withdraw an offer left on the
+    /// chain, ADR-044 Amendment 8); this command is the
     /// operator's explicit one-shot action through the same submitter the
     /// automatic path uses.
     Bond {
@@ -297,10 +299,12 @@ fn parse_chain_mode(value: &str) -> std::result::Result<agent_core::ChainMode, S
 /// What a provider running with `chain_mode: off` must be told. In `off` the
 /// Agent signs no usage statement, releases no held charge and closes no escrow
 /// (ADR-029 Amendment 1/2: those loops start for `verify` and `pull` only), and
-/// nothing else submits them, so it earns nothing.
+/// nothing else submits them, so it earns nothing. It takes no new workload either
+/// (ADR-044 Amendment 8): it would never activate the lease.
 const UNPAID_NOTICE: &str = "This provider will not be paid: with chain_mode off the Agent \
     signs no usage statement, collects no held charge and closes no escrow, and nothing else \
-    does it for it.";
+    does it for it. It also publishes no offer and refuses new workloads; those already running \
+    go on.";
 
 /// `Some(notice)` when this chain mode leaves the provider unpaid.
 fn unpaid_notice(mode: agent_core::ChainMode) -> Option<&'static str> {
@@ -545,6 +549,38 @@ async fn publish_offer(
     Ok(false)
 }
 
+/// ADR-044 Amendment 8: an Agent that starts in `off` takes back the offer that an
+/// earlier join or mode left. Nothing else in `off` uses the chain.
+fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519IdentityManager>) {
+    let chain = config.chain.clone();
+    if chain.source == agent_core::ChainSource::LightClient
+        && chain.chain_spec_path.as_os_str().is_empty()
+    {
+        warn!(
+            "chain_mode off with no chain.chain_spec_path: if this provider published an offer \
+             before, it still stands and attracts work that this Agent refuses. Set \
+             chain.chain_spec_path in config.yaml and restart the Agent to withdraw it"
+        );
+        return;
+    }
+    tokio::spawn(async move {
+        let account = match chain_account_from_identity(&identity).await {
+            Ok(account) => account,
+            Err(error) => {
+                error!(%error, "chain_mode off: no offer is withdrawn, this Agent's account cannot be read");
+                return;
+            }
+        };
+        agent_chain::offer::withdraw_left_offer(
+            || agent_chain::build_verifier_any_mode(&chain),
+            identity.as_ref(),
+            &account,
+            &agent_chain::submit::SubmitTiming::default(),
+        )
+        .await;
+    });
+}
+
 /// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
 /// the chain cannot be reached now; a running Agent then withdraws the offer.
 async fn handle_pause() -> Result<()> {
@@ -582,8 +618,7 @@ async fn handle_pause() -> Result<()> {
 }
 
 /// Ends a pause. In `verify` and `pull` the Agent's own loop offers again, since
-/// only it knows whether it takes new work; `off` runs no loop, so the offer is
-/// published here, as at the join.
+/// only it knows whether it takes new work; `off` offers nothing.
 async fn handle_resume() -> Result<()> {
     let config = load_config()?;
     agent_core::pause::resume(&config.executor.state_path)
@@ -592,19 +627,10 @@ async fn handle_resume() -> Result<()> {
         println!("Resumed: a running Agent offers its capacity again within a minute, a stopped one when it starts.");
         return Ok(());
     }
-    println!("Resumed: this Agent takes new work again.");
-    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
-    let account = chain_account_from_identity(&identity).await?;
-    let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
-    let desired = inventory_offer(&config, &inventory);
-    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
-    match publish_offer(verifier.as_ref(), &identity, &account, &desired).await {
-        Ok(true) => println!("The finalized chain carries this provider's offer."),
-        Ok(false) => {
-            println!("No offer yet: the finalized chain does not show this provider Active.")
-        }
-        Err(error) => anyhow::bail!("the offer was not published: {error}; run `resume` again"),
-    }
+    println!(
+        "Resumed, but this Agent runs with chain_mode off: it offers nothing and takes no new \
+         workload until chain.chain_mode is pull (ADR-044 Amendment 8)."
+    );
     Ok(())
 }
 
@@ -1652,6 +1678,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                  bond_stake is the Agent's own write, MinProviderStake is the floor)"
             );
         }
+    }
+    if config.chain.chain_mode == agent_core::ChainMode::Off {
+        spawn_left_offer_withdrawal(&config, Arc::clone(&identity_manager));
     }
     // Issue #228 Phase B (ADR-044 §4/§2) + ADR-045 §4 (issue #229 slice 2):
     // `chain_mode = pull` adds the autonomous pieces on top of verify's
@@ -3402,10 +3431,11 @@ async fn handle_join(dev: bool) -> Result<()> {
 
     // ADR-049 §2 (issue #337): the Control Plane no longer publishes offers, so
     // a provider that just became Active publishes its own right away -- the
-    // join's one-shot, best effort (never fails the join), covering Agents in
-    // `chain_mode: off` that run no offer loop. The daemon's loop in
+    // join's one-shot, best effort (never fails the join). The daemon's loop in
     // verify/pull modes keeps the offer in sync afterwards.
-    if !agent_core::pause::takes_work(&config.executor.state_path) {
+    if config.chain.chain_mode == agent_core::ChainMode::Off {
+        info!("chain_mode off: the join publishes no offer (ADR-044 Amendment 8)");
+    } else if !agent_core::pause::takes_work(&config.executor.state_path) {
         info!("paused by the operator: the join publishes no offer");
     } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
@@ -4041,9 +4071,10 @@ fn resource_capability(
         } else {
             None
         };
-    // Paused: nothing is free, so the Control Plane's scheduler places nothing
-    // here either. The totals stay, and with them what already runs.
-    let paused = !agent_core::pause::takes_work(&config.executor.state_path);
+    // Paused, or in `off`: nothing is free, so the Control Plane's scheduler places
+    // nothing here either. The totals stay, and with them what already runs.
+    let paused = config.chain.chain_mode == agent_core::ChainMode::Off
+        || !agent_core::pause::takes_work(&config.executor.state_path);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
         cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
@@ -5018,6 +5049,7 @@ mod tests {
     fn only_off_mode_is_told_it_will_not_be_paid() {
         let notice = unpaid_notice(agent_core::ChainMode::Off).expect("a notice");
         assert!(notice.contains("will not be paid"));
+        assert!(notice.contains("refuses new workloads"));
         assert!(unpaid_notice(agent_core::ChainMode::Verify).is_none());
         assert!(unpaid_notice(agent_core::ChainMode::Pull).is_none());
     }
@@ -5419,10 +5451,11 @@ mod tests {
     }
 
     #[test]
-    fn a_paused_agent_reports_nothing_free_and_keeps_its_totals() {
+    fn an_agent_paused_or_in_off_reports_nothing_free_and_keeps_its_totals() {
         let dir = tempfile::tempdir().expect("dir");
         let mut config = AgentConfig::default();
         config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
         let inventory = agent_inventory::SystemResources {
             cpu_cores: 8.0,
             total_memory_mb: 16_000,
@@ -5453,6 +5486,8 @@ mod tests {
         assert_eq!(free(&config), (0.0, 0, 0));
         agent_core::pause::resume(&config.executor.state_path).expect("resume");
         assert_eq!(free(&config), (8.0, 12_000, 40));
+        config.chain.chain_mode = agent_core::ChainMode::Off;
+        assert_eq!(free(&config), (0.0, 0, 0));
     }
 
     #[test]
