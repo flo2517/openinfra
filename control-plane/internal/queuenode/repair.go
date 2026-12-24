@@ -115,7 +115,7 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte,
 	}
 	// QG98: only a certificate that verifies counts against the limit and fills the replay log, so a
 	// forged certificate that names a member cannot use up the repair limit for the real replicas.
-	if !n.repairLimit.allow(n.cfg.Now(), req.Account) {
+	if !n.repairLimit.allow(n.cfg.Now(), cert.Provider) { // QG106: the allowance is per provider, so a new key does not renew it
 		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
 	}
 	if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {

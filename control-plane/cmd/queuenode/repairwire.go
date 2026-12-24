@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -41,6 +42,10 @@ func parsePeers(list []string) (map[[32]byte]string, error) {
 		p, err := hex32(k)
 		if err != nil {
 			return nil, fmt.Errorf("--repair-peer %q: %w", v, err)
+		}
+		// QG104: until TLS is in (ADR-084 amendment 3), a peer must be on a local address.
+		if !localAddress(addr) {
+			return nil, fmt.Errorf("--repair-peer %q: the address is not local; repair over the network waits for TLS (ADR-084 amendment 3)", v)
 		}
 		out[p] = addr
 	}
@@ -125,3 +130,17 @@ func loadWiringFiles(nodeKeyFile, certFile string) (*queuereplica.NodeSigner, []
 
 // interval is how often the self-started repair looks for due chains.
 const repairLoopEvery = time.Second
+
+// localAddress reports whether host:port names a loopback address. The check is on the address as
+// written: a name other than localhost is refused, so no lookup can point a peer somewhere else.
+func localAddress(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

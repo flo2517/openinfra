@@ -91,6 +91,14 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// QG102: a node holds the state directory's lock while it runs, so a repair cannot open the same store.
+	if *stateDir != "" {
+		lock, err := lockStateDir(*stateDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
 	if !*enable {
 		return errors.New("the queue node is disabled; pass --enable to start it")
 	}

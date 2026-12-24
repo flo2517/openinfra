@@ -63,10 +63,17 @@ func runRepair(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *chainRPC == "" || *storeDir == "" || *genesisHex == "" || *providerHex == "" || *nodeKeyFile == "" ||
+	// QG102: every option is required, the state directory included. Without it the store would open
+	// with its tips in the wrong place and could mark a healthy replica lost.
+	if *chainRPC == "" || *storeDir == "" || *stateDir == "" || *genesisHex == "" || *providerHex == "" || *nodeKeyFile == "" ||
 		*certFile == "" || *queueHex == "" || *producerHex == "" || *to == 0 || len(bundles) == 0 || len(peers) == 0 {
 		return errors.New("missing required flags for repair (see the usage in the command's comment)")
 	}
+	lock, err := lockStateDir(*stateDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	genesis, err := hex32(*genesisHex)
 	if err != nil {
 		return fmt.Errorf("--genesis-hex: %w", err)
