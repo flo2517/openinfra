@@ -2239,14 +2239,25 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             match ingress_glue::from_env(|k| env::var(k).ok(), &ingress_state) {
                 Ok(None) => {}
                 Ok(Some(cfg)) => match (delivery.clone(), sync_key.clone()) {
-                    (Some(ingress_delivery), Some(key)) => ingress_glue::spawn(
-                        cfg,
-                        Arc::clone(verifier),
-                        ingress_delivery,
-                        Arc::clone(&local_state),
-                        key,
-                        account,
-                    )?,
+                    (Some(ingress_delivery), Some(key)) => {
+                        // ADR-069 Amendment 6: the challenge answer needs the Agent's composite key,
+                        // its chain's genesis and the head the gate starts from.
+                        let challenge = ingress_glue::ChallengeSetup {
+                            composite: identity_manager.composite_identity()?,
+                            genesis: verifier.signing_genesis_hash().await?,
+                            account,
+                            startup_head: verifier.finalized_head().await?.number,
+                        };
+                        ingress_glue::spawn(
+                            cfg,
+                            Arc::clone(verifier),
+                            ingress_delivery,
+                            Arc::clone(&local_state),
+                            key,
+                            account,
+                            Some(challenge),
+                        )?
+                    }
                     _ => warn!(
                         "ingress: the port range is set, but this Agent has no encryption key or \
                          delivery component: the ingress pass is not running"
