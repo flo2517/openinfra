@@ -199,7 +199,10 @@ fn same_copy(held: &[u8], expected: &[u8]) -> bool {
         return_record::decode_entry(expected),
     ) {
         (Ok((a, sealed_a)), Ok((b, sealed_b))) => {
-            a.fields.identity == b.fields.identity
+            // A copy signed under an older provider key is not the copy held: it is sent again under the
+            // present key, and a mailbox that holds it replaces it (the key id is what tells them apart).
+            a.fields.provider_key_id == b.fields.provider_key_id
+                && a.fields.identity == b.fields.identity
                 && a.fields.sealed_manifest_hash == b.fields.sealed_manifest_hash
                 && a.fields.bucket == b.fields.bucket
                 && a.fields.storage == b.fields.storage
@@ -333,7 +336,7 @@ impl Lane {
         };
         let answer = item.port.put(lease, &item.entry);
         match &answer {
-            PutAnswer::Taken => {
+            PutAnswer::Taken | PutAnswer::Held => {
                 self.lacking.remove(&(lease, sequence));
                 self.waits.remove(&lease);
             }
@@ -513,7 +516,7 @@ impl Tally {
                 answer,
             } => {
                 let taken = match answer {
-                    PutAnswer::Taken => true,
+                    PutAnswer::Taken | PutAnswer::Held => true,
                     PutAnswer::Refused(_) => false,
                     PutAnswer::Later(_) => return,
                 };
@@ -1499,6 +1502,26 @@ mod tests {
     }
 
     #[test]
+    fn a_mailbox_that_holds_a_different_entry_is_not_waited_for() {
+        let mut tally = Tally::default();
+        tally.expect_store(1, 1, &["a".to_owned()]);
+        tally.apply(Event::Put {
+            base: "a".into(),
+            lease: 1,
+            sequence: 1,
+            answer: PutAnswer::Held,
+        });
+        assert_eq!(
+            tally.take(),
+            vec![Done::Stored {
+                lease: 1,
+                sequence: 1,
+                outcome: Stored::Complete,
+            }]
+        );
+    }
+
+    #[test]
     fn a_refusal_by_every_mailbox_asked_is_still_a_refusal_for_good() {
         let mut tally = Tally::default();
         tally.expect_store(1, 1, &["a".to_owned(), "b".to_owned()]);
@@ -1536,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_under_a_rotated_key_is_the_same_copy_as_the_one_held() {
+    fn a_copy_under_a_rotated_key_is_not_the_copy_held() {
         use crate::return_record::{self, Identity, Storage};
         use agent_core::composite::{CompositeKeyPair, ParamSet};
         let identity = Identity {
@@ -1561,7 +1584,11 @@ mod tests {
         )
         .unwrap();
         assert_ne!(under_old, under_new);
-        assert!(same_copy(&under_old, &under_new));
+        assert!(
+            !same_copy(&under_old, &under_new),
+            "the held copy is under an older key"
+        );
+        assert!(same_copy(&under_new, &under_new));
         let mut other = identity;
         other.order_sequence = 2;
         let different = return_record::encode_entry(
