@@ -33,7 +33,7 @@ export E2E_REPO_ROOT="$repo_root"
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 
-openstack_http="${E2E_OPENSTACK_HTTP_ADDR:-127.0.0.1:8087}"
+openstack_http="${E2E_OPENSTACK_HTTP_ADDR:-127.0.0.1:$(e2e_port OPENSTACK_HTTP_PORT 8087)}"
 work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 
@@ -101,7 +101,7 @@ log "fixtures ready: user=$user_id project=$project_id"
 # else is scheduled onto the always-on Compose provider-agent by other
 # suites/tests in the same session.
 deploy_agent_dir="$(mktemp -d)"
-deploy_provider_id="$(start_provider_agent "$deploy_agent_dir" 50099)" \
+deploy_provider_id="$(start_provider_agent "$deploy_agent_dir" $((50099 + ${OPENINFRA_PORT_OFFSET:-0})))" \
   || fail "deploy agent failed to join/start"
 log "disposable provider $deploy_provider_id joined and heartbeating"
 

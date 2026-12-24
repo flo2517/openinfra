@@ -26,7 +26,7 @@ export E2E_REPO_ROOT="$repo_root"
 
 require_stack_up postgres control-plane ipfs
 
-control_plane_http="${CONTROL_PLANE_HTTP_ADDR:-127.0.0.1:8080}"
+control_plane_http="${CONTROL_PLANE_HTTP_ADDR:-127.0.0.1:$(e2e_port CONTROL_PLANE_HTTP_PORT 8080)}"
 work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 
@@ -60,7 +60,7 @@ log "pinned release tree as $cid"
 # The self-hosted gateway must actually serve it, byte for byte -- ADR-037
 # §1's "content-addressing is native" claim, checked against the real
 # node, not asserted.
-gateway_port="${IPFS_GATEWAY_PORT:-8081}"
+gateway_port="${IPFS_GATEWAY_PORT:-$((8081 + ${OPENINFRA_PORT_OFFSET:-0}))}"
 served="$(curl -fsS "http://127.0.0.1:${gateway_port}/ipfs/${cid}/index.html")"
 [[ "$served" == "$expected_index" ]] || fail "kubo gateway did not serve the pinned tree's exact bytes"
 log "self-hosted gateway served the pinned CID's exact bytes"
@@ -140,7 +140,7 @@ signed_manifest="$work_dir/signed.json"
   || fail "the signed manifest does not verify against its own freshly generated key"
 log "built and signed a real manifest for $cid"
 
-database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/${POSTGRES_DB}?sslmode=disable"
+database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-$((5432 + ${OPENINFRA_PORT_OFFSET:-0}))}/${POSTGRES_DB}?sslmode=disable"
 release_id="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['release_id'])" "$signed_manifest")"
 register_cleanup "psql_exec \"DELETE FROM frontend_releases WHERE release_id='$release_id';\" >/dev/null 2>&1 || true"
 DATABASE_URL="$database_url" bash -c \
