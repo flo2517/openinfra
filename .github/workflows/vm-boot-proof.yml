@@ -111,7 +111,7 @@ jobs:
           P="$RUNNER_TEMP/landlock-proof"
           rm -rf "$P" && mkdir -p "$P/root"
           cp "$RUNNER_TEMP/vm/hypervisor-fw" "$P/root/fw.bin"
-          SCRIPT=provider-agent/crates/agent-executor/vm-proof/landlock_probe.py
+          SCRIPT="$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/landlock_probe.py"
           python3 -I "$SCRIPT" --prepare "$P/root" "$P/root/fw.bin"
           echo "--- confined (VM 1 VMM rules)"
           python3 -I "$SCRIPT" --confined "$P/root" "$P/root/fw.bin" | tee "$P/confined.jsonl"
@@ -121,7 +121,7 @@ jobs:
           cd "$RUNNER_TEMP/vm"
           timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock \
             --landlock-rules "path=$P/root/vm1,access=rw" "path=$P/root/fw.bin,access=r" 2>&1 | head -4 || true
-          python3 -I provider-agent/crates/agent-executor/vm-proof/check_probe.py "$P/confined.jsonl" "$P/unconfined.jsonl"
+          python3 -I "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/check_probe.py" "$P/confined.jsonl" "$P/unconfined.jsonl"
 
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
