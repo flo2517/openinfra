@@ -789,7 +789,9 @@ The six counters of `MeteringSummary` are totals since the lease began, not figu
   (`chain_mode` `verify` or `pull`) signs a final statement of the totals and calls
   `complete_and_payout` itself. It tries five times, one hour apart, then logs an error. These calls
   and `release_payout` share the daily budget of `chain.payout_release_daily_limit`, and `0` disables
-  both.
+  both. While the lease of a failed or lost workload runs, its escrow stays open, because closing it
+  removes the tenant's data. A disputed lease still runs in this sense. The provider loses nothing: the payer cannot take a refund before the
+  lease ends.
 - A final statement is signed only once nothing can run on the lease again. The Agent first closes
   the workload for good: its identifier is recorded as closed and refused from then on, and the
   lease is refused to any other workload once its closing statement is signed. This ends the retries

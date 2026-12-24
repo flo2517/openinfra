@@ -83,7 +83,8 @@ On the tenant-signed path a confirmed lease is not deployed again, and a mailbox
 finalized lease is confirmed and running and matches the workload's own record of the verified
 deploy: the same commitment and the same tenant. It goes through the checks of a first start, passes
 the same escrow check as a first start (ADR-029), sends no second confirmation, and waits longer
-after each attempt, up to an hour. A stop is final: it erases that record of the commitment before
+after each attempt, up to an hour. Once it has run for ten minutes, the waits start again from the
+shortest. A stop is final: it erases that record of the commitment before
 anything else, so a container whose removal fails is not started again. A workload with secrets has
 no such record, since they cannot be written again without the spec: it stays stopped, with its
 data, until the stop or the lease's end. A workload deployed before commitments were recorded is not
@@ -91,8 +92,10 @@ restarted either. A container that exited with status 0 since the host booted is
 so a job that finished before a reboot runs again after it. Rules that were never installed for a
 start, because the Agent stopped in between, are installed when it returns as on a first start: if
 that fails, the workload is stopped and marked failed (ADR-035 §3 covers the reapplication of rules
-already installed). On a paid lease, the Agent closes the escrow of a workload that stayed failed
-(ADR-029 Amendment 1): it first marks the workload closed, which no restart undoes, and removes its
+already installed). A workload that keeps failing keeps its data: on a paid lease, the Agent closes
+the escrow of a failed workload only after the lease ended, by its term or by the tenant's stop
+(ADR-029 Amendment 1). A dispute of the lease does not end it: a workload that ran is stopped for
+good and keeps its data in the same way (ADR-044 Amendment 6). It first marks the workload closed, which no restart undoes, and removes its
 container and data only once the closing is final on chain. If the closing fails, the data stays
 until the stop or the lease's end.
 A closing the Agent gave up on is still watched: if the escrow closes by another path, the container

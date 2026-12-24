@@ -223,6 +223,11 @@ construction, not by a race-prone ordering convention layered on top.
   something that is already stopped, or that never existed from this Agent's point of view, is not
   a failure condition. This closes the "duplicate command" test case the issue names for the `Stop`
   side, which today has no explicit idempotency contract stated anywhere.
+- **`StopKeepingData` stops a workload for good and keeps its container and volumes** (added
+  2026-12-24). They go with a later `Stop` or at the lease's end. The Control Plane sends it when it
+  gives up on a deployment nobody asked to stop. It is a separate RPC because an Agent ignores a field
+  it does not know, and would run a plain `Stop`, which deletes the data. An Agent that does not know
+  the RPC refuses the call and changes nothing.
 
 ### 5. Partition vs. genuine death: explicitly not distinguishable, and this ADR does not pretend otherwise
 

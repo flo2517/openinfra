@@ -223,9 +223,13 @@ struct WatcherState {
 const RESTART_FIRST_WAIT_BLOCKS: u64 = 5;
 /// The longest wait between two restart attempts.
 const RESTART_MAX_WAIT_BLOCKS: u64 = 1200;
+/// A workload seen running this long after a restart is well again (ten
+/// minutes): its next failure starts from the first wait.
+const RESTART_STEADY_BLOCKS: u64 = 200;
 
 #[derive(Debug)]
 struct RestartBackoff {
+    last_attempt: u64,
     next_block: u64,
     wait_blocks: u64,
 }
@@ -241,12 +245,17 @@ enum LocalRecordState {
 
 /// What the watcher does to a deployed workload. It stops one once its
 /// finalized lease has ended (ADR-043 K5: a tenant's signed stop reaches the
-/// Agent with no Control Plane running), and starts again the kept container of
+/// Agent with no Control Plane running), stops one whose lease is disputed and
+/// keeps its data, and starts again the kept container of
 /// a failed one while its lease runs (ADR-079 §4). agent-cli supplies the
 /// production implementation, the executor.
 #[async_trait]
 pub trait LeaseActions: Send + Sync {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String>;
+
+    /// Stops a workload whose lease is disputed. Its container and its volumes
+    /// stay until the lease's end or the tenant's stop (ADR-044 Amendment 6).
+    async fn stop_disputed(&self, workload_id: &str) -> Result<(), String>;
 
     /// Starts again the kept container of a failed workload of `consumer`.
     /// Returns whether it started one.
@@ -355,7 +364,8 @@ impl PullWatcher {
     }
 
     /// ADR-043 K5: stops every workload this Agent runs (phase Running) whose
-    /// finalized lease has ended, and marks its record Stopped. Per-workload
+    /// finalized lease has ended, and marks its record Stopped. One whose lease
+    /// is disputed is stopped and keeps its data. Per-workload
     /// failures are logged and retried on the next cycle, never silent.
     /// Returns how many containers were stopped this pass.
     async fn stop_finished_leases(&self) -> Result<usize, String> {
@@ -385,7 +395,27 @@ impl PullWatcher {
                 }
             };
             let ended = match lease.state {
-                LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed => true,
+                LeaseState::Completed | LeaseState::Expired => true,
+                // A dispute never goes back to Active, but the term is not over.
+                LeaseState::Disputed => {
+                    match stop.stop_disputed(&record.workload_id).await {
+                        Ok(()) => {
+                            stopped += 1;
+                            info!(
+                                lease_id,
+                                workload_id = %record.workload_id,
+                                "pull watcher: lease disputed on chain; container stopped, its data is kept"
+                            );
+                        }
+                        Err(error) => warn!(
+                            lease_id,
+                            workload_id = %record.workload_id,
+                            %error,
+                            "pull watcher: lease disputed on chain but the stop failed; retrying next cycle"
+                        ),
+                    }
+                    continue;
+                }
                 LeaseState::Active => false,
                 // A lease that never started and whose term is over can no
                 // longer be activated. An abandoned lease is one: the runtime
@@ -851,6 +881,17 @@ impl PullWatcher {
             })
             .collect();
         if restartable.is_empty() {
+            if records
+                .iter()
+                .any(|record| record.phase == WorkloadPhase::Running)
+            {
+                let mut state = self.lock_state();
+                if state.restarts.get(&lease_id).is_some_and(|backoff| {
+                    head_number.saturating_sub(backoff.last_attempt) >= RESTART_STEADY_BLOCKS
+                }) {
+                    state.restarts.remove(&lease_id);
+                }
+            }
             return Ok(());
         }
         if self
@@ -882,9 +923,11 @@ impl PullWatcher {
         {
             let mut state = self.lock_state();
             let backoff = state.restarts.entry(lease_id).or_insert(RestartBackoff {
+                last_attempt: head_number,
                 next_block: 0,
                 wait_blocks: RESTART_FIRST_WAIT_BLOCKS,
             });
+            backoff.last_attempt = head_number;
             backoff.next_block = head_number.saturating_add(backoff.wait_blocks);
             backoff.wait_blocks = backoff
                 .wait_blocks
@@ -1444,6 +1487,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingStop {
         stopped: Mutex<Vec<String>>,
+        disputed: Mutex<Vec<String>>,
         restarted: Mutex<Vec<(String, [u8; 32])>>,
         ended: Mutex<Vec<(String, u64)>>,
     }
@@ -1452,6 +1496,11 @@ mod tests {
     impl LeaseActions for RecordingStop {
         async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
             self.stopped.lock().unwrap().push(workload_id.to_string());
+            Ok(())
+        }
+
+        async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
+            self.disputed.lock().unwrap().push(workload_id.to_string());
             Ok(())
         }
 
@@ -1525,6 +1574,36 @@ mod tests {
         }
         assert_eq!(actions.restarted.lock().unwrap()[0].1, lease.consumer);
         assert_eq!(fx.abandon.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_ran_well_starts_again_from_the_first_wait() {
+        for (steady, next_wait) in [(RESTART_STEADY_BLOCKS - 1, 40), (RESTART_STEADY_BLOCKS, 5)] {
+            let fx = fixture(0x51);
+            let lease = active_lease(fx.account);
+            fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+            let (fx, actions) = failed_workload(fx, lease.consumer, Some(lease.resource_hash));
+            let attempts = || actions.restarted.lock().unwrap().len();
+            let set_phase = |phase| {
+                let mut record = fx.watcher.local_state.workloads().unwrap().remove(0);
+                record.phase = phase;
+                fx.watcher.local_state.store_workload(&record).unwrap();
+            };
+            for head in [100, 105, 115] {
+                scan_at(&fx, head).await;
+            }
+            assert_eq!(attempts(), 3);
+
+            set_phase(WorkloadPhase::Running);
+            scan_at(&fx, 115 + steady).await;
+            set_phase(WorkloadPhase::Failed);
+            scan_at(&fx, 400).await;
+            assert_eq!(attempts(), 4);
+            scan_at(&fx, 400 + next_wait - 1).await;
+            assert_eq!(attempts(), 4, "after {steady} blocks");
+            scan_at(&fx, 400 + next_wait).await;
+            assert_eq!(attempts(), 5, "after {steady} blocks");
+        }
     }
 
     #[tokio::test]
@@ -1656,14 +1735,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_workload_whose_finalized_lease_ended_is_stopped_once() {
-        // ADR-043 K5: Completed, Expired, Disputed (ADR-044 Amendment 6) and a
+        // ADR-043 K5: Completed, Expired and a
         // Created lease at or past its end (abandoned) stop the container; a lease still in its term keeps
         // it running. A stopped record is never stopped again. The mock's
         // finalized head is block 100.
         for (lease_id, state, end, expect_stop) in [
             (7u64, LeaseState::Completed, 5000, true),
             (8, LeaseState::Expired, 5000, true),
-            (4, LeaseState::Disputed, 5000, true),
             (9, LeaseState::Active, 5000, false),
             (6, LeaseState::Created, 100, true),
             (5, LeaseState::Created, 101, false),
@@ -1756,6 +1834,33 @@ mod tests {
                 assert!(ended.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_workload_whose_lease_is_disputed_is_stopped_and_keeps_its_data() {
+        let fx = fixture(0x79);
+        reserve_local(&fx.local_state, "w1", 42);
+        let mut record = fx.local_state.workload("w1").expect("record");
+        record.phase = WorkloadPhase::Running;
+        fx.local_state.store_workload(&record).expect("store");
+        let disputed = Lease {
+            state: LeaseState::Disputed,
+            ..active_lease(fx.account)
+        };
+        fx.chain.with_lease(42, &disputed);
+        let stop = Arc::new(RecordingStop::default());
+        let watcher = PullWatcher {
+            actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+            ..fx.watcher
+        };
+
+        assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 1);
+        assert_eq!(*stop.disputed.lock().unwrap(), ["w1"]);
+        assert!(
+            stop.stopped.lock().unwrap().is_empty(),
+            "nothing is removed"
+        );
+        assert!(stop.ended.lock().unwrap().is_empty());
     }
 
     /// The other chain has a lease of the same number for this provider, and is
