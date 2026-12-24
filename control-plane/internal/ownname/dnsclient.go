@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -51,18 +52,21 @@ func (r NetResolver) Query(ctx context.Context, name string) Reply {
 	return Reply{Answered: true, Records: records}
 }
 
-// CheckName asks every querier for the record name and agrees the answer for want.
+// CheckName asks exactly three queriers for the record name and agrees the answer for want.
+// Any other number of queriers gives Unknown: the gateway is configured with three.
 func CheckName(ctx context.Context, queriers []Querier, recordName string, want [32]byte) Outcome {
-	replies := make([]Reply, len(queriers))
-	done := make(chan struct{}, len(queriers))
+	if len(queriers) != Resolvers {
+		return Unknown
+	}
+	var replies [Resolvers]Reply
+	var wg sync.WaitGroup
 	for i, q := range queriers {
+		wg.Add(1)
 		go func(i int, q Querier) {
+			defer wg.Done()
 			replies[i] = q.Query(ctx, recordName)
-			done <- struct{}{}
 		}(i, q)
 	}
-	for range queriers {
-		<-done
-	}
+	wg.Wait()
 	return Agree(replies, want)
 }
