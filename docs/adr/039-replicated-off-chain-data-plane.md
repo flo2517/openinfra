@@ -999,7 +999,7 @@ The default wait of one hour was not measured.
 
 **What a tenant can count on.**
 - `LEASE_END`: the block that the notice names is the lease's `end` on the chain, which the tenant can also read there without the notice. The delay is the term itself, with no minimum: a short lease gives a short delay.
-- `ESCROW_EXHAUSTED`: the notice names the time from which the Agent may stop the workload for this cause. An escrow refilled before the stop, and seen by a look, cancels the stop, and a restart of the Agent starts the wait again (point 4): both make the stop later, never earlier.
+- `ESCROW_EXHAUSTED`: the notice names the time from which the Agent may stop the workload for this cause. A restart of the Agent starts the wait again (point 4), which makes the stop later, never earlier. The tenant cannot refill the escrow to keep the workload: the chain takes one funding for a lease and has no call that adds to it. Point 4a covers a refill for the day such a call exists.
 
 **What a tenant cannot count on.**
 - A minimum delay for an exhausted escrow. The wait is the provider's own setting. No rule sets its lowest value, and nothing shows it to the tenant before the notice. With `0` the Agent neither warns nor stops for this cause.
