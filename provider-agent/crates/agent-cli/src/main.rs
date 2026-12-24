@@ -1198,6 +1198,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // ADR-057 Amendment 8: the snapshot loop is off unless the owner turns it on. When it is on and a
+    // piece it needs is missing, the Agent refuses to start, and the error names each missing piece.
+    agent_snapshot::wiring::preflight(
+        agent_snapshot::run::enabled_from_env(),
+        agent_snapshot::wiring::Needs {
+            chain_verifier: chain_verifier.is_some(),
+        },
+    )
+    .map_err(|message| anyhow::anyhow!(message))?;
     // Minimum terms are read from the chain: without one, every deploy would
     // be refused, so say so at start instead.
     if config.chain.payment.is_some() && chain_verifier.is_none() {
