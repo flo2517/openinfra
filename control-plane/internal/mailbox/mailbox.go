@@ -774,6 +774,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	chain := newSweepReads(s.validator)
 	deleted := s.sweepSnapshotOrders(ctx, chain)
 	deleted += s.sweepPeerRecords(ctx, chain)
+	deleted += s.sweepSnapshotReturns(ctx, chain)
 	deleted += s.sweepLayers(ctx, chain)
 	deleted += s.sweepIngress(ctx, chain)
 	deleted += s.sweepSecretUpdates(ctx, chain)

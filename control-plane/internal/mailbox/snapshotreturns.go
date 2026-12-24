@@ -11,6 +11,8 @@ package mailbox
 // rule 6). The mailbox does not open the sealed bytes and does not learn the snapshot's size.
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -43,6 +45,10 @@ const (
 	SnapshotReturnRetentionBlocks = 201600
 	// SnapshotReturnsPerLease is how many records a lease keeps (Amendment 8, rule 4).
 	SnapshotReturnsPerLease = 3
+
+	// SnapshotReturnLeasesPerProvider bounds how many leases one provider may hold places for at
+	// once, so one provider cannot fill the store for every other lease.
+	SnapshotReturnLeasesPerProvider = 16
 	// MaxSnapshotReturnBytes bounds one entry while it streams. A record whose sealed manifest is
 	// larger than this is not accepted inline; the blob path is not wired.
 	MaxSnapshotReturnBytes = 1 << 20
@@ -65,6 +71,8 @@ var (
 	ErrReturnSequenceReused = errors.New("mailbox: the sequence is not above the newest return the lease holds")
 	ErrReturnStoreFull      = errors.New("mailbox: the return store is full")
 	ErrReturnLeaseBytes     = errors.New("mailbox: the return would exceed the lease's byte budget")
+	ErrReturnProviderLeases = errors.New("mailbox: the provider already holds its share of return leases")
+	ErrReturnNotStarted     = errors.New("mailbox: the lease has not started; a return for it is refused")
 )
 
 // snapshotReturn is a decoded record: its fixed bytes, its signature and, when inline, its sealed bytes.
@@ -157,38 +165,59 @@ type snapshotReturnEntry struct {
 
 // snapshotReturnLease holds one lease's records: at most SnapshotReturnsPerLease, by sequence.
 type snapshotReturnLease struct {
-	entries []snapshotReturnEntry
-	highest uint64
-	bytes   int
-	end     uint64
+	provider [32]byte
+	entries  []snapshotReturnEntry
+	highest  uint64
+	bytes    int
+	end      uint64
 }
 
-// SnapshotReturnStore holds return records for at most maxLeases leases.
+// SnapshotReturnStore holds return records for at most maxLeases leases, and at most
+// maxPerProvider of them for any one provider.
 type SnapshotReturnStore struct {
-	mu        sync.Mutex
-	leases    map[uint64]*snapshotReturnLease
-	maxLeases int
+	mu             sync.Mutex
+	leases         map[uint64]*snapshotReturnLease
+	maxLeases      int
+	maxPerProvider int
 }
 
 // NewSnapshotReturnStore builds an empty store.
 func NewSnapshotReturnStore(maxLeases int) *SnapshotReturnStore {
-	return &SnapshotReturnStore{leases: make(map[uint64]*snapshotReturnLease), maxLeases: maxLeases}
+	return &SnapshotReturnStore{
+		leases:         make(map[uint64]*snapshotReturnLease),
+		maxLeases:      maxLeases,
+		maxPerProvider: SnapshotReturnLeasesPerProvider,
+	}
 }
 
-// Put holds raw at (lease, sequence) for a lease whose end block is end, read at the finalized
-// head. A record whose sequence is not above the newest one the lease holds is refused. A lease
-// past its retention window loses its records and refuses new ones.
-func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, end, head uint64) error {
+// Put holds raw at (lease, sequence) for a lease of provider whose end block is end, read at the
+// finalized head. Expired leases are swept before anything else, so a lease past its window never
+// holds a place against a new one. The same bytes sent again at a held sequence are answered as
+// stored (nil), because a lost answer looks the same to the sender. Any other record whose
+// sequence is not above the newest one the lease holds is refused. A lease past its retention
+// window loses its records and refuses new ones.
+func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, provider [32]byte, end, head uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if end == 0 {
 		return ErrReturnLeaseEnd
 	}
+	s.sweepLocked(head)
 	if head >= end+SnapshotReturnRetentionBlocks {
 		delete(s.leases, lease)
 		return ErrReturnExpired
 	}
 	l, ok := s.leases[lease]
+	if ok {
+		for _, e := range l.entries {
+			if e.sequence == sequence {
+				if bytes.Equal(e.raw, raw) {
+					return nil
+				}
+				return ErrReturnSequenceReused
+			}
+		}
+	}
 	highest := uint64(0)
 	if ok {
 		highest = l.highest
@@ -197,10 +226,13 @@ func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, end, head 
 		return ErrReturnSequenceReused
 	}
 	if !ok {
+		if s.providerLeasesLocked(provider) >= s.maxPerProvider {
+			return ErrReturnProviderLeases
+		}
 		if len(s.leases) >= s.maxLeases {
 			return ErrReturnStoreFull
 		}
-		l = &snapshotReturnLease{end: end}
+		l = &snapshotReturnLease{provider: provider, end: end}
 		s.leases[lease] = l
 	}
 	if l.bytes+len(raw) > MaxSnapshotReturnBytesPerLease {
@@ -232,15 +264,60 @@ func (s *SnapshotReturnStore) Get(lease, sequence uint64) ([]byte, bool) {
 	return nil, false
 }
 
-// SweepAt drops the records of every lease whose retention window has closed at head.
-func (s *SnapshotReturnStore) SweepAt(head uint64) {
+// SweepAt drops the records of every lease whose retention window has closed at head, and
+// returns how many leases it dropped.
+func (s *SnapshotReturnStore) SweepAt(head uint64) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sweepLocked(head)
+}
+
+// sweepLocked is SweepAt with the lock held.
+func (s *SnapshotReturnStore) sweepLocked(head uint64) int {
+	dropped := 0
 	for id, l := range s.leases {
 		if head >= l.end+SnapshotReturnRetentionBlocks {
 			delete(s.leases, id)
+			dropped++
 		}
 	}
+	return dropped
+}
+
+// providerLeasesLocked counts the leases a provider holds places for (lock held).
+func (s *SnapshotReturnStore) providerLeasesLocked(provider [32]byte) int {
+	n := 0
+	for _, l := range s.leases {
+		if l.provider == provider {
+			n++
+		}
+	}
+	return n
+}
+
+// Bytes is the size of the records the store holds, for the mailbox's shared byte budget.
+func (s *SnapshotReturnStore) Bytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for _, l := range s.leases {
+		total += l.bytes
+	}
+	return total
+}
+
+// sweepSnapshotReturns is the background sweep's share: it drops the leases whose window has
+// closed at the finalized head, without waiting for a read to come.
+func (s *Server) sweepSnapshotReturns(ctx context.Context, chain ChainValidator) int {
+	if s.returns == nil {
+		return 0
+	}
+	head, err := chain.FinalizedBlock(ctx)
+	if err != nil {
+		s.log.Warn("sweep: finalized head unavailable; snapshot returns kept until the next sweep", "err", err)
+		return 0
+	}
+	return s.returns.store.SweepAt(head)
 }
 
 // snapshotReturnRoute is the route's state: the chain reads it uses and its store.
@@ -312,6 +389,10 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusNotFound, "mailbox: no finalized lease with this id")
 		return
 	}
+	if facts.State == LeaseStateCreated {
+		writeError(w, http.StatusConflict, ErrReturnNotStarted.Error())
+		return
+	}
 	if rec.genesis != s.returns.genesis {
 		writeError(w, http.StatusForbidden, "mailbox: the record names another chain")
 		return
@@ -326,7 +407,7 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		return
 	}
 	err = s.admit(len(body), func() error {
-		return s.returns.store.Put(leaseID, rec.sequence, body, uint64(facts.End), head.FinalizedBlock())
+		return s.returns.store.Put(leaseID, rec.sequence, body, facts.Provider, uint64(facts.End), head.FinalizedBlock())
 	})
 	switch err {
 	case nil:
@@ -337,7 +418,7 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusGone, err.Error())
 	case ErrReturnSequenceReused, ErrReturnLeaseEnd:
 		writeError(w, http.StatusConflict, err.Error())
-	case ErrReturnLeaseBytes:
+	case ErrReturnLeaseBytes, ErrReturnProviderLeases:
 		writeError(w, http.StatusTooManyRequests, err.Error())
 	default:
 		writeError(w, http.StatusInsufficientStorage, err.Error())
