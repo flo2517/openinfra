@@ -50,6 +50,7 @@ pub mod granted_store;
 pub mod hybridkem;
 pub mod image_layers_part;
 pub mod ingress_slots;
+pub mod ingress_status;
 pub mod ingress_wiring;
 pub mod log_grant_part;
 pub mod log_session;
