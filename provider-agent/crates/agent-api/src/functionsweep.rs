@@ -211,10 +211,15 @@ impl FunctionImagePull for NotWiredPull {
 
 /// Functions waiting for their image. A delivery adds one and wakes the pass at once. The pass
 /// takes them all at the start of each round, and a newer entry for the same lease replaces it.
+/// The sweep's view of the leases it holds: whether a lease is waiting or being prepared.
+pub type SweepView = std::sync::Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
 #[derive(Default)]
 pub struct PendingTies {
     queue: std::sync::Mutex<BTreeMap<u64, PendingTie>>,
     wake: tokio::sync::Notify,
+    /// The sweep's own view of the leases it holds (waiting, or being prepared). Set by the sweep.
+    sweep_view: std::sync::Mutex<Option<SweepView>>,
 }
 
 impl PendingTies {
@@ -225,13 +230,30 @@ impl PendingTies {
         self.wake.notify_one();
     }
 
-    /// Whether a delivered function of `lease_id` waits in the queue for its image. A lock that cannot
-    /// be read counts as holding, so nothing is given back by mistake.
+    /// Whether a delivered function of `lease_id` is held here: queued for its image, or in the
+    /// sweep's waiting or preparing set (IL13). A lock that cannot be read counts as holding, so
+    /// nothing is given back by mistake.
     pub fn holds(&self, lease_id: u64) -> bool {
-        self.queue
+        let queued = self
+            .queue
             .lock()
             .map(|queue| queue.contains_key(&lease_id))
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if queued {
+            return true;
+        }
+        match self.sweep_view.lock() {
+            Ok(view) => view.as_ref().is_some_and(|sees| sees(lease_id)),
+            Err(_) => true,
+        }
+    }
+
+    /// Sets the sweep's view of the leases it holds. Its waiting and preparing sets are read under their
+    /// own locks, never nested here.
+    pub fn set_sweep_view(&self, view: SweepView) {
+        if let Ok(mut slot) = self.sweep_view.lock() {
+            *slot = Some(view);
+        }
     }
 
     /// Takes every queued entry, leaving the queue empty.
@@ -605,10 +627,37 @@ pub async fn recover_ties(
     report
 }
 
+/// Whether the sweep still wants a lease's pulled reference after its task ends: the lease is still
+/// waiting for its image, or tied (registered). A pull that ends after its lease was released is
+/// forgotten when this is false, instead of staying in Docker until a restart.
+pub fn pull_still_wanted(waiting: bool, tied: bool) -> bool {
+    waiting || tied
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
     use agent_chain::codec::Lease;
+
+    #[test]
+    fn a_pull_is_forgotten_once_the_sweep_wants_neither_the_wait_nor_the_tie() {
+        assert!(pull_still_wanted(true, false));
+        assert!(pull_still_wanted(false, true));
+        assert!(!pull_still_wanted(false, false));
+    }
+
+    #[test]
+    fn the_sweeps_own_view_counts_as_holding() {
+        let ties = PendingTies::default();
+        assert!(!ties.holds(9));
+        let waiting = std::sync::Arc::new(std::sync::Mutex::new(vec![9u64]));
+        let view = std::sync::Arc::clone(&waiting);
+        ties.set_sweep_view(std::sync::Arc::new(move |lease| {
+            view.lock().map(|v| v.contains(&lease)).unwrap_or(true)
+        }));
+        assert!(ties.holds(9));
+        assert!(!ties.holds(10));
+    }
     use agent_chain::verifier::ChainError;
     use agent_core::invocation_service::{InvocationTarget, ReservedFunction};
     use async_trait::async_trait;

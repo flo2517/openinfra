@@ -2922,6 +2922,22 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         >,
                     > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
                     // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
+                    // IL13: the sweep's own waiting and preparing sets, seen by the function release.
+                    {
+                        let view_waiting = Arc::clone(&waiting);
+                        let view_preparing = Arc::clone(&preparing);
+                        tie_queue.set_sweep_view(Arc::new(move |lease| {
+                            let waiting_has = view_waiting
+                                .lock()
+                                .map(|queued| queued.contains_key(&lease))
+                                .unwrap_or(true);
+                            let preparing_has = view_preparing
+                                .lock()
+                                .map(|in_progress| in_progress.contains_key(&lease))
+                                .unwrap_or(true);
+                            waiting_has || preparing_has
+                        }));
+                    }
                     let mut last_housekeeping: u64 = 0;
                     // FN21: where the next refused-lease window starts, so every refusal is reached.
                     let mut refused_offset: usize = 0;
@@ -3026,32 +3042,35 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             }
                         }
                         loop {
+                            // A slot first, so a lease is never taken without one to run it.
+                            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                                break;
+                            };
                             // The function due first whose tenant is not already being prepared. A
-                            // function that is not due yet takes no place (FN14).
+                            // function that is not due yet takes no place (FN14). It leaves waiting and
+                            // enters preparing under the same locks (waiting, busy, preparing), so no
+                            // held lease is in neither set while it is taken (IL13).
                             let next = {
                                 let Ok(mut queued) = waiting.lock() else {
                                     break;
                                 };
                                 let Ok(in_flight) = busy.lock() else { break };
+                                let Ok(mut in_progress) = preparing.lock() else {
+                                    break;
+                                };
                                 let candidate = agent_api::functionsweep::next_due(
                                     &queued,
                                     &in_flight,
                                     agent_api::specdelivery::now_unix(),
                                 );
                                 candidate.and_then(|lease| {
-                                    queued.remove(&lease).map(|entry| (lease, entry))
+                                    queued.remove(&lease).map(|entry| {
+                                        in_progress.insert(lease, entry.declaration.clone());
+                                        (lease, entry)
+                                    })
                                 })
                             };
                             let Some((lease, entry)) = next else { break };
-                            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                                if let Ok(mut queued) = waiting.lock() {
-                                    queued.entry(lease).or_insert(entry);
-                                }
-                                break;
-                            };
-                            if let Ok(mut in_progress) = preparing.lock() {
-                                in_progress.insert(lease, entry.declaration.clone());
-                            }
                             let task_preparing = Arc::clone(&preparing);
                             let tenant = entry.declaration.tenant;
                             if let (Some(t), Ok(mut in_flight)) = (tenant, busy.lock()) {
@@ -3061,9 +3080,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let task_busy = Arc::clone(&busy);
                             let chain = Arc::clone(&chain);
                             let service = Arc::clone(&tie_service);
+                            let service_after = Arc::clone(&tie_service);
                             let state = Arc::clone(&tie_state);
                             let fetch = Arc::clone(&tie_fetch);
                             let pull = Arc::clone(&tie_pull);
+                            let pull_after = Arc::clone(&tie_pull);
                             let confirm = tie_confirm.clone();
                             let release = Arc::clone(&tie_release);
                             let registry =
@@ -3139,6 +3160,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                         }
                                         error!(%error, lease, "preparing a function failed; it stays refused");
                                     }
+                                }
+                                // IL13 (the pull that ends after its release): the records are checked again
+                                // now, and the pulled reference is forgotten unless the sweep still wants it.
+                                let waiting_now = task_waiting
+                                    .lock()
+                                    .map(|queued| queued.contains_key(&lease))
+                                    .unwrap_or(true);
+                                if !agent_api::functionsweep::pull_still_wanted(
+                                    waiting_now,
+                                    service_after.contains(lease),
+                                ) {
+                                    pull_after.forget(lease).await;
                                 }
                             });
                         }
