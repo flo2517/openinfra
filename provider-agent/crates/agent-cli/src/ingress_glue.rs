@@ -20,7 +20,7 @@ use agent_core::challenge_gate::GatewayEntry;
 use agent_core::local_state::LocalState;
 use tracing::{info, warn};
 
-use crate::lease_records::local_lease_ids;
+use crate::lease_records::{clear_container_port, local_lease_ids, set_container_port};
 
 pub const PORT_RANGE_ENV: &str = "OPENINFRA_AGENT_INGRESS_PORT_RANGE";
 pub const PUBLIC_IP_ENV: &str = "OPENINFRA_AGENT_INGRESS_PUBLIC_IP";
@@ -94,6 +94,61 @@ impl RunningContainers for NoContainers {
     }
 }
 
+/// Applies a pass's actions to the per-lease state: a set records the gateway and C, a remove drops
+/// the gateway and, with its last gateway, C.
+pub fn apply_actions(
+    actions: &[agent_chain::ingress_wiring::RelayAction],
+    held: &mut std::collections::HashMap<u64, std::collections::BTreeSet<[u8; 32]>>,
+) {
+    use agent_chain::ingress_wiring::RelayAction;
+    for action in actions {
+        match action {
+            RelayAction::Set(line) => {
+                held.entry(line.lease).or_default().insert(line.gateway);
+                set_container_port(line.lease, line.container_port);
+            }
+            RelayAction::Remove { lease, gateway } => {
+                if let Some(gateways) = held.get_mut(lease) {
+                    gateways.remove(gateway);
+                    if gateways.is_empty() {
+                        held.remove(lease);
+                        clear_container_port(*lease);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A lease that is no longer live at the finalized head: a remove for each of its held lines, then
+/// its published port is released. The state is kept if the send fails, so the next pass retries.
+pub fn end_lease(
+    lease: u64,
+    held: &mut std::collections::HashMap<u64, std::collections::BTreeSet<[u8; 32]>>,
+    ports: &mut PublishedPorts,
+    relay_socket: &Path,
+    relay_uid: u32,
+) -> std::io::Result<()> {
+    let Some(gateways) = held.get(&lease).cloned() else {
+        return Ok(());
+    };
+    let actions: Vec<agent_chain::ingress_wiring::RelayAction> = gateways
+        .iter()
+        .map(|gateway| agent_chain::ingress_wiring::RelayAction::Remove {
+            lease,
+            gateway: *gateway,
+        })
+        .collect();
+    let mut conn = agent_chain::ingress_wiring::connect(relay_socket, relay_uid)?;
+    agent_chain::ingress_wiring::send(&mut conn, &actions)?;
+    held.remove(&lease);
+    clear_container_port(lease);
+    ports
+        .release(lease)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
+}
+
 /// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
 /// is on. A failed chain or slot read keeps the existing lines; nothing is removed on a failure.
 pub fn spawn(
@@ -110,6 +165,8 @@ pub fn spawn(
         .map_err(|e| anyhow::anyhow!("ingress: {e}"))?;
     let entries = VerifierEntries(Arc::clone(&verifier));
     tokio::spawn(async move {
+        let mut held: std::collections::HashMap<u64, std::collections::BTreeSet<[u8; 32]>> =
+            std::collections::HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
@@ -134,7 +191,18 @@ pub fn spawn(
             for lease in leases {
                 let fetched = match delivery.fetch_ingress_slots(lease, account).await {
                     Ok(Some(fetched)) => fetched,
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        if let Err(e) = end_lease(
+                            lease,
+                            &mut held,
+                            &mut ports,
+                            &config.relay_socket,
+                            config.relay_uid,
+                        ) {
+                            warn!(lease, error = %e, "ingress: the lease's lines could not be removed; they are retried next pass");
+                        }
+                        continue;
+                    }
                     Err(e) => {
                         warn!(lease, error = %e, "ingress: the slots could not be fetched; existing lines are kept");
                         continue;
@@ -154,6 +222,7 @@ pub fn spawn(
                 };
                 match pass(input, &fetched, &entries, &NoContainers).await {
                     Ok(plan) => {
+                        apply_actions(&plan.actions, &mut held);
                         for why in plan.refused {
                             info!(lease, "ingress: {why}");
                         }
@@ -236,5 +305,124 @@ mod tests {
             state,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod lease_end_tests {
+    use super::*;
+    use agent_chain::ingress_wiring::RelayAction;
+    use agent_chain::published_ports::PortRange;
+    use std::collections::{BTreeSet, HashMap};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    fn line(
+        lease: u64,
+        gateway: [u8; 32],
+        container_port: u16,
+    ) -> agent_chain::relay_wire::RelayLine {
+        agent_chain::relay_wire::RelayLine {
+            lease,
+            host_port: "203.0.113.7:20443".into(),
+            container: format!("10.0.0.5:{container_port}"),
+            container_id: "c".into(),
+            container_port,
+            genesis: [1; 32],
+            provider: [2; 32],
+            gateway,
+            gateway_key: [4; 32],
+            digest: [5; 32],
+            expires: 4_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_set_records_c_and_the_last_remove_clears_it() {
+        let mut held = HashMap::new();
+        apply_actions(
+            &[RelayAction::Set(Box::new(line(9, [7; 32], 8080)))],
+            &mut held,
+        );
+        assert_eq!(crate::lease_records::container_port_of(9), 8080);
+        apply_actions(
+            &[RelayAction::Remove {
+                lease: 9,
+                gateway: [7; 32],
+            }],
+            &mut held,
+        );
+        assert_eq!(
+            crate::lease_records::container_port_of(9),
+            0,
+            "no declaration left: version 1"
+        );
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_lease_that_ends_removes_each_line_and_releases_its_port() {
+        let dir = std::env::temp_dir().join(format!("ingress-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let reader = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut all = Vec::new();
+            s.read_to_end(&mut all).unwrap();
+            all
+        });
+        let mut ports = PublishedPorts::open(
+            &dir.join("ports.json"),
+            PortRange::parse("20000-20999").unwrap(),
+        )
+        .unwrap();
+        ports.port_for(9).unwrap();
+        let mut held: HashMap<u64, BTreeSet<[u8; 32]>> = HashMap::new();
+        held.insert(9, BTreeSet::from([[7u8; 32], [8u8; 32]]));
+        set_container_port(9, 8080);
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        end_lease(9, &mut held, &mut ports, &path, uid).unwrap();
+        let bytes = reader.join().unwrap();
+        let mut frames = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            let n = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes[at + 4..at + 4 + n]).unwrap();
+            assert_eq!(body["op"], "remove");
+            assert_eq!(body["lease"], 9);
+            frames += 1;
+            at += 4 + n;
+        }
+        assert_eq!(frames, 2, "one remove for each held line");
+        assert!(held.is_empty());
+        assert_eq!(ports.get(9), None, "the port is released");
+        assert_eq!(crate::lease_records::container_port_of(9), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_send_keeps_the_state_for_the_next_pass() {
+        let dir = std::env::temp_dir().join(format!("ingress-end-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ports = PublishedPorts::open(
+            &dir.join("ports.json"),
+            PortRange::parse("20000-20999").unwrap(),
+        )
+        .unwrap();
+        ports.port_for(9).unwrap();
+        let mut held: HashMap<u64, BTreeSet<[u8; 32]>> = HashMap::new();
+        held.insert(9, BTreeSet::from([[7u8; 32]]));
+        let missing = dir.join("no-relay.sock");
+        assert!(end_lease(9, &mut held, &mut ports, &missing, 0).is_err());
+        assert_eq!(
+            held.get(&9).map(|g| g.len()),
+            Some(1),
+            "the line is still held"
+        );
+        assert_eq!(ports.get(9), Some(20000), "the port is still held");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
