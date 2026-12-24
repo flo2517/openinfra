@@ -406,6 +406,9 @@ pub async fn withdraw(
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
+    /// DP66: failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
+    pub restart_attempts: u32,
+    pub next_restart_ms: u64,
 }
 
 /// DP15: one gate state per database, kept across passes.
@@ -482,6 +485,8 @@ pub async fn recheck_write_gate(
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
+                restart_attempts: 0,
+                next_restart_ms: 0,
             });
         // DP28: this database's own epoch read.
         let read = match path.board {
@@ -557,6 +562,13 @@ pub async fn recheck_write_gate(
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
+                // DP66: the restarts of a paused database have the start loop's count and delays; after the
+                // limit the gate leaves it to its owner.
+                if state.restart_attempts >= crate::epoch_source::START_ATTEMPTS
+                    || now_ms < state.next_restart_ms
+                {
+                    continue;
+                }
                 let volume = database_volume_name(&record.workload_id);
                 if let Err(error) = engine
                     .start(
@@ -565,12 +577,16 @@ pub async fn recheck_write_gate(
                     )
                     .await
                 {
+                    state.restart_attempts += 1;
+                    let delay_ms = (1000u64 << state.restart_attempts.min(6)).min(60_000);
+                    state.next_restart_ms = now_ms + delay_ms;
                     failures.push(format!(
                         "{}: the container could not be started again: {error}",
                         record.workload_id
                     ));
                     continue;
                 }
+                state.restart_attempts = 0;
                 // DP27: only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;

@@ -250,7 +250,11 @@ fn fail_after_last_attempt(
 pub const START_ATTEMPTS: u32 = 10;
 
 /// The start loop's memory per database: failed attempts, and the earliest time of the next one.
-pub type StartMemory = std::collections::HashMap<String, (u32, u64)>;
+/// (failed attempts, earliest time of the next one, when the database was first seen up in this run of attempts).
+pub type StartMemory = std::collections::HashMap<String, (u32, u64, Option<u64>)>;
+
+/// DP65: a database that has run this long without a fall has its count of attempts back at zero.
+pub const UP_FOR_RESET_MS: u64 = 10 * 60 * 1000;
 
 /// What one start pass did.
 #[derive(Debug, Default)]
@@ -368,21 +372,47 @@ impl PgDatabaseAdmission {
             // DP37: the lock, then the clock and the record.
             let _operation = self.operations.lock().await;
             let now_ms = started.elapsed().as_millis() as u64;
-            if let Some((attempts, next_ms)) = memory.get(&id) {
-                if *attempts >= START_ATTEMPTS {
-                    // DP64: after the last attempt the database is Failed, not reported as running.
-                    if let Err(error) = fail_after_last_attempt(self.state.as_ref(), &id) {
-                        pass.refused.push((id.clone(), error));
-                    }
-                    continue;
-                }
-                if now_ms < *next_ms {
-                    continue;
-                }
-            }
             let Ok(record) = self.state.workload(&id) else {
                 continue;
             };
+            // DP65 / DP69: what Docker says about the container is read before the count is used.
+            let answer = match record.container_id.as_deref() {
+                Some(container) => Some(self.engine.inspect(container).await),
+                None => None,
+            };
+            let up = matches!(&answer, Some(Ok(observation)) if observation.running);
+            let (mut attempts, mut next_ms, mut up_since) =
+                memory.get(&id).copied().unwrap_or((0, 0, None));
+            if up {
+                // DP65: a database that has run for ten minutes without a fall starts counting afresh.
+                let since = *up_since.get_or_insert(now_ms);
+                if attempts > 0 && now_ms.saturating_sub(since) >= UP_FOR_RESET_MS {
+                    attempts = 0;
+                    next_ms = 0;
+                }
+            } else {
+                up_since = None;
+            }
+            memory.insert(id.clone(), (attempts, next_ms, up_since));
+            if attempts >= START_ATTEMPTS {
+                // DP69 / DP64: at the limit, a database that is down or gone is Failed, so the heartbeat does not
+                // report it running. One that answers and runs is left alone; no answer means look again.
+                let down = match &answer {
+                    None => true,
+                    Some(Ok(observation)) => !observation.running,
+                    Some(Err(agent_executor::ExecutorError::NotFound(_))) => true,
+                    Some(Err(_)) => false,
+                };
+                if down && !self.state.is_from_another_chain(&record) {
+                    if let Err(error) = fail_after_last_attempt(self.state.as_ref(), &id) {
+                        pass.refused.push((id.clone(), error));
+                    }
+                }
+                continue;
+            }
+            if now_ms < next_ms {
+                continue;
+            }
             // DP54: a database of another chain is not started until the operator confirms the change.
             if self.state.is_from_another_chain(&record) {
                 pass.refused.push((
@@ -417,10 +447,7 @@ impl PgDatabaseAdmission {
             }
             if let Err(reason) = &lease_ok {
                 // DP50: a refusal waits a minute before the next look.
-                memory.insert(
-                    id.clone(),
-                    (memory.get(&id).map_or(0, |(a, _)| *a), now_ms + 60_000),
-                );
+                memory.insert(id.clone(), (attempts, now_ms + 60_000, up_since));
                 pass.refused.push((id.clone(), reason.clone()));
                 continue;
             }
@@ -440,9 +467,9 @@ impl PgDatabaseAdmission {
                 )
                 .await;
             // DP51: every start is an attempt, and the next one waits longer.
-            let attempts = memory.get(&id).map_or(0, |(a, _)| *a) + 1;
+            let attempts = attempts + 1;
             let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
-            memory.insert(id.clone(), (attempts, now_ms + delay_ms));
+            memory.insert(id.clone(), (attempts, now_ms + delay_ms, None));
             // A tenant's stop or a lease end during the start wins: the container is taken down again.
             let still_wanted = self
                 .state

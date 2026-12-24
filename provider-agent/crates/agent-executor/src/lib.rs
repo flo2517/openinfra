@@ -4627,16 +4627,6 @@ impl DockerExecutor {
         ))
     }
 
-    /// DP61d: whether a container may still run. Only an answer that says it is down, or that it is gone,
-    /// says it does not; any other answer, including none from Docker, means it may run.
-    async fn may_still_run(&self, container_id: &str) -> bool {
-        match self.engine.inspect(container_id).await {
-            Ok(observation) => observation.running,
-            Err(ExecutorError::NotFound(_)) => false,
-            Err(_) => true,
-        }
-    }
-
     /// DP63: the containers that a managed database's record names. Their tenant records and their exits
     /// belong to the database's start loop, not to the tenant's pass.
     fn database_container_ids(&self) -> Result<std::collections::HashSet<String>, LocalStateError> {
@@ -4695,14 +4685,10 @@ impl DockerExecutor {
                         record.phase = WorkloadPhase::Running;
                     }
                     Err(error) => {
-                        // DP61d: only an answer that says it is down, or no container, counts as not running.
-                        let still_running = self.may_still_run(&container_id).await;
-                        warn!(workload_id = %record.workload_id, %error, still_running, "a managed database's groups are not back after a restart");
-                        record.phase = if still_running {
-                            WorkloadPhase::Failed
-                        } else {
-                            WorkloadPhase::Starting
-                        };
+                        // DP70: the record stays Starting whether or not Docker answers: stop_unenforced stops a
+                        // container that still runs without its groups, and the start loop starts it again with them.
+                        warn!(workload_id = %record.workload_id, %error, "a managed database's groups are not back after a restart");
+                        record.phase = WorkloadPhase::Starting;
                     }
                 }
                 self.save_workload(&record)?;
@@ -5793,8 +5779,19 @@ impl DockerExecutor {
     /// then be neither stopped nor removed, is stopped here (ADR-079 §4).
     async fn stop_unenforced(&self) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
+        let database_containers = self.database_container_ids()?;
         for record in self.state.workloads()? {
-            if !runs_without_its_rules(&record) {
+            // DP70: a tenant record that is Starting, its groups not applied, on a database's container.
+            let starting_without_rules = record.runtime == WorkloadRuntime::Container
+                && record.phase == WorkloadPhase::Starting
+                && record.security_group_rules.is_some()
+                && !record.security_groups_applied
+                && !agent_core::local_state::is_database_record_id(&record.workload_id)
+                && record
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|c| database_containers.contains(c));
+            if !runs_without_its_rules(&record) && !starting_without_rules {
                 continue;
             }
             let Some(container_id) = record.container_id.as_deref() else {
@@ -6624,15 +6621,9 @@ impl DockerExecutor {
             .apply_security_groups_or_fail(&mut record, container_id)
             .await
         {
-            // DP61c: the container was stopped, so nothing runs without its groups; the record stays Starting and
-            // the start loop tries again with its groups. Failed only when the container still runs.
-            // DP61d: only an answer that says it is down, or no container, counts as not running.
-            let still_running = self.may_still_run(container_id).await;
-            record.phase = if still_running {
-                WorkloadPhase::Failed
-            } else {
-                WorkloadPhase::Starting
-            };
+            // DP61c / DP70: the record stays Starting; the start loop tries again with its groups, and
+            // stop_unenforced stops the container if it still runs without them.
+            record.phase = WorkloadPhase::Starting;
             let _ = self.save_workload(&record);
             return Err(error.to_string());
         }
@@ -14897,10 +14888,11 @@ mod tests {
         assert!(engine.stopped.lock().expect("stopped").is_empty());
     }
 
-    /// DP61d: when Docker stops answering while the groups are set, the record is Failed, not Starting: a
-    /// container that may still run must not be taken for a stopped one.
+    /// DP61d / DP70: when Docker stops answering while the groups are set, the record stays Starting, so the
+    /// database is not ended for good; once Docker answers, the container that runs without its groups is stopped.
     #[tokio::test]
-    async fn dp61d_silent_docker_while_the_groups_fail_leaves_the_record_failed() {
+    async fn dp61d_silent_docker_while_the_groups_fail_keeps_the_record_starting_then_stops_the_container(
+    ) {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = executor(engine.clone(), directory.path(), 1);
@@ -14912,6 +14904,17 @@ mod tests {
             }),
         );
         let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        // A database record on the container, so the tenant record counts as a database's.
+        let mut database = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
         observe(&engine, &container_id, true);
         engine
             .security_group_failures
@@ -14936,8 +14939,23 @@ mod tests {
             .expect("record");
         assert_eq!(
             record.phase,
-            WorkloadPhase::Failed,
-            "a container Docker could not confirm as stopped is not taken for one that is"
+            WorkloadPhase::Starting,
+            "a silent Docker must not end the database"
+        );
+
+        // Docker answers again, and the container runs without its groups: it is stopped.
+        engine
+            .fail_inspect
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        engine.security_group_failures.lock().expect("lock").clear();
+        executor.stop_unenforced().await.expect("stop unenforced");
+        assert!(
+            engine
+                .stopped
+                .lock()
+                .expect("stopped")
+                .contains(&container_id),
+            "the container that runs without its groups is not stopped"
         );
     }
 
