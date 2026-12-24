@@ -173,15 +173,28 @@ async fn serves(verifier: &dyn ChainVerifier, lease: u64) -> Option<bool> {
     )
 }
 
-/// Closes, between two passes, what may no longer be served.
+/// Closes, between two passes, what may no longer be served. The age of the chain view and the
+/// leases are looked at side by side: a lease read that hangs never delays the first.
 async fn watch_chain(verifier: Arc<dyn ChainVerifier>, relay: RelayLink) {
+    tokio::join!(
+        watch_view(verifier.as_ref(), &relay),
+        watch_leases(verifier.as_ref(), &relay),
+    );
+}
+
+fn look_tick() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(LOOK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
+}
+
+async fn watch_view(verifier: &dyn ChainVerifier, relay: &RelayLink) {
     let mut view = ChainView {
         head: 0,
         advanced: Instant::now(),
     };
     let mut was_too_old = false;
-    let mut tick = tokio::time::interval(LOOK_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = look_tick();
     loop {
         tick.tick().await;
         let lag = tokio::time::timeout(LOOK_WITHIN, verifier.lag_status())
@@ -197,8 +210,15 @@ async fn watch_chain(verifier: Arc<dyn ChainVerifier>, relay: RelayLink) {
             );
             was_too_old = too_old;
         }
+    }
+}
+
+async fn watch_leases(verifier: &dyn ChainVerifier, relay: &RelayLink) {
+    let mut tick = look_tick();
+    loop {
+        tick.tick().await;
         for lease in relay.leases() {
-            if serves(verifier.as_ref(), lease).await == Some(false) {
+            if serves(verifier, lease).await == Some(false) {
                 relay.remove_lease(lease);
             }
         }
@@ -416,7 +436,9 @@ mod tests {
 mod relay_tests {
     use super::*;
     use agent_chain::ingress_wiring::RunningContainer;
-    use agent_chain::verifier::FinalizedHead;
+    use agent_chain::relay_wire::RelayLine;
+    use agent_chain::verifier::{ExpectedRuntimeVersion, FinalizedHead, RuntimeVersionInfo};
+    use agent_chain::ChainError;
 
     struct NoContainer;
 
@@ -440,6 +462,104 @@ mod relay_tests {
             announced: Some(head(announced)),
             finalized_head_stale: None,
         }
+    }
+
+    /// Docker does not answer either, so only the chain can end a line here.
+    struct UnreadContainer;
+
+    #[async_trait::async_trait]
+    impl RunningContainers for UnreadContainer {
+        async fn running(&self, _lease: u64) -> Result<Option<RunningContainer>, String> {
+            Err("no answer".into())
+        }
+    }
+
+    /// A node whose storage reads never answer, and whose head then stops moving.
+    struct Hung(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for Hung {
+        fn source_name(&self) -> &'static str {
+            "fake-hung"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            unimplemented!("the watch reads the lag and the leases")
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            unimplemented!("the watch reads the lag and the leases")
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            let stopped = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(LagStatus {
+                finalized: head(1),
+                announced: None,
+                finalized_head_stale: stopped.then_some(Duration::from_secs(120)),
+            })
+        }
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            std::future::pending().await
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!("the watch reads the lag and the leases")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            unimplemented!("the watch signs nothing")
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!("the watch signs nothing")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!("the watch signs nothing")
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            unimplemented!("the watch reads the lag and the leases")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            20
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_reads_that_hang_do_not_delay_closing_on_an_old_view() {
+        let folder = tempfile::tempdir().unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let relay = RelayLink::listen(
+            &folder.path().join("ingress").join("relay.sock"),
+            uid,
+            Arc::new(UnreadContainer),
+        )
+        .unwrap();
+        for lease in 1..=20 {
+            relay
+                .set(RelayLine {
+                    lease,
+                    host_port: "203.0.113.7:20000".into(),
+                    container: "10.88.0.5:8080".into(),
+                    container_id: "c".into(),
+                    container_port: 8080,
+                    genesis: [1; 32],
+                    provider: [2; 32],
+                    gateway: [3; 32],
+                    gateway_key: [4; 32],
+                    digest: [5; 32],
+                    expires: i64::MAX,
+                })
+                .unwrap();
+        }
+        let chain = Arc::new(Hung(false.into()));
+        tokio::spawn(watch_chain(chain.clone(), relay.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        chain.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(LOOK_EVERY + Duration::from_millis(100)).await;
+        assert!(relay.leases().is_empty());
     }
 
     #[test]
