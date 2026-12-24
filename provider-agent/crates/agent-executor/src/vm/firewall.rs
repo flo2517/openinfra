@@ -34,7 +34,7 @@ pub fn guard_script(slot: u32, tap: &str, guest: Ipv4Addr) -> String {
          iifname \"{tap}\" meta nfproto ipv6 drop\n  }}\n}}\n\
          table ip {nat}\n\
          delete table ip {nat}\n\
-         table ip {nat} {{\n  chain masquerade {{\n    \
+         table ip {nat} {{\n  chain guest_nat {{\n    \
          type nat hook postrouting priority srcnat; policy accept;\n    \
          ip saddr {guest} oifname != \"{tap}\" masquerade\n  }}\n}}\n"
     )
