@@ -530,3 +530,68 @@ func TestDeclareAndWithdrawAreTheMailboxCommands(t *testing.T) {
 		t.Fatalf("show without --file did not route to the slots: %v", err)
 	}
 }
+
+// TP6: a withdrawal whose PUT did not finish is pending. The slot stays occupied until it is
+// settled, and it can be withdrawn again; a settled withdrawal frees the slot.
+func TestAPendingWithdrawalKeepsTheSlotOccupied(t *testing.T) {
+	now := uint64(1798000000)
+	empty := make([]ingressSlotView, ingressSlotCount)
+	pending := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: "aa", Revision: 5, NotAfter: now + 60, Withdrawn: true, Pending: true},
+	}}
+	if !occupiedIngressSlot(0, pending, empty, now) {
+		t.Fatal("a pending withdrawal freed its slot before it was settled")
+	}
+	settled := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: "aa", Revision: 5, NotAfter: now + 60, Withdrawn: true},
+	}}
+	if occupiedIngressSlot(0, settled, empty, now) {
+		t.Fatal("a settled withdrawal still holds its slot")
+	}
+}
+
+// TP7 (occupancy side): a pending record of any kind is never handed to another gateway.
+func TestAPendingSlotIsNotChosenForAnotherGateway(t *testing.T) {
+	now := uint64(1798000000)
+	empty := make([]ingressSlotView, ingressSlotCount)
+	state := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: "aa", Revision: 5, NotAfter: now - 1, Pending: true},
+	}}
+	n, err := chooseIngressSlot(ingressSend{slot: -1}, state, empty, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("a pending slot was chosen for a new declaration")
+	}
+}
+
+// The declare and withdraw commands send the declaration the slot carries to the gateway's
+// intake. An accepted answer is success; any other answer is reported with the mailbox kept.
+func TestTheIntakeGetsTheDeclarationAndItsAnswerIsReported(t *testing.T) {
+	var got []byte
+	code := http.StatusNoContent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/ingress" {
+			t.Errorf("intake got %s %s", r.Method, r.URL.Path)
+		}
+		got, _ = io.ReadAll(r.Body)
+		w.WriteHeader(code)
+	}))
+	defer srv.Close()
+
+	d := gateway.IngressDeclaration{Label: "shop", Lease: 7, Port: 443, Revision: 9, Expiry: 1000}
+	if err := sendToIntake(srv.URL, d); err != nil {
+		t.Fatalf("accepted intake reported as failure: %v", err)
+	}
+	want, _ := encodeIngressFile(d)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("intake got a different body than the declaration")
+	}
+
+	code = http.StatusServiceUnavailable
+	err := sendToIntake(srv.URL, d)
+	if err == nil || !strings.Contains(err.Error(), "run the same command again") {
+		t.Fatalf("refused intake error %v does not say how to recover", err)
+	}
+}
