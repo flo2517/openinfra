@@ -550,3 +550,18 @@ func TestASnapshotThatNamesTheWrongEntryIsRefused(t *testing.T) {
 		t.Fatal("a snapshot that does not name the entry it covers must be refused")
 	}
 }
+
+// #800: each stop reason K9 cannot check says why, and a provider's own statement never passes.
+func TestUnverifiedStopReasonsSayWhy(t *testing.T) {
+	for _, reason := range []string{"PROVIDER_STATEMENT", "PROVIDER_FAULT", "ABANDONED", "GOVERNANCE", "TENANT_REQUESTED"} {
+		got := unverifiedStopReason(reason)
+		if !strings.HasPrefix(got, "not verified") {
+			t.Fatalf("%s must be not verified, got %q", reason, got)
+		}
+	}
+	for _, reason := range []string{"PROVIDER_STATEMENT", "PROVIDER_FAULT"} {
+		if !strings.Contains(unverifiedStopReason(reason), "never proof of a fault") {
+			t.Fatalf("%s must say a provider's statement is not proof, got %q", reason, unverifiedStopReason(reason))
+		}
+	}
+}
