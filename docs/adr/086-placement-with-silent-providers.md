@@ -82,7 +82,9 @@ After 200 blocks without activation, the tenant asks for another provider.
 - Cost per provider per day: 0.
 - Cost for the tenant: only when a placement fails. With today's calls, 5 + 207 = 212 units. As one call,
   about 210. The deposit is returned in full.
-- It needs no validator, and also covers a provider that answers but does not deploy.
+- It needs no validator, and also covers a provider that answers but does not start the lease.
+- It does not cover a provider that activates the lease and deploys nothing. The provider activates its own
+  lease, and an active lease can be neither cancelled nor replaced. See the threat model.
 - It is slow: 10 minutes for each silent provider met.
 - With today's calls alone it does not work, because the chain chooses the same provider again.
 
@@ -94,7 +96,8 @@ After 200 blocks without activation, the tenant asks for another provider.
 | Chain, per day (1,024 providers) | 294,912 transactions | 294,912 transactions | none | only failed placements |
 | Tenant, per normal placement | 207 units | 207 to 233 units | 207 units | 207 units |
 | Delay after the provider goes silent | 10 min | 10 min | 5 to 10 min | 10 min per attempt |
-| Sees a provider that does not deploy | no | no | no | yes |
+| Sees a provider that never activates the lease | no | no | no | yes |
+| Sees a provider that activates and deploys nothing | no | no | no | no |
 | Works without validators | yes | yes | no | yes |
 
 ## Decision (proposed)
@@ -123,7 +126,8 @@ A new signed call in `pallet-scheduling`, with the old lease and the same argume
    If no provider fits, everything is undone and the old lease stays.
 3. The providers already tried for this hash are left out. The chain keeps this list itself, three at most, so
    the caller cannot choose which providers to leave out. After the third the call is refused and the tenant
-   cancels. The list is removed when the lease starts or ends.
+   cancels. The list is removed when the lease starts or ends for good. A replacement also ends the old lease,
+   and that end keeps the list: otherwise the same provider would come back.
 4. The workload's hash, and so its specification, does not change. The tenant seals it again for the new
    provider, under the new lease number.
 5. An escrow on the old lease is returned to its payer by the cancel. The tenant funds the new lease.
@@ -154,6 +158,16 @@ After it, without a runtime change: `tenantctl` and the Control Plane use the ca
 
 ## Threat model
 
+- **A provider that activates the lease and deploys nothing.** Neither B nor C sees it: it may answer the
+  validators, and the lease has started. Three existing rules limit what it gains. It is paid only on the usage
+  it signs, and the tenant can dispute the escrow. The tenant can end the lease with `request_completion` and
+  ask again with a new hash. If it does not answer the validators' checks either, it falls below 50 % and is
+  placed last. What stays open: the tenant has to notice it, and a new request may reach the same provider.
+- **A provider at 0 that registers again.** A new account has the default of 50 %, so it is no longer placed
+  last. A new bond is the only cost. The rule sorts out failures, not a provider that is ready to pay a bond
+  each time.
+- **Rounds that stop closing.** A provider last scored 0 stays last until a round closes, even if it answers
+  again. It is still chosen when nobody else fits.
 - **Validators who agree to score an honest provider 0.** They could already lower its rank. They can now put
   it last. The committee is drawn for each round, the median needs a majority of those who submitted, and the
   round can be disputed. Placed last rather than removed limits the effect.
@@ -174,7 +188,8 @@ After it, without a runtime change: `tenantctl` and the Control Plane use the ca
 2. A provider without a score is not placed last. One that answers again gets its place back after one round.
 3. `schedule_workload` reads nothing more than before (benchmark).
 4. The Go ranking and the runtime agree on the new parity vectors.
-5. A replacement never returns a provider already tried, and is refused after the third.
+5. A replacement never returns a provider already tried, and is refused after the third. The test goes through
+   the real end of the old lease, not a stand-in.
 6. It is refused before 200 blocks, for another account, for a started or confirmed lease, and for a replica.
 7. When no provider fits, the old lease, its deposit and its escrow are unchanged.
 8. After it: the old capacity is free, the deposit is held once, and the old lease cannot be activated.
@@ -185,8 +200,9 @@ After it, without a runtime change: `tenantctl` and the Control Plane use the ca
 Moving a running workload (#62), paying for the time lost, removing old offers from storage, and changing what
 validators measure.
 
-## Open points for the reviewer
+## Recommendation on the two open points
 
-1. Placed last (proposed) or left out below the threshold? Left out gives a clear refusal when only silent
-   providers fit, but stops all placement if the scores are wrong or old.
-2. Three replacements per workload: enough? Each one adds 10 minutes.
+The security review and the project coordination agree on both. The owner still decides.
+
+1. **Placed last, not left out.** Left out would turn a failure of the validators into a full stop of placement.
+2. **Three replacements per workload are enough.** Each one adds 10 minutes, and the tenant can still cancel.
