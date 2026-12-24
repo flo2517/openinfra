@@ -696,7 +696,8 @@ func (w *Worker) waitBusy(ctx context.Context, item workloadapi.Workload, cause 
 	if err != nil {
 		return err
 	}
-	if refused && time.Since(first) >= w.retryPolicy.WaitLimit {
+	// CP23: a stop is not held to the limit: a stop that meets a busy line waits as before.
+	if refused && item.State != "STOPPING" && time.Since(first) >= w.retryPolicy.WaitLimit {
 		terminal := fmt.Errorf("giving up %s after its first refusal for %s (%s), the download included: %w", w.retryPolicy.WaitLimit, what, code, cause)
 		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
 			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
