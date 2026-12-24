@@ -234,6 +234,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn docker_root(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// IL44: true when the folder given as Docker's root is a probe that could not be compared with
+    /// Docker's own root, so its disk is believed, not verified. Image layers refuse that.
+    fn docker_root_unverified(&self) -> bool {
+        false
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -975,6 +980,8 @@ pub struct BollardEngine {
     image_bytes: std::sync::Mutex<HashMap<String, Option<u64>>>,
     /// CP14: Docker's root folder, once read; its disk is the one the pulls fill.
     disk_root: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// IL44: set when the probe could not be compared with Docker's root.
+    probe_unverified: std::sync::atomic::AtomicBool,
     /// CP14: the most bytes one pull may move (see `max_pull_bytes_setting`).
     max_pull_bytes: u64,
     /// ADR-079: what the isolation probe runs.
@@ -1059,6 +1066,7 @@ impl BollardEngine {
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
             image_bytes: Default::default(),
             disk_root: Default::default(),
+            probe_unverified: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
@@ -1086,6 +1094,7 @@ impl BollardEngine {
             docker,
             image_bytes: Default::default(),
             disk_root: Default::default(),
+            probe_unverified: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
@@ -1922,6 +1931,11 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 
 #[async_trait]
 impl ContainerEngine for BollardEngine {
+    fn docker_root_unverified(&self) -> bool {
+        self.probe_unverified
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
         self.ensure_pinned_image_present(image).await
     }
@@ -1964,6 +1978,8 @@ impl ContainerEngine for BollardEngine {
                         return None;
                     }
                     (Some(_), None) => {
+                        self.probe_unverified
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder, so the probe folder is not compared with it: make sure it is on Docker's disk"));
                     }
                     (None, _) => {
@@ -3601,6 +3617,12 @@ impl DockerExecutor {
         let Some(root) = self.engine.docker_root().await else {
             return false;
         };
+        // IL44: with the layers on, a probe that could not be compared with Docker's root is refused:
+        // its disk is only believed, and the layers' room would be checked on a guessed disk.
+        if self.engine.docker_root_unverified() {
+            warn!("image layers are on, but the probe folder could not be compared with Docker's root: refusing to start; put the probe on Docker's disk and make Docker's root readable here, or turn the layers off");
+            return false;
+        }
         let Ok((_, total)) = agent_core::layer_fetch::filesystem_space(&root) else {
             return false;
         };
