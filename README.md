@@ -108,7 +108,8 @@ It also generates development certificates and keys, and registers the validator
 ```bash
 # paid path: the chain spec of the dev chain (written by make dev-up under deployments/local/chain/)
 (cd provider-agent && cargo run -p agent-cli -- init --chain-spec ../deployments/local/chain/chain-spec-agent.json)
-# tests only, not paid: (cd provider-agent && cargo run -p agent-cli -- init --chain-mode off)
+# not paid, and it never activates a lease, so a Control Plane with a chain fails its workloads on it
+# (LEASE_NOT_ACTIVE): (cd provider-agent && cargo run -p agent-cli -- init --chain-mode off)
 (set -a; . ./.env; set +a; cd provider-agent && cargo run -p agent-cli -- join)
 ```
 
