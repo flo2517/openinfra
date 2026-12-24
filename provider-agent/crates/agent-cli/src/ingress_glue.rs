@@ -4,8 +4,23 @@
 //! that owns it. Partial settings are refused at start-up, never guessed.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_chain::published_ports::PortRange;
+use agent_chain::delivery::SpecDelivery;
+use agent_chain::gateway_registry::read_gateway_entry;
+use agent_chain::hybridkem::PrivateKey;
+use agent_chain::ingress_slots::SlotFloors;
+use agent_chain::ingress_wiring::{
+    pass, GatewayEntries, PassInput, RunningContainer, RunningContainers,
+};
+use agent_chain::published_ports::{PortRange, PublishedPorts};
+use agent_chain::verifier::ChainVerifier;
+use agent_core::challenge_gate::GatewayEntry;
+use agent_core::local_state::LocalState;
+use tracing::{info, warn};
+
+use crate::lease_records::local_lease_ids;
 
 pub const PORT_RANGE_ENV: &str = "OPENINFRA_AGENT_INGRESS_PORT_RANGE";
 pub const PUBLIC_IP_ENV: &str = "OPENINFRA_AGENT_INGRESS_PUBLIC_IP";
@@ -55,6 +70,102 @@ pub fn from_env(
         floors_path: state_dir.join("ingress-floors.json"),
         ports_path: state_dir.join("ingress-ports.json"),
     }))
+}
+
+/// The gateway registry, read from the finalized chain through the Agent's verifier.
+struct VerifierEntries(Arc<dyn ChainVerifier>);
+
+#[async_trait::async_trait]
+impl GatewayEntries for VerifierEntries {
+    async fn entry(&self, gateway: &[u8; 32]) -> Result<Option<GatewayEntry>, String> {
+        read_gateway_entry(self.0.as_ref(), gateway)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The container lookup until agent-executor's implementation lands: no container is found, so no
+/// line is sent. The switch is off by default, and this stub keeps the pass from sending anything.
+pub struct NoContainers;
+
+impl RunningContainers for NoContainers {
+    fn running(&self, _lease: u64) -> Option<RunningContainer> {
+        None
+    }
+}
+
+/// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
+/// is on. A failed chain or slot read keeps the existing lines; nothing is removed on a failure.
+pub fn spawn(
+    config: IngressConfig,
+    verifier: Arc<dyn ChainVerifier>,
+    delivery: Arc<SpecDelivery>,
+    local: Arc<LocalState>,
+    key: PrivateKey,
+    account: [u8; 32],
+) -> anyhow::Result<()> {
+    let mut floors = SlotFloors::open(&config.floors_path)
+        .map_err(|e| anyhow::anyhow!("ingress: the slot floors could not be opened: {e}"))?;
+    let mut ports = PublishedPorts::open(&config.ports_path, config.range)
+        .map_err(|e| anyhow::anyhow!("ingress: {e}"))?;
+    let entries = VerifierEntries(Arc::clone(&verifier));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let head = match verifier.finalized_head().await {
+                Ok(head) => head.number,
+                Err(e) => {
+                    warn!(error = %e, "ingress: no finalized head; this pass is skipped");
+                    continue;
+                }
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let leases = match local_lease_ids(&local) {
+                Ok(leases) => leases,
+                Err(e) => {
+                    warn!(error = %e, "ingress: the lease list could not be read; this pass is skipped");
+                    continue;
+                }
+            };
+            for lease in leases {
+                let fetched = match delivery.fetch_ingress_slots(lease, account).await {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(lease, error = %e, "ingress: the slots could not be fetched; existing lines are kept");
+                        continue;
+                    }
+                };
+                let input = PassInput {
+                    lease,
+                    provider: account,
+                    now,
+                    head_block: head,
+                    private_key: &key,
+                    floors: &mut floors,
+                    ports: &mut ports,
+                    public_ip: &config.public_ip,
+                    relay_socket: &config.relay_socket,
+                    relay_uid: config.relay_uid,
+                };
+                match pass(input, &fetched, &entries, &NoContainers).await {
+                    Ok(plan) => {
+                        for why in plan.refused {
+                            info!(lease, "ingress: {why}");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(lease, error = %e, "ingress: the relay could not be reached; existing lines are kept")
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]

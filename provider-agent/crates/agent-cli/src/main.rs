@@ -8,7 +8,6 @@ mod endpoint_publish;
 mod event_emit;
 mod float;
 mod image_layers_source;
-#[allow(dead_code)]
 mod ingress_glue;
 mod lease_records;
 mod mesh;
@@ -2051,6 +2050,31 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 }
             } else {
                 info!("secret-sync: off (secret_sync.enabled is not set): no pass runs");
+            }
+            // ADR-069 Amendment 5: the ingress pass, off unless OPENINFRA_AGENT_INGRESS_PORT_RANGE is set.
+            let ingress_state = config
+                .executor
+                .state_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            match ingress_glue::from_env(|k| env::var(k).ok(), &ingress_state) {
+                Ok(None) => {}
+                Ok(Some(cfg)) => match (delivery.clone(), sync_key.clone()) {
+                    (Some(ingress_delivery), Some(key)) => ingress_glue::spawn(
+                        cfg,
+                        Arc::clone(verifier),
+                        ingress_delivery,
+                        Arc::clone(&local_state),
+                        key,
+                        account,
+                    )?,
+                    _ => warn!(
+                        "ingress: the port range is set, but this Agent has no encryption key or \
+                         delivery component: the ingress pass is not running"
+                    ),
+                },
+                Err(e) => anyhow::bail!("ingress: {e}"),
             }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
