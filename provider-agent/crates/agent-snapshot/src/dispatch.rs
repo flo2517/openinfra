@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use agent_chain::return_channel::{PutAnswer, ReturnChannel};
 
+use crate::return_record;
+
 /// The largest body a held-entry read accepts. The mailbox refuses a return above 1 MiB, so a
 /// longer answer cannot be the entry.
 const MAX_RETURN_ENTRY: usize = 1 << 20;
@@ -82,6 +84,8 @@ pub enum Done {
 /// the dispatch runs on the caller's thread.
 pub trait Dispatch {
     fn submit(&mut self, job: Job, now: Instant);
+    /// The lease has no copies left to send: its lanes drop what they hold for it.
+    fn forget(&mut self, lease: u64, now: Instant);
     fn drain(&mut self, now: Instant) -> Vec<Done>;
 }
 
@@ -105,9 +109,6 @@ pub trait LeaseMailboxes {
 pub const LANE_WAIT_BASE: Duration = Duration::from_secs(30);
 pub const LANE_WAIT_CAP: Duration = Duration::from_secs(600);
 
-/// The most copies a lane holds waiting to be sent. A new copy beyond it is left to the next check.
-pub const LANE_QUEUE_CAP: usize = 64;
-
 /// A queued copy and the mailbox it is for.
 #[derive(Clone)]
 pub struct Item {
@@ -117,6 +118,8 @@ pub struct Item {
 
 /// A lane's work, as its mailbox's commands.
 enum Command {
+    /// The lease's window has closed; nothing queued for it is sent any more.
+    Forget { lease: u64 },
     Store {
         lease: u64,
         sequence: u64,
@@ -172,6 +175,38 @@ pub struct Lane {
     waits: BTreeMap<u64, Wait>,
 }
 
+/// The lease a command is for.
+fn command_lease(command: &Command) -> u64 {
+    match command {
+        Command::Forget { lease } | Command::Store { lease, .. } | Command::Check { lease, .. } => {
+            *lease
+        }
+    }
+}
+
+/// Whether a mailbox's held bytes are the same copy as `expected`. The sealed manifest, the identity
+/// and the storage must agree; the signing key may differ. A copy re-signed under a rotated key is the
+/// same backup, and a mailbox refuses to replace a sequence it holds, so the Agent does not send the
+/// new bytes for it: that would block every newer copy behind it.
+fn same_copy(held: &[u8], expected: &[u8]) -> bool {
+    if held == expected {
+        return true;
+    }
+    match (
+        return_record::decode_entry(held),
+        return_record::decode_entry(expected),
+    ) {
+        (Ok((a, sealed_a)), Ok((b, sealed_b))) => {
+            a.fields.identity == b.fields.identity
+                && a.fields.sealed_manifest_hash == b.fields.sealed_manifest_hash
+                && a.fields.bucket == b.fields.bucket
+                && a.fields.storage == b.fields.storage
+                && sealed_a == sealed_b
+        }
+        _ => false,
+    }
+}
+
 impl Lane {
     pub fn new(base: &str) -> Self {
         Self {
@@ -199,9 +234,6 @@ impl Lane {
         if self.refused.contains(&key) {
             return;
         }
-        if !self.lacking.contains_key(&key) && self.lacking.len() >= LANE_QUEUE_CAP {
-            return;
-        }
         self.lacking.insert(
             key,
             Item {
@@ -209,6 +241,15 @@ impl Lane {
                 port: Arc::clone(port),
             },
         );
+    }
+
+    /// Drops everything queued for a lease whose copies are all forgotten.
+    fn forget(&mut self, lease: u64) {
+        self.commands
+            .retain(|command| command_lease(command) != lease);
+        self.lacking.retain(|(l, _), _| *l != lease);
+        self.refused.retain(|(l, _)| *l != lease);
+        self.waits.remove(&lease);
     }
 
     /// Whether the lane has a command or a copy queued at all.
@@ -294,6 +335,7 @@ impl Lane {
 
     fn run_command(&mut self, command: Command, out: &mut Vec<Event>) {
         match command {
+            Command::Forget { lease } => self.forget(lease),
             Command::Store {
                 lease,
                 sequence,
@@ -305,7 +347,7 @@ impl Lane {
                 let mut from = None;
                 for (copy_sequence, copy) in &older {
                     match port.held(lease, *copy_sequence) {
-                        Ok(Some(held)) if held == **copy => {}
+                        Ok(Some(held)) if same_copy(&held, copy) => {}
                         _ => {
                             from = Some(*copy_sequence);
                             break;
@@ -329,7 +371,7 @@ impl Lane {
                 let mut from = None;
                 for (copy_sequence, copy) in &copies {
                     match port.held(lease, *copy_sequence) {
-                        Ok(Some(held)) if held == **copy => {}
+                        Ok(Some(held)) if same_copy(&held, copy) => {}
                         Ok(_) => {
                             verdict = Verdict::Lacks;
                             from = Some(*copy_sequence);
@@ -440,6 +482,12 @@ impl Tally {
         }
     }
 
+    /// Drops the jobs of a lease that is forgotten; a job the lanes never answer is left to the cap.
+    fn forget_lease(&mut self, lease: u64) {
+        self.stores.retain(|(l, _), _| *l != lease);
+        self.checks.retain(|_, (l, _, _)| *l != lease);
+    }
+
     fn take(&mut self) -> Vec<Done> {
         std::mem::take(&mut self.done)
     }
@@ -534,6 +582,14 @@ impl Dispatch for LocalDispatch<'_> {
                         });
                 }
             }
+        }
+        self.pump(now);
+    }
+
+    fn forget(&mut self, lease: u64, now: Instant) {
+        self.tally.forget_lease(lease);
+        for lane in self.lanes.values_mut() {
+            lane.command(Command::Forget { lease });
         }
         self.pump(now);
     }
@@ -758,10 +814,119 @@ impl Dispatch for MailboxDispatch {
         }
     }
 
+    fn forget(&mut self, lease: u64, _now: Instant) {
+        self.tally.forget_lease(lease);
+        // A full queue drops this forget; the lane keeps its copies until the next forget of the lease.
+        for tx in self.workers.values() {
+            let _ = tx.try_send(Command::Forget { lease });
+        }
+    }
+
     fn drain(&mut self, _now: Instant) -> Vec<Done> {
         while let Ok(event) = self.events_rx.try_recv() {
             self.tally.apply(event);
         }
         self.tally.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// A mailbox that answers wait for lease 1 and taken for every other lease.
+    struct StuckOnLeaseOne;
+
+    impl MailboxPort for StuckOnLeaseOne {
+        fn put(&self, lease: u64, _entry: &[u8]) -> PutAnswer {
+            if lease == 1 {
+                PutAnswer::Later("stuck".into())
+            } else {
+                PutAnswer::Taken
+            }
+        }
+
+        fn held(&self, _lease: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+    }
+
+    /// Copies waiting on a stuck lease must not stop another lease's copy from being sent.
+    #[test]
+    fn a_lane_full_of_copies_waiting_on_one_lease_still_sends_another_lease() {
+        let port: Arc<dyn MailboxPort> = Arc::new(StuckOnLeaseOne);
+        let mut lane = Lane::new("m");
+        for sequence in 1..=70u64 {
+            lane.command(Command::Store {
+                lease: 1,
+                sequence,
+                entry: Arc::new(vec![sequence as u8]),
+                older: Vec::new(),
+                port: Arc::clone(&port),
+            });
+        }
+        lane.command(Command::Store {
+            lease: 2,
+            sequence: 1,
+            entry: Arc::new(vec![9]),
+            older: Vec::new(),
+            port: Arc::clone(&port),
+        });
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for _ in 0..500 {
+            if !lane.step(now, &mut out) {
+                break;
+            }
+        }
+        assert!(
+            out.iter().any(|event| matches!(
+                event,
+                Event::Put {
+                    lease: 2,
+                    answer: PutAnswer::Taken,
+                    ..
+                }
+            )),
+            "the other lease's copy was never sent: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_under_a_rotated_key_is_the_same_copy_as_the_one_held() {
+        use crate::return_record::{self, Identity, Storage};
+        use agent_core::composite::{CompositeKeyPair, ParamSet};
+        let identity = Identity {
+            chain_genesis: [0x41; 32],
+            lease_id: 4,
+            snapshot_id: [0x51; 32],
+            order_sequence: 1,
+        };
+        let (sealed, bucket) =
+            return_record::seal_manifest(&[0x11; 32], &identity, &[7u8; 40]).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&sealed).into();
+        let old = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x55; 64]).unwrap();
+        let new = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x44; 64]).unwrap();
+        let under_old = return_record::encode_entry(
+            &return_record::sign(identity, hash, bucket, Storage::Inline, &old).unwrap(),
+            Some(&sealed),
+        )
+        .unwrap();
+        let under_new = return_record::encode_entry(
+            &return_record::sign(identity, hash, bucket, Storage::Inline, &new).unwrap(),
+            Some(&sealed),
+        )
+        .unwrap();
+        assert_ne!(under_old, under_new);
+        assert!(same_copy(&under_old, &under_new));
+        let mut other = identity;
+        other.order_sequence = 2;
+        let different = return_record::encode_entry(
+            &return_record::sign(other, hash, bucket, Storage::Inline, &new).unwrap(),
+            Some(&sealed),
+        )
+        .unwrap();
+        assert!(!same_copy(&under_old, &different));
     }
 }

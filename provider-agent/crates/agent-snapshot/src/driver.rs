@@ -163,7 +163,7 @@ impl<'a> Driver<'a> {
         if self.stop.stopped() || !fresh {
             return Ok(None);
         }
-        self.prune_sent(finalized, lease_end);
+        self.prune_sent(finalized, lease_end, now);
         self.check_one_lease(finalized, lease_end, now);
         let eligible: Vec<([u8; 32], u64)> = ready
             .iter()
@@ -203,7 +203,7 @@ impl<'a> Driver<'a> {
         );
         // Trimmed after the store is handed over: the lanes hold the older copies they may still
         // need, and the spool keeps only what the mailbox could be given back.
-        self.keep_per_lease(lease);
+        self.keep_per_lease(lease, now);
         Ok(Some(lease))
     }
 
@@ -237,7 +237,7 @@ impl<'a> Driver<'a> {
                         sequence,
                         "every mailbox refused the entry for good; the sent copy is forgotten"
                     );
-                    self.forget(lease, sequence);
+                    self.forget(lease, sequence, now);
                 }
                 Done::Checked {
                     outcome: Checked::Held,
@@ -265,17 +265,25 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn forget(&mut self, lease: u64, sequence: u64) {
+    /// Forgets one sent copy. When the lease has none left, the dispatch drops what its lanes hold for it.
+    fn forget(&mut self, lease: u64, sequence: u64, now: Instant) {
         if let Err(e) = self.spool.forget_sent(lease, sequence) {
             tracing::warn!(lease, sequence, error = %e, "a sent return entry could not be removed");
         }
         self.unreadable_logged.remove(&(lease, sequence));
+        let lease_has_copies = self
+            .spool
+            .sent()
+            .map_or(true, |sent| sent.iter().any(|(l, _, _)| *l == lease));
+        if !lease_has_copies {
+            self.dispatch.forget(lease, now);
+        }
     }
 
     /// Forgets the sent copies whose mailbox window has closed. The window closes a retention after the
     /// lease ends. With the lease end unreadable, a copy is kept, logged once, and forgotten once
     /// [`UNREADABLE_END_BLOCKS`] have passed since it was sent: by then its window has closed.
-    fn prune_sent(&mut self, finalized: u64, lease_end: &dyn Fn(u64) -> Option<u64>) {
+    fn prune_sent(&mut self, finalized: u64, lease_end: &dyn Fn(u64) -> Option<u64>, now: Instant) {
         let sent = match self.spool.sent() {
             Ok(sent) => sent,
             Err(e) => {
@@ -309,7 +317,7 @@ impl<'a> Driver<'a> {
                 }
             };
             if expired {
-                self.forget(lease, sequence);
+                self.forget(lease, sequence, now);
             } else {
                 kept.insert(lease);
             }
@@ -320,7 +328,7 @@ impl<'a> Driver<'a> {
     /// Keeps at most [`SENT_PER_LEASE`] sent copies of the lease: the oldest go first. The mailbox keeps
     /// no more than that per lease either. Called after a store is handed over, so the copies before
     /// the new one are still sent with it.
-    fn keep_per_lease(&mut self, lease: u64) {
+    fn keep_per_lease(&mut self, lease: u64, now: Instant) {
         let sent = match self.spool.sent() {
             Ok(sent) => sent,
             Err(e) => {
@@ -335,7 +343,7 @@ impl<'a> Driver<'a> {
             .collect();
         let excess = sequences.len().saturating_sub(SENT_PER_LEASE);
         for sequence in sequences.into_iter().take(excess) {
-            self.forget(lease, sequence);
+            self.forget(lease, sequence, now);
         }
     }
 
@@ -1108,5 +1116,86 @@ mod tests {
         let mut served = vec![first, second];
         served.sort_unstable();
         assert_eq!(served, vec![4, 5]);
+    }
+
+    /// A mailbox that holds a copy under the old key still takes the next backup: the copy is the same
+    /// one, so it is not sent again, and the new entry is not held behind it.
+    #[test]
+    fn a_mailbox_holding_a_copy_under_an_old_key_takes_the_next_backup() {
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let old = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x55; 64]).unwrap();
+        let new = key();
+        let m = Arc::new(Mailbox::default());
+        let t0 = Instant::now();
+        {
+            let mut d = driver(
+                &spool,
+                &runner,
+                &old,
+                dispatch_for(named(&[("m", &m)])),
+                Duration::ZERO,
+                t0,
+            );
+            tick(&mut d, 11, t0, &[(TENANT_A, LEASE)]);
+        }
+        assert_eq!(m.taken(), vec![1]);
+        {
+            let later = t0 + Duration::from_secs(60);
+            let mut d = driver(
+                &spool,
+                &runner,
+                &new,
+                dispatch_for(named(&[("m", &m)])),
+                Duration::ZERO,
+                later,
+            );
+            tick(&mut d, 12, later, &[(TENANT_A, LEASE)]);
+        }
+        assert_eq!(m.taken(), vec![1, 2], "the next backup reaches the mailbox");
+        assert_eq!(
+            m.attempts(),
+            vec![1, 2],
+            "the copy the mailbox holds is not sent again"
+        );
+    }
+
+    /// Once every copy of a lease is forgotten, its lanes drop what they hold: a mailbox that comes back
+    /// after the window closed gets nothing for the lease.
+    #[test]
+    fn a_lease_whose_copies_are_all_forgotten_leaves_no_work_in_the_lanes() {
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let m = Arc::new(Mailbox::default());
+        m.set_off(true);
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        tick(&mut d, 11, t0, &[(TENANT_A, LEASE)]);
+        assert_eq!(spool.sent().unwrap().len(), 1);
+        let ended = |_: u64| Some(100u64);
+        let closed = t0 + Duration::from_secs(60);
+        d.observe_head(100 + MAILBOX_RETENTION_BLOCKS + 1, closed);
+        d.round(&[], &ended, closed).unwrap();
+        assert!(
+            spool.sent().unwrap().is_empty(),
+            "the copy's window has closed"
+        );
+        let before = m.attempts();
+        m.set_off(false);
+        for k in 1..=10u64 {
+            let now = closed + Duration::from_secs(60 * k);
+            d.observe_head(100 + MAILBOX_RETENTION_BLOCKS + 1 + k, now);
+            d.round(&[], &ended, now).unwrap();
+        }
+        assert_eq!(m.attempts(), before, "no send for the forgotten lease");
+        assert!(m.taken().is_empty());
     }
 }
