@@ -815,6 +815,8 @@ impl CloudHypervisorEngine {
         }
         for path in [
             socket_path.to_path_buf(),
+            // cloud-hypervisor's lock on its API socket; a killed VMM does not remove it.
+            PathBuf::from(format!("{}.lock", socket_path.display())),
             socket_path.with_extension("guard.nft"),
             socket_path.with_extension("seed.iso"),
             socket_path.with_extension("serial.log"),
