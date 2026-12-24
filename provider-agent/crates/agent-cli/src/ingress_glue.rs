@@ -331,12 +331,14 @@ pub async fn install_challenges(
 
 /// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
 /// is on. A failed chain or slot read keeps the existing lines; nothing is removed on a failure.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     config: IngressConfig,
     verifier: Arc<dyn ChainVerifier>,
     delivery: Arc<SpecDelivery>,
     local: Arc<LocalState>,
     key: PrivateKey,
+    previous: agent_chain::previous_keys::PreviousKeys,
     account: [u8; 32],
     challenge: ChallengeSetup,
 ) -> anyhow::Result<()> {
@@ -423,12 +425,15 @@ pub fn spawn(
                         continue;
                     }
                 }
+                // RA10 (#793): a declaration sealed before a rotation still opens with a replaced key.
+                let replaced = previous.current();
                 let input = PassInput {
                     lease,
                     provider: account,
                     now,
                     head_block: head,
                     private_key: &key,
+                    previous: replaced.as_slice(),
                     floors: &mut floors,
                     ports: &mut ports,
                     public_ip: &config.public_ip,
