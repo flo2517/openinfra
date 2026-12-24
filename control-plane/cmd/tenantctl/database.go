@@ -14,16 +14,12 @@ import (
 // directory first, then submits the spec with those files. The keys are on disk before anything is sent, so
 // a database is never created whose keys the tenant does not hold. If the submit fails, the keys are kept and
 // the command prints how to retry with them.
-const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]
-       tenantctl database connect --dir <database-directory> --address <private-ipv4> [--show-password]`
+const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]`
 
 func runDatabase(args []string, stdout, stderr io.Writer) error {
-	if len(args) > 0 && args[0] == "connect" {
-		return runConnect(args[1:], stdout, stderr)
-	}
 	if len(args) == 0 || args[0] != "create" {
 		fmt.Fprintln(stderr, databaseUsage)
-		return errors.New("a `database` subcommand is required (`create` or `connect`)")
+		return errors.New("a `database` subcommand is required (`create`)")
 	}
 	rest := args[1:]
 	dir, rest, err := takeValue(rest, "--dir")
