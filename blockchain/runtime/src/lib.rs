@@ -492,7 +492,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // Amendment 7), in new storage. No call changes and no migration.
     // 41 -> 42: submit_proof and its storage are removed, with a migration that
     // clears it (ADR-047 Amendment 6).
-    spec_version: 42,
+    // 42 -> 43: commitments of the storage nodes, their challenge windows and the
+    // validators' service addresses (ADR-080), in new storage. No migration.
+    spec_version: 43,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -661,7 +663,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // gpu_count in both schedule calls.
     // 25 -> 26: network-validator's clear_round and the gateway's update.
     // 26 -> 27: submit_proof leaves the call space. No other call is re-encoded.
-    transaction_version: 27,
+    // 27 -> 28: bucket storage's calls 2 to 10 and network-validator's
+    // set_service_address.
+    transaction_version: 28,
     system_version: 1,
 };
 
