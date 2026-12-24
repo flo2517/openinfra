@@ -51,4 +51,5 @@ deployments/testnet/material/
 /out/
 
 # Local go build output of the admin command (never commit)
+/control-plane/controlplane
 /control-plane/controlplane-admin

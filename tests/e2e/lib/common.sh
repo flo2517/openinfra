@@ -105,7 +105,7 @@ save_failure_diagnostics() {
     [[ -n "$f" && -f "$f" ]] && cp "$f" "$dir/process-$(basename "$(dirname "$f")")-$(basename "$f")" 2>/dev/null || true
   done <"$_diag_work_logs"
   psql_exec "SELECT workload_id, state, provider_id, lease_id, attempt_count, error_code, last_error, next_attempt_at, updated_at FROM workloads ORDER BY updated_at DESC LIMIT 20" \
-    >"$dir/workloads.txt" 2>&1 || true
+    >"$dir/workloads.log" 2>&1 || true
 }
 
 run_cleanups() {
@@ -732,12 +732,19 @@ start_extra_controlplane_worker() {
     export SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/bridge-key.pem"
     export CONTROL_PLANE_GRPC_ADDR="127.0.0.1:${grpc_port}"
     export CONTROL_PLANE_HTTP_ADDR="127.0.0.1:${http_port}"
+    # The OpenStack API defaults to 127.0.0.1:8087, which the main stack's
+    # Control Plane already holds (its Compose port). Give each extra worker
+    # its own port, derived from its dashboard port so it stays unique per i.
+    export OPENSTACK_API_HTTP_ADDR="127.0.0.1:$((http_port + 100))"
     export TLS_CERT_FILE="$repo_root/deployments/local/certs/server.crt"
     export TLS_KEY_FILE="$repo_root/deployments/local/certs/server.key"
     export TLS_CLIENT_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
     export AGENT_CLIENT_TLS_CERT_FILE="$repo_root/deployments/local/certs/client.crt"
     export AGENT_CLIENT_TLS_KEY_FILE="$repo_root/deployments/local/certs/client.key"
     export AGENT_CLIENT_TLS_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
+    # Same dev setting as the Compose control-plane service (deployments/docker-compose.yml): the
+    # dev Agents may announce a private Docker address, so an extra worker must accept it too.
+    export OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS=true
     exec "$E2E_BIN_DIR/controlplane" >"$work_dir/controlplane.log" 2>&1
   ) &
   local worker_pid=$!

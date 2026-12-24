@@ -1748,6 +1748,10 @@ async fn run_predeploy_verification(
         .read_confirmation(lease_id)
         .await
         .map_err(verification_error)?;
+    agent_chain::chain_records::compare_with_lease(local_state, account, lease_id, &lease)
+        .map_err(|error| {
+            PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
+        })?;
     let records = local_state
         .workloads_for_lease(&req.lease_id)
         .map_err(|error| {
@@ -1789,8 +1793,11 @@ async fn run_predeploy_verification(
             )));
         }
     }
-
-    Ok(())
+    local_state
+        .expect_workload(&req.workload_id, &req.lease_id, lease.resource_hash)
+        .map_err(|error| {
+            PreDeployRefusal::VerificationError(format!("local state write failed: {error}"))
+        })
 }
 
 #[cfg(test)]
@@ -4902,7 +4909,8 @@ mod tests {
         let image =
             "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, image));
+        let lease = lease_for(account, &definition, image);
+        chain.with_lease(7, &lease);
         // An on-chain-scheduled lease: the confirmation is keyed on this
         // record (an off-chain create_lease lease has none and is never
         // confirmed -- the worker skips it).
@@ -4935,6 +4943,7 @@ mod tests {
             Some(submitter),
             AgentConfig::default(),
         );
+        let state = Arc::clone(&server.local_state);
         let response = drive_deploy(
             server,
             receiver,
@@ -4950,6 +4959,8 @@ mod tests {
         .expect("a matching push deploys");
         assert!(response.success);
         assert_eq!(response.container_id, "container-1");
+        let kept = state.kept_commitment("workload-7", "7");
+        assert_eq!(kept.expect("read"), Some(lease.resource_hash));
 
         // The confirmation lands: the worker submitted it and the marker was
         // re-read from (simulated) verified finalized state -- the relay's
