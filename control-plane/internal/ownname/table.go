@@ -245,6 +245,27 @@ func (t *Table) Serve(name string) (uint64, error) {
 	return 0, ErrNotLive
 }
 
+// ServeAll returns every live lease that holds the name, sorted. A name reaches each of them in
+// turn (the same customer's replicas), and no other lease. A name with no live lease gives none.
+func (t *Table) ServeAll(name string) []uint64 {
+	t.mu.Lock()
+	h, ok := t.names[name]
+	if !ok {
+		t.mu.Unlock()
+		return nil
+	}
+	leases := leasesOf(h)
+	t.mu.Unlock()
+	sort.Slice(leases, func(i, j int) bool { return leases[i] < leases[j] })
+	live := leases[:0]
+	for _, l := range leases {
+		if t.live(l) {
+			live = append(live, l)
+		}
+	}
+	return live
+}
+
 // StateOf returns the state of name: its tenant and every record hash held for it.
 func (t *Table) StateOf(name string) HolderState {
 	t.mu.Lock()
