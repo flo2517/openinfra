@@ -2838,6 +2838,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             layer = layer.with_shared_tenant_gate(gate.clone());
         }
         let router = tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(mtls::HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(mtls::HTTP2_KEEPALIVE_TIMEOUT))
             .layer(layer)
             .add_service(service);
         if tenant_listener_settings.enabled {
