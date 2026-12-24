@@ -72,17 +72,18 @@ function clearFigures() {
   document.getElementById('deploy-errors').hidden = true;
   // CR16: the private network view is a chain figure too; it is cleared with the rest.
   document.getElementById('mesh-body').replaceChildren();
-  document.getElementById('mesh-status').textContent = '';
+  // A read still in flight when the gate closes must not leave its view blank without a reason.
+  document.getElementById('mesh-status').textContent = 'Runtime non vérifié : aucun réseau lu.';
   // CR16: the bucket pointer view, the same rule.
   const bucketDetail = document.getElementById('bucket-detail');
   bucketDetail.hidden = true;
   for (const dd of bucketDetail.querySelectorAll('dd')) dd.textContent = '';
-  document.getElementById('bucket-status').textContent = '';
+  document.getElementById('bucket-status').textContent = 'Runtime non vérifié : aucun pointeur lu.';
   // CR16: the queue record view, the same rule.
   const queueDetail = document.getElementById('queue-detail');
   queueDetail.hidden = true;
   for (const dd of queueDetail.querySelectorAll('dd')) dd.textContent = '';
-  document.getElementById('queue-status').textContent = '';
+  document.getElementById('queue-status').textContent = 'Runtime non vérifié : aucune file lue.';
 }
 
 async function main() {

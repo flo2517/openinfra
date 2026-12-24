@@ -95,6 +95,11 @@ enum Outcome {
     /// the runtime removed it (the capacity release is the runtime's own
     /// effect; the Agent's observable is the record's absence).
     Abandoned,
+    /// The record was already gone before this Agent sent anything: a
+    /// tenant's cancel landed at the same moment, or an earlier process
+    /// abandoned the lease. This Agent did not abandon it, so it attests
+    /// nothing (AB2).
+    AlreadyGone,
     /// A deploy confirmation landed for this lease between discovery and
     /// submission (the marker reads non-zero): there is nothing to abandon
     /// -- the runtime would refuse with `AlreadyDeployConfirmed` -- and a
@@ -106,6 +111,17 @@ enum Outcome {
     /// re-discovery) resumes it -- the same recovery shape the confirmation
     /// flow's restart rescan gives.
     Pending(Option<ChainError>),
+}
+
+/// Where an abandonment the Agent has seen land is written: the provider's
+/// signed event log (ADR-039 Amendment 6). The emitter implements it in
+/// agent-api, which depends on this crate; tests record into a Vec.
+pub trait AbandonedSink: Send + Sync {
+    /// The lease `lease_id` was abandoned. `workload_id_hash` is the
+    /// commitment its scheduling record carried. The Agent knows only that the
+    /// lease did not start in time, and the fault may be its own; the hash is
+    /// the only name it has for the lease.
+    fn abandoned(&self, lease_id: u64, workload_id_hash: [u8; 32]);
 }
 
 /// The single-flight provider-signed abandonment queue (Phase B's fail-closed
@@ -144,6 +160,19 @@ impl AbandonSubmitter {
         account: [u8; 32],
         timing: SubmitTiming,
     ) -> Self {
+        Self::with_timing_and_sink(verifier, identity, account, timing, None)
+    }
+
+    /// Builds the submitter with explicit timing and, when attestation is on,
+    /// the sink that writes each abandonment the Agent sees land (ADR-039
+    /// Amendment 6).
+    pub fn with_timing_and_sink(
+        verifier: Arc<dyn ChainVerifier>,
+        identity: Arc<dyn IdentityManager>,
+        account: [u8; 32],
+        timing: SubmitTiming,
+        sink: Option<Arc<dyn AbandonedSink>>,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let in_flight = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let worker = AbandonWorker {
@@ -152,6 +181,7 @@ impl AbandonSubmitter {
             account,
             timing,
             in_flight: Arc::clone(&in_flight),
+            sink,
         };
         tokio::spawn(async move {
             worker.run(rx).await;
@@ -200,11 +230,24 @@ struct AbandonWorker {
     account: [u8; 32],
     timing: SubmitTiming,
     in_flight: Arc<Mutex<std::collections::HashSet<u64>>>,
+    sink: Option<Arc<dyn AbandonedSink>>,
 }
 
 impl AbandonWorker {
+    /// The commitment the scheduling record carries, read before the
+    /// abandonment removes the record. `None` when the record is already gone
+    /// (an earlier process abandoned the lease) or the read fails: no entry
+    /// is written then, because the Agent cannot name the lease's hash.
+    async fn scheduled_hash(&self, lease_id: u64) -> Option<[u8; 32]> {
+        match self.verifier.read_scheduled(lease_id).await {
+            Ok(Some(record)) => Some(record.workload_id_hash),
+            _ => None,
+        }
+    }
+
     async fn run(self, mut rx: mpsc::UnboundedReceiver<u64>) {
         while let Some(lease_id) = rx.recv().await {
+            let scheduled_hash = self.scheduled_hash(lease_id).await;
             let outcome = self.process(lease_id).await;
             match outcome {
                 Outcome::Abandoned => {
@@ -212,6 +255,16 @@ impl AbandonWorker {
                         lease_id,
                         "lease abandoned on chain: capacity released, ScheduledLeases record removed \
                          (abandon_unstarted_lease -- the permissionless release path reused per ADR-044 §2)"
+                    );
+                    if let (Some(sink), Some(hash)) = (self.sink.as_ref(), scheduled_hash) {
+                        sink.abandoned(lease_id, hash);
+                    }
+                }
+                Outcome::AlreadyGone => {
+                    info!(
+                        lease_id,
+                        "lease record already gone before this Agent sent its abandonment: \
+                         not this Agent's abandonment, so nothing is attested"
                     );
                 }
                 Outcome::ConfirmedInstead(block) => {
@@ -247,7 +300,11 @@ impl AbandonWorker {
         let mut last_error = None;
         for attempt in 1..=self.timing.max_attempts.max(1) {
             match self.attempt(lease_id).await {
-                Ok(outcome @ (Outcome::Abandoned | Outcome::ConfirmedInstead(_))) => {
+                Ok(
+                    outcome @ (Outcome::Abandoned
+                    | Outcome::AlreadyGone
+                    | Outcome::ConfirmedInstead(_)),
+                ) => {
                     return outcome;
                 }
                 Ok(Outcome::Pending(_)) => {
@@ -276,7 +333,12 @@ impl AbandonWorker {
         // record's absence is the success observable, and a confirmation
         // that appeared meanwhile stops the loop.
         if let Some(outcome) = self.effect(lease_id).await? {
-            return Ok(outcome);
+            // Gone before this attempt sent anything: not this Agent's
+            // abandonment, so it is not attested (AB2).
+            return Ok(match outcome {
+                Outcome::Abandoned => Outcome::AlreadyGone,
+                other => other,
+            });
         }
 
         sign_and_submit(
@@ -439,6 +501,81 @@ mod tests {
             .expect("account")
             .verify(&payload, &Signature::from_bytes(&signature))
             .expect("the abandonment signature verifies against the Agent's key");
+    }
+
+    /// Records each abandonment the sink is told of: (lease, scheduling hash).
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<(u64, [u8; 32])>>);
+
+    impl super::AbandonedSink for RecordingSink {
+        fn abandoned(&self, lease_id: u64, workload_id_hash: [u8; 32]) {
+            self.0.lock().unwrap().push((lease_id, workload_id_hash));
+        }
+    }
+
+    /// ADR-039 Amendment 6: an abandonment that lands is written once, under the
+    /// hash its scheduling record carried: the lease did not start in time,
+    /// and that hash is the only name the Agent has for it.
+    #[tokio::test]
+    async fn an_abandonment_is_reported_once_under_the_scheduling_records_hash() {
+        let (identity, account, _dir) = test_identity(0x12);
+        let chain = Arc::new(TestChain::new());
+        chain.with_lease(7, &chain.lease(account, codec::LeaseState::Active));
+        let scheduled = chain.scheduled_record(account, 90);
+        let hash = scheduled.workload_id_hash;
+        chain.with_scheduled(7, &scheduled);
+        let sink = Arc::new(RecordingSink::default());
+
+        let submitter = AbandonSubmitter::with_timing_and_sink(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+            Some(Arc::clone(&sink) as Arc<dyn super::AbandonedSink>),
+        );
+        let chain_for_effect = Arc::clone(&chain);
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if chain_for_effect.submission_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            chain_for_effect.abandon_lands(7);
+        });
+
+        assert!(submitter.enqueue(7));
+        wait_drained(&submitter).await;
+
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![(7, hash)],
+            "one entry, for the lease, under the scheduling record's hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_gone_before_this_agents_call_is_not_attested() {
+        // AB2: a tenant's cancel removed the record at the same moment. This
+        // Agent sent no abandonment, so the sink must hear nothing.
+        let (identity, account, _dir) = test_identity(0x33);
+        let chain = Arc::new(TestChain::new());
+        let sink = Arc::new(RecordingSink::default());
+        let worker = AbandonWorker {
+            verifier: Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            timing: fast_timing(),
+            in_flight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            sink: Some(Arc::clone(&sink) as Arc<dyn super::AbandonedSink>),
+        };
+        let outcome = worker.process(7).await;
+        assert!(
+            matches!(outcome, Outcome::AlreadyGone),
+            "a record gone before our call is AlreadyGone, got {outcome:?}"
+        );
+        assert_eq!(chain.submission_count(), 0, "no abandonment was sent");
+        assert!(sink.0.lock().unwrap().is_empty(), "nothing is attested");
     }
 
     #[tokio::test]

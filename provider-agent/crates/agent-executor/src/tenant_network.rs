@@ -133,3 +133,10 @@ pub(crate) fn account_of(name: &str) -> Option<TenantAccount> {
     hex::decode_to_slice(name.strip_prefix(PREFIX)?, &mut account).ok()?;
     Some(TenantAccount::from_committed_lease(account))
 }
+
+/// Test support for other crates: a policy from settings. Compiled only with the `test-support`
+/// feature, which no production build enables.
+#[cfg(any(test, feature = "test-support"))]
+pub fn policy_for_tests(settings: &ExecutorSettings) -> Result<TenantNetworkPolicy, ExecutorError> {
+    TenantNetworkPolicy::from_settings(settings)
+}
