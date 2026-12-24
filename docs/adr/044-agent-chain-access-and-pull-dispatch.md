@@ -701,7 +701,7 @@ section means, so an upgraded install could be in it without its operator choosi
    `chain.chain_mode: pull` and `chain.chain_spec_path`, then a restart.
 4. **What runs goes on.** `off` stays the documented rollback of §8. Workloads that run when the mode changes keep
    running until their lease ends or they are stopped. The Agent answers a repeated deployment of one of them as before.
-   One that no longer runs is not started again.
+   Once the Agent has seen one stop, it does not start it again.
 5. **The rest stays.** Joining, storage and the one-shot commands (`register`, `bond`, `activate`, `account`, `pause`)
    work in `off`. The Agent does not refuse to start.
 6. **Back to `verify` or `pull`.** The Agent's own loop publishes the offer once the provider is `Active`.
