@@ -25,3 +25,4 @@ pub mod pause;
 pub mod return_record;
 pub mod run;
 pub mod seal;
+pub mod spool;

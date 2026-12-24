@@ -1,0 +1,143 @@
+//! A file-backed return spool: one signed entry per lease, kept until a mailbox takes it
+//! (ADR-057 Amendment 8). Each store writes a temporary file and renames it into place, so a
+//! crash leaves the old entry or the new one, never a part of either.
+//!
+//! The entry carries the signed record and the sealed manifest, never the DEK, so the
+//! directory holds no key. Files are created with owner-only permissions anyway.
+
+use crate::driver::ReturnSpool;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+pub struct FileSpool {
+    dir: PathBuf,
+}
+
+impl FileSpool {
+    /// Opens the spool in `dir`, creating the directory when it does not exist.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("the return spool directory: {e}"))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    fn path(&self, lease_id: u64) -> PathBuf {
+        self.dir.join(format!("lease-{lease_id}.entry"))
+    }
+}
+
+impl ReturnSpool for FileSpool {
+    fn load(&self, lease_id: u64) -> Result<Option<Vec<u8>>, String> {
+        match fs::read(self.path(lease_id)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("the held return entry for lease {lease_id}: {e}")),
+        }
+    }
+
+    fn store(&self, lease_id: u64, entry: &[u8]) -> Result<(), String> {
+        let path = self.path(lease_id);
+        let tmp = path.with_extension("entry.tmp");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
+        file.write_all(entry)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))
+    }
+
+    fn clear(&self, lease_id: u64) -> Result<(), String> {
+        match fs::remove_file(self.path(lease_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("the held return entry for lease {lease_id}: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A fresh directory for one test, removed at the end of the test.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "openinfra-spool-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            Dir(path)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_entry_is_held_per_lease_and_cleared_once_taken() {
+        let dir = Dir::new("per-lease");
+        let spool = FileSpool::open(&dir.0).unwrap();
+        assert_eq!(spool.load(1).unwrap(), None);
+        spool.store(1, b"entry one").unwrap();
+        spool.store(2, b"entry two").unwrap();
+        assert_eq!(spool.load(1).unwrap(), Some(b"entry one".to_vec()));
+        assert_eq!(spool.load(2).unwrap(), Some(b"entry two".to_vec()));
+        spool.clear(1).unwrap();
+        assert_eq!(spool.load(1).unwrap(), None);
+        assert_eq!(spool.load(2).unwrap(), Some(b"entry two".to_vec()));
+    }
+
+    #[test]
+    fn a_held_entry_survives_reopening_the_spool() {
+        // A restart opens the same directory: the entry the route never took is still there.
+        let dir = Dir::new("reopen");
+        FileSpool::open(&dir.0)
+            .unwrap()
+            .store(7, b"not yet taken")
+            .unwrap();
+        let reopened = FileSpool::open(&dir.0).unwrap();
+        assert_eq!(reopened.load(7).unwrap(), Some(b"not yet taken".to_vec()));
+    }
+
+    #[test]
+    fn a_store_replaces_the_held_entry_and_leaves_no_temporary_file() {
+        let dir = Dir::new("replace");
+        let spool = FileSpool::open(&dir.0).unwrap();
+        spool.store(3, b"first").unwrap();
+        spool.store(3, b"second").unwrap();
+        assert_eq!(spool.load(3).unwrap(), Some(b"second".to_vec()));
+        let names: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["lease-3.entry".to_owned()]);
+    }
+
+    #[test]
+    fn clearing_an_entry_that_is_not_held_is_not_an_error() {
+        let dir = Dir::new("clear-missing");
+        let spool = FileSpool::open(&dir.0).unwrap();
+        spool.clear(9).unwrap();
+    }
+}
