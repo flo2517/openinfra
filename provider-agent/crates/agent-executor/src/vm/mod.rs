@@ -151,7 +151,7 @@ impl VmExecutor {
                 kvm_group: settings.vmm_kvm_group.clone(),
                 seccomp: true,
             },
-        ));
+        )?);
         if settings.vm_disk_limit_bytes == 0
             || settings.vm_disk_limit_bytes > disk::MAX_VM_DISK_BYTES
         {
