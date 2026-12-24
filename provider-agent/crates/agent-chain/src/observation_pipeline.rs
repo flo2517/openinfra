@@ -28,7 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -295,6 +295,8 @@ where
     let drops = Arc::new(Drops::default());
     let offered = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    // Read before the thread starts, so the session can reserve numbers only after this (SG52).
+    let previous = read_marker(&marker);
     let worker = Worker {
         drops: Arc::clone(&drops),
         offered: Arc::clone(&offered),
@@ -304,6 +306,7 @@ where
         stream,
         config,
         height,
+        previous,
     };
     let handle = thread::spawn(move || {
         let _slot = slot;
@@ -348,6 +351,8 @@ struct Worker {
     stream: Stream,
     config: PipelineConfig,
     height: HeightSource,
+    /// The marker as the previous run left it, read before this worker's thread started (SG52).
+    previous: Marker,
 }
 
 impl Worker {
@@ -358,35 +363,14 @@ impl Worker {
     ) -> BatchWriter<S> {
         // The next sequence the chain expects: after the last recorded batch, or 0.
         let mut expected = writer.recorded().map_or(0, |(last, _)| last + 1);
-        let previous = read_marker(&self.marker);
-        if let Err(error) = write_marker(&self.marker, "open", None, previous.reserved_to) {
-            warn!(%error, "observation marker not written");
-        }
+        // The same resume rule the session numbered by (SG52), so both agree on the first number.
+        let resume = resume_from(self.previous, self.stream, expected);
+        expected = resume.start;
         let mut pending = Pending::default();
-        if previous.exact {
-            if let Some(last) = previous.last_offered.filter(|last| *last >= expected) {
-                // The last run ended on purpose and offered up to `last`, none of it recorded. What
-                // was still queued at its end was lost with the queue: declared with its exact count.
-                pending.first = Some(expected);
-                pending.last = last;
-                pending.gaps.push(GapRecord {
-                    stream: self.stream,
-                    first_sequence: expected,
-                    last_sequence: last,
-                    dropped_records: last - expected + 1,
-                    dropped_bytes: 0,
-                });
-                expected = last + 1;
-            }
-        } else if let Some(bound) = previous.reserved_to.filter(|bound| *bound > expected) {
-            // The last run was killed, or never wrote its end (SG52): it may have issued any number
-            // below `bound`, and how many lines that was is not known. Declared as unknown.
-            pending.first = Some(expected);
-            pending.last = bound - 1;
-            pending
-                .gaps
-                .push(GapRecord::unknown(self.stream, expected, bound - 1));
-            expected = bound;
+        if let Some(gap) = resume.gap {
+            pending.first = Some(gap.first_sequence);
+            pending.last = gap.last_sequence;
+            pending.gaps.push(gap);
         }
 
         let mut stopping = false;
@@ -578,6 +562,43 @@ impl Worker {
     }
 }
 
+/// Where a stream's numbering resumes after a restart, and the gap that covers what the last run may
+/// have lost (SG52). The session and the pipeline both use this rule, so they agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    pub start: u64,
+    pub gap: Option<GapRecord>,
+}
+
+/// Works out the resume point from the previous run's marker and the next sequence the chain
+/// expects. An exact end declares the offered-but-unrecorded range with its count. A run that did
+/// not end on purpose declares the range it may have reserved, with an unknown count.
+pub(crate) fn resume_from(previous: Marker, stream: Stream, next: u64) -> Resume {
+    if previous.exact {
+        if let Some(last) = previous.last_offered.filter(|last| *last >= next) {
+            return Resume {
+                start: last + 1,
+                gap: Some(GapRecord {
+                    stream,
+                    first_sequence: next,
+                    last_sequence: last,
+                    dropped_records: last - next + 1,
+                    dropped_bytes: 0,
+                }),
+            };
+        }
+    } else if let Some(bound) = previous.reserved_to.filter(|bound| *bound > next) {
+        return Resume {
+            start: bound,
+            gap: Some(GapRecord::unknown(stream, next, bound - 1)),
+        };
+    }
+    Resume {
+        start: next,
+        gap: None,
+    }
+}
+
 /// What a stream's marker says about its last run (SG52).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Marker {
@@ -589,6 +610,10 @@ pub struct Marker {
     /// One past the highest sequence the run may have issued. None means none was reserved.
     pub reserved_to: Option<u64>,
 }
+
+/// Serialises marker writes within the process: the session reserves numbers while the pipeline
+/// writes the end (SG52).
+static MARKER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Reads a stream's marker. A missing or unreadable marker says nothing: nothing is declared.
 pub(crate) fn read_marker(path: &Path) -> Marker {
@@ -613,10 +638,29 @@ pub(crate) fn write_marker(
     last_offered: Option<u64>,
     reserved_to: Option<u64>,
 ) -> Result<(), ChainError> {
+    let _guard = MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let value = serde_json::json!({
         "state": state,
         "last_offered": last_offered,
         "reserved_to": reserved_to,
+    });
+    write_atomic(path, value.to_string().as_bytes())
+}
+
+/// Makes the numbers below `to` reserved: the marker keeps the highest reservation, so after a kill
+/// the next start knows every number the run may have issued (SG52). Written while the run is open.
+pub(crate) fn reserve_marker(path: &Path, to: u64) -> Result<(), ChainError> {
+    let _guard = MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = read_marker(path);
+    let reserved = current.reserved_to.unwrap_or(0).max(to);
+    let value = serde_json::json!({
+        "state": "open",
+        "last_offered": serde_json::Value::Null,
+        "reserved_to": reserved,
     });
     write_atomic(path, value.to_string().as_bytes())
 }
