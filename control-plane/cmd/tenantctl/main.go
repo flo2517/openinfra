@@ -352,6 +352,7 @@ func run(args []string) error {
 		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
 			return errors.New("--storage-gb or --ram-mb is out of range for a database")
 		}
+		specCPU = 0.001
 		database = &tenantclient.DatabaseInputs{
 			Image:        *image,
 			StorageBytes: *storageGB << 30,
@@ -455,6 +456,12 @@ func run(args []string) error {
 		return err
 	}
 
+	// DK1: with a database block the workload takes 1 millicore and 1 MB; the block takes the database's
+	// limits from the flags; the lease declares the sum. The Agent's commitment check (DP8) then holds.
+	declaredCPU, declaredRAM, specRAM := uint32(cpu), *ramMB, ramV
+	if database != nil {
+		declaredCPU, declaredRAM, specRAM = declaredCPU+1, declaredRAM+1, 1
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:      workload,
@@ -462,7 +469,7 @@ func run(args []string) error {
 			Function:        function,
 			Database:        database,
 			CPUCores:        specCPU,
-			MemoryMB:        ramV,
+			MemoryMB:        specRAM,
 			EgressMbps:      int32(egress),
 			GPUCount:        int32(gpus),
 			Runtime:         agentv1.Runtime_RUNTIME_CONTAINER,
@@ -473,8 +480,8 @@ func run(args []string) error {
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          uint8(profileV),
-			CPUMillicores:    uint32(cpu),
-			RAMMB:            *ramMB,
+			CPUMillicores:    declaredCPU,
+			RAMMB:            declaredRAM,
 			StorageGB:        *storageGB,
 			GPUCount:         uint8(*gpuCount),
 			Zone:             *zone,

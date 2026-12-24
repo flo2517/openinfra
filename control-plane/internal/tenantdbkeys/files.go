@@ -30,7 +30,10 @@ func WriteAll(dir string, m Material, groupID [32]byte) error {
 	if err := writeNew(filepath.Join(dir, PasswordFile), []byte(m.Password), 0o600); err != nil {
 		return err
 	}
-	return WriteGroupID(dir, groupID)
+	if err := WriteGroupID(dir, groupID); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // Files is the material of one database, read back from its directory for a submit.
