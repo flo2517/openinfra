@@ -1380,6 +1380,7 @@ mod tests {
                         egress_mbps: 0,
                         rate_limited: false,
                         lease_end: None,
+                        first_lease_end: None,
                         volume_mounts: Vec::new(),
                         volume_uuid: None,
                         security_group_rules: None,

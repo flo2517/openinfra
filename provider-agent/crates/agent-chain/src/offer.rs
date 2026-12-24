@@ -6,7 +6,8 @@
 //! signs its own `announce_offer` (call_index 0) and `declare_offer_attributes`
 //! (call_index 4) with the same key and submitter as its bond, activation and
 //! confirmations. It signs `remove_offer` (call_index 1) only while its operator
-//! has paused it ([`agent_core::pause`], ADR-044 Amendment 7).
+//! has paused it ([`agent_core::pause`], ADR-044 Amendment 7), or when it
+//! starts in `chain_mode: off` ([`withdraw_left_offer`], Amendment 8).
 //!
 //! **Decision as a pure function.** [`decide_offer`] compares the finalized
 //! `Offers[self]` with what this Agent would publish (its total CPU, RAM and
@@ -372,6 +373,53 @@ pub async fn withdraw_and_confirm(
         outcome = withdraw_once(verifier, identity, account, timing).await?;
     }
     Ok(outcome == OfferOutcome::Published(OfferPlan::Withdraw))
+}
+
+/// The first wait of [`withdraw_left_offer`] after a failure; it doubles up to
+/// [`LEFT_OFFER_MAX_RETRY`].
+const LEFT_OFFER_FIRST_RETRY: Duration = Duration::from_secs(30);
+const LEFT_OFFER_MAX_RETRY: Duration = Duration::from_secs(600);
+
+/// For an Agent that starts in `chain_mode: off`: withdraws the offer an earlier
+/// join or mode left, and returns once the finalized chain carries none. It tries
+/// for as long as it takes, since a standing offer attracts work this Agent
+/// refuses. The chain source is built for each try and dropped with it: `off`
+/// keeps no chain connection (ADR-044 Amendment 8).
+pub async fn withdraw_left_offer<Connect, Connected>(
+    connect: Connect,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+) where
+    Connect: Fn() -> Connected,
+    Connected: std::future::Future<Output = Result<Arc<dyn ChainVerifier>, ChainError>>,
+{
+    let mut retry = LEFT_OFFER_FIRST_RETRY;
+    loop {
+        let withdrawn = async {
+            let verifier = connect().await?;
+            withdraw_and_confirm(&*verifier, identity, account, timing).await
+        };
+        match withdrawn.await {
+            Ok(true) => {
+                info!(
+                    "chain_mode off: this provider's offer is withdrawn from the finalized chain"
+                );
+                return;
+            }
+            Ok(false) => {
+                info!("chain_mode off: the finalized chain carries no offer of this provider");
+                return;
+            }
+            Err(error) => warn!(
+                %error,
+                retry_in_secs = retry.as_secs(),
+                "chain_mode off: an offer published earlier may still stand and attract work that this Agent refuses"
+            ),
+        }
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(LEFT_OFFER_MAX_RETRY);
+    }
 }
 
 async fn one_step(
@@ -840,6 +888,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_agent_in_off_withdraws_a_left_offer_once_the_chain_answers() {
+        let (identity, account, _dir) = test_identity();
+        let chain = Arc::new(TestChain::new());
+        set_status(&chain, &account, 2);
+        chain.storage.lock().unwrap().insert(
+            offers_storage_key(&account),
+            offer_bytes(&desired(), "eu", true),
+        );
+        lands_the_removal(&chain, account, 1);
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let connect = || {
+            let attempt = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let chain = Arc::clone(&chain) as Arc<dyn ChainVerifier>;
+            async move {
+                if attempt < 2 {
+                    Err(ChainError::ChainSpec("unreachable".into()))
+                } else {
+                    Ok(chain)
+                }
+            }
+        };
+        let timing = fast_timing();
+        withdraw_left_offer(connect, &*identity, &account, &timing).await;
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(chain.submission_count(), 1);
+        assert!(chain.submitted_extrinsics()[0].ends_with(&remove_offer_call()));
+
+        // Nothing stands any more: the next start submits nothing.
+        withdraw_left_offer(connect, &*identity, &account, &timing).await;
+        assert_eq!(chain.submission_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_agent_that_cannot_look_the_pause_up_signs_nothing() {
         let (identity, account, dir) = test_identity();
         let state = Arc::new(LocalState::open(dir.path().join("state")).unwrap());
@@ -1006,6 +1087,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(1_700_000_000),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
