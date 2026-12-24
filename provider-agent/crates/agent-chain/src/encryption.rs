@@ -480,7 +480,7 @@ mod tests {
 
         // The old spec opens while the replaced seed is kept.
         let kept = ProviderEnvelopeOpener::new(current.clone())
-            .with_previous(load_previous_keys(&path).expect("kept"));
+            .with_previous(PreviousKeys::new(load_previous_keys(&path).expect("kept")));
         assert_eq!(
             kept.open(b"info", &old_envelope).expect("opens"),
             b"old spec"
