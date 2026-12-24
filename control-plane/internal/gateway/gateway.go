@@ -13,6 +13,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log"
@@ -50,6 +51,11 @@ type Config struct {
 	// Endpoints maps each lease in Group to the address of its Agent endpoint.
 	// Literal IPs only; see endpoints.go for what is refused.
 	Endpoints map[uint64]string
+	// GatewayAccount is the gateway's account, named in each opening (Amendment 5, section 3).
+	GatewayAccount [32]byte
+	// TransportKey signs each opening on a route with a container port. Without it those
+	// routes are refused: nothing reaches a container without the signed opening.
+	TransportKey ed25519.PrivateKey
 	// AllowLoopbackEndpoints is the named development switch that lets an
 	// endpoint be a loopback address. Tests use it; nothing else should.
 	AllowLoopbackEndpoints bool
@@ -103,6 +109,7 @@ type Gateway struct {
 	table    *replicaroute.Table
 	group    map[uint64]bool
 	observer map[string]bool
+	targets  map[uint64]Target // the route targets of the last publish, by lease
 
 	mu       sync.Mutex // guards the fields below
 	listener net.Listener
@@ -209,12 +216,23 @@ func (g *Gateway) Record(obs replicaroute.Observation) bool {
 // leaves the previous routes in place and returns the error, so a bad view
 // cannot widen the routes.
 func (g *Gateway) SetRoutes(group []uint64, endpoints map[uint64]string) error {
+	targets := make(map[uint64]Target, len(endpoints))
+	for lease, ep := range endpoints {
+		targets[lease] = Target{Endpoint: ep}
+	}
+	return g.SetRouteTargets(group, targets)
+}
+
+// SetRouteTargets is SetRoutes with each lease's full target. A target with a container port
+// is reached through its signed opening (Amendment 5, section 3); a target without one is dialled
+// as before. The endpoint of each target passes the address policy, and the set is replaced as one.
+func (g *Gateway) SetRouteTargets(group []uint64, targets map[uint64]Target) error {
 	own, err := buildOwn(g.cfg, readInterfaces)
 	if err != nil {
 		return err
 	}
-	for lease, ep := range endpoints {
-		if err := validateEndpoint(ep, g.cfg.AllowLoopbackEndpoints, own); err != nil {
+	for lease, t := range targets {
+		if err := validateEndpoint(t.Endpoint, g.cfg.AllowLoopbackEndpoints, own); err != nil {
 			return fmt.Errorf("lease %d: %w", lease, err)
 		}
 	}
@@ -225,9 +243,11 @@ func (g *Gateway) SetRoutes(group []uint64, endpoints map[uint64]string) error {
 		g.group[l] = true
 	}
 	g.cfg.Group = append([]uint64(nil), group...)
-	g.cfg.Endpoints = make(map[uint64]string, len(endpoints))
-	for lease, ep := range endpoints {
-		g.cfg.Endpoints[lease] = ep
+	g.cfg.Endpoints = make(map[uint64]string, len(targets))
+	g.targets = make(map[uint64]Target, len(targets))
+	for lease, t := range targets {
+		g.cfg.Endpoints[lease] = t.Endpoint
+		g.targets[lease] = t
 	}
 	return nil
 }
@@ -404,7 +424,7 @@ func (g *Gateway) handle(client net.Conn) {
 	}
 	defer g.release(src)
 
-	target, err := g.pick()
+	lease, target, err := g.pickTarget()
 	if err != nil {
 		g.mu.Lock()
 		g.refused++
@@ -418,12 +438,20 @@ func (g *Gateway) handle(client net.Conn) {
 		return
 	}
 	dialer := net.Dialer{Timeout: g.cfg.DialTimeout, Control: dialControl(g.cfg.AllowLoopbackEndpoints, own)}
-	backend, err := dialer.Dial("tcp", target)
+	backend, err := dialer.Dial("tcp", target.Endpoint)
 	if err != nil {
 		log.Printf("gateway: dial replica endpoint failed: %v", err)
 		return
 	}
 	defer backend.Close()
+	// A route with a container port is reached only through its signed opening, before any
+	// byte of the visitor's is forwarded (Amendment 5, section 3).
+	if target.ContainerPort != 0 {
+		if err := performOpening(backend, g.cfg.TransportKey, g.cfg.GatewayAccount, target.Genesis, lease, target); err != nil {
+			log.Printf("gateway: lease %d: the opening to the Agent failed: %v", lease, err)
+			return
+		}
+	}
 
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
@@ -490,14 +518,25 @@ func closeWrite(c net.Conn) {
 // pick returns the endpoint of the next routable replica. New connections are
 // spread round-robin over the routable replicas, in ascending lease order, so
 // the choice is deterministic for the same inputs and call order.
+// pick returns the endpoint of the next routable lease. It is the test-facing form of pickTarget.
 func (g *Gateway) pick() (string, error) {
+	_, t, err := g.pickTarget()
+	return t.Endpoint, err
+}
+
+// pickTarget returns the next routable lease and its full target.
+func (g *Gateway) pickTarget() (uint64, Target, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	live, err := g.table.Route(g.cfg.Group)
 	if err != nil {
-		return "", err
+		return 0, Target{}, err
 	}
 	lease := live[g.next%uint64(len(live))]
 	g.next++
-	return g.cfg.Endpoints[lease], nil
+	t, ok := g.targets[lease]
+	if !ok {
+		t = Target{Endpoint: g.cfg.Endpoints[lease]}
+	}
+	return lease, t, nil
 }

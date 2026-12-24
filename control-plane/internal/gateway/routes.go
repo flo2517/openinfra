@@ -22,9 +22,12 @@ type Target struct {
 	// ContainerPort is C, the record's container_port (version 2). Zero for a version 1
 	// record, which names no container and so routes to nothing (ADR-069 Amendment 5 §4).
 	ContainerPort uint16
-	Account       [32]byte
-	Genesis       [32]byte
-	Key           []byte
+	// Digest is the SHA-256 of the declaration payload the route is open for (Amendment 5, section 3).
+	// The opening names it. Zero for a route with no declaration.
+	Digest  [32]byte
+	Account [32]byte
+	Genesis [32]byte
+	Key     []byte
 }
 
 // TargetOf takes the address of a verified record: the endpoint the gateway dials (host_port),
@@ -82,6 +85,7 @@ type RouteBuilder struct {
 	group     Group
 	routed    map[uint64]bool
 	endpoints map[uint64]string
+	targets   map[uint64]Target
 }
 
 // NewRouteBuilder returns a builder for one group. The observation ttl is the
@@ -94,7 +98,7 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 	if ttl <= 0 {
 		return nil, errors.New("route builder needs a positive ttl")
 	}
-	return &RouteBuilder{gw: gw, src: src, prober: prober, now: now, ttl: ttl, group: group, routed: map[uint64]bool{}, endpoints: map[uint64]string{}}, nil
+	return &RouteBuilder{gw: gw, src: src, prober: prober, now: now, ttl: ttl, group: group, routed: map[uint64]bool{}, endpoints: map[uint64]string{}, targets: map[uint64]Target{}}, nil
 }
 
 // Refresh rebuilds the group's routes from one finalized view.
@@ -152,7 +156,11 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		eps[lease] = t.Endpoint
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i] < candidates[j] })
-	if err := b.gw.SetRoutes(candidates, eps); err != nil {
+	candTargets := make(map[uint64]Target, len(candidates))
+	for _, lease := range candidates {
+		candTargets[lease] = view.Targets[lease]
+	}
+	if err := b.gw.SetRouteTargets(candidates, candTargets); err != nil {
 		b.clear()
 		return err
 	}
@@ -195,6 +203,7 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		})
 		b.routed[r.lease] = true
 		b.endpoints[r.lease] = view.Targets[r.lease].Endpoint
+		b.targets[r.lease] = view.Targets[r.lease]
 	}
 	return b.publish()
 }
@@ -204,11 +213,11 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 func (b *RouteBuilder) publish() error {
 	group := b.Routed()
 	sort.Slice(group, func(i, j int) bool { return group[i] < group[j] })
-	eps := make(map[uint64]string, len(group))
+	targets := make(map[uint64]Target, len(group))
 	for _, l := range group {
-		eps[l] = b.endpoints[l]
+		targets[l] = b.targets[l]
 	}
-	return b.gw.SetRoutes(group, eps)
+	return b.gw.SetRouteTargets(group, targets)
 }
 
 // Default refresh timing from ADR-069's revocation bound: a revoked lease
@@ -258,6 +267,7 @@ func (b *RouteBuilder) drop(lease uint64) {
 	b.gw.Forget(lease)
 	delete(b.routed, lease)
 	delete(b.endpoints, lease)
+	delete(b.targets, lease)
 }
 
 func (b *RouteBuilder) clear() {
