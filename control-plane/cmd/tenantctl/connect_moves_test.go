@@ -35,12 +35,16 @@ func TestMovedContainersAreNamedWithTheUpdate(t *testing.T) {
 	}
 	var out bytes.Buffer
 	const line = "postgresql://tenant@x.pgdb.openinfra.internal:5432/app?hostaddr=10.254.0.5"
-	if err := reportMovedContainers(dir, "10.254.0.5", line, &out); err != nil {
+	r := movedReport{dir: dir, current: "10.254.0.5", line: line, version: 1700000000, notAfter: 500, chainURL: "http://chain"}
+	if err := reportMovedContainers(r, &out); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
 	if !strings.Contains(text, "lease 7") || strings.Contains(text, "lease 8") {
 		t.Fatalf("the moved containers are wrong: %s", text)
+	}
+	if !strings.Contains(text, "--version 1700000000 --not-after 500") || !strings.Contains(text, "--chain http://chain") {
+		t.Fatalf("the version, deadline or chain is still a placeholder: %s", text)
 	}
 	if !strings.Contains(text, "secret-update") || !strings.Contains(text, "--secret-name db-connection") {
 		t.Fatalf("no update command: %s", text)
