@@ -78,6 +78,9 @@ var (
 	ErrOrderSequenceReused = errors.New("mailbox: the sequence is at or below one this lease has already used")
 	// ErrOrderSequenceZero: sequence 0 is never an order (the Agent's first is 1).
 	ErrOrderSequenceZero = errors.New("mailbox: sequence 0 is not an order")
+	// ErrOrderHighestNotRecorded: the sequence could not be written to the durable
+	// record, so the order is not taken.
+	ErrOrderHighestNotRecorded = errors.New("mailbox: the sequence could not be recorded; the order is not taken")
 )
 
 // snapshotOrderEntry is one held order and the finalized block it arrived at.
@@ -100,6 +103,9 @@ type SnapshotOrderStore struct {
 	mu        sync.Mutex
 	leases    map[uint64]*snapshotOrderLease
 	maxLeases int
+	// highest is the durable record of each lease's highest sequence and consumer,
+	// written and synced before a PUT answers 200. Nil for a store kept in memory only.
+	highest *highestRecord
 }
 
 // NewSnapshotOrderStore builds an empty store holding orders for at most maxLeases leases.
@@ -160,6 +166,13 @@ func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uin
 	if !ok || len(lease.entries) == 0 {
 		if s.holdingLeasesLocked() >= s.maxLeases {
 			return false, ErrOrderStoreFull
+		}
+	}
+	// A sequence above the highest raises the durable record. It is written and
+	// synced before anything changes, so a failed write takes nothing.
+	if !ok || sequence > lease.highest {
+		if err := s.highest.record(leaseID, consumer, sequence); err != nil {
+			return false, ErrOrderHighestNotRecorded
 		}
 	}
 	if !ok {
@@ -258,11 +271,25 @@ func (s *SnapshotOrderStore) Lowest(leaseID uint64) (uint64, bool) {
 	return low, true
 }
 
-// DeleteLease drops every order held for a lease.
-func (s *SnapshotOrderStore) DeleteLease(leaseID uint64) {
+// DeleteLease drops a lease's orders and its record. The durable record is
+// rewritten without the lease; if that fails, the lease is kept and the error
+// returned, so the next sweep tries again.
+func (s *SnapshotOrderStore) DeleteLease(leaseID uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.highest != nil {
+		kept := make(map[uint64]*snapshotOrderLease, len(s.leases))
+		for id, lease := range s.leases {
+			if id != leaseID {
+				kept[id] = lease
+			}
+		}
+		if err := s.highest.rewrite(kept); err != nil {
+			return err
+		}
+	}
 	delete(s.leases, leaseID)
+	return nil
 }
 
 // LeaseIDs lists the leases that hold orders.
@@ -466,7 +493,7 @@ func (s *Server) getSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 // EnableSnapshotOrders turns the snapshot order route on, with a store that
 // holds orders for at most maxLeases leases. Off by default: until it is
 // enabled the path answers 404 and nothing is stored.
-func (s *Server) EnableSnapshotOrders(maxLeases int) {
+func (s *Server) enableSnapshotOrdersInMemory(maxLeases int) {
 	s.orders = NewSnapshotOrderStore(maxLeases)
 }
 
@@ -494,7 +521,9 @@ func (s *Server) sweepSnapshotOrders(ctx context.Context, chain ChainValidator) 
 		// A lease whose end is past the finalized head is over, as one that is not Active is.
 		ended := headErr == nil && head >= uint64(facts.End)
 		if !exists || facts.State != LeaseStateActive || ended {
-			s.orders.DeleteLease(leaseID)
+			if err := s.orders.DeleteLease(leaseID); err != nil {
+				s.log.Warn("sweep: snapshot order record not dropped; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			}
 		}
 	}
 	dropped += before - len(s.orders.LeaseIDs())

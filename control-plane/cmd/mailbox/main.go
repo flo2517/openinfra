@@ -85,6 +85,7 @@ func run(args []string) error {
 	secretsBytes := flags.Int("secrets-max-bytes", mailbox.DefaultMaxSecretBytes, "the secret update store's bound on the bytes held for all leases. Puts beyond it are refused (503). One lease may hold 8 times this divided by --secrets-max-leases, and never less than 16 secrets of 64 KiB")
 	secretsPerConsumer := flags.Int("secrets-bytes-per-consumer", mailbox.DefaultMaxSecretBytesPerConsumer, "the secret update bytes one consumer account may hold at once (429 past it)")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
+	snapshotOrdersHighest := flags.String("snapshot-orders-highest", "", "with --snapshot-orders: the file that keeps each lease's highest sequence across restarts. Required with --snapshot-orders: a restart must not reopen a sequence that was used")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
@@ -144,7 +145,12 @@ func run(args []string) error {
 		return err
 	}
 	if *snapshotOrders {
-		server.EnableSnapshotOrders(mailbox.DefaultMaxSnapshotLeases)
+		if *snapshotOrdersHighest == "" {
+			return errors.New("--snapshot-orders needs --snapshot-orders-highest: the highest sequence per lease must survive a restart")
+		}
+		if err := server.EnableSnapshotOrdersDurable(mailbox.DefaultMaxSnapshotLeases, *snapshotOrdersHighest); err != nil {
+			return err
+		}
 	}
 	if *leaseRecords {
 		if *leaseMailboxID == "" {
