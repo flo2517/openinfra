@@ -13,13 +13,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
-	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuestore"
 )
@@ -77,9 +75,12 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")
+	stateDir := fs.String("state-dir", "", "the node's state directory, apart from --store-dir (required when signing)")
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
 	providerHex := fs.String("provider-hex", "", "this node's provider account, 32 bytes hex (required)")
+	nodeKeyFile := fs.String("node-key-file", "", "the node's signing key file (0600); with --certificate-file, the node signs its confirmations")
+	certFile := fs.String("certificate-file", "", "the replica certificate for the node key, written by agent-cli replica-certificate")
 	var bundles bundleFlags
 	fs.Var(&bundles, "bundle", "an owner's setup bundle file (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -90,6 +91,9 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	if *chainRPC == "" || *storeDir == "" || *replayDir == "" || *genesisHex == "" || *providerHex == "" {
 		return errors.New("missing required flags: --chain-rpc, --store-dir, --replay-dir, --genesis-hex, --provider-hex")
+	}
+	if (*nodeKeyFile == "") != (*certFile == "") {
+		return errors.New("--node-key-file and --certificate-file go together: pass both to sign confirmations, or neither")
 	}
 	genesis, err := hex32(*genesisHex)
 	if err != nil {
@@ -126,36 +130,15 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return errors.New("no owner bundle: the node admits nothing without one (pass --bundle)")
 	}
 
-	last := height
-	store, err := queuestore.Open(queuestore.Config{
-		Enabled: true, Dir: filepath.Clean(*storeDir), Now: time.Now,
-		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
-		Consumers: func(queueID []byte) [][32]byte {
-			a, ok := admissions.Admitted(queueID)
-			if !ok {
-				return nil
-			}
-			return a.Policy.Consumers
-		},
-		BlockHeight: func() uint64 {
-			if h, err := reader.FinalizedHeight(); err == nil {
-				last = h
-			}
-			return last
-		},
+	node, store, err := openNode(nodeSetup{
+		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
+		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
+		Registry: reader, Leases: leases, Admissions: admissions, Out: out,
 	})
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	node, err := queuenode.New(queuenode.Config{
-		Enabled: true, ListenAddr: *listen, Store: store, Leases: leases,
-		Genesis: genesis, Provider: provider, ReplayDir: filepath.Clean(*replayDir),
-		Admissions: admissions, Registry: reader,
-	})
-	if err != nil {
-		return err
-	}
 	if err := node.Start(); err != nil {
 		return err
 	}
@@ -202,6 +185,13 @@ func hex32(s string) ([32]byte, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "init-replica" {
+		if err := initReplica(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "queuenode:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	stop := make(chan struct{})
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
