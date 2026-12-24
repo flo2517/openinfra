@@ -1041,9 +1041,20 @@ impl CloudHypervisorEngine {
     /// same "fail closed on an unrecognized handle" posture `inspect`/
     /// `remove` already have via their own transport/HTTP-status checks.
     async fn tap_for_handle(&self, handle: &str) -> Result<TapAttachment, ExecutorError> {
-        self.taps.lock().await.get(handle).cloned().ok_or_else(|| {
-            ExecutorError::Engine(format!("no tap device recorded for VM handle {handle}"))
-        })
+        if let Some(attachment) = self.taps.lock().await.get(handle).cloned() {
+            return Ok(attachment);
+        }
+        // VH27: after an Agent restart the map is empty, but the VM's tap is named by its key, which
+        // is the handle. A key that is not a VM key has no tap.
+        if is_vm_key(handle) {
+            return Ok(TapAttachment {
+                name: handle.to_string(),
+                attached_at: SystemTime::now(),
+            });
+        }
+        Err(ExecutorError::Engine(format!(
+            "no tap device recorded for VM handle {handle}"
+        )))
     }
 }
 
@@ -1394,14 +1405,25 @@ impl VmEngine for CloudHypervisorEngine {
         // VH12: a restarted Agent has no record of the VMM it started, and a VMM can outlive the
         // Agent or its record. The slot's uid is exclusive to the slot, so every process running
         // as it is this VM's: stop them all before the slot, and so the uid, is given back.
+        // Low (engine.remove): a missing or unreadable slot record is an error while the VM's name is
+        // still there, since its processes then cannot be found. Nothing is removed in that case.
         if self.network.is_some() {
-            if let Ok(text) =
-                std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
-            {
-                if let Ok(slot) = text.trim().parse::<u32>() {
+            match std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle)) {
+                Ok(text) => {
+                    let slot = text.trim().parse::<u32>().map_err(|error| {
+                        ExecutorError::Engine(format!("the slot of VM {handle} is not a number: {error}"))
+                    })?;
                     if let Some((uid, _)) = self.owner_for(Some(slot))? {
                         kill_processes_of_uid(uid).await?;
                     }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && !name_file(&self.sockets_dir, handle).exists() => {}
+                Err(error) => {
+                    return Err(ExecutorError::Engine(format!(
+                        "cannot read the slot of VM {handle}, so its processes cannot be found: {error}"
+                    )))
                 }
             }
         }
@@ -2213,6 +2235,39 @@ mod tests {
     }
 
     // VH22b: a VM with no slot record cannot have its processes found, so the kill is an error.
+    // VH27: after a restart the tap map is empty, but the VM's tap is named by its handle, so the
+    // limit can still be set.
+    #[tokio::test]
+    async fn a_rate_limit_after_a_restart_names_the_tap_by_the_handle() {
+        let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let handle = engine.create(&spec()).await.expect("create");
+        engine.taps.lock().await.clear();
+        engine
+            .rate_limit(&handle, 5)
+            .await
+            .expect("limit after a restart");
+    }
+
+    // Low (engine.remove): a slot record that is gone while the VM's name stays is an error, and
+    // nothing is removed.
+    #[tokio::test]
+    async fn remove_refuses_a_vm_whose_slot_record_is_gone_but_whose_name_stays() {
+        let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let engine = with_a_network(engine);
+        let handle = engine.create(&spec()).await.expect("create");
+        std::fs::remove_file(super::super::network::slot_file(
+            &engine.sockets_dir,
+            &handle,
+        ))
+        .expect("slot removed");
+        assert!(engine.remove(&handle).await.is_err());
+        assert!(engine
+            .socket_path(&spec().name)
+            .parent()
+            .expect("folder")
+            .exists());
+    }
+
     #[tokio::test]
     async fn kill_of_a_vm_with_no_slot_record_is_an_error() {
         let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();

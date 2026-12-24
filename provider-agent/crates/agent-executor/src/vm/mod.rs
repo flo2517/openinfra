@@ -864,6 +864,11 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
             }
+            // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
+            // containers, KC12), so a VM already shut down is removed, and a running one is shut down.
+            if record.phase == WorkloadPhase::Stopping {
+                continue;
+            }
             if let Err(error) = self.disown_stale_handle(&mut record) {
                 // A damaged record must not stop the Agent from starting (VH22): it stays Stopping.
                 warn!(workload_id = %record.workload_id, %error, "a recorded VM handle is damaged; it is left for a later pass");
@@ -903,10 +908,11 @@ impl VmExecutor {
                         // codebase periodically reconciles tc rules.
                         // Mirrors DockerExecutor::recover's identical
                         // reconciliation.
+                        // VH27: the flag is not proof that the limit is in place after a restart,
+                        // so it is set again (`tc qdisc replace` is idempotent), as for containers.
+                        record.rate_limited = false;
                         self.apply_rate_limit_if_needed(&mut record, &handle).await;
                         record.phase = WorkloadPhase::Running;
-                    } else if record.phase == WorkloadPhase::Stopping {
-                        record.phase = WorkloadPhase::Stopped;
                     } else {
                         record.phase = WorkloadPhase::Failed;
                     }
@@ -1007,7 +1013,28 @@ impl VmExecutor {
                 }
             }
         }
+        self.finish_stops().await;
         Ok(stopped)
+    }
+
+    /// VH28: completes the stops an Agent restart or a failed remove left in Stopping, on every
+    /// lease pass, as the container path does. A failure is logged and retried on the next pass.
+    async fn finish_stops(&self) {
+        let records = match self.state.workloads() {
+            Ok(records) => records,
+            Err(error) => {
+                warn!(%error, "could not list workloads to finish stops");
+                return;
+            }
+        };
+        for record in records {
+            if record.runtime != WorkloadRuntime::Vm || record.phase != WorkloadPhase::Stopping {
+                continue;
+            }
+            if let Err(error) = self.stop(&record.workload_id).await {
+                warn!(workload_id = %record.workload_id, %error, "a stop has not finished; will retry on the next pass");
+            }
+        }
     }
 
     fn map_observation(observation: &VmObservation) -> State {
@@ -2078,6 +2105,124 @@ mod tests {
         let new_handle = vm_executor.deploy(request.clone()).await.expect("redeploy");
         let calls = engine.rate_limit_calls.lock().expect("rate").clone();
         assert_eq!(calls, vec![(new_handle, 5)]);
+    }
+
+    // VH28: a stop an Agent restart interrupted, with the VM already shut down, is finished by the
+    // lease pass: one remove, and the record ends Stopped. Without the fix recover closed it early.
+    #[tokio::test]
+    async fn a_restart_during_a_stop_of_a_shut_down_vm_is_finished_by_the_lease_pass() {
+        let (_d, _c, engine, vm_executor, handle, request) = running_vm().await;
+        engine.observations.lock().expect("observations").insert(
+            handle.clone(),
+            VmObservation {
+                running: false,
+                status: "shutdown".to_string(),
+            },
+        );
+        set_phase(&vm_executor, &request.workload_id, WorkloadPhase::Stopping);
+        engine.removed.lock().expect("removed").clear();
+
+        vm_executor.recover().await.expect("recover");
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Stopping
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+
+        vm_executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Stopped
+        );
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![handle]);
+    }
+
+    // VH28: the same stop with the VM still running: recover leaves it Stopping, and the lease pass
+    // shuts it down and removes it once.
+    #[tokio::test]
+    async fn a_restart_during_a_stop_of_a_running_vm_is_finished_by_the_lease_pass() {
+        let (_d, _c, engine, vm_executor, handle, request) = running_vm().await;
+        set_phase(&vm_executor, &request.workload_id, WorkloadPhase::Stopping);
+        engine.removed.lock().expect("removed").clear();
+
+        vm_executor.recover().await.expect("recover");
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Stopping
+        );
+
+        vm_executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Stopped
+        );
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![handle]);
+    }
+
+    // VH27: a recovered running VM gets its limit set again, even when the flag says it has one.
+    #[tokio::test]
+    async fn recover_sets_the_limit_of_a_running_vm_again_whatever_the_flag_says() {
+        let (_d, _c, engine, vm_executor, handle, request) = running_vm().await;
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.rate_limited = true;
+        vm_executor.state.store_workload(&record).expect("store");
+        engine.rate_limit_calls.lock().expect("rate").clear();
+
+        vm_executor.recover().await.expect("recover");
+        assert_eq!(
+            *engine.rate_limit_calls.lock().expect("rate"),
+            vec![(handle, 5)]
+        );
+    }
+
+    async fn running_vm() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<FakeVmEngine>,
+        VmExecutor,
+        String,
+        VmDeployRequest,
+    ) {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            4,
+            cache.path().to_path_buf(),
+        );
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        request.egress_mbps = 5;
+        let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+        engine.rate_limit_calls.lock().expect("rate").clear();
+        engine.removed.lock().expect("removed").clear();
+        (directory, cache, engine, vm_executor, handle, request)
+    }
+
+    fn set_phase(vm_executor: &VmExecutor, workload_id: &str, phase: WorkloadPhase) {
+        let mut record = vm_executor.state.workload(workload_id).expect("record");
+        record.phase = phase;
+        vm_executor.state.store_workload(&record).expect("store");
+    }
+
+    fn phase_of(vm_executor: &VmExecutor, workload_id: &str) -> WorkloadPhase {
+        vm_executor
+            .state
+            .workload(workload_id)
+            .expect("record")
+            .phase
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
