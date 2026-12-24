@@ -29,11 +29,14 @@ const (
 // QG56: a behind replica asks one healthy replica about one sequence. The challenge is the
 // behind replica's own random value, used once (ADR-084 Amendment 2).
 type RepairAnswerRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	QueueId       []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
-	ProducerKey   []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"` // 32 bytes
-	Sequence      uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
-	Challenge     []byte                 `protobuf:"bytes,4,opt,name=challenge,proto3" json:"challenge,omitempty"` // 32 bytes
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	QueueId     []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"` // 32 bytes
+	Sequence    uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Challenge   []byte                 `protobuf:"bytes,4,opt,name=challenge,proto3" json:"challenge,omitempty"` // 32 bytes
+	// The five provider accounts of the replica set. The node recomputes the admitted commitment
+	// from them, and the caller must be one of them.
+	ReplicaSet    [][]byte `protobuf:"bytes,5,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -92,6 +95,13 @@ func (x *RepairAnswerRequest) GetSequence() uint64 {
 func (x *RepairAnswerRequest) GetChallenge() []byte {
 	if x != nil {
 		return x.Challenge
+	}
+	return nil
+}
+
+func (x *RepairAnswerRequest) GetReplicaSet() [][]byte {
+	if x != nil {
+		return x.ReplicaSet
 	}
 	return nil
 }
@@ -188,6 +198,7 @@ type RepairReadRequest struct {
 	FromSequence  uint64                 `protobuf:"varint,3,opt,name=from_sequence,json=fromSequence,proto3" json:"from_sequence,omitempty"`
 	MaxEntries    uint32                 `protobuf:"varint,4,opt,name=max_entries,json=maxEntries,proto3" json:"max_entries,omitempty"` // the node caps this too
 	MaxBytes      uint32                 `protobuf:"varint,5,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`       // the node caps this too; a body larger than the cap ends the run
+	ReplicaSet    [][]byte               `protobuf:"bytes,6,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`  // as in RepairAnswerRequest
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -255,6 +266,13 @@ func (x *RepairReadRequest) GetMaxBytes() uint32 {
 		return x.MaxBytes
 	}
 	return 0
+}
+
+func (x *RepairReadRequest) GetReplicaSet() [][]byte {
+	if x != nil {
+		return x.ReplicaSet
+	}
+	return nil
 }
 
 // The entries from from_sequence on, in order, with no hole. A body is only as trusted as
@@ -1571,12 +1589,14 @@ var File_openinfra_queue_v1_queue_proto protoreflect.FileDescriptor
 
 const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\n" +
-	"\x1eopeninfra/queue/v1/queue.proto\x12\x12openinfra.queue.v1\"\x8d\x01\n" +
+	"\x1eopeninfra/queue/v1/queue.proto\x12\x12openinfra.queue.v1\"\xae\x01\n" +
 	"\x13RepairAnswerRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +
 	"\bsequence\x18\x03 \x01(\x04R\bsequence\x12\x1c\n" +
-	"\tchallenge\x18\x04 \x01(\fR\tchallenge\"\xbe\x01\n" +
+	"\tchallenge\x18\x04 \x01(\fR\tchallenge\x12\x1f\n" +
+	"\vreplica_set\x18\x05 \x03(\fR\n" +
+	"replicaSet\"\xbe\x01\n" +
 	"\x14RepairAnswerResponse\x12\x14\n" +
 	"\x05found\x18\x01 \x01(\bR\x05found\x12\x1d\n" +
 	"\n" +
@@ -1585,14 +1605,16 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\vreplica_key\x18\x04 \x01(\fR\n" +
 	"replicaKey\x12\x1a\n" +
 	"\bprovider\x18\x05 \x01(\fR\bprovider\x12\x1c\n" +
-	"\tsignature\x18\x06 \x01(\fR\tsignature\"\xb4\x01\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\"\xd5\x01\n" +
 	"\x11RepairReadRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12#\n" +
 	"\rfrom_sequence\x18\x03 \x01(\x04R\ffromSequence\x12\x1f\n" +
 	"\vmax_entries\x18\x04 \x01(\rR\n" +
 	"maxEntries\x12\x1b\n" +
-	"\tmax_bytes\x18\x05 \x01(\rR\bmaxBytes\"L\n" +
+	"\tmax_bytes\x18\x05 \x01(\rR\bmaxBytes\x12\x1f\n" +
+	"\vreplica_set\x18\x06 \x03(\fR\n" +
+	"replicaSet\"L\n" +
 	"\x12RepairReadResponse\x126\n" +
 	"\x06bodies\x18\x01 \x03(\v2\x1e.openinfra.queue.v1.RepairBodyR\x06bodies\"\x9d\x02\n" +
 	"\n" +

@@ -1,0 +1,173 @@
+package queuenode
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"testing"
+
+	"google.golang.org/grpc/codes"
+
+	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/internal/queuereplica"
+	"github.com/openinfra/network/internal/queuestore"
+	"github.com/openinfra/network/pkg/tenantclient"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+)
+
+// repairFixture is a signing node that holds sequences 1 to 3, admitted with a replica set that
+// lists the fixture's caller. It returns the replica set and the entries it holds.
+func repairFixture(t *testing.T) (*fixture, [][]byte, []queueentry.Entry) {
+	t.Helper()
+	f := newFixture(t)
+	st, state := separateStore(t, f)
+	signer, err := InitReplica(st, queuereplica.NodeKeyPath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store, f.signer, f.cert = st, signer, certFor(t, f, signer)
+	var set [][]byte
+	set = append(set, f.account[:])
+	for i := 0; i < 4; i++ {
+		var p [32]byte
+		rand.Read(p[:])
+		set = append(set, p[:])
+	}
+	var providers [][32]byte
+	for _, p := range set {
+		var id [32]byte
+		copy(id[:], p)
+		providers = append(providers, id)
+	}
+	commit, err := tenantclient.ReplicaSetCommitment(providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.admissions = fakeAdmissions{string(f.queueID): &queueregistry.Admitted{
+		QueueID: f.queueID, AdmittedAt: 1000, ReplicaSet: commit,
+		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+			Owner: [32]byte{1}, Producers: [][]byte{f.producer.PublicKey()}, Consumers: [][32]byte{f.account}},
+	}}
+	f.start(t)
+	var prev [32]byte
+	var entries []queueentry.Entry
+	for seq := uint64(1); seq <= 3; seq++ {
+		e := f.appendOK(t, seq, prev, []byte{byte(seq)})
+		h, err := queueentry.EntryHash(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = h
+		entries = append(entries, e)
+	}
+	return f, set, entries
+}
+
+func (f *fixture) answerReq(seq uint64, challenge [32]byte, set [][]byte) *queuev1.RepairAnswerRequest {
+	return &queuev1.RepairAnswerRequest{QueueId: f.queueID, ProducerKey: producerShort(f), Sequence: seq,
+		Challenge: challenge[:], ReplicaSet: set}
+}
+
+func TestRepairAnswerIsSignedForTheChallengeAndHeight(t *testing.T) {
+	f, set, entries := repairFixture(t)
+	var challenge [32]byte
+	rand.Read(challenge[:])
+	var resp queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(2, challenge, set), &resp, f.caller, 7); err != nil {
+		t.Fatalf("RepairAnswer: %v", err)
+	}
+	if !resp.Found {
+		t.Fatal("sequence 2 is held but the answer says not found")
+	}
+	want, _ := queueentry.EntryHash(entries[1])
+	if !bytes.Equal(resp.EntryHash, want[:]) {
+		t.Fatal("answer names the wrong entry hash")
+	}
+	var provider, key [32]byte
+	copy(provider[:], resp.Provider)
+	copy(key[:], resp.ReplicaKey)
+	if key != f.signer.PublicKey() {
+		t.Fatal("answer is not from this node's key")
+	}
+	if !queuestore.VerifyRepairAnswer(ed25519.PublicKey(key[:]), resp.Signature, f.genesis, provider, f.queueID,
+		challenge, want, 2, resp.Height) {
+		t.Fatal("answer does not verify for this challenge")
+	}
+	if resp.Height == 0 {
+		t.Fatal("answer carries no height")
+	}
+}
+
+func TestRepairAnswerNotFoundForAMissingSequence(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	var challenge [32]byte
+	var resp queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(9, challenge, set), &resp, f.caller, 7); err != nil {
+		t.Fatalf("RepairAnswer: %v", err)
+	}
+	if resp.Found || len(resp.Signature) != 0 {
+		t.Fatal("a missing sequence was answered as held")
+	}
+}
+
+func TestRepairRefusesACallerOutsideTheReplicaSet(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	_, outsider, _ := ed25519.GenerateKey(rand.Reader)
+	var acct [32]byte
+	copy(acct[:], outsider.Public().(ed25519.PublicKey))
+	f.leases[8] = acct
+	var resp queuev1.RepairAnswerResponse
+	var challenge [32]byte
+	err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, outsider, 8)
+	wantCode(t, err, codes.PermissionDenied, "caller not in the replica set")
+}
+
+func TestRepairRefusesAReplicaSetThatIsNotTheAdmitted(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	other := append([][]byte{}, set...)
+	other[1] = make([]byte, 32)
+	rand.Read(other[1])
+	var resp queuev1.RepairAnswerResponse
+	var challenge [32]byte
+	err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, other), &resp, f.caller, 7)
+	wantCode(t, err, codes.PermissionDenied, "replica set that is not the admitted one")
+}
+
+func TestRepairReadReturnsTheRunWithItsLimits(t *testing.T) {
+	f, set, entries := repairFixture(t)
+	read := func(max uint32, maxBytes uint32) *queuev1.RepairReadResponse {
+		t.Helper()
+		var resp queuev1.RepairReadResponse
+		req := &queuev1.RepairReadRequest{QueueId: f.queueID, ProducerKey: producerShort(f),
+			FromSequence: 1, MaxEntries: max, MaxBytes: maxBytes, ReplicaSet: set}
+		if err := f.signed(t, PathRepairRead, req, &resp, f.caller, 7); err != nil {
+			t.Fatalf("RepairRead: %v", err)
+		}
+		return &resp
+	}
+	all := read(0, 0)
+	if len(all.Bodies) != 3 {
+		t.Fatalf("full run has %d bodies, want 3", len(all.Bodies))
+	}
+	for i, b := range all.Bodies {
+		if b.Sequence != entries[i].Sequence || b.Deadline != entries[i].Deadline {
+			t.Fatalf("body %d does not match its entry", i)
+		}
+	}
+	if got := read(2, 0); len(got.Bodies) != 2 {
+		t.Fatalf("max_entries 2 returned %d", len(got.Bodies))
+	}
+	if got := read(0, 1); len(got.Bodies) != 0 {
+		t.Fatalf("a byte cap smaller than the first body returned %d", len(got.Bodies))
+	}
+	// A request above the node's cap is clipped, never served beyond it.
+	if got := read(1000, 1<<30); len(got.Bodies) != 3 {
+		t.Fatalf("oversized request returned %d, want the 3 held", len(got.Bodies))
+	}
+}
+
+func producerShort(f *fixture) []byte {
+	id := f.producer.ShortID()
+	return id[:]
+}
