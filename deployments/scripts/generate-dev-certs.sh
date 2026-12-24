@@ -14,18 +14,21 @@ cert_dir="$repo_root/deployments/local/certs"
 chain_dir="$repo_root/deployments/local/chain"
 agent_dir="$repo_root/deployments/local/agent"
 validator_dir="$repo_root/deployments/local/validators"
+sudo_dir="$repo_root/deployments/local/sudo"
 mkdir -p "$cert_dir"
 mkdir -p "$chain_dir"
 mkdir -p "$agent_dir"
 mkdir -p "$repo_root/deployments/local/agent-2"
 mkdir -p "$repo_root/deployments/local/agent-3"
 mkdir -p "$validator_dir"
+mkdir -p "$sudo_dir"
 chmod 700 "$cert_dir"
 chmod 755 "$chain_dir"
 chmod 700 "$agent_dir"
 chmod 700 "$repo_root/deployments/local/agent-2"
 chmod 700 "$repo_root/deployments/local/agent-3"
 chmod 700 "$validator_dir"
+chmod 700 "$sudo_dir"
 
 # Every provider-agent instance the Compose file can start (the default
 # provider-agent plus the opt-in multi-node profile's provider-agent-2/
@@ -60,10 +63,26 @@ fi
 cp "$cert_dir/bridge-public.hex" "$chain_dir/bridge-public.hex"
 chmod 644 "$chain_dir/bridge-public.hex"
 
+# ADR-049 §7 (issue #336): the emergency key, the genesis sudo key of the dev
+# chain. It pauses and resumes the escrows and nothing else. It has a directory
+# of its own because the Control Plane mounts $cert_dir: no service gets this
+# key. An operator uses it from the host, with
+# SUBSTRATE_SIGNER_KEY_FILE=deployments/local/sudo/sudo-key.pem and
+# `controlplane-admin set-escrow-pause`. A chain volume created before this key
+# keeps its old genesis: `make dev-clean` starts over.
+if [[ ! -f "$sudo_dir/sudo-key.pem" || ! -f "$sudo_dir/sudo-public.hex" ]]; then
+  openssl genpkey -algorithm ED25519 -out "$sudo_dir/sudo-key.pem"
+  openssl pkey -in "$sudo_dir/sudo-key.pem" -pubout -outform DER \
+    | tail -c 32 | xxd -p -c 64 > "$sudo_dir/sudo-public.hex"
+  chmod 600 "$sudo_dir/sudo-key.pem"
+fi
+cp "$sudo_dir/sudo-public.hex" "$chain_dir/sudo-public.hex"
+chmod 644 "$chain_dir/sudo-public.hex"
+
 # Issue #312 (bridge-signer nonce contention): the dev funding tooling
 # (fund-dev-providers.sh, bootstrap-network-validators.sh -- both via
 # `controlplane-admin fund-account`) signs with THIS dedicated funder
-# key instead of the bridge/sudo key above, so funding transfers no
+# key instead of the bridge key above, so funding transfers no
 # longer race the Control Plane's bridge-key submissions for one
 # account's nonce sequence. The chain spec endows the funder's public
 # key at genesis (blockchain/node/src/chain_spec.rs, via
@@ -96,7 +115,7 @@ chmod 644 "$chain_dir/funder-public.hex"
 # (control-plane/internal/blockchainbridge/networkvalidatortls.go: the
 # Agent checks the raw public key against a heartbeat-pushed allowlist,
 # not a CA chain, so no CSR/CA-signing step is needed here, unlike the
-# TLS certificates below). Distinct from the bridge/sudo key and from
+# TLS certificates below). Distinct from the bridge key and from
 # each other, matching ADR-011 §2's validators-are-independent-of-the-
 # bridge trust boundary. Generated unconditionally, like the bridge key
 # above and unlike the TLS certificates below, so it survives whether or

@@ -36,7 +36,7 @@ func upgradeFixture(t *testing.T, f *testFixture) *compositesig.PrivateKey {
 
 func withComposite(t *testing.T, response *agentv1.GetUsageSummaryResponse, key *compositesig.PrivateKey) {
 	t.Helper()
-	sig, err := key.Sign(CompositeContext, signedBytes(response.Summary))
+	sig, err := key.Sign(CompositeContext, signedBytes([32]byte{}, response.Summary))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestCompositeEvidenceRefusedWhenAnyHalfIsWrong(t *testing.T) {
 			r.CompositeSignature[0] ^= 1
 		},
 		"signed under another surface context": func(t *testing.T, r *agentv1.GetUsageSummaryResponse, k *compositesig.PrivateKey) {
-			sig, err := k.Sign("openinfra/join/v1", signedBytes(r.Summary))
+			sig, err := k.Sign("openinfra/join/v1", signedBytes([32]byte{}, r.Summary))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func TestCompositeEvidenceRefusedWhenAnyHalfIsWrong(t *testing.T) {
 		"composite signature of a different summary": func(t *testing.T, r *agentv1.GetUsageSummaryResponse, k *compositesig.PrivateKey) {
 			replay := proto.Clone(r.Summary).(*sharedv1.MeteringSummary)
 			replay.Sequence = 99
-			sig, err := k.Sign(CompositeContext, signedBytes(replay))
+			sig, err := k.Sign(CompositeContext, signedBytes([32]byte{}, replay))
 			if err != nil {
 				t.Fatal(err)
 			}

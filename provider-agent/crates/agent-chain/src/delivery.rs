@@ -23,13 +23,13 @@
 //!   410 when the lease is confirmed or terminal (the mailbox deletes at
 //!   confirmation/terminal -- ADR-045 §4/§6).
 //!
-//! The transport is `http://` only in this slice, named honestly: the
-//! envelope's confidentiality and integrity do not come from the transport
-//! (HPKE + the commitment check carry them), and an `https://` locator is
-//! refused loudly rather than dialled over an implicit TLS default
-//! (ADR-048's posture -- no transport default is left to the library). A
-//! TLS mailbox transport is future work; a locator that needs one stays a
-//! withheld spec (timeout -> abandonment), never a silent downgrade.
+//! An on-chain locator is `http://` only: the envelope's confidentiality and
+//! integrity do not come from the transport (HPKE + the commitment check carry
+//! them), and an `https://` locator is refused loudly rather than dialled over
+//! an implicit TLS default (ADR-048's posture -- no transport default is left
+//! to the library). It stays a withheld spec (timeout -> abandonment), never a
+//! silent downgrade. An operator's own mailbox may be `https://`, verified
+//! against the certificate bundle configured for it and nothing else.
 //!
 //! **Locator addresses (#300, ADR-045 §4's "public service endpoint").**
 //! The tenant writes the locators, so their ADDRESSES are untrusted input
@@ -111,6 +111,7 @@ use tracing::{info, warn};
 
 use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
+use crate::previous_keys::PreviousKeys;
 use crate::verifier::{ChainError, ChainVerifier};
 
 /// DeployRequest fields this build understands (agent.proto). No must-understand block is
@@ -179,6 +180,9 @@ impl VerifiedSpec {
 pub trait VerifiedSpecHandler: Send + Sync {
     /// Handles one fully verified spec delivery.
     async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String>;
+    /// The lease is being abandoned at its DeploymentTimeout, so nothing will deploy it (IL7).
+    /// A handler gives back what it kept for the lease. The default keeps nothing.
+    async fn on_abandoned(&self, _lease_id: u64) {}
 }
 
 /// Why a delivery attempt produced no deploy. Every variant names itself
@@ -201,6 +205,16 @@ pub enum DeliveryOutcome {
 /// Issue #300's locator-policy options for [`SpecDelivery`]. The defaults
 /// are the production posture: strict (non-public on-chain locators
 /// refused) + the OS resolver.
+/// What the layer part lookup found for one lease (ADR-077 LY11).
+pub enum LayersLookup {
+    /// The newest valid, unexpired part.
+    Found(crate::image_layers_part::LayersPart),
+    /// No part yet: retry.
+    Absent,
+    /// A held part is invalid for this lease: final.
+    Invalid(String),
+}
+
 #[derive(Default)]
 pub struct DeliveryOptions {
     /// `chain.allow_non_public_locators_dev` (agent-core): the explicit
@@ -211,6 +225,10 @@ pub struct DeliveryOptions {
     /// The hostname resolver; `None` = [`SystemHostResolver`]. Tests mock
     /// it (the DNS-rebinding test answers "public then private").
     pub resolver: Option<Arc<dyn HostResolver>>,
+    /// The PEM certificates that vouch for the operator's `https://`
+    /// mailboxes: one bundle for each mailbox, in the same order, or one for
+    /// all of them. No other authority is trusted.
+    pub operator_ca: Vec<Vec<u8>>,
 }
 
 /// How the bounded half of an attempt ended.
@@ -229,6 +247,9 @@ pub(crate) struct Mailboxes {
     verifier: Arc<dyn ChainVerifier>,
     operator: Vec<String>,
     http: reqwest::Client,
+    /// The client of each `https://` operator mailbox, by its base URL: each
+    /// trusts that mailbox's bundle alone.
+    https: std::collections::HashMap<String, reqwest::Client>,
     /// #300: the explicit dev/E2E opt-in (DEFAULT OFF) letting on-chain
     /// locators name non-public addresses; operator-configured mailboxes
     /// are exempt regardless.
@@ -245,19 +266,41 @@ impl Mailboxes {
         operator: &[String],
         options: DeliveryOptions,
     ) -> Result<Self, String> {
-        let mut validated = Vec::with_capacity(operator.len());
-        for mailbox in operator {
-            validated.push(validate_mailbox_base(mailbox)?);
+        let bundles = &options.operator_ca;
+        if bundles.len() > 1 && bundles.len() != operator.len() {
+            return Err(format!(
+                "{} certificate bundles for {} mailboxes: give one for each, in the same order, \
+                 or one for all",
+                bundles.len(),
+                operator.len()
+            ));
         }
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
+        let mut validated = Vec::with_capacity(operator.len());
+        let mut https = std::collections::HashMap::new();
+        for (index, mailbox) in operator.iter().enumerate() {
+            let (base, tls) = validate_operator_mailbox(mailbox)?;
+            if tls {
+                let bundle = bundles.get(index).or(bundles.first()).ok_or(
+                    "an https:// mailbox needs the certificate bundle that vouches for it",
+                )?;
+                let config = crate::source_operator::tls13_config(bundle)
+                    .map_err(|error| format!("mailbox certificate bundle: {error}"))?;
+                let client = http_client()
+                    .use_preconfigured_tls(config)
+                    .build()
+                    .map_err(|error| format!("mailbox HTTPS client: {error}"))?;
+                https.insert(base.clone(), client);
+            }
+            validated.push(base);
+        }
+        let http = http_client()
             .build()
             .map_err(|error| format!("mailbox HTTP client: {error}"))?;
         Ok(Self {
             verifier,
             operator: validated,
             http,
+            https,
             allow_non_public_locators_dev: options.allow_non_public_locators_dev,
             resolver: options
                 .resolver
@@ -341,7 +384,8 @@ impl Mailboxes {
     ) -> Result<reqwest::RequestBuilder, String> {
         if !candidate.onchain {
             let url = format!("{}{path}", candidate.base);
-            return Ok(self.http.request(method, url));
+            let client = self.https.get(&candidate.base).unwrap_or(&self.http);
+            return Ok(client.request(method, url));
         }
         let target = resolve_locator_target(
             self.resolver.as_ref(),
@@ -357,6 +401,13 @@ impl Mailboxes {
             .request(method, url)
             .header(reqwest::header::HOST, target.host_header))
     }
+}
+
+/// What every mailbox client shares: a bound on one request, and no redirect.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// The body of a mailbox's answer, or `None` once it passes `limit`: enforced
@@ -382,12 +433,26 @@ pub(crate) async fn bounded_body(
 pub struct SpecDelivery {
     verifier: Arc<dyn ChainVerifier>,
     private_key: Arc<PrivateKey>,
-    previous_keys: Arc<Vec<PrivateKey>>,
+    previous_keys: PreviousKeys,
     channel: Mailboxes,
     handler: Arc<dyn VerifiedSpecHandler>,
 }
 
+/// What one sealed-part fetch found: a valid part, none held, or held parts that do not open or
+/// parse for this lease.
+enum PartLookup<T> {
+    Found(T),
+    Absent,
+    Invalid(String),
+}
+
 impl SpecDelivery {
+    /// IL7: the lease is being abandoned at its DeploymentTimeout; the handler gives back what it
+    /// kept for it.
+    pub async fn abandoned(&self, lease_id: u64) {
+        self.handler.on_abandoned(lease_id).await;
+    }
+
     /// Builds the component with the production posture ([`DeliveryOptions::default`]:
     /// strict locator policy + the OS resolver). `mailboxes` are the
     /// operator-configured base URLs (ADR-045 §4: "may also poll
@@ -414,9 +479,10 @@ impl SpecDelivery {
         self.channel.onchain_locators(lease_id).await
     }
 
-    /// Also opens envelopes sealed to the keys replaced by rotations.
-    pub fn with_previous_keys(mut self, previous: Vec<PrivateKey>) -> Self {
-        self.previous_keys = Arc::new(previous);
+    /// Also opens envelopes sealed to the keys replaced by rotations. The store is
+    /// shared with the other holders, so a reload reaches this one too.
+    pub fn with_previous_keys(mut self, previous: PreviousKeys) -> Self {
+        self.previous_keys = previous;
         self
     }
 
@@ -428,6 +494,7 @@ impl SpecDelivery {
     ) -> Result<Vec<u8>, hybridkem::HybridKemError> {
         hybridkem::open(&self.private_key, info, envelope).or_else(|error| {
             self.previous_keys
+                .current()
                 .iter()
                 .find_map(|key| hybridkem::open(key, info, envelope).ok())
                 .ok_or(error)
@@ -448,7 +515,7 @@ impl SpecDelivery {
             channel: Mailboxes::new(verifier.clone(), &mailboxes, options)?,
             verifier,
             private_key: Arc::new(private_key),
-            previous_keys: Arc::default(),
+            previous_keys: PreviousKeys::default(),
             handler,
         })
     }
@@ -486,20 +553,130 @@ impl SpecDelivery {
         }
     }
 
-    /// The image-layers part of `lease_id` (ADR-077 Amendment 1), from the first candidate mailbox
-    /// whose part opens with this Agent's key or a previous one. A candidate that answers nothing,
-    /// a part that does not open, or a part that does not parse is skipped, as the spec's loop
-    /// skips it. `None` means no candidate holds a part that opens yet.
+    /// The layers part of a lease, read by the same loop as every other sealed part. `Found` is
+    /// the valid part with the latest not_after. `Invalid` means a held part does not open for
+    /// this lease or does not parse, and no valid part was found: that is final. A mailbox that
+    /// fails to answer is an `Err`, which is retried.
     pub async fn fetch_layers_part(
         &self,
         lease_id: u64,
-    ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
+        this_provider: [u8; 32],
+    ) -> Result<LayersLookup, ChainError> {
+        let lookup = self
+            .fetch_part(
+                lease_id,
+                this_provider,
+                crate::image_layers_part::LAYERS_PATH_SUFFIX,
+                "layer",
+                |key, genesis, lease, consumer, envelope| {
+                    let part = crate::image_layers_part::open_signed(
+                        key, genesis, lease, consumer, envelope,
+                    )
+                    .ok()?;
+                    Some((part.not_after_unix, part))
+                },
+            )
+            .await?;
+        Ok(match lookup {
+            PartLookup::Found(part) => LayersLookup::Found(part),
+            PartLookup::Absent => LayersLookup::Absent,
+            PartLookup::Invalid(reason) => LayersLookup::Invalid(reason),
+        })
+    }
+
+    /// The log-grant part of a lease (ADR-068 Amendment 2): the same fetch as the layers part, on
+    /// its own route and with its own kind. The frame's not_after must equal the plaintext's.
+    pub async fn fetch_log_grant_part(
+        &self,
+        lease_id: u64,
+        this_provider: [u8; 32],
+    ) -> Result<Option<crate::log_grant_part::LogGrantPart>, ChainError> {
+        let lookup = self
+            .fetch_part(
+                lease_id,
+                this_provider,
+                crate::image_layers_part::LOG_GRANT_PATH_SUFFIX,
+                "log grant",
+                |key, genesis, lease, consumer, envelope| {
+                    use crate::image_layers_part::{open_plain, verify_frame_for, LOG_GRANT};
+                    let (frame_not_after, sealed) =
+                        verify_frame_for(LOG_GRANT, genesis, lease, consumer, envelope).ok()?;
+                    let plain = open_plain(LOG_GRANT, key, genesis, lease, &sealed).ok()?;
+                    let part = crate::log_grant_part::parse(&plain).ok()?;
+                    // SG37: a part is returned only when its grant is this lease's, this genesis and
+                    // this Agent's; a part that fails the check is skipped like a forged one.
+                    crate::log_grant_part::check_for(
+                        &part,
+                        *genesis,
+                        lease,
+                        *consumer,
+                        this_provider,
+                    )
+                    .ok()?;
+                    (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
+                },
+            )
+            .await?;
+        Ok(match lookup {
+            PartLookup::Found(part) => Some(part),
+            PartLookup::Absent | PartLookup::Invalid(_) => None,
+        })
+    }
+
+    /// The candidate loop shared by every kind of sealed part. `open` checks the frame against the
+    /// lease's consumer, opens and parses it, and returns its not_after with the part.
+    async fn fetch_part<T>(
+        &self,
+        lease_id: u64,
+        this_provider: [u8; 32],
+        suffix: &str,
+        what: &str,
+        open: impl Fn(
+            &crate::hybridkem::PrivateKey,
+            &[u8; 32],
+            u64,
+            &[u8; 32],
+            &[u8],
+        ) -> Option<(u64, T)>,
+    ) -> Result<PartLookup<T>, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
+        // LY1: the part is signed by the lease's recorded consumer, so that key is read first.
+        // Without a finalized lease there is no key to check against, and no part is used.
+        // LY10: the lease must be live (Created or Active) and assigned to this Agent at the same
+        // head as the consumer is read. An ended lease or another provider's has no part for us.
+        let view =
+            match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
+                .await
+            {
+                Ok(Some(view)) => view,
+                Ok(None) | Err(_) => {
+                    warn!(
+                        lease_id,
+                        "no finalized lease to check the {what} part against"
+                    );
+                    return Ok(PartLookup::Absent);
+                }
+            };
+        if view.provider != this_provider
+            || view.state == agent_core::callerauth::LeaseViewState::Ended
+        {
+            warn!(
+                lease_id,
+                "the lease is ended or not this Agent's; no {what} part"
+            );
+            return Ok(PartLookup::Absent);
+        }
+        let consumer = view.consumer;
         let candidates = self.channel.named_for(lease_id).await?;
-        let path = format!(
-            "/envelopes/{lease_id}/{}",
-            crate::image_layers_part::LAYERS_PATH_SUFFIX
-        );
+        let path = format!("/envelopes/{lease_id}/{suffix}");
+        // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part
+        // whose not_after has passed never counts, so an old part cannot hide a renewed one.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut newest: Option<(u64, T)> = None;
+        let mut invalid: Option<String> = None;
         for candidate in &candidates {
             let base = &candidate.base;
             let request = match self
@@ -509,33 +686,50 @@ impl SpecDelivery {
             {
                 Ok(request) => request,
                 Err(reason) => {
-                    warn!(lease_id, locator = %base, %reason, "layer part locator refused; skipped");
+                    warn!(lease_id, locator = %base, %reason, "{what} part locator refused; skipped");
                     continue;
                 }
             };
             match self.fetch_envelope(base, &path, request).await? {
                 Fetch::Envelope(envelope) => {
+                    let previous = self.previous_keys.current();
                     let opened = std::iter::once(&*self.private_key)
-                        .chain(self.previous_keys.iter())
-                        .find_map(|key| {
-                            crate::image_layers_part::open(key, &genesis, lease_id, &envelope).ok()
-                        });
+                        .chain(previous.iter())
+                        .find_map(|key| open(key, &genesis, lease_id, &consumer, &envelope));
                     match opened {
-                        Some(part) => return Ok(Some(part)),
-                        None => warn!(
-                            lease_id,
-                            locator = %base,
-                            "layer part does not open for this lease; trying the next candidate"
-                        ),
+                        Some((not_after, part)) if not_after > now => {
+                            let later = newest.as_ref().is_none_or(|(held, _)| not_after > *held);
+                            if later {
+                                newest = Some((not_after, part));
+                            }
+                        }
+                        Some(_) => {
+                            warn!(lease_id, locator = %base, "{what} part has expired; skipped")
+                        }
+                        None => {
+                            warn!(
+                                lease_id,
+                                locator = %base,
+                                "{what} part does not open for this lease; trying the next candidate"
+                            );
+                            invalid.get_or_insert_with(|| {
+                                format!("the {what} part does not open for this lease")
+                            });
+                        }
                     }
                 }
                 Fetch::None | Fetch::Gone => {}
                 Fetch::Unusable(reason) => {
-                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped")
+                    warn!(lease_id, locator = %base, %reason, "{what} part unusable; skipped");
+                    invalid.get_or_insert_with(|| format!("the {what} part is unusable: {reason}"));
                 }
             }
         }
-        Ok(None)
+        Ok(match (newest, invalid) {
+            (Some((_, part)), _) => PartLookup::Found(part),
+            (None, Some(reason)) => PartLookup::Invalid(reason),
+            (None, None) => PartLookup::Absent,
+        })
     }
 
     async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {
@@ -1182,12 +1376,11 @@ fn split_host_port(authority: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// Validates an operator-configured mailbox (or an on-chain locator's
-/// content) as a base URL: `http://` + a host, no credentials, no query or
-/// fragment. Returns the normalized base (trailing `/` trimmed). The
-/// `https://` refusal is the named transport boundary (module doc): the
-/// envelope's security does not ride the transport, and no implicit TLS
-/// default is dialled (ADR-048's posture).
+/// Validates an on-chain locator's content as a base URL: `http://` + a host,
+/// no credentials, no query or fragment. Returns the normalized base (trailing
+/// `/` trimmed). The `https://` refusal is the named transport boundary (module
+/// doc): the envelope's security does not ride the transport, and no implicit
+/// TLS default is dialled (ADR-048's posture).
 fn validate_mailbox_base(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1218,6 +1411,20 @@ fn validate_mailbox_base(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// An operator's mailbox: by the rules of [`validate_mailbox_base`], and
+/// `https://` too, which its own certificate bundle verifies. The flag says
+/// which. An on-chain locator stays `http://`.
+fn validate_operator_mailbox(raw: &str) -> Result<(String, bool), String> {
+    match raw.split_at_checked(8) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https://") => {
+            // What follows the scheme is held to the same rules.
+            let base = validate_mailbox_base(&format!("http://{rest}"))?;
+            Ok((base.replacen("http://", "https://", 1), true))
+        }
+        _ => validate_mailbox_base(raw).map(|base| (base, false)),
+    }
 }
 
 /// Strips a leading `http://` (case-insensitive), returning the remainder;
@@ -1611,6 +1818,115 @@ mod tests {
             1_700_000_000_000u64.to_le_bytes().to_vec(),
         );
         (chain, private, envelope)
+    }
+
+    type Authority = (rcgen::Certificate, rcgen::KeyPair);
+
+    fn authority() -> Authority {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    /// Answers 200 over TLS 1.3 with a certificate for 127.0.0.1.
+    async fn tls_mailbox(authority: &Authority) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &authority.0, &authority.1)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            agent_tls::openinfra_crypto_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut head = [0u8; 4096];
+                let _ = stream.read(&mut head).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        base
+    }
+
+    fn operator_mailboxes(urls: &[String], ca: &[&Authority]) -> Result<Mailboxes, String> {
+        let options = DeliveryOptions {
+            operator_ca: ca.iter().map(|a| a.0.pem().into_bytes()).collect(),
+            ..Default::default()
+        };
+        let chain = Arc::new(crate::testutil::TestChain::new());
+        Mailboxes::new(chain, urls, options)
+    }
+
+    async fn status(mailboxes: &Mailboxes, base: &str) -> Result<u16, String> {
+        let candidate = Candidate {
+            base: base.to_string(),
+            onchain: false,
+        };
+        let request = mailboxes
+            .request(&candidate, reqwest::Method::GET, "/x")
+            .await?;
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        Ok(response.status().as_u16())
+    }
+
+    #[tokio::test]
+    async fn an_https_operator_mailbox_is_verified_by_its_own_authority() {
+        let (ours, theirs) = (authority(), authority());
+        let a = tls_mailbox(&ours).await;
+        let b = tls_mailbox(&theirs).await;
+        let urls = [a.clone(), b.clone()];
+
+        let each = operator_mailboxes(&urls, &[&ours, &theirs]).expect("one bundle each");
+        assert_eq!(status(&each, &a).await, Ok(200));
+        assert_eq!(status(&each, &b).await, Ok(200));
+
+        // One operator's authority does not vouch for the other's mailbox.
+        let swapped = operator_mailboxes(&urls, &[&theirs, &ours]).expect("builds");
+        assert!(status(&swapped, &a).await.is_err());
+        assert!(status(&swapped, &b).await.is_err());
+
+        let one = operator_mailboxes(&urls, &[&ours]).expect("one bundle for all");
+        assert_eq!(status(&one, &a).await, Ok(200));
+        assert!(status(&one, &b).await.is_err());
+    }
+
+    #[test]
+    fn an_https_operator_mailbox_needs_a_bundle() {
+        let ours = authority();
+        let url = "https://mailbox.example.org".to_string();
+        let urls = [url.clone(), "http://127.0.0.1:8081".to_string()];
+        assert!(operator_mailboxes(&urls, &[]).is_err());
+        assert!(operator_mailboxes(&urls, &[&ours, &ours, &ours]).is_err());
+        let options = DeliveryOptions {
+            operator_ca: vec![b"no certificate here".to_vec()],
+            ..Default::default()
+        };
+        let chain = Arc::new(crate::testutil::TestChain::new());
+        assert!(Mailboxes::new(chain, &[url], options).is_err());
+        assert!(operator_mailboxes(&urls, &[&ours]).is_ok());
+        assert!(operator_mailboxes(&urls[1..], &[]).is_ok());
     }
 
     #[tokio::test]

@@ -193,16 +193,6 @@ pub mod pallet {
             ram: u64,
             storage: u64,
         },
-        /// The provider's offer was removed while capacity was still
-        /// committed against it: the ledger was cleared with the offer
-        /// (do_remove's ADR-038 §4 cleanup). Amounts are what the
-        /// clearing removed, for the audit trail.
-        CapacityCleared {
-            provider: T::AccountId,
-            cpu: u32,
-            ram: u64,
-            storage: u64,
-        },
     }
 
     #[pallet::error]
@@ -362,35 +352,13 @@ pub mod pallet {
                 Error::<T>::OfferNotFound
             );
             Offers::<T>::remove(&provider);
-            // ADR-038 §4's ledger must not outlive the offer it accounts
-            // against (PR #218 review M3): with no offer, `Committed` is
-            // an orphan that would leak forever -- no lease hook can
-            // release capacity against a nonexistent offer, and
-            // available = Offers - Committed is undefined without the
-            // offer anyway. Clearing it here makes withdrawal complete.
-            // The on-chain ledger cannot enforce lease release itself
-            // (leases live in pallet-lease/off-chain), so this is the
-            // honest cleanup point: a provider withdrawing its offer
-            // forfeits any commitments against it, loudly (event) rather
-            // than silently leaking them.
-            // Same rule for the GPU ledger (ADR-054).
-            CommittedGpus::<T>::remove(&provider);
-            let committed = Committed::<T>::get(&provider);
-            if committed.cpu != 0 || committed.ram != 0 || committed.storage != 0 {
-                Committed::<T>::remove(&provider);
-                Self::deposit_event(Event::CapacityCleared {
-                    provider: provider.clone(),
-                    cpu: committed.cpu,
-                    ram: committed.ram,
-                    storage: committed.storage,
-                });
-            }
+            // The ledgers stay: leases scheduled on the old offer still run,
+            // and each one releases its own share when it ends.
             Self::deposit_event(Event::ResourceRemoved {
                 provider: provider.clone(),
             });
             // ADR-038 §3: the offer is gone -> the provider is no longer
-            // a candidate; the mirror recomputes membership (and this is
-            // the cleanup point for its committed ledger, see above).
+            // a candidate; the mirror recomputes membership.
             T::SchedulableMirror::on_eligibility_changed(&provider)?;
             Ok(())
         }
@@ -454,8 +422,8 @@ pub mod pallet {
         /// History: ADR-038 §4 marked this hook "(new, required)" and it
         /// did not exist until issue #252 landed it -- until then a lease
         /// that completed or expired on-chain did NOT release its
-        /// committed capacity (only abandon_unstarted_lease and
-        /// remove_offer freed the ledger), driving providers toward
+        /// committed capacity (only abandon_unstarted_lease freed the
+        /// ledger), driving providers toward
         /// permanent NoEligibleProvider. That leak is now closed; the
         /// flag-on prerequisite it was (see pallet-scheduling's
         /// OnChainSchedulingEnabled doc) still also requires issue #253's
@@ -550,14 +518,16 @@ pub mod pallet {
             if released.cpu == 0 && released.ram == 0 && released.storage == 0 {
                 return;
             }
-            Committed::<T>::insert(
-                provider,
-                CapacityCommitment {
-                    cpu: current.cpu.saturating_sub(amounts.cpu),
-                    ram: current.ram.saturating_sub(amounts.ram),
-                    storage: current.storage.saturating_sub(amounts.storage),
-                },
-            );
+            let left = CapacityCommitment {
+                cpu: current.cpu.saturating_sub(amounts.cpu),
+                ram: current.ram.saturating_sub(amounts.ram),
+                storage: current.storage.saturating_sub(amounts.storage),
+            };
+            if left == CapacityCommitment::default() {
+                Committed::<T>::remove(provider);
+            } else {
+                Committed::<T>::insert(provider, left);
+            }
             Self::deposit_event(Event::CapacityReleased {
                 provider: provider.clone(),
                 cpu: released.cpu,

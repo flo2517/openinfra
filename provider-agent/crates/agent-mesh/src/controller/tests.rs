@@ -1,4 +1,5 @@
 use super::*;
+use crate::cadence::{Cadence, HEAD_POLL};
 use crate::protocol::Peer;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,12 @@ struct State {
     attach_refused: bool,
     detach_refused: bool,
     genesis: u8,
+    /// Every read of a membership or a lease takes this long.
+    slow: Option<Duration>,
+    /// The lease whose membership is never answered.
+    hung: Option<u64>,
+    /// The next read of this kind, for this lease, is answered too late.
+    late: Option<(&'static str, u64)>,
 }
 
 /// One fake for the chain, the mailboxes and the helper.
@@ -93,6 +100,18 @@ impl Fake {
     fn requests(&self) -> Vec<Request> {
         self.with(|s| std::mem::take(&mut s.requests))
     }
+
+    async fn late(&self, kind: &'static str, lease_id: u64) {
+        if self.with(|s| s.late.take_if(|late| *late == (kind, lease_id)).is_some()) {
+            tokio::time::sleep(READ_LIMIT * 2).await;
+        }
+    }
+
+    async fn wait(&self) {
+        if let Some(slow) = self.with(|s| s.slow) {
+            tokio::time::sleep(slow).await;
+        }
+    }
 }
 
 impl MeshChain for Fake {
@@ -111,6 +130,11 @@ impl MeshChain for Fake {
     }
 
     async fn membership(&self, _: BlockHash, id: u64) -> Result<Option<Membership>, String> {
+        if self.with(|s| s.hung == Some(id)) {
+            std::future::pending::<()>().await;
+        }
+        self.late("membership", id).await;
+        self.wait().await;
         Ok(self.with(|s| s.memberships.get(&id).cloned()))
     }
 
@@ -120,6 +144,7 @@ impl MeshChain for Fake {
         consumer: AccountId,
         tag: NetworkTag,
     ) -> Result<Vec<Option<u64>>, String> {
+        self.late("slots", 0).await;
         Ok(self.with(|s| {
             let mut slots = vec![None; 16];
             for (id, m) in &s.memberships {
@@ -132,6 +157,8 @@ impl MeshChain for Fake {
     }
 
     async fn lease(&self, _: BlockHash, id: u64) -> Result<Option<LeaseState>, String> {
+        self.late("lease", id).await;
+        self.wait().await;
         Ok(self.with(|s| s.leases.get(&id).copied()))
     }
 
@@ -516,6 +543,36 @@ async fn a_workload_that_is_gone_is_detached_and_its_port_freed() {
         Request::Detach { lease_id: OWN, container_id } if container_id == "000000000001"
     ));
     assert_eq!(controller.keys.leases().unwrap(), [OTHER]);
+}
+
+/// ADR-065 §9, rollback: a controller told of no workload (what turning the
+/// mesh off does) asks the helper to remove what the mesh made, by lease, and
+/// nothing else. A request cannot name an interface, so one that the Control
+/// Plane configured stays as it was.
+#[tokio::test]
+async fn turning_the_mesh_off_removes_only_what_the_mesh_made() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    world.fake.join(OTHER, 1);
+    let both = [local(OWN), local(OTHER)];
+    controller.reconcile(&both, world.at(0)).await;
+    world.fake.requests();
+
+    let failed = controller.reconcile(&[], world.at(10)).await;
+    assert!(failed.is_empty(), "{failed:?}");
+    let removed: Vec<u64> = world
+        .fake
+        .requests()
+        .into_iter()
+        .map(|request| match request {
+            Request::Detach { lease_id, .. } => lease_id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(removed, [OWN, OTHER]);
+    // A second run has nothing left to ask.
+    controller.reconcile(&[], world.at(20)).await;
+    assert!(world.fake.requests().is_empty());
 }
 
 #[tokio::test]
@@ -981,4 +1038,157 @@ async fn a_replaced_signer_or_another_chain_drops_the_record() {
     let report = only(world.pass(&mut controller).await);
     assert_eq!(report.state, PeerState::NoRecord);
     assert!(peers_set(&world.fake.requests()).is_empty());
+}
+
+/// A pass is over within its read limit whatever the source does, and a long
+/// enough silence drops the peers like any outage.
+#[tokio::test(start_paused = true)]
+async fn a_slow_source_does_not_hold_up_a_pass() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    connected(&world, &mut controller).await;
+    assert_eq!(on_interface(&world), [1]);
+
+    world
+        .fake
+        .with(|s| s.slow = Some(Duration::from_secs(3600)));
+    let started = tokio::time::Instant::now();
+    let report = world.pass_at(&mut controller, 10).await;
+    assert!(started.elapsed() <= READ_LIMIT, "{:?}", started.elapsed());
+    assert!(matches!(report, Report::Failed(_)), "{report:?}");
+    // Still inside the outage grace.
+    assert_eq!(on_interface(&world), [1]);
+    world.pass_at(&mut controller, 600).await;
+    assert_eq!(on_interface(&world), [0u8; 0]);
+}
+
+/// A full network is read side by side: a source that takes a second for each
+/// answer still gives a view.
+#[tokio::test(start_paused = true)]
+async fn a_full_network_is_read_side_by_side() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    published(&world, &mut controller).await;
+    for slot in 1..16 {
+        world.fake.peer(100 + u64::from(slot), slot, 10 + slot, 1);
+    }
+    world.fake.with(|s| s.slow = Some(Duration::from_secs(1)));
+    let report = world.pass(&mut controller).await;
+    assert!(matches!(report, Report::Meshed { .. }), "{report:?}");
+    assert_eq!(on_interface(&world).len(), 15);
+}
+
+/// A lease whose reads do not come back costs the others nothing.
+#[tokio::test(start_paused = true)]
+async fn one_lease_that_cannot_be_read_does_not_hold_up_another() {
+    let world = World::new();
+    // In a network of its own: its view reads nothing of the first lease.
+    world.fake.join(OTHER, 0);
+    let mut controller = world.controller(51820..=51829);
+    world.fake.with(|s| {
+        s.memberships.get_mut(&OTHER).unwrap().network_tag = [3; 32];
+        s.hung = Some(OWN);
+    });
+    let leases = [local(OWN), local(OTHER)];
+    let reports = controller.reconcile(&leases, world.at(0)).await;
+    assert!(matches!(reports[&OWN], Report::Failed(_)), "{reports:?}");
+    assert!(
+        matches!(reports[&OTHER], Report::Meshed { .. }),
+        "{reports:?}"
+    );
+}
+
+/// One read over the limit, whichever it is, takes no peer off: only a view
+/// that stays unread past the outage grace does (above).
+#[tokio::test(start_paused = true)]
+async fn one_late_read_keeps_every_peer() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    connected(&world, &mut controller).await;
+    for read in [
+        ("membership", OWN),
+        ("lease", OWN),
+        ("slots", 0),
+        ("membership", OTHER),
+        ("lease", OTHER),
+    ] {
+        world.fake.with(|s| s.late = Some(read));
+        let report = world.pass_at(&mut controller, 10).await;
+        assert!(world.fake.with(|s| s.late.is_none()), "{read:?} not made");
+        assert!(matches!(report, Report::Failed(_)), "{read:?}: {report:?}");
+        assert_eq!(on_interface(&world), [1], "{read:?}");
+        let fewer = |r: &Request| matches!(r, Request::SetPeers { peers, .. } if peers.is_empty());
+        assert!(!world.fake.requests().iter().any(fewer), "{read:?}");
+        let report = only(world.pass_at(&mut controller, 10).await);
+        assert_eq!(report.link, Link::Connected, "{read:?}");
+    }
+}
+
+/// ADR-065 §6, with passes as the Agent makes them: how long after the block
+/// that revokes `OTHER` is finalized its peer leaves the interface. With
+/// `slow_pass_for`, another member's membership is never answered, and the
+/// block lands that long after a pass waiting on it began. That member stays.
+async fn removal_after_a_head(slow_pass_for: Option<Duration>) -> Duration {
+    const THIRD: u64 = 3;
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    connected(&world, &mut controller).await;
+    world.fake.peer(THIRD, 2, 3, 1);
+    world.pass(&mut controller).await;
+    assert_eq!(on_interface(&world), [1, 2]);
+
+    let mut cadence = Cadence::start(world.fake.clone(), Duration::from_secs(3600));
+    let passes = tokio::spawn(async move {
+        let leases = [local(OWN)];
+        loop {
+            cadence.next().await;
+            let now = Now {
+                monotonic: Instant::now(),
+                unix: 10_000,
+            };
+            controller.reconcile(&leases, now).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    if let Some(running) = slow_pass_for {
+        world.fake.with(|s| {
+            s.hung = Some(THIRD);
+            s.head += 1;
+        });
+        // The head is seen at the next poll.
+        tokio::time::sleep(HEAD_POLL + running).await;
+    }
+    let finalized = tokio::time::Instant::now();
+    world.fake.with(|s| {
+        s.head += 1;
+        s.memberships.remove(&OTHER);
+    });
+    while on_interface(&world).contains(&1) {
+        assert!(
+            finalized.elapsed() < Duration::from_secs(60),
+            "never removed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let taken = finalized.elapsed();
+    assert_eq!(on_interface(&world), [2], "the other member stays");
+    passes.abort();
+    taken
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_peer_is_removed_at_the_next_head() {
+    let taken = removal_after_a_head(None).await;
+    assert!(taken <= HEAD_POLL + Duration::from_millis(100), "{taken:?}");
+}
+
+/// The head lands while a pass waits for a read that takes all the time a pass
+/// has: it waits for that pass, then has its own. The read that never comes
+/// back holds up no removal that the other reads show.
+#[tokio::test(start_paused = true)]
+async fn a_head_during_a_slow_pass_still_removes_within_ten_seconds() {
+    for running in [100, 1_500, 3_900] {
+        let taken = removal_after_a_head(Some(Duration::from_millis(running))).await;
+        assert!(taken <= Duration::from_secs(10), "{running}: {taken:?}");
+    }
 }

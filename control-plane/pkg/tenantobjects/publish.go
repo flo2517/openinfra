@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
@@ -330,6 +331,7 @@ func (s *Store) publish(ctx context.Context, chain Chain, name string, nodes []N
 	slices.SortFunc(manifest.Entries, func(a, b *storagev1.BucketManifestEntry) int {
 		return bytes.Compare([]byte(a.Name), []byte(b.Name))
 	})
+	manifest.Recorded = recordedHolders(manifest.Entries, loaded.RecordDates)
 	var manifestID [tenantsecrets.ObjectIDSize]byte
 	if _, err := rand.Read(manifestID[:]); err != nil {
 		return result, fmt.Errorf("tenantobjects: %w", err)
@@ -578,6 +580,14 @@ func (s *Store) Pull(ctx context.Context, chain ChainReader, account [32]byte, n
 	}
 	loaded.Superseded = nil
 	loaded.Objects = objects
+	// The dates of the addresses it names that came from records.
+	for _, recorded := range manifest.Recorded {
+		if loaded.RecordDates == nil {
+			loaded.RecordDates = map[string]uint64{}
+		}
+		loaded.RecordDates[recorded.Holder] = max(loaded.RecordDates[recorded.Holder], recorded.SignedAt)
+		s.dialer.guard(recorded.Holder)
+	}
 	// This index's own submissions: one whose sequence the chain has passed is
 	// dead and its manifest can go; a later one can still be included.
 	var pending []pendingPublication
@@ -695,4 +705,21 @@ func (s *Store) Unpublish(ctx context.Context, chain Chain) ([]NodeFailure, erro
 	}
 	_, failed := s.pruneLocked(ctx, &loaded)
 	return failed, s.save(&loaded)
+}
+
+// recordedHolders lists the holders of entries that have a record date, once
+// each and in order.
+func recordedHolders(entries []*storagev1.BucketManifestEntry, dates map[string]uint64) []*storagev1.RecordedHolder {
+	seen := map[string]bool{}
+	var recorded []*storagev1.RecordedHolder
+	for _, e := range entries {
+		for _, holder := range e.Holders {
+			if date, ok := dates[holder]; ok && !seen[holder] {
+				seen[holder] = true
+				recorded = append(recorded, &storagev1.RecordedHolder{Holder: holder, SignedAt: date})
+			}
+		}
+	}
+	slices.SortFunc(recorded, func(a, b *storagev1.RecordedHolder) int { return strings.Compare(a.Holder, b.Holder) })
+	return recorded
 }

@@ -45,6 +45,9 @@ func (s *Server) heldBytes() int {
 			total += parts.Bytes()
 		}
 	}
+	if s.ingress != nil {
+		total += s.ingress.Bytes()
+	}
 	if s.orders != nil {
 		total += s.orders.Bytes()
 	}
