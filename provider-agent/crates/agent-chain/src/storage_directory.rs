@@ -886,4 +886,123 @@ mod tests {
         let listing = list(&chain, &mailboxes, GENESIS, NOW).await.unwrap();
         assert!(listing.records.is_empty());
     }
+    #[tokio::test]
+    async fn the_storage_node_list_reads_the_mailboxes_over_http_and_follows_the_cursor() {
+        use crate::storage_mailboxes::{list_storage_nodes, test_server};
+        use std::sync::Arc;
+
+        let chain = Chain::new();
+        let account = [1u8; 32];
+        let old = signer(9);
+        let new = signer(2);
+        chain.register(account, new.verifying_key().to_bytes(), 0);
+        let page_one = format!(
+            r#"{{"records":["{}"],"next":"a b/c","complete":false}}"#,
+            signed_hex(&old, account, NOW - 30, "93.184.216.40:7000")
+        );
+        let page_two = format!(
+            r#"{{"records":["{}"],"next":"","complete":true}}"#,
+            signed_hex(&new, account, NOW - 20, "93.184.216.41:7000")
+        );
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = seen.clone();
+        let base = test_server::serve(Arc::new(move |path: &str| {
+            seen_by_server.lock().unwrap().push(path.to_owned());
+            let body = if path.contains("after=a%20b%2Fc") {
+                page_two.clone()
+            } else {
+                page_one.clone()
+            };
+            (200, body.into_bytes())
+        }))
+        .await;
+
+        let listing = list_storage_nodes(
+            Arc::new(chain),
+            &[base],
+            crate::delivery::DeliveryOptions::default(),
+            GENESIS,
+            NOW,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(listing.records.len(), 1);
+        let (listed, record) = &listing.records[0];
+        assert_eq!(*listed, account);
+        assert_eq!(record.key, new.verifying_key().to_bytes());
+        assert_eq!(record.address, "93.184.216.41:7000");
+        assert!(listing
+            .problems
+            .iter()
+            .any(|p| p.ends_with("1 record(s) did not check out and were left aside")));
+        let paths = seen.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], "/storage-records?limit=256");
+        assert_eq!(paths[1], "/storage-records?limit=256&after=a%20b%2Fc");
+    }
+
+    #[tokio::test]
+    async fn an_oversize_page_is_refused_while_it_streams() {
+        use crate::storage_mailboxes::{list_storage_nodes, test_server};
+        use std::sync::Arc;
+
+        let chain = Chain::new();
+        chain.register([1u8; 32], signer(2).verifying_key().to_bytes(), 0);
+        let base = test_server::serve(Arc::new(|_path: &str| {
+            (
+                200,
+                vec![b'a'; crate::storage_directory::MAX_PAGE_BYTES + 1],
+            )
+        }))
+        .await;
+        let err = list_storage_nodes(
+            Arc::new(chain),
+            &[base],
+            crate::delivery::DeliveryOptions::default(),
+            GENESIS,
+            NOW,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("larger than the directory reads"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_answering_with_an_error_status_is_refused() {
+        use crate::storage_mailboxes::{list_storage_nodes, test_server};
+        use std::sync::Arc;
+
+        let chain = Chain::new();
+        chain.register([1u8; 32], signer(2).verifying_key().to_bytes(), 0);
+        let base = test_server::serve(Arc::new(|_path: &str| (500, Vec::new()))).await;
+        let err = list_storage_nodes(
+            Arc::new(chain),
+            &[base],
+            crate::delivery::DeliveryOptions::default(),
+            GENESIS,
+            NOW,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn no_configured_mailbox_is_an_error() {
+        use crate::storage_mailboxes::list_storage_nodes;
+        use std::sync::Arc;
+
+        let chain = Chain::new();
+        let err = list_storage_nodes(
+            Arc::new(chain),
+            &[],
+            crate::delivery::DeliveryOptions::default(),
+            GENESIS,
+            NOW,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no storage mailbox is configured"), "{err}");
+    }
 }
