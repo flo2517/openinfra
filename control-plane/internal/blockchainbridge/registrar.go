@@ -537,14 +537,17 @@ const (
 	// request_completion (Active -> Completed). call_index 1 is the retired
 	// update_lease_state and is never reused (ADR-045 Amendment 2).
 	requestCompletionCallIndex = 2
-	leaseStateCreated          = 0
-	leaseStateActive           = 1
-	leaseStateCompleted        = 2
-	leaseStateExpired          = 3
-	leaseStateDisputed         = 4
-	statusRegistered           = 0
-	statusVerified             = 1
-	statusActive               = 2
+	// closeUnstartedLeaseCallIndex is pallet-lease's close_unstarted_lease
+	// (ADR-045 Amendment 11).
+	closeUnstartedLeaseCallIndex = 7
+	leaseStateCreated            = 0
+	leaseStateActive             = 1
+	leaseStateCompleted          = 2
+	leaseStateExpired            = 3
+	leaseStateDisputed           = 4
+	statusRegistered             = 0
+	statusVerified               = 1
+	statusActive                 = 2
 
 	// minProviderStake mirrors the runtime's pallet-provider-registry
 	// MinStake (= MinProviderStake, blockchain/runtime/src/lib.rs).

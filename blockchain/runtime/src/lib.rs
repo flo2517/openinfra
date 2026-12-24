@@ -1957,6 +1957,12 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // itself (an abandoned lease never reaches a terminal arm).
         pallet_scheduling::Pallet::<Runtime>::release_scheduling(lease_id);
     }
+    fn closed_unstarted(lease_id: u64) {
+        <SchedulingLeaseBridge as pallet_scheduling::LeaseCreator<
+            interface::AccountId,
+            BlockNumberFor<Runtime>,
+        >>::lease_cancelled(lease_id);
+    }
 }
 
 /// ADR-038 §3's O(N) weight for pallet-scheduling, MEASURED (issue #253):
@@ -2123,6 +2129,13 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         // A Disputed lease takes the same arm.
         measured(278_700_000, 5_490, 17, 14)
     }
+
+    fn close_unstarted_lease() -> Weight {
+        // Measured with a funded escrow, closed by another account than the
+        // consumer. The time is 1.5 times a local run's: the Benchmarks job
+        // has read up to 40% above it.
+        measured(113_000_000, 4_214, 12, 7)
+    }
 }
 
 impl pallet_scheduling::Config for Runtime {
@@ -2218,6 +2231,7 @@ impl pallet_openinfra_lease::Config for Runtime {
     // terminal transition, through the bridge above.
     type OnLeaseTerminal = LeaseTerminalBridge;
     type MaxDuration = MaxLeaseDuration;
+    type UnstartedTimeout = DeploymentTimeout;
     // Issue #253 item 2 (PR #272 review O-2): update_lease_state carries
     // the MEASURED terminal-path weight (LeaseWeightInfo above -- the
     // Active -> Completed transition through the REAL OnLeaseTerminal
@@ -5462,6 +5476,7 @@ mod tests {
             pallet_scheduling::Call::abandon_unstarted_lease { lease_id: 1 }.into(),
             pallet_scheduling::Call::cancel_unstarted_lease { lease_id: 1 }.into(),
             pallet_openinfra_lease::Call::expire_lease { lease_id: 1 }.into(),
+            pallet_openinfra_lease::Call::close_unstarted_lease { lease_id: 1 }.into(),
             pallet_openinfra_lease::Call::request_completion { lease_id: 1 }.into(),
             pallet_mesh::Call::join_network {
                 lease_id: 1,
@@ -9777,4 +9792,5 @@ mod tests {
     mod duties;
     mod storage_challenges;
     mod threats;
+    mod unstarted_leases;
 }

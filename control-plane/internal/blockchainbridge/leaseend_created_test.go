@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,30 +16,28 @@ import (
 // createdEnd is the end block of the lease fixture leaseStorageRecord writes.
 const createdEnd = uint64(100 + leaseTestDuration)
 
-// A plain lease still Created before its end waits: the provider may yet
-// activate it, so the janitor keeps it open. Nothing is submitted for it.
-func TestEndStoppedPlainCreatedLeaseWaitsUntilItsEnd(t *testing.T) {
+// A plain lease still Created before its end is closed with one call, however
+// many sweeps see it before that call is final; its new end then settles it.
+func TestEndStoppedPlainCreatedLeaseIsClosed(t *testing.T) {
 	const leaseID = uint64(31)
-	for _, tc := range []struct {
-		name string
-		head uint64
-		want LeaseEnd
-	}{
-		{"one block before its end", createdEnd - 1, LeaseWaitsForEnd},
-		{"at its end", createdEnd, LeaseNothingToEnd},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			chain := &fakeScheduleChain{storage: map[string][]byte{}, head: tc.head}
-			registrar := newLeaseTestRegistrar(t, chain)
-			chain.put(leaseStorageKey(leaseID), leaseStorageRecord(providerAccount(0x11), registrar.account, [32]byte{4}, leaseStateCreated))
-			got, err := registrar.EndStoppedLease(context.Background(), leaseID, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tc.want || len(chain.submitted) != 0 {
-				t.Fatalf("got %s with %d submissions, want %s and none", got, len(chain.submitted), tc.want)
-			}
-		})
+	chain := &fakeScheduleChain{storage: map[string][]byte{}, head: createdEnd - 1}
+	registrar := newLeaseTestRegistrar(t, chain)
+	chain.put(leaseStorageKey(leaseID), leaseStorageRecord(providerAccount(0x11), registrar.account, [32]byte{4}, leaseStateCreated))
+	for range 2 {
+		got, err := registrar.EndStoppedLease(context.Background(), leaseID, false)
+		if err != nil || got != LeaseWaitsForEnd {
+			t.Fatalf("before its end: got %s, err %v; want %s", got, err, LeaseWaitsForEnd)
+		}
+	}
+	want := binary.LittleEndian.AppendUint64([]byte{leasePalletIndex, closeUnstartedLeaseCallIndex}, leaseID)
+	if len(chain.submitted) != 1 || !bytes.Contains(chain.submitted[0], want) {
+		t.Fatalf("submitted %x, want one close_unstarted_lease(%d)", chain.submitted, leaseID)
+	}
+
+	chain.head = createdEnd
+	got, err := registrar.EndStoppedLease(context.Background(), leaseID, false)
+	if err != nil || got != LeaseNothingToEnd || len(chain.submitted) != 1 {
+		t.Fatalf("at its end: got %s, err %v, %d submissions; want %s and no other call", got, err, len(chain.submitted), LeaseNothingToEnd)
 	}
 }
 
@@ -49,7 +48,6 @@ func TestEndStoppedPlainLeaseActivatedLateIsCompleted(t *testing.T) {
 	chain := &fakeScheduleChain{storage: map[string][]byte{}, head: createdEnd - 1}
 	registrar := newLeaseTestRegistrar(t, chain)
 	chain.put(leaseStorageKey(leaseID), leaseStorageRecord(providerAccount(0x11), registrar.account, [32]byte{4}, leaseStateCreated))
-	chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -58,12 +56,13 @@ func TestEndStoppedPlainLeaseActivatedLateIsCompleted(t *testing.T) {
 	}
 
 	activateAsProvider(chain, leaseID)
+	chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
 	got, err := registrar.EndStoppedLease(ctx, leaseID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != LeaseEnded || len(chain.submitted) != 1 {
-		t.Fatalf("after a late activation: got %s with %d submissions, want %s with 1", got, len(chain.submitted), LeaseEnded)
+	if got != LeaseEnded || len(chain.submitted) != 2 {
+		t.Fatalf("after a late activation: got %s with %d submissions, want %s with 2", got, len(chain.submitted), LeaseEnded)
 	}
 }
 
@@ -156,34 +155,28 @@ func TestReleaseOtherConsumersScheduledLeaseAbandonsAfterTheTimeout(t *testing.T
 	}
 }
 
-// Source drift guard: cancel_unstarted_lease's call index in pallet-scheduling
-// must match cancelUnstartedLeaseCallIndex.
-func TestCancelUnstartedLeaseCallIndexMatchesThePallet(t *testing.T) {
-	pallet, err := os.ReadFile(filepath.Join("..", "..", "..", "blockchain", "pallets", "scheduling", "src", "lib.rs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(string(pallet), "\n")
-	fn := -1
-	for i, line := range lines {
-		if strings.Contains(line, "pub fn cancel_unstarted_lease(") {
-			fn = i
-			break
+// Source drift guard: the call indexes must match the pallets'.
+func TestUnstartedLeaseCallIndexesMatchThePallets(t *testing.T) {
+	for _, tc := range []struct {
+		pallet, call string
+		index        int
+	}{
+		{"scheduling", "cancel_unstarted_lease", cancelUnstartedLeaseCallIndex},
+		{"lease", "close_unstarted_lease", closeUnstartedLeaseCallIndex},
+	} {
+		source, err := os.ReadFile(filepath.Join("..", "..", "..", "blockchain", "pallets", tc.pallet, "src", "lib.rs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pattern := regexp.MustCompile(`#\[pallet::call_index\((\d+)\)\]\s*#\[pallet::weight\([^\n]*\)\]\s*pub fn ` + tc.call + `\(`)
+		match := pattern.FindStringSubmatch(string(source))
+		if match == nil {
+			t.Fatalf("pallet-%s has no `pub fn %s(` below an explicit call index", tc.pallet, tc.call)
+		}
+		if match[1] != strconv.Itoa(tc.index) {
+			t.Fatalf("%s has call index %s, this package says %d", tc.call, match[1], tc.index)
 		}
 	}
-	if fn < 0 {
-		t.Fatal("pallet-scheduling has no `pub fn cancel_unstarted_lease(`")
-	}
-	pattern := regexp.MustCompile(`#\[(?:pallet::)?call_index\((\d+)\)\]`)
-	for i := fn - 1; i >= fn-6 && i >= 0; i-- {
-		if match := pattern.FindStringSubmatch(lines[i]); match != nil {
-			if match[1] != "6" || cancelUnstartedLeaseCallIndex != 6 {
-				t.Fatalf("cancel_unstarted_lease call_index is %s, cancelUnstartedLeaseCallIndex = %d", match[1], cancelUnstartedLeaseCallIndex)
-			}
-			return
-		}
-	}
-	t.Fatal("cancel_unstarted_lease has no explicit call_index above it")
 }
 
 // Source drift guard: the cancel-fee window must match the runtime's
