@@ -155,7 +155,7 @@ log "withdraw: $(grep 'gateway answered' <<<"$withdraw_out")"
 
 # Another wallet is not the lease's consumer: the same lease, another key, is refused.
 other_seed="$stack_dir/other.key"
-head -c 32 /dev/urandom >"$other_seed"
+head -c 32 /dev/urandom >"$other_seed" && chmod 600 "$other_seed"
 other_out="$(ingress declare --wallet "$other_seed" --intake "http://127.0.0.1:${intake_port}" --out "$stack_dir/other.json" \
   --gateway "$gw_account" --genesis "$genesis" --lease "$lease" --label shop --port 8080 \
   --revision 1 --expiry "$expiry")" && fail "a declaration by another wallet was accepted: $other_out"
