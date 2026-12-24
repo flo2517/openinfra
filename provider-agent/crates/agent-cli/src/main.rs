@@ -9,6 +9,7 @@ mod event_emit;
 mod float;
 mod image_layers_source;
 mod lease_records;
+mod log_observer;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
