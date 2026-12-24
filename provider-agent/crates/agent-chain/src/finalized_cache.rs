@@ -2,8 +2,9 @@
 //!
 //! `block_on` inside a runtime task panics, so a reader that needs the finalized height from a task
 //! cannot ask the chain there. This cache is filled by one background task that reads the head every
-//! `refresh`. [`FinalizedHeadCache::get`] only reads the last value, and answers `None` once that value
-//! is older than `max_age`: a stale height is never trusted, the grant waits instead.
+//! `refresh`. [`FinalizedHeadCache::get`] only reads the last value, and answers `None` once the height
+//! has not risen for `max_age`: a stuck chain answers the same height forever, and a height that only
+//! repeats is not fresh (SG65). The grant waits instead.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +17,8 @@ pub const HEAD_REFRESH: Duration = Duration::from_secs(3);
 pub const HEAD_MAX_AGE: Duration = Duration::from_secs(30);
 
 pub struct FinalizedHeadCache {
+    /// The last head, and when its height last changed (SG65). A repeated height does not count as
+    /// a new one: its age runs on from the change.
     head: Arc<Mutex<Option<(FinalizedHead, Instant)>>>,
     max_age: Duration,
 }
@@ -28,13 +31,17 @@ impl FinalizedHeadCache {
         refresh: Duration,
         max_age: Duration,
     ) -> Self {
-        let head = Arc::new(Mutex::new(None));
+        let head: Arc<Mutex<Option<(FinalizedHead, Instant)>>> = Arc::new(Mutex::new(None));
         let cell = Arc::clone(&head);
         runtime.spawn(async move {
             loop {
                 if let Ok(finalized) = verifier.finalized_head().await {
                     if let Ok(mut slot) = cell.lock() {
-                        *slot = Some((finalized, Instant::now()));
+                        let changed = match slot.as_ref() {
+                            Some((known, at)) if known.number == finalized.number => *at,
+                            _ => Instant::now(),
+                        };
+                        *slot = Some((finalized, changed));
                     }
                 }
                 tokio::time::sleep(refresh).await;
@@ -43,8 +50,8 @@ impl FinalizedHeadCache {
         Self { head, max_age }
     }
 
-    /// The last finalized head, or `None` when none was read or the last one is too old.
-    /// Never waits on the chain, so it is safe to call from a task.
+    /// The last finalized head, or `None` when none was read or its height has not risen for
+    /// `max_age`. Never waits on the chain, so it is safe to call from a task.
     pub fn get(&self) -> Option<FinalizedHead> {
         let slot = self.head.lock().ok()?;
         let (head, seen) = slot.as_ref()?;
@@ -95,5 +102,25 @@ mod tests {
         assert!(wait_for(&cache).is_some(), "the first read lands");
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(cache.get().is_none(), "a stale head answers None");
+    }
+
+    /// A chain whose height repeats is not fresh, however often it is read (SG65).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_height_is_not_fresh() {
+        let chain = Arc::new(TestChain::new());
+        let handle = tokio::runtime::Handle::current();
+        // The reader asks every 5 ms and the height never moves: the reads all succeed.
+        let cache = FinalizedHeadCache::start(
+            chain,
+            &handle,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        );
+        assert!(wait_for(&cache).is_some(), "the first height is fresh");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            cache.get().is_none(),
+            "a height that stayed the same for longer than max age is stale"
+        );
     }
 }
