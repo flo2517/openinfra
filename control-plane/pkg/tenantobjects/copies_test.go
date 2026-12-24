@@ -235,6 +235,9 @@ func TestDelegatedCopiesOpenWithTheirOwnKeys(t *testing.T) {
 	if body := decodeBody(t, grant); len(body.Blobs) != Replicas {
 		t.Fatalf("granted %d blobs", len(body.Blobs))
 	}
+	if _, _, ok := objects[0].Shared(); ok {
+		t.Fatal("copies that differ were given as one")
+	}
 	e := f.copiesOf(t, "one")
 	for _, c := range objects[0].Copies {
 		var plain bytes.Buffer

@@ -97,6 +97,21 @@ type Delegated struct {
 	Copies   []DelegatedCopy
 }
 
+// Shared returns the blob and key of an object whose holders all have the same
+// ciphertext, for a reader that can only be told one. The key is zeroed with
+// the object.
+func (d *Delegated) Shared() (Hash, tenantsecrets.DEK, bool) {
+	if len(d.Copies) == 0 {
+		return Hash{}, tenantsecrets.DEK{}, false
+	}
+	for _, other := range d.Copies[1:] {
+		if other.BlobID != d.Copies[0].BlobID {
+			return Hash{}, tenantsecrets.DEK{}, false
+		}
+	}
+	return d.Copies[0].BlobID, d.Copies[0].Key, true
+}
+
 // Zero clears the keys of a delegated object.
 func (d *Delegated) Zero() {
 	for i := range d.Copies {

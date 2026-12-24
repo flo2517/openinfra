@@ -63,6 +63,9 @@ func TestDelegateSignsExactlyTheNamedObjects(t *testing.T) {
 	}
 	for i, object := range objects {
 		copies := object.Copies
+		if blob, shared, ok := object.Shared(); !ok || blob != copies[0].BlobID || shared != copies[0].Key {
+			t.Fatalf("%s: one ciphertext was not given as one", object.Name)
+		}
 		if !bytes.Equal(body.Blobs[i].BlobId, copies[0].BlobID[:]) || body.Blobs[i].SizeBytes != object.BlobSize {
 			t.Fatalf("blob %d differs from its object", i)
 		}
