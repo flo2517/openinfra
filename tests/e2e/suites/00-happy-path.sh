@@ -63,8 +63,8 @@ E2E_COMPOSE="${compose[*]}" \
 log "Dashboard RBAC + tenant isolation passed"
 
 # --- SubmitWorkload -> lease -> deploy -> RUNNING (issue #117) ----------
-# Deployed onto a second, disposable provider this suite joins itself
-# (start_provider_agent), not the always-on Compose provider-agent --
+# Deployed onto a second, disposable provider this suite joins itself in pull
+# (start_chain_mode_agent), not the always-on Compose provider-agent --
 # even though that agent is already ACTIVE and would save a join. This is
 # how the original pre-restructure tests/e2e/run.sh's "second provider"
 # already worked, and is kept for the same reason: it gives the suite a
@@ -84,9 +84,22 @@ log "Dashboard RBAC + tenant isolation passed"
 # matrix), but there is no reason to give this suite two live providers
 # to reason about when one, fully owned, is simpler and already proves
 # the same lease->deploy->RUNNING pipeline.
+# The deploy Agent runs in pull, as the Compose Agent does: the Control Plane
+# refuses an off-mode provider, so an off Agent here would never take the
+# deployment. It gets the same mailbox and chain spec as suite 83's pull Agent.
+chain="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+deploy_chain_spec="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$deploy_chain_spec" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+  || fail "chain spec export for openinfra-dev failed"
+deploy_mailbox_port=28100
+( "$E2E_BIN_DIR/mailbox" --chain "$chain" --listen "127.0.0.1:${deploy_mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
+  >"$test_dir/mailbox.log" 2>&1 &
+deploy_mailbox_pid=$!
+register_cleanup "kill $deploy_mailbox_pid >/dev/null 2>&1 || true; wait $deploy_mailbox_pid 2>/dev/null || true"
 deploy_agent_dir="$(mktemp -d)"
-deploy_provider_id="$(start_provider_agent "$deploy_agent_dir" 50098)" \
-  || fail "deploy agent failed to join/start"
+deploy_provider_id="$(start_chain_mode_agent "$deploy_agent_dir" 50098 "$deploy_chain_spec" "$deploy_agent_dir/agent.pid" "pull" "http://127.0.0.1:${deploy_mailbox_port}")" \
+  || fail "deploy agent failed to join/start in pull"
 
 create_user_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path")"
 deploy_user_id="$(sed -n 's/^user_id: //p' <<<"$create_user_output")"
