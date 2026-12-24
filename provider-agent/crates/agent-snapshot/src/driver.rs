@@ -153,7 +153,7 @@ impl<'a> Driver<'a> {
     pub fn round(
         &mut self,
         ready: &[([u8; 32], u64)],
-        lease_end: &dyn Fn(u64) -> u64,
+        lease_end: &dyn Fn(u64) -> Option<u64>,
         now: Instant,
     ) -> Result<Option<u64>, String> {
         let fresh = self.heads.is_fresh(now, self.settings.round_period);
@@ -186,7 +186,8 @@ impl<'a> Driver<'a> {
                     && self
                         .intervals
                         .may_order(lease, now, self.settings.min_order_interval)
-                    && pass_may_continue(&self.stop, fresh, finalized, lease_end(lease))
+                    && lease_end(lease)
+                        .is_some_and(|end| pass_may_continue(&self.stop, fresh, finalized, end))
                     && self.runner.fits_inline(lease)
             })
             .collect();
@@ -209,9 +210,9 @@ impl<'a> Driver<'a> {
     }
 
     /// The leases with a held entry, lowest first. An entry past the mailbox's retention is
-    /// dropped here: no mailbox takes it after that. An unreadable entry is skipped with a log
-    /// line, so it does not end the round.
-    fn held_leases(&mut self, finalized: u64, lease_end: &dyn Fn(u64) -> u64) -> Vec<u64> {
+    /// dropped here: no mailbox takes it after that. A lease whose end is unknown (`None`) keeps
+    /// its entry. An unreadable entry is skipped with a log line, so it does not end the round.
+    fn held_leases(&mut self, finalized: u64, lease_end: &dyn Fn(u64) -> Option<u64>) -> Vec<u64> {
         let leases = match self.spool.leases() {
             Ok(leases) => leases,
             Err(e) => {
@@ -222,17 +223,18 @@ impl<'a> Driver<'a> {
         let mut held = Vec::new();
         for lease in leases {
             match self.spool.load(lease) {
-                Ok(Some(_)) => {
-                    if finalized >= lease_end(lease).saturating_add(MAILBOX_RETENTION_BLOCKS) {
+                Ok(Some(_)) => match lease_end(lease) {
+                    Some(end) if finalized >= end.saturating_add(MAILBOX_RETENTION_BLOCKS) => {
                         tracing::warn!(
                             lease,
                             "a held return entry is dropped: the mailbox no longer takes it"
                         );
                         self.drop_held(lease);
-                    } else {
-                        held.push(lease);
                     }
-                }
+                    // The chain cannot give the end, so nothing says the mailbox has stopped
+                    // taking the entry: it is kept.
+                    _ => held.push(lease),
+                },
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(lease, error = %e, "a held return entry is unreadable; skipped this round");
@@ -553,8 +555,8 @@ mod tests {
         d
     }
 
-    fn end_far(_: u64) -> u64 {
-        1_000_000
+    fn end_far(_: u64) -> Option<u64> {
+        Some(1_000_000)
     }
 
     #[test]
@@ -663,9 +665,42 @@ mod tests {
         let k = key();
         let t0 = Instant::now();
         let mut d = fresh(&route, &spool, &runner, &k, Duration::ZERO, t0);
-        let ended = |_: u64| 11;
+        let ended = |_: u64| Some(11);
         assert_eq!(d.round(&[(TENANT_A, 1)], &ended, t0).unwrap(), None);
         assert_eq!(runner.runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_lease_whose_end_is_unknown_keeps_its_held_entry_and_gets_no_new_pass() {
+        let route = Route {
+            refuse: Some(PutError::Later("the mailbox is busy".into())),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut d = fresh(&route, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(d.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(), Some(1));
+        assert!(
+            spool.load(1).unwrap().is_some(),
+            "the waiting entry is held"
+        );
+        // Far past the retention of a lease that ended at block 11, but the chain cannot say when
+        // this lease ended: the held entry is neither dropped nor sent by a new pass.
+        let unknown = |_: u64| None;
+        let later = t0 + Duration::from_secs(3600);
+        d.observe_head(MAILBOX_RETENTION_BLOCKS + 100, later);
+        assert_eq!(d.round(&[(TENANT_B, 2)], &unknown, later).unwrap(), None);
+        assert!(
+            spool.load(1).unwrap().is_some(),
+            "the held entry is not dropped while its end is unknown"
+        );
+        assert_eq!(
+            runner.runs.load(Ordering::SeqCst),
+            1,
+            "a lease whose end is unknown gets no new pass"
+        );
     }
 
     #[test]
@@ -811,7 +846,7 @@ mod tests {
         let accepting = Route::default();
         let mut later_driver = fresh(&accepting, &spool, &runner, &k, Duration::ZERO, t0);
         let later = t0 + Duration::from_secs(1);
-        let ended_at_head = |_: u64| 11;
+        let ended_at_head = |_: u64| Some(11);
         assert_eq!(
             later_driver.round(&[], &ended_at_head, later).unwrap(),
             Some(1)
@@ -840,7 +875,7 @@ mod tests {
         let accepting = Route::default();
         let mut later_driver = fresh(&accepting, &spool, &runner, &k, Duration::ZERO, t0);
         let later = t0 + Duration::from_secs(1);
-        let ended_at_head = |_: u64| 11;
+        let ended_at_head = |_: u64| Some(11);
         // Past the retention window: the mailbox no longer takes it, so the entry is dropped.
         later_driver.observe_head(11 + MAILBOX_RETENTION_BLOCKS, later);
         assert_eq!(

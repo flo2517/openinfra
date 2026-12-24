@@ -215,7 +215,7 @@ pub enum LayersLookup {
     Invalid(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DeliveryOptions {
     /// `chain.allow_non_public_locators_dev` (agent-core): the explicit
     /// dev/E2E opt-in letting on-chain locators name non-public

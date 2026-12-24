@@ -68,6 +68,7 @@ pub mod previous_keys;
 pub mod provided_leases;
 pub mod pull;
 pub mod register;
+pub mod return_channel;
 pub mod rotation;
 pub mod secret_opener;
 pub mod secret_round;
