@@ -5,9 +5,8 @@
 
 use crate::run::ENABLED_ENV;
 
-/// Whether the manifest encoding is accepted. ADR-057 §D leaves the manifest's bytes open until the
-/// protobuf surface is accepted (ADR-055 G8). A pass has no manifest to return until then, so the
-/// loop cannot run with the setting on.
+/// Whether the manifest encoder and the snapshot loop exist. Until the encoder (ADR-057 Amendment 2)
+/// and the loop are written, a pass has nothing to return, so the setting must refuse at start.
 pub const MANIFEST_ENCODING_ACCEPTED: bool = false;
 
 /// What the Agent has at start for the loop.
@@ -31,7 +30,7 @@ fn preflight_with(enabled: bool, needs: Needs, manifest_accepted: bool) -> Resul
         missing.push("a chain source (set chain_mode to verify or pull)");
     }
     if !manifest_accepted {
-        missing.push("an accepted manifest encoding (ADR-057 §D waits for ADR-055 G8)");
+        missing.push("the manifest encoder and the snapshot loop, which are not written yet");
     }
     if missing.is_empty() {
         Ok(())
@@ -65,14 +64,14 @@ mod tests {
         let error = preflight_with(true, NOTHING, false).unwrap_err();
         assert!(error.contains(ENABLED_ENV), "{error}");
         assert!(error.contains("chain_mode"), "{error}");
-        assert!(error.contains("manifest encoding"), "{error}");
+        assert!(error.contains("not written yet"), "{error}");
     }
 
     #[test]
     fn an_enabled_loop_with_a_chain_still_needs_the_manifest_encoding() {
         let error = preflight_with(true, CHAIN, false).unwrap_err();
         assert!(!error.contains("chain_mode"), "{error}");
-        assert!(error.contains("manifest encoding"), "{error}");
+        assert!(error.contains("not written yet"), "{error}");
     }
 
     #[test]
@@ -81,8 +80,8 @@ mod tests {
     }
 
     #[test]
-    fn the_manifest_encoding_is_not_accepted_yet() {
-        // Until ADR-055 G8 is accepted, turning the loop on must refuse at start.
+    fn the_loop_refuses_at_start_until_it_is_written() {
+        // Until the encoder and the loop are written, turning the loop on must refuse at start.
         assert!(preflight(true, CHAIN).is_err());
     }
 }
