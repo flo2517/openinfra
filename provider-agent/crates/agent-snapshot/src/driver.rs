@@ -1096,6 +1096,68 @@ mod tests {
         assert!(spool.sent().unwrap().is_empty());
     }
 
+    /// The same mailboxes, until `readable` is cleared: then the list cannot be read.
+    struct Unreadable {
+        readable: Arc<AtomicBool>,
+        set: Set,
+    }
+
+    impl LeaseMailboxes for Unreadable {
+        fn for_lease(&mut self, lease: u64) -> Result<Vec<(String, Arc<dyn MailboxPort>)>, String> {
+            if !self.readable.load(Ordering::SeqCst) {
+                return Err("the mailbox list cannot be read".to_owned());
+            }
+            self.set.for_lease(lease)
+        }
+    }
+
+    #[test]
+    fn an_unreadable_mailbox_list_leaves_the_sent_copies_on_disk() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let readable = Arc::new(AtomicBool::new(true));
+        let dispatch: Option<Box<dyn Dispatch + '_>> =
+            Some(Box::new(LocalDispatch::new(Box::new(Unreadable {
+                readable: Arc::clone(&readable),
+                set: named(&[("m", &m)]),
+            }))));
+        let mut d = driver(&spool, &runner, &key, dispatch, Duration::ZERO, t0);
+        tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]);
+        let sent = spool.sent().unwrap();
+        assert_eq!(sent.len(), 1, "the first copy is sent and kept");
+        let bytes = spool.load_sent(LEASE, sent[0].1).unwrap();
+        let attempts = m.attempts();
+
+        readable.store(false, Ordering::SeqCst);
+        for k in 1..=5u64 {
+            let now = t0 + Duration::from_secs(60 * k);
+            tick(&mut d, 10 + k, now, &[]);
+        }
+        assert_eq!(
+            spool.sent().unwrap(),
+            sent,
+            "an unreadable list must not change the sent entries"
+        );
+        assert_eq!(spool.load_sent(LEASE, sent[0].1).unwrap(), bytes);
+        assert_eq!(
+            m.attempts(),
+            attempts,
+            "nothing is sent while the list is unreadable"
+        );
+
+        readable.store(true, Ordering::SeqCst);
+        let now = t0 + Duration::from_secs(60 * 6);
+        tick(&mut d, 16, now, &[(TENANT_A, LEASE)]);
+        assert_eq!(
+            spool.load_sent(LEASE, sent[0].1).unwrap(),
+            bytes,
+            "the copy is still on disk once the list is readable again"
+        );
+    }
+
     #[test]
     fn tenants_take_turns_and_each_lease_is_served_in_its_turn() {
         let m = Arc::new(Mailbox::default());
