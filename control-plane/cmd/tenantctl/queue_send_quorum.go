@@ -155,8 +155,11 @@ type quorumSendSetup struct {
 }
 
 func (q *quorumSendSetup) close() {
-	// Let the calls still running after the quorum finish before the process exits (QG66).
-	q.producer.Drain(maxQueueTimeout)
+	// Let the calls still running after the quorum finish before the process exits (QG66). Nothing to
+	// drain when openQuorumSend failed before it built the producer (QG74).
+	if q.producer != nil {
+		q.producer.Drain(maxQueueTimeout)
+	}
 	for _, c := range q.conns {
 		_ = c.Close()
 	}
@@ -292,6 +295,27 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 		for _, name := range res.Forked {
 			fmt.Fprintf(out, "warning: replica %s answered a different entry at this sequence (a fork); the quorum of %d stored the entry\n", name, len(res.Acked))
 		}
+		// QG75: say how many confirmed, and which did not, with the reason. Those replicas stay
+		// behind until they are repaired, so the operator must see it.
+		acked := map[string]bool{}
+		for _, n := range res.Acked {
+			acked[n] = true
+		}
+		var missing []string
+		for _, r := range p.Replicas {
+			if acked[r.Name] {
+				continue
+			}
+			reason := "no answer"
+			if err, ok := res.Failed[r.Name]; ok && err != nil {
+				reason = err.Error()
+			}
+			missing = append(missing, fmt.Sprintf("%s (%s)", r.Name, reason))
+		}
+		fmt.Fprintf(out, "confirmed by %d of %d\n", len(res.Acked), len(p.Replicas))
+		if len(missing) > 0 {
+			fmt.Fprintf(out, "not confirmed: %s\n", strings.Join(missing, ", "))
+		}
 		return "stored", nil
 	}
 }
@@ -342,25 +366,38 @@ func readBundleFile(path string) (*queueregistry.Bundle, error) {
 	return queueregistry.ParseBundle(raw)
 }
 
-// runQueueCheckReplicas implements `tenantctl queue check-replicas --replicas-file <file>`: it reads
-// the replica list and checks each line (provider, url, lease, certificate) without the chain or
-// the network. A bad line is named with the reason, as the send names it.
+// runQueueCheckReplicas implements `tenantctl queue check-replicas --replicas-file <file>
+// --genesis-hex <hex>`: it reads the replica list, checks each line's form, and checks each
+// certificate's genesis, dates and signature under the provider's account key (QG76). It needs no
+// chain and no network. A bad line is named with the reason, as the send names it.
+//
+// The check uses the account key, which is the key a provider's certificate is signed by until a
+// rotation. A rotated provider is checked against its present key by the send, on the chain.
 func runQueueCheckReplicas(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue check-replicas", flag.ContinueOnError)
 	replicasPath := fs.String("replicas-file", "", "the queue's replica list (required)")
+	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *replicasPath == "" {
-		return errors.New("usage: tenantctl queue check-replicas --replicas-file <file>")
+	if *replicasPath == "" || *genesisHex == "" {
+		return errors.New("usage: tenantctl queue check-replicas --replicas-file <file> --genesis-hex <hex>")
+	}
+	genesis, err := queueHex32("--genesis-hex", *genesisHex)
+	if err != nil {
+		return err
 	}
 	routes, err := loadReplicasFile(*replicasPath)
 	if err != nil {
 		return err
 	}
+	now := time.Now()
 	for i, r := range routes {
+		if err := queuereplica.Verify(r.entry.Cert, genesis, r.entry.Provider, r.entry.Provider, now); err != nil {
+			return fmt.Errorf("replica %d (%s): certificate: %w", i, hex.EncodeToString(r.entry.Provider[:4]), err)
+		}
 		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease)
 	}
-	fmt.Fprintf(out, "replicas: %d ok\n", len(routes))
+	fmt.Fprintf(out, "replicas: %d ok (form, genesis, dates and signature checked)\n", len(routes))
 	return nil
 }

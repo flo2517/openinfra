@@ -1,12 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/openinfra/network/internal/queuereplica"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeReplicasFile(t *testing.T, body string) string {
@@ -114,5 +120,72 @@ func TestPendingFirstEntryWithoutPinFileIsNotRefused(t *testing.T) {
 	}
 	if hasEntries, _ := quorumPinState(st, false); !hasEntries {
 		t.Fatal("a queue with confirmed entries must require its pin file")
+	}
+}
+
+// writeSignedReplicas writes a five-line replica list whose certificates are signed by each
+// provider's own key, as agent-cli replica-certificate does. The line at badAt, when >= 0, gets a
+// zero signature (QG76).
+func writeSignedReplicas(t *testing.T, genesis [32]byte, badAt int) string {
+	t.Helper()
+	type line struct {
+		Provider    string         `json:"provider"`
+		URL         string         `json:"url"`
+		LeaseID     uint64         `json:"lease_id"`
+		Certificate map[string]any `json:"certificate"`
+	}
+	var lines []line
+	for i := 0; i < 5; i++ {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var provider [32]byte
+		copy(provider[:], pub)
+		c := queuereplica.Certificate{Genesis: genesis, Provider: provider, NodeKey: provider,
+			Purpose: queuereplica.Purpose, IssuedAt: uint64(time.Now().Add(-time.Minute).Unix()),
+			NotAfter: uint64(time.Now().Add(time.Hour).Unix())}
+		copy(c.Signature[:], ed25519.Sign(priv, queuereplica.Message(c)))
+		if i == badAt {
+			c.Signature = [64]byte{}
+		}
+		lines = append(lines, line{Provider: hex.EncodeToString(provider[:]), URL: "127.0.0.1:9000", LeaseID: uint64(i + 1),
+			Certificate: map[string]any{
+				"genesis": hex.EncodeToString(genesis[:]), "provider": hex.EncodeToString(provider[:]),
+				"node_key": hex.EncodeToString(provider[:]), "purpose": queuereplica.Purpose,
+				"issued_at": c.IssuedAt, "not_after": c.NotAfter, "signature": hex.EncodeToString(c.Signature[:]),
+			}})
+	}
+	raw, err := json.Marshal(map[string]any{"replicas": lines})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "replicas.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// QG76: check-replicas checks the signature, the genesis and the dates, and names the bad line.
+func TestCheckReplicasChecksTheSignature(t *testing.T) {
+	genesis := [32]byte{0x42}
+	gh := hex.EncodeToString(genesis[:])
+	good := writeSignedReplicas(t, genesis, -1)
+	var out bytes.Buffer
+	if err := runQueueCheckReplicas([]string{"--replicas-file", good, "--genesis-hex", gh}, &out); err != nil {
+		t.Fatalf("a signed list was refused: %v", err)
+	}
+	if !strings.Contains(out.String(), "replicas: 5 ok") {
+		t.Fatalf("summary missing: %s", out.String())
+	}
+	bad := writeSignedReplicas(t, genesis, 2)
+	err := runQueueCheckReplicas([]string{"--replicas-file", bad, "--genesis-hex", gh}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "replica 2") {
+		t.Fatalf("a zero signature must be refused and named, got %v", err)
+	}
+	other := hex.EncodeToString(bytes.Repeat([]byte{0x01}, 32))
+	if err := runQueueCheckReplicas([]string{"--replicas-file", good, "--genesis-hex", other}, &bytes.Buffer{}); err == nil {
+		t.Fatal("a certificate for another genesis must be refused")
 	}
 }
