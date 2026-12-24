@@ -30,7 +30,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo_root"
 
 GO=${GO:-go}
-SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}
+SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:${BLOCKCHAIN_RPC_PORT:-9944}}
 # Twice pallet-network-validator's MinStake (blockchain/runtime/src/
 # lib.rs: MinValidatorStake=1_000). The stake is reserved; what is left of
 # FUND_AMOUNT below is the fee float (ADR-046 wired transaction payment, so

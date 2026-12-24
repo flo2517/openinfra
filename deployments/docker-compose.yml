@@ -25,7 +25,7 @@ services:
     image: redis:8.2.1-alpine3.22@sha256:987c376c727652f99625c7d205a1cba3cb2c53b92b0b62aade2bd48ee1593232
     command: ["redis-server", "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -196,9 +196,9 @@ services:
       OPENINFRA_NODE_BASE_PATH: /var/lib/openinfra/data
       OPENINFRA_NODE_CHAIN: openinfra-dev
     ports:
-      - "127.0.0.1:9944:9944"
-      - "127.0.0.1:30333:30333"
-      - "127.0.0.1:30335:30335"
+      - "127.0.0.1:${BLOCKCHAIN_RPC_PORT:-9944}:9944"
+      - "127.0.0.1:${BLOCKCHAIN_P2P_PORT:-30333}:30333"
+      - "127.0.0.1:${BLOCKCHAIN_P2P_PORT_2:-30335}:30335"
     volumes:
       - substrate-data:/var/lib/openinfra
       - ./local/chain:/run/openinfra-chain:ro
@@ -275,9 +275,9 @@ services:
       AGENT_CLIENT_TLS_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
-      - "127.0.0.1:50051:50051"
-      - "127.0.0.1:8080:8080"
-      - "127.0.0.1:8087:8087"
+      - "127.0.0.1:${CONTROL_PLANE_GRPC_PORT:-50051}:50051"
+      - "127.0.0.1:${CONTROL_PLANE_HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${OPENSTACK_HTTP_PORT:-8087}:8087"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -416,7 +416,7 @@ services:
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_PORT:-50052}:50052"
     volumes:
-      - ./local/agent:/var/lib/openinfra-agent
+      - ./local/agent${OPENINFRA_AGENT_STATE_SUFFIX:-}:/var/lib/openinfra-agent
       - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
@@ -526,7 +526,7 @@ services:
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_2_PORT:-50053}:50052"
     volumes:
-      - ./local/agent-2:/var/lib/openinfra-agent
+      - ./local/agent-2${OPENINFRA_AGENT_STATE_SUFFIX:-}:/var/lib/openinfra-agent
       - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
@@ -595,7 +595,7 @@ services:
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_3_PORT:-50054}:50052"
     volumes:
-      - ./local/agent-3:/var/lib/openinfra-agent
+      - ./local/agent-3${OPENINFRA_AGENT_STATE_SUFFIX:-}:/var/lib/openinfra-agent
       - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro

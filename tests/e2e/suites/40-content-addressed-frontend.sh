@@ -26,7 +26,7 @@ export E2E_REPO_ROOT="$repo_root"
 
 require_stack_up postgres control-plane ipfs
 
-control_plane_http="${CONTROL_PLANE_HTTP_ADDR:-127.0.0.1:8080}"
+control_plane_http="${CONTROL_PLANE_HTTP_ADDR:-127.0.0.1:$(e2e_port CONTROL_PLANE_HTTP_PORT 8080)}"
 work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 
@@ -60,7 +60,7 @@ log "pinned release tree as $cid"
 # The self-hosted gateway must actually serve it, byte for byte -- ADR-037
 # §1's "content-addressing is native" claim, checked against the real
 # node, not asserted.
-gateway_port="${IPFS_GATEWAY_PORT:-8081}"
+gateway_port="${IPFS_GATEWAY_PORT:-$((8081 + ${OPENINFRA_PORT_OFFSET:-0}))}"
 served="$(curl -fsS "http://127.0.0.1:${gateway_port}/ipfs/${cid}/index.html")"
 [[ "$served" == "$expected_index" ]] || fail "kubo gateway did not serve the pinned tree's exact bytes"
 log "self-hosted gateway served the pinned CID's exact bytes"
@@ -109,10 +109,15 @@ docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tm
 # The real dashboard (served by the Control Plane, not a release tree): load it
 # once so the worker installs and takes control, cut the network, reload.
 offline_dir="$repo_root/tests/e2e/lib/offline-check"
+# The cache name lives in the dashboard's sw.js; the check reads it from there,
+# so a version bump in the worker cannot leave the check looking for the old one.
+sw_file="$repo_root/control-plane/internal/dashboard/assets/sw.js"
+cache_name=$(sed -n "s/^const CACHE_NAME = '\([^']*\)';.*/\1/p" "$sw_file" | head -1)
+[[ -n "$cache_name" ]] || fail "sw.js has no CACHE_NAME constant for the offline check (ADR-037 §10)"
 docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$offline_dir:/pkg:ro" "$csp_image" \
-  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1"' _ \
-  "http://${control_plane_http}/dashboard/" \
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1" "$2"' _ \
+  "http://${control_plane_http}/dashboard/" "$cache_name" \
   || fail "the dashboard did not load offline from its service-worker cache (ADR-037 §10)"
 log "§10: the dashboard shell loads offline from its service-worker cache"
 
@@ -140,7 +145,7 @@ signed_manifest="$work_dir/signed.json"
   || fail "the signed manifest does not verify against its own freshly generated key"
 log "built and signed a real manifest for $cid"
 
-database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/${POSTGRES_DB}?sslmode=disable"
+database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-$((5432 + ${OPENINFRA_PORT_OFFSET:-0}))}/${POSTGRES_DB}?sslmode=disable"
 release_id="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['release_id'])" "$signed_manifest")"
 register_cleanup "psql_exec \"DELETE FROM frontend_releases WHERE release_id='$release_id';\" >/dev/null 2>&1 || true"
 DATABASE_URL="$database_url" bash -c \

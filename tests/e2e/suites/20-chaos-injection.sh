@@ -257,7 +257,7 @@ scenario_agent_timeout() {
   log "=== scenario: Agent timeout ==="
   local work_dir port provider_id api_key wid
   work_dir="$(mktemp -d)"
-  port=50110
+  port=$((50110 + ${OPENINFRA_PORT_OFFSET:-0}))
   provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work_dir" "$port")" || fail "scenario_agent_timeout: provider agent failed to join/start"
   # This scenario needs the workload to land on *this* disposable agent
   # specifically, not whichever provider the scheduler ranks highest (it
@@ -400,7 +400,7 @@ scenario_chain_delay() {
 # this matrix are completely unaffected by this scenario running.
 scenario_postgres_torn_connection() {
   log "=== scenario: Postgres torn connection (toxiproxy reset_peer) ==="
-  local toxi_admin="http://127.0.0.1:${TOXIPROXY_ADMIN_PORT:-8474}"
+  local toxi_admin="http://127.0.0.1:${TOXIPROXY_ADMIN_PORT:-$((8474 + ${OPENINFRA_PORT_OFFSET:-0}))}"
   local proxy_name="postgres-e2e-chaos"
 
   # Lazy expansion of the global `compose` array (not a locally-scoped
