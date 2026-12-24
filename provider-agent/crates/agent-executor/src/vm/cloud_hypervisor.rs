@@ -147,13 +147,15 @@ impl VmmTransport for UnixSocketTransport {
                 ))
             })?;
         let status = response.status().as_u16();
-        let bytes = tokio::time::timeout(API_TIMEOUT, hyper::body::to_bytes(response.into_body()))
-            .await
-            .map_err(|_| timed_out(&self.socket_path))?
-            .map_err(|error| {
-                ExecutorError::Engine(format!("reading cloud-hypervisor API response: {error}"))
-            })?;
-        Ok((status, bytes.to_vec()))
+        // VH18: the VMM's answer is read up to a limit, within the same time limit: a VMM taken over
+        // must not be able to fill the Agent's memory with its answer.
+        let bytes = tokio::time::timeout(
+            API_TIMEOUT,
+            read_limited(response.into_body(), API_BODY_LIMIT),
+        )
+        .await
+        .map_err(|_| timed_out(&self.socket_path))??;
+        Ok((status, bytes))
     }
 }
 
@@ -449,6 +451,16 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
             .policy
             .build(binary, api_socket, owner, vm_args, extra_paths)?
             .into();
+        // VH15: the umask of the VMM makes its API socket 0600 when cloud-hypervisor creates it, so
+        // the socket is never open to another uid, and the Agent needs no chmod by path afterwards
+        // (a path can be a link by then).
+        // SAFETY: the closure only calls umask(2), which is async-signal-safe, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o177);
+                Ok(())
+            });
+        }
         let child = command.kill_on_drop(true).spawn().map_err(|error| {
             ExecutorError::Engine(format!(
                 "spawning {} (via {}): {error}",
@@ -466,19 +478,8 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
             }
             tokio::time::sleep(SOCKET_READY_POLL_INTERVAL).await;
         }
-        // ADR-079 amendment 1: the API socket is 0600, so only the VM's own uid and root can
-        // open it. The folder is 0700 too, so no other VM can reach the path at all.
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            tokio::fs::set_permissions(api_socket, std::fs::Permissions::from_mode(0o600))
-                .await
-                .map_err(|error| {
-                    ExecutorError::Engine(format!(
-                        "setting the API socket of {} to 0600: {error}",
-                        api_socket.display()
-                    ))
-                })?;
-        }
+        // ADR-079 amendment 1: the API socket is 0600 (umask above), so only the VM's own uid and
+        // root can open it. The folder is 0700 too, so no other VM can reach the path at all.
         Ok(Box::new(SystemVmmProcessHandle { child: Some(child) }))
     }
 }
@@ -723,7 +724,7 @@ impl CloudHypervisorEngine {
     /// its seed. Everything here is undone by `teardown_guest`.
     /// ADR-079 amendment 1: takes the lowest free slot and records it in the VM's slot file,
     /// before anything else of the VM exists, because the slot decides the VM's uid and gid.
-    fn reserve_slot(
+    async fn reserve_slot(
         &self,
         network: &VmNetwork,
         spec: &VmSpec,
@@ -741,6 +742,19 @@ impl CloudHypervisorEngine {
                 return Err(ExecutorError::InvalidRequest(format!(
                     "the VM key {key} is held by another workload; the create is refused"
                 )));
+            }
+        }
+        // VH12: a record of this same name is an earlier create that did not finish (an Agent killed
+        // between spawn and record). Its VMM may still run as the slot's uid, so as remove() does, the
+        // processes of that uid are stopped and the tap detached before the slot is given out again.
+        if let Ok(text) = std::fs::read_to_string(&slot_path) {
+            if let Ok(old_slot) = text.trim().parse::<u32>() {
+                if let Some((uid, _)) = self.owner_for(Some(old_slot))? {
+                    kill_processes_of_uid(uid).await?;
+                }
+                if let Err(error) = self.tap_backend.detach(&key) {
+                    warn!(%key, %error, "failed to detach the tap of an earlier create of this VM");
+                }
             }
         }
         // A slot or name file a crashed create left for this same name holds nothing the VM uses.
@@ -786,7 +800,7 @@ impl CloudHypervisorEngine {
             tap_name,
             &format!("{}/{}", addresses.gateway, addresses.prefix),
         )?;
-        let guard = socket_path.with_extension("guard.nft");
+        let guard = guard_file(socket_path);
         let script = super::firewall::guard_script(slot, tap_name, addresses.guest);
         super::firewall::load_guard(network.runner.as_ref(), &guard, &script)?;
         let seed = socket_path.with_extension("seed.iso");
@@ -861,14 +875,14 @@ impl CloudHypervisorEngine {
             socket_path.to_path_buf(),
             // cloud-hypervisor's lock on its API socket; a killed VMM does not remove it.
             PathBuf::from(format!("{}.lock", socket_path.display())),
-            socket_path.with_extension("guard.nft"),
+            guard_file(socket_path),
             socket_path.with_extension("seed.iso"),
             socket_path.with_extension("serial.log"),
             disk_copy_path(socket_path),
         ] {
             let _ = std::fs::remove_file(path);
         }
-        match std::fs::remove_dir(folder) {
+        match std::fs::remove_dir_all(folder) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&slot_path);
                 let _ = std::fs::remove_file(name_file(root, &name));
@@ -1050,6 +1064,27 @@ fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
     }
 }
 
+/// VH18: the most an API answer may be. Every answer the engine reads is a few hundred bytes.
+const API_BODY_LIMIT: usize = 1024 * 1024;
+
+/// VH18: reads a response body of at most `limit` bytes.
+async fn read_limited(mut body: hyper::Body, limit: usize) -> Result<Vec<u8>, ExecutorError> {
+    use hyper::body::HttpBody as _;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|error| {
+            ExecutorError::Engine(format!("reading cloud-hypervisor API response: {error}"))
+        })?;
+        if bytes.len() + chunk.len() > limit {
+            return Err(ExecutorError::Engine(format!(
+                "cloud-hypervisor API response is larger than {limit} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// VH14: how long the VMM may take to answer one API request before it is treated as hung.
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1128,6 +1163,18 @@ pub(crate) fn is_vm_key(handle: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// VH15: the guard script of a VM, in the sockets root rather than the VM's folder: the VMM writes
+/// its folder, and the root `nft` reads this file.
+fn guard_file(socket_path: &Path) -> PathBuf {
+    let folder = socket_path.parent().unwrap_or(Path::new("/"));
+    let root = folder.parent().unwrap_or(Path::new("/"));
+    let key = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    root.join(format!("{key}.guard.nft"))
+}
+
 /// VH13: the file that names the workload a VM key belongs to, in the sockets root.
 fn name_file(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{key}.name"))
@@ -1173,8 +1220,21 @@ impl VmEngine for CloudHypervisorEngine {
         let tap_name = super::tap::tap_device_name(&spec.name);
         // ADR-079 amendment 1: the slot comes first. It decides the VM's uid, and the tap is
         // owned by that uid, so the tap is attached with it.
+        // VH16: the isolation table is checked before a VM starts, as a container's rules are at its
+        // start. Without the table the VM is not started.
+        if let Some(network) = &self.network {
+            let table = ["list", "table", "inet", crate::isolation::TABLE_NAME].map(str::to_string);
+            let loaded =
+                matches!(network.runner.run("nft", &table), Ok(output) if output.status.success());
+            if !loaded {
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "the isolation table {} is not loaded; the VM is not started",
+                    crate::isolation::TABLE_NAME
+                )));
+            }
+        }
         let slot = match &self.network {
-            Some(network) => Some(self.reserve_slot(network, spec, &socket_path)?),
+            Some(network) => Some(self.reserve_slot(network, spec, &socket_path).await?),
             None => None,
         };
         let owner = match self.owner_for(slot) {
@@ -1193,6 +1253,14 @@ impl VmEngine for CloudHypervisorEngine {
             .create_after_tap(spec, &socket_path, &tap_name, slot, owner)
             .await;
         if result.is_err() {
+            // VH12: the VMM may have started before the failure. Its processes stop first; if one
+            // will not stop, the tap, the slot and the folder are all kept.
+            if let Some((uid, _)) = owner {
+                if let Err(error) = kill_processes_of_uid(uid).await {
+                    warn!(%tap_name, %error, "a failed VM create keeps its slot: its processes would not stop");
+                    return result;
+                }
+            }
             if let Err(cleanup_error) = self.tap_backend.detach(&tap_name) {
                 warn!(%tap_name, %cleanup_error, "failed to remove tap device after a failed VM create");
             }
@@ -2306,13 +2374,16 @@ mod tests {
         second.name = second_name.clone();
         engine
             .reserve_slot(&network, &first, &engine.socket_path(&first_name))
+            .await
             .expect("first reservation");
 
         let root = engine.sockets_dir.clone();
         let key = vm_key(&first_name);
         let slot_before =
             std::fs::read_to_string(super::super::network::slot_file(&root, &key)).expect("slot");
-        let refused = engine.reserve_slot(&network, &second, &engine.socket_path(&second_name));
+        let refused = engine
+            .reserve_slot(&network, &second, &engine.socket_path(&second_name))
+            .await;
         assert!(
             matches!(refused, Err(ExecutorError::InvalidRequest(_))),
             "{refused:?}"
@@ -2338,6 +2409,7 @@ mod tests {
         let workload = spec();
         engine
             .reserve_slot(&network, &workload, &engine.socket_path(&workload.name))
+            .await
             .expect("reservation");
         let handle = vm_key(&workload.name);
         transport.respond("/vm.delete", 500, b"busy".to_vec());
@@ -2362,6 +2434,14 @@ mod handle_and_uid_tests {
         assert!(!is_vm_key("oinfra1a2b3c4"));
         assert!(!is_vm_key("oinfra1a2b3c4d/"));
         assert!(!is_vm_key("oinfra1a2b3c4g"));
+    }
+
+    #[tokio::test]
+    async fn an_api_answer_past_the_limit_is_refused_and_a_small_one_is_read() {
+        let small = read_limited(hyper::Body::from(vec![b'x'; 100]), 1024).await;
+        assert_eq!(small.expect("small answer").len(), 100);
+        let large = read_limited(hyper::Body::from(vec![b'x'; 2048]), 1024).await;
+        assert!(matches!(large, Err(ExecutorError::Engine(_))), "{large:?}");
     }
 
     #[test]

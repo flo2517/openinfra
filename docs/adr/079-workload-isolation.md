@@ -244,7 +244,8 @@ with their own addressing.
     The uid is exclusive to its slot, so every process running as it is that slot's VM: a remove stops
     them all before the slot is freed, and a process that will not stop keeps the slot record (VH12).
     A VM key is a hash of the workload name, so the slot record also names its workload, and a key held
-    by another name is refused (VH13).
+    by another name is refused (VH13). A create that finds an old record of its own name stops every
+    process of that uid first, and so does a failed create, before its tap and slot are released (VH12).
 11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
     `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
     without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
@@ -264,7 +265,8 @@ with their own addressing.
    slot, and a create whose key holds another name is refused; the live VM's records are not touched
    (VH13). Every request to a VMM has a time limit. A VMM that does not answer, or answers an error to
    vm.delete, is killed anyway, and the remove completes (VH14). The stop path still asks the VMM to shut
-   down first, so a graceful stop stays graceful. Remove deletes the guard tables, the seed, the guard file, the serial
+   down first, so a graceful stop stays graceful. A stop goes on to the remove when the VMM does not
+   answer or refuses the shutdown (VH14). Remove deletes the guard tables, the seed, the guard file, the serial
    log, the copy, the API socket and its lock (cloud-hypervisor writes `<socket>.lock`, which a killed
    VMM does not remove), the slot record and the folder. A folder that still holds a file keeps its
    slot record, so the uid is not reused.

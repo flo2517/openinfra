@@ -130,6 +130,11 @@ pub struct VmDeployRequest {
     pub egress_mbps: i32,
 }
 
+/// VH12: the handle a VM of this workload has, from the workload id alone: the VM key of its name.
+fn handle_for_workload(workload_id: &str) -> String {
+    cloud_hypervisor::vm_key(&format!("openinfra-{workload_id}"))
+}
+
 pub struct VmExecutor {
     engine: Arc<dyn VmEngine>,
     state: Arc<LocalState>,
@@ -568,6 +573,12 @@ impl VmExecutor {
             self.state.store_workload(&record)?;
         }
         if let Err(error) = self.engine.start(&handle).await {
+            // VH14: with cloud-hypervisor the VM boots as its VMM starts, so a start that failed to
+            // answer may still have a running VM. Remove it now if we can; the handle stays on the
+            // record, so a later stop or retire removes it if we cannot.
+            if let Err(cleanup) = self.engine.remove(&handle).await {
+                warn!(%handle, %cleanup, "could not remove a VM whose start failed; the record keeps its handle");
+            }
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             return Err(error);
@@ -606,21 +617,21 @@ impl VmExecutor {
         if record.phase == WorkloadPhase::Stopped {
             return Ok(());
         }
-        let Some(handle) = record.vm_handle.clone() else {
-            record.phase = WorkloadPhase::Stopped;
-            self.state.store_workload(&record)?;
-            return Ok(());
-        };
-        if record.phase == WorkloadPhase::Failed {
-            return Ok(());
-        }
+        // VH12: a VM record without a handle may still have a VMM (an Agent killed between spawn and
+        // record), so the VM is removed by its key, which the workload id gives without the record.
+        let handle = record
+            .vm_handle
+            .clone()
+            .unwrap_or_else(|| handle_for_workload(workload_id));
+        let failed = record.phase == WorkloadPhase::Failed;
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
-        match self.shut_down(&handle).await {
-            // A VM that no longer exists is already shut down; remove()
-            // still clears what was left on the host.
-            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-            Err(error) => return Err(error),
+        // VH14: a VMM that refuses or does not answer the shutdown is removed all the same. The
+        // remove kills it; a stop that stops here would hold the lease for ever.
+        if !failed {
+            if let Err(error) = self.shut_down(&handle).await {
+                warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
+            }
         }
         match self.engine.remove(&handle).await {
             Ok(()) | Err(ExecutorError::NotFound(_)) => {}
@@ -656,15 +667,18 @@ impl VmExecutor {
             _ => return Ok(false),
         }
         self.state.retire_workload(workload_id)?;
-        if let Some(handle) = record.vm_handle.as_deref() {
-            match self.shut_down(handle).await {
-                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
-            match self.engine.remove(handle).await {
-                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
+        // VH12/VH14: a record without a handle is removed by its key, and a shutdown that fails
+        // does not stop the remove.
+        let handle = record
+            .vm_handle
+            .clone()
+            .unwrap_or_else(|| handle_for_workload(workload_id));
+        if let Err(error) = self.shut_down(&handle).await {
+            warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
+        }
+        match self.engine.remove(&handle).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error),
         }
         record.vm_handle = None;
         record.phase = WorkloadPhase::Stopped;
@@ -1511,17 +1525,18 @@ mod tests {
                 .phase
         };
 
+        // VH14: a VMM that refuses the shutdown is removed all the same, so the stop completes in
+        // this pass rather than waiting in Stopping for a shutdown that never comes.
         engine
             .fail_stop
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(vm_executor
-            .enforce_lease_expiry(now)
-            .await
-            .expect("expiry")
-            .is_empty());
-        assert_eq!(phase(), WorkloadPhase::Stopping);
+        assert_eq!(
+            vm_executor.enforce_lease_expiry(now).await.expect("expiry"),
+            vec![request.workload_id.clone()]
+        );
+        assert_eq!(phase(), WorkloadPhase::Stopped);
 
-        // The VM is gone altogether by the next pass.
+        // A record the lease expiry finds Lost is removed the same way.
         let mut record = vm_executor
             .state
             .workload(&request.workload_id)
