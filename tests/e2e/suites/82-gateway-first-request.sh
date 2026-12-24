@@ -141,20 +141,28 @@ wait_until 120 3 "the registered gateway reads and verifies lease $lease_id thro
   || { tail -n 20 "$stack_dir/gwread.log" >&2; fail "check 3: the registered gateway's signed read of lease $lease_id did not verify"; }
 log "check 3 (signed read): $(grep 'record verified' "$stack_dir/gwread.log") and $(grep 'changed copy refused' "$stack_dir/gwread.log")"
 
-# Checks 4 to 6 and 8: the signed read is refused exactly when the rules say, and a stopped
-# workload's record stops being served. None of these needs the last hop.
+# Checks 4 to 6 and 8: each refusal is a probe that must answer exactly 404, and each one follows
+# a successful probe of the same kind, so a mailbox that is down cannot pass as a refusal (GT1).
+# Nothing here needs the last hop.
 account_of() { openssl pkey -in "$1" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n'; }
-gw_read() {
+probe() {
   local transport="$1" account="$2" offset="${3:-}"
   local extra=()
   [[ -n "$offset" ]] && extra=("$offset")
-  "$stack_dir/gwtool" read "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" \
-    "$transport" "$account" "$provider_account" "$lease_id" "${extra[@]}" 2>&1
+  "$stack_dir/gwtool" probe "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" \
+    "$transport" "$account" "$lease_id" "${extra[@]}" 2>&1
 }
-expect_refused() {
-  local out rc
-  out="$(gw_read "$@")"; rc=$?
-  (( rc != 0 )) && ! grep -q "record verified" <<<"$out" && grep -q "signed read refused" <<<"$out"
+must_serve() {  # a good read of the same kind: the mailbox answers 200 with the record
+  local out
+  out="$(probe "$gw_dir/transport.pem" "$gw_account")"
+  grep -q "^status: 200$" <<<"$out" || fail "$1: the mailbox did not serve lease $lease_id to the registered gateway: $out"
+}
+must_refuse() {  # a refusal: exactly 404, after a good read
+  local label="$1"; shift
+  local out
+  out="$(probe "$@")"
+  grep -q "^status: 404$" <<<"$out" || fail "$label: expected a 404 refusal, got: $out"
+  printf '%s\n' "$out"
 }
 
 openssl genpkey -algorithm ed25519 -out "$gw_dir/unregistered.pem" 2>/dev/null \
@@ -163,30 +171,33 @@ openssl genpkey -algorithm ed25519 -out "$gw_dir/unregistered.pem" 2>/dev/null \
 unregistered_account="$(account_of "$gw_dir/unregistered.pem")"
 
 # Check 4: a gateway that is not registered gets no record, even with a valid signature of its own.
-expect_refused "$gw_dir/unregistered.pem" "$unregistered_account" \
-  || fail "check 4: the mailbox served lease $lease_id to a gateway that is not registered"
-log "check 4 (unregistered gateway): refused"
+must_serve "check 4"
+must_refuse "check 4 (unregistered gateway)" "$gw_dir/unregistered.pem" "$unregistered_account" >/dev/null
+log "check 4 (unregistered gateway): the registered gateway was served just before; the unregistered one got 404"
 
 # Check 5: a registered account signing with another key than its registered transport key is refused.
-expect_refused "$gw_dir/wrong-transport.pem" "$gw_account" \
-  || fail "check 5: the mailbox served lease $lease_id for a registered account signed with the wrong key"
-log "check 5 (wrong transport key): refused"
+must_serve "check 5"
+must_refuse "check 5 (wrong transport key)" "$gw_dir/wrong-transport.pem" "$gw_account" >/dev/null
+log "check 5 (wrong transport key): refused with 404 after a good read"
 
-# Check 6: a request whose block is outside the window (100 blocks behind the finalized head) is refused.
-expect_refused "$gw_dir/transport.pem" "$gw_account" "-100" \
-  || fail "check 6: the mailbox served lease $lease_id for a block 100 behind the finalized head"
-log "check 6 (block outside the window): refused"
+# Check 6: a request whose block is 100 behind the finalized head is refused.
+must_serve "check 6"
+must_refuse "check 6 (block outside the window)" "$gw_dir/transport.pem" "$gw_account" "-100" >/dev/null
+must_serve "check 6, after the refusal"
+log "check 6 (block outside the window): refused with 404; a good read followed"
 
 # Check 8: a stopped workload's lease is no longer Active, and its record stops being served.
+must_serve "check 8"
 OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$workload_id" >/dev/null 2>&1 \
   || fail "check 8: workloadctl stop did not accept workload $workload_id"
 stopped=""
 for _ in $(seq 48); do
-  if expect_refused "$gw_dir/transport.pem" "$gw_account"; then stopped=yes; break; fi
+  out="$(probe "$gw_dir/transport.pem" "$gw_account")"
+  if grep -q "^status: 404$" <<<"$out"; then stopped=yes; break; fi
   sleep 5
 done
-[[ "$stopped" == yes ]] || fail "check 8: lease $lease_id is still served after its workload was stopped"
-log "check 8 (stopped workload): the record of lease $lease_id is no longer served"
+[[ "$stopped" == yes ]] || fail "check 8: lease $lease_id is still served after its workload was stopped (last answer: $out)"
+log "check 8 (stopped workload): the record of lease $lease_id is no longer served (404 after a good read)"
 
 # Check 9: the refusals do not say which check refused. An unregistered gateway asking for the
 # stopped lease gets the same status and body as a registered gateway asking for that lease.
