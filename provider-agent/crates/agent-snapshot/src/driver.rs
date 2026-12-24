@@ -392,6 +392,7 @@ mod tests {
     const DEK: [u8; 32] = [0x11; 32];
     const TENANT_A: [u8; 32] = [0xa0; 32];
     const TENANT_B: [u8; 32] = [0xb0; 32];
+    const TENANT_C: [u8; 32] = [0xc0; 32];
 
     fn key() -> CompositeKeyPair {
         CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x44; 64]).unwrap()
@@ -464,6 +465,25 @@ mod tests {
 
         fn held(&self, _lease_id: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
             Ok(self.holds.lock().unwrap().clone())
+        }
+    }
+
+    /// A route that refuses (later) the leases listed, and takes every other one.
+    #[derive(Default)]
+    struct TwoRefused {
+        refused: Vec<u64>,
+    }
+
+    impl ReturnRoute for TwoRefused {
+        fn put(&self, lease_id: u64, _entry: &[u8]) -> Result<(), PutError> {
+            if self.refused.contains(&lease_id) {
+                return Err(PutError::Later("the store is full".into()));
+            }
+            Ok(())
+        }
+
+        fn held(&self, _lease_id: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
         }
     }
 
@@ -922,10 +942,11 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_entry_does_not_keep_another_held_entry_from_its_turn() {
-        // Two held entries; the lowest lease keeps being refused. The other one must still be
-        // sent in the next round, instead of the lowest lease taking every round.
-        let all_refused = Route {
+    fn a_lease_that_keeps_waiting_does_not_starve_the_others() {
+        // Three held entries. Leases 1 and 2 are refused every time; lease 3 would be taken. With
+        // the head advancing every 30 seconds, the lowest-first order gives lease 3 no turn, while
+        // the longest-waiting order sends it at the third step.
+        let all_held = Route {
             refuse: Some(PutError::Later("the store is full".into())),
             ..Route::default()
         };
@@ -933,34 +954,51 @@ mod tests {
         let runner = Fake::ok();
         let k = key();
         let t0 = Instant::now();
-        let mut first = fresh(&all_refused, &spool, &runner, &k, Duration::ZERO, t0);
+        let mut first = fresh(&all_held, &spool, &runner, &k, Duration::ZERO, t0);
         assert_eq!(
             first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
             Some(1)
         );
-        let soon = t0 + Duration::from_secs(1);
+        let at_1s = t0 + Duration::from_secs(1);
         assert_eq!(
-            first.round(&[(TENANT_B, 2)], &end_far, soon).unwrap(),
+            first.round(&[(TENANT_B, 2)], &end_far, at_1s).unwrap(),
             Some(2)
+        );
+        let at_2s = t0 + Duration::from_secs(2);
+        assert_eq!(
+            first.round(&[(TENANT_C, 3)], &end_far, at_2s).unwrap(),
+            Some(3)
         );
         drop(first);
 
-        // From here only lease 1 is refused; lease 2 can be sent.
-        let refusing_one = Route {
-            refuse: Some(PutError::Later("the store is full".into())),
-            refuse_only: Some(1),
-            ..Route::default()
+        let refusing_one_and_two = TwoRefused {
+            refused: vec![1, 2],
         };
-        let mut second = fresh(&refusing_one, &spool, &runner, &k, Duration::ZERO, t0);
-        let later = t0 + Duration::from_secs(2);
-        let ready = [(TENANT_A, 1), (TENANT_B, 2)];
-        // Lease 1 is tried first and refused; no new pass is left for this round.
-        assert_eq!(second.round(&ready, &end_far, later).unwrap(), None);
-        // Lease 1 is in its backoff now, so lease 2's held entry is sent.
-        let next = t0 + Duration::from_secs(3);
-        assert_eq!(second.round(&ready, &end_far, next).unwrap(), Some(2));
-        assert!(spool.load(1).unwrap().is_some(), "lease 1 stays held");
-        assert!(spool.load(2).unwrap().is_none(), "lease 2 was taken");
+        let mut d = fresh(
+            &refusing_one_and_two,
+            &spool,
+            &runner,
+            &k,
+            Duration::ZERO,
+            t0,
+        );
+        let ready = [(TENANT_A, 1), (TENANT_B, 2), (TENANT_C, 3)];
+        let mut taken_at = None;
+        for step in 0..4u64 {
+            let now = t0 + Duration::from_secs(30 * step);
+            d.observe_head(12 + step, now);
+            if d.round(&ready, &end_far, now).unwrap() == Some(3) {
+                taken_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            taken_at,
+            Some(2),
+            "lease 3 is sent at the third step, not starved"
+        );
+        assert!(spool.load(3).unwrap().is_none());
+        assert!(spool.load(1).unwrap().is_some() && spool.load(2).unwrap().is_some());
     }
 
     #[test]
