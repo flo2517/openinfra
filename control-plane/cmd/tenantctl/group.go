@@ -209,6 +209,10 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 		fmt.Fprintf(out, "commitment:    %x\n", result.Commitment)
 	}
 	for i, replica := range result.Replicas {
+		if replica.Provider == ([32]byte{}) {
+			fmt.Fprintf(out, "lease:         replica %d -> %d (not delivered)\n", i, replica.LeaseID)
+			continue
+		}
 		fmt.Fprintf(out, "lease:         replica %d -> %d (provider %x)\n", i, replica.LeaseID, replica.Provider)
 		for _, locator := range replica.Locators {
 			if locator.Err != nil {

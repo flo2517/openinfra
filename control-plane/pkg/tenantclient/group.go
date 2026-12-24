@@ -45,6 +45,9 @@ var (
 	ErrGroupSchedulingDisabled = errors.New("tenantclient: on-chain scheduling is switched off on this chain (OnChainSchedulingEnabled is false); the group call would fail")
 	// ErrGroupMismatch: the chain's group record does not name this request's replicas.
 	ErrGroupMismatch = errors.New("tenantclient: the chain's group record does not match this request")
+	// ErrGroupOtherTerms reports a group record placed with other terms under
+	// the same commitment (its request hash differs from this request's).
+	ErrGroupOtherTerms = errors.New("tenantclient: this group was placed with other terms")
 )
 
 // GroupSubmitOptions is one replica group's inputs.
@@ -230,7 +233,8 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	if poll <= 0 {
 		poll = time.Second
 	}
-	leases, err := c.waitForScheduledGroup(ctx, result.Commitment, hashes, timeout, poll)
+	requestHash := blockchainbridge.ReplicaGroupRequestHash(call)
+	leases, err := c.waitForScheduledGroup(ctx, result.Commitment, requestHash, hashes, timeout, poll)
 	if err != nil {
 		return result, fmt.Errorf("wait for the group record: %w (the request was submitted; re-running with the SAME salts is the same request)", err)
 	}
@@ -239,14 +243,23 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
+	// Every replica is delivered even when one fails: a stopped delivery lets
+	// the other leases lapse and their deposits with them. Failures are
+	// collected and returned together.
 	result.Replicas = make([]GroupReplica, n)
+	var failures []error
 	for i := range leases {
 		replica, err := c.deliverGroupReplica(ctx, leases[i], specs[i], hashes[i], genesis,
 			opts.Params.DeliveryLocators, opts.NoDeliver, httpClient)
 		if err != nil {
-			return result, fmt.Errorf("replica %d (lease %d): %w", i, leases[i], err)
+			failures = append(failures, fmt.Errorf("replica %d (lease %d): %w", i, leases[i], err))
+			result.Replicas[i] = GroupReplica{LeaseID: leases[i]}
+			continue
 		}
 		result.Replicas[i] = replica
+	}
+	if len(failures) > 0 {
+		return result, errors.Join(failures...)
 	}
 	return result, nil
 }
@@ -256,6 +269,7 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 func (c *Client) waitForScheduledGroup(
 	ctx context.Context,
 	commitment [32]byte,
+	requestHash [32]byte,
 	hashes [][32]byte,
 	timeout, poll time.Duration,
 ) ([]uint64, error) {
@@ -271,9 +285,14 @@ func (c *Client) waitForScheduledGroup(
 			return nil, err
 		}
 		if found {
-			_, gotHashes, leases, err := blockchainbridge.DecodeScheduledGroup(value)
+			gotRequest, gotHashes, leases, err := blockchainbridge.DecodeScheduledGroup(value)
 			if err != nil {
 				return nil, err
+			}
+			if gotRequest != requestHash {
+				// The same commitment was placed by another request (other
+				// duration, zone or mailbox): this one was not placed.
+				return nil, ErrGroupOtherTerms
 			}
 			if len(gotHashes) != len(hashes) || len(leases) != len(hashes) {
 				return nil, ErrGroupMismatch
