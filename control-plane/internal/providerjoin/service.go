@@ -789,15 +789,17 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	if !withinLimit {
 		return nil, status.Error(codes.ResourceExhausted, "this challenge has used its chain reads: begin the join again")
 	}
+	// The stored highest block is read before the chain, so a key read the 30 s pass stores in between cannot make an
+	// honest head look stale.
+	highest, err := s.repository.HighestKeyBlock(ctx)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
 	state, err := s.readJoinChain(ctx, challenge.Account, challenge.PublicKey)
 	if err != nil {
 		return nil, err
 	}
 	// A head older than a key read already stored for any provider is stale, so it is refused before the rules.
-	highest, err := s.repository.HighestKeyBlock(ctx)
-	if err != nil {
-		return nil, repositoryError(err)
-	}
 	if state.Block < highest {
 		return nil, status.Error(codes.Unavailable, "the chain head is older than a key read already stored: retry the join")
 	}

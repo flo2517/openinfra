@@ -32,7 +32,11 @@ type Syncer struct {
 	minRefresh time.Duration
 	now        func() time.Time
 
-	mu          sync.Mutex
+	// mu guards the refresh bookkeeping only: lastRefresh and inflight (RA62 3).
+	mu sync.Mutex
+	// storeMu serializes the storing of reads. It is never held by the bookkeeping, so a store cannot hold up a refresh's
+	// check, and a refresh's bookkeeping cannot hold up a store.
+	storeMu     sync.Mutex
 	lastRefresh map[[32]byte]time.Time
 	inflight    map[[32]byte]*refreshCall
 	// slots limits how many chain reads for refreshes run at once.
@@ -45,6 +49,9 @@ const maxConcurrentRefresh = 4
 // refreshReadTimeout bounds one refresh read (a variable so a test can shorten it). The read is owned by the refresh, not by the caller that asked for it, so the
 // caller's deadline or cancellation cannot fail the others waiting on the same account.
 var refreshReadTimeout = 5 * time.Second
+
+// refreshStoreTimeout bounds the storing of one refresh read, from the moment the store lock is held (RA62 2).
+var refreshStoreTimeout = 5 * time.Second
 
 // refreshCall is one refresh read that others may wait on.
 type refreshCall struct {
@@ -76,8 +83,8 @@ func (y *Syncer) SyncOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	y.mu.Lock()
-	defer y.mu.Unlock()
+	y.storeMu.Lock()
+	defer y.storeMu.Unlock()
 	for _, read := range reads {
 		y.apply(ctx, read)
 	}
@@ -136,23 +143,28 @@ func (y *Syncer) Refresh(ctx context.Context, account [32]byte) (bool, error) {
 // errNoSlot reports that a refresh could not get one of the shared read slots before its time ran out.
 var errNoSlot = errors.New("key in force: no refresh slot before the deadline")
 
-// readOne makes one chain read for one account and stores it. It holds a slot for the read and the lock only for
-// storing.
+// readOne makes one chain read for one account and stores it. The slot is waited for under the refresh's own limit (ctx).
+// Once a slot is held, the read and the storing each get their own limit, from the moment they start, so a slot won late
+// still leaves the read its full time (RA62 2). The store lock is held only for storing.
 func (y *Syncer) readOne(ctx context.Context, account [32]byte) error {
 	select {
 	case y.slots <- struct{}{}:
 	case <-ctx.Done():
 		return errNoSlot
 	}
-	reads, err := y.reader.ReadKeysInForce(ctx, [][32]byte{account})
+	readCtx, cancelRead := context.WithTimeout(context.Background(), refreshReadTimeout)
+	reads, err := y.reader.ReadKeysInForce(readCtx, [][32]byte{account})
+	cancelRead()
 	<-y.slots
 	if err != nil {
 		return err
 	}
-	y.mu.Lock()
-	defer y.mu.Unlock()
+	y.storeMu.Lock()
+	defer y.storeMu.Unlock()
+	storeCtx, cancelStore := context.WithTimeout(context.Background(), refreshStoreTimeout)
+	defer cancelStore()
 	for _, read := range reads {
-		y.apply(ctx, read)
+		y.apply(storeCtx, read)
 	}
 	return nil
 }
@@ -174,7 +186,7 @@ func (y *Syncer) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// apply stores one read. The caller holds y.mu.
+// apply stores one read. The caller holds y.storeMu.
 func (y *Syncer) apply(ctx context.Context, read Read) {
 	stored, err := y.store.Current(ctx, read.Account)
 	if err != nil {

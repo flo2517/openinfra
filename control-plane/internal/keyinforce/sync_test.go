@@ -339,3 +339,57 @@ func TestAnAccountWithoutASlotKeepsItsTurn(t *testing.T) {
 		t.Fatalf("the account without a slot was held back by the refresh interval: made=%v err=%v", made, err)
 	}
 }
+
+// delayReader answers each account after its own delay, and gives up when the read's context does.
+type delayReader struct {
+	delay map[[32]byte]time.Duration
+}
+
+func (r *delayReader) ReadKeysInForce(ctx context.Context, accounts [][32]byte) ([]keyinforce.Read, error) {
+	select {
+	case <-time.After(r.delay[accounts[0]]):
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestAReadWhoseSlotCameLateKeepsItsFullLimit: four reads hold the four slots for 200 ms. A fifth refresh waits about
+// 180 ms for a slot, then reads for 150 ms. The limit is 250 ms, so counted from the refresh's start the read would end
+// at 350 ms and fail; counted from the moment the slot is held (200 ms) it ends at 350 ms, within its own limit.
+func TestAReadWhoseSlotCameLateKeepsItsFullLimit(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	store := keyinforce.New(pool)
+	keyinforce.SetRefreshReadTimeoutForTest(250 * time.Millisecond)
+	t.Cleanup(func() { keyinforce.SetRefreshReadTimeoutForTest(5 * time.Second) })
+
+	delay := map[[32]byte]time.Duration{}
+	var holders [][32]byte
+	for i := 0; i < 4; i++ {
+		account := insertProvider(t, ctx, pool)
+		delay[account] = 200 * time.Millisecond
+		holders = append(holders, account)
+	}
+	late := insertProvider(t, ctx, pool)
+	delay[late] = 150 * time.Millisecond
+	syncer := keyinforce.NewSyncer(store, &delayReader{delay: delay}, quietLogger(), 0)
+
+	results := make(chan error, len(holders))
+	for _, account := range holders {
+		go func(account [32]byte) {
+			_, err := syncer.Refresh(ctx, account)
+			results <- err
+		}(account)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	if _, err := syncer.Refresh(ctx, late); err != nil {
+		t.Fatalf("a read that got its slot late lost its time: %v", err)
+	}
+	for range holders {
+		if err := <-results; err != nil {
+			t.Fatalf("a holder's read: %v", err)
+		}
+	}
+}
