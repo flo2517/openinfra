@@ -229,27 +229,43 @@ impl Responder {
             .ok_or_else(|| AttendError::Refused("nothing is committed".into()))?;
         let answers = self.prove(duty, &samples).await?;
         let mut leaves = Sha256::new();
-        for answer in answers {
+        for answer in &answers {
             leaves.update(&answer.leaf);
-            send(&requests, Part::Answer(answer)).await?;
         }
         let leaves: Hash = leaves.finalize().into();
         let signed = answer_statement(&statement, &message.signature, &leaves);
         let signature = self.identity.sign_tls(&signed).to_vec();
-        // Written before the validator can count it. An answer is worth more
-        // than its record: a failed write does not hold it back.
+        // Recorded before anything is sent: a validator that cuts the answer
+        // short must not leave the node with nothing to show. An answer is
+        // worth more than its record: a failed write does not hold it back.
         if let Some(dir) = &self.answers {
-            let answer = answers::Answer {
+            let sent: Vec<u8> = answers
+                .iter()
+                .flat_map(prost::Message::encode_length_delimited_to_vec)
+                .collect();
+            let record = answers::Answer {
                 round: duty.round,
                 validator: validator.account,
                 challenge: &statement,
                 validator_signature: &message.signature,
                 leaves,
                 node_signature: &signature,
+                sent: &sent,
             };
-            if let Err(error) = answers::keep(dir, &answer) {
-                tracing::warn!(%error, "the storage answer was not recorded for a dispute");
+            match answers::keep(dir, &record) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(AttendError::Refused(
+                        "too many different challenges in one round".into(),
+                    ))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the storage answer was not recorded for a dispute");
+                }
             }
+        }
+        for answer in answers {
+            send(&requests, Part::Answer(answer)).await?;
         }
         send(&requests, Part::Signature(AnswerSignature { signature })).await?;
         drop(requests);
