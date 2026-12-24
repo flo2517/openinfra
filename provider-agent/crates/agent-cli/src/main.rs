@@ -1567,17 +1567,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         refuse_foreign_state_folder(&config.executor.state_path)?;
     }
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
-    // VH38: with the VM option off, nothing would stop a VM that may still run (no VM executor,
-    // no lease pass). The Agent refuses to start until those VMs are stopped under the option on.
-    if !config.executor.vm_enabled {
-        let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
-        if !holding.is_empty() {
-            anyhow::bail!(
-                "the VM option is off, but these VM workloads may still run: {}; start the Agent with the VM option on and stop them first",
-                holding.join(", ")
-            );
-        }
-    }
     if chain_verifier.is_some() {
         local_state.expect_chain();
     }
@@ -2140,40 +2129,86 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // KVM-capable host with vm_enabled=false must still never be offered
     // a VM deploy locally, which RoutingExecutor enforces by simply never
     // holding a VmExecutor to route to (see ExecutorError::VmDisabled).
-    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled {
-        let vm = Arc::new(
+    // VH43: a VM the Agent cannot manage never takes the containers down with it. With the option
+    // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
+    // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
+    // VMs that may still run.
+    let holding = if config.executor.vm_enabled {
+        Vec::new()
+    } else {
+        agent_executor::vm::vms_holding_capacity(&local_state)?
+    };
+    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
+        || !holding.is_empty()
+    {
+        let connected = if config.executor.vm_enabled {
             agent_executor::vm::VmExecutor::connect(
                 Arc::clone(&local_state),
                 config.executor.clone(),
             )
-            .await?,
-        );
-        let lease_expiry_vm = Arc::clone(&vm);
-        tokio::spawn(async move {
-            loop {
-                // Before the lease pass, which then sees what runs.
-                if let Err(error) = lease_expiry_vm.recheck_lost().await {
-                    error!(%error, "could not look again at the lost VMs");
-                }
-                match lease_expiry_vm
-                    .enforce_lease_expiry(std::time::SystemTime::now())
-                    .await
-                {
-                    Ok(stopped) if !stopped.is_empty() => {
-                        info!(?stopped, "stopped VM workloads past their lease_end");
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        error!(%error, "VM lease-expiry enforcement pass failed");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(15)).await;
+            .await
+        } else {
+            agent_executor::vm::VmExecutor::connect_stop_only(
+                Arc::clone(&local_state),
+                config.executor.clone(),
+            )
+            .await
+        };
+        match connected {
+            Ok(vm) => Some(Arc::new(vm)),
+            Err(error) => {
+                error!(
+                    %error,
+                    ?holding,
+                    "the VM executor could not start: these VMs may still run, unmanaged; the containers go on and no VM is taken"
+                );
+                None
             }
-        });
-        Some(vm)
+        }
     } else {
         None
     };
+    match &vm_executor {
+        Some(vm) => {
+            let lease_expiry_vm = Arc::clone(vm);
+            tokio::spawn(async move {
+                loop {
+                    // Before the lease pass, which then sees what runs.
+                    if let Err(error) = lease_expiry_vm.recheck_lost().await {
+                        error!(%error, "could not look again at the lost VMs");
+                    }
+                    match lease_expiry_vm
+                        .enforce_lease_expiry(std::time::SystemTime::now())
+                        .await
+                    {
+                        Ok(stopped) if !stopped.is_empty() => {
+                            info!(?stopped, "stopped VM workloads past their lease_end");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            error!(%error, "VM lease-expiry enforcement pass failed");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            });
+        }
+        None if !holding.is_empty() => {
+            let state = Arc::clone(&local_state);
+            tokio::spawn(async move {
+                loop {
+                    if let Ok(left) = agent_executor::vm::vms_holding_capacity(&state) {
+                        if !left.is_empty() {
+                            error!(?left, "VMs may still run and no VM executor manages them; their leases are not ended by this Agent");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            });
+        }
+        None => {}
+    }
+    let vm_executor = vm_executor;
     // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
     // FN7: delivered and restored functions wait here until their image is fetched and pulled.
     let pending_ties = Arc::new(agent_api::functionsweep::PendingTies::default());
