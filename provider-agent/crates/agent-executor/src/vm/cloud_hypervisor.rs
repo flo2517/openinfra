@@ -199,8 +199,9 @@ impl VmmSecurityPolicy {
     /// --api-socket api_socket`. Order matters and mirrors `setpriv(1)`'s
     /// own documented precedent for this exact combination:
     /// `--reuid`/`--regid` drop the real/effective/saved uid & gid first;
-    /// `--clear-groups` + `--groups` replaces the supplementary group list
-    /// with exactly `kvm_group` (nothing else survives); `--inh-caps`
+    /// `--groups` replaces the supplementary group list with exactly
+    /// `kvm_group` (nothing else survives; setpriv refuses `--clear-groups`
+    /// alongside it, so `--clear-groups` is not passed); `--inh-caps`
     /// *and* `--bounding-set` both narrow to `CAP_NET_ADMIN` (a capability
     /// absent from either set cannot be used, so both must be narrowed,
     /// not just one); `--no-new-privs` matches Docker's own
@@ -216,7 +217,6 @@ impl VmmSecurityPolicy {
             .arg(&self.user)
             .arg("--regid")
             .arg(&self.group)
-            .arg("--clear-groups")
             .arg("--groups")
             .arg(&self.kvm_group)
             .arg("--inh-caps=-all,+net_admin")
@@ -484,6 +484,15 @@ impl CloudHypervisorEngine {
         socket_path: &Path,
         tap_name: &str,
     ) -> Result<String, ExecutorError> {
+        // Each VM writes its own copy of the image. The cached image is
+        // shared by every VM that boots it, so a guest that wrote to it
+        // would change the image another tenant boots.
+        let disk_path = disk_copy_path(socket_path);
+        tokio::fs::copy(&spec.image_path, &disk_path)
+            .await
+            .map_err(|error| {
+                ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
+            })?;
         let process = self.spawner.spawn(&self.binary, socket_path).await?;
         let transport = (self.transport_factory)(socket_path.to_path_buf());
         let memory_bytes = spec.memory_mb.checked_mul(MIB).ok_or_else(|| {
@@ -506,7 +515,7 @@ impl CloudHypervisorEngine {
             "cpus": {"boot_vcpus": spec.vcpus, "max_vcpus": spec.vcpus},
             "memory": {"size": memory_bytes},
             "payload": {"firmware": firmware.to_string_lossy()},
-            "disks": [{"path": spec.image_path.to_string_lossy(), "readonly": false}],
+            "disks": [{"path": disk_path.to_string_lossy(), "readonly": false}],
             "net": [{"tap": tap_name}],
         });
         let body_bytes = serde_json::to_vec(&body).map_err(|error| {
@@ -562,6 +571,22 @@ fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
     }
 }
 
+/// The VM's own copy of its image, beside its API socket (`<name>.sock`
+/// becomes `<name>.disk.qcow2`).
+fn disk_copy_path(socket_path: &Path) -> PathBuf {
+    socket_path.with_extension("disk.qcow2")
+}
+
+/// Removes the VM's image copy. A copy that is already gone is not an error.
+fn remove_disk_copy(socket_path: &Path) {
+    let path = disk_copy_path(socket_path);
+    if let Err(error) = std::fs::remove_file(&path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warn!(path = %path.display(), %error, "failed to remove the VM's image copy");
+        }
+    }
+}
+
 #[async_trait]
 impl VmEngine for CloudHypervisorEngine {
     async fn create(&self, spec: &VmSpec) -> Result<String, ExecutorError> {
@@ -581,6 +606,7 @@ impl VmEngine for CloudHypervisorEngine {
             if let Err(cleanup_error) = self.tap_backend.detach(&tap_name) {
                 warn!(%tap_name, %cleanup_error, "failed to remove tap device after a failed VM create");
             }
+            remove_disk_copy(&socket_path);
         }
         result
     }
@@ -670,6 +696,7 @@ impl VmEngine for CloudHypervisorEngine {
                 warn!(%handle, %error, "failed to remove cloud-hypervisor API socket file");
             }
         }
+        remove_disk_copy(Path::new(handle));
         // ADR-033 §5: tap teardown happens last, only after the VM itself
         // is confirmed gone -- mirrors vm.delete's own idempotency, since
         // a retried remove() for an already-torn-down VM must not error
@@ -769,7 +796,6 @@ mod tests {
                 "openinfra-vmm",
                 "--regid",
                 "openinfra-vmm",
-                "--clear-groups",
                 "--groups",
                 "kvm",
                 "--inh-caps=-all,+net_admin",
@@ -1074,12 +1100,25 @@ mod tests {
         (engine, transport, tap_backend, command_runner)
     }
 
+    /// A real image file with `contents`, unique to this call, so tests
+    /// that run at once never share a source file.
+    fn test_image(contents: &[u8]) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "openinfra-vm-image-{}-{index}.qcow2",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write the test image");
+        path
+    }
+
     fn spec() -> VmSpec {
         VmSpec {
             name: "wl-1".to_string(),
             vcpus: 2,
             memory_mb: 1024,
-            image_path: PathBuf::from("/var/lib/openinfra/vm-images/abc.qcow2"),
+            image_path: test_image(b"image bytes"),
             firmware_path: PathBuf::new(),
         }
     }
@@ -1099,10 +1138,10 @@ mod tests {
             serde_json::from_slice(body.as_deref().expect("create has a body")).expect("json");
         assert_eq!(body["cpus"]["boot_vcpus"], 2);
         assert_eq!(body["memory"]["size"], 1024 * MIB);
-        assert_eq!(
-            body["disks"][0]["path"],
-            "/var/lib/openinfra/vm-images/abc.qcow2"
-        );
+        // The VM boots its own copy of the image, never the shared one.
+        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
+        assert_eq!(body["disks"][0]["path"], copy.to_string_lossy().as_ref());
+        assert_ne!(copy, spec().image_path);
         // No per-VM firmware override was set on the spec -- the
         // engine's own configured default firmware_path must be used.
         assert_eq!(
@@ -1116,6 +1155,40 @@ mod tests {
             body["net"][0]["tap"],
             crate::vm::tap::tap_device_name(&spec().name)
         );
+    }
+
+    /// Each VM boots its own copy of the image, so a guest cannot change
+    /// the image another VM boots. Removing the VM removes its copy.
+    #[tokio::test]
+    async fn each_vm_gets_its_own_copy_of_the_image_and_remove_deletes_it() {
+        let (engine, _transport) = engine_with_fake_transport();
+        let spec = VmSpec {
+            name: "wl-copy-1".to_string(),
+            ..spec()
+        };
+        let handle = engine.create(&spec).await.expect("create");
+        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
+        assert_eq!(
+            std::fs::read(&copy).expect("the copy exists"),
+            b"image bytes"
+        );
+        assert_ne!(copy, spec.image_path);
+
+        engine.remove(&handle).await.expect("remove");
+        assert!(!copy.exists(), "remove deletes the VM's copy");
+    }
+
+    /// A missing image fails the create before any VM process is started.
+    #[tokio::test]
+    async fn a_missing_image_fails_the_create() {
+        let (engine, transport) = engine_with_fake_transport();
+        let spec = VmSpec {
+            name: "wl-missing-1".to_string(),
+            image_path: PathBuf::from("/nonexistent/openinfra-test-image.qcow2"),
+            ..spec()
+        };
+        assert!(engine.create(&spec).await.is_err());
+        assert!(transport.calls.lock().expect("calls").is_empty());
     }
 
     #[tokio::test]

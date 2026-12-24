@@ -27,15 +27,32 @@ pub trait ImageFetcher: Send + Sync {
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, ExecutorError>;
 }
 
+/// The most bytes one VM image download may hold. An image is a qcow2 file of a few GiB at most.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// How long one VM image download may take, from request to last byte.
+pub const IMAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 pub struct HttpsImageFetcher {
     client: reqwest::Client,
+    max_bytes: u64,
 }
 
 impl HttpsImageFetcher {
+    /// Redirects are not followed: a redirect could send the download to an
+    /// address the Agent should not reach, so it is refused as a failed fetch.
     pub fn new() -> Self {
-        Self {
-            client: reqwest::Client::new(),
-        }
+        Self::with_limits(MAX_IMAGE_BYTES)
+    }
+
+    fn with_limits(max_bytes: u64) -> Self {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(IMAGE_FETCH_TIMEOUT)
+            .build()
+            .expect("the image client builds with fixed settings");
+        Self { client, max_bytes }
     }
 }
 
@@ -48,7 +65,7 @@ impl Default for HttpsImageFetcher {
 #[async_trait]
 impl ImageFetcher for HttpsImageFetcher {
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, ExecutorError> {
-        let response =
+        let mut response =
             self.client.get(url).send().await.map_err(|error| {
                 ExecutorError::Engine(format!("fetching VM image {url}: {error}"))
             })?;
@@ -58,11 +75,29 @@ impl ImageFetcher for HttpsImageFetcher {
                 response.status()
             )));
         }
-        let bytes = response.bytes().await.map_err(|error| {
+        if response
+            .content_length()
+            .is_some_and(|length| length > self.max_bytes)
+        {
+            return Err(too_large(url, self.max_bytes));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
             ExecutorError::Engine(format!("reading VM image body for {url}: {error}"))
-        })?;
-        Ok(bytes.to_vec())
+        })? {
+            if bytes.len() as u64 + chunk.len() as u64 > self.max_bytes {
+                return Err(too_large(url, self.max_bytes));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
+}
+
+fn too_large(url: &str, max_bytes: u64) -> ExecutorError {
+    ExecutorError::Engine(format!(
+        "VM image {url} is larger than the {max_bytes}-byte limit"
+    ))
 }
 
 /// `vm_image_sha256` must be exactly 64 lowercase hex characters --
@@ -254,5 +289,62 @@ mod tests {
         assert!(validate_sha256_hex(&"a".repeat(63)).is_err());
         assert!(validate_sha256_hex(&"A".repeat(64)).is_err());
         assert!(validate_sha256_hex("not-hex-at-all").is_err());
+    }
+
+    /// Serves one canned HTTP response on a local port and returns its URL.
+    async fn serve_once(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/image.qcow2")
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let url = serve_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let error = HttpsImageFetcher::new().fetch(&url).await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 302"), "got: {error}");
+    }
+
+    #[tokio::test]
+    async fn an_image_over_the_limit_is_refused_while_it_downloads() {
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(7u8, 100))
+                .collect(),
+        )
+        .await;
+        let error = HttpsImageFetcher::with_limits(10)
+            .fetch(&url)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("10-byte limit"), "got: {error}");
+    }
+
+    #[tokio::test]
+    async fn an_image_within_the_limit_is_read_whole() {
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+        )
+        .await;
+        let bytes = HttpsImageFetcher::with_limits(10)
+            .fetch(&url)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello");
     }
 }
