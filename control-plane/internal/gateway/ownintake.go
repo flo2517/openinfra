@@ -133,6 +133,9 @@ type ownStateFile struct {
 	Decls     map[string]ownDecl `json:"decls"`
 }
 
+// maxOwnPairsPerLease bounds the (lease, name) pairs one lease may hold in the floor (DN32).
+const maxOwnPairsPerLease = 10
+
 // ErrOwnIntakeConfig is returned for a config missing a dependency the intake needs.
 var ErrOwnIntakeConfig = errors.New("own-domain intake needs a lease reader, a head reader and a name table")
 
