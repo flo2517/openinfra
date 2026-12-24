@@ -2,6 +2,9 @@
 //! exactly what it was. With it on, every setting the log path needs must be present at start, or the
 //! Agent refuses to start with the list of what is missing. A log fault never stops or delays a container.
 
+// Wired into the Agent's start path in a later change of this work; until then nothing calls it.
+#![allow(dead_code)]
+
 /// The environment variable that turns tenant log capture on.
 pub const SWITCH_VAR: &str = "OPENINFRA_TENANT_LOGS_ENABLED";
 
