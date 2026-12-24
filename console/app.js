@@ -16,7 +16,7 @@ import { readBucket } from './src/bucket.js';
 import { readQueue, queueIdHashOf } from './src/queue.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { createReadGuard } from './src/read-guard.js';
-import { readGovernance, finalizedNumber } from './src/governance.js';
+import { readGovernance, finalizedNumber, clearsGovernance } from './src/governance.js';
 import { meshRowCells } from './src/mesh-row.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
@@ -167,7 +167,7 @@ async function main() {
   wireMeshView(connection, gate);
   wireBucketView(connection, gate);
   wireQueueView(connection, gate);
-  wireGovernanceView(connection);
+  const governance = wireGovernanceView(connection);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -181,6 +181,8 @@ async function main() {
       if (seq < appliedSeq) return;
       appliedSeq = seq;
       gate.update(runtime);
+      // CR22: the governance page is outside the gate; rows read on spec 41 go once the chain moves on.
+      if (clearsGovernance(runtime.specVersion)) governance.clear();
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
         document.getElementById('lease-status').textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun bail affiché.`;
@@ -191,6 +193,7 @@ async function main() {
       if (seq < appliedSeq) return;
       appliedSeq = seq;
       gate.update(null);
+      governance.clear();
       catalogueStatus.textContent = 'Version du runtime inconnue : ' + visibleText(error.message);
     }
   };
@@ -563,6 +566,14 @@ function wireGovernanceView(connection) {
       status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
     }
   });
+  return {
+    clear: () => {
+      const hadRows = liveBody.childElementCount + endedBody.childElementCount > 0;
+      guard.begin();
+      clear();
+      if (hadRows) status.textContent = 'Lecture effacée : le runtime a changé. Relancer la lecture (spec 41 seulement).';
+    },
+  };
 }
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,

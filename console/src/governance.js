@@ -281,3 +281,9 @@ export async function finalizedNumber(request, hash) {
   if (!Number.isSafeInteger(n)) throw new Error('numéro de bloc hors limite');
   return n;
 }
+
+// clearsGovernance says whether rows read earlier must go: the chain is no longer spec 41, or its
+// spec is unknown (CR22). The page is outside the runtime gate, so the head check calls this.
+export function clearsGovernance(specVersion) {
+  return specVersion !== GOVERNANCE_SPEC;
+}

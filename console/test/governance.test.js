@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   readGovernance, governanceStage, decodeGovernanceProposal, decodeEndedProposal,
-  proposalKey, endedKey, endedCountKey, GOVERNANCE_SPEC,
+  proposalKey, endedKey, endedCountKey, GOVERNANCE_SPEC, clearsGovernance,
 } from '../src/governance.js';
 import { hexToBytes } from '../src/scale.js';
 
@@ -90,4 +90,12 @@ test('storage keys match the reference keys', () => {
   assert.ok(vectors[proposalKey(11)]);
   assert.ok(vectors[endedKey(true, 4)]);
   assert.ok(vectors[endedCountKey(true)]);
+});
+
+// CR22: rows read on spec 41 go as soon as the chain is any other version, or its version is unknown.
+test('the governance rows are cleared on any version but 41, and when the version is unknown', () => {
+  assert.equal(clearsGovernance(GOVERNANCE_SPEC), false);
+  assert.equal(clearsGovernance(38), true);
+  assert.equal(clearsGovernance(42), true);
+  assert.equal(clearsGovernance(null), true);
 });
