@@ -3694,6 +3694,14 @@ impl DockerExecutor {
     }
 
     async fn recover(&self) -> Result<(), ExecutorError> {
+        // DP56: the containers of managed databases. Their records are left to the database's start loop.
+        let database_containers: std::collections::HashSet<String> = self
+            .state
+            .workloads()?
+            .into_iter()
+            .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .filter_map(|r| r.container_id)
+            .collect();
         for mut record in self.state.workloads()? {
             // A stopped workload's container is already gone: there is
             // nothing to inspect, and it must not come back as Lost.
@@ -3703,6 +3711,16 @@ impl DockerExecutor {
             // A stop that has not finished stays a stop: the lease pass
             // completes it (ADR-079).
             if record.phase == WorkloadPhase::Stopping {
+                continue;
+            }
+            // DP56: a managed database that is down is started again by its start loop, which starts only
+            // Starting or Running records; marking it Failed here would end it for good.
+            if agent_core::local_state::is_database_record_id(&record.workload_id)
+                || record
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|c| database_containers.contains(c))
+            {
                 continue;
             }
             // DP34: a write-gate pause stays a pause: the gate starts it again on its own, from its
@@ -10627,6 +10645,49 @@ mod tests {
         assert!(executor.managed_started(&container_id).await.is_err());
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
+    /// DP56: after an Agent restart, a managed database that is down is left to the database's start loop,
+    /// not marked Failed (the loop starts only Starting or Running records).
+    #[tokio::test]
+    async fn dp56_a_database_down_after_a_restart_is_left_to_the_start_loop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(Uuid::new_v4(), Uuid::new_v4(), None);
+        let container_id = executor.deploy(request).await.expect("deploy");
+        // The same container, recorded as a database's record (the id a managed database has).
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        let workload_id = database.workload_id.clone();
+        engine.observations.lock().expect("observations").insert(
+            container_id.clone(),
+            ContainerObservation {
+                running: false,
+                status: "exited".to_string(),
+            },
+        );
+
+        executor.recover().await.expect("recover");
+
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_ne!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "a database that is down after a restart must stay startable by the start loop"
+        );
     }
 
     #[tokio::test]
