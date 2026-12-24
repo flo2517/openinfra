@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use agent_core::observation::{DockerTime, Record, Stream};
+use agent_core::observation::{LineStamp, Record, Stream};
 
 use crate::granted_store::{Backoff, Expiry, GrantedStore, Putter};
 use crate::observation_chain::{BatchWriter, ChainError};
@@ -184,7 +184,7 @@ impl LeaseLogSession {
         &self,
         stream: Stream,
         received_at_ms: u64,
-        stamp: Option<DockerTime>,
+        stamp: Option<LineStamp>,
         payload: Vec<u8>,
     ) -> Option<u64> {
         let index = stream_index(stream)?;

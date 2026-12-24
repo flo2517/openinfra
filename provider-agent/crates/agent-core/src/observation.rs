@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 
 /// Container output stream, as ADR-053 §4 names them, plus the tenant metrics
 /// stream (ADR-053 §5-§6) so metric samples and alarm events share the same
@@ -96,6 +97,14 @@ impl GapRecord {
 pub struct DockerTime {
     pub seconds: i64,
     pub nanos: u32,
+}
+
+/// A container log line's Docker time with the container it came from (SG52). Positions are kept
+/// per container, so a restart resumes each container from its own last sealed line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineStamp {
+    pub container: Arc<str>,
+    pub time: DockerTime,
 }
 
 /// Fixed caps for one lease buffer (ADR-053 §8).

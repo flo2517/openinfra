@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use agent_core::observation::DockerTime;
+use agent_core::observation::LineStamp;
 use agent_core::observation::{GapRecord, Record, Stream};
 use tracing::{info, warn};
 
@@ -153,13 +153,20 @@ pub enum Offer {
 /// with the record into the batch, so the writer can keep the position of the last sealed line.
 struct Queued {
     record: Record,
-    stamp: Option<DockerTime>,
+    stamp: Option<LineStamp>,
+}
+
+/// What the queue carries: a line, or a gap whose number of lost lines is not known (SG52). A gap
+/// takes the sequence numbers it needs and nothing computed from a count.
+enum Queue {
+    Line(Queued),
+    UnknownGap { first: u64, last: u64 },
 }
 
 /// The producer side of one stream's pipeline. Cheap to clone.
 #[derive(Clone)]
 pub struct PipelineSender {
-    tx: SyncSender<Queued>,
+    tx: SyncSender<Queue>,
     drops: Arc<Drops>,
     /// One more than the last sequence offered, so 0 means none yet.
     offered: Arc<AtomicU64>,
@@ -173,7 +180,7 @@ impl PipelineSender {
     }
 
     /// As [`PipelineSender::offer`], with the line's Docker time (SG52).
-    pub fn offer_stamped(&self, record: Record, stamp: Option<DockerTime>) -> Offer {
+    pub fn offer_stamped(&self, record: Record, stamp: Option<LineStamp>) -> Offer {
         self.offered
             .fetch_max(record.sequence.saturating_add(1), Ordering::SeqCst);
         if record.payload.len() > MAX_RECORD_BYTES {
@@ -183,15 +190,29 @@ impl PipelineSender {
                 .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
             return Offer::Dropped;
         }
-        match self.tx.try_send(Queued { record, stamp }) {
+        match self.tx.try_send(Queue::Line(Queued { record, stamp })) {
             Ok(()) => Offer::Queued,
-            Err(TrySendError::Full(queued)) | Err(TrySendError::Disconnected(queued)) => {
+            Err(TrySendError::Full(item)) | Err(TrySendError::Disconnected(item)) => {
+                let Queue::Line(queued) = item else {
+                    return Offer::Dropped;
+                };
                 self.drops.records.fetch_add(1, Ordering::Relaxed);
                 self.drops
                     .bytes
                     .fetch_add(queued.record.payload.len() as u64, Ordering::Relaxed);
                 Offer::Dropped
             }
+        }
+    }
+
+    /// Queues a gap over `first..=last` whose number of lost lines is not known (SG52). It waits
+    /// for room, so it is not dropped while the queue is full; only a stopped pipeline refuses it.
+    pub fn offer_unknown_gap(&self, first: u64, last: u64) -> Offer {
+        self.offered
+            .fetch_max(last.saturating_add(1), Ordering::SeqCst);
+        match self.tx.send(Queue::UnknownGap { first, last }) {
+            Ok(()) => Offer::Queued,
+            Err(_) => Offer::Dropped,
         }
     }
 
@@ -325,8 +346,8 @@ struct Pending {
     first: Option<u64>,
     last: u64,
     records: Vec<Record>,
-    /// The Docker time of each record, in the same order (SG52).
-    stamps: Vec<Option<DockerTime>>,
+    /// The Docker time and container of each record, in the same order (SG52).
+    stamps: Vec<Option<LineStamp>>,
     gaps: Vec<GapRecord>,
     /// True once a write of this batch was attempted. Its bytes are then fixed: they are
     /// retried as they are, and records arriving meanwhile are counted as dropped.
@@ -359,7 +380,7 @@ impl Worker {
     fn run<S: BatchStore>(
         &self,
         mut writer: BatchWriter<S>,
-        rx: Receiver<Queued>,
+        rx: Receiver<Queue>,
     ) -> BatchWriter<S> {
         // The next sequence the chain expects: after the last recorded batch, or 0.
         let mut expected = writer.recorded().map_or(0, |(last, _)| last + 1);
@@ -449,8 +470,15 @@ impl Worker {
         writer: &mut BatchWriter<S>,
         pending: &mut Pending,
         expected: &mut u64,
-        queued: Queued,
+        item: Queue,
     ) {
+        let queued = match item {
+            Queue::Line(queued) => queued,
+            Queue::UnknownGap { first, last } => {
+                self.accept_unknown_gap(pending, expected, first, last);
+                return;
+            }
+        };
         let Queued { record, stamp } = queued;
         if record.sequence < *expected {
             // Already covered by a recorded batch, or a repeat: nothing new.
@@ -492,6 +520,28 @@ impl Worker {
         if pending.records.len() >= self.config.batch_records {
             self.flush(writer, pending);
         }
+    }
+
+    /// Declares a gap of unknown size over `first..=last` (SG52), after any hole before it.
+    fn accept_unknown_gap(&self, pending: &mut Pending, expected: &mut u64, first: u64, last: u64) {
+        if last < *expected {
+            return;
+        }
+        if pending.frozen || self.drops.diverged.load(Ordering::SeqCst) {
+            // Cannot be declared now; the session sees the refused numbers and stops the container.
+            warn!(
+                first,
+                last, "unknown-count gap refused: the stream is frozen or stopped"
+            );
+            return;
+        }
+        let first = first.max(*expected);
+        pending.first.get_or_insert(first);
+        pending.last = last;
+        pending
+            .gaps
+            .push(GapRecord::unknown(self.stream, first, last));
+        *expected = last + 1;
     }
 
     /// Writes the pending batch. A batch whose write is attempted and refused is frozen:
@@ -903,6 +953,35 @@ mod tests {
         assert_eq!(sender.offer(record(1)), Offer::Dropped);
         assert_eq!(sender.offer(record(2)), Offer::Dropped);
         assert_eq!(sender.undeclared_drops(), (2, 2 * "line 1".len() as u64));
+    }
+
+    #[test]
+    fn a_queued_unknown_gap_is_declared_with_the_marker_and_no_count() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots(),
+        )
+        .unwrap();
+        for sequence in [0, 1] {
+            assert_eq!(running.sender.offer(record(sequence)), Offer::Queued);
+        }
+        assert_eq!(running.sender.offer_unknown_gap(2, 2), Offer::Queued);
+        assert_eq!(running.sender.offer(record(3)), Offer::Queued);
+        let writer = running.finish();
+        assert_eq!(writer.recorded().map(|(last, _)| last), Some(3));
+
+        let names = in_sequence_order(&f, &store, &store.names());
+        let all: Vec<_> = names.iter().map(|name| opened(&f, &store, name)).collect();
+        let gaps: Vec<_> = all.iter().flat_map(|batch| batch.gaps.clone()).collect();
+        assert_eq!(gaps.len(), 1, "one gap, and no exact hole beside it");
+        assert!(gaps[0].is_unknown());
+        assert_eq!((gaps[0].first_sequence, gaps[0].last_sequence), (2, 2));
     }
 
     #[test]
