@@ -5757,6 +5757,7 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        self.refuse_if_refused_for_good(&request)?;
         self.check_served_mirror_reference(&request, tenant.as_ref())?;
         let (mut candidate, mut spec) = self.deployment(&request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
@@ -6785,12 +6786,30 @@ impl DockerExecutor {
     /// pull. When the workload has no container yet, returns the image to pull and the receiver
     /// that a Stop of the workload fires, after taking the pull's slot. A workload that cannot
     /// pull now is refused as busy before anything is reserved or written.
+    /// EN4 (ADR-039 Amendment 9): a lease this Agent refused before it started is refused for good, on
+    /// every path and after a restart. Its refusal is stored, so a later delivery of the same lease gets a
+    /// final answer (GaveUpRefusal) and nothing is reserved or started.
+    fn refuse_if_refused_for_good(&self, request: &DeployRequest) -> Result<()> {
+        let Ok(lease_id) = request.lease_id.parse::<u64>() else {
+            return Ok(());
+        };
+        if self.state.lease_refused(&request.workload_id)? == Some(lease_id) {
+            return Err(agent_api::GaveUpRefusal(format!(
+                "lease {lease_id} of workload {} was refused before it started on this provider; it is not started again",
+                request.workload_id
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     fn reserve_before_pull(
         &self,
         request: &DeployRequest,
         tenant: Option<TenantAccount>,
         image_held: bool,
     ) -> Result<Option<PullStart>> {
+        self.refuse_if_refused_for_good(request)?;
         self.check_served_mirror_reference(request, tenant.as_ref())?;
         let (mut candidate, spec) = self.deployment(request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
@@ -7790,6 +7809,13 @@ mod tests {
         /// Makes the pull of `image` never answer, like a registry that accepts the connection and goes silent.
         fn fail_pulls_of(&self, image: &str) {
             self.failing_pulls.lock().unwrap().push(image.to_string());
+        }
+
+        fn allow_pulls_again(&self, image: &str) {
+            self.too_large_pulls
+                .lock()
+                .unwrap()
+                .retain(|large| large != image);
         }
 
         fn refuse_pulls_too_large(&self, image: &str) {
@@ -10636,6 +10662,50 @@ mod tests {
             sink.queued.lock().unwrap()[0].3,
             agent_api::attestation_payload::RefusalReason::Other
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_lease_is_refused_for_good_when_it_is_delivered_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let sink = Arc::new(RecordingRefusals::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        executor.set_refusal_sink(sink.clone());
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        engine.refuse_pulls_too_large(&req.image);
+        executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("refused");
+        // The image can now be pulled (the limit is gone). The same lease is delivered again: it must not start.
+        engine.allow_pulls_again(&req.image);
+        let error = executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("refused for good");
+        assert!(
+            error.downcast_ref::<agent_api::GaveUpRefusal>().is_some(),
+            "{error:#}"
+        );
+        let again = executor
+            .deploy(req)
+            .await
+            .expect_err("refused for good on the other path too");
+        assert!(
+            again.downcast_ref::<agent_api::GaveUpRefusal>().is_some(),
+            "{again:#}"
+        );
+        assert!(
+            engine.created.lock().unwrap().is_empty(),
+            "no container is created for a refused lease"
+        );
+        assert_eq!(
+            executor.state.pending_attestations().unwrap().len(),
+            1,
+            "still one entry"
+        );
+        assert_eq!(sink.queued.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

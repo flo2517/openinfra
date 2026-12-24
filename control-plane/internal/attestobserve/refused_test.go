@@ -64,7 +64,7 @@ func TestARefusedLeaseWithNoRunningReadsAsRefused(t *testing.T) {
 		t.Fatalf("a refused lease is not verified")
 	}
 	joined := strings.Join(got.Reasons, "; ")
-	if !strings.Contains(joined, "refused the lease (OTHER)") || strings.Contains(joined, "no RUNNING entry") {
+	if !strings.Contains(joined, "the provider says that it refused the lease (OTHER)") || strings.Contains(joined, "no RUNNING entry") {
 		t.Fatalf("the reason must name the refusal: %q", joined)
 	}
 }
@@ -106,5 +106,44 @@ func TestAnUnreadableRefusalGivesNoVerdict(t *testing.T) {
 	entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", `{"layout":2,"reason":"OTHER","state":"REFUSED","x":1}`})
 	if _, err := Observe(entries, activeExport(p), opts(p.PublicKey())); err == nil {
 		t.Fatalf("an entry that is not canonical must be an error, not a reading")
+	}
+}
+
+// EN3: a refused lease is closed before its start, so in every normal case its log has no STOP. The reader
+// shows the refusal, and it does not accuse the provider of a cut file. Through the reader's real path.
+func TestARefusedLeaseThatIsClosedBeforeItsStartIsReadAsRefused(t *testing.T) {
+	for _, reason := range []string{"abandoned-before-start", "cancelled-before-start"} {
+		p := newSigner(t)
+		entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", refusedJSON})
+		export := activeExport(p)
+		ended(&export, "completed", reason, "90")
+		export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+		got, err := Observe(entries, export, opts(p.PublicKey()))
+		if err != nil {
+			t.Fatalf("%s: a refused lease is not a cut file: %v", reason, err)
+		}
+		if got.Refusal == nil || got.Refusal.Reason != "OTHER" || got.Verdict == VerdictVerified {
+			t.Fatalf("%s: want the refusal shown and not verified: %+v", reason, got)
+		}
+		if strings.Contains(strings.Join(got.Reasons, "; "), "chain says that the lease started") {
+			t.Fatalf("%s: the chain does not say the lease started: %v", reason, got.Reasons)
+		}
+	}
+}
+
+// EN5: the provider's word is named as its own, and the chain's fact is shown when they disagree.
+func TestTheRefusalIsTheProvidersWordAndAnActivatedLeaseSaysSo(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", refusedJSON})
+	got, err := Observe(entries, activeExport(p), opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(got.Reasons, "; ")
+	if !strings.Contains(joined, "the provider says that it refused the lease") {
+		t.Fatalf("the refusal is the provider's word: %v", got.Reasons)
+	}
+	if !strings.Contains(joined, "but the chain says that the lease started") {
+		t.Fatalf("an activated lease disagrees with the refusal: %v", got.Reasons)
 	}
 }
