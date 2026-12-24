@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/net/netutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -43,8 +42,8 @@ const (
 	statementFor = time.Hour
 	// maxMessage holds a leaf and both paths.
 	maxMessage = 16 << 10
-	// maxConnections bounds the listener.
-	maxConnections = 256
+	// forgetAfter is when a settled node that no later round named is dropped.
+	forgetAfter = 30 * time.Minute
 )
 
 // Hash is 32 bytes: a hash or an account id.
@@ -73,6 +72,9 @@ type Assignment struct {
 type Outcome struct {
 	Node  Hash
 	Round uint64
+	// Abstain says to submit nothing: the listener turned connections away for
+	// lack of room while this node had still to connect.
+	Abstain bool
 	// ScoreBps is 10000 if every sample verified in time, else 0.
 	ScoreBps    uint16
 	Samples     uint32
@@ -84,6 +86,7 @@ type Outcome struct {
 type Config struct {
 	Genesis, Account Hash
 	// Key is the account's current key: it signs challenges and TLS statements.
+	// SetKey changes it after a rotation.
 	Key ed25519.PrivateKey
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
@@ -99,6 +102,10 @@ type Validator struct {
 	nodes map[Hash]*pending
 	// done are the outcomes not yet taken.
 	done []Outcome
+	// fullAt is when a connection was last turned away for lack of room.
+	fullAt time.Time
+	// maxPending and maxPendingPerSource are the listener's bounds.
+	maxPending, maxPendingPerSource int
 }
 
 type pending struct {
@@ -111,7 +118,6 @@ type pending struct {
 	message   *storagev1.StorageChallenge
 	statement []byte
 	sentAt    time.Time
-	attending bool
 	settled   bool
 }
 
@@ -144,7 +150,26 @@ func New(cfg Config) (*Validator, error) {
 		certificate: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private},
 		tlsKey:      Hash(public),
 		nodes:       map[Hash]*pending{},
+
+		maxPending: maxPending, maxPendingPerSource: maxPendingPerSource,
 	}, nil
+}
+
+// SetKey takes the account's new current key.
+func (v *Validator) SetKey(key ed25519.PrivateKey) error {
+	if len(key) != ed25519.PrivateKeySize {
+		return errors.New("storagevalidator: an Ed25519 key is required")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.cfg.Key = key
+	return nil
+}
+
+func (v *Validator) turnedAway() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.fullAt = v.cfg.Now()
 }
 
 // Expect adds a node to challenge. A later round replaces the one held for the
@@ -183,9 +208,12 @@ func (v *Validator) Settle() ([]Outcome, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now := v.cfg.Now()
-	for _, p := range v.nodes {
+	for node, p := range v.nodes {
 		if err := v.overdue(p, now, false); err != nil {
 			return nil, err
+		}
+		if p.settled && now.Sub(p.Opened) > forgetAfter {
+			delete(v.nodes, node)
 		}
 	}
 	out := v.done
@@ -201,6 +229,11 @@ func (v *Validator) overdue(p *pending, now time.Time, over bool) error {
 	case p.message == nil && (over || now.Sub(p.Opened) > connectWithin):
 		if err := v.challenge(p, now); err != nil {
 			return err
+		}
+		if !v.fullAt.Before(p.Opened) && !v.fullAt.After(p.Opened.Add(connectWithin)) {
+			v.settle(p, false, "the listener was full", nil, nil)
+			v.done[len(v.done)-1].Abstain = true
+			break
 		}
 		v.settle(p, false, "did not connect", nil, nil)
 	case p.message != nil && (over || now.Sub(p.sentAt) > storagechallenge.Deadline(p.count)):
@@ -291,16 +324,17 @@ func (v *Validator) Serve(ctx context.Context, listener net.Listener) error {
 		},
 	}
 	server := grpc.NewServer(
-		grpc.Creds(credentials.NewTLS(config)),
+		grpc.Creds(admitting{credentials.NewTLS(config)}),
 		grpc.MaxRecvMsgSize(maxMessage),
+		grpc.MaxHeaderListSize(maxMessage),
 		grpc.MaxConcurrentStreams(1),
-		grpc.ConnectionTimeout(10*time.Second),
+		grpc.ConnectionTimeout(handshakeTimeout),
 		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: 30 * time.Second}),
 	)
 	storagev1.RegisterStorageChallengeServiceServer(server, &service{v: v})
 	stop := context.AfterFunc(ctx, server.Stop)
 	defer stop()
-	err := server.Serve(netutil.LimitListener(listener, maxConnections))
+	err := server.Serve(newGate(listener, v.maxPending, v.maxPendingPerSource, v.turnedAway))
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -356,11 +390,6 @@ func (v *Validator) attend(conn stream, p *pending) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		v.mu.Lock()
-		p.attending = false
-		v.mu.Unlock()
-	}()
 	if err := conn.Send(&storagev1.AttendResponse{Challenge: message}); err != nil {
 		return err
 	}
@@ -404,8 +433,6 @@ func (v *Validator) begin(p *pending) (*storagev1.StorageChallenge, error) {
 	switch {
 	case p.settled:
 		return nil, status.Error(codes.FailedPrecondition, "this round is settled")
-	case p.attending:
-		return nil, status.Error(codes.ResourceExhausted, "one connection at a time")
 	case p.message == nil && now.Sub(p.Opened) > connectWithin:
 		return nil, status.Error(codes.DeadlineExceeded, "too late for this round")
 	case p.message == nil:
@@ -413,7 +440,6 @@ func (v *Validator) begin(p *pending) (*storagev1.StorageChallenge, error) {
 			return nil, status.Error(codes.Internal, "no challenge could be made")
 		}
 	}
-	p.attending = true
 	expires := uint64(now.Add(statementFor).Unix())
 	message := &storagev1.StorageChallenge{
 		Round: p.message.Round, Nonce: p.message.Nonce, TimeUnix: p.message.TimeUnix,

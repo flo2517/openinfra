@@ -84,7 +84,9 @@ type fixture struct {
 	node      *node
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return newBoundedFixture(t, maxPending, maxPendingPerSource) }
+
+func newBoundedFixture(t *testing.T, max, perSource int) *fixture {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -95,6 +97,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.validator.maxPending, f.validator.maxPendingPerSource = max, perSource
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +136,20 @@ func (f *fixture) settled(t *testing.T) []Outcome {
 	return out
 }
 
+func certificate(t *testing.T, n *node) tls.Certificate {
+	t.Helper()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "node"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, n.public, n.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: n.private}
+}
+
 // behaviour is how the node of a test departs from an honest one.
 type behaviour struct {
 	round uint64
@@ -147,19 +164,10 @@ type behaviour struct {
 
 func (f *fixture) attend(t *testing.T, n *node, how behaviour) error {
 	t.Helper()
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "node"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, n.public, n.private)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var validatorKey Hash
 	config := &tls.Config{
 		MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences(),
-		Certificates:       []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: n.private}},
+		Certificates:       []tls.Certificate{certificate(t, n)},
 		InsecureSkipVerify: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
 			validatorKey = Hash(state.PeerCertificates[0].PublicKey.(ed25519.PublicKey))
@@ -366,4 +374,115 @@ func TestANodeWithNothingToProveIsRefused(t *testing.T) {
 	if err := f.validator.Expect(Assignment{NodeKey: f.node.public}); err == nil {
 		t.Fatal("no commitment")
 	}
+}
+
+// silent opens a connection from source that never says anything.
+func (f *fixture) silent(t *testing.T, source string) net.Conn {
+	t.Helper()
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}}
+	conn, err := dialer.Dial("tcp", f.address)
+	if err != nil {
+		t.Skipf("no address %s here: %v", source, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// closed says whether the other side closed conn within wait.
+func closed(conn net.Conn, wait time.Duration) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	buffer := make([]byte, 64)
+	for {
+		if _, err := conn.Read(buffer); err != nil {
+			var timeout net.Error
+			return !errors.As(err, &timeout) || !timeout.Timeout()
+		}
+	}
+}
+
+func TestOneSourceCannotTakeThePlacesOfOthers(t *testing.T) {
+	f := newBoundedFixture(t, 100, 2)
+	f.expect(t, 4)
+	first, second := f.silent(t, "127.0.0.2"), f.silent(t, "127.0.0.2")
+	if third := f.silent(t, "127.0.0.2"); !closed(third, time.Second) {
+		t.Fatal("a third connection of one source was left to wait")
+	}
+	if err := f.attend(t, f.node, behaviour{round: 4}); err != nil {
+		t.Fatal(err)
+	}
+	one(t, f.settled(t), 10_000, "answered")
+	// The silent ones are dropped when their time to prove themselves is up.
+	for _, conn := range []net.Conn{first, second} {
+		if !closed(conn, handshakeTimeout+2*time.Second) {
+			t.Fatal("a silent connection was kept")
+		}
+	}
+}
+
+func TestAFullListenerIsNotTheNodesFailure(t *testing.T) {
+	f := newBoundedFixture(t, 2, 2)
+	f.expect(t, 4)
+	f.silent(t, "127.0.0.2")
+	f.silent(t, "127.0.0.2")
+	if other := f.silent(t, "127.0.0.3"); !closed(other, time.Second) {
+		t.Fatal("a connection past the bound was left to wait")
+	}
+	f.clock.advance(connectWithin + time.Second)
+	out := f.settled(t)
+	if len(out) != 1 || !out[0].Abstain || out[0].Reason != "the listener was full" {
+		t.Fatalf("outcomes: %+v", out)
+	}
+	// The next round, with room, is judged again.
+	f.clock.advance(time.Minute)
+	f.expect(t, 5)
+	f.clock.advance(connectWithin + time.Second)
+	out = f.settled(t)
+	if len(out) != 1 || out[0].Abstain {
+		t.Fatalf("outcomes: %+v", out)
+	}
+}
+
+func TestANodeHasOneConnectionAndTheNewestReplacesTheOlder(t *testing.T) {
+	f := newFixture(t)
+	f.expect(t, 4)
+	open := func() (net.Conn, error) {
+		raw, err := net.Dial("tcp", f.address)
+		if err != nil {
+			return nil, err
+		}
+		conn := tls.Client(raw, &tls.Config{
+			MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences(), NextProtos: []string{"h2"},
+			Certificates: []tls.Certificate{certificate(t, f.node)}, InsecureSkipVerify: true,
+		})
+		if err := conn.Handshake(); err != nil {
+			return nil, err
+		}
+		// The HTTP/2 preface and empty settings, so that the server keeps it.
+		_, err = conn.Write(append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 0, 0, 4, 0, 0, 0, 0, 0))
+		return conn, err
+	}
+	older, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer older.Close()
+	if closed(older, 200*time.Millisecond) {
+		t.Fatal("the first connection was not kept")
+	}
+	newer, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newer.Close()
+	if !closed(older, 2*time.Second) {
+		t.Fatal("two connections of one node")
+	}
+	if closed(newer, 200*time.Millisecond) {
+		t.Fatal("the newest connection was refused")
+	}
+	// The node takes its challenge up again over a third.
+	if err := f.attend(t, f.node, behaviour{round: 4}); err != nil {
+		t.Fatal(err)
+	}
+	one(t, f.settled(t), 10_000, "answered")
 }
