@@ -1054,16 +1054,18 @@ mod governance {
     }
 }
 
-/// `pallet-storage`'s two extrinsics (ADR-074). `set_manifest` is measured on
+/// `pallet-storage`'s extrinsics (ADR-074, ADR-080). `set_manifest` is measured on
 /// its worst path: a first publication (the deposit hold) naming three
 /// holders (three registry reads).
 #[benchmarks]
 mod storage {
     use crate::{Config, StorageBench as Pallet, BENCH_ENDOWMENT};
     use alloc::vec::Vec;
+    use frame_support::traits::Get;
     use frame_support::BoundedVec;
     use frame_system::RawOrigin;
     use pallet_storage::Call;
+    use sp_runtime::traits::SaturatedConversion;
 
     use frame_benchmarking::v2::*;
 
@@ -1124,5 +1126,180 @@ mod storage {
         _(RawOrigin::Signed(tenant.clone()), [1; 32]);
 
         assert!(pallet_storage::Buckets::<T>::get(&tenant, [1; 32]).is_none());
+    }
+
+    const TENANT_ROOT: [u8; 32] = [4; 32];
+
+    /// A node in good standing, and a tenant with funds.
+    fn pair<T: Config>() -> (T::AccountId, T::AccountId) {
+        let node = holders::<T>()[0].clone();
+        let tenant: T::AccountId = account("tenant", 0, 0);
+        T::endow_account(&tenant, BENCH_ENDOWMENT);
+        (node, tenant)
+    }
+
+    /// Every new sequence brings another number of leaves.
+    fn leaves(sequence: u64) -> u64 {
+        u64::MAX - sequence
+    }
+
+    fn propose<T: Config>(node: &T::AccountId, tenant: &T::AccountId, sequence: u64) {
+        pallet_storage::Pallet::<T>::propose_commitment(
+            RawOrigin::Signed(tenant.clone()).into(),
+            node.clone(),
+            sequence,
+            TENANT_ROOT,
+            leaves(sequence),
+        )
+        .expect("the setup proposes");
+    }
+
+    fn accept<T: Config>(node: &T::AccountId, tenant: &T::AccountId, sequence: u64) {
+        propose::<T>(node, tenant, sequence);
+        pallet_storage::Pallet::<T>::accept_commitment(
+            RawOrigin::Signed(node.clone()).into(),
+            tenant.clone(),
+            sequence,
+            TENANT_ROOT,
+            leaves(sequence),
+        )
+        .expect("the setup accepts");
+    }
+
+    fn go_to_window<T: Config>(window: u64) {
+        let round = pallet_storage::commitments::first_round(window);
+        let block = round * <T as pallet_network_validator::Config>::RoundLength::get();
+        frame_system::Pallet::<T>::set_block_number(block.saturated_into());
+    }
+
+    /// No proposal is pending, so it holds a deposit.
+    #[benchmark]
+    fn propose_commitment() {
+        let (node, tenant) = pair::<T>();
+        accept::<T>(&node, &tenant, 1);
+        go_to_window::<T>(2);
+        accept::<T>(&node, &tenant, 2);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(tenant.clone()),
+            node.clone(),
+            3,
+            TENANT_ROOT,
+            leaves(3),
+        );
+
+        assert!(pallet_storage::Proposals::<T>::contains_key(&node, &tenant));
+    }
+
+    #[benchmark]
+    fn withdraw_proposal() {
+        let (node, tenant) = pair::<T>();
+        propose::<T>(&node, &tenant, 1);
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(tenant.clone()), node.clone());
+
+        assert!(!pallet_storage::Proposals::<T>::contains_key(
+            &node, &tenant
+        ));
+    }
+
+    /// Replaces terms in force, which the record then keeps next to the new.
+    #[benchmark]
+    fn accept_commitment() {
+        let (node, tenant) = pair::<T>();
+        accept::<T>(&node, &tenant, 1);
+        go_to_window::<T>(2);
+        accept::<T>(&node, &tenant, 2);
+        go_to_window::<T>(4);
+        propose::<T>(&node, &tenant, 3);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(node.clone()),
+            tenant.clone(),
+            3,
+            TENANT_ROOT,
+            leaves(3),
+        );
+
+        let commitment = pallet_storage::Commitments::<T>::get(&node, &tenant).expect("accepted");
+        assert!(commitment.previous.is_some());
+    }
+
+    #[benchmark]
+    fn end_commitment() {
+        let (node, tenant) = pair::<T>();
+        accept::<T>(&node, &tenant, 1);
+        go_to_window::<T>(2);
+        accept::<T>(&node, &tenant, 2);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(tenant.clone()),
+            node.clone(),
+            tenant.clone(),
+        );
+
+        let commitment = pallet_storage::Commitments::<T>::get(&node, &tenant).expect("kept");
+        assert!(commitment.ending.is_some());
+    }
+
+    /// No proposal is pending, so the deposit goes back to the tenant.
+    #[benchmark]
+    fn clear_commitment() {
+        let (node, tenant) = pair::<T>();
+        accept::<T>(&node, &tenant, 1);
+        go_to_window::<T>(2);
+        accept::<T>(&node, &tenant, 2);
+        pallet_storage::Pallet::<T>::end_commitment(
+            RawOrigin::Signed(node.clone()).into(),
+            node.clone(),
+            tenant.clone(),
+        )
+        .expect("the setup ends it");
+        go_to_window::<T>(3);
+        let anyone = whitelisted_caller::<T::AccountId>();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(anyone), node.clone(), tenant.clone());
+
+        assert!(!pallet_storage::Commitments::<T>::contains_key(
+            &node, &tenant
+        ));
+    }
+
+    /// Every span but the last, which is in force.
+    #[benchmark]
+    fn prune_spans(n: Linear<1, { pallet_storage::MAX_PRUNED_SPANS }>) {
+        let (node, tenant) = pair::<T>();
+        for sequence in 1..=u64::from(n) + 1 {
+            go_to_window::<T>(sequence);
+            accept::<T>(&node, &tenant, sequence);
+        }
+        go_to_window::<T>(1_000_000);
+        let anyone = whitelisted_caller::<T::AccountId>();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(anyone), node.clone(), tenant.clone());
+
+        assert_eq!(
+            pallet_storage::SpanRanges::<T>::get(&node, &tenant).map(|range| range.first),
+            Some(n)
+        );
+    }
+
+    #[benchmark]
+    fn remove_day() {
+        let (node, _) = pair::<T>();
+        pallet_storage::Days::<T>::insert(&node, 0, pallet_storage::DayRecord::default());
+        go_to_window::<T>(1_000_000);
+        let anyone = whitelisted_caller::<T::AccountId>();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(anyone), node.clone(), 0);
+
+        assert!(!pallet_storage::Days::<T>::contains_key(&node, 0));
     }
 }
