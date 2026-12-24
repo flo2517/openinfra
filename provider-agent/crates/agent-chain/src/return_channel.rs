@@ -1,0 +1,413 @@
+//! The return channel of the snapshot loop (ADR-057 Amendment 8): one signed return entry sent to
+//! every mailbox of its lease, and the mailboxes' answers reduced to what the driver may do with the
+//! entry. The channel is the one place that resolves a locator, checks it against the public-address
+//! policy and pins the dial, the same as every other mailbox request.
+//!
+//! The driver keeps an entry until a mailbox takes it. An answer that can change later (a wait for
+//! a key rotation to finalize, a lease the mailbox has not seen finalized yet, a full store) is a
+//! wait. Only an answer that resending cannot change is a refusal for good: a malformed entry or one
+//! past the mailbox's window. A refusal counts only when every mailbox refuses, since another
+//! mailbox may still take the entry.
+
+use std::sync::Arc;
+
+use crate::delivery::{bounded_body, Candidate, DeliveryOptions, Mailboxes};
+use crate::verifier::ChainVerifier;
+
+/// What one mailbox answered to a return PUT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutAnswer {
+    /// The mailbox holds the entry (200 or 204).
+    Taken,
+    /// The mailbox refuses for good: sending the same entry again cannot change the answer.
+    Refused(u16),
+    /// The mailbox did not take the entry now; sending it later may succeed. The text says why.
+    Later(String),
+}
+
+/// What the mailboxes of a lease said about one entry, combined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturnOutcome {
+    /// Some mailbox holds the entry.
+    Taken,
+    /// Every mailbox refuses for good.
+    Refused(String),
+    /// Some mailbox may take it later.
+    Later(String),
+}
+
+/// Whether an HTTP status is a refusal that sending the same entry again cannot change: a malformed
+/// entry (400), an entry too large for the route (413), or a lease whose window has closed (410).
+/// Every other status is a wait, including 403 (a key rotation may not be finalized yet), 404 (the
+/// mailbox has not seen the lease finalized), 409 (not started, or a sequence the mailbox holds
+/// differently), and 429, 503 and 507 (a full or busy store).
+pub fn status_is_final(status: u16) -> bool {
+    matches!(status, 400 | 410 | 413)
+}
+
+/// Reduces what each mailbox answered to one outcome: taken if any mailbox took it, refused only if
+/// every mailbox refused, otherwise a wait. No mailbox answering at all is a wait.
+pub fn combine(answers: &[PutAnswer]) -> ReturnOutcome {
+    if answers.iter().any(|a| matches!(a, PutAnswer::Taken)) {
+        return ReturnOutcome::Taken;
+    }
+    let refused: Vec<u16> = answers
+        .iter()
+        .filter_map(|a| match a {
+            PutAnswer::Refused(status) => Some(*status),
+            _ => None,
+        })
+        .collect();
+    if !answers.is_empty() && refused.len() == answers.len() {
+        return ReturnOutcome::Refused(format!(
+            "every mailbox refused the entry (HTTP {refused:?})"
+        ));
+    }
+    let waits: Vec<String> = answers
+        .iter()
+        .filter_map(|a| match a {
+            PutAnswer::Later(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    let reason = if waits.is_empty() {
+        "no mailbox of the lease answered".to_owned()
+    } else {
+        waits.join("; ")
+    };
+    ReturnOutcome::Later(reason)
+}
+
+/// The lease's mailboxes, in the order they are tried: its on-chain locators, then the operator's
+/// configured mailboxes.
+pub struct ReturnChannel {
+    channel: Mailboxes,
+    candidates: Vec<Candidate>,
+}
+
+impl ReturnChannel {
+    /// The channel to one lease's mailboxes. An error when no mailbox is named for the lease.
+    pub async fn open(
+        verifier: Arc<dyn ChainVerifier>,
+        operator: &[String],
+        options: DeliveryOptions,
+        lease_id: u64,
+    ) -> Result<Self, String> {
+        let channel = Mailboxes::new(verifier, operator, options)?;
+        let candidates = channel
+            .named_for(lease_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if candidates.is_empty() {
+            return Err("no mailbox is named for the lease".to_owned());
+        }
+        Ok(Self {
+            channel,
+            candidates,
+        })
+    }
+
+    /// Sends one signed return entry to every mailbox of the lease and reduces their answers.
+    pub async fn put(&self, lease_id: u64, entry: &[u8]) -> ReturnOutcome {
+        let path = format!("/snapshot-returns/{lease_id}");
+        let mut answers = Vec::with_capacity(self.candidates.len());
+        for candidate in &self.candidates {
+            answers.push(self.one(candidate, &path, entry).await);
+        }
+        combine(&answers)
+    }
+
+    /// The entry the lease's mailboxes hold at `sequence`, read through the same policy as a put. The
+    /// first body held is returned; `None` when every mailbox answered 404. A mailbox that did not
+    /// answer and no body held is an error, so a silent mailbox is never read as holding no entry.
+    /// Each body is bounded by `limit` while it streams.
+    pub async fn held(
+        &self,
+        lease_id: u64,
+        sequence: u64,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let path = format!("/snapshot-returns/{lease_id}/{sequence}");
+        let mut found = None;
+        let mut failures = Vec::new();
+        for candidate in &self.candidates {
+            match self.read(candidate, &path, limit).await {
+                Ok(Some(body)) => {
+                    found.get_or_insert(body);
+                }
+                Ok(None) => {}
+                Err(reason) => failures.push(reason),
+            }
+        }
+        if found.is_some() || failures.is_empty() {
+            return Ok(found);
+        }
+        Err(failures.join("; "))
+    }
+
+    async fn read(
+        &self,
+        candidate: &Candidate,
+        path: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let request = self
+            .channel
+            .request(candidate, reqwest::Method::GET, path)
+            .await?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| format!("mailbox unreachable: {error}"))?;
+        match response.status().as_u16() {
+            404 => Ok(None),
+            200 => {
+                let body = bounded_body(&mut response, limit)
+                    .await
+                    .map_err(|error| format!("body read failed: {error}"))?
+                    .ok_or("the held entry is larger than the reader reads")?;
+                Ok(Some(body))
+            }
+            status => Err(format!("mailbox answered HTTP {status}")),
+        }
+    }
+
+    async fn one(&self, candidate: &Candidate, path: &str, entry: &[u8]) -> PutAnswer {
+        let request = match self
+            .channel
+            .request(candidate, reqwest::Method::PUT, path)
+            .await
+        {
+            Ok(request) => request,
+            Err(reason) => return PutAnswer::Later(reason),
+        };
+        let response = match request.body(entry.to_vec()).send().await {
+            Ok(response) => response,
+            Err(error) => return PutAnswer::Later(format!("mailbox unreachable: {error}")),
+        };
+        match response.status().as_u16() {
+            200 | 204 => PutAnswer::Taken,
+            status if status_is_final(status) => PutAnswer::Refused(status),
+            status => PutAnswer::Later(format!("mailbox answered HTTP {status}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use crate::testutil::TestChain;
+
+    /// One request as the test server read it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Seen {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    }
+
+    /// Answers each "METHOD path" from a table, with (status, body); a missing key is 404. Reads
+    /// the request body by its Content-Length, so a PUT is answered only after its body arrived.
+    fn serve(table: BTreeMap<String, (u16, Vec<u8>)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let table = Arc::new(Mutex::new(table));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                    if std::io::Read::read(&mut stream, &mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let mut words = text.split_whitespace();
+                let method = words.next().unwrap_or("").to_owned();
+                let path = words.next().unwrap_or("/").to_owned();
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = std::io::Read::read_exact(&mut stream, &mut body);
+                log.lock().unwrap().push(Seen {
+                    method: method.clone(),
+                    path: path.clone(),
+                    body,
+                });
+                let (status, reply) = table
+                    .lock()
+                    .unwrap()
+                    .get(&format!("{method} {path}"))
+                    .cloned()
+                    .unwrap_or((404, Vec::new()));
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, &reply);
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn channel(bases: &[String]) -> ReturnChannel {
+        let verifier: Arc<dyn ChainVerifier> = Arc::new(TestChain::new());
+        let channel = Mailboxes::new(verifier, bases, DeliveryOptions::default()).unwrap();
+        let candidates = bases
+            .iter()
+            .map(|base| Candidate {
+                base: base.clone(),
+                onchain: false,
+            })
+            .collect();
+        ReturnChannel {
+            channel,
+            candidates,
+        }
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_malformed_or_closed_window_answer_is_final() {
+        for status in [400, 410, 413] {
+            assert!(status_is_final(status), "{status} must be final");
+        }
+        for status in [403, 404, 409, 429, 500, 503, 507] {
+            assert!(!status_is_final(status), "{status} must be a wait");
+        }
+    }
+
+    #[test]
+    fn one_taking_mailbox_is_enough_and_refusals_need_every_mailbox() {
+        use PutAnswer::*;
+        assert_eq!(combine(&[Refused(400), Taken]), ReturnOutcome::Taken);
+        assert_eq!(combine(&[Later("x".into()), Taken]), ReturnOutcome::Taken);
+        assert!(matches!(
+            combine(&[Refused(400), Refused(410)]),
+            ReturnOutcome::Refused(_)
+        ));
+        // A refusal from one mailbox and a wait from another is a wait: the second may still take it.
+        assert!(matches!(
+            combine(&[Refused(400), Later("503".into())]),
+            ReturnOutcome::Later(_)
+        ));
+        assert!(matches!(combine(&[]), ReturnOutcome::Later(_)));
+    }
+
+    #[test]
+    fn a_403_or_404_from_every_mailbox_is_a_wait_not_a_refusal() {
+        let (base, _) = serve(BTreeMap::new());
+        let channel = channel(std::slice::from_ref(&base));
+        // Every path is 404 here: the mailbox has not seen the lease.
+        let outcome = rt().block_on(channel.put(7, b"entry"));
+        assert!(matches!(outcome, ReturnOutcome::Later(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_taken_entry_is_sent_once_with_its_bytes() {
+        let mut table = BTreeMap::new();
+        table.insert("PUT /snapshot-returns/7".to_owned(), (204, Vec::new()));
+        let (base, seen) = serve(table);
+        let channel = channel(std::slice::from_ref(&base));
+        let outcome = rt().block_on(channel.put(7, b"the entry bytes"));
+        assert_eq!(outcome, ReturnOutcome::Taken);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(seen[0].path, "/snapshot-returns/7");
+        assert_eq!(seen[0].body, b"the entry bytes");
+    }
+
+    #[test]
+    fn a_closed_window_from_every_mailbox_is_refused_for_good() {
+        let mut table = BTreeMap::new();
+        table.insert("PUT /snapshot-returns/7".to_owned(), (410, Vec::new()));
+        let (first, _) = serve(table.clone());
+        let (second, _) = serve(table);
+        let channel = channel(&[first, second]);
+        let outcome = rt().block_on(channel.put(7, b"late"));
+        assert!(matches!(outcome, ReturnOutcome::Refused(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_second_mailbox_takes_the_entry_when_the_first_waits() {
+        let mut table = BTreeMap::new();
+        table.insert("PUT /snapshot-returns/7".to_owned(), (204, Vec::new()));
+        let (busy, _) = serve(BTreeMap::from([(
+            "PUT /snapshot-returns/7".to_owned(),
+            (503, Vec::new()),
+        )]));
+        let (open, _) = serve(table);
+        let channel = channel(&[busy, open]);
+        assert_eq!(rt().block_on(channel.put(7, b"e")), ReturnOutcome::Taken);
+    }
+
+    #[test]
+    fn a_silent_mailbox_is_a_wait() {
+        // Nothing listens on this port: the request fails.
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let channel = channel(&[dead]);
+        let outcome = rt().block_on(channel.put(7, b"e"));
+        assert!(matches!(outcome, ReturnOutcome::Later(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn held_reads_the_entry_at_the_sequence_and_is_absent_on_404() {
+        let mut table = BTreeMap::new();
+        table.insert(
+            "GET /snapshot-returns/7/3".to_owned(),
+            (200, b"held".to_vec()),
+        );
+        let (base, _) = serve(table);
+        let channel = channel(std::slice::from_ref(&base));
+        assert_eq!(
+            rt().block_on(channel.held(7, 3, 1024)).unwrap(),
+            Some(b"held".to_vec())
+        );
+        assert_eq!(rt().block_on(channel.held(7, 4, 1024)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_held_entry_over_the_limit_is_an_error_not_a_match() {
+        let mut table = BTreeMap::new();
+        table.insert("GET /snapshot-returns/7/3".to_owned(), (200, vec![0u8; 64]));
+        let (base, _) = serve(table);
+        let channel = channel(std::slice::from_ref(&base));
+        assert!(rt().block_on(channel.held(7, 3, 16)).is_err());
+    }
+
+    #[test]
+    fn a_silent_mailbox_is_not_read_as_holding_no_entry() {
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let (open, _) = serve(BTreeMap::new());
+        let channel = channel(&[dead, open]);
+        assert!(rt().block_on(channel.held(7, 3, 1024)).is_err());
+    }
+}
