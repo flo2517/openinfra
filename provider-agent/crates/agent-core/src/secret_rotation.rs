@@ -307,6 +307,30 @@ impl SledVersions {
         Ok(())
     }
 
+    /// Says which lease this number is before its versions are read. The versions
+    /// of another lease of the same number go: the chain started over from the
+    /// same spec. `adopted` takes the entries of [`Self::adopt_lease`] first.
+    pub fn on_lease(
+        &self,
+        lease_id: u64,
+        commitment: Option<[u8; 32]>,
+        adopted: bool,
+    ) -> Result<(), Failed> {
+        let key = [self.lease_prefix(lease_id)?.as_slice(), b"commitment"].concat();
+        let known = self.tree.get(&key).map_err(|_| Failed)?;
+        match (known, commitment) {
+            (Some(known), Some(commitment)) if known == commitment => return Ok(()),
+            (Some(_), Some(_)) => self.remove_lease(lease_id)?,
+            _ if adopted => self.adopt_lease(lease_id)?,
+            _ => {}
+        }
+        if let Some(commitment) = commitment {
+            self.tree.insert(key, &commitment).map_err(|_| Failed)?;
+            self.tree.flush().map_err(|_| Failed)?;
+        }
+        Ok(())
+    }
+
     /// Drop every version entry of a lease once the lease has ended (SU6).
     pub fn remove_lease(&self, lease_id: u64) -> Result<(), Failed> {
         for entry in self.tree.scan_prefix(self.lease_prefix(lease_id)?) {
@@ -1199,6 +1223,21 @@ mod tests {
 
         let versions = versions.on_chain(OLD);
         assert_eq!(versions.last_applied(7, &secret), Ok(4), "kept");
+    }
+
+    #[test]
+    fn versions_go_with_the_lease_they_were_applied_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = [5u8; 32];
+        let versions = SledVersions::open(&dir.path().join("v"))
+            .unwrap()
+            .on_chain([0xaa; 32]);
+        versions.on_lease(7, Some([1; 32]), false).unwrap();
+        versions.persist(7, &secret, 4).unwrap();
+        versions.on_lease(7, Some([1; 32]), false).unwrap();
+        assert_eq!(versions.last_applied(7, &secret), Ok(4));
+        versions.on_lease(7, Some([2; 32]), false).unwrap();
+        assert_eq!(versions.last_applied(7, &secret), Ok(0), "another lease");
     }
 
     #[test]
