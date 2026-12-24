@@ -306,3 +306,30 @@ func TestAFullBuildSetAnswersWithAStalePageOrRetryLater(t *testing.T) {
 	close(gate)
 	wg.Wait()
 }
+
+// A build that panics frees its page and its slot. A later visitor gets a fresh
+// build, and the builds in progress are back to zero.
+func TestAPanickingBuildFreesItsPageAndSlot(t *testing.T) {
+	var calls atomic.Int32
+	server := &Server{now: time.Now, buildOverview: func(_ context.Context, _ overviewPagination) (Overview, error) {
+		if calls.Add(1) == 1 {
+			panic("build failed")
+		}
+		return Overview{ProvidersTotal: 5}, nil
+	}}
+	func() {
+		defer func() { _ = recover() }()
+		server.overview(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	}()
+	server.overviewBuilds.mu.Lock()
+	running, inflight := server.overviewBuilds.running, len(server.overviewBuilds.inflight)
+	server.overviewBuilds.mu.Unlock()
+	if running != 0 || inflight != 0 {
+		t.Fatalf("after a panic: %d builds running, %d in flight; want 0 and 0", running, inflight)
+	}
+	recorder := httptest.NewRecorder()
+	server.overview(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"providers_total":5`) {
+		t.Fatalf("the next visitor: status %d, body %s; want a fresh build", recorder.Code, recorder.Body.String())
+	}
+}

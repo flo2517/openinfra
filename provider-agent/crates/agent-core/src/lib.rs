@@ -15,6 +15,7 @@ pub mod tenant;
 pub use tenant::TenantAccount;
 pub mod alarm;
 pub mod callerauth;
+pub mod chain_change;
 pub mod challenge_gate;
 pub mod composite;
 pub mod disconnect;
@@ -800,6 +801,11 @@ pub struct ChainSettings {
     /// verify|pull` only.
     #[serde(default = "default_exhausted_stop_secs")]
     pub exhausted_stop_secs: u64,
+    /// Workloads of another chain are stopped without asking the operator
+    /// first (`agent-cli confirm-chain`). For test stacks whose chain starts
+    /// over: with a wrong chain spec it stops every running workload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_other_chain_workloads: bool,
     /// ADR-029 Amendment 1: how long the Agent leaves the escrow of a stopped,
     /// failed or lost workload open before it closes it itself. A failed or
     /// lost workload is removed for good at that point, so this is also how
@@ -934,6 +940,7 @@ impl Default for ChainSettings {
             payout_release_daily_limit: default_payout_release_daily_limit(),
             payment: None,
             exhausted_stop_secs: default_exhausted_stop_secs(),
+            stop_other_chain_workloads: false,
             close_escrow_wait_secs: default_close_escrow_wait_secs(),
             partial_statement_secs: default_partial_statement_secs(),
             partial_statement_min_charge: default_partial_statement_min_charge(),
