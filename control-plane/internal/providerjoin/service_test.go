@@ -38,6 +38,15 @@ func (r *memoryRepository) ProviderIdentity(_ context.Context, providerID string
 	return ProviderIdentity{}, ErrProviderNotFound
 }
 
+func (r *memoryRepository) JoinRecord(_ context.Context, providerID string) (JoinRecord, error) {
+	for _, completion := range r.completion {
+		if completion.ProviderID == providerID {
+			return JoinRecord{Found: true, PublicKey: completion.Challenge.PublicKey, CompositePublicKey: completion.Challenge.CompositePublicKey, Status: completion.Status}, nil
+		}
+	}
+	return JoinRecord{}, nil
+}
+
 func (r *memoryRepository) ActivateProvider(_ context.Context, providerID string, _ ChainFinalization) (Completion, error) {
 	if r.revoked[providerID] {
 		return Completion{}, ErrProviderRevoked
@@ -222,6 +231,8 @@ func TestJoinCompletesOnlyWithValidSignature(t *testing.T) {
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:       uuid.NewString(),
 		PublicKey:       publicKey,
+		Account:         publicKey,
+		JoinVersion:     2,
 		ProtocolVersion: "1",
 		AgentVersion:    "0.1.0",
 	})
@@ -270,6 +281,8 @@ func TestCompleteJoinRejectsInvalidSignature(t *testing.T) {
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:       uuid.NewString(),
 		PublicKey:       publicKey,
+		Account:         publicKey,
+		JoinVersion:     2,
 		ProtocolVersion: "1",
 		AgentVersion:    "0.1.0",
 	})
@@ -305,6 +318,8 @@ func newSignedCompleteJoinRequest(t *testing.T, service *Service) (*controlplane
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:       uuid.NewString(),
 		PublicKey:       publicKey,
+		Account:         publicKey,
+		JoinVersion:     2,
 		ProtocolVersion: "1",
 		AgentVersion:    "0.1.0",
 	})
@@ -414,7 +429,7 @@ func TestBeginJoinValidatesAgentEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
-	request := &controlplanev1.BeginJoinRequest{RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0"}
+	request := &controlplanev1.BeginJoinRequest{RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0"}
 	for _, endpoint := range []string{"http://provider-agent:50052", "https://provider-agent:0", "https://provider-agent:65536"} {
 		request.AgentEndpoint = endpoint
 		if _, err := service.BeginJoin(context.Background(), request); status.Code(err) != codes.InvalidArgument {

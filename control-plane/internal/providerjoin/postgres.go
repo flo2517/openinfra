@@ -44,6 +44,26 @@ func (r *PostgresRepository) ProviderIdentity(ctx context.Context, providerID st
 	return identity, nil
 }
 
+// JoinRecord reads the stored provider row for BeginJoin's early check. It makes no chain read.
+func (r *PostgresRepository) JoinRecord(ctx context.Context, providerID string) (JoinRecord, error) {
+	var record JoinRecord
+	var rotations int64
+	var status int16
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(present_public_key, public_key), key_rotations, composite_key_pending,
+		composite_public_key, status FROM providers WHERE provider_id = $1`, providerID,
+	).Scan(&record.PublicKey, &rotations, &record.Pending, &record.CompositePublicKey, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return JoinRecord{}, nil
+	}
+	if err != nil {
+		return JoinRecord{}, err
+	}
+	record.Found = true
+	record.Rotations = uint64(rotations)
+	record.Status = sharedv1.NodeStatus(status)
+	return record, nil
+}
+
 // PruneExpiredChallenges deletes the unconsumed challenges that expired before now.
 func (r *PostgresRepository) PruneExpiredChallenges(ctx context.Context, now time.Time) error {
 	_, err := r.pool.Exec(ctx, `
@@ -105,13 +125,14 @@ func (r *PostgresRepository) CreateOrGetChallenge(ctx context.Context, candidate
 		INSERT INTO provider_join_challenges (
 			challenge_id, begin_request_id, request_hash, public_key,
 			protocol_version, agent_version, agent_endpoint, nonce, expires_at,
-			composite_public_key
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			composite_public_key, account, rotations, join_version
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (begin_request_id) DO NOTHING`,
 		candidate.ChallengeID, candidate.BeginRequestID, candidate.RequestHash[:],
 		candidate.PublicKey, candidate.ProtocolVersion, candidate.AgentVersion,
 		candidate.AgentEndpoint, candidate.Nonce, candidate.ExpiresAt,
-		nilIfEmpty(candidate.CompositePublicKey),
+		nilIfEmpty(candidate.CompositePublicKey), nilIfEmpty(candidate.Account),
+		int64(candidate.Rotations), int32(candidate.JoinVersion),
 	)
 	if err != nil {
 		return Challenge{}, err
@@ -134,7 +155,7 @@ func (r *PostgresRepository) GetChallenge(ctx context.Context, challengeID strin
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,
 		       protocol_version, agent_version, agent_endpoint, nonce, expires_at,
-		       composite_public_key
+		       composite_public_key, account, rotations, join_version
 		FROM provider_join_challenges
 		WHERE challenge_id = $1`, challengeID))
 }
@@ -452,7 +473,7 @@ func (r *PostgresRepository) challengeByBeginRequestID(ctx context.Context, requ
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,
 		       protocol_version, agent_version, agent_endpoint, nonce, expires_at,
-		       composite_public_key
+		       composite_public_key, account, rotations, join_version
 		FROM provider_join_challenges
 		WHERE begin_request_id = $1`, requestID))
 }
@@ -464,12 +485,20 @@ type rowScanner interface {
 func scanChallenge(row rowScanner) (Challenge, error) {
 	var challenge Challenge
 	var requestHash []byte
+	var rotations *int64
+	var joinVersion *int32
 	err := row.Scan(
 		&challenge.ChallengeID, &challenge.BeginRequestID, &requestHash,
 		&challenge.PublicKey, &challenge.ProtocolVersion, &challenge.AgentVersion,
 		&challenge.AgentEndpoint, &challenge.Nonce, &challenge.ExpiresAt,
-		&challenge.CompositePublicKey,
+		&challenge.CompositePublicKey, &challenge.Account, &rotations, &joinVersion,
 	)
+	if rotations != nil {
+		challenge.Rotations = uint64(*rotations)
+	}
+	if joinVersion != nil {
+		challenge.JoinVersion = uint32(*joinVersion)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Challenge{}, ErrChallengeNotFound
 	}

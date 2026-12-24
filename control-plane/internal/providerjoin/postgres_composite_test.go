@@ -37,12 +37,14 @@ func join(t *testing.T, ctx context.Context, service *providerjoin.Service, edKe
 	begin, err := service.BeginJoin(ctx, &controlplanev1.BeginJoinRequest{
 		RequestId:          uuid.NewString(),
 		PublicKey:          edKey.Public().(ed25519.PublicKey),
+		Account:            edKey.Public().(ed25519.PublicKey),
+		JoinVersion:        2,
 		ProtocolVersion:    "1",
 		AgentVersion:       "0.1.0",
 		CompositePublicKey: compositePub,
 	})
 	if err != nil {
-		t.Fatalf("begin: %v", err)
+		return nil, err
 	}
 	msg := append([]byte("openinfra-join-v1\x00"), begin.ChallengeNonce...)
 	request := &controlplanev1.CompleteJoinRequest{

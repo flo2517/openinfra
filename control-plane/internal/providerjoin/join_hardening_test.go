@@ -27,6 +27,8 @@ func joinBegin(t *testing.T, service *Service, publicKey []byte, endpoint string
 	_, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:       uuid.NewString(),
 		PublicKey:       publicKey,
+		Account:         publicKey,
+		JoinVersion:     2,
 		ProtocolVersion: "1",
 		AgentVersion:    "0.1.0",
 		AgentEndpoint:   endpoint,
@@ -164,7 +166,7 @@ func joinFrom(t *testing.T, service *Service, remote string, forwarded []string,
 		ctx = metadata.NewIncomingContext(ctx, metadata.MD{"x-forwarded-for": forwarded})
 	}
 	return service.BeginJoin(ctx, &controlplanev1.BeginJoinRequest{
-		RequestId: requestID, PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+		RequestId: requestID, PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 }
 

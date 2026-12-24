@@ -48,6 +48,8 @@ func compositeBegin(t *testing.T, service *Service, k agentKeys, compositePub []
 	return service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:          uuid.NewString(),
 		PublicKey:          k.identity(),
+		Account:            k.identity(),
+		JoinVersion:        2,
 		ProtocolVersion:    "1",
 		AgentVersion:       "0.1.0",
 		CompositePublicKey: compositePub,
@@ -225,9 +227,9 @@ func TestBeginJoinValidatesTheCompositePublicKey(t *testing.T) {
 // retry of BeginJoin cannot silently change whether a composite key is bound.
 func TestBeginRequestHashBindsTheCompositeKey(t *testing.T) {
 	k := newAgentKeys(t)
-	base := &controlplanev1.BeginJoinRequest{PublicKey: k.identity(), ProtocolVersion: "1", AgentVersion: "0.1.0"}
+	base := &controlplanev1.BeginJoinRequest{PublicKey: k.identity(), Account: k.identity(), JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0"}
 	legacy := beginRequestHash(base)
-	withKey := &controlplanev1.BeginJoinRequest{PublicKey: k.identity(), ProtocolVersion: "1", AgentVersion: "0.1.0", CompositePublicKey: k.composite.PublicKey()}
+	withKey := &controlplanev1.BeginJoinRequest{PublicKey: k.identity(), Account: k.identity(), JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0", CompositePublicKey: k.composite.PublicKey()}
 	if legacy == beginRequestHash(withKey) {
 		t.Fatal("composite key is not bound by the begin request hash")
 	}

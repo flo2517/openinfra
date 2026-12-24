@@ -155,7 +155,7 @@ func TestCompleteJoinIssuesCertificateWhenTLSPublicKeyProvided(t *testing.T) {
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetCertificateAuthority(newFixtureCA(t))
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
-		RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
@@ -185,7 +185,7 @@ func TestCompleteJoinFailsLoudlyWhenTLSPublicKeyProvidedButNoCA(t *testing.T) {
 	}
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
-		RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("begin join: %v", err)

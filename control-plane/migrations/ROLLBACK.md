@@ -500,3 +500,15 @@ ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_block;
 ```
 Rolling this back loses the read times and the unknown marks. A provider whose key in force is
 unknown would then be accepted again under the key it had. Roll back only while no provider is marked unknown.
+
+## 000044: join challenges record account, rotations and join version
+
+Roll back only with no join challenge open. Challenges are short-lived, so this is safe once they have expired.
+
+```sql
+BEGIN;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS join_version;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS rotations;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS account;
+COMMIT;
+```

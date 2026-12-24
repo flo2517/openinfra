@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -37,6 +38,8 @@ import (
 
 const (
 	joinDomain = "openinfra-join-v1\x00"
+	// joinVersion is the only join message version accepted (ADR-045 Amendment 9 §3).
+	joinVersion uint32 = 2
 	// JoinCompositeContext is the ADR-050 composite signature context of the
 	// CompleteJoin challenge; the Agent uses the same literal.
 	JoinCompositeContext = "openinfra/join/v1"
@@ -81,6 +84,13 @@ type Challenge struct {
 	// CompositePublicKey is the optional ADR-050 composite Ed25519 +
 	// ML-DSA-65 key announced at BeginJoin (nil for a legacy Agent).
 	CompositePublicKey []byte
+	// Account is the chain account the join is for (ADR-045 Amendment 9 §3). It is nil for a challenge begun before
+	// join version 2 existed; CompleteJoin refuses such a challenge.
+	Account []byte
+	// Rotations is the counter the Agent held for its key at BeginJoin (only the chain sets it; the Agent reads it).
+	Rotations uint64
+	// JoinVersion is the join message version the challenge was begun with. Only version 2 is accepted.
+	JoinVersion uint32
 }
 
 type Completion struct {
@@ -145,6 +155,19 @@ type Repository interface {
 	CompleteJoin(context.Context, Completion) (Completion, error)
 	ActivateProvider(context.Context, string, ChainFinalization) (Completion, error)
 	ProviderIdentity(context.Context, string) (ProviderIdentity, error)
+	// JoinRecord reads the stored provider row, with no chain read: the cheap early check of BeginJoin.
+	JoinRecord(context.Context, string) (JoinRecord, error)
+}
+
+// JoinRecord is what the stored provider row says before any chain read. Found is false for an account that never joined.
+// Rotations is the counter the Control Plane stored from a finalized read, so a request below it is from an old state.
+type JoinRecord struct {
+	Found              bool
+	PublicKey          []byte
+	Rotations          uint64
+	Pending            bool
+	CompositePublicKey []byte
+	Status             sharedv1.NodeStatus
 }
 
 type ProviderRegistrar interface {
@@ -357,6 +380,10 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 	if err := validateBeginJoin(request, s.allowInternalEndpoints); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// BeginJoin is not signed, so it makes no chain read (ADR-045 Amendment 9 §3): it refuses only what the stored state shows.
+	if err := s.checkStoredJoin(ctx, request); err != nil {
+		return nil, err
+	}
 
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
@@ -412,6 +439,9 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		ExpiresAt:       now.Add(s.challengeTTL),
 
 		CompositePublicKey: bytes.Clone(request.CompositePublicKey),
+		Account:            bytes.Clone(request.Account),
+		Rotations:          request.Rotations,
+		JoinVersion:        request.JoinVersion,
 	}
 	stored, err := s.repository.CreateOrGetChallenge(ctx, challenge)
 	if err != nil {
@@ -436,6 +466,30 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		// i.e. when CompleteJoin could verify a bound signature on it.
 		TlsChannelBindingSupported: s.hasChannelBinding(ctx),
 	}, nil
+}
+
+// checkStoredJoin refuses a BeginJoin that the stored provider row already shows to be wrong. It reads no chain: whatever
+// the chain would add can only decide at CompleteJoin, where the signature and the finalized read are checked.
+func (s *Service) checkStoredJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) error {
+	providerDigest := sha256.Sum256(request.Account)
+	record, err := s.repository.JoinRecord(ctx, hex.EncodeToString(providerDigest[:]))
+	if err != nil {
+		return repositoryError(err)
+	}
+	if !record.Found {
+		return nil
+	}
+	switch {
+	case record.Status == sharedv1.NodeStatus_NODE_STATUS_REVOKED:
+		return repositoryError(ErrProviderRevoked)
+	case record.Pending && len(request.CompositePublicKey) == 0:
+		return status.Error(codes.FailedPrecondition, "a pending account must join with its composite_public_key: a join without one is refused")
+	case !record.Pending && len(record.CompositePublicKey) > 0 && len(request.CompositePublicKey) > 0 && !bytes.Equal(record.CompositePublicKey, request.CompositePublicKey):
+		return status.Error(codes.FailedPrecondition, "the composite key is already registered: a join does not replace it")
+	case request.Rotations < record.Rotations:
+		return status.Error(codes.FailedPrecondition, "the Agent's key counter is older than the one the Control Plane stored: the Agent must read its counter from the chain again")
+	}
+	return nil
 }
 
 // sourceKey is the caller address a per-source limit counts, read through the trusted-proxy
@@ -978,6 +1032,12 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest, allowInternal b
 	if len(request.PublicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("public_key must be %d bytes", ed25519.PublicKeySize)
 	}
+	if len(request.Account) != ed25519.PublicKeySize {
+		return fmt.Errorf("account must be %d bytes", ed25519.PublicKeySize)
+	}
+	if request.JoinVersion != joinVersion {
+		return fmt.Errorf("update the Agent to join version %d", joinVersion)
+	}
 	if err := validateCompositePublicKey(request.PublicKey, request.CompositePublicKey); err != nil {
 		return err
 	}
@@ -1075,6 +1135,11 @@ func validateCapabilities(capabilities *sharedv1.ResourceCapability) error {
 
 func beginRequestHash(request *controlplanev1.BeginJoinRequest) [32]byte {
 	hash := sha256.New()
+	hash.Write(request.Account)
+	var fixed [12]byte
+	binary.BigEndian.PutUint64(fixed[:8], request.Rotations)
+	binary.BigEndian.PutUint32(fixed[8:], request.JoinVersion)
+	hash.Write(fixed[:])
 	hash.Write(request.PublicKey)
 	hash.Write([]byte{0})
 	hash.Write([]byte(request.ProtocolVersion))
