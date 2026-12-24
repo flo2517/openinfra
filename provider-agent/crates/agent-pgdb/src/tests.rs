@@ -833,6 +833,103 @@ async fn real_path_create_attach_remove() {
     );
 }
 
+/// DP52, the real check: the tenant logs in over TLS with its own password, writes, and the write
+/// survives a stop and a start. Run by suite 93 with `--ignored real_path`.
+#[tokio::test]
+#[ignore]
+async fn real_path_login_write_restart() {
+    use agent_core::gate::StartMounts;
+    use agent_executor::BollardEngine;
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    let mut s = spec();
+    s.image = image.clone();
+    let password = "pw-login-path";
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let inst = provision_with_material(
+        &engine,
+        &store("login"),
+        &s,
+        password,
+        &placement,
+        &real_tenant_files(password),
+    )
+    .await
+    .unwrap();
+    let inspect = |format: &str| -> String {
+        let out = std::process::Command::new("docker")
+            .args(["inspect", "--format", format, &inst.container_id])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "docker inspect failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let network = inspect("{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}")
+        .split_whitespace()
+        .next()
+        .expect("a network")
+        .to_string();
+    let ip = inspect(&format!(
+        "{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"
+    ));
+    // The tenant's own login, from a client on the same tenant network, over TLS with scram.
+    let login = |sql: &str| -> Result<String, String> {
+        let out = std::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--network",
+                &network,
+                "-e",
+                &format!("PGPASSWORD={password}"),
+                &image,
+                "psql",
+                &format!("host={ip} port=5432 dbname=app user=tenant sslmode=require"),
+                "-tAc",
+                sql,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    };
+    let mut ready = false;
+    for _ in 0..60 {
+        if login("select 1").as_deref() == Ok("1") {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert!(ready, "the tenant cannot log in over TLS");
+    login("create table w(v int); insert into w values (42)").expect("write");
+
+    engine.stop(&inst.container_id).await.unwrap();
+    engine
+        .start(
+            &inst.container_id,
+            StartMounts::Volumes(&[inst.volume_name.as_str()]),
+        )
+        .await
+        .unwrap();
+    let mut back = Err(String::new());
+    for _ in 0..60 {
+        back = login("select v from w");
+        if back.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert_eq!(back.expect("the row after restart"), "42");
+    engine.remove(&inst.container_id).await.unwrap();
+}
+
 #[test]
 fn a_placement_comes_only_from_the_executor_policy_for_the_verified_tenant() {
     let tenant = TenantAccount::from_committed_lease([7u8; 32]);
@@ -2481,6 +2578,7 @@ mod start_pass_tests {
             std::fs::write(secrets.join(name), b"x").unwrap();
         }
         let record = WorkloadRecord {
+            chain: None,
             tenant: None,
             tenant_network: false,
             volume_uuid: None,
