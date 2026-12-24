@@ -193,9 +193,9 @@ fails. It is not moved to the shared network, where the tenant's application wou
 - **Rules inside each workload's namespace.** Leaves a window at start and needs a privileged helper
   per workload.
 
-## Amendment 1: VM addresses and isolation (Proposed)
+## Amendment 1: VM addresses and isolation (Accepted)
 
-Status: Proposed. Accepted by the coordinator once security has read it.
+Status: Accepted, decided by the coordinator under the owner's delegation for technical ADRs, after the security read.
 
 Virtual machines (ADR-033) get network access too, so they follow the same isolation as containers,
 with their own addressing.
@@ -250,6 +250,7 @@ with their own addressing.
     by another name is refused (VH13). A create that finds an old record of its own name stops every
     process of that uid first, and so does a failed create, before its tap and slot are released (VH12). A stop or a remove without a recorded handle removes a VM only when the name recorded for its key is this workload's (VH19). A restarted Agent removes a VM of a record without a handle by the name rule too, so an orphan VMM does not
    run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap. A recovery that cannot remove one orphan VM logs it, leaves it Stopping and goes on with the other records (VH22).
+   run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap. The same name rule applies to a recorded handle (VH21): a key whose name file holds another name is left alone, and a name file that cannot be read is an error, not an empty answer.
 11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
     `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
     without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
