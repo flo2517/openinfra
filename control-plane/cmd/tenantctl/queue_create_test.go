@@ -24,11 +24,11 @@ func TestQueueCreateRefusesBadInputBeforeWallet(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--replicas-file") {
 		t.Fatalf("bad replica line: got %v", err)
 	}
-	if _, err := queueIDBytes("abcd"); err == nil {
-		t.Fatal("a short queue id must be refused")
+	if _, err := nonceBytes("abcd"); err == nil {
+		t.Fatal("a short nonce must be refused")
 	}
-	id, err := queueIDBytes("")
-	if err != nil || len(id) != 32 {
-		t.Fatalf("random queue id: %v len=%d", err, len(id))
+	nonce, err := nonceBytes("")
+	if err != nil || nonce == [32]byte{} {
+		t.Fatalf("random nonce: %v", err)
 	}
 }

@@ -26,9 +26,10 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99.
-          Suites 60, 70, 86 and 99 need the on-chain scheduling flag, which this
-          workflow sets for the whole run.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99.
+          Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
+          this workflow sets for the whole run. Suite 90 also puts the Compose
+          Agent in pull mode.
         required: true
         default: "60 70"
         type: string
@@ -90,7 +91,7 @@ jobs:
           DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="10 20 40 50 60 70 71 75 76 80 83 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -153,9 +154,10 @@ jobs:
         id: plan
         env:
           REQUESTED: ${{ inputs.suites }}
+          chain_mode: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="10 20 40 50 60 70 71 75 76 80 83 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -169,13 +171,19 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+          done
+          # Suite 90 places its K9 workload on the Compose Agent, and the chain can
+          # only choose an Agent with an offer: pull mode publishes one.
+          for n in "${names[@]}"; do
+            case "$n" in 90-*) chain_mode=pull ;; esac
           done
           {
             echo "names=${names[*]}"
             echo "onchain=$onchain"
+            echo "chain_mode=$chain_mode"
           } >> "$GITHUB_OUTPUT"
-          echo "Running in order: ${names[*]} (on-chain scheduling: $onchain)"
+          echo "Running in order: ${names[*]} (on-chain scheduling: $onchain, Compose Agent: $chain_mode)"
 
       # Suite 99, and suite 90 which runs it for K8, use kernel WireGuard: fail
       # before the build if the runner's kernel lost the module.
@@ -196,7 +204,7 @@ jobs:
 
       # A run on main needs the node image cache saved for its own commit. The
       # node-image-cache run of the same push saves it, so wait for that run
-      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # (up to 5 minutes; after that the run falls back to the latest main entry). Otherwise the run restores an older entry and
       # rebuilds the workspace layers in every job.
       - name: On main, wait for the node image cache run to finish
         if: github.ref == 'refs/heads/main'
@@ -204,13 +212,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          for i in $(seq 1 45); do
+          for i in $(seq 1 5); do
             busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
             if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
             echo "node-image-cache still running ($busy run(s)); waiting a minute"
             sleep 60
           done
-          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
+          echo "::warning::node-image-cache is still running after 5 minutes; falling back to the latest main cache, so the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
         id: restore-node
@@ -291,7 +299,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          agent-chain-mode: ${{ inputs.agent_chain_mode }}
+          agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -315,6 +323,8 @@ jobs:
         env:
           NAMES: ${{ steps.plan.outputs.names }}
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
+          # Suite 90 fails if the Compose Agent does not really run in this mode.
+          AGENT_CHAIN_MODE: ${{ steps.plan.outputs.chain_mode }}
           # Suite 84 waits for block 540 (about 27 min of chain time) before its
           # rows, so it needs more than the default 1800 s per suite.
           E2E_SUITE_TIMEOUT_SECONDS: "3600"
@@ -337,7 +347,7 @@ jobs:
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -480,9 +490,10 @@ jobs:
         id: plan
         env:
           SUITES: ${{ matrix.suites }}
+          chain_mode: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          allowed="10 20 40 50 60 70 71 75 76 80 83 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -495,13 +506,19 @@ jobs:
           done
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+          done
+          # Suite 90 places its K9 workload on the Compose Agent, and the chain can
+          # only choose an Agent with an offer: pull mode publishes one.
+          for n in "${names[@]}"; do
+            case "$n" in 90-*) chain_mode=pull ;; esac
           done
           {
             echo "names=${names[*]}"
             echo "onchain=$onchain"
+            echo "chain_mode=$chain_mode"
           } >> "$GITHUB_OUTPUT"
-          echo "Group in order: ${names[*]} (on-chain scheduling: $onchain)"
+          echo "Group in order: ${names[*]} (on-chain scheduling: $onchain, Compose Agent: $chain_mode)"
 
       - name: Load WireGuard for suites 90 and 99
         if: contains(steps.plan.outputs.names, '99-') || contains(steps.plan.outputs.names, '90-')
@@ -523,7 +540,7 @@ jobs:
       # cannot add entries and push the repository past its cache limit.
       # A run on main needs the node image cache saved for its own commit. The
       # node-image-cache run of the same push saves it, so wait for that run
-      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # (up to 5 minutes; after that the run falls back to the latest main entry). Otherwise the run restores an older entry and
       # rebuilds the workspace layers in every job.
       - name: On main, wait for the node image cache run to finish
         if: github.ref == 'refs/heads/main'
@@ -531,13 +548,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          for i in $(seq 1 45); do
+          for i in $(seq 1 5); do
             busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
             if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
             echo "node-image-cache still running ($busy run(s)); waiting a minute"
             sleep 60
           done
-          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
+          echo "::warning::node-image-cache is still running after 5 minutes; falling back to the latest main cache, so the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -579,7 +596,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          agent-chain-mode: ${{ matrix.mode }}
+          agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -596,6 +613,8 @@ jobs:
         env:
           NAMES: ${{ steps.plan.outputs.names }}
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
+          # Suite 90 fails if the Compose Agent does not really run in this mode.
+          AGENT_CHAIN_MODE: ${{ steps.plan.outputs.chain_mode }}
         run: |
           set -uo pipefail
           failed=0
@@ -607,7 +626,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?

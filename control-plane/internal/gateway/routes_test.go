@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ type fakeView struct {
 	err   error
 }
 
-func (f *fakeView) FinalizedView(context.Context, [32]byte) (FinalizedView, bool, error) {
+func (f *fakeView) FinalizedView(context.Context, [32]byte, [32]byte) (FinalizedView, bool, error) {
 	return f.view, f.found, f.err
 }
 
@@ -50,7 +52,7 @@ func builderFor(t *testing.T, src RouteSource, pr EndpointProber) (*Gateway, *Ro
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := NewRouteBuilder(g, src, pr, [32]byte{7}, DefaultRouteTTL, testClock.Now)
+	b, err := NewRouteBuilder(g, src, pr, Group{Consumer: [32]byte{6}, Commitment: [32]byte{7}}, DefaultRouteTTL, testClock.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +64,10 @@ func viewWith(number uint64, targets map[uint64]Target) FinalizedView {
 }
 
 func target(ep string, acct byte) Target {
-	return Target{Endpoint: ep, Account: [32]byte{acct}, Genesis: [32]byte{1}, Key: []byte("key")}
+	// The record's port is the port of its endpoint; the join compares it with the declared one.
+	_, p, _ := net.SplitHostPort(ep)
+	port, _ := strconv.Atoi(p)
+	return Target{Endpoint: ep, Port: uint16(port), Account: [32]byte{acct}, Genesis: [32]byte{1}, Key: []byte("key")}
 }
 
 func TestProvenLeaseIsRouted(t *testing.T) {

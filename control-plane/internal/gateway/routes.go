@@ -18,6 +18,7 @@ import (
 // proof is checked against (GP4: the key comes from chain state, not the Agent).
 type Target struct {
 	Endpoint string
+	Port     uint16 // the port of the signed record (the join compares it with the declared port)
 	Account  [32]byte
 	Genesis  [32]byte
 	Key      []byte
@@ -34,7 +35,14 @@ type FinalizedView struct {
 // RouteSource reads a group's view at the finalized head. The chain reader
 // that satisfies it is not wired yet (ADR-069 scope, see the PR).
 type RouteSource interface {
-	FinalizedView(ctx context.Context, commitment [32]byte) (FinalizedView, bool, error)
+	FinalizedView(ctx context.Context, consumer, commitment [32]byte) (FinalizedView, bool, error)
+}
+
+// Group names one replica group on chain: the consumer that placed it and the
+// commitment. A commitment alone does not name a group (the consumer is part of the key).
+type Group struct {
+	Consumer   [32]byte
+	Commitment [32]byte
 }
 
 // EndpointProber proves that an endpoint is owned by its lease (ADR-069 Amendment 1).
@@ -55,12 +63,13 @@ var ErrNoFinalizedView = errors.New("no finalized view of this group")
 // lease that fails its proof. A failed read clears the whole group, so the
 // gateway never keeps routing on a view it cannot confirm (fail closed).
 type RouteBuilder struct {
+	head      *SharedHead
 	gw        *Gateway
 	src       RouteSource
 	prober    EndpointProber
 	now       func() time.Time
 	ttl       time.Duration
-	group     [32]byte
+	group     Group
 	routed    map[uint64]bool
 	endpoints map[uint64]string
 }
@@ -68,7 +77,7 @@ type RouteBuilder struct {
 // NewRouteBuilder returns a builder for one group. The observation ttl is the
 // longest a route may live without a refresh, so it should be at least the
 // refresh interval plus slack.
-func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group [32]byte, ttl time.Duration, now func() time.Time) (*RouteBuilder, error) {
+func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group Group, ttl time.Duration, now func() time.Time) (*RouteBuilder, error) {
 	if gw == nil || src == nil || prober == nil || now == nil {
 		return nil, errors.New("route builder needs a gateway, a source, a prober and a clock")
 	}
@@ -80,7 +89,16 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 
 // Refresh rebuilds the group's routes from one finalized view.
 func (b *RouteBuilder) Refresh(ctx context.Context) error {
-	view, found, err := b.src.FinalizedView(ctx, b.group)
+	// GC10b: the chain reads of a refresh run at a pinned finalized head, from the same
+	// source as the intake (GC12). A refused head leaves the routes as they are.
+	if b.head != nil {
+		pinned, err := b.head.Pin(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrNoFinalizedView, err)
+		}
+		ctx = pinned
+	}
+	view, found, err := b.src.FinalizedView(ctx, b.group.Consumer, b.group.Commitment)
 	if err != nil {
 		// A failed read keeps the last proven routes. Their observations expire
 		// at ttl, which is the revocation bound, so a revoked tenant cannot
@@ -255,3 +273,6 @@ func (b *RouteBuilder) challenge(lease uint64, t Target, view FinalizedView) (Ch
 		Address:            t.Endpoint,
 	}, nil
 }
+
+// WithHead makes every refresh read at the shared finalized head (GC10b, GC12).
+func (b *RouteBuilder) WithHead(h *SharedHead) { b.head = h }

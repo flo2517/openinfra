@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,15 +53,16 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 	var providerID *string
 	var leaseID *int64
 	var consumerID *string
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID)
+	var createdAt time.Time
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at FROM workloads WHERE workload_id = $1`, workloadID).
+		Scan(&providerID, &leaseID, &consumerID, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
 	if err != nil {
 		return WorkloadRef{}, err
 	}
-	ref := WorkloadRef{ConsumerID: consumerID}
+	ref := WorkloadRef{ConsumerID: consumerID, CreatedAt: createdAt}
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -144,7 +148,25 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added)
+	// The baseline the counters being charged start from: for each accepted
+	// statement, the earlier of its period end and its receipt time, latest
+	// across statements, read under the same cursor lock (MU7, MU7b). The
+	// provider's date can only move the baseline earlier, never into the epoch.
+	var previousAcceptedAt *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT MAX(LEAST(period_end, received_at)) FROM metering_evidence
+		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
+		request.ProviderID, request.LeaseID, request.WorkloadID,
+	).Scan(&previousAcceptedAt); err != nil {
+		return Result{}, err
+	}
+	// MU4: a statement that moved no total is not stored, unless it is the
+	// first one or a final one. Returning early rolls back, so the sequence
+	// cursor does not move and the statement is not a rejection.
+	if previousAcceptedAt != nil && added.IsZero() && !request.FinalStatement {
+		return Result{Outcome: OutcomeUnchanged}, nil
+	}
+	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: previousAcceptedAt, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
@@ -180,22 +202,26 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		return Result{}, err
 	}
 
-	var consumerID any
-	if request.ConsumerID != nil {
-		consumerID = *request.ConsumerID
-	}
-	invoiceLineID := uuid.NewString()
-	_, err = tx.Exec(ctx, `
-		INSERT INTO invoice_lines (
-			invoice_line_id, evidence_id, provider_id, consumer_id, workload_id, lease_id, price_version,
-			cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
-		int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
-		int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
-	)
-	if err != nil {
-		return Result{}, err
+	// MU4: a zero charge writes no invoice line. The evidence row is kept.
+	var invoiceLineID string
+	if charge.TotalAmount > 0 {
+		var consumerID any
+		if request.ConsumerID != nil {
+			consumerID = *request.ConsumerID
+		}
+		invoiceLineID = uuid.NewString()
+		_, err = tx.Exec(ctx, `
+			INSERT INTO invoice_lines (
+				invoice_line_id, evidence_id, provider_id, consumer_id, workload_id, lease_id, price_version,
+				cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
+			int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
+			int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
+		)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -237,6 +263,10 @@ func (r *PostgresRepository) classifyStaleSequence(ctx context.Context, tx pgx.T
 		WHERE evidence_id = $1 AND supersedes_invoice_line_id IS NULL`,
 		existingID,
 	).Scan(&invoiceLineID, &totalAmount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// MU4: a zero-charge statement has evidence but no invoice line.
+		return Result{Outcome: OutcomeDuplicate, EvidenceID: existingID}, nil
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -273,6 +303,10 @@ func (r *PostgresRepository) InvoiceLineExists(ctx context.Context, invoiceLineI
 	return exists, err
 }
 
+// InsertDispute stores a dispute. When the same party already has an open
+// dispute on the line, the database writes nothing (migration 000034) and that
+// open dispute is returned with Reused set. A tenant at the open-dispute limit
+// for this party gets ErrDisputeLimitReached.
 func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error) {
 	dispute.DisputeID = uuid.NewString()
 	err := r.pool.QueryRow(ctx, `
@@ -281,9 +315,99 @@ func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute)
 		RETURNING raised_at`,
 		dispute.DisputeID, dispute.InvoiceLineID, string(dispute.RaisedBy), dispute.Reason, string(dispute.Status),
 	).Scan(&dispute.RaisedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The trigger skipped the insert: this party's open dispute is already there.
+		return r.openDispute(ctx, dispute.InvoiceLineID, dispute.RaisedBy)
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "P0001" && strings.Contains(pgErr.Message, "open dispute limit reached") {
+			return Dispute{}, ErrDisputeLimitReached
+		}
+		return Dispute{}, err
+	}
+	return dispute, nil
+}
+
+// openDispute returns the open dispute that `party` has on a line, marked Reused.
+func (r *PostgresRepository) openDispute(ctx context.Context, invoiceLineID string, party DisputeParty) (Dispute, error) {
+	var dispute Dispute
+	var raisedBy, status string
+	err := r.pool.QueryRow(ctx, `
+		SELECT dispute_id, invoice_line_id, raised_by, reason, status, raised_at
+		FROM metering_disputes
+		WHERE invoice_line_id = $1 AND status = 'open' AND raised_by = $2`,
+		invoiceLineID, string(party),
+	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
 	if err != nil {
 		return Dispute{}, err
 	}
+	dispute.RaisedBy = DisputeParty(raisedBy)
+	dispute.Status = DisputeStatus(status)
+	dispute.Reused = true
+	return dispute, nil
+}
+
+// ResolutionRecorder writes the audit row of a resolution. It runs in the same
+// transaction as the decision: if it fails, the decision is not made.
+type ResolutionRecorder func(ctx context.Context, tx pgx.Tx) error
+
+// ResolveDispute records the outcome of an open dispute, with the resolver and
+// the time, in one transaction together with the recorder's row. It frees the
+// dispute's slot under the limits; it does not move money. The tenant of the
+// line cannot decide its dispute (ErrDisputeResolverIsConsumer). A dispute that
+// is not open gets ErrDisputeNotOpen, an unknown id gets ErrDisputeNotFound.
+func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Dispute{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op after Commit
+
+	var consumerID string
+	err = tx.QueryRow(ctx, `
+		SELECT i.consumer_id::text
+		FROM metering_disputes d
+		JOIN invoice_lines i ON i.invoice_line_id = d.invoice_line_id
+		WHERE d.dispute_id = $1`,
+		disputeID,
+	).Scan(&consumerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Dispute{}, ErrDisputeNotFound
+	}
+	if err != nil {
+		return Dispute{}, err
+	}
+	if consumerID == actorID {
+		return Dispute{}, ErrDisputeResolverIsConsumer
+	}
+
+	var dispute Dispute
+	var raisedBy, status string
+	err = tx.QueryRow(ctx, `
+		UPDATE metering_disputes
+		SET status = $2, resolved_at = now(), resolved_by = $3::uuid
+		WHERE dispute_id = $1 AND status = 'open'
+		RETURNING dispute_id, invoice_line_id, raised_by, reason, status, raised_at`,
+		disputeID, string(outcome), actorID,
+	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The dispute exists (checked above), so no open row means it was resolved.
+		return Dispute{}, ErrDisputeNotOpen
+	}
+	if err != nil {
+		return Dispute{}, err
+	}
+	if record != nil {
+		if err := record(ctx, tx); err != nil {
+			return Dispute{}, fmt.Errorf("metering: recording the resolution: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Dispute{}, err
+	}
+	dispute.RaisedBy = DisputeParty(raisedBy)
+	dispute.Status = DisputeStatus(status)
 	return dispute, nil
 }
 
@@ -365,4 +489,89 @@ func nilIfEmpty(b []byte) []byte {
 		return nil
 	}
 	return b
+}
+
+// ListRunningWorkloads returns up to limit RUNNING workloads that hold a
+// provider and whose workload_id sorts after afterWorkloadID. The text form of
+// the id keeps the collector's cursor in step with this order.
+func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, provider_id
+		FROM workloads
+		WHERE state = 'RUNNING' AND provider_id IS NOT NULL AND workload_id::text > $1
+		ORDER BY workload_id::text
+		LIMIT $2`, afterWorkloadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+// LookupWorkloads returns the RUNNING or final-statement-eligible workloads
+// among ids, with their providers (MU10). A retry the page no longer holds is
+// looked up here, so it is not dropped just because the page moved on.
+func (r *PostgresRepository) LookupWorkloads(ctx context.Context, ids []string) ([]RunningWorkload, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.workload_id::text = ANY($1)
+		  AND (
+		        w.state = 'RUNNING'
+		     OR (w.state IN ('STOPPED', 'FAILED')
+		         AND w.updated_at > now() - make_interval(secs => $2)
+		         AND NOT EXISTS (
+		               SELECT 1 FROM metering_evidence e
+		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
+		ORDER BY w.workload_id::text`, ids, FinalStatementGraceSeconds)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+// ListFinalStatementWorkloads returns up to limit workloads that left RUNNING
+// within graceSeconds and have no accepted final statement yet, whose
+// workload_id sorts after afterWorkloadID. It pages by a cursor like
+// ListRunningWorkloads (MU8): a provider that never answers cannot keep the
+// same first rows in every sweep and starve the rest of the window.
+func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.state IN ('STOPPED', 'FAILED')
+		  AND w.updated_at > now() - make_interval(secs => $3)
+		  AND w.workload_id::text > $1
+		  AND NOT EXISTS (
+		        SELECT 1 FROM metering_evidence e
+		        WHERE e.workload_id = w.workload_id AND e.final_statement)
+		ORDER BY w.workload_id::text
+		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+func scanRunningWorkloads(rows pgx.Rows) ([]RunningWorkload, error) {
+	defer rows.Close()
+	var workloads []RunningWorkload
+	for rows.Next() {
+		var workload RunningWorkload
+		if err := rows.Scan(&workload.WorkloadID, &workload.ProviderID); err != nil {
+			return nil, err
+		}
+		workloads = append(workloads, workload)
+	}
+	return workloads, rows.Err()
 }

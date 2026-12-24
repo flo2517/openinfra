@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Suite 95: decentralized object storage (ADR-068 slices 1 to 3, issue #58).
+# Suite 95: decentralized object storage (ADR-068 slices 1 to 3, its Amendment 3
+# and ADR-074, issue #58).
 #
 # Three disposable Provider Agents join the real chain with their storage node
 # on. A tenant drives `tenantctl object` against them: the client learns each
@@ -9,12 +10,19 @@
 # Asserted: three copies and identical bytes back; an audit that names a lost
 # copy and a repair that restores it; a damaged copy that repair detects and
 # replaces; put, get, list, delete, multipart upload and byte range through
-# `tenantctl s3 serve`; a read and a
+# `tenantctl s3 serve`; a bucket published on chain, then recovered into an
+# empty index and read back with the Control Plane stopped; a read and a
 # 2-of-3 write with one node's Agent stopped; a storage
 # key the operators did not list is refused; a key that is not listed reads an
 # object under the tenant's read grant (ADR-068 Amendment 1), and is refused
 # with an expired grant, with another key's, for an object outside it and once
-# the lease has ended; `rm` leaves no blob on any node.
+# the lease has ended; that Agent stores an object on the three nodes under a
+# write grant (ADR-068 Amendment 2), is refused outside the grant, and the
+# tenant lists it and removes it by name; `repair --all` restores a node's lost
+# copies and publishes the bucket again, and left running it waits for a node
+# that comes back; the nodes are found through a mailbox they publish to, and
+# one that is started on another port is followed there with nothing copied;
+# `rm` leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -48,6 +56,17 @@ grant_key_id="$("$tenantctl" object grant-key --key "$work/storage.key")"
 # Who reads under a grant: the Agent of a lease, and a key that is not it.
 (umask 077 && head -c 32 /dev/urandom >"$work/stranger.key")
 
+# A mailbox of the suite's own, where the nodes publish their addresses. They
+# are on loopback, which only the development switches accept.
+mailbox=http://127.0.0.1:50195
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen 127.0.0.1:50195 --storage-records \
+  --endpoint-warmup 0 >"$work/mailbox.log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+export AGENT_ENDPOINT_MAILBOXES="$mailbox" AGENT_ALLOW_HTTP_MAILBOXES=true
+follow=(--mailboxes "$mailbox" --allow-http-mailboxes --allow-private-addresses)
+
 nodes=()
 accounts=()
 for i in 1 2 3; do
@@ -55,16 +74,18 @@ for i in 1 2 3; do
 storage:
   enabled: true
   listen_address: 127.0.0.1:$((50180 + i))
+  advertised_address: 127.0.0.1:$((50180 + i))
+  allow_private_address: true
+  write_grants: true
   quota_bytes: 1000000000
   tenants:
     - public_key: "$tenant_key"
       quota_bytes: 500000000
       grant_key_id: "$grant_key_id"
 YAML
-  # Node 2 serves the read grant: it must read the chain.
-  chain_mode=""
-  if ((i == 2)); then chain_mode=verify; fi
-  provider_id="$(E2E_AGENT_CHAIN_MODE="$chain_mode" start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
+  # The nodes read the chain: to publish their address, and to check a grant's
+  # lease.
+  provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
     || fail "storage node $i did not join: $provider_id"
   account="$(cd "$work/node-$i" && "$E2E_BIN_DIR/agent-cli" account)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for node $i"
@@ -126,14 +147,16 @@ log "a lost copy and a damaged one were detected and restored"
 
 # A read grant: the reader is no tenant of the nodes. It is node 3's Agent, on
 # whose identity key a lease of one hour is made.
-e2e_reader() {
-  # e2e_reader <test> <what it is for> -- with its E2E_* variables already set.
+e2e_client() {
+  # e2e_client <test> <what it is for> -- with its E2E_* variables already set.
   E2E_CHAIN="$chain" go test -C "$repo_root/control-plane" -tags e2e -count=1 -run "^$1\$" \
     ./pkg/tenantobjects/ >"$work/grant.log" 2>&1 || fail "$2: $(cat "$work/grant.log")"
 }
-lease=$((9000000000 + RANDOM))
+# Below the lease pallet's RESERVED_ID_BASE (2^32): `create_lease` refuses the
+# ids above it, which belong to on-chain scheduling.
+lease=$((4000000000 + RANDOM))
 E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
-  E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_reader TestE2ECreateLease "no lease for node 3"
+  E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_client TestE2ECreateLease "no lease for node 3"
 consumer="$(cat "$work/consumer")"
 (umask 077 && cp "$work/node-3/identity.key" "$work/reader.key")
 
@@ -145,7 +168,7 @@ grant() {
 read_under() {
   # read_under <reader> <grant> <grant naming the blob> <ok|refused>
   E2E_NODE="${nodes[1]}" E2E_READER_KEY="$work/$1.key" E2E_GRANT="$work/$2" E2E_BLOB_OF="$work/$3" \
-    E2E_EXPECT="$4" e2e_reader TestE2EGrantedRead "$1 reading with $2 a blob of $3, expected $4"
+    E2E_EXPECT="$4" e2e_client TestE2EGrantedRead "$1 reading with $2 a blob of $3, expected $4"
 }
 wait_until 60 2 "the lease to be finalized" grant big.grant big 10m || fail "grant big"
 grant small.grant small 10m || fail "grant small"
@@ -158,6 +181,34 @@ read_under reader short.grant big.grant refused
 read_under stranger big.grant big.grant refused
 read_under reader big.grant small.grant refused
 log "a granted read works; an expired grant, another key and another object are refused"
+
+# A write grant (ADR-068 Amendment 2): the same Agent stores an object on the
+# three nodes. No command of the tenant signs such a grant yet, so the test does.
+sleep 5 # a node gives one source four new places for non-tenants in 4 seconds
+segment="$(head -c 16 /dev/urandom | od -An -v -tx1 | tr -d ' \n')"
+written="observation/$lease/stdout/$segment/00000000000000000001.sealed"
+head -c 4096 /dev/urandom >"$work/written"
+E2E_NODES="$node_list" E2E_STORAGE_KEY="$work/storage.key" E2E_GRANT_SEED="$work/storage.key.mldsa" \
+  E2E_WRITER_KEY="$work/reader.key" E2E_STRANGER_KEY="$work/stranger.key" E2E_LEASE="$lease" \
+  E2E_NAME="$written" E2E_FILE="$work/written" E2E_BLOB_OUT="$work/written.id" \
+  e2e_client TestE2EGrantedWrite "a granted write"
+blob="$(cat "$work/written.id")"
+copies() {
+  find "$work/node-1" "$work/node-2" "$work/node-3" -path '*/blobs/*' -type f -name "$blob" | wc -l
+}
+[[ "$(copies)" == 3 ]] || fail "the written object is not on the three nodes"
+# named <names|rm-name> [flags...] -- what was written under the grant, asked of
+# each node with the storage key alone.
+named() {
+  "$tenantctl" object "$1" --key "$work/storage.key" --chain "$chain" --nodes "$node_list" "${@:2}"
+}
+output="$(named names --prefix "observation/$lease/")" || fail "names"
+[[ "$(grep -c $'\theld\t"'"$written"'"$' <<<"$output")" == 3 ]] || fail "names: $output"
+named rm-name --name "$written" || fail "rm-name"
+[[ "$(copies)" == 0 ]] || fail "rm-name left the object on a node"
+output="$(named names --prefix "observation/$lease/")" || fail "names after rm-name"
+[[ "$(grep -c $'\tdeleted\t"'"$written"'"$' <<<"$output")" == 3 ]] || fail "names after rm-name: $output"
+log "a granted write is on three nodes, refused outside its grant, and removed by name"
 
 # The lease ends before its term: the node refuses the grant it served.
 E2E_CHAIN="$chain" E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" \
@@ -226,6 +277,139 @@ start_upload
 [[ "$(s3_status -X DELETE "$s3/e2e-bucket/mp?uploadId=$upload")" == 204 ]] || fail "S3 abort multipart upload"
 [[ "$(s3_status "$s3/e2e-bucket/mp")" == 404 ]] || fail "an aborted upload left an object"
 log "the S3 gateway stores, returns, lists and deletes, in one piece and in parts"
+
+# A published bucket (ADR-074): the list of objects goes to the nodes, sealed,
+# and its pointer to the chain. A wallet pays the fee and the deposit.
+(umask 077 && head -c 32 /dev/urandom >"$work/wallet.key")
+wallet_account="$("$tenantctl" account --wallet "$work/wallet.key" 2>/dev/null)"
+[[ "$wallet_account" =~ ^[0-9a-f]{64}$ ]] || fail "no wallet account"
+SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  "$wallet_account:storage-tenant" >"$work/fund.log" 2>&1 || fail "funding the tenant: $(cat "$work/fund.log")"
+
+bucket() {
+  # bucket <command> <index> [flags...]
+  local command="$1" index="$2"
+  shift 2
+  "$tenantctl" object "$command" --index "$index" --root "$work/root.seed" --key "$work/storage.key" \
+    --chain "$chain" --wallet "$work/wallet.key" "$@"
+}
+
+register_cleanup "\"\${compose[@]}\" start control-plane >/dev/null 2>&1 || true"
+"${compose[@]}" stop control-plane >/dev/null || fail "stopping the control plane"
+output="$(bucket publish "$work/index.json" --bucket e2e-published --nodes "$node_list")" || fail "publish"
+grep -q "sequence 1, 3 objects" <<<"$output" || fail "publish: $output"
+output="$(bucket pull "$work/recovered.json" --bucket e2e-published --nodes "$node_list")" || fail "pull"
+grep -q "sequence 1, 3 objects" <<<"$output" || fail "pull: $output"
+"$tenantctl" object get --index "$work/recovered.json" --key "$work/storage.key" --chain "$chain" \
+  --root "$work/root.seed" --name big --out "$work/recovered.out" || fail "get through the recovered index"
+cmp "$work/big" "$work/recovered.out" || fail "the recovered object is different"
+output="$("$tenantctl" object buckets --root "$work/root.seed" --key "$work/storage.key" --chain "$chain" \
+  --wallet "$work/wallet.key" --nodes "$node_list")" || fail "buckets"
+grep -q '"e2e-published"' <<<"$output" || fail "buckets: $output"
+# A second publication from the recovered index moves the sequence on, and the
+# first index is then behind.
+output="$(bucket publish "$work/recovered.json" --bucket e2e-published --nodes "$node_list")" || fail "publish again"
+grep -q "sequence 2" <<<"$output" || fail "publish again: $output"
+if output="$(bucket publish "$work/index.json" --bucket e2e-published --nodes "$node_list" 2>&1)"; then
+  fail "a stale index published over a newer one"
+fi
+grep -q "published from elsewhere since" <<<"$output" || fail "the stale publication was refused for another reason: $output"
+bucket pull "$work/index.json" --bucket e2e-published --nodes "$node_list" >/dev/null || fail "pull after publish"
+# `repair --all`: node 1 loses what it holds, the list included. One pass copies
+# every object back and publishes the list again.
+while IFS= read -r blob; do rm "$blob"; done < <(blob_files 1)
+output="$(bucket repair "$work/index.json" --all --bucket e2e-published --nodes "$node_list")" || fail "repair --all: $output"
+grep -q "3 object(s) checked: 3 repaired, 0 waiting, 0 not repaired" <<<"$output" || fail "repair --all: $output"
+grep -q "published \"e2e-published\" again: sequence 3" <<<"$output" || fail "repair --all did not publish again: $output"
+output="$(bucket repair "$work/index.json" --all --bucket e2e-published --nodes "$node_list")" || fail "repair --all again: $output"
+grep -q "3 object(s) checked: 0 repaired" <<<"$output" || fail "repair --all again: $output"
+# Removing the record also removes the manifests, so that rm can leave the
+# nodes empty below.
+"$tenantctl" object unpublish --index "$work/index.json" --root "$work/root.seed" --key "$work/storage.key" \
+  --chain "$chain" --wallet "$work/wallet.key" || fail "unpublish"
+"${compose[@]}" start control-plane >/dev/null || fail "restarting the control plane"
+wait_service_healthy control-plane 60 || fail "control-plane did not become healthy again"
+log "a bucket was published, recovered without its index and unpublished"
+
+# `repair --all --every`: left running. A node that is stopped and back within
+# the grace costs no copy; a copy a node says it lost is restored at the next
+# pass, without waiting.
+restart_node_1() {
+  ( cd "$work/node-1" || exit 1
+    eval "$(agent_client_tls_env)"
+    eval "$(agent_server_tls_env)"
+    exec "$E2E_BIN_DIR/agent-cli" start >>"$work/node-1/start.log" 2>&1
+  ) &
+  echo $! >"$work/node-1/agent.pid"
+  register_cleanup "kill $! >/dev/null 2>&1 || true; wait $! 2>/dev/null || true"
+}
+passes() {
+  # passes <n> -- the loop has finished at least <n> passes.
+  (($(grep -c 'object(s) checked' "$work/loop.log" || true) >= $1))
+}
+pass_is() {
+  # pass_is <n> <what it says>
+  wait_until 200 5 "pass $1 of repair --every" passes "$1" || fail "no pass $1: $(cat "$work/loop.log")"
+  [[ "$(grep 'object(s) checked' "$work/loop.log" | sed -n "$1p")" == "$2" ]] \
+    || fail "pass $1: $(cat "$work/loop.log")"
+}
+written() {
+  # written <node> -- when each of its blobs was written.
+  blob_files "$1" | sort | xargs -r stat -c '%n %y'
+}
+before="$(written 1)"
+node_1="$(cat "$work/node-1/agent.pid")"
+stopped() { ! kill -0 "$1" 2>/dev/null; }
+kill "$node_1"
+wait_until 30 1 "node 1 to stop" stopped "$node_1" || fail "node 1 did not stop"
+"$tenantctl" object repair --all --every 1m --index "$work/index.json" --root "$work/root.seed" \
+  --key "$work/storage.key" --chain "$chain" --nodes "$node_list" >"$work/loop.log" 2>&1 &
+loop_pid=$!
+register_cleanup "kill $loop_pid >/dev/null 2>&1 || true; wait $loop_pid 2>/dev/null || true"
+pass_is 1 "3 object(s) checked: 0 repaired, 3 waiting, 0 not repaired"
+restart_node_1
+pass_is 2 "3 object(s) checked: 0 repaired, 0 waiting, 0 not repaired"
+[[ "$(written 1)" == "$before" ]] || fail "a node back within the grace was written to again"
+while IFS= read -r blob; do rm "$blob"; done < <(blob_files 1)
+pass_is 3 "3 object(s) checked: 3 repaired, 0 waiting, 0 not repaired"
+kill "$loop_pid"
+wait "$loop_pid" || fail "repair --every did not stop cleanly: $(cat "$work/loop.log")"
+log "repair left running waited for a node that came back, and restored a lost copy"
+
+# A node that moved (ADR-068 Amendment 3). The tenant finds the nodes by what
+# they published, then node 1 is started on another port and `repair`, still
+# given the old address, follows it: the node has its copy, so nothing is sent.
+listed() {
+  # listed <account@host:port>... -- `object nodes` prints each of them.
+  local out
+  out="$("$tenantctl" object nodes --key "$work/storage.key" --chain "$chain" "${follow[@]}" 2>"$work/nodes.log")" \
+    || return 1
+  local node
+  for node in "$@"; do grep -qx "$node" <<<"$out" || return 1; done
+}
+wait_until 80 5 "the three storage records" listed "${nodes[@]}" \
+  || fail "the nodes were not found: $(cat "$work/nodes.log" "$work/mailbox.log" | tail -n 20)"
+log "the three nodes are found by their records"
+
+kill "$(cat "$work/node-1/agent.pid")"
+wait_until 30 1 "node 1 to stop" stopped "$(cat "$work/node-1/agent.pid")" || fail "node 1 did not stop"
+sed -i 's/127\.0\.0\.1:50181$/127.0.0.1:50187/' "$work/node-1/config.yaml"
+[[ "$(grep -c '127\.0\.0\.1:50187$' "$work/node-1/config.yaml")" == 2 ]] || fail "node 1 was not moved"
+restart_node_1
+moved="${accounts[0]}@127.0.0.1:50187"
+wait_until 80 5 "node 1's new record" listed "$moved" \
+  || fail "node 1's new address was not published: $(tail -n 20 "$work/node-1/start.log")"
+before="$(written 1) $(written 2) $(written 3)"
+output="$(object repair --name big --nodes "$node_list" "${follow[@]}" 2>&1)" || fail "repair after a move: $output"
+grep -q "^moved.*${nodes[0]} -> $moved$" <<<"$output" || fail "repair did not follow node 1: $output"
+grep -q '"big": 3 good copies' <<<"$output" || fail "repair after a move: $output"
+output="$(object repair --all --nodes "$node_list" "${follow[@]}" 2>&1)" || fail "repair --all after a move: $output"
+grep -q "3 object(s) checked: 0 repaired, 0 waiting, 0 not repaired" <<<"$output" || fail "repair --all after a move: $output"
+[[ "$(grep -c "^moved.*-> $moved$" <<<"$output")" == 2 ]] || fail "repair --all did not follow node 1: $output"
+[[ "$(written 1) $(written 2) $(written 3)" == "$before" ]] || fail "something was copied after a move"
+object audit --name big --allow-private-addresses >"$work/audit.log" 2>&1 || fail "audit at the new address: $(cat "$work/audit.log")"
+grep -q "^ok.*$moved$" "$work/audit.log" || fail "node 1 is not audited at its new address: $(cat "$work/audit.log")"
+log "a node started on another port was found, and nothing was copied"
 
 kill "$(cat "$work/node-1/agent.pid")"
 round_trip big

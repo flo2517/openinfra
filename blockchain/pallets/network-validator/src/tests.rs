@@ -156,6 +156,16 @@ impl pallet_provider_registry::ProviderBondInspector<u64> for TestProviderBondIn
     }
 }
 
+/// Every account is a registered provider except [`UNREGISTERED`].
+const UNREGISTERED: u64 = 4_242;
+
+pub struct TestProviderInspector;
+impl crate::ProviderInspector<u64> for TestProviderInspector {
+    fn is_registered(provider: &u64) -> bool {
+        *provider != UNREGISTERED
+    }
+}
+
 fn set_has_open_bond(account: u64, has_open_bond: bool) {
     BONDED_PROVIDERS.with(|set| {
         if has_open_bond {
@@ -209,6 +219,7 @@ impl crate::Config for Test {
     type ValidatorRewards = RecordingRewards;
     type EscrowInspector = TestEscrowInspector;
     type ProviderBondInspector = TestProviderBondInspector;
+    type ProviderInspector = TestProviderInspector;
     type MinStake = MinStake;
     type UnbondingPeriod = UnbondingPeriod;
     type MaxSubmissionsPerRound = MaxSubmissionsPerRound;
@@ -490,12 +501,11 @@ fn enter_scoring_round() -> u64 {
     block
 }
 
-/// ADR-047 §1 (issue #240): the first block of ROUND + 1 -- the earliest
-/// block at which ROUND has ended (`current_round() > ROUND`, as
-/// `close_round` requires) and is still inside the closing window.
+/// The first block of ROUND + 2: ROUND accepts no more evidence, so it closes
+/// on `MinQuorum` submissions, and it is still inside the closing window.
 /// Returns the block.
 fn enter_closing_round() -> u64 {
-    let block = (ROUND + 1) * RoundLength::get();
+    let block = (ROUND + 2) * RoundLength::get();
     System::set_block_number(block);
     block
 }
@@ -718,7 +728,7 @@ fn evidence_rejects_duplicate_replayed_and_out_of_range_submissions() {
 }
 
 #[test]
-fn a_validator_cannot_submit_another_validators_evidence() {
+fn equal_payload_hashes_are_accepted() {
     new_test_ext().execute_with(|| {
         enter_scoring_round();
         register_validators(6);
@@ -726,38 +736,11 @@ fn a_validator_cannot_submit_another_validators_evidence() {
         let (first, second) = (assigned[0], assigned[1]);
 
         assert_ok!(submit(first, ScoreDimension::Compute, 5_000));
-
-        // A second, distinct, correctly-assigned validator submitting the
-        // *same* payload_hash did not measure anything: it reused the
-        // first validator's evidence blob. Payloads are 32 random bytes
-        // per challenge, so honest validators never collide -- accepting
-        // this would let one measurement count twice toward MinQuorum and
-        // toward the trimmed mean, which is precisely the independence
-        // assumption ADR-011 §2 aggregates under.
-        assert_noop!(
-            NetworkValidator::submit_evidence(
-                RuntimeOrigin::signed(second),
-                PROVIDER,
-                ROUND,
-                ScoreDimension::Compute,
-                5_000,
-                10,
-                payload_hash_for(first),
-            ),
-            crate::Error::<Test>::CopiedEvidence
-        );
-
-        // Its own evidence is still accepted: the rejection is about the
-        // copied payload, not about the validator.
-        assert_ok!(submit(second, ScoreDimension::Compute, 5_000));
-
-        // The same payload_hash in a *different* dimension is a different
-        // round slot and cannot be a copy of anything in this one.
         assert_ok!(NetworkValidator::submit_evidence(
             RuntimeOrigin::signed(second),
             PROVIDER,
             ROUND,
-            ScoreDimension::Storage,
+            ScoreDimension::Compute,
             5_000,
             10,
             payload_hash_for(first),
@@ -792,15 +775,14 @@ fn a_round_cannot_close_below_quorum() {
 }
 
 #[test]
-fn closing_a_round_trims_outliers_and_records_the_aggregate() {
+fn closing_a_round_records_the_median() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         enter_scoring_round();
         register_validators(6);
         let assigned = committee();
-        // One low outlier (0), one high outlier (10_000), three honest
-        // observations at 6_000. A plain mean would be 5_200; the trimmed
-        // mean drops both extremes and yields exactly 6_000.
+        // One low outlier (0), one high outlier (10_000), three observations
+        // at 6_000. A plain mean would be 5_600; the median is 6_000.
         for (member, score) in assigned.iter().zip([0u16, 6_000, 6_000, 6_000, 10_000]) {
             assert_ok!(submit(*member, ScoreDimension::Compute, score));
         }
@@ -814,7 +796,7 @@ fn closing_a_round_trims_outliers_and_records_the_aggregate() {
 
         let result = crate::Rounds::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute))
             .expect("round result is stored");
-        assert_eq!(result.score_bps, 6_000, "outliers must be trimmed");
+        assert_eq!(result.score_bps, 6_000, "the score is the median");
         assert_eq!(result.submissions, 5);
         assert_eq!(result.committee_target, TargetCommitteeSize::get());
         assert_eq!(result.closed_at, closing_block);
@@ -854,7 +836,8 @@ fn a_closed_round_rejects_new_evidence_and_cannot_close_twice() {
             crate::Error::<Test>::RoundAlreadyClosed
         );
         // A late but legitimately assigned validator cannot reopen or
-        // influence a final round.
+        // influence a final round, even while the round still takes evidence.
+        System::set_block_number((ROUND + 1) * RoundLength::get());
         assert_noop!(
             submit(assigned[4], ScoreDimension::Availability, 0),
             crate::Error::<Test>::RoundAlreadyClosed
@@ -1298,7 +1281,7 @@ fn a_dispute_rolls_reputation_back_to_the_pre_round_value() {
         System::set_block_number((ROUND - 1) * RoundLength::get() + 50);
         register_validators(6);
         let prior = NetworkValidator::committee(&PROVIDER, ROUND - 1);
-        for member in prior.iter().take(3) {
+        for member in prior.iter() {
             assert_ok!(NetworkValidator::submit_evidence(
                 RuntimeOrigin::signed(*member),
                 PROVIDER,
@@ -1412,9 +1395,9 @@ fn a_dispute_must_land_inside_the_window() {
         clear_recorded();
         register_validators(6);
         close_round_at(ScoreDimension::Storage, 5_000);
-        // close_round_at closed ROUND at block (ROUND + 1) * 100; the
+        // close_round_at closed ROUND at block (ROUND + 2) * 100; the
         // dispute window runs DisputeWindow blocks past that.
-        System::set_block_number((ROUND + 1) * RoundLength::get() + DisputeWindow::get() + 1);
+        System::set_block_number((ROUND + 2) * RoundLength::get() + DisputeWindow::get() + 1);
         assert_noop!(
             NetworkValidator::dispute_round(
                 RuntimeOrigin::signed(PROVIDER),
@@ -1640,12 +1623,12 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
         // ADR-047 §1 (issue #240): each round must be evidenced while it
         // is current and closed only once it has ended, so the chain
         // walks forward one round per iteration: submit at round*100,
-        // close at (round+1)*100 (ended, one round into the closing
-        // window), dispute inside the 20-block window at the same block.
+        // close at (round+1)*100 (ended, every seat in), dispute inside the
+        // 20-block window at the same block.
         for round in [7u64, 8u64, 9u64] {
             let assigned = NetworkValidator::committee(&PROVIDER, round);
             System::set_block_number(round * RoundLength::get());
-            for member in assigned.iter().take(3) {
+            for member in assigned.iter() {
                 assert_ok!(NetworkValidator::submit_evidence(
                     RuntimeOrigin::signed(*member),
                     PROVIDER,
@@ -1678,11 +1661,9 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
             ));
         }
 
-        // Every validator that was ever the trimmed-mean's sole survivor
-        // across the three rounds must now be suspended if its stake hit
-        // zero -- assert on the set, since which single member survives
-        // trimming each round is a deterministic function of the
-        // committee's account-id ordering, not chosen by this test.
+        // Every validator counted in all three rounds must now be suspended,
+        // its stake at zero -- assert on the set, since who sits on each
+        // committee is not chosen by this test.
         let mut any_suspended = false;
         for validator in &validators {
             let record = crate::Validators::<Test>::get(validator).expect("still registered");
@@ -2236,8 +2217,8 @@ fn round_in_progress_at_upgrade_keeps_its_committee() {
 
 const DIMENSION: ScoreDimension = ScoreDimension::Compute;
 
-/// Scores `round` at `score` with three committee members and closes it at
-/// the first block after it, returning those three.
+/// Scores `round` at `score` with three committee members and closes it once
+/// it takes no more evidence, returning those three.
 fn close(round: u64, score: u16) -> Vec<u64> {
     System::set_block_number(round * RoundLength::get());
     let members: Vec<u64> = NetworkValidator::committee(&PROVIDER, round)
@@ -2255,7 +2236,7 @@ fn close(round: u64, score: u16) -> Vec<u64> {
             payload_hash_for(*member)
         ));
     }
-    System::set_block_number((round + 1) * RoundLength::get());
+    System::set_block_number((round + 2) * RoundLength::get());
     assert_ok!(NetworkValidator::close_round(
         RuntimeOrigin::signed(members[0]),
         PROVIDER,
@@ -2705,6 +2686,7 @@ mod zero_round_length {
         type ValidatorRewards = super::RecordingRewards;
         type EscrowInspector = super::TestEscrowInspector;
         type ProviderBondInspector = super::TestProviderBondInspector;
+        type ProviderInspector = super::TestProviderInspector;
         type MinStake = MinStake;
         type UnbondingPeriod = UnbondingPeriod;
         type MaxSubmissionsPerRound = super::MaxSubmissionsPerRound;
@@ -2751,6 +2733,202 @@ mod zero_round_length {
             for round in [0_u64, 1, 100] {
                 assert!(pallet_network_validator::RoundSeed::<Test>::get(round).is_none());
             }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------
+// What a round leaves in storage (ADR-047 Amendment 4).
+// ---------------------------------------------------------------------
+
+fn clear(round: u64) -> sp_runtime::DispatchResult {
+    NetworkValidator::clear_round(RuntimeOrigin::signed(77), PROVIDER, round, DIMENSION)
+}
+
+#[test]
+fn only_a_registered_provider_is_scored() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round();
+        register_validators(6);
+        let member = NetworkValidator::committee(&UNREGISTERED, ROUND)[0];
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(member),
+                UNREGISTERED,
+                ROUND,
+                DIMENSION,
+                5_000,
+                10,
+                payload_hash_for(member),
+            ),
+            crate::Error::<Test>::ProviderNotRegistered
+        );
+    });
+}
+
+#[test]
+fn submissions_of_a_round_that_never_closed_are_removable_once_it_cannot_close() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round();
+        register_validators(6);
+        assert_ok!(submit(committee()[0], DIMENSION, 5_000));
+        let last_closable = ROUND + crate::ROUND_CLOSE_WINDOW_ROUNDS;
+        System::set_block_number((last_closable + 1) * RoundLength::get() - 1);
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+
+        System::set_block_number((last_closable + 1) * RoundLength::get());
+        assert_ok!(clear(ROUND));
+        assert!(!crate::Evidence::<Test>::contains_key((
+            PROVIDER, ROUND, DIMENSION
+        )));
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+        assert_noop!(clear(ROUND + 50), crate::Error::<Test>::NothingToClear);
+    });
+}
+
+fn stored(round: u64) -> (bool, bool) {
+    let key = (PROVIDER, round, DIMENSION);
+    (
+        crate::RoundCommittee::<Test>::contains_key(key),
+        crate::RoundSubmitters::<Test>::contains_key(key),
+    )
+}
+
+#[test]
+fn a_committee_is_removable_once_its_round_cannot_be_disputed() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        let last = System::block_number() + DisputeWindow::get();
+        System::set_block_number(last);
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+
+        System::set_block_number(last + 1);
+        assert_ok!(clear(ROUND));
+        assert_eq!(stored(ROUND), (false, false));
+        assert!(crate::Rounds::<Test>::contains_key((
+            PROVIDER, ROUND, DIMENSION
+        )));
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+        assert_noop!(
+            dispute(PROVIDER, ROUND),
+            crate::Error::<Test>::DisputeWindowClosed
+        );
+    });
+}
+
+#[test]
+fn an_open_dispute_keeps_what_its_ruling_needs() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        let judged = counted(ROUND);
+        assert_ok!(dispute(PROVIDER, ROUND));
+        System::set_block_number(System::block_number() + DisputeWindow::get() + 1);
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+
+        assert_ok!(resolve(ROUND, true));
+        assert_eq!(
+            crate::Validators::<Test>::get(judged).unwrap().stake,
+            100 - SlashAmount::get()
+        );
+        assert_ok!(clear(ROUND));
+        assert_eq!(stored(ROUND), (false, false));
+    });
+}
+
+#[test]
+fn closing_rounds_keeps_the_stored_committees_bounded() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        let lag = crate::ROUND_CLOSE_WINDOW_ROUNDS + 1;
+        for round in ROUND..ROUND + 12 {
+            close(round, 9_000);
+        }
+        for round in ROUND..ROUND + 12 {
+            let kept = round + lag > ROUND + 11;
+            assert_eq!(stored(round), (kept, kept), "round {round}");
+        }
+        assert_eq!(crate::Rounds::<Test>::iter().count(), 12);
+    });
+}
+
+/// Submits `scores` from the first seats of the committee, in order.
+fn submit_scores(scores: &[u16]) -> Vec<u64> {
+    let assigned = committee();
+    for (member, score) in assigned.iter().zip(scores) {
+        assert_ok!(submit(*member, ScoreDimension::Compute, *score));
+    }
+    assigned
+}
+
+fn close_compute(caller: u64) -> frame_support::dispatch::DispatchResultWithPostInfo {
+    NetworkValidator::close_round(
+        RuntimeOrigin::signed(caller),
+        PROVIDER,
+        ROUND,
+        ScoreDimension::Compute,
+    )
+}
+
+#[test]
+fn a_round_taking_evidence_closes_only_with_every_seat() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        enter_scoring_round();
+        register_validators(6);
+        let assigned = submit_scores(&[6_000, 6_000, 6_000, 6_000]);
+        System::set_block_number((ROUND + 1) * RoundLength::get());
+        assert_noop!(
+            close_compute(assigned[0]),
+            crate::Error::<Test>::RoundAwaitingSubmissions
+        );
+        assert_ok!(submit(assigned[4], ScoreDimension::Compute, 6_000));
+        assert_ok!(close_compute(assigned[0]));
+    });
+}
+
+#[test]
+fn once_evidence_ends_a_round_closes_on_the_quorum() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        enter_scoring_round();
+        register_validators(6);
+        let assigned = submit_scores(&[6_000, 6_000, 6_000]);
+        System::set_block_number((ROUND + 2) * RoundLength::get() - 1);
+        assert_noop!(
+            close_compute(assigned[0]),
+            crate::Error::<Test>::RoundAwaitingSubmissions
+        );
+        enter_closing_round();
+        assert_ok!(close_compute(assigned[0]));
+    });
+}
+
+#[test]
+fn the_score_is_the_median_submission() {
+    for (scores, expected) in [
+        (&[4_000u16, 4_000, 4_000, 10_000, 10_000][..], 4_000),
+        (&[0, 0, 7_000, 7_000, 7_000], 7_000),
+        (&[5_000, 6_000, 7_000, 8_000], 6_500),
+        (&[5_000, 6_001, 6_002, 8_000], 6_001),
+        (&[4_000, 4_000, 10_000], 4_000),
+    ] {
+        new_test_ext().execute_with(|| {
+            clear_recorded();
+            enter_scoring_round();
+            register_validators(6);
+            let assigned = submit_scores(scores);
+            enter_closing_round();
+            assert_ok!(close_compute(assigned[0]));
+            assert_eq!(
+                recorded(),
+                vec![(PROVIDER, ScoreDimension::Compute, expected)],
+                "{scores:?}"
+            );
         });
     }
 }

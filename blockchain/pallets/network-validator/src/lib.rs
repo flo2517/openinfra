@@ -11,9 +11,9 @@
 //!    and `pallet-reputation` to gate their submission origins).
 //! 2. **Scoring**: a deterministic committee is assigned per
 //!    (provider, round); its members submit per-dimension integer
-//!    evidence; once a quorum is reached the round closes with a
-//!    trimmed-mean aggregate pushed into `pallet-reputation` through
-//!    [`ReputationUpdater`], and submitters that survived trimming accrue
+//!    evidence; an ended round closes with the median of its submissions
+//!    (ADR-011 Amendment 2), pushed into `pallet-reputation` through
+//!    [`ReputationUpdater`], and submitters that survive trimming accrue
 //!    Reward Points through [`ValidatorRewards`]. Closed rounds can be
 //!    contested within a bounded window, which rolls the dimension back
 //!    pending governance resolution. An upheld dispute (ADR-018) also
@@ -254,6 +254,7 @@ pub trait WeightInfo {
     fn dispute_round() -> Weight;
     fn resolve_dispute() -> Weight;
     fn expire_dispute() -> Weight;
+    fn clear_round() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -287,6 +288,15 @@ impl WeightInfo for () {
     fn expire_dispute() -> Weight {
         Weight::from_parts(10_000, 0)
     }
+    fn clear_round() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+}
+
+/// Whether an account is a registered provider, the only kind of account a
+/// validator may score.
+pub trait ProviderInspector<AccountId> {
+    fn is_registered(provider: &AccountId) -> bool;
 }
 
 #[frame_support::pallet]
@@ -322,6 +332,7 @@ pub mod pallet {
         /// wires this directly to
         /// `pallet-provider-registry::Pallet::has_open_bond`.
         type ProviderBondInspector: pallet_provider_registry::ProviderBondInspector<Self::AccountId>;
+        type ProviderInspector: ProviderInspector<Self::AccountId>;
         #[pallet::constant]
         type MinStake: Get<BalanceOf<Self>>;
         #[pallet::constant]
@@ -533,9 +544,8 @@ pub mod pallet {
     /// existing fixed-width SCALE layout (already decoded byte-for-byte by
     /// `control-plane/internal/blockchainbridge/roundresult.go`) stays
     /// unchanged; only `resolve_dispute` ever reads this map. Written
-    /// alongside `Rounds` at `close_round` time; kept for the same
-    /// lifetime `Rounds` itself already is (this pallet does not prune
-    /// closed rounds today, ADR-018 does not change that).
+    /// alongside `Rounds` at `close_round` time; removed once the round
+    /// can no longer be disputed ([`Pallet::clear_round`]).
     #[pallet::storage]
     pub type RoundSubmitters<T: Config> = StorageNMap<
         _,
@@ -592,8 +602,9 @@ pub mod pallet {
         StorageMap<_, Twox64Concat, u64, BoundedVec<T::AccountId, T::MaxValidators>, OptionQuery>;
 
     /// The committee of each closed round, kept so that who may dispute it
-    /// does not change once the round's seed and set have been pruned. Same
-    /// lifetime as [`Rounds`].
+    /// does not change once the round's seed and set have been pruned.
+    /// Removed once the round can no longer be disputed
+    /// ([`Pallet::clear_round`]).
     #[pallet::storage]
     pub type RoundCommittee<T: Config> = StorageNMap<
         _,
@@ -813,6 +824,12 @@ pub mod pallet {
             round: u64,
             dimension: ScoreDimension,
         },
+        /// What a round no longer needed was removed from storage.
+        RoundCleared {
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        },
     }
 
     #[pallet::error]
@@ -833,16 +850,8 @@ pub mod pallet {
         SelfScoringForbidden,
         /// This validator already submitted for this provider/round/dimension.
         DuplicateSubmission,
-        /// Another validator already submitted this exact `payload_hash`
-        /// for this round. Each challenge payload is freshly random per
-        /// validator (32 bytes from the OS CSPRNG, see
-        /// `internal/networkvalidator`'s `Challenge`/`runOneBandwidthProbe`),
-        /// so two honest validators cannot collide -- an identical hash
-        /// means the same evidence blob was reused, i.e. one validator
-        /// copied another's work instead of independently measuring.
-        /// Aggregating a copy as if it were corroboration is exactly what
-        /// the trimmed mean must not be fed (ADR-011 §2: weights are
-        /// aggregated on the assumption that they are *independent*).
+        /// Not returned (ADR-011 Amendment 1). Kept so that the errors after it
+        /// keep their index.
         CopiedEvidence,
         /// `MaxSubmissionsPerRound` reached for this round.
         TooManySubmissions,
@@ -923,6 +932,13 @@ pub mod pallet {
         /// The validator cannot leave: too few would remain for what
         /// depends on the set (governance, ADR-049 Amendment 4).
         ValidatorRequired,
+        /// The scored account is not a registered provider.
+        ProviderNotRegistered,
+        /// The round holds nothing that can be removed now.
+        NothingToClear,
+        /// The round still accepts evidence and not every seat of its
+        /// committee has submitted.
+        RoundAwaitingSubmissions,
     }
 
     #[pallet::call]
@@ -1110,6 +1126,10 @@ pub mod pallet {
             // already excludes the provider, but this keeps the guarantee
             // explicit rather than emergent).
             ensure!(validator != provider, Error::<T>::SelfScoringForbidden);
+            ensure!(
+                T::ProviderInspector::is_registered(&provider),
+                Error::<T>::ProviderNotRegistered
+            );
             // ADR-047 §1 (issue #240): the round must be the one the chain
             // is in, or the one immediately before it -- one round of
             // grace for evidence gathered at a boundary. Checked before
@@ -1143,17 +1163,6 @@ pub mod pallet {
                         !submissions.iter().any(|entry| entry.validator == validator),
                         Error::<T>::DuplicateSubmission
                     );
-                    // Independence is the premise the aggregate rests on,
-                    // so it is enforced, not assumed: a copied payload_hash
-                    // is a second vote cast from one measurement. Bounded
-                    // by MaxSubmissionsPerRound, the same vec the check
-                    // above already walks.
-                    ensure!(
-                        !submissions
-                            .iter()
-                            .any(|entry| entry.payload_hash == payload_hash),
-                        Error::<T>::CopiedEvidence
-                    );
                     submissions
                         .try_push(Submission {
                             validator: validator.clone(),
@@ -1177,9 +1186,10 @@ pub mod pallet {
             Ok(pays_fee.into())
         }
 
-        /// Close a round once `MinQuorum` independent submissions exist,
-        /// aggregate them with a trimmed mean, and push the result into
-        /// reputation. Callable by any active validator: closing is a
+        /// Close an ended round with at least `MinQuorum` submissions, take
+        /// their median and push it into reputation. In the round right after
+        /// it, every seat of its committee must have submitted (ADR-011
+        /// Amendment 2). Callable by any active validator: closing is a
         /// deterministic function of already-committed state, so it needs
         /// no privileged origin -- only a bounded, quorum-gated trigger.
         /// ADR-047 §1 (issue #240) bounds which rounds may be closed:
@@ -1214,7 +1224,19 @@ pub mod pallet {
             let count = submissions.len() as u32;
             ensure!(count >= T::MinQuorum::get(), Error::<T>::QuorumNotReached);
 
-            let (accepted, score_bps) = Self::trimmed(&submissions);
+            // While the round still accepts evidence, it closes only with
+            // every seat's submission.
+            let committee = Self::committee(&provider, round);
+            ensure!(
+                current.saturating_sub(round) > 1
+                    || committee
+                        .iter()
+                        .all(|member| submissions.iter().any(|entry| entry.validator == *member)),
+                Error::<T>::RoundAwaitingSubmissions
+            );
+
+            let score_bps = Self::median(&submissions);
+            let accepted = Self::trimmed(&submissions);
             let committee_target = T::TargetCommitteeSize::get();
             let closed_at = frame_system::Pallet::<T>::block_number();
             // Captured before applying, so an upheld dispute restores the
@@ -1236,7 +1258,7 @@ pub mod pallet {
             // the closing window is what they are pruned against.
             RoundCommittee::<T>::insert(
                 (&provider, round, dimension),
-                BoundedVec::truncate_from(Self::committee(&provider, round)),
+                BoundedVec::truncate_from(committee),
             );
             // The stake of whoever is counted stays held while the round
             // can be disputed.
@@ -1265,6 +1287,12 @@ pub mod pallet {
             // committed; the off-chain evidence remains addressable by
             // each submission's payload_hash in the emitted events.
             Evidence::<T>::remove((&provider, round, dimension));
+
+            // One old round is cleared for each round closed, so what is
+            // stored per provider and dimension stays bounded.
+            if let Some(old) = round.checked_sub(Self::clearing_lag()) {
+                Self::do_clear_round(&provider, old, dimension)?;
+            }
 
             // An older round closed after a newer one is recorded and
             // rewarded, but does not overwrite the newer score.
@@ -1438,6 +1466,31 @@ pub mod pallet {
             });
             Self::settle_dispute(provider, round, dimension, Ruling::Unruled)
         }
+
+        /// Remove what a round no longer needs: its submissions once it can
+        /// no longer close, its committee and submitters once it can no
+        /// longer be disputed and no dispute on it is open. The result in
+        /// [`Rounds`] stays. Permissionless; the caller pays the fee.
+        #[pallet::call_index(10)]
+        #[pallet::weight(T::WeightInfo::clear_round())]
+        pub fn clear_round(
+            origin: OriginFor<T>,
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        ) -> DispatchResult {
+            let _ = ensure_signed(origin)?;
+            ensure!(
+                Self::do_clear_round(&provider, round, dimension)?,
+                Error::<T>::NothingToClear
+            );
+            Self::deposit_event(Event::RoundCleared {
+                provider,
+                round,
+                dimension,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -1465,6 +1518,44 @@ pub mod pallet {
             let block_number: u64 =
                 frame_system::Pallet::<T>::block_number().unique_saturated_into();
             Ok(block_number / round_length)
+        }
+
+        /// Whether anything was removed.
+        fn do_clear_round(
+            provider: &T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        ) -> Result<bool, DispatchError> {
+            let key = (provider, round, dimension);
+            if let Some(result) = Rounds::<T>::get(key) {
+                let deadline = result.closed_at.saturating_add(T::DisputeWindow::get());
+                let disputable = frame_system::Pallet::<T>::block_number() <= deadline;
+                if disputable
+                    || result.status == RoundStatus::Disputed
+                    || !RoundSubmitters::<T>::contains_key(key)
+                {
+                    return Ok(false);
+                }
+                RoundCommittee::<T>::remove(key);
+                RoundSubmitters::<T>::remove(key);
+                return Ok(true);
+            }
+            let closable =
+                Self::current_round()?.saturating_sub(round) <= ROUND_CLOSE_WINDOW_ROUNDS;
+            if closable || !Evidence::<T>::contains_key(key) {
+                return Ok(false);
+            }
+            Evidence::<T>::remove(key);
+            Ok(true)
+        }
+
+        /// How many rounds before the one being closed a round is certain to
+        /// be past its closing and dispute windows.
+        pub fn clearing_lag() -> u64 {
+            let window: u64 = T::DisputeWindow::get().unique_saturated_into();
+            window
+                .div_ceil(T::RoundLength::get().max(1))
+                .saturating_add(ROUND_CLOSE_WINDOW_ROUNDS)
         }
 
         fn join_active_set(who: &T::AccountId) -> DispatchResult {
@@ -1556,40 +1647,45 @@ pub mod pallet {
                 .any(|member| member == validator)
         }
 
-        /// Integer trimmed mean: with three or more submissions, drop one
-        /// lowest and one highest value before averaging, so a single
-        /// outlier (a colluding or malfunctioning validator) cannot move
-        /// the result. Deterministic and float-free, over a set bounded by
-        /// `MaxSubmissionsPerRound`.
-        /// Returns the surviving submissions (sorted) alongside their mean,
-        /// so callers can both commit the aggregate and reward exactly the
-        /// validators whose observation counted.
+        /// A round's score (ADR-011 Amendment 2): the median submission; with
+        /// an even number, the mean of the two middle ones, rounded down.
+        fn median(submissions: &[Submission<T::AccountId>]) -> u16 {
+            let mut scores: alloc::vec::Vec<u16> =
+                submissions.iter().map(|entry| entry.score_bps).collect();
+            if scores.is_empty() {
+                return 0;
+            }
+            scores.sort_unstable();
+            let middle = scores.len() / 2;
+            let upper = u32::from(scores[middle]);
+            let lower = if scores.len().is_multiple_of(2) {
+                u32::from(scores[middle.saturating_sub(1)])
+            } else {
+                upper
+            };
+            (lower.saturating_add(upper) / 2).min(10_000) as u16
+        }
+
+        /// The submissions that are rewarded and answer for the round: with
+        /// three or more, all but one lowest and one highest.
         ///
         /// Sorting is by `(score_bps, validator)` rather than score alone:
         /// with tied scores that makes the choice of which entry gets
         /// trimmed total-ordered and therefore identical on every node.
         fn trimmed(
             submissions: &[Submission<T::AccountId>],
-        ) -> (alloc::vec::Vec<Submission<T::AccountId>>, u16) {
-            if submissions.is_empty() {
-                return (alloc::vec::Vec::new(), 0);
-            }
+        ) -> alloc::vec::Vec<Submission<T::AccountId>> {
             let mut sorted = submissions.to_vec();
             sorted.sort_by(|left, right| {
                 left.score_bps
                     .cmp(&right.score_bps)
                     .then_with(|| left.validator.cmp(&right.validator))
             });
-            let considered: alloc::vec::Vec<Submission<T::AccountId>> = if sorted.len() >= 3 {
+            if sorted.len() >= 3 {
                 sorted[1..sorted.len() - 1].to_vec()
             } else {
                 sorted
-            };
-            let total: u32 = considered.iter().fold(0u32, |acc, entry| {
-                acc.saturating_add(u32::from(entry.score_bps))
-            });
-            let mean = (total / considered.len() as u32).min(10_000) as u16;
-            (considered, mean)
+            }
         }
 
         /// Who pays for a validator duty that succeeded (ADR-046 §2):

@@ -413,7 +413,8 @@ this text does, and a transport key is used only as an Ed25519 public key.
 
 GT1. The request must arrive over https with a verified certificate. This is what protects the read:
 whoever captures a request would otherwise receive the provider's address. A mailbox serves plain http
-only in dev, and only to a request whose Host names the loopback interface.
+only in dev, and only to a connection that comes from the loopback interface (GT1c: the connection's
+address decides, never the Host header, which the client chooses).
 
 GT2. Anyone can become a gateway: registration needs only a bond posted from an account of its
 own. Presence in the registry is therefore not a trust decision. It limits who may read a record
@@ -467,3 +468,35 @@ signature costs the gateway nothing.
 3. The mailbox identifier: operators configure it; it must be the same string the gateway uses for that
    mailbox. The gateway's configured mailbox list must carry it.
 4. The 64-block window and the 120 per minute budget are proposals; set them with the runtime slot time.
+
+## Amendment 4 (Accepted 2026-12-23, decided by the coordinator under Florian's delegation): a gateway changes its endpoint or key in place
+
+A gateway that moved to another address or replaced its transport key had to leave the registry and
+register again. In between it did not exist for the readers of the registry.
+
+- `update(endpoint, transport_key)` (`pallet-gateway`, `call_index` 3) replaces both values of a
+  registered gateway, signed by its account. An empty endpoint is refused.
+- No money moves: the bond stays the one held at registration, even if governance changed the amount
+  for new registrations since.
+- Everything proven for the old values ends with them. The ownership proof of Amendment 1 is made
+  again for the new endpoint and key, and a request signed with the old key fails from the finalized
+  block of the change.
+- Two gateways can still name the same endpoint or key; readers go by account.
+
+Tests required: only a registered gateway updates, its bond does not move, the new values are the
+ones read, and leaving still returns exactly the bond held.
+
+## Known limit: the join's bound (GC16)
+
+The join and the revision store are bounded at 4096 leases per gateway. A declaration is
+refused before anything is stored unless its lease's consumer is the one the gateway serves
+(GC16), so only that group's tenant can fill the bound. Filling it takes 4096 leases of that
+one consumer, ended ones included, because a closed decision for a known lease is kept.
+
+Lease ids are never reused (the scheduling pallet's NextLeaseId only rises, and the lease
+pallet never removes a record), so an entry is not freed when its lease ends: the revision
+floor stays, as GJ4 requires. The consequence is that a tenant with more than 4096 leases
+exhausts its own gateway's join; other tenants are not affected.
+
+This is accepted as a limit. Freeing an entry needs the caller to refuse ended leases before
+storage, which changes GR6's order (a withdrawal is recorded first) and is a separate decision.

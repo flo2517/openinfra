@@ -21,10 +21,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/agentmanager"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/dashboard"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/frontendrelease"
+	"github.com/openinfra/network/internal/metering"
 	"github.com/openinfra/network/internal/openstackapi"
 	"github.com/openinfra/network/internal/openstackapi/cinder"
 	"github.com/openinfra/network/internal/openstackapi/neutron"
@@ -40,6 +42,7 @@ import (
 	"github.com/openinfra/network/internal/wireguard"
 	"github.com/openinfra/network/internal/workloadapi"
 	"github.com/openinfra/network/migrations"
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
@@ -368,8 +371,8 @@ func run() error {
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
-		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", 51820)
-		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", 51999)
+		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", 52000)
+		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", 52179)
 		overlay, overlayErr := wireguard.NewManager(wireguard.NewCommandBackend(interfaceName), firstPort, lastPort)
 		if overlayErr != nil {
 			return fmt.Errorf("configure WireGuard overlay: %w", overlayErr)
@@ -399,6 +402,30 @@ func run() error {
 	// (none exist while the feature has never been used), and a lease
 	// scheduled before the flag was turned off must still be released.
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
+	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
+	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
+	// for metering evidence. Even when on, the metering epoch stays unset
+	// unless the owner sets it, so the collected counters are recorded and
+	// priced at zero.
+	if raw := os.Getenv("OPENINFRA_METERING_COLLECTOR_ENABLED"); raw != "" {
+		enabled, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			slog.Warn("OPENINFRA_METERING_COLLECTOR_ENABLED is not a parsable boolean; keeping metering collection off", "value", raw, "error", parseErr)
+		} else if enabled {
+			collectorInterval := time.Duration(envIntOrDefault("OPENINFRA_METERING_COLLECTOR_INTERVAL_SECONDS", int(metering.DefaultCollectorInterval/time.Second))) * time.Second
+			providerLookup := agentmanager.NewPostgresRegistry(pool)
+			meteringRepository := metering.NewPostgresRepository(pool)
+			fetchUsage := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+				provider, err := providerLookup.GetProvider(ctx, providerID)
+				if err != nil {
+					return nil, err
+				}
+				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
+			}
+			go metering.NewCollector(meteringRepository, fetchUsage, metering.NewService(meteringRepository), collectorInterval).Run(ctx)
+			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
+		}
+	}
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -456,8 +483,21 @@ func run() error {
 	if len(frontendReleaseCompositeKey) > 0 {
 		releaseRepository = releaseRepository.WithTrustedCompositePublicKey(frontendReleaseCompositeKey)
 	}
+	trustedProxies, err := clientaddr.Parse(os.Getenv("OPENINFRA_TRUSTED_PROXIES"))
+	if err != nil {
+		slog.Error("OPENINFRA_TRUSTED_PROXIES is invalid", "error", err)
+		os.Exit(1)
+	}
+	// The public overview has its own budget, sized so that a console that
+	// refreshes every few seconds, and a few such consoles behind one address,
+	// stay within it. Cached pages cost nothing against it.
+	overviewRateLimit := envIntOrDefault("DASHBOARD_OVERVIEW_RATE_LIMIT_PER_MINUTE", 120)
+	overviewLimiter := ratelimit.NewRedisLimiter(redisClient, overviewRateLimit, 60)
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
 		WithUserLimiter(limiter).
+		WithOverviewLimiter(overviewLimiter).
+		WithTrustedProxies(trustedProxies).
+		WithMetering(metering.NewPostgresRepository(pool)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).
@@ -490,7 +530,7 @@ func run() error {
 	openstackTokenRateLimit := envIntOrDefault("OPENSTACK_TOKEN_RATE_LIMIT_PER_MINUTE", 30)
 	openstackTokenLimiter := ratelimit.NewRedisLimiter(redisClient, openstackTokenRateLimit, 60)
 	openstackAPIServer := &http.Server{
-		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter, limiter).Handler(),
+		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter, limiter).WithTrustedProxies(trustedProxies).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

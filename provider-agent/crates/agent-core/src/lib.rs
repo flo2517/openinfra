@@ -42,6 +42,7 @@ pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
+pub mod storage_record;
 pub mod tenant_metrics;
 pub mod trusted_file;
 
@@ -182,6 +183,17 @@ pub struct StorageSettings {
     pub max_concurrent_streams: usize,
     /// The only tenants served.
     pub tenants: Vec<StorageTenant>,
+    /// Take the writes of a write grant (ADR-068 Amendment 2): an Agent that
+    /// a tenant with a `grant_key_id` allows may then store on this node. Off
+    /// by default, and it needs a `chain_mode` other than `off`.
+    pub write_grants: bool,
+    /// `host:port` at which tenants reach this node, to be published so that
+    /// they can find it (ADR-068 Amendment 3). Unset, nothing is published.
+    /// A published address is public for good.
+    pub advertised_address: Option<String>,
+    /// Publish an `advertised_address` that is private or loopback: for a test
+    /// network only. Off by default.
+    pub allow_private_address: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -207,6 +219,9 @@ impl Default for StorageSettings {
             quota_bytes: 0,
             max_concurrent_streams: 16,
             tenants: Vec::new(),
+            write_grants: false,
+            advertised_address: None,
+            allow_private_address: false,
         }
     }
 }
@@ -432,6 +447,10 @@ pub struct AgentSettings {
     pub listen_address: String,
     #[serde(default)]
     pub advertised_endpoint: String,
+    /// ADR-069 Amendment 3: publish a signed lease endpoint record for each lease this Agent
+    /// serves. Off by default. `agent-cli start --lease-records` also needs it.
+    #[serde(default)]
+    pub lease_records: bool,
     // Operator-declared sustained network capacity, megabits per second
     // (see protocol/proto Bandwidth for the exact unit convention). Unlike
     // CPU/RAM/storage, real link speed generally isn't auto-detectable in
@@ -456,6 +475,20 @@ pub struct AgentSettings {
     // declared".
     #[serde(default)]
     pub zone: String,
+    /// Producer snapshot cadence for the signed event log (ADR-039 Amendment 2):
+    /// entries between SNAPSHOTs. A policy, not a protocol rule, so it is not
+    /// checked against the Control Plane. Must be at least 1.
+    #[serde(default = "default_provider_snapshot_interval")]
+    pub provider_snapshot_interval: u64,
+    /// Whether the Agent emits provider-attested SNAPSHOT entries at that
+    /// interval. Off by default: an emitted snapshot is a new entry the Control
+    /// Plane checks, so it is switched on deliberately.
+    #[serde(default)]
+    pub provider_snapshot_emission: bool,
+}
+
+fn default_provider_snapshot_interval() -> u64 {
+    provider_snapshot::PROVIDER_SNAPSHOT_INTERVAL
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1147,9 +1180,12 @@ impl Default for AgentConfig {
                 agent_version: "0.1.0".to_string(),
                 listen_address: default_listen_address(),
                 advertised_endpoint: String::new(),
+                lease_records: false,
                 bandwidth_ingress_mbps: 0,
                 bandwidth_egress_mbps: 0,
                 zone: String::new(),
+                provider_snapshot_interval: default_provider_snapshot_interval(),
+                provider_snapshot_emission: false,
             },
             security: SecuritySettings {
                 key_path: PathBuf::from("identity.key"),

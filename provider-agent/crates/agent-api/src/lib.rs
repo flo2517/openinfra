@@ -4399,6 +4399,8 @@ mod tests {
         stops: std::sync::Mutex<Vec<String>>,
         /// What a sample adds to the totals, and where.
         measures: Option<(Arc<LocalState>, u64)>,
+        /// When set, every stop is refused and nothing is recorded as stopped.
+        fail_stop: bool,
     }
 
     #[async_trait]
@@ -4407,6 +4409,9 @@ mod tests {
             anyhow::bail!("not used")
         }
         async fn stop(&self, workload_id: &str) -> anyhow::Result<()> {
+            if self.fail_stop {
+                anyhow::bail!("stop refused by the test executor");
+            }
             self.stops.lock().unwrap().push(workload_id.to_string());
             Ok(())
         }
@@ -4527,6 +4532,231 @@ mod tests {
         assert!(stops().is_empty());
         watch.poll(start + 3 * hour).await;
         assert_eq!(stops(), ["workload-7"]);
+    }
+
+    /// Collects what the tracing subscriber writes, so a test can read the
+    /// warning an operator reads in the Agent's log.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).expect("utf-8 log")
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Records the entries an escrow watch writes: `.0` the NOTICE entries and
+    /// `.1` the STOPPED entries, each as (workload, lease, payload).
+    #[derive(Default)]
+    struct NoticeRecorder(
+        std::sync::Mutex<Vec<(String, u64, String)>>,
+        std::sync::Mutex<Vec<(String, u64, String)>>,
+    );
+
+    impl escrowwatch::NoticeSink for NoticeRecorder {
+        fn notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.0.lock().unwrap().push((
+                workload_id.to_string(),
+                lease_id,
+                String::from_utf8(payload).expect("utf-8 payload"),
+            ));
+        }
+    }
+
+    impl escrowwatch::StopSink for NoticeRecorder {
+        fn stopped(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.1.lock().unwrap().push((
+                workload_id.to_string(),
+                lease_id,
+                String::from_utf8(payload).expect("utf-8 payload"),
+            ));
+        }
+    }
+
+    /// ADR-029 Amendment 2 §3 as an operator sees it: an exhausted escrow is
+    /// warned about once in the Agent's log, the workload is stopped one wait
+    /// later and not before, and the warning is not repeated while it waits.
+    #[tokio::test]
+    async fn an_exhausted_escrow_is_warned_once_then_stopped_one_wait_later() {
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        // A current-thread runtime runs every poll below on this thread, so
+        // this subscriber sees all of them.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Another test in this process may already have cached this log
+        // site as "off" while no subscriber was set (tests run in parallel).
+        tracing::callsite::rebuild_interest_cache();
+        let notices = Arc::new(NoticeRecorder::default());
+
+        let provider = [0x11; 32];
+        let chain = Arc::new(MockChain::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+        local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        let executor = Arc::new(StopRecorder::default());
+        let hour = Duration::from_secs(3_600);
+        let mut watch = escrowwatch::EscrowWatch::new(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            local_state,
+            Arc::clone(&executor) as Arc<dyn Executor>,
+            provider,
+            hour,
+        )
+        .with_notices(Arc::clone(&notices) as Arc<dyn escrowwatch::NoticeSink>)
+        .with_stops(Arc::clone(&notices) as Arc<dyn escrowwatch::StopSink>);
+        let start = std::time::Instant::now();
+        let set = |state: u8| {
+            chain.storage.lock().unwrap().insert(
+                agent_chain::payout::escrow_storage_key(7),
+                escrow_of_lease_7(provider, state),
+            );
+        };
+        let warnings = || logs.text().matches("cannot pay for more").count();
+        let stops = || executor.stops.lock().unwrap().clone();
+
+        // Funded: no warning and no stop.
+        set(0);
+        watch.poll(start).await;
+        assert_eq!(warnings(), 0);
+
+        // Degraded: one warning, with the wait it promises.
+        set(4);
+        watch.poll(start + 2 * hour).await;
+        assert_eq!(warnings(), 1);
+        assert!(
+            logs.text().contains("stops_in_secs=3600"),
+            "log: {}",
+            logs.text()
+        );
+        assert!(stops().is_empty());
+
+        // Still waiting: no second warning, no stop yet.
+        watch.poll(start + 3 * hour - Duration::from_secs(60)).await;
+        assert_eq!(warnings(), 1);
+        assert!(stops().is_empty());
+
+        // The wait is over: stopped, and the log says why.
+        watch.poll(start + 3 * hour).await;
+        assert_eq!(stops(), ["workload-7"]);
+        assert_eq!(warnings(), 1);
+        assert_eq!(
+            logs.text()
+                .matches("its escrow can pay nothing more")
+                .count(),
+            1
+        );
+
+        // The same warning, signed: one NOTICE for the lease and workload,
+        // with the cause and a planned stop one wait after it was written.
+        let recorded = notices.0.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "notices: {recorded:?}");
+        assert_eq!(recorded[0].0, "workload-7");
+        assert_eq!(recorded[0].1, 7);
+        assert!(
+            recorded[0]
+                .2
+                .starts_with(r#"{"cause":"ESCROW_EXHAUSTED","layout":2,"planned_stop_unix":"#),
+            "payload: {}",
+            recorded[0].2
+        );
+
+        // The stop, signed: one STOPPED entry with the reason for an exhausted escrow,
+        // written once the stop has happened (ADR-039 Amendment 6).
+        let stopped = notices.1.lock().unwrap().clone();
+        assert_eq!(stopped.len(), 1, "stopped entries: {stopped:?}");
+        assert_eq!(stopped[0].0, "workload-7");
+        assert_eq!(stopped[0].1, 7);
+        assert_eq!(
+            stopped[0].2,
+            r#"{"layout":2,"state":"STOPPED","stop_reason":"PROVIDER_STATEMENT"}"#
+        );
+    }
+
+    /// A stop that fails is not written: the entry would claim a stop that
+    /// did not happen. The watch tries again on its next wait.
+    #[tokio::test]
+    async fn a_failed_exhausted_stop_writes_no_stopped_entry() {
+        // The same warning site as the test above: give it a subscriber of its
+        // own so it does not leave that site cached as off for the other test.
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(LogCapture::default())
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let notices = Arc::new(NoticeRecorder::default());
+        let provider = [0x11; 32];
+        let chain = Arc::new(MockChain::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+        local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        let executor = Arc::new(StopRecorder {
+            fail_stop: true,
+            ..Default::default()
+        });
+        let hour = Duration::from_secs(3_600);
+        let mut watch = escrowwatch::EscrowWatch::new(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            local_state,
+            executor as Arc<dyn Executor>,
+            provider,
+            hour,
+        )
+        .with_notices(Arc::clone(&notices) as Arc<dyn escrowwatch::NoticeSink>)
+        .with_stops(Arc::clone(&notices) as Arc<dyn escrowwatch::StopSink>);
+        let start = std::time::Instant::now();
+        chain.storage.lock().unwrap().insert(
+            agent_chain::payout::escrow_storage_key(7),
+            escrow_of_lease_7(provider, 4),
+        );
+        watch.poll(start).await;
+        watch.poll(start + 2 * hour).await;
+
+        assert!(notices.1.lock().unwrap().is_empty());
+    }
+
+    /// The wait an operator gets when nothing is configured is one hour, as
+    /// ADR-029 Amendment 2 §3 says.
+    #[test]
+    fn the_default_exhausted_stop_wait_is_one_hour() {
+        assert_eq!(
+            agent_core::ChainSettings::default().exhausted_stop_secs,
+            3_600
+        );
     }
 
     /// Without any minimum terms, a lease whose money already ran out is not

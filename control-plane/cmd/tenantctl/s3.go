@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -233,8 +234,28 @@ func runS3Serve(args []string, stderr io.Writer) error {
 	}()
 	fmt.Fprintf(stderr, "tenantctl s3: serving http://%s. Back up %s: it holds the only copy of each object's wrapped key.\n",
 		listener.Addr(), *buckets)
+	// The gateway holds no wallet: what S3 clients write is published by the
+	// tenant (ADR-074 §1).
+	reportUnpublished(*buckets, stderr)
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	reportUnpublished(*buckets, stderr)
 	return nil
+}
+
+// reportUnpublished names the published buckets that have moved ahead of
+// their list.
+func reportUnpublished(directory string, stderr io.Writer) {
+	indexes, err := filepath.Glob(filepath.Join(directory, "*.json"))
+	if err != nil {
+		return
+	}
+	for _, index := range indexes {
+		store, err := tenantobjects.Open(tenantobjects.Config{IndexPath: index})
+		if err != nil {
+			continue
+		}
+		remindToPublish(store, stderr)
+	}
 }
