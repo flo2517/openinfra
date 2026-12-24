@@ -614,6 +614,8 @@ functions:
   reserved: []
   max_delivered: 4
   max_delivered_memory_mb: 512
+tenant_callers:
+  enabled: true
 tenant_listener:
   enabled: true
   address: 127.0.0.1:${port}
@@ -1079,6 +1081,16 @@ start_chain_mode_agent() {
   if [[ -n "$extra_section" ]]; then
     append_section "$work_dir/config.yaml" "$extra_section"
   fi
+  # Dev opt-in for suites whose mailbox is loopback (suite 98): on-chain locators on loopback are
+  # refused by the address policy (#300) unless chain.allow_non_public_locators_dev is set. Set
+  # before the join, so the pull watcher reads it at start. Off unless the suite asks for it.
+  if [[ "${E2E_AGENT_ALLOW_LOOPBACK_LOCATORS:-}" == "1" ]]; then
+    sed -i '/^  allow_non_public_locators_dev:/d' "$work_dir/config.yaml"
+    sed -i '/^chain:/a\  allow_non_public_locators_dev: true' "$work_dir/config.yaml"
+    grep -q "^  allow_non_public_locators_dev: true$" "$work_dir/config.yaml" \
+      || { log "config.yaml: the loopback locator opt-in was not written"; return 1; }
+  fi
+
 
   # ADR-046 §2 operational float, BEFORE the join (owner decision
   # 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: "No Control
