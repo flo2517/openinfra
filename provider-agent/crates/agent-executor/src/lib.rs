@@ -22,7 +22,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 pub use bandwidth::WorkloadBandwidth;
 use bollard::container::{
-    Config, CreateContainerOptions, MemoryStatsStats, RemoveContainerOptions, StopContainerOptions,
+    Config, CreateContainerOptions, LogsOptions, MemoryStatsStats, RemoveContainerOptions,
+    StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig};
@@ -227,6 +228,18 @@ pub trait ContainerEngine: Send + Sync {
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
     /// Every image reference Docker holds on this host.
     async fn image_references(&self) -> Result<Vec<String>, ExecutorError>;
+    /// BR15: the numeric id of `user` in `image`, read by a throwaway container that runs the image's own
+    /// `id` binary. `None` when the image has no such user. An engine that cannot do this answers an error,
+    /// so the owner of a file is never assumed.
+    async fn image_user_uid(
+        &self,
+        _image: &str,
+        _user: &str,
+    ) -> Result<Option<u32>, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read the users of an image".to_string(),
+        ))
+    }
     /// Removes the quota volumes a workload's containers left behind: a
     /// container removed by someone else does not take them with it.
     async fn remove_workload_volumes(&self, _workload_id: &str) -> Result<(), ExecutorError> {
@@ -1050,6 +1063,110 @@ impl BollardEngine {
             })
     }
 
+    /// BR15: runs the image's own `id -u <user>` in a throwaway container with no network and no
+    /// capabilities, and reads its output. A missing user is `None`.
+    async fn read_image_user(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        if user.is_empty()
+            || !user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(ExecutorError::InvalidRequest(
+                "the user name is not a plain name".to_string(),
+            ));
+        }
+        let options = CreateContainerOptions {
+            name: format!("openinfra-user-{}", uuid::Uuid::new_v4()),
+            platform: None,
+        };
+        let config = Config {
+            image: Some(image.to_string()),
+            entrypoint: Some(vec!["id".to_string()]),
+            cmd: Some(vec!["-u".to_string(), user.to_string()]),
+            labels: Some(HashMap::from([(
+                "openinfra.probe".to_string(),
+                "true".to_string(),
+            )])),
+            host_config: Some(HostConfig {
+                network_mode: Some("none".to_string()),
+                pids_limit: Some(16),
+                security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = match self
+            .docker
+            .create_container(Some(options.clone()), config.clone())
+            .await
+        {
+            Ok(created) => created.id,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_image(image).await?;
+                self.docker
+                    .create_container(Some(options), config)
+                    .await
+                    .map_err(engine_error)?
+                    .id
+            }
+            Err(error) => return Err(engine_error(error)),
+        };
+        let outcome = async {
+            self.docker
+                .start_container::<String>(&id, None)
+                .await
+                .map_err(engine_error)?;
+            let code = match self.docker.wait_container::<String>(&id, None).next().await {
+                Some(Ok(response)) => response.status_code,
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => code,
+                Some(Err(error)) => return Err(engine_error(error)),
+                None => {
+                    return Err(ExecutorError::Engine(
+                        "the user lookup reported no exit status".to_string(),
+                    ))
+                }
+            };
+            if code != 0 {
+                return Ok(None);
+            }
+            let mut logs = self.docker.logs::<String>(
+                &id,
+                Some(LogsOptions::<String> {
+                    stdout: true,
+                    ..Default::default()
+                }),
+            );
+            let mut out = String::new();
+            while let Some(chunk) = logs.next().await {
+                out.push_str(&chunk.map_err(engine_error)?.to_string());
+            }
+            Ok(out.trim().parse::<u32>().ok())
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(30), outcome)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ExecutorError::Engine(
+                    "the user lookup did not finish".to_string(),
+                ))
+            });
+        let _ = self
+            .docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        outcome
+    }
+
     /// Runs a shell script in a throwaway, capability-less container of the
     /// probe image. Returns its exit code.
     async fn run_probe(
@@ -1336,6 +1453,10 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 
 #[async_trait]
 impl ContainerEngine for BollardEngine {
+    async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        self.read_image_user(image, user).await
+    }
+
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         // ADR-052 Stage 0 (issue #345): the image must be present locally
         // under the pinned digest before the container is created. This
@@ -6720,6 +6841,26 @@ mod tests {
             .expect_err("no rules");
         assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
         assert!(!engine.observations.lock().expect("lock")[&id].running);
+    }
+
+    /// BR15, run by hand against a real Docker host: the postgres user's id is read from the image itself.
+    /// `cargo test -p agent-executor image_user_uid_real -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs a Docker host with the postgres image"]
+    async fn image_user_uid_real() {
+        let engine = BollardEngine::connect().expect("docker");
+        let uid = engine
+            .image_user_uid("postgres:16", "postgres")
+            .await
+            .expect("lookup");
+        assert_eq!(uid, Some(999));
+        assert_eq!(
+            engine
+                .image_user_uid("postgres:16", "nobody-here")
+                .await
+                .expect("lookup"),
+            None
+        );
     }
 
     #[tokio::test]
