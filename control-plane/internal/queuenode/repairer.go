@@ -1,12 +1,15 @@
 package queuenode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 )
 
@@ -18,8 +21,10 @@ type RepairQuery struct {
 	Sequence   uint64
 	Challenge  [32]byte
 	ReplicaSet [][]byte // the provider accounts the admission committed to
-	MaxEntries uint32
-	MaxBytes   uint32
+	// Certificate is the caller's replica certificate (ADR-084 Amendment 2): the answering node checks it.
+	Certificate []byte
+	MaxEntries  uint32
+	MaxBytes    uint32
 }
 
 // RepairBody is one body a peer returned. The caller checks it, never trusts it.
@@ -33,6 +38,8 @@ type RepairBody struct {
 // production; tests implement it in process.
 type RepairPeer interface {
 	Name() string
+	// Provider is the provider account this peer was configured for. An answer must name it (QG99).
+	Provider() [32]byte
 	// Answer returns the peer's answer for the query's sequence, and found=false when it holds no entry.
 	Answer(ctx context.Context, q RepairQuery) (queuestore.RepairAnswer, bool, error)
 	// Read returns bodies from the query's sequence on, in order, within the peer's own limits.
@@ -55,6 +62,9 @@ type Repairer struct {
 	// PresentKey returns a provider's present node key at the checker's own finalized head
 	// (ADR-049 Amendment 6, QG73). An answer must be signed by that key. A failed read refuses.
 	PresentKey func(provider [32]byte) ([32]byte, error)
+	// CallerCert is this replica's own replica certificate, attached to every repair request. Its
+	// key signs the requests (the transport's business); it is never the provider's account key.
+	CallerCert []byte
 	// Producers are the producer's composite public keys from the policy. The body's signature
 	// is checked against the one whose short id is the producer.
 	Producers [][]byte
@@ -68,6 +78,11 @@ type RepairReport struct {
 	Stored   int
 	Last     uint64 // highest sequence stored or confirmed present
 }
+
+// ErrNotHeld reports that at least W peers answered that they do not hold a sequence, so no quorum
+// holds it. It is final for this replica (QG84): it was removed by retention everywhere, or never
+// stored, and no repair can bring it back. The replica must not loop on it.
+var ErrNotHeld = errors.New("repair: no quorum holds this sequence (removed by retention or never stored); not repairable here")
 
 // ErrRepairFork reports that a healthy replica quorum holds a different entry at a sequence the
 // replica already has. Both entries are kept on disk as a fork proof; nothing is chosen.
@@ -119,14 +134,21 @@ func (r *Repairer) Repair(ctx context.Context, queueID []byte, producer [32]byte
 				continue
 			}
 			// Keep both: Append records the proof of the conflict and refuses with ErrFork.
-			_ = r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext)
+			// A write error here is not a fork: it is reported as such, and the fork proof may be missing.
+			if err := r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext); err != nil && !errors.Is(err, queuestore.ErrFork) {
+				return rep, fmt.Errorf("repair: keep the quorum entry at sequence %d: %w", seq, err)
+			}
 			return rep, ErrRepairFork{Sequence: seq, LocalHash: localHash, QuorumHash: accepted.EntryHash,
 				LocalSignature: local.Signature, QuorumSignature: accepted.Signature}
 		}
-		if err := r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext); err != nil {
+		// A normal send may have stored the same entry meanwhile (QG90): that is the same entry, not an error.
+		err = r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext)
+		if err != nil && !errors.Is(err, queuestore.ErrAlreadyStored) {
 			return rep, fmt.Errorf("repair: store sequence %d: %w", seq, err)
 		}
-		rep.Stored++
+		if err == nil {
+			rep.Stored++
+		}
 		rep.Last = seq
 	}
 	return rep, nil
@@ -143,34 +165,37 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
 	}
-	// Present keys at the checker's own head: an answer must be signed by the provider's key then.
+	// QG99: the members of the set are the node keys that the answers prove. An answer is signed by a
+	// node key, and that key is named by the replica certificate the provider's present key signed.
+	// A provider whose answer has no such certificate counts for nothing (QG88 and QG99).
 	var set []queuestore.ReplicaRef
-	for _, p := range r.ReplicaSet {
-		var prov [32]byte
-		copy(prov[:], p)
-		// QG88: an unreadable key is no vote, not a failed repair. That provider's answers have no
-		// member key to match, so they count for nothing, and the other providers still can.
-		key, err := r.PresentKey(prov)
-		if err != nil {
-			continue
-		}
-		set = append(set, queuestore.ReplicaRef{Key: key, Provider: prov})
-	}
-	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet}
+	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	var answers []queuestore.RepairAnswer
+	notHeld := 0 // peers that answered, and said they hold no such entry
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer
 	for _, p := range r.Peers {
 		pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
 		a, found, err := p.Answer(pctx, q)
 		pcancel()
+		if err == nil && !found {
+			notHeld++
+		}
 		if err != nil || !found {
 			continue
 		}
+		member, err := r.verifyAnswer(a, p.Provider())
+		if err != nil {
+			continue
+		}
 		answers = append(answers, a)
+		set = append(set, member)
 		bodyPeers = append(bodyPeers, p)
 	}
 	if len(answers) < r.W {
+		if notHeld >= r.W {
+			return queuestore.AcceptedRepair{}, fmt.Errorf("%w (sequence %d)", ErrNotHeld, seq)
+		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
 	}
 	var lastErr error
@@ -217,4 +242,43 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 		}
 	}
 	return errors.New("no listed producer key matches this entry")
+}
+
+// maxRepairCertBytes bounds an answer's certificate before it is parsed (QG99).
+const maxRepairCertBytes = 4096
+
+// verifyAnswer checks that an answer comes from the provider the peer was configured for and from the
+// node key that the provider's present key certified for that provider. It returns the member the
+// answer proves: the node key, listed under the provider (QG99). An answer that does not verify is no vote.
+func (r *Repairer) verifyAnswer(a queuestore.RepairAnswer, asked [32]byte) (queuestore.ReplicaRef, error) {
+	if a.Provider != asked {
+		return queuestore.ReplicaRef{}, errors.New("answer names another provider than the peer it came from")
+	}
+	listed := false
+	for _, p := range r.ReplicaSet {
+		if len(p) == 32 && bytes.Equal(p, asked[:]) {
+			listed = true
+		}
+	}
+	if !listed {
+		return queuestore.ReplicaRef{}, errors.New("the answering provider is not in the replica set")
+	}
+	if len(a.Certificate) == 0 || len(a.Certificate) > maxRepairCertBytes {
+		return queuestore.ReplicaRef{}, errors.New("answer has no usable replica certificate")
+	}
+	c, err := queuereplica.ParseCertificate(a.Certificate)
+	if err != nil {
+		return queuestore.ReplicaRef{}, err
+	}
+	if c.Provider != asked || c.Genesis != r.Genesis || c.NodeKey != a.Key {
+		return queuestore.ReplicaRef{}, errors.New("certificate does not name this provider, group and node key")
+	}
+	present, err := r.PresentKey(asked)
+	if err != nil {
+		return queuestore.ReplicaRef{}, err
+	}
+	if err := queuereplica.Verify(c, r.Genesis, asked, present, time.Now()); err != nil {
+		return queuestore.ReplicaRef{}, err
+	}
+	return queuestore.ReplicaRef{Key: a.Key, Provider: asked}, nil
 }

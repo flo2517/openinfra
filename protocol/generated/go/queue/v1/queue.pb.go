@@ -36,9 +36,11 @@ type RepairAnswerRequest struct {
 	Challenge   []byte                 `protobuf:"bytes,4,opt,name=challenge,proto3" json:"challenge,omitempty"` // 32 bytes
 	// The five provider accounts of the replica set. The node recomputes the admitted commitment
 	// from them, and the caller must be one of them.
-	ReplicaSet    [][]byte `protobuf:"bytes,5,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ReplicaSet [][]byte `protobuf:"bytes,5,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`
+	// The caller's replica certificate (ADR-084 Amendment 2): provider-signed, naming the node key that signs the request.
+	ReplicaCertificate []byte `protobuf:"bytes,6,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *RepairAnswerRequest) Reset() {
@@ -106,17 +108,25 @@ func (x *RepairAnswerRequest) GetReplicaSet() [][]byte {
 	return nil
 }
 
+func (x *RepairAnswerRequest) GetReplicaCertificate() []byte {
+	if x != nil {
+		return x.ReplicaCertificate
+	}
+	return nil
+}
+
 // found is false when this replica does not hold the sequence; then nothing else is set.
 type RepairAnswerResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Found         bool                   `protobuf:"varint,1,opt,name=found,proto3" json:"found,omitempty"`
-	EntryHash     []byte                 `protobuf:"bytes,2,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"`    // 32 bytes
-	Height        uint64                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                          // finalized height the answer was read at
-	ReplicaKey    []byte                 `protobuf:"bytes,4,opt,name=replica_key,json=replicaKey,proto3" json:"replica_key,omitempty"` // 32 bytes, the node key that signs
-	Provider      []byte                 `protobuf:"bytes,5,opt,name=provider,proto3" json:"provider,omitempty"`                       // 32 bytes, the provider account the node key is listed under
-	Signature     []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`                     // 64 bytes over RepairAnswerMessage
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Found              bool                   `protobuf:"varint,1,opt,name=found,proto3" json:"found,omitempty"`
+	EntryHash          []byte                 `protobuf:"bytes,2,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"`                            // 32 bytes
+	Height             uint64                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                                  // finalized height the answer was read at
+	ReplicaKey         []byte                 `protobuf:"bytes,4,opt,name=replica_key,json=replicaKey,proto3" json:"replica_key,omitempty"`                         // 32 bytes, the node key that signs
+	Provider           []byte                 `protobuf:"bytes,5,opt,name=provider,proto3" json:"provider,omitempty"`                                               // 32 bytes, the provider account the node key is listed under
+	Signature          []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`                                             // 64 bytes over RepairAnswerMessage
+	ReplicaCertificate []byte                 `protobuf:"bytes,7,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"` // the node's certificate, signed by the provider's present key (QG99); empty when refused
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *RepairAnswerResponse) Reset() {
@@ -191,16 +201,24 @@ func (x *RepairAnswerResponse) GetSignature() []byte {
 	return nil
 }
 
+func (x *RepairAnswerResponse) GetReplicaCertificate() []byte {
+	if x != nil {
+		return x.ReplicaCertificate
+	}
+	return nil
+}
+
 type RepairReadRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	QueueId       []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
-	ProducerKey   []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
-	FromSequence  uint64                 `protobuf:"varint,3,opt,name=from_sequence,json=fromSequence,proto3" json:"from_sequence,omitempty"`
-	MaxEntries    uint32                 `protobuf:"varint,4,opt,name=max_entries,json=maxEntries,proto3" json:"max_entries,omitempty"` // the node caps this too
-	MaxBytes      uint32                 `protobuf:"varint,5,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`       // the node caps this too; a body larger than the cap ends the run
-	ReplicaSet    [][]byte               `protobuf:"bytes,6,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`  // as in RepairAnswerRequest
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	QueueId            []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey        []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
+	FromSequence       uint64                 `protobuf:"varint,3,opt,name=from_sequence,json=fromSequence,proto3" json:"from_sequence,omitempty"`
+	MaxEntries         uint32                 `protobuf:"varint,4,opt,name=max_entries,json=maxEntries,proto3" json:"max_entries,omitempty"`                        // the node caps this too
+	MaxBytes           uint32                 `protobuf:"varint,5,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`                              // the node caps this too; a body larger than the cap ends the run
+	ReplicaSet         [][]byte               `protobuf:"bytes,6,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`                         // as in RepairAnswerRequest
+	ReplicaCertificate []byte                 `protobuf:"bytes,7,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"` // as in RepairAnswerRequest
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *RepairReadRequest) Reset() {
@@ -271,6 +289,13 @@ func (x *RepairReadRequest) GetMaxBytes() uint32 {
 func (x *RepairReadRequest) GetReplicaSet() [][]byte {
 	if x != nil {
 		return x.ReplicaSet
+	}
+	return nil
+}
+
+func (x *RepairReadRequest) GetReplicaCertificate() []byte {
+	if x != nil {
+		return x.ReplicaCertificate
 	}
 	return nil
 }
@@ -1589,14 +1614,15 @@ var File_openinfra_queue_v1_queue_proto protoreflect.FileDescriptor
 
 const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\n" +
-	"\x1eopeninfra/queue/v1/queue.proto\x12\x12openinfra.queue.v1\"\xae\x01\n" +
+	"\x1eopeninfra/queue/v1/queue.proto\x12\x12openinfra.queue.v1\"\xdf\x01\n" +
 	"\x13RepairAnswerRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +
 	"\bsequence\x18\x03 \x01(\x04R\bsequence\x12\x1c\n" +
 	"\tchallenge\x18\x04 \x01(\fR\tchallenge\x12\x1f\n" +
 	"\vreplica_set\x18\x05 \x03(\fR\n" +
-	"replicaSet\"\xbe\x01\n" +
+	"replicaSet\x12/\n" +
+	"\x13replica_certificate\x18\x06 \x01(\fR\x12replicaCertificate\"\xef\x01\n" +
 	"\x14RepairAnswerResponse\x12\x14\n" +
 	"\x05found\x18\x01 \x01(\bR\x05found\x12\x1d\n" +
 	"\n" +
@@ -1605,7 +1631,8 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\vreplica_key\x18\x04 \x01(\fR\n" +
 	"replicaKey\x12\x1a\n" +
 	"\bprovider\x18\x05 \x01(\fR\bprovider\x12\x1c\n" +
-	"\tsignature\x18\x06 \x01(\fR\tsignature\"\xd5\x01\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\x12/\n" +
+	"\x13replica_certificate\x18\a \x01(\fR\x12replicaCertificate\"\x86\x02\n" +
 	"\x11RepairReadRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12#\n" +
@@ -1614,7 +1641,8 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"maxEntries\x12\x1b\n" +
 	"\tmax_bytes\x18\x05 \x01(\rR\bmaxBytes\x12\x1f\n" +
 	"\vreplica_set\x18\x06 \x03(\fR\n" +
-	"replicaSet\"L\n" +
+	"replicaSet\x12/\n" +
+	"\x13replica_certificate\x18\a \x01(\fR\x12replicaCertificate\"L\n" +
 	"\x12RepairReadResponse\x126\n" +
 	"\x06bodies\x18\x01 \x03(\v2\x1e.openinfra.queue.v1.RepairBodyR\x06bodies\"\x9d\x02\n" +
 	"\n" +

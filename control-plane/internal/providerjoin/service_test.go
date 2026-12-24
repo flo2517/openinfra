@@ -40,7 +40,7 @@ type memoryCertificate struct {
 	rotations  uint64
 }
 
-func (r *memoryRepository) RecordCertificate(_ context.Context, serial, providerID string, rotations uint64) error {
+func (r *memoryRepository) RecordCertificate(_ context.Context, serial, providerID string, rotations uint64, _ time.Time) error {
 	if r.failRecordCertificate {
 		return errors.New("certificate record store is down")
 	}
@@ -63,7 +63,7 @@ func (r *memoryRepository) ProviderRotations(_ context.Context, providerID strin
 	return r.providerRotations[providerID], nil
 }
 
-func (r *memoryRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string) error {
+func (r *memoryRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string, expiresAt time.Time) error {
 	current, rotations, found, _ := r.CertificateRecord(ctx, currentSerial)
 	if !found || current != providerID {
 		return ErrCertificateNotRecorded
@@ -72,7 +72,7 @@ func (r *memoryRepository) RenewCertificateRecord(ctx context.Context, providerI
 	if rotations != present {
 		return ErrCertificateStale
 	}
-	return r.RecordCertificate(ctx, newSerial, providerID, rotations)
+	return r.RecordCertificate(ctx, newSerial, providerID, rotations, expiresAt)
 }
 
 func (r *memoryRepository) ChargeChainRead(_ context.Context, challengeID string, max int) (bool, error) {
