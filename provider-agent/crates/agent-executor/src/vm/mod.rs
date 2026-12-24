@@ -144,6 +144,38 @@ impl VmExecutor {
     ) -> Result<Self, ExecutorError> {
         // VH2: hands each VM's files to the VMM account, which only root can do.
         check_agent_privilege(unsafe_effective_uid())?;
+        // ADR-079 amendment 1: the VMs' addresses come from an operator subnet, and their
+        // traffic is confined by the shared isolation table, which must be loaded.
+        let vm_subnet = settings.vm_subnet.as_deref().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_SUBNET is not set".to_string(),
+            )
+        })?;
+        // VH2: the VMM's folders must lie outside the Agent's state directory, which only root reads.
+        if settings
+            .vm_sockets_dir
+            .components()
+            .any(|part| part.as_os_str() == ".openinfra-state")
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_SOCKETS_DIR {} is inside the Agent's state directory; use a folder of its own, such as /var/lib/openinfra-vm",
+                settings.vm_sockets_dir.display()
+            )));
+        }
+        let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
+        subnet.check_no_overlap(&network::host_ipv4_networks()?)?;
+        let forwarding =
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+        if !firewall::ip_forwarding_enabled(&forwarding) {
+            return Err(ExecutorError::Engine(
+                "the VM backend is refused: IPv4 forwarding is off (net.ipv4.ip_forward must be 1)"
+                    .to_string(),
+            ));
+        }
+        let runner: Arc<dyn crate::rate_limit::CommandRunner> =
+            Arc::new(crate::rate_limit::SystemCommandRunner);
+        firewall::check_isolation_loaded(runner.as_ref())?;
+        cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         let engine = Arc::new(cloud_hypervisor::CloudHypervisorEngine::connect(
             settings.cloud_hypervisor_binary.clone(),
             settings.vm_sockets_dir.clone(),
@@ -155,6 +187,7 @@ impl VmExecutor {
                 kvm_group: settings.vmm_kvm_group.clone(),
                 seccomp: true,
             },
+            Some(cloud_hypervisor::VmNetwork { subnet, runner }),
         )?);
         if settings.vm_disk_limit_bytes == 0
             || settings.vm_disk_limit_bytes > disk::MAX_VM_DISK_BYTES

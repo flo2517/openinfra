@@ -76,7 +76,11 @@ pub fn load_guard(
     path: &Path,
     script: &str,
 ) -> Result<(), ExecutorError> {
-    std::fs::write(path, script)
+    use std::io::Write as _;
+    let _ = std::fs::remove_file(path);
+    let mut file = super::disk::create_new_no_follow(path)
+        .map_err(|error| ExecutorError::Engine(format!("writing the VM guard: {error}")))?;
+    file.write_all(script.as_bytes())
         .map_err(|error| ExecutorError::Engine(format!("writing the VM guard: {error}")))?;
     let output = runner
         .run(

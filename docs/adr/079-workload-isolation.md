@@ -214,3 +214,18 @@ with their own addressing.
    guest address (anti-spoofing). The rules are loaded before the VM starts. If they cannot be
    loaded, the VM does not start.
 4. **Tests.** CI checks that a guest cannot reach the host's own services or a second guest.
+5. **Taps.** A VM's tap takes the container bridge prefix (`oinfra` plus eight hex digits), so the
+   shared isolation table (section 1) already applies to it.
+6. **Folders (VH2, VH9).** Each VM has its own folder under `/var/lib/openinfra-vm`, outside the
+   Agent's state directory (`.openinfra-state`, root-only). The folder holds the VM's socket, copy,
+   seed and guard file, and is handed to the VMM account by descriptor. The slot record sits in the
+   sockets root, which the VMM cannot write. A folder under the state directory is refused.
+7. **Confinement (VH9).** The VMM runs under Landlock: `--landlock --landlock-rules` grants read and
+   write only on its own folder, its firmware, `/dev/kvm` and `/dev/net/tun`. The Agent refuses the
+   VM backend unless the binary lists `--landlock` and the kernel's LSM list includes `landlock`. There
+   is no unconfined fallback.
+8. **Files (VH10).** The copy, the seed and the folder are created without following a link, and
+   their owner and mode are set through the open descriptor, never by path.
+9. **Start and stop.** The guard is loaded before the VMM starts; a failed load, or any later failed
+   step, removes what was done. Remove deletes the guard tables, the seed, the guard file, the slot
+   record and the folder.

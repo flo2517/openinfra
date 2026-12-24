@@ -1120,7 +1120,9 @@ fn default_cloud_hypervisor_binary() -> PathBuf {
 }
 
 fn default_vm_sockets_dir() -> PathBuf {
-    PathBuf::from(".openinfra-state/vm-sockets")
+    // VH2: outside the Agent's state directory, which is root-only, so the VMM account can
+    // reach its own folder.
+    PathBuf::from("/var/lib/openinfra-vm")
 }
 
 fn default_vm_disk_limit_bytes() -> u64 {

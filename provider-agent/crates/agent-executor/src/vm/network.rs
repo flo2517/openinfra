@@ -114,11 +114,12 @@ pub fn overlaps(a: Ipv4Addr, a_prefix: u8, b: Ipv4Addr, b_prefix: u8) -> bool {
     (u32::from(a) & mask(shorter)) == (u32::from(b) & mask(shorter))
 }
 
-/// The file that records a VM's slot, next to its sockets. It is the record of which
+/// The file that records a VM's slot, in the sockets root (not in the VM's own folder, which
+/// the VMM can write). It is the record of which
 /// slot a VM holds across an Agent restart, so a restarted Agent never hands a slot in
 /// use to a second VM.
-pub fn slot_file(socket_path: &Path) -> std::path::PathBuf {
-    socket_path.with_extension("slot")
+pub fn slot_file(root: &Path, name: &str) -> std::path::PathBuf {
+    root.join(format!("{name}.slot"))
 }
 
 /// The lowest slot below `capacity` that no `*.slot` file in `folder` holds. A slot file
