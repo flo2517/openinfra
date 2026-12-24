@@ -276,6 +276,9 @@ impl LeaseEntry {
 #[derive(Debug, Default)]
 pub struct LeaseLayers {
     by_key: BTreeMap<LeaseKey, LeaseEntry>,
+    /// IL14: the chain and the commitment each lease's layers were stored for. A lease number is
+    /// unique on one chain only: after a chain reset the same number is another lease.
+    bindings: BTreeMap<LeaseKey, ([u8; 32], [u8; 32])>,
     by_name: BTreeMap<LeaseName, LeaseKey>,
     /// References of ended leases that Docker still holds. Kept until Docker
     /// confirms the removal, and retried at the next lease end and at start (IW1).
@@ -559,6 +562,32 @@ impl LeaseLayers {
         let ended = self.end_lease_number(key.lease, mirror);
         self.fetches.refuse(key, reason);
         ended
+    }
+
+    /// IL14: binds a lease's layers to the chain (genesis) and the lease commitment they were
+    /// stored for. Layers stored under another binding belong to another lease with the same
+    /// number, so they are given back and the new lease starts clean. Returns the layers given
+    /// back, or `None` when nothing was. The caller only binds a lease no workload record holds.
+    pub fn bind(
+        &mut self,
+        key: LeaseKey,
+        genesis: [u8; 32],
+        commitment: [u8; 32],
+        mirror: &str,
+    ) -> Option<EndedLease> {
+        let wanted = (genesis, commitment);
+        match self.bindings.get(&key) {
+            Some(held) if *held == wanted => None,
+            Some(_) => {
+                let ended = self.end_lease(key, mirror);
+                self.bindings.insert(key, wanted);
+                Some(ended)
+            }
+            None => {
+                self.bindings.insert(key, wanted);
+                None
+            }
+        }
     }
 
     /// The background fetches of the delivery path (ID4).
@@ -847,6 +876,45 @@ mod tests {
             tenant: TenantAccount::from_committed_lease([7u8; 32]),
             lease,
         }
+    }
+
+    /// IL14: a lease number that comes back on a new chain starts clean: a refusal or a fetch
+    /// state kept for the old lease does not answer for the new one.
+    #[test]
+    fn il14_a_new_chain_binding_clears_what_the_old_lease_kept() {
+        let mut layers = LeaseLayers::new();
+        assert!(layers
+            .bind(key(31), [1; 32], [9; 32], "127.0.0.1:5055")
+            .is_none());
+        layers
+            .fetches()
+            .refuse(key(31), "refused on the old chain".to_string());
+        let ended = layers.bind(key(31), [2; 32], [9; 32], "127.0.0.1:5055");
+        assert!(
+            ended.is_some(),
+            "a new genesis gives the old lease's layers back"
+        );
+        assert!(!matches!(
+            layers.fetches().ask(key(31), Instant::now()),
+            FetchAnswer::Refused(_)
+        ));
+    }
+
+    /// IL14: the same chain and commitment keep what is held, and nothing is given back.
+    #[test]
+    fn il14_the_same_binding_keeps_its_layers() {
+        let mut layers = LeaseLayers::new();
+        layers.bind(key(32), [1; 32], [9; 32], "127.0.0.1:5055");
+        layers
+            .fetches()
+            .refuse(key(32), "refused for good".to_string());
+        assert!(layers
+            .bind(key(32), [1; 32], [9; 32], "127.0.0.1:5055")
+            .is_none());
+        assert!(matches!(
+            layers.fetches().ask(key(32), Instant::now()),
+            FetchAnswer::Refused(_)
+        ));
     }
 
     /// IL11: a refusal for good is kept after its lease ends. Recorded before the end, the end

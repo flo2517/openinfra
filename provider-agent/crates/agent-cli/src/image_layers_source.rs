@@ -374,6 +374,34 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
         self.abandoned_with(lease_id, None).await;
     }
 
+    async fn bind(
+        &self,
+        tenant: TenantAccount,
+        lease_id: u64,
+        genesis: [u8; 32],
+        commitment: [u8; 32],
+    ) {
+        let ended = match self.records.write() {
+            Ok(mut guard) => guard.bind(
+                agent_core::lease_layers::LeaseKey {
+                    tenant,
+                    lease: lease_id,
+                },
+                genesis,
+                commitment,
+                &self.mirror,
+            ),
+            Err(_) => return,
+        };
+        if let Some(ended) = ended {
+            tracing::warn!(
+                lease_id,
+                "image layers: stored for another chain's lease; given back"
+            );
+            self.delete_ended_blobs(&ended);
+        }
+    }
+
     async fn kept_leases(&self) -> Vec<u64> {
         match self.records.read() {
             Ok(guard) => {
