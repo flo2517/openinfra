@@ -1,0 +1,27 @@
+name: KVM probe (manual)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: What the runner offers
+        run: |
+          set -x
+          id
+          uname -a
+          grep -c -E 'vmx|svm' /proc/cpuinfo || true
+          ls -la /dev/kvm || echo "no /dev/kvm"
+          sudo apt-get -qq update >/dev/null 2>&1 || true
+          ls -la /dev/kvm || true
+      - name: Open it after a udev rule
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo usermod -aG kvm "$USER" || true
+          ls -la /dev/kvm || echo "still no /dev/kvm"
+          sg kvm -c 'test -r /dev/kvm && test -w /dev/kvm && echo "open for read and write: yes" || echo "open for read and write: no"'
