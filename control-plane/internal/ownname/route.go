@@ -12,6 +12,10 @@ const (
 
 // Decl is one declaration on a name and the outcome agreed for it this round.
 // The slice order is the order in which the gateway recorded the declarations.
+//
+// ID is the record hash h of the declaration, never its revision or digest. The
+// customer's tool renews a declaration each day with the same h, so a renewal does
+// not change the ID and does not cut the route.
 type Decl struct {
 	ID      string
 	Outcome Outcome
@@ -30,8 +34,9 @@ type NameState struct {
 // declarations cannot be routed together.
 func DecideName(st NameState, now time.Time, decls []Decl) NameState {
 	// A time after now (the clock was set back) closes the route: the safe side.
+	// It then goes on, so a declaration whose string is present opens in this same round.
 	if st.LastAgreed.After(now) || st.AbsentSince.After(now) {
-		return NameState{}
+		st = NameState{}
 	}
 	outcome := func(id string) Outcome {
 		for _, d := range decls {

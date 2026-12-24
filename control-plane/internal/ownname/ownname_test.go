@@ -284,9 +284,11 @@ func TestQuotaUsedUpCloses(t *testing.T) {
 func TestAClockSetBackCloses(t *testing.T) {
 	sh := hashOf(28)
 	p := decls(three(present(sh), present(sh), silent()), three(silent(), silent(), silent()), sh, hashOf(29))
+	// The clock went back: the state is reset, and the present string opens again in
+	// the same round, so the route is not cut for a whole round.
 	st := DecideName(NameState{Routed: "seller", LastAgreed: t0.Add(time.Hour)}, t0, p)
-	if st.Routed != "" {
-		t.Fatal("a time later than now kept the route")
+	if st.Routed != "seller" || !st.LastAgreed.Equal(t0) {
+		t.Fatalf("after a clock set back: routed %q, last agreed %v; want seller reopened at %v", st.Routed, st.LastAgreed, t0)
 	}
 }
 
@@ -308,5 +310,15 @@ func TestDN16EndedRouteWithNoOneElseCloses(t *testing.T) {
 	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), none)
 	if st.Routed != "" {
 		t.Fatalf("routed %q after its declaration ended, want closed at once", st.Routed)
+	}
+}
+
+func TestAClockSetBackOpensAPresentStringInTheSameRound(t *testing.T) {
+	bh := hashOf(34)
+	p := decls(three(silent(), silent(), silent()), three(present(bh), present(bh), silent()), hashOf(35), bh)
+	p = p[1:]
+	st := DecideName(NameState{Routed: "buyer", LastAgreed: t0.Add(time.Hour)}, t0, p)
+	if st.Routed != "buyer" {
+		t.Fatalf("routed %q after a clock set back, want buyer opened in the same round", st.Routed)
 	}
 }
