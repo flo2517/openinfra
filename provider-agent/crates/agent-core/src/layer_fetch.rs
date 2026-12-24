@@ -398,8 +398,94 @@ pub const MANIFEST_CAP_BYTES: u64 = 4 * 1024 * 1024;
 
 /// FN13: the most bytes one image may unpack to, summed over its layers (the config is not a layer).
 /// A small compressed layer can unpack to fill the disk when it is pulled, so the unpacked size is
-/// bounded as well as the stored one.
-pub const DEFAULT_UNPACKED_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// bounded as well as the stored one. 10 GiB by default; the provider sets it with
+/// OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES. A manifest does not declare the unpacked size, so this cap
+/// is the bound the room check counts before a download.
+pub const DEFAULT_UNPACKED_CAP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// The free space the room check (see [`check_unpacked_room`]) must leave above the image: the disk
+/// floor of the provider's setting. The caller sets it from the executor's floor; 0 means none.
+pub const NO_DISK_FLOOR: u64 = 0;
+
+/// Free and total bytes of the filesystem holding `path`.
+pub fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has a NUL byte")
+    })?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a valid NUL-terminated string and stat is a valid out pointer.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let block = stat.f_frsize as u64;
+    Ok((
+        (stat.f_bavail as u64).saturating_mul(block),
+        (stat.f_blocks as u64).saturating_mul(block),
+    ))
+}
+
+/// The refusal text of a walk that unpacks past the setting's unpacked limit.
+pub const UNPACKED_LIMIT_REFUSAL: &str = "the layers unpack to more than the unpacked limit";
+
+/// The folder's room before a download (the layer folder's disk): the free space less the floor and
+/// the downloads already reserved must hold this image's compressed bytes. Refused, retryable, when
+/// it does not; final when the compressed bytes alone can never fit above the floor of the disk
+/// (IL38).
+pub fn download_room(
+    free: u64,
+    total: u64,
+    floor: u64,
+    downloading: u64,
+    compressed: u64,
+) -> Result<(), LeaseRoomRefusal> {
+    if compressed > total.saturating_sub(floor) {
+        return Err(LeaseRoomRefusal::Final(format!(
+            "the image's {compressed} compressed bytes are more than the disk keeps above its floor of {floor} (total {total})"
+        )));
+    }
+    let above = free.saturating_sub(floor).saturating_sub(downloading);
+    if above < compressed {
+        return Err(LeaseRoomRefusal::Later(format!(
+            "the disk has {above} bytes above its floor of {floor} after the {downloading} bytes downloads hold; this image needs its {compressed} compressed bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Why a room check refused an image: `Later` may pass once other pulls and downloads end; `Final`
+/// can never pass on this disk.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeaseRoomRefusal {
+    Later(String),
+    Final(String),
+}
+
+/// The room on Docker's disk for one image after its walk: `need` is its exact unpacked size plus
+/// its compressed copy, which Docker keeps while it unpacks. The room is the free space less the
+/// floor and less what is held there (downloads and other pulls). Final when `need` is more than
+/// the disk keeps above its floor with nothing held (IL38).
+pub fn docker_room(
+    free: u64,
+    total: u64,
+    floor: u64,
+    held: u64,
+    need: u64,
+) -> Result<(), LeaseRoomRefusal> {
+    if need > total.saturating_sub(floor) {
+        return Err(LeaseRoomRefusal::Final(format!(
+            "the image needs {need} bytes on Docker's disk, more than the disk keeps above its floor of {floor} (total {total})"
+        )));
+    }
+    let above = free.saturating_sub(floor).saturating_sub(held);
+    if above < need {
+        return Err(LeaseRoomRefusal::Later(format!(
+            "the image needs {need} bytes on Docker's disk; {above} are free above its floor of {floor} after the {held} bytes other pulls and downloads hold"
+        )));
+    }
+    Ok(())
+}
 
 /// Bounds for one lease's image (ADR-077). Every value is checked before the blobs are
 /// fetched (counts and declared sizes), and the time limit applies while streaming.
@@ -416,6 +502,8 @@ pub struct ImageLimits {
     pub disk_bytes: u64,
     /// The most bytes the image's layers may unpack to, summed (FN13).
     pub unpacked_bytes: u64,
+    /// The free space the image must leave above what it needs: the provider's disk floor.
+    pub disk_floor_bytes: u64,
     /// The most tar entries the image's layers may hold, summed over all of them.
     pub max_entries: u64,
     /// Time allowed for the whole fetch of one image.
@@ -433,6 +521,7 @@ impl Default for ImageLimits {
             image_bytes: DEFAULT_LAYER_CAP_BYTES,
             disk_bytes: u64::MAX,
             unpacked_bytes: DEFAULT_UNPACKED_CAP_BYTES,
+            disk_floor_bytes: NO_DISK_FLOOR,
             max_entries: MAX_TAR_ENTRIES,
             deadline: Duration::from_secs(30 * 60),
             read_stall: READ_STALL_LIMIT,
@@ -450,6 +539,8 @@ struct Reservation {
     brought: Vec<ImageDigest>,
     accepted: std::cell::Cell<bool>,
     held_bytes: u64,
+    /// Bytes this fetch holds on Docker's disk until its pull ends (see `LeaseLayers::reserve_docker`).
+    held_docker: u64,
     /// The lease the fetch is for (IL21): a fetch that is not accepted keeps the blobs it brought
     /// for that lease, so the next try does not download them again.
     owner: Option<LeaseKey>,
@@ -469,6 +560,7 @@ impl Reservation {
             digests,
             accepted: std::cell::Cell::new(false),
             held_bytes: 0,
+            held_docker: 0,
             owner: None,
             keep: false,
         }
@@ -506,6 +598,11 @@ impl Reservation {
     /// Notes the bytes this fetch reserved, so the drop gives them back.
     fn hold_download(&mut self, bytes: u64) {
         self.held_bytes = bytes;
+    }
+
+    /// The bytes this fetch holds on Docker's disk, given back when the reservation drops.
+    fn hold_docker(&mut self, bytes: u64) {
+        self.held_docker = bytes;
     }
 }
 
@@ -577,6 +674,9 @@ impl Drop for Reservation {
         };
         if self.held_bytes > 0 {
             guard.release_download(self.held_bytes);
+        }
+        if self.held_docker > 0 {
+            guard.release_docker(self.held_docker);
         }
         guard.release_fetch(&self.digests);
         match (self.accepted.get(), self.owner) {
@@ -798,6 +898,22 @@ fn fetch_image_blobs_into(
     let mut guard = registry
         .write()
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
+    // Room above the disk floor for this image before any byte is downloaded: the free space must
+    // hold the downloads already reserved, this image's compressed bytes, its unpacked cap and the
+    // floor. The folder's own bytes are already out of the free space.
+    let (free, total_folder) =
+        filesystem_space(dest_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
+    match download_room(
+        free,
+        total_folder,
+        limits.disk_floor_bytes,
+        guard.downloading_bytes(),
+        needed,
+    ) {
+        Ok(()) => {}
+        Err(LeaseRoomRefusal::Later(reason)) => return Err(LeaseImageError::DiskFull(reason)),
+        Err(LeaseRoomRefusal::Final(reason)) => return Err(LeaseImageError::DiskLimit(reason)),
+    }
     let stored = stored_bytes(dest_dir);
     let mut attempt = guard.reserve_download(needed, stored, limit);
     if attempt.is_err() {
@@ -857,6 +973,10 @@ fn fetch_image_blobs_into(
                 unpacked = unpacked.saturating_add(size);
                 entries_used = entries_used.saturating_add(entries);
             }
+            // The setting stopped the unpacking: final for this image (the walk is bounded by it).
+            Err(CountError::UnpackedLimit) => {
+                return Err(LeaseImageError::Limit(UNPACKED_LIMIT_REFUSAL))
+            }
             Err(CountError::Refused(reason)) => return Err(LeaseImageError::Limit(reason)),
             Err(CountError::Read(error)) => return Err(LeaseImageError::Read(error)),
             Err(CountError::Cancelled) => return Err(LeaseImageError::LeaseEnded),
@@ -868,7 +988,104 @@ fn fetch_image_blobs_into(
             }
         }
     }
+    // IL34/IL35: the exact size is known now. Docker unpacks it to its own disk and keeps the
+    // compressed blobs there too, so the room is checked on that disk, against every hold, and the
+    // size is held until the pull has ended (the reservation lives through it).
+    let need = unpacked.saturating_add(total);
+    let mut guard = registry
+        .write()
+        .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
+    let docker_dir = guard
+        .docker_root()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dest_dir.to_path_buf());
+    let (mut dfree, dtotal) =
+        filesystem_space(&docker_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
+    // This fetch's own download bytes are written by now, so they are out of the free space already.
+    let own_download = reservation.held_bytes;
+    let mut held = guard
+        .downloading_bytes()
+        .saturating_sub(own_download)
+        .saturating_add(guard.docker_held());
+    let mut room = docker_room(dfree, dtotal, limits.disk_floor_bytes, held, need);
+    if let Err(LeaseRoomRefusal::Later(_)) = room {
+        // IL37: the idle kept sets this lease does not need are given back when they are on the
+        // same disk, so their bytes count for the room too.
+        if same_device(dest_dir, &docker_dir) {
+            let shortfall = need.saturating_sub(
+                dfree
+                    .saturating_sub(limits.disk_floor_bytes)
+                    .saturating_sub(held),
+            );
+            let plan = docker_eviction_plan(&guard, owner, dest_dir, shortfall);
+            if !plan.is_empty() {
+                let given = guard.take_kept(&plan);
+                let in_use = guard.digests_in_use();
+                remove_unused_blobs(dest_dir, &given, &in_use);
+                (dfree, _) = filesystem_space(&docker_dir)
+                    .map_err(|error| LeaseImageError::Read(error.to_string()))?;
+                held = guard
+                    .downloading_bytes()
+                    .saturating_sub(own_download)
+                    .saturating_add(guard.docker_held());
+                room = docker_room(dfree, dtotal, limits.disk_floor_bytes, held, need);
+            }
+        }
+    }
+    match room {
+        Ok(()) => {}
+        Err(LeaseRoomRefusal::Later(reason)) => return Err(LeaseImageError::DiskFull(reason)),
+        Err(LeaseRoomRefusal::Final(reason)) => return Err(LeaseImageError::DiskLimit(reason)),
+    }
+    guard.reserve_docker(need);
+    reservation.hold_docker(need);
+    drop(guard);
     Ok((digest, bytes, manifest.blobs))
+}
+
+/// Whether two paths are on one disk (one device number).
+fn same_device(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+/// The idle kept sets (of other leases) that give back at least `shortfall` bytes on this disk,
+/// oldest first. Empty when they cannot give that much.
+fn docker_eviction_plan(
+    guard: &LeaseLayers,
+    owner: Option<LeaseKey>,
+    dir: &Path,
+    shortfall: u64,
+) -> Vec<LeaseKey> {
+    if shortfall == 0 {
+        return Vec::new();
+    }
+    let idle = guard.idle_kept(owner);
+    let uncounted = guard.digests_in_use_uncounted();
+    let mut chosen: Vec<LeaseKey> = Vec::new();
+    let mut chosen_digests: std::collections::BTreeSet<ImageDigest> = Default::default();
+    for (key, digests) in idle {
+        chosen.push(key);
+        chosen_digests.extend(digests);
+        let still_kept = guard.kept_digests_except(&chosen);
+        let freed: u64 = chosen_digests
+            .iter()
+            .filter(|d| !uncounted.contains(d) && !still_kept.contains(d))
+            .map(|d| {
+                let hex = d.as_str().trim_start_matches("sha256:");
+                fs::metadata(dir.join(hex))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        if freed >= shortfall {
+            return chosen;
+        }
+    }
+    Vec::new()
 }
 
 /// Tar entries one layer may hold. A header is 512 bytes, so 200,000 of them are about 100 MiB of
@@ -909,8 +1126,10 @@ const PAX_KEYS: &[&str] = &[
 /// and `TimedOut` say the fetch ended first.
 #[derive(Debug, PartialEq, Eq)]
 enum CountError {
-    /// The layer is not on the allow-list, or would unpack past the budget.
+    /// The layer is not on the allow-list.
     Refused(&'static str),
+    /// The layers would unpack past the unpacked limit of the setting (FN13, IL39).
+    UnpackedLimit,
     /// Reading the layer failed locally. Not a refusal of the layer: a later try may succeed.
     Read(String),
     /// The lease's cancel flag was set while counting.
@@ -989,6 +1208,11 @@ fn unpacked_layer_of(
 }
 
 /// The bytes one layer writes, for the tests.
+/// Tests run on the host's own disk, so a fixture sets a small unpacked cap: the room check then
+/// does not depend on how much the host has free.
+#[cfg(test)]
+const TEST_UNPACKED_BYTES: u64 = 1 << 20;
+
 #[cfg(test)]
 fn unpacked_bytes_of(
     path: &Path,
@@ -1243,9 +1467,7 @@ fn walk_tar(
                 }
                 written = written.saturating_add(size.max(MIN_ENTRY_BYTES));
                 if written > budget {
-                    return Err(CountError::Refused(
-                        "the layers unpack to more than the unpacked limit",
-                    ));
+                    return Err(CountError::UnpackedLimit);
                 }
                 stream.skip(size.saturating_add(padding(size)))?;
             }
@@ -1262,9 +1484,7 @@ fn walk_tar(
                 pax_path.take();
                 written = written.saturating_add(MIN_ENTRY_BYTES);
                 if written > budget {
-                    return Err(CountError::Refused(
-                        "the layers unpack to more than the unpacked limit",
-                    ));
+                    return Err(CountError::UnpackedLimit);
                 }
             }
             b'x' => {
@@ -1460,7 +1680,7 @@ pub fn fetch_for_function(
     limits: ImageLimits,
     registry: &Arc<RwLock<LeaseLayers>>,
     read_live: &dyn Fn() -> LiveRead,
-) -> Result<(), FunctionFetch> {
+) -> Result<crate::function_tie::PullHold, FunctionFetch> {
     fetch_for_function_cancellable(
         key,
         manifest_digest,
@@ -1484,7 +1704,7 @@ pub fn fetch_for_function_cancellable(
     registry: &Arc<RwLock<LeaseLayers>>,
     read_live: &dyn Fn() -> LiveRead,
     cancel: &AtomicBool,
-) -> Result<(), FunctionFetch> {
+) -> Result<crate::function_tie::PullHold, FunctionFetch> {
     let since = registry
         .read()
         .map_err(|_| FunctionFetch::NotYet)?
@@ -1496,7 +1716,7 @@ pub fn fetch_for_function_cancellable(
         .map_err(|_| FunctionFetch::NotYet)?
         .serves_manifest(key, &digest)
     {
-        return Ok(());
+        return Ok(crate::function_tie::PullHold::none());
     }
     // IL19: the lease is read before the first byte too. An unknown read downloads nothing, so
     // the try costs no download; a lease that ended costs none either.
@@ -1620,7 +1840,11 @@ pub fn fetch_for_function_cancellable(
     accept_fetched(key, &fetched, &mut guard, true).map_err(|error| match error {
         LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
         other => FunctionFetch::Refused(format!("the accept refused: {other:?}")),
-    })
+    })?;
+    // IL34: the fetch's reservation is what the pull reads from and what holds Docker's room: it
+    // goes to the caller, and ends when the pull has ended.
+    let FetchedImage { reservation, .. } = fetched;
+    Ok(crate::function_tie::PullHold::new(reservation))
 }
 
 /// Both steps in one call, for callers that do not hold the records.
@@ -1877,6 +2101,7 @@ mod lease_image_tests {
 
     pub(super) fn limits() -> ImageLimits {
         ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             blob_bytes: 1024,
             image_bytes: 4096,
             ..ImageLimits::default()
@@ -1949,6 +2174,7 @@ mod lease_image_tests {
         let first = dirs(&[b"a/", b"b/"]);
         let second = dirs(&[b"c/", b"d/"]);
         let limits = |max_entries: u64| ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             max_entries,
             ..limits()
         };
@@ -2147,6 +2373,7 @@ mod lease_image_tests {
         let source = src(store);
         let layers = Arc::new(RwLock::new(LeaseLayers::new()));
         let tight = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             max_blobs: 1,
             ..limits()
         };
@@ -2172,6 +2399,7 @@ mod lease_image_tests {
         let source = src(store);
         let layers = Arc::new(RwLock::new(LeaseLayers::new()));
         let tight = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             image_bytes: 3,
             ..limits()
         };
@@ -2223,6 +2451,7 @@ mod lease_image_tests {
         let source = src(store);
         let layers = Arc::new(RwLock::new(LeaseLayers::new()));
         let no_time = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             deadline: Duration::ZERO,
             ..limits()
         };
@@ -2438,6 +2667,7 @@ mod lease_image_tests {
             sources: fixed_sources(vec![src(store.clone())]),
             dest_dir: dir.path().to_path_buf(),
             limits: ImageLimits {
+                unpacked_bytes: TEST_UNPACKED_BYTES,
                 disk_bytes,
                 ..limits()
             },
@@ -2764,7 +2994,7 @@ mod lease_image_tests {
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let always = || LiveRead::Live;
         assert_eq!(
-            fetch_for_function(
+            (fetch_for_function(
                 key(),
                 &manifest_digest,
                 std::slice::from_ref(&source),
@@ -2772,12 +3002,13 @@ mod lease_image_tests {
                 limits(),
                 &registry,
                 &always
-            ),
+            ))
+            .map(|_| ()),
             Ok(())
         );
         // The second call finds the image accepted and does nothing more.
         assert_eq!(
-            fetch_for_function(
+            (fetch_for_function(
                 key(),
                 &manifest_digest,
                 std::slice::from_ref(&source),
@@ -2785,7 +3016,8 @@ mod lease_image_tests {
                 limits(),
                 &registry,
                 &always
-            ),
+            ))
+            .map(|_| ()),
             Ok(())
         );
         let digest = ImageDigest::parse(&manifest_digest).unwrap();
@@ -3071,6 +3303,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let tight = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             disk_bytes: 10,
             ..limits()
         };
@@ -3103,6 +3336,7 @@ mod lease_image_tests {
             .reserve_download(95, 0, 100)
             .unwrap();
         let limit = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             disk_bytes: 100,
             ..limits()
         };
@@ -3138,12 +3372,13 @@ mod lease_image_tests {
         let tenant = key().tenant;
         let declared = format!("registry.example/fn@{manifest_digest}");
         assert_eq!(
-            crate::function_tie::FunctionImageFetch::fetch_for_function(
+            (crate::function_tie::FunctionImageFetch::fetch_for_function(
                 &adapter,
                 tenant,
                 key().lease,
                 &declared
-            ),
+            ))
+            .map(|_| ()),
             Ok(())
         );
     }
@@ -3226,7 +3461,8 @@ mod lease_image_tests {
                 limits(),
                 &registry,
                 &read
-            ),
+            )
+            .map(|_| ()),
             Err(FunctionFetch::LeaseEnded)
         );
         let digest = ImageDigest::parse(&manifest_digest).unwrap();
@@ -3247,7 +3483,8 @@ mod lease_image_tests {
                 limits(),
                 &registry,
                 &|| LiveRead::Unknown
-            ),
+            )
+            .map(|_| ()),
             Err(FunctionFetch::NotYet)
         );
         let digest = ImageDigest::parse(&manifest_digest).unwrap();
@@ -3340,7 +3577,7 @@ impl LayerFunctionFetch {
         lease: u64,
         manifest_digest: &str,
         cancel: &AtomicBool,
-    ) -> Result<(), crate::function_tie::FunctionFetchError> {
+    ) -> Result<crate::function_tie::PullHold, crate::function_tie::FunctionFetchError> {
         self.fetch_bounded(tenant, lease, manifest_digest, cancel, true)
     }
 
@@ -3353,7 +3590,7 @@ impl LayerFunctionFetch {
         manifest_digest: &str,
         cancel: &AtomicBool,
         bounded: bool,
-    ) -> Result<(), crate::function_tie::FunctionFetchError> {
+    ) -> Result<crate::function_tie::PullHold, crate::function_tie::FunctionFetchError> {
         use crate::function_tie::FunctionFetchError as E;
         // ID5: the declaration names the image as `name@sha256:<hex>`; the fetch takes the
         // digest part only, so a restored function is fetched, not refused as unpinned.
@@ -3484,7 +3721,7 @@ impl crate::function_tie::FunctionImageFetch for LayerFunctionFetch {
         tenant: crate::TenantAccount,
         lease: u64,
         manifest_digest: &str,
-    ) -> Result<(), crate::function_tie::FunctionFetchError> {
+    ) -> Result<crate::function_tie::PullHold, crate::function_tie::FunctionFetchError> {
         self.fetch_bounded(
             tenant,
             lease,
@@ -3501,7 +3738,7 @@ impl crate::function_tie::FunctionImageFetch for LayerFunctionFetch {
         lease: u64,
         manifest_digest: &str,
         cancel: &AtomicBool,
-    ) -> Result<(), crate::function_tie::FunctionFetchError> {
+    ) -> Result<crate::function_tie::PullHold, crate::function_tie::FunctionFetchError> {
         self.fetch_bounded(tenant, lease, manifest_digest, cancel, true)
     }
 }
@@ -3790,7 +4027,7 @@ mod layer_deploy_tests {
         assert!(std::fs::metadata(&bomb).unwrap().len() < MIB);
         assert!(matches!(
             count_layer(&bomb, MIB),
-            Err(CountError::Refused(_))
+            Err(CountError::UnpackedLimit)
         ));
         assert_eq!(count_layer(&bomb, 128 * MIB), Ok(64 * MIB));
         // An empty layer writes nothing and is never refused for its size.
@@ -3869,7 +4106,7 @@ mod layer_deploy_tests {
         let tar = write_layer(&dir, "tar", &archive(&[tar_file(b"f", &vec![7u8; 3072])]));
         assert!(matches!(
             count_layer(&tar, 1024),
-            Err(CountError::Refused(_))
+            Err(CountError::UnpackedLimit)
         ));
         // Each entry costs at least 4 KiB, so the 3 KiB file counts as one block.
         assert_eq!(count_layer(&tar, 4 * 1024), Ok(MIN_ENTRY_BYTES));
@@ -4129,9 +4366,9 @@ mod layer_deploy_tests {
         let nine: Vec<Vec<u8>> = (0..9).map(|_| tar_file(b"f", &[])).collect();
         let budget = 10 * MIN_ENTRY_BYTES - 1;
         let ten_layer = write_layer(&dir, "ten", &archive(&ten));
-        assert!(refused(
+        assert!(matches!(
             count_layer(&ten_layer, budget),
-            "the layers unpack to more than the unpacked limit"
+            Err(CountError::UnpackedLimit)
         ));
         let nine_layer = write_layer(&dir, "nine", &archive(&nine));
         assert_eq!(count_layer(&nine_layer, budget), Ok(9 * MIN_ENTRY_BYTES));
@@ -4144,9 +4381,9 @@ mod layer_deploy_tests {
                 tar_header_named(b"c/", 0, b'5').to_vec(),
             ]),
         );
-        assert!(refused(
+        assert!(matches!(
             count_layer(&dirs, 2 * MIN_ENTRY_BYTES),
-            "the layers unpack to more than the unpacked limit"
+            Err(CountError::UnpackedLimit)
         ));
     }
 
@@ -4190,6 +4427,7 @@ mod il23_26_tests {
 
     fn lim(disk: u64) -> ImageLimits {
         ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             blob_bytes: 1 << 20,
             image_bytes: 4 << 20,
             disk_bytes: disk,
@@ -4488,5 +4726,351 @@ mod il23_26_tests {
             3,
             "only the oldest kept set was given back"
         );
+    }
+}
+
+#[cfg(test)]
+mod unpacked_room_tests {
+    use super::layer_deploy_tests::tar_file;
+    use super::lease_image_tests::{image_with_layers, key, sha256_hex, src};
+    use super::*;
+    use crate::lease_layers::canonical_manifest;
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn the_default_unpacked_cap_is_ten_gib() {
+        assert_eq!(DEFAULT_UNPACKED_CAP_BYTES, 10 * GIB);
+        assert_eq!(ImageLimits::default().unpacked_bytes, 10 * GIB);
+        assert_eq!(ImageLimits::default().disk_floor_bytes, NO_DISK_FLOOR);
+    }
+
+    #[test]
+    fn the_folder_takes_a_download_with_room_for_its_compressed_bytes() {
+        assert_eq!(download_room(10 * GIB, 100 * GIB, GIB, 0, GIB), Ok(()));
+        assert!(matches!(
+            download_room(10 * GIB, 100 * GIB, GIB, 9 * GIB, 2 * GIB),
+            Err(LeaseRoomRefusal::Later(_))
+        ));
+    }
+
+    #[test]
+    fn a_download_that_can_never_fit_above_the_floor_is_final() {
+        // IL38: the compressed bytes alone are more than the disk keeps above its floor.
+        assert!(matches!(
+            download_room(90 * GIB, 100 * GIB, 95 * GIB, 0, 6 * GIB),
+            Err(LeaseRoomRefusal::Final(_))
+        ));
+    }
+
+    #[test]
+    fn docker_takes_the_exact_size_when_it_fits_above_the_floor_and_the_holds() {
+        assert_eq!(
+            docker_room(40 * GIB, 100 * GIB, 2 * GIB, GIB, 10 * GIB),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn docker_is_later_when_the_holds_take_the_room() {
+        // IL34/IL36: other pulls and downloads hold the room, so this image waits.
+        assert!(matches!(
+            docker_room(12 * GIB, 100 * GIB, 2 * GIB, 9 * GIB, 2 * GIB),
+            Err(LeaseRoomRefusal::Later(_))
+        ));
+    }
+
+    #[test]
+    fn docker_is_final_when_the_image_is_larger_than_the_disk_keeps_above_its_floor() {
+        // IL38: no hold can make this fit, so it is final rather than retried until the lease ends.
+        assert!(matches!(
+            docker_room(40 * GIB, 100 * GIB, 95 * GIB, 0, 6 * GIB),
+            Err(LeaseRoomRefusal::Final(_))
+        ));
+    }
+
+    #[test]
+    fn the_free_space_of_a_folder_is_read_and_is_not_more_than_its_total() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (free, total) = filesystem_space(dir.path()).expect("statvfs");
+        assert!(total > 0 && free <= total, "free {free} total {total}");
+    }
+
+    /// An image like `image_with_layers`, with its own config: two images of the test must not share
+    /// a blob, or the kept set of one counts as in use by the other.
+    fn image_with_config(
+        layers: &[Vec<u8>],
+        config_bytes: &[u8],
+    ) -> (String, HashMap<String, Vec<u8>>) {
+        let config_bytes = config_bytes.to_vec();
+        let config = format!("sha256:{}", sha256_hex(&config_bytes));
+        let digests: Vec<String> = layers
+            .iter()
+            .map(|bytes| format!("sha256:{}", sha256_hex(bytes)))
+            .collect();
+        let parsed: Vec<ImageDigest> = digests
+            .iter()
+            .map(|digest| ImageDigest::parse(digest).unwrap())
+            .collect();
+        let layer_refs: Vec<(&str, u64, &ImageDigest)> = layers
+            .iter()
+            .zip(&parsed)
+            .map(|(bytes, digest)| {
+                (
+                    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    bytes.len() as u64,
+                    digest,
+                )
+            })
+            .collect();
+        let manifest = canonical_manifest(
+            "application/vnd.docker.distribution.manifest.v2+json",
+            (
+                "application/vnd.docker.container.image.v1+json",
+                config_bytes.len() as u64,
+                &ImageDigest::parse(&config).unwrap(),
+            ),
+            &layer_refs,
+        );
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let mut store = HashMap::new();
+        store.insert(config, config_bytes);
+        for (digest, bytes) in digests.iter().zip(layers) {
+            store.insert(digest.clone(), bytes.clone());
+        }
+        store.insert(manifest_digest.clone(), manifest);
+        (manifest_digest, store)
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Bytes that do not compress: a layer of these is as big on disk as it is unpacked.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// A layer whose one regular file holds `data`: unpacked, it is `data.len()` bytes.
+    fn file_layer(data: &[u8]) -> Vec<u8> {
+        let mut tar = tar_file(b"layer/file", data);
+        tar.extend_from_slice(&[0u8; 1024]);
+        gz(&tar)
+    }
+
+    fn limits(unpacked: u64, floor: u64) -> ImageLimits {
+        ImageLimits {
+            unpacked_bytes: unpacked,
+            blob_bytes: 1 << 30,
+            image_bytes: 1 << 32,
+            disk_floor_bytes: floor,
+            ..ImageLimits::default()
+        }
+    }
+
+    fn lease(n: u64) -> LeaseKey {
+        LeaseKey { lease: n, ..key() }
+    }
+
+    fn fetch(
+        n: u64,
+        digest: &str,
+        store: HashMap<String, Vec<u8>>,
+        dir: &Path,
+        limits: ImageLimits,
+        registry: &Arc<RwLock<LeaseLayers>>,
+    ) -> Result<crate::function_tie::PullHold, FunctionFetch> {
+        fetch_for_function(
+            lease(n),
+            digest,
+            &[src(store)],
+            dir,
+            limits,
+            registry,
+            &|| LiveRead::Live,
+        )
+    }
+
+    fn held(registry: &Arc<RwLock<LeaseLayers>>) -> u64 {
+        registry.read().unwrap().docker_held()
+    }
+
+    #[test]
+    fn an_image_holds_its_exact_size_on_docker_disk_until_its_hold_drops() {
+        // IL36: a 1 MiB image holds about 1 MiB on Docker's disk, not the whole room or the setting.
+        let dir = tempfile::tempdir().unwrap();
+        let (digest, store) = image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let hold = fetch(
+            1,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, 0),
+            &registry,
+        )
+        .expect("the image fits");
+        let during = held(&registry);
+        assert!((MIB..2 * MIB).contains(&during), "held {during}");
+        drop(hold);
+        assert_eq!(
+            held(&registry),
+            0,
+            "the hold gives its bytes back when the pull ends"
+        );
+    }
+
+    #[test]
+    fn a_second_image_waits_while_the_first_pulls_and_fits_when_it_ends() {
+        // IL34: the first image's hold lives through its pull, so the second sees the room taken.
+        let dir = tempfile::tempdir().unwrap();
+        let (digest, store) = image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
+        let (free, _) = filesystem_space(dir.path()).unwrap();
+        // The room above the floor holds one image's need with a little to spare, and no more.
+        let floor = free.saturating_sub(MIB + 256 * 1024);
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let first = fetch(
+            1,
+            &digest,
+            store.clone(),
+            dir.path(),
+            limits(64 * MIB, floor),
+            &registry,
+        )
+        .expect("the first image fits");
+        let second = fetch(
+            2,
+            &digest,
+            store.clone(),
+            dir.path(),
+            limits(64 * MIB, floor),
+            &registry,
+        );
+        assert!(
+            matches!(second, Err(FunctionFetch::NotYet)),
+            "the second waits while the first pull holds the room, got {second:?}"
+        );
+        drop(first);
+        fetch(
+            2,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, floor),
+            &registry,
+        )
+        .expect("the second fits once the first pull has ended");
+    }
+
+    #[test]
+    fn a_layer_whose_compressed_bytes_can_never_fit_is_refused_for_good() {
+        // IL38: the layer is larger than the disk keeps above its floor, so it is not retried.
+        let dir = tempfile::tempdir().unwrap();
+        let (digest, store) = image_with_layers(&[file_layer(&noise(MIB as usize))]);
+        let (_, total) = filesystem_space(dir.path()).unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let result = fetch(
+            1,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, total - MIB / 2),
+            &registry,
+        );
+        assert!(
+            matches!(result, Err(FunctionFetch::Refused(_))),
+            "a layer that can never fit is final, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn docker_room_is_read_from_docker_root_not_the_layer_folder() {
+        // IL35: the room is read on Docker's disk. A root that cannot be read stops the fetch
+        // (retry), so the layer folder's disk is never used in its place.
+        let dir = tempfile::tempdir().unwrap();
+        let (digest, store) = image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(PathBuf::from("/nonexistent/openinfra-docker-root"));
+        let result = fetch(
+            1,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, 0),
+            &registry,
+        );
+        assert!(
+            matches!(result, Err(FunctionFetch::NotYet)),
+            "an unreadable Docker root is a retry, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn idle_blobs_are_given_back_for_docker_room_on_the_same_disk() {
+        // IL37: the first image's download is refused for the room on Docker's disk, a retry, so
+        // its blobs are kept and idle. The second image needs that room: the idle blobs are given
+        // back, on the same disk, and it fits.
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let (first_digest, first_store) =
+            image_with_config(&[file_layer(&noise(8 * MIB as usize))], b"first");
+        let (free0, _) = filesystem_space(dir.path()).unwrap();
+        // The folder takes the 8 MiB download, but Docker's room (12 MiB) is less than the 16 MiB
+        // the image needs once unpacked: a retry, with its blobs kept.
+        let first = fetch(
+            1,
+            &first_digest,
+            first_store,
+            dir.path(),
+            limits(64 * MIB, free0.saturating_sub(12 * MIB)),
+            &registry,
+        );
+        assert!(matches!(first, Err(FunctionFetch::NotYet)), "got {first:?}");
+        assert!(
+            registry.read().unwrap().kept_leases() > 0,
+            "the retry keeps its blobs"
+        );
+        // The second image needs about 1 MiB; the room above the floor is a little short of that.
+        let (free, _) = filesystem_space(dir.path()).unwrap();
+        let (second_digest, second_store) =
+            image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
+        let floor = free.saturating_sub(MIB - 64 * 1024);
+        let second = fetch(
+            2,
+            &second_digest,
+            second_store,
+            dir.path(),
+            limits(64 * MIB, floor),
+            &registry,
+        );
+        assert!(
+            second.is_ok(),
+            "the idle blobs make the room, got {second:?}"
+        );
+    }
+
+    #[test]
+    fn filesystem_space_of_a_folder_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (free, total) = filesystem_space(dir.path()).expect("statvfs");
+        assert!(total > 0 && free <= total, "free {free} total {total}");
     }
 }

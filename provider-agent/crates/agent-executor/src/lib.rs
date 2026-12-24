@@ -229,6 +229,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn disk_space(&self) -> Option<DiskSpace> {
         None
     }
+    /// IL35: the folder of Docker's data root, the disk its unpacked layers go to. None when this
+    /// engine cannot say.
+    async fn docker_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -1922,30 +1927,32 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn disk_space(&self) -> Option<DiskSpace> {
-        let cached = self.disk_root.lock().expect("disk root lock").clone();
-        let root = match cached {
-            Some(root) => root,
-            None => {
-                let root = self
-                    .docker
-                    .info()
-                    .await
-                    .ok()
-                    .and_then(|info| info.docker_root_dir)
-                    .map(std::path::PathBuf::from);
-                let Some(root) = root else {
-                    DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
-                    return None;
-                };
-                *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
-                root
-            }
-        };
+        let root = self.docker_root().await?;
         let space = disk_space_at(&root);
         if space.is_none() {
             DISK_UNREADABLE_WARNING.call_once(|| warn!(root = %root.display(), "this Agent cannot read the free space of Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
         }
         space
+    }
+
+    async fn docker_root(&self) -> Option<std::path::PathBuf> {
+        let cached = self.disk_root.lock().expect("disk root lock").clone();
+        if let Some(root) = cached {
+            return Some(root);
+        }
+        let root = self
+            .docker
+            .info()
+            .await
+            .ok()
+            .and_then(|info| info.docker_root_dir)
+            .map(std::path::PathBuf::from);
+        let Some(root) = root else {
+            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
+            return None;
+        };
+        *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
+        Some(root)
     }
 
     fn pull_bytes(&self, image: &str) -> Option<u64> {
@@ -2775,6 +2782,20 @@ pub struct ImageLayerRecords {
     pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 }
 
+/// An ordinary pull's hold on Docker's disk, given back when the pull ends (IL34).
+struct DockerRoomHold {
+    records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    bytes: u64,
+}
+
+impl Drop for DockerRoomHold {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.records.write() {
+            guard.release_docker(self.bytes);
+        }
+    }
+}
+
 /// Told when a workload's container runs and when the workload ends. Both calls run on the
 /// executor's save path: they must not block, and a panic in them is caught, never the executor's.
 pub trait WorkloadObserver: Send + Sync {
@@ -2878,7 +2899,7 @@ const DISK_FLOOR_HARD_MIN: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The free space a disk of `total` bytes keeps: the provider's OPENINFRA_AGENT_DISK_FLOOR when set (bytes, never
 /// under DISK_FLOOR_HARD_MIN), otherwise the default of `disk_floor`.
-fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
+pub fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
     match setting {
         Some(bytes) => bytes.max(DISK_FLOOR_HARD_MIN),
         None => disk_floor(total),
@@ -2886,7 +2907,7 @@ fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
 }
 
 /// A positive number of bytes from OPENINFRA_AGENT_DISK_FLOOR; anything else keeps the default.
-fn disk_floor_setting() -> Option<u64> {
+pub fn disk_floor_setting() -> Option<u64> {
     std::env::var("OPENINFRA_AGENT_DISK_FLOOR")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -3531,6 +3552,21 @@ impl DockerExecutor {
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
         self
+    }
+
+    /// IL35: tells the layer room where Docker unpacks, so its room is checked on that disk.
+    pub async fn publish_docker_root(&self) {
+        let Some(layers) = self.image_layers.as_ref() else {
+            return;
+        };
+        match self.engine.docker_root().await {
+            Some(root) => {
+                if let Ok(mut guard) = layers.records.write() {
+                    guard.set_docker_root(root);
+                }
+            }
+            None => warn!("image layers: Docker's data root is unknown; its room is checked on the layer folder's disk"),
+        }
     }
 
     /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
@@ -6132,10 +6168,36 @@ impl DockerExecutor {
         let started = tokio::time::Instant::now();
         let mut samples: Vec<(tokio::time::Instant, u64)> = Vec::new();
         // CP14: before the pull starts, the disk must keep its floor and room for this pull. A short disk is busy.
+        // IL34: the layers' holds on the disk count too, and this pull holds its own size while it
+        // runs, so a layer fetch and an ordinary pull cannot both count the same free room.
+        let layer_records = self
+            .image_layers
+            .as_ref()
+            .map(|layers| Arc::clone(&layers.records));
+        let mut room_hold: Option<DockerRoomHold> = None;
         if let Some(space) = self.engine.disk_space().await {
-            if space.free
-                < disk_floor_for(self.disk_floor_setting, space.total) + self.max_pull_bytes
-            {
+            let floor = disk_floor_for(self.disk_floor_setting, space.total);
+            let short = |held: u64| space.free < floor + self.max_pull_bytes + held;
+            let refused = match layer_records.as_ref() {
+                Some(records) => {
+                    let mut guard = records.write().expect("image layers records lock");
+                    let held = guard
+                        .downloading_bytes()
+                        .saturating_add(guard.docker_held());
+                    if short(held) {
+                        true
+                    } else {
+                        guard.reserve_docker(self.max_pull_bytes);
+                        room_hold = Some(DockerRoomHold {
+                            records: Arc::clone(records),
+                            bytes: self.max_pull_bytes,
+                        });
+                        false
+                    }
+                }
+                None => short(0),
+            };
+            if refused {
                 if !DISK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull; the provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
                 }
@@ -6144,6 +6206,8 @@ impl DockerExecutor {
                 return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
             }
         }
+        // Given back when this pull ends, however it ends (the hold is dropped on every path below).
+        let _room_hold = room_hold;
         DISK_REFUSAL_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
@@ -8449,6 +8513,45 @@ mod tests {
             executor.pull_admission(Some(tenant(7).account())).is_err(),
             "the proven tenant's second pull waits while its first holds the reserved place"
         );
+    }
+
+    /// IL34: a layer fetch's hold on Docker's disk counts against an ordinary pull's room too. With
+    /// 25 GiB free the pull would start (floor 10 GiB, one pull 10 GiB), but 8 GiB held by a layer
+    /// fetch leaves it short: busy, and nothing is pulled.
+    #[tokio::test(start_paused = true)]
+    async fn a_layer_hold_on_docker_disk_makes_an_ordinary_pull_wait() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let records = Arc::new(std::sync::RwLock::new(
+            agent_core::lease_layers::LeaseLayers::new(),
+        ));
+        let executor =
+            executor(engine.clone(), directory.path(), 8).with_image_layers(ImageLayerRecords {
+                records: Arc::clone(&records),
+                mirror: "127.0.0.1:5055".to_string(),
+                blob_dir: directory.path().join("blobs"),
+                disk_limit_bytes: 1 << 40,
+                liveness: None,
+            });
+        engine.set_disk(25 * GIB, 100 * GIB);
+        records.write().unwrap().reserve_docker(8 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '2');
+        let error = executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("the pull waits for the layers' hold");
+        assert!(
+            error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "busy, not refused for good: {error:#}"
+        );
+        assert!(
+            !engine.pulls_started.lock().unwrap().contains(&req.image),
+            "no pull started while the layers hold the disk"
+        );
+        // Given back: the same pull starts (its own hold ends with it).
+        records.write().unwrap().release_docker(8 * GIB);
+        assert_eq!(records.read().unwrap().docker_held(), 0);
     }
 
     /// CP14: a pull the Agent started with a short disk is refused busy, and nothing is pulled.
