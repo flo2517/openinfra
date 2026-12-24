@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/dialtarget"
 	"log/slog"
 	"math"
 	"net"
@@ -836,16 +837,7 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest, allowInternal b
 }
 
 // internalAddress reports whether ip is not a public unicast address.
-func internalAddress(ip net.IP) bool {
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
-		return true
-	}
-	// Shared address space (RFC 6598) is carrier-internal, not public.
-	return ip.To4() != nil && ip.To4()[0] == 100 && ip.To4()[1]&0xc0 == 64
-}
+func internalAddress(ip net.IP) bool { return dialtarget.IsInternal(ip) }
 
 // validateCompositePublicKey checks the optional ADR-050 composite identity
 // key: it must be an Ed25519 + ML-DSA-65 key (the Agent identity's default
