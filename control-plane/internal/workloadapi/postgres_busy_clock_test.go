@@ -122,3 +122,32 @@ func TestTheSecondClockIsClearedWhenTheDeploymentStarts(t *testing.T) {
 		t.Fatalf("a running deployment has no second clock, got refused %v (%v)", refused, err)
 	}
 }
+
+// CP24: a heartbeat that sets a refused deployment RUNNING ends its second clock, as MarkRunning does. Otherwise
+// a later deployment of the same workload would fail at its first busy answer.
+func TestAHeartbeatThatRunsADeploymentEndsItsSecondClock(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+	owner := insertOwner(t, ctx, pool)
+	id := placeWorkload(t, ctx, pool, owner, provider, "DEPLOYING", "")
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != id {
+		t.Fatalf("the deployment must be claimable, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.RetryBusy(ctx, item, "AGENT_BUSY", "the Agent's image pulls are full; try again", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, refused, err := repository.FirstRefusalSince(ctx, id); err != nil || !refused {
+		t.Fatalf("the refusal starts the second clock, got refused %v (%v)", refused, err)
+	}
+	applied, err := repository.ReconcileFromAgent(ctx, id, provider, []string{"DEPLOYING"}, "RUNNING", "container-cp24", "")
+	if err != nil || !applied {
+		t.Fatalf("the heartbeat sets the deployment RUNNING: applied %v (%v)", applied, err)
+	}
+	if _, refused, err := repository.FirstRefusalSince(ctx, id); err != nil || refused {
+		t.Fatalf("a deployment the heartbeat runs has no second clock, got refused %v (%v)", refused, err)
+	}
+}

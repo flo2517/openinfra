@@ -600,7 +600,7 @@ const (
 	//
 	// A FAILED row leaves that state only as runsAgainSQL allows. Its attempts
 	// start from zero, since the orchestrator may have to deploy it again.
-	reconcileSQL = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
+	reconcileSQL = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, first_refusal_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
 
 	// runsAgainSQL is a workload that only its Agent reported failed or lost, so
 	// it may run again: nobody asked for its stop and its lease was not given
