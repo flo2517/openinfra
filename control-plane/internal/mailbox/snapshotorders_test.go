@@ -2,8 +2,10 @@ package mailbox
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -185,7 +187,7 @@ func TestSnapshotOrderDroppedOnceNoLongerLive(t *testing.T) {
 	if _, ok := server.orders.Get(7, 1); !ok {
 		t.Fatal("order dropped one block before it could no longer be live")
 	}
-	validator.setHead(100 + snapshotOrderLifetimeBlocks)
+	validator.setHead(100 + snapshotOrderLifetimeBlocks + snapshotOrderMarginBlocks)
 	server.SweepOnce(t.Context())
 	if _, ok := server.orders.Get(7, 1); ok {
 		t.Fatal("order kept after it could no longer be live")
@@ -203,8 +205,8 @@ func TestSnapshotOrderCapCountsOnlyWhatIsStillHeld(t *testing.T) {
 			t.Fatalf("order %d = %d", seq, rec.Code)
 		}
 	}
-	// A day later the old ones are dead, so a new order at the next sequence fits.
-	validator.setHead(100 + snapshotOrderLifetimeBlocks)
+	// A day later, and past the margin, the old ones are dead, so a new order fits.
+	validator.setHead(100 + snapshotOrderLifetimeBlocks + snapshotOrderMarginBlocks)
 	seq := uint64(MaxSnapshotOrdersPerLease + 1)
 	body := []byte("after-the-cap")
 	if rec := putSnapshotOrderReq(h, 7, seq, body, consumerOrderSig(7, seq, body)); rec.Code != http.StatusOK {
@@ -256,7 +258,7 @@ func TestSnapshotOrderSequenceNeverReusedAfterItsEntryIsDropped(t *testing.T) {
 	if rec := putSnapshotOrderReq(h, 7, 1, old, consumerOrderSig(7, 1, old)); rec.Code != http.StatusOK {
 		t.Fatalf("PUT 1 = %d", rec.Code)
 	}
-	validator.setHead(100 + snapshotOrderLifetimeBlocks)
+	validator.setHead(100 + snapshotOrderLifetimeBlocks + snapshotOrderMarginBlocks)
 	server.SweepOnce(t.Context())
 	if _, ok := server.orders.Get(7, 1); ok {
 		t.Fatal("expired entry still held")
@@ -314,5 +316,95 @@ func TestSnapshotOrderRouteOnAcceptsAndStores(t *testing.T) {
 	}
 	if _, ok := server.orders.Get(7, 1); !ok {
 		t.Fatal("order not stored with the route on")
+	}
+}
+
+func TestSnapshotOrderRefusedFromTheLeaseEnd(t *testing.T) {
+	server, validator, _, _ := snapshotServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	validator.withEnd(7, 150)
+	h := server.Handler()
+	validator.setHead(149)
+	body := []byte("before-the-end")
+	if rec := putSnapshotOrderReq(h, 7, 1, body, consumerOrderSig(7, 1, body)); rec.Code != http.StatusOK {
+		t.Fatalf("order before the end = %d", rec.Code)
+	}
+	validator.setHead(150)
+	body = []byte("at-the-end")
+	if rec := putSnapshotOrderReq(h, 7, 2, body, consumerOrderSig(7, 2, body)); rec.Code != http.StatusConflict {
+		t.Fatalf("order at the end = %d, want 409", rec.Code)
+	}
+}
+
+func TestSweepDropsALeaseOnceItsEndIsPast(t *testing.T) {
+	server, validator, _, _ := snapshotServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	validator.withEnd(7, 150)
+	validator.setHead(100)
+	h := server.Handler()
+	body := []byte("held")
+	if rec := putSnapshotOrderReq(h, 7, 1, body, consumerOrderSig(7, 1, body)); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d", rec.Code)
+	}
+	validator.setHead(149)
+	server.sweepSnapshotOrders(context.Background(), validator)
+	if _, held := server.orders.Lowest(7); !held {
+		t.Fatal("the lease was dropped before its end")
+	}
+	validator.setHead(150)
+	server.sweepSnapshotOrders(context.Background(), validator)
+	if _, held := server.orders.Lowest(7); held {
+		t.Fatal("the lease is still held once its end is past")
+	}
+}
+
+func TestSnapshotOrderLeasesPerConsumerAreBounded(t *testing.T) {
+	server, validator, _, _ := snapshotServer(t)
+	validator.setHead(100)
+	h := server.Handler()
+	for lease := uint64(1); lease <= MaxSnapshotLeasesPerConsumer; lease++ {
+		validator.withLease(lease, LeaseStateActive, false)
+		body := []byte("o")
+		if rec := putSnapshotOrderReq(h, lease, 1, body, consumerOrderSig(lease, 1, body)); rec.Code != http.StatusOK {
+			t.Fatalf("lease %d = %d", lease, rec.Code)
+		}
+	}
+	extra := uint64(MaxSnapshotLeasesPerConsumer + 1)
+	validator.withLease(extra, LeaseStateActive, false)
+	body := []byte("o")
+	if rec := putSnapshotOrderReq(h, extra, 1, body, consumerOrderSig(extra, 1, body)); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("lease past the consumer's bound = %d, want 429", rec.Code)
+	}
+}
+
+func TestSnapshotOrderStoreCountsOnlyLeasesThatHoldEntries(t *testing.T) {
+	store := NewSnapshotOrderStore(1)
+	var consumer [32]byte
+	if _, err := store.Put(1, consumer, 1, []byte("a"), 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(2, consumer, 1, []byte("b"), 100); !errors.Is(err, ErrOrderStoreFull) {
+		t.Fatalf("a second lease while the first holds an entry = %v, want ErrOrderStoreFull", err)
+	}
+	// Past its lifetime and margin the first lease holds nothing, so it takes no slot.
+	later := 100 + snapshotOrderLifetimeBlocks + snapshotOrderMarginBlocks
+	if _, err := store.Put(2, consumer, 1, []byte("b"), later); err != nil {
+		t.Fatalf("a second lease after the first let go of its entry = %v", err)
+	}
+}
+
+func TestSnapshotOrderEntryHeldThroughTheMargin(t *testing.T) {
+	store := NewSnapshotOrderStore(DefaultMaxSnapshotLeases)
+	var consumer [32]byte
+	if _, err := store.Put(1, consumer, 1, []byte("a"), 100); err != nil {
+		t.Fatal(err)
+	}
+	store.PruneAll(100 + snapshotOrderLifetimeBlocks)
+	if _, held := store.Get(1, 1); !held {
+		t.Fatal("the entry was dropped at its lifetime, before the margin")
+	}
+	store.PruneAll(100 + snapshotOrderLifetimeBlocks + snapshotOrderMarginBlocks)
+	if _, held := store.Get(1, 1); held {
+		t.Fatal("the entry is still held past its lifetime and margin")
 	}
 }
