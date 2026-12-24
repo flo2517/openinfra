@@ -14,12 +14,14 @@
 //! caller's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use agent_core::storage_record::StorageRecord;
 use async_trait::async_trait;
 
 use crate::bond::providers_storage_key;
-use crate::storage_node_key::{storage_node_key, NodeKeyError};
+use crate::storage_node_key::{check_node_address, storage_node_key, NodeKeyError};
 use crate::verifier::ChainVerifier;
 
 /// Records per mailbox page the directory asks for.
@@ -28,6 +30,9 @@ pub const PAGE_SIZE: usize = 256;
 pub const MAX_PAGES: usize = 32;
 /// Bytes one mailbox page may carry: 256 records of 1024 bytes, in hex.
 pub const MAX_PAGE_BYTES: usize = 1 << 20;
+/// The time one mailbox's whole listing may take (ND1). A mailbox that is slower is reported
+/// as not answering, and the others still count.
+pub const MAILBOX_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// Provider keys read per chain page, and pages read at most.
 const PROVIDER_PAGE_COUNT: u32 = 256;
 const PROVIDER_MAX_PAGES: usize = 64;
@@ -98,17 +103,29 @@ pub struct Listing {
 /// not a provider at all is left out. The account is taken from each registry key, and the key
 /// from the registry record at the same head.
 pub async fn live_nodes(verifier: &dyn ChainVerifier) -> Result<LiveNodes, String> {
+    live_nodes_bounded(verifier, PROVIDER_PAGE_COUNT, PROVIDER_MAX_PAGES).await
+}
+
+/// `live_nodes` with its page size and page count given. When the registry does not end within
+/// the page count, the nodes read so far are returned and the listing says so (ND4).
+async fn live_nodes_bounded(
+    verifier: &dyn ChainVerifier,
+    page_count: u32,
+    max_pages: usize,
+) -> Result<LiveNodes, String> {
     let prefix = &providers_storage_key(&[0u8; 32])[..32];
     let mut accounts = BTreeSet::new();
     let mut odd_keys = 0usize;
     let mut cursor: Option<Vec<u8>> = None;
-    for _ in 0..PROVIDER_MAX_PAGES {
+    let mut finished = false;
+    for _ in 0..max_pages {
         let page = verifier
-            .read_storage_keys_paged(prefix, PROVIDER_PAGE_COUNT, cursor.as_deref())
+            .read_storage_keys_paged(prefix, page_count, cursor.as_deref())
             .await
             .map_err(|error| format!("the provider list could not be read: {error}"))?;
-        let full = page.len() >= PROVIDER_PAGE_COUNT as usize;
+        let full = page.len() >= page_count as usize;
         let Some(last) = page.last().cloned() else {
+            finished = true;
             break;
         };
         for key in page {
@@ -125,10 +142,16 @@ pub async fn live_nodes(verifier: &dyn ChainVerifier) -> Result<LiveNodes, Strin
         }
         cursor = Some(last);
         if !full {
+            finished = true;
             break;
         }
     }
     let mut out = LiveNodes::default();
+    if !finished {
+        out.problems.push(format!(
+            "the provider list was cut short after {max_pages} pages; some live nodes may be missing"
+        ));
+    }
     if odd_keys > 0 {
         out.problems.push(format!(
             "{odd_keys} provider key(s) of another shape were skipped"
@@ -176,6 +199,11 @@ pub async fn read_mailbox(
             break;
         }
         let answer = source.page(after.as_deref()).await?;
+        // ND2: a page larger than the directory reads fails this mailbox, before any record is checked.
+        let bytes: usize = answer.records.iter().map(String::len).sum();
+        if answer.records.len() > PAGE_SIZE || bytes > MAX_PAGE_BYTES {
+            return Err(format!("{name}: a page is larger than the directory reads"));
+        }
         incomplete |= !answer.complete;
         for text in &answer.records {
             match hex_decode(text).and_then(|wire| verify(&wire)) {
@@ -290,12 +318,24 @@ pub fn merge(answers: Vec<(String, Result<MailboxListing, String>)>) -> Result<L
 }
 
 /// The live nodes' records, merged across the mailboxes. Each record is accepted only under the
-/// node's key at the finalized head, and the listing carries that key.
+/// node's key at the finalized head, and the listing carries that key. Each mailbox has
+/// `MAILBOX_TIME_LIMIT` to answer (ND1).
 pub async fn list(
     verifier: &dyn ChainVerifier,
     mailboxes: &[(String, &dyn PageSource)],
     chain_genesis: [u8; 32],
     now: u64,
+) -> Result<Listing, String> {
+    list_within(verifier, mailboxes, chain_genesis, now, MAILBOX_TIME_LIMIT).await
+}
+
+/// `list` with the time each mailbox has to answer given.
+pub async fn list_within(
+    verifier: &dyn ChainVerifier,
+    mailboxes: &[(String, &dyn PageSource)],
+    chain_genesis: [u8; 32],
+    now: u64,
+    limit: Duration,
 ) -> Result<Listing, String> {
     let live = live_nodes(verifier).await?;
     let current: BTreeMap<[u8; 32], [u8; 32]> = live
@@ -306,7 +346,11 @@ pub async fn list(
     let mut answers = Vec::with_capacity(mailboxes.len());
     for (name, source) in mailboxes {
         let verify = |wire: &[u8]| verify_current(wire, chain_genesis, now, &current);
-        answers.push((name.clone(), read_mailbox(name, *source, verify).await));
+        let answer = match tokio::time::timeout(limit, read_mailbox(name, *source, verify)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(format!("the mailbox did not answer within {limit:?}")),
+        };
+        answers.push((name.clone(), answer));
     }
     let mut listing = merge(answers)?;
     let mut problems = live.problems;
@@ -315,15 +359,36 @@ pub async fn list(
     Ok(listing)
 }
 
-/// The distinct addresses of a listing, so that an address named by many accounts is dialled
-/// once.
-pub fn distinct_addresses(listing: &Listing) -> Vec<String> {
-    let set: BTreeSet<&str> = listing
-        .records
-        .iter()
-        .map(|(_, record)| record.address.as_str())
-        .collect();
-    set.into_iter().map(str::to_owned).collect()
+/// One address to dial for one account, pinned to that account's key. An address that two
+/// accounts share is dialled once for each, each time with its own account's key (ND3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialTarget {
+    pub account: [u8; 32],
+    pub key: [u8; 32],
+    pub address: SocketAddr,
+}
+
+/// The dial targets of a listing, each address checked as a public IP and port (ND3). An
+/// address that is refused is left out and reported.
+pub fn dial_targets(listing: &Listing) -> (Vec<DialTarget>, Vec<String>) {
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    let mut problems = Vec::new();
+    for (account, record) in &listing.records {
+        match check_node_address(&record.address) {
+            Ok(address) => {
+                if seen.insert((*account, address)) {
+                    targets.push(DialTarget {
+                        account: *account,
+                        key: record.key,
+                        address,
+                    });
+                }
+            }
+            Err(reason) => problems.push(format!("a provider's address is refused: {reason}")),
+        }
+    }
+    (targets, problems)
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -634,18 +699,127 @@ mod tests {
     }
 
     #[test]
-    fn an_address_named_by_many_accounts_is_dialled_once() {
+    fn a_shared_address_is_dialled_once_per_account_with_that_accounts_key() {
         let listing = Listing {
             records: vec![
-                ([1u8; 32], verify_fake(b"1|1|10.9.9.9:9000").unwrap()),
-                ([2u8; 32], verify_fake(b"2|1|10.9.9.9:9000").unwrap()),
-                ([3u8; 32], verify_fake(b"3|1|10.8.8.8:9000").unwrap()),
+                (
+                    [1u8; 32],
+                    Verified {
+                        account: [1u8; 32],
+                        key: [11u8; 32],
+                        signed_at: 1,
+                        address: "93.184.216.34:7000".to_owned(),
+                    },
+                ),
+                (
+                    [2u8; 32],
+                    Verified {
+                        account: [2u8; 32],
+                        key: [22u8; 32],
+                        signed_at: 1,
+                        address: "93.184.216.34:7000".to_owned(),
+                    },
+                ),
+                (
+                    [3u8; 32],
+                    Verified {
+                        account: [3u8; 32],
+                        key: [33u8; 32],
+                        signed_at: 1,
+                        address: "127.0.0.1:7000".to_owned(),
+                    },
+                ),
             ],
             problems: Vec::new(),
         };
+        let (targets, problems) = dial_targets(&listing);
         assert_eq!(
-            distinct_addresses(&listing),
-            vec!["10.8.8.8:9000", "10.9.9.9:9000"]
+            targets.len(),
+            2,
+            "one target per account, each with its own key"
+        );
+        assert_eq!(targets[0].key, [11u8; 32]);
+        assert_eq!(targets[1].key, [22u8; 32]);
+        assert_eq!(
+            problems.len(),
+            1,
+            "the loopback address is refused and reported"
+        );
+    }
+
+    #[test]
+    fn a_page_over_the_record_or_byte_bound_fails_the_mailbox() {
+        let many = Scripted(Mutex::new(VecDeque::from([page(
+            vec!["00".to_owned(); PAGE_SIZE + 1],
+            "",
+            true,
+        )])));
+        let huge = Scripted(Mutex::new(VecDeque::from([page(
+            vec!["0".repeat(MAX_PAGE_BYTES + 2)],
+            "",
+            true,
+        )])));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(read_mailbox("a", &many, verify_fake)).is_err());
+        assert!(rt.block_on(read_mailbox("b", &huge, verify_fake)).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mailbox_that_never_answers_is_timed_out_and_the_others_still_count() {
+        struct Pending;
+        #[async_trait::async_trait]
+        impl PageSource for Pending {
+            async fn page(&self, _after: Option<&str>) -> Result<Page, String> {
+                std::future::pending().await
+            }
+        }
+        let chain = Chain::new();
+        let account = [1u8; 32];
+        let key = signer(2);
+        chain.register(account, key.verifying_key().to_bytes(), 0);
+        let good = scripted(vec![page(
+            vec![signed_hex(&key, account, NOW - 30, "93.184.216.41:7000")],
+            "",
+            true,
+        )]);
+        let slow = Pending;
+        let mailboxes: Vec<(String, &dyn PageSource)> = vec![
+            ("slow".to_owned(), &slow as &dyn PageSource),
+            ("good".to_owned(), &good as &dyn PageSource),
+        ];
+        let listing = list_within(&chain, &mailboxes, GENESIS, NOW, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            listing.records.len(),
+            1,
+            "the answering mailbox still counts"
+        );
+        assert!(listing
+            .problems
+            .iter()
+            .any(|p| p.starts_with("slow: did not answer: the mailbox did not answer within")));
+    }
+
+    #[tokio::test]
+    async fn a_registry_cut_short_is_reported() {
+        let chain = Chain::new();
+        for seed in 1..=3u8 {
+            chain.register([seed; 32], signer(seed + 10).verifying_key().to_bytes(), 0);
+        }
+        let live = live_nodes_bounded(&chain, 2, 1).await.unwrap();
+        assert_eq!(live.nodes.len(), 2, "the nodes of the first page are read");
+        assert!(live
+            .problems
+            .iter()
+            .any(|p| p.contains("cut short after 1 pages")));
+        let whole = live_nodes_bounded(&chain, 2, 4).await.unwrap();
+        assert_eq!(whole.nodes.len(), 3);
+        assert!(
+            whole.problems.is_empty(),
+            "a registry read to its end is not reported"
         );
     }
 
