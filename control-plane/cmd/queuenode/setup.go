@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -30,9 +31,13 @@ type nodeSetup struct {
 	NodeKeyFile string // with CertFile: the node signs its confirmations; empty: unsigned
 	CertFile    string
 	Registry    queueregistry.Chain
-	Leases      queuenode.LeaseChecker
-	Admissions  queuenode.AdmissionStore
-	Out         io.Writer
+	// PresentKey reads the key that signs for the account at the finalized head (ADR-049
+	// Amendment 6). A signing node uses it to check its certificate (QG73); it never falls back to
+	// the account key when the read fails.
+	PresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
+	Leases     queuenode.LeaseChecker
+	Admissions queuenode.AdmissionStore
+	Out        io.Writer
 }
 
 // openNode loads the node key and certificate (both or neither), opens the store, and builds
@@ -71,10 +76,16 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("--certificate-file: %w", err)
 		}
-		// QG71: the start checks the certificate's signature, not only its dates and names. The
-		// key is the provider's account key (its ed25519 part); a rotated present key is checked by
-		// the producer against the chain, not here.
-		if err := queuereplica.Verify(c, s.Genesis, s.Provider, s.Provider, time.Now()); err != nil {
+		// QG71, QG73: the start checks the certificate's signature under the provider's present key
+		// at the finalized head. If the read fails, the node refuses to start and says why.
+		if s.PresentKey == nil {
+			return nil, nil, errors.New("queue node: no present-key reader for the chain: refusing to start (QG73)")
+		}
+		presentKey, err := s.PresentKey(context.Background(), s.Provider)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read the provider's present key at the finalized head; refusing to start: %w", err)
+		}
+		if err := queuereplica.Verify(c, s.Genesis, s.Provider, presentKey, time.Now()); err != nil {
 			return nil, nil, fmt.Errorf("--certificate-file: %w", err)
 		}
 		cert = &c
