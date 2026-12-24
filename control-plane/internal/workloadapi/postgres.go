@@ -225,7 +225,7 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 
 	var active int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR (state = 'STOPPED' AND lease_close_deferred AND lease_released_at IS NULL))`, candidate.OwnerID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR `+holdsOpenLeaseSQL+`)`, candidate.OwnerID).Scan(&active); err != nil {
 		return Workload{}, err
 	}
 	if active >= int64(maxActive) {
@@ -323,6 +323,13 @@ func (r *PostgresRepository) ListByProject(ctx context.Context, projectID string
 	return workloads, rows.Err()
 }
 
+// holdsOpenLeaseSQL is the one rule for when a workload still holds its owner's
+// quota place and its provider's reserved capacity: its lease is open on the
+// chain (not yet released), which is the case for a FAILED workload, and for a
+// STOPPED one whose close was deferred. Every quota count and capacity sum uses
+// this rule, so they cannot drift apart.
+const holdsOpenLeaseSQL = `((state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND lease_id IS NOT NULL AND lease_released_at IS NULL)`
+
 // ProviderReservedTotals sums reserved_cpu_millicores/ram_mb/storage_gb/
 // ingress_mbps/egress_mbps across every currently-open workload assigned
 // to providerID -- the exact aggregate AssignLease's own atomic capacity
@@ -336,7 +343,7 @@ func (r *PostgresRepository) ProviderReservedTotals(ctx context.Context, provide
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID).Scan(&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	return
 }
@@ -769,7 +776,7 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
 	if isSerializationFailure(err) {
