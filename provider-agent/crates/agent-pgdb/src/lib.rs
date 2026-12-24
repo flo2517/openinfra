@@ -558,6 +558,7 @@ pub mod rules;
 pub use rules::{check_start_files, hba_conf, init_sql, server_command};
 
 #[cfg(test)]
+pub mod ca;
 mod tests;
 
 #[cfg(test)]
