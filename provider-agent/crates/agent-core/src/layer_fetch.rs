@@ -4138,7 +4138,7 @@ mod layer_deploy_tests {
 #[cfg(test)]
 mod il23_26_tests {
     use super::layer_deploy_tests::{archive, gzip, tar_file};
-    use super::lease_image_tests::{image_with_layers, key, sha256_hex, src};
+    use super::lease_image_tests::{image_with_layers, sha256_hex, src};
     use super::*;
     use std::collections::HashMap;
 
