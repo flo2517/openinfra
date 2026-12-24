@@ -48,7 +48,9 @@ log "2. Hybrid TLS group on the PostgreSQL 18 server (plain X25519 refused)"
 bash "$repo_root/tests/e2e/checks/pg18-hybrid-check-v2.sh" "$MDB_PG18_IMAGE" || fail "hybrid TLS check"
 
 log "3. Placement refusals, then the real create, attach and remove path"
-(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >/dev/null || fail "placement refusals"
+cargo_log_dir="${E2E_LOG_DIR:-${RUNNER_TEMP:-/tmp}/e2e-logs}/93-managed-database-host"
+mkdir -p "$cargo_log_dir"
+(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >"$cargo_log_dir/cargo-placement.log" 2>&1 || fail "placement refusals (see cargo-placement.log)"
 # The real path hands the database's server key to the image's user (chown), which needs CAP_CHOWN. The
 # documented Agent install does not have it (deployments/provider-agent.md), and the Agent refuses a
 # managed database at start without it (agent-cli missing_chown_right). This runner is throwaway: only
