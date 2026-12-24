@@ -7769,6 +7769,62 @@ mod tests {
     /// every extrinsic's fee is at least 1, so `can_withdraw_fee` fails
     /// for a zero-balance signer -- no extrinsic is free, and the
     /// anti-spam gate (fees price block space) holds from unit one.
+    /// ADR-046 §1 (issue #230): the signer side of the Control Plane's bridge
+    /// flow. The dev genesis endows the bridge account (chain_spec.rs), and a
+    /// funded signer goes through the same extension every signed call uses. It
+    /// validates and pays exactly the computed fee, so the fee does not stop the
+    /// bridge's calls. A funded account stands in for the bridge, as in the other
+    /// fee tests.
+    #[test]
+    fn a_funded_bridge_signer_validates_and_pays_its_fee() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let bridge = interface::AccountId::from([4_u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(bridge.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let call =
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider {
+                    public_key: [4_u8; 32],
+                });
+            let info = frame_support::dispatch::DispatchInfo::default();
+            let fee_ext = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0);
+            let (_validity, val, origin) = fee_ext
+                .validate(
+                    RuntimeOrigin::signed(bridge.clone()),
+                    &call,
+                    &info,
+                    0,
+                    (),
+                    &TxBaseImplication(&call),
+                    TransactionSource::External,
+                )
+                .expect("a funded bridge signer validates");
+
+            let expected = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(0, &info, 0);
+            assert!(expected > 0, "no signed call is free");
+
+            let before = Balances::free_balance(&bridge);
+            let _pre = fee_ext
+                .prepare(val, &origin, &call, &info, 0)
+                .expect("prepare withdraws for a funded bridge signer");
+            assert_eq!(
+                before.saturating_sub(Balances::free_balance(&bridge)),
+                expected,
+                "the bridge signer pays exactly the computed fee"
+            );
+        });
+    }
+
     #[test]
     fn unfunded_account_is_rejected_at_validation() {
         use polkadot_sdk::sp_runtime::BuildStorage;

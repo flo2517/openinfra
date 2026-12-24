@@ -67,7 +67,7 @@ func target(ep string, acct byte) Target {
 	// The record's port is the port of its endpoint; the join compares it with the declared one.
 	_, p, _ := net.SplitHostPort(ep)
 	port, _ := strconv.Atoi(p)
-	return Target{Endpoint: ep, Port: uint16(port), Account: [32]byte{acct}, Genesis: [32]byte{1}, Key: []byte("key")}
+	return Target{Endpoint: ep, Port: uint16(port), ContainerPort: uint16(port), Account: [32]byte{acct}, Genesis: [32]byte{1}, Key: []byte("key")}
 }
 
 func TestProvenLeaseIsRouted(t *testing.T) {

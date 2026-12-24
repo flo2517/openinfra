@@ -69,7 +69,7 @@ func newFixture(t *testing.T) *fixture {
 	provider[0], genesis[0], gwAccount[0] = 0x40, 0x6e, 0x0a
 	now := time.Now()
 	signed, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
-		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443,
+		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443, ContainerPort: 443,
 		KeyFingerprint: [32]byte{0x0f}, SignedAt: uint64(now.Unix()) - 10, Lifetime: 3600,
 		HostPort: "127.0.0.1:443",
 	})

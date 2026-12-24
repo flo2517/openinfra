@@ -108,7 +108,7 @@ var metadataPrimitiveWidths = map[byte]int{
 // documented fallback -- see internal/networkvalidator.ResolveRoundLength;
 // nothing here should silently substitute a value.
 func (c *RPCClient) NetworkValidatorRoundLength(ctx context.Context) (uint64, error) {
-	length, err := c.networkValidatorConstant(ctx, roundLengthConstantName)
+	length, err := c.runtimeConstant(ctx, networkValidatorPalletName, roundLengthConstantName)
 	if err != nil {
 		return 0, err
 	}
@@ -124,7 +124,7 @@ func (c *RPCClient) NetworkValidatorRoundLength(ctx context.Context) (uint64, er
 // rather than a copy. It fails like NetworkValidatorRoundLength, and also on
 // a zero or oversized value.
 func (c *RPCClient) NetworkValidatorQuorum(ctx context.Context) (uint32, error) {
-	quorum, err := c.networkValidatorConstant(ctx, minQuorumConstantName)
+	quorum, err := c.runtimeConstant(ctx, networkValidatorPalletName, minQuorumConstantName)
 	if err != nil {
 		return 0, err
 	}
@@ -134,15 +134,14 @@ func (c *RPCClient) NetworkValidatorQuorum(ctx context.Context) (uint32, error) 
 	return uint32(quorum), nil
 }
 
-// networkValidatorConstant reads one integer constant of the NetworkValidator
-// pallet from the chain's metadata.
-func (c *RPCClient) networkValidatorConstant(ctx context.Context, name string) (uint64, error) {
-	return c.IntegerConstant(ctx, networkValidatorPalletName, name)
+// IntegerConstant is runtimeConstant for other packages.
+func (c *RPCClient) IntegerConstant(ctx context.Context, pallet, name string) (uint64, error) {
+	return c.runtimeConstant(ctx, pallet, name)
 }
 
-// IntegerConstant reads one integer constant of a pallet from the chain's
+// runtimeConstant reads one integer constant of a pallet from the chain's
 // metadata.
-func (c *RPCClient) IntegerConstant(ctx context.Context, pallet, name string) (uint64, error) {
+func (c *RPCClient) runtimeConstant(ctx context.Context, pallet, name string) (uint64, error) {
 	versions, err := c.metadataVersions(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("read runtime metadata versions: %w", err)
@@ -268,9 +267,9 @@ func roundLengthFromMetadata(payload []byte, version uint32) (uint64, error) {
 }
 
 // constantFromMetadata walks a metadata payload (the bytes after the
-// magic/version prefix) of the given metadata version and returns the
-// integer constant named constantName of the pallet named pallet.
-func constantFromMetadata(payload []byte, version uint32, pallet, constantName string) (uint64, error) {
+// magic/version prefix) of the given metadata version and returns the named
+// integer constant of the named pallet.
+func constantFromMetadata(payload []byte, version uint32, palletName, constantName string) (uint64, error) {
 	r := &metadataReader{data: payload}
 	// Types registered while skipping the registry: type id -> SCALE
 	// width in bytes, for integer primitives only (0 = non-integer).
@@ -289,7 +288,7 @@ func constantFromMetadata(payload []byte, version uint32, pallet, constantName s
 		if err != nil {
 			return 0, fmt.Errorf("decode pallet %d name: %w", i, err)
 		}
-		if name != pallet {
+		if name != palletName {
 			if err := skipPalletMetadata(r, version); err != nil {
 				return 0, fmt.Errorf("skip pallet %q: %w", name, err)
 			}
@@ -297,27 +296,27 @@ func constantFromMetadata(payload []byte, version uint32, pallet, constantName s
 		}
 		return palletConstant(r, primitiveWidths, version, constantName)
 	}
-	return 0, fmt.Errorf("no pallet named %q in metadata: the chain's runtime predates it", pallet)
+	return 0, fmt.Errorf("no pallet named %q in metadata", palletName)
 }
 
-// palletConstant reads one pallet's remaining metadata
+// palletConstant reads a pallet's remaining metadata
 // (storage, calls, event -- all skipped) and extracts one constant from its
 // constants list.
 func palletConstant(r *metadataReader, primitiveWidths map[uint32]int, version uint32, constantName string) (uint64, error) {
 	if err := skipPalletStorageOption(r, version); err != nil {
-		return 0, fmt.Errorf("skip the pallet's storage metadata: %w", err)
+		return 0, fmt.Errorf("skip pallet storage metadata: %w", err)
 	}
 	// calls: Option<PalletCallMetadata>
 	if err := skipPalletCallOption(r, version); err != nil {
-		return 0, fmt.Errorf("skip the pallet's calls metadata: %w", err)
+		return 0, fmt.Errorf("skip pallet calls metadata: %w", err)
 	}
 	// event: Option<PalletEventMetadata>
 	if err := skipPalletEventOption(r, version); err != nil {
-		return 0, fmt.Errorf("skip the pallet's event metadata: %w", err)
+		return 0, fmt.Errorf("skip pallet event metadata: %w", err)
 	}
 	constantCount, err := r.compactU32()
 	if err != nil {
-		return 0, fmt.Errorf("decode the constant count: %w", err)
+		return 0, fmt.Errorf("decode pallet constant count: %w", err)
 	}
 	for j := uint32(0); j < constantCount; j++ {
 		name, err := r.str()
@@ -353,7 +352,7 @@ func palletConstant(r *metadataReader, primitiveWidths map[uint32]int, version u
 		}
 		return length, nil
 	}
-	return 0, fmt.Errorf("the pallet exposes no %s constant: the chain's runtime predates it", constantName)
+	return 0, fmt.Errorf("the pallet exposes no %s constant -- the chain predates it", constantName)
 }
 
 // metadataReader is a cursor over a SCALE-encoded byte slice. Every read

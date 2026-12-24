@@ -57,7 +57,13 @@ func (t Trusted) trusts(addr netip.Addr) bool {
 // skipping trusted proxies, and the first other address is the client. A
 // malformed list falls back to the peer address.
 func (t Trusted) IP(r *http.Request) string {
-	peer := peerHost(r.RemoteAddr)
+	return t.IPFor(r.RemoteAddr, r.Header.Values("X-Forwarded-For"))
+}
+
+// IPFor is IP for a peer address and the X-Forwarded-For lines it sent. A gRPC
+// caller's lines arrive as metadata under the same name, so the same rule applies.
+func (t Trusted) IPFor(remoteAddr string, forwarded []string) string {
+	peer := peerHost(remoteAddr)
 	if len(t.prefixes) == 0 {
 		return peer
 	}
@@ -67,7 +73,7 @@ func (t Trusted) IP(r *http.Request) string {
 	}
 	// Every X-Forwarded-For line counts, in the order the hops were added: a
 	// proxy that appends its own line must not hide the one before it.
-	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	hops := strings.Split(strings.Join(forwarded, ","), ",")
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
 		if err != nil {
@@ -84,7 +90,11 @@ func (t Trusted) IP(r *http.Request) string {
 // IPv6 client is counted by its /64, so one host cannot multiply its limit by
 // changing the low bits of its address. IPv4 clients are counted one by one.
 func (t Trusted) LimitKey(r *http.Request) string {
-	ip := t.IP(r)
+	return t.KeyFor(t.IP(r))
+}
+
+// KeyFor is the limit key of an address that IP or IPFor returned.
+func (t Trusted) KeyFor(ip string) string {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil || !addr.Is6() {
 		return ip

@@ -11,6 +11,8 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// Whether `inspect` reports the containers running (after a start, as Docker does).
+    report_running: bool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
     fail_volume: bool,
@@ -19,8 +21,42 @@ struct FakeEngine {
     volume_sizes: Mutex<Vec<Option<i64>>>,
 }
 
+/// The group step, counted: it runs once per start that reaches it.
+#[derive(Default)]
+struct CountingHook {
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl crate::started::StartedHook for CountingHook {
+    async fn started(&self, _id: &str) -> Result<(), String> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The uid the fake engine reports for the postgres user. As root it is the official image's 999; as
+/// any other user the secret store can only chown to the process's own uid, so that is reported.
+fn fake_server_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(0);
+    if uid == 0 {
+        999
+    } else {
+        uid
+    }
+}
+
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
+    async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok((user == "postgres").then_some(fake_server_uid()))
+    }
+
     async fn remove_keeping_volumes(
         &self,
         _container_id: &str,
@@ -59,8 +95,13 @@ impl ContainerEngine for FakeEngine {
     }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
         Ok(ContainerObservation {
-            running: false,
-            status: "exited".into(),
+            running: self.report_running,
+            status: if self.report_running {
+                "running"
+            } else {
+                "exited"
+            }
+            .into(),
         })
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -210,9 +251,16 @@ async fn provision_attaches_the_granted_network_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw-secret-value", &good_placement())
-        .await
-        .unwrap();
+    let inst = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     assert_eq!(
@@ -236,9 +284,16 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw-secret-value", &good_placement())
-        .await
-        .unwrap();
+    let inst = create_database(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     let dir = created[0].secrets_dir.clone().unwrap();
@@ -262,9 +317,11 @@ async fn a_host_without_the_policy_or_the_quota_creates_nothing() {
         };
         let st = store("refused");
         let s = spec();
-        assert!(create_database(&engine, &st, &s, "pw", &good_placement())
-            .await
-            .is_err());
+        assert!(
+            create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
+                .await
+                .is_err()
+        );
         assert!(engine.calls.lock().unwrap().is_empty());
         assert!(engine.volume_sizes.lock().unwrap().is_empty());
         assert!(!st.dir_for(&s.workload_id.to_string()).exists());
@@ -277,7 +334,15 @@ async fn a_tag_image_never_reaches_the_engine() {
     let mut s = spec();
     s.image = "postgres:16".into();
     assert!(matches!(
-        provision(&engine, &store("tag"), &s, "pw", &good_placement()).await,
+        provision_with_material(
+            &engine,
+            &store("tag"),
+            &s,
+            "pw",
+            &good_placement(),
+            &tenant_files()
+        )
+        .await,
         Err(PgError::Refused(_))
     ));
     assert!(engine.calls.lock().unwrap().is_empty());
@@ -303,7 +368,7 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw", &good_placement())
+    let inst = create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
         .await
         .unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
@@ -448,11 +513,16 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(
-            create_database(&engine, &s, &spec, "pw-123-abc", &good_placement())
-                .await
-                .is_err()
-        );
+        assert!(create_database(
+            &engine,
+            &s,
+            &spec,
+            "pw-123-abc",
+            &good_placement(),
+            &tenant_files()
+        )
+        .await
+        .is_err());
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"
@@ -741,18 +811,24 @@ mod rotation_salt {
 async fn real_path_create_attach_remove() {
     use agent_executor::BollardEngine;
     let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
-    let engine = BollardEngine::connect()
-        .unwrap()
-        .with_probe_image(image.clone());
+    // The isolation probe keeps its default image: the database image has no `ip` for it (as in #1045).
+    let engine = BollardEngine::connect().unwrap();
     let tenant = TenantAccount::from_committed_lease([7u8; 32]);
     let mut s = spec();
     s.image = image;
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
     };
-    let inst = provision(&engine, &store("real"), &s, "pw-real-path", &placement)
-        .await
-        .unwrap();
+    let inst = provision_with_material(
+        &engine,
+        &store("real"),
+        &s,
+        "pw-real-path",
+        &placement,
+        &real_tenant_files("pw-real-path"),
+    )
+    .await
+    .unwrap();
     let out = std::process::Command::new("docker")
         .args([
             "inspect",
@@ -833,7 +909,6 @@ mod backup_job_tests {
             &good_placement(),
             0,
             "pg-host",
-            "backup_job",
             std::path::PathBuf::from("/tmp/unused"),
         )
         .await
@@ -842,8 +917,39 @@ mod backup_job_tests {
             job.network.as_ref().map(|n| n.name().to_string()),
             Some(granted_network().name().to_string())
         );
-        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=scram-sha-256"));
+        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=none"));
+        assert!(job
+            .env
+            .iter()
+            .any(|e| e == &format!("PGSSLCERT={SECRETS_MOUNT_PATH}/job.crt")));
         assert_eq!(job.disk_quota, Some(s.disk_limits));
+    }
+
+    #[tokio::test]
+    async fn the_job_streams_a_tar_with_fetch_and_verifies_the_server() {
+        // DP24, reproduced with PostgreSQL's own pg_basebackup: `-X stream` with a tar on stdout is
+        // refused, so the job uses `-X fetch`, and the server's certificate is verified.
+        let engine = FakeEngine::default();
+        let job = backup_job(
+            &engine,
+            &spec(),
+            &writer(3),
+            &good_placement(),
+            0,
+            "pg-host",
+            std::path::PathBuf::from("/tmp/unused"),
+        )
+        .await
+        .unwrap();
+        let x = job.cmd.iter().position(|a| a == "-X").expect("-X");
+        assert_eq!(job.cmd[x + 1], "fetch");
+        assert!(!job.cmd.iter().any(|a| a == "stream"));
+        assert!(job.cmd.iter().any(|a| a == "-Ft") && job.cmd.iter().any(|a| a == "-D"));
+        assert!(job.env.iter().any(|e| e == "PGSSLMODE=verify-full"));
+        assert!(job
+            .env
+            .iter()
+            .any(|e| e == &format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{SERVER_CERT_NAME}")));
     }
 
     #[tokio::test]
@@ -857,7 +963,6 @@ mod backup_job_tests {
             &good_placement(),
             0,
             "pg-host",
-            "backup_job",
             std::path::PathBuf::from("/tmp/unused"),
         )
         .await
@@ -868,9 +973,10 @@ mod backup_job_tests {
 
 #[cfg(test)]
 mod caller_tests {
+    use super::place;
     use super::*;
     use crate::caller::{
-        database_key, gate, place, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
+        database_key, gate, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
         EpochReader, GatePass,
     };
     use agent_api::proto::DatabaseBlock;
@@ -1526,6 +1632,80 @@ mod caller_tests {
         assert!(state.gate_stopped_ids().expect("read").is_empty());
     }
 
+    /// The gate's restart of a database it stopped goes through the group step before it returns.
+    #[tokio::test]
+    async fn the_gates_restart_goes_through_the_group_step() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp54-restart-step");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        assert_eq!(stopped.stopped.len(), 1);
+        // A restart: the memory is gone, and the reads are back at a newer height.
+        let mut fresh = HashMap::new();
+        let back = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let r = DatabasePath {
+            epochs: &back,
+            state,
+            ..path(true, &back, &a)
+        };
+        let hook = std::sync::Arc::new(CountingHook::default());
+        let restart_engine = crate::started::GuardedEngine::new(
+            std::sync::Arc::new(FakeEngine {
+                report_running: true,
+                ..Default::default()
+            }),
+            Some(hook.clone()),
+        );
+        let restarted = recheck_write_gate(&restart_engine, &r, 20_000, &mut fresh)
+            .await
+            .expect("restart");
+        assert_eq!(restarted.restarted, stopped.stopped);
+        assert_eq!(
+            hook.starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the gate's restart goes through the group step"
+        );
+    }
+
     /// ADR-075 Amendment 2: a block without a valid group id is refused before anything is created.
     #[test]
     fn a_block_without_a_valid_group_id_is_refused() {
@@ -2146,5 +2326,538 @@ mod caller_tests {
         assert!(key.starts_with("pgdb-"));
         // A tenant's workload id must be a plain UUID, so it can never equal a database key.
         assert!(uuid::Uuid::parse_str(&key).is_err());
+    }
+}
+
+/// The placement tests place a database with the tenant's three files, as a sealed spec does.
+#[allow(clippy::too_many_arguments)]
+async fn place(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &crate::caller::DatabasePath<'_>,
+    block: Option<&agent_api::proto::DatabaseBlock>,
+    lease_id: &str,
+    lease_end: i64,
+    tenant: TenantAccount,
+    now_ms: u64,
+) -> Result<Option<(PgInstance, agent_core::epoch_fence::EpochFence<String>)>, PgError> {
+    crate::caller::place_with_material(
+        engine,
+        store,
+        path,
+        block,
+        lease_id,
+        lease_end,
+        tenant,
+        now_ms,
+        &tenant_files(),
+    )
+    .await
+}
+
+/// The tenant's three files, real ones: a self-signed Ed25519 certificate and its key (PKCS#8 v1), and the
+/// SCRAM verifier of the password. A real server reads them, so the real-path test uses these.
+fn real_tenant_files(password: &str) -> Vec<SecretFile> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+    params.is_ca = rcgen::IsCa::NoCa;
+    let cert = params.self_signed(&key).expect("cert");
+    let verifier = crate::rotate::scram_verifier(password, &[7u8; 16], 4096).expect("verifier");
+    vec![
+        SecretFile {
+            name: crate::SERVER_CERT_NAME.to_string(),
+            value: cert.pem().into_bytes(),
+        },
+        SecretFile {
+            name: crate::SERVER_KEY_NAME.to_string(),
+            value: crate::ca::pkcs8_v1_pem(&key).expect("key pem").into_bytes(),
+        },
+        SecretFile {
+            name: crate::SCRAM_VERIFIER_NAME.to_string(),
+            value: verifier.into_bytes(),
+        },
+    ]
+}
+
+/// The tenant's three files, as the sealed spec carries them.
+fn tenant_files() -> Vec<SecretFile> {
+    [
+        (crate::SERVER_CERT_NAME, b"CERT".to_vec()),
+        (crate::SERVER_KEY_NAME, b"KEY-BYTES".to_vec()),
+        (crate::SCRAM_VERIFIER_NAME, b"SCRAM$verifier".to_vec()),
+    ]
+    .into_iter()
+    .map(|(name, value)| SecretFile {
+        name: name.to_string(),
+        value,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn the_tenant_files_reach_the_mount_and_the_server_key_is_0400_owned_by_the_image_user() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let engine = FakeEngine::default();
+    let st = store("material");
+    let s = spec();
+    provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
+    let dir = st.dir_for(&database_secret_key(s.workload_id));
+    assert_eq!(
+        std::fs::read(dir.join(crate::SERVER_CERT_NAME)).unwrap(),
+        b"CERT"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(crate::SCRAM_VERIFIER_NAME)).unwrap(),
+        b"SCRAM$verifier"
+    );
+    let key = std::fs::metadata(dir.join(crate::SERVER_KEY_NAME)).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o400);
+    // The fake engine reports the postgres user as 999 (see `image_user_uid` above).
+    assert_eq!(key.uid(), fake_server_uid());
+}
+
+#[tokio::test]
+async fn a_database_without_its_three_files_or_with_another_name_is_not_created() {
+    let engine = FakeEngine::default();
+    let mut missing = tenant_files();
+    missing.pop();
+    let st = store("missing");
+    let s = spec();
+    assert!(
+        provision_with_material(&engine, &st, &s, "pw", &good_placement(), &missing)
+            .await
+            .is_err()
+    );
+    let mut extra = tenant_files();
+    extra.push(SecretFile {
+        name: "anything.txt".to_string(),
+        value: b"x".to_vec(),
+    });
+    assert!(
+        provision_with_material(&engine, &st, &s, "pw", &good_placement(), &extra)
+            .await
+            .is_err()
+    );
+    assert!(engine.created.lock().unwrap().is_empty());
+}
+
+/// The start loop's tests (DP37, DP49, DP50, DP51). The finalized chain is a fake that reads one
+/// lease record and a fixed head, through the production decoder.
+mod start_pass_tests {
+    use super::*;
+    use crate::epoch_source::{EpochBoard, PgDatabaseAdmission, START_ATTEMPTS};
+    use agent_chain::codec::{Lease, LeaseState};
+    use agent_chain::verifier::{
+        ChainVerifier, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    };
+    use agent_core::local_state::{LocalState, WorkloadPhase, WorkloadRecord, WorkloadRuntime};
+    use agent_core::ExecutorSettings;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct LeaseChain {
+        lease: Option<Lease>,
+        head: u64,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl ChainVerifier for LeaseChain {
+        fn source_name(&self) -> &'static str {
+            "lease-test"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, agent_chain::ChainError> {
+            Ok(FinalizedHead {
+                hash: [7; 32],
+                number: self.head,
+            })
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, agent_chain::ChainError> {
+            Ok(RuntimeVersionInfo {
+                spec_version: 1,
+                transaction_version: 1,
+            })
+        }
+        async fn lag_status(&self) -> Result<LagStatus, agent_chain::ChainError> {
+            Ok(LagStatus {
+                finalized: self.finalized_head().await?,
+                announced: None,
+                finalized_head_stale: None,
+            })
+        }
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::ChainError> {
+            if self.fail {
+                return Err(agent_chain::ChainError::NotSynced("reads disabled".into()));
+            }
+            if key != agent_chain::codec::leases_storage_key(7).as_slice() {
+                return Ok(None);
+            }
+            Ok(self.lease.as_ref().map(|lease| lease.encode()))
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::ChainError> {
+            Ok(Vec::new())
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], agent_chain::ChainError> {
+            Ok([0; 32])
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, agent_chain::ChainError> {
+            Ok(0)
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), agent_chain::ChainError> {
+            Ok(())
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            ExpectedRuntimeVersion {
+                spec_version: 1,
+                transaction_version: 1,
+            }
+        }
+        fn max_finality_lag(&self) -> u64 {
+            5
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    fn active_lease(end: u32) -> Lease {
+        Lease {
+            provider: [1; 32],
+            consumer: [2; 32],
+            resource_hash: [3; 32],
+            start: 1,
+            end,
+            state: LeaseState::Active,
+        }
+    }
+
+    const DATABASE_ID: &str = "pgdb-6f1d2c3e-0000-4000-8000-000000000001";
+
+    struct Harness {
+        engine: Arc<FakeEngine>,
+        admission: PgDatabaseAdmission,
+        state: Arc<LocalState>,
+        _dir: std::path::PathBuf,
+    }
+
+    /// A database record that the start loop may start: running phase, container down, lease 7,
+    /// and the material files in its mount.
+    fn harness(chain: LeaseChain) -> Harness {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgdb-state-{}", Uuid::new_v4()));
+        let state = Arc::new(LocalState::open(&dir).expect("open state"));
+        let st = store("start-pass");
+        let secrets = st.dir_for(DATABASE_ID);
+        std::fs::create_dir_all(&secrets).unwrap();
+        for name in [
+            crate::rules::PASSWORD_SECRET_NAME,
+            crate::rules::HBA_FILE_NAME,
+            crate::rules::SERVER_CERT_NAME,
+            crate::rules::SERVER_KEY_NAME,
+            crate::rules::DATABASE_CA_NAME,
+        ] {
+            std::fs::write(secrets.join(name), b"x").unwrap();
+        }
+        let record = WorkloadRecord {
+            chain: None,
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: DATABASE_ID.to_string(),
+            lease_id: "7".to_string(),
+            image: DIGEST.to_string(),
+            spec_hash: [1; 32],
+            container_id: Some("c-1".to_string()),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        };
+        state.reserve_workload(&record, 10).expect("reserve record");
+        state.store_workload(&record).expect("store record");
+        let engine = Arc::new(FakeEngine::default());
+        let admission = PgDatabaseAdmission {
+            engine: engine.clone(),
+            store: st,
+            chain: None,
+            genesis: [0; 32],
+            board: Arc::new(EpochBoard::new()),
+            operations: Arc::new(tokio::sync::Mutex::new(())),
+            me: "0xagent-a".to_string(),
+            enabled: true,
+            container_bytes: 1024 * 1024,
+            max_staleness_ms: 60_000,
+            policy: Arc::new(
+                agent_executor::policy_for_tests(&ExecutorSettings {
+                    tenant_networks: true,
+                    tenant_network_denied_accounts: Some(Vec::new()),
+                    ..Default::default()
+                })
+                .expect("policy"),
+            ),
+            state: state.clone(),
+            max_workloads: 10,
+            disk_capacity_bytes: 1 << 40,
+            lease_chain: Some(Arc::new(chain)),
+        };
+        Harness {
+            engine,
+            admission,
+            state,
+            _dir: dir,
+        }
+    }
+
+    /// A gate memory whose fence allows writes now (a verified epoch, read just now).
+    fn gate_allowing() -> crate::caller::GateMemory {
+        let mut gate = crate::caller::GateMemory::new();
+        gate.insert(
+            DATABASE_ID.to_string(),
+            crate::caller::GateState {
+                fence: fence_writer(2),
+            },
+        );
+        gate
+    }
+
+    fn starts(engine: &FakeEngine) -> usize {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "start")
+            .count()
+    }
+
+    /// DP49: a fence that refuses writes starts nothing, even with an Active lease and a down container.
+    #[tokio::test]
+    async fn dp49_a_refusing_write_fence_starts_nothing() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        let pass = h
+            .admission
+            .start_pass(
+                &mut memory,
+                &crate::caller::GateMemory::new(),
+                Instant::now(),
+            )
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+        assert!(pass
+            .refused
+            .iter()
+            .any(|(id, r)| id == DATABASE_ID && r.contains("write fence")));
+
+        // The same database starts once the fence allows writes.
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+        assert_eq!(starts(&h.engine), 1);
+    }
+
+    /// DP54: a database of another chain is not started, and not written to by the gate, until the
+    /// operator confirms the change.
+    #[tokio::test]
+    async fn dp54_a_database_of_another_chain_is_not_started_until_confirmed() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        h.state
+            .bind_chain([1u8; 32])
+            .expect("bind the chain this Agent serves");
+        h.state
+            .settle_workload_chain(
+                DATABASE_ID,
+                agent_core::local_state::RecordChain::Genesis([9u8; 32]),
+            )
+            .expect("name the record's chain");
+
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+        assert!(pass
+            .refused
+            .iter()
+            .any(|(id, r)| id == DATABASE_ID && r.contains("another chain")));
+    }
+
+    /// DP50: a refused lease waits a minute before the next look; a failed read starts nothing.
+    #[tokio::test]
+    async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {
+        let h = harness(LeaseChain {
+            lease: Some(Lease {
+                state: LeaseState::Created,
+                ..active_lease(10_000)
+            }),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        let started = Instant::now();
+        let first = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), started)
+            .await;
+        assert_eq!(first.refused.len(), 1);
+        let (_, next_ms) = memory[DATABASE_ID];
+        assert!(
+            next_ms >= 60_000,
+            "the refusal waits a minute, got {next_ms} ms"
+        );
+
+        // The next pass, straight after, does not look again.
+        let second = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), started)
+            .await;
+        assert!(second.refused.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+
+        // A failed read refuses and starts nothing.
+        let failing = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: true,
+        });
+        let pass = failing
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&failing.engine), 0);
+    }
+
+    /// DP51: a container that starts and dies again counts each start; after START_ATTEMPTS the
+    /// database is left alone.
+    #[tokio::test]
+    async fn dp51_every_start_counts_and_the_loop_stops_after_the_limit() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            let pass = h
+                .admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            assert_eq!(pass.started.len(), 1);
+            // The backoff is not what this test measures: make the next attempt due now.
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
+        assert_eq!(memory[DATABASE_ID].0, START_ATTEMPTS);
+
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
+    }
+
+    /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while
+    /// the loop waits for the lock wins.
+    #[tokio::test]
+    async fn dp37_a_stop_that_lands_while_the_loop_waits_for_the_lock_wins() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let guard = h.admission.operations.clone().lock_owned().await;
+        let mut stopped = h.state.workload(DATABASE_ID).expect("record");
+        let state = h.state.clone();
+        let stop = async move {
+            stopped.phase = WorkloadPhase::Stopped;
+            state.store_workload(&stopped).expect("stop");
+            drop(guard);
+        };
+        let mut memory = Default::default();
+        let gate = gate_allowing();
+        let (pass, ()) = tokio::join!(
+            h.admission.start_pass(&mut memory, &gate, Instant::now()),
+            stop
+        );
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+    }
+
+    /// ADR-058: a tenant's stop retains the database before its container goes. If the Agent stops in
+    /// between, the start loop finds a Retained record with an Active lease and a down container, and it
+    /// must not start the database.
+    #[tokio::test]
+    async fn a_retained_database_is_not_started_after_a_crash_in_the_stop() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut retained = h.state.workload(DATABASE_ID).expect("record");
+        retained.phase = WorkloadPhase::Retained;
+        h.state.store_workload(&retained).expect("retain");
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+    }
+
+    /// DP52: a created database has its access file in the mount before the container starts.
+    #[tokio::test]
+    async fn dp52_create_writes_the_access_file_to_the_mount() {
+        let engine = FakeEngine::default();
+        let st = store("hba");
+        let s = spec();
+        create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
+            .await
+            .unwrap();
+        let dir = engine.created.lock().unwrap()[0]
+            .secrets_dir
+            .clone()
+            .unwrap();
+        assert!(dir.join(crate::rules::HBA_FILE_NAME).is_file());
     }
 }

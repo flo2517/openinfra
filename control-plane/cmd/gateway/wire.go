@@ -51,10 +51,13 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		Enabled:                true,
 		ListenAddr:             s.routeAddr,
 		AllowLoopbackEndpoints: s.dev,
-		AllowedObservers:       []string{gateway.SelfObserver},
-		NoOwnAddresses:         true,
-		Quorum:                 1,
-		Now:                    now,
+		// The opening (Amendment 5, section 3) is signed with the transport key, and it names the account.
+		GatewayAccount:   s.account,
+		TransportKey:     s.transportKey,
+		AllowedObservers: []string{gateway.SelfObserver},
+		NoOwnAddresses:   true,
+		Quorum:           1,
+		Now:              now,
 	})
 	if err != nil {
 		return nil, err

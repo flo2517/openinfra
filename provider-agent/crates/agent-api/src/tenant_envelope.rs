@@ -520,6 +520,7 @@ mod tests {
         assert!(check_runtime(42, 27).is_ok());
         assert!(check_runtime(43, 28).is_ok());
         assert!(check_runtime(43, 27).is_err());
+        assert!(check_runtime(42, 26).is_err());
     }
 
     #[test]

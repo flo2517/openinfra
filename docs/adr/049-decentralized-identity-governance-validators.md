@@ -859,7 +859,7 @@ including suspension and a slash (test `a_standing_offer_alone_never_makes_a_pro
 or slashed provider with a standing offer is never chosen and drops out of the mirror. Liveness ("is the Agent
 reachable now") was never a consensus fact (ADR-038 §1); the old reconciler's offline withdrawal was a Control Plane
 approximation, and an unreachable provider's lease is handled by the existing unconfirmed-deploy path. `remove_offer`
-stays an operator decision, like releasing a bond. (2) *`chain_mode: off`.* The default scheduler (off-chain ranking
+stays an operator decision, like releasing a bond (`agent-cli pause`, ADR-044 Amendment 7). (2) *`chain_mode: off`.* The default scheduler (off-chain ranking
 from Postgres and Redis heartbeats) never reads offers, and `OnChainSchedulingEnabled` is false by default, so
 default and dev deployments keep their place in the market. Only on-chain scheduling reads offers, so the Agent also
 publishes its offer once at the end of `join` (best effort, any `chain_mode`), and the daemon loop keeps it in sync in

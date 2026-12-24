@@ -74,7 +74,13 @@ pub fn tap_device_name(name: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
     let digest = hasher.finalize();
-    format!("oivm{}", hex::encode(&digest[..4]))
+    // The container isolation table (ADR-079) applies to every interface whose name starts
+    // with BRIDGE_PREFIX, so a VM's tap takes the same prefix and gets the same refusals.
+    format!(
+        "{}{}",
+        crate::isolation::BRIDGE_PREFIX,
+        hex::encode(&digest[..4])
+    )
 }
 
 /// Creates and tears down the host tap device a VM's virtio-net interface
@@ -90,7 +96,13 @@ pub trait TapBackend: Send + Sync {
     /// reach this a second time for the same workload's deterministic tap
     /// name, the same idempotency requirement `RateLimiter::apply`'s own
     /// `tc ... replace` already has for the rate-limit side.
-    fn attach(&self, name: &str) -> Result<(), ExecutorError>;
+    /// ADR-079 amendment 1: `owner` is the uid and gid of the VM the tap serves. The tap is
+    /// owned by that uid, so its VMM opens it without CAP_NET_ADMIN.
+    fn attach(&self, name: &str, owner: Option<(u32, u32)>) -> Result<(), ExecutorError>;
+
+    /// Gives the tap `name` its address (`cidr`, e.g. `10.200.0.1/30`). Must tolerate the
+    /// address already being there, as a retried create can reach it a second time.
+    fn assign(&self, name: &str, cidr: &str) -> Result<(), ExecutorError>;
 
     /// Removes `name` (`ip tuntap del ... mode tap`). Must tolerate the
     /// device already being gone -- mirrors `CloudHypervisorEngine::remove`'s
@@ -123,8 +135,15 @@ impl SystemTapBackend {
 }
 
 impl TapBackend for SystemTapBackend {
-    fn attach(&self, name: &str) -> Result<(), ExecutorError> {
-        let add = self.run(&["tuntap", "add", "dev", name, "mode", "tap"])?;
+    fn attach(&self, name: &str, owner: Option<(u32, u32)>) -> Result<(), ExecutorError> {
+        let mut args = vec!["tuntap", "add", "dev", name, "mode", "tap"];
+        let (uid, gid) = owner
+            .map(|(u, g)| (u.to_string(), g.to_string()))
+            .unwrap_or_default();
+        if owner.is_some() {
+            args.extend(["user", uid.as_str(), "group", gid.as_str()]);
+        }
+        let add = self.run(&args)?;
         if !add.status.success() {
             let stderr = String::from_utf8_lossy(&add.stderr);
             // "File exists": a prior attempt already created this device
@@ -145,6 +164,20 @@ impl TapBackend for SystemTapBackend {
                 up.status,
                 String::from_utf8_lossy(&up.stderr)
             )));
+        }
+        Ok(())
+    }
+
+    fn assign(&self, name: &str, cidr: &str) -> Result<(), ExecutorError> {
+        let add = self.run(&["addr", "add", cidr, "dev", name])?;
+        if !add.status.success() {
+            let stderr = String::from_utf8_lossy(&add.stderr);
+            if !stderr.contains("File exists") {
+                return Err(ExecutorError::Engine(format!(
+                    "ip addr add {cidr} dev {name} failed (status {}): {stderr}",
+                    add.status
+                )));
+            }
         }
         Ok(())
     }
@@ -234,7 +267,7 @@ mod tests {
             name.len() < 16,
             "tap device name {name:?} must fit IFNAMSIZ (16 incl. NUL)"
         );
-        assert!(name.starts_with("oivm"));
+        assert!(name.starts_with(crate::isolation::BRIDGE_PREFIX));
     }
 
     #[test]
@@ -258,7 +291,7 @@ mod tests {
         let runner = Arc::new(FakeCommandRunner::succeeding());
         let backend = SystemTapBackend::new(runner.clone());
 
-        backend.attach("oivmabcd1234").expect("attach");
+        backend.attach("oivmabcd1234", None).expect("attach");
 
         let invocations = runner.invocations.lock().expect("invocations lock");
         assert_eq!(invocations.len(), 2);
@@ -284,7 +317,7 @@ mod tests {
         let backend = SystemTapBackend::new(runner.clone());
 
         backend
-            .attach("oivmabcd1234")
+            .attach("oivmabcd1234", None)
             .expect("a pre-existing tap must not be a hard error");
 
         // link set up must still run even though add "failed" with the
@@ -302,7 +335,7 @@ mod tests {
         ));
         let backend = SystemTapBackend::new(runner.clone());
 
-        let result = backend.attach("oivmabcd1234");
+        let result = backend.attach("oivmabcd1234", None);
 
         let error = result.expect_err("a real tuntap add failure must surface");
         assert!(error.to_string().contains("Permission denied"));
@@ -320,7 +353,7 @@ mod tests {
         ));
         let backend = SystemTapBackend::new(runner.clone());
 
-        let result = backend.attach("oivmabcd1234");
+        let result = backend.attach("oivmabcd1234", None);
 
         assert!(result.is_err());
     }

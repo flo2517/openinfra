@@ -228,6 +228,9 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
+      # Development only: this Redis has no password. Anywhere else REDIS_URL
+      # must carry one, or the Control Plane refuses to start.
+      OPENINFRA_DEV_REDIS_INSECURE: "true"
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       SUBSTRATE_SIGNER_KEY_FILE: /run/openinfra-tls/bridge-key.pem
       OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED: "${OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED:-false}"
@@ -240,6 +243,8 @@ services:
       FRONTEND_RELEASE_PUBLIC_KEY: "${FRONTEND_RELEASE_PUBLIC_KEY:-}"
       FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY: "${FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY:-}"
       OPENINFRA_DEV_DASHBOARD_INSECURE: "true"
+      # Dev providers announce Docker-network addresses; production refuses private agent endpoints.
+      OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS: "true"
       # ADR-031 §2: the OpenStack-compatible surface (Keystone/Nova/
       # Neutron/Glance/Cinder) is a separate listener from the dashboard
       # above, defaulting to loopback-only inside the container
@@ -322,6 +327,11 @@ services:
       PING: "1"
       POST: "1"
       VERSION: "1"
+      # The Agent lists, reads, creates and deletes workload volumes (/volumes/*).
+      # Without this flag a stop removes the container but cannot check or delete
+      # its volumes, and does not finish. The proxy cannot allow only some of
+      # these calls.
+      VOLUMES: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:

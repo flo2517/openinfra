@@ -455,3 +455,42 @@ link-local), unless `storage.allow_private_address`, for a test network, is set.
 1. The record (Go and Rust, one shared vector) and the mailbox routes.
 2. The node's publication, off by default, and its documentation.
 3. The tenant's command and the lookup of a moved holder, with an end-to-end step.
+
+## Amendment 4: a write grant for an Agent that uploads a snapshot's objects (Proposed)
+
+Refs ADR-057 Amendment 3 (the object form) and its correction on who uploads, #58 and #343.
+
+Status: **Proposed**. Nothing here is implemented, and no grant of this kind may be issued or accepted until the owner decides. The owner's decision covers the scope, the expiry rules, the limits and who pays. The reviewers read this text before the owner does.
+
+### Context
+
+When a provider holds a tenant's volume, only the Agent has the data, so the Agent uploads the snapshot's sealed chunks (ADR-057 Amendment 3, correction). Amendment 2 of this ADR covers only the logs: names under `observation/<lease>/`, the streams stdout, stderr and metrics, and no other kind of write. A snapshot write does not fit that scope, so it needs its own grant kind.
+
+### Proposed decision
+
+1. **The grant is its own signed object.** The order of ADR-057 Amendment 4 names the genesis, the provider, the lease, the volume, the snapshot, the sequence, the consistency, the expiry and the wrapper hash. It names neither the storage nodes nor any limit, so the grant is a separate object. The tenant signs it with the composite of its storage key and an ML-DSA-65 key, as in Amendment 2 §1, under the context `openinfra/storage-snapshot-grant/v1`. Its layout is fixed and little-endian: `"OISG"`, version 1, genesis [32], lease u64, agent [32] (the provider account the writes come from), snapshot id [32], order sequence u64, expiry as a finalized height u64, maximum objects u32, maximum bytes u64, node count u8 (at most 3), node accounts [32] each. There are no trailing bytes. The grant's expiry is at most the order's expiry. A node takes the grant only for the snapshot and sequence it names. At least two of the named nodes are not run by the provider, so that the snapshot survives the provider; the tenant's client refuses a grant that names only the provider's own nodes. This is the rule Amendment 2 applies to logs.
+2. **Writer.** A node takes a grant only from a tenant it lists, with the matching `grant_key_id`, and only when the grant names that node's account and no account twice. It takes the write only over a connection authenticated with the agent account's present key on the finalized chain. A node that cannot read the chain refuses, and the writer retries, as Amendment 2 §2 and §3 do.
+3. **Names.** The grant covers only `snapshots/<snapshot_id>/chunks/<index>` for the snapshot it names. The index is the chunk's index in the snapshot's summary, canonical decimal without leading zeros, and below the grant's maximum objects. The manifest and signature names under the same snapshot are outside the grant, and this grant does not write them.
+4. **Write only, no overwrite.** The grant gives no right to read, list, delete or replace. A name, once accepted, is never replaced. The same bytes under an accepted name succeed and are not counted again; other bytes are refused. The tenant reads the snapshot with its own storage key (see 5), not with this grant.
+5. **The object form.** Each chunk is one sealed chunk of the snapshot's summary, stored as it is with the ordinary put under its name `snapshots/<snapshot_id>/chunks/<index>`, as in ADR-057 Amendment 3's alternative (a). Each chunk is 256 sealed blocks, 1,052,672 bytes, and every chunk but the last has that size. The last chunk may be smaller than the node's minimum of 65,552 bytes. It is then padded with random bytes to that minimum. The summary records each chunk's ciphertext length, so the tenant reads only that many bytes and the padding is never read as data. The tenant's storage key lists and reads `snapshots/<snapshot_id>/chunks/`, in addition to the `observation/` prefix that Amendment 2 §5 lists. The Agent cannot list or read it. No second key is wrapped per chunk, and the return does not carry object ids, blob ids or wrapped keys. ADR-057 Amendment 3 names `objects/<n>` for a 63-chunk packed object; that text is corrected to this name in the same change, before this amendment is accepted.
+6. **Lease and expiry.** At each put the node reads the lease on the finalized chain, as Amendment 2 does for logs: the lease's provider is the agent, and the finalized height is below both the grant's expiry and the lease's recorded end plus 1,200 blocks. The writes of a snapshot end at the grant's expiry. A grant cannot be withdrawn before it expires, as Amendment 2 says. Its expiry is at most 14,400 finalized blocks (12 hours at the 3-second block time) above the finalized height at the put, which the node can check.
+7. **Limits.** The grant names a maximum number of objects and a maximum number of bytes for the snapshot, and the node refuses a write past either. Each object is checked against the limit before it is stored.
+8. **Quota.** The bytes count against the storage key's quota on the node, as the logs do. A name is on disk before its bytes are put in place, so the node holds no granted bytes without a name.
+
+### Open for the owner
+
+- **Who pays for the space.** Option A: the tenant pays, and the bytes count against the tenant's quota on each node the grant names. This is the same as the logs today. Option B: the provider's storage payment (ADR-081) covers the bytes, and the tenant pays the provider for the snapshot. Recommended: option A, since it needs no new payment path. The owner decides; nothing is priced here.
+- **Whether the scope goes into v1.** Recommended: yes, for the write only: the provider's Agent uploads the chunks of its own snapshot order. The grant limits writing, not restoring. The tenant's client can restore a snapshot on any provider, the same or another (ADR-057 Amendment 3). What stays out of v1 is a provider fetching the chunks from a storage node by itself, without the tenant.
+- **Whether the grant is one kind or a second scope in Amendment 2.** Recommended: its own kind, so a logs grant can never write a snapshot name and the reverse.
+
+### Open before the code (not before this text)
+
+- **Padding must be stable.** The random padding of a small last chunk is fixed once, by the Agent, when it seals the chunk, and kept with the chunk. A retry after a restart sends the same bytes; otherwise the same name carries other bytes and is refused for good. The padding is not derived from the lease or the node.
+- **Counts survive a restart.** The object and byte counts are kept per storage key and snapshot, over all grants for it, on the node, and read back at start, as Amendment 2 §4 does for logs.
+- **ADR-057 Amendment 3.** Its name `objects/<n>` and its 63-chunk packing are corrected to the name and the form above, in the same change, before this amendment is accepted.
+
+### Consequences
+
+- A provider's Agent can write a tenant's snapshot objects without holding the tenant's key, and only for one order.
+- A node that does not list the grant's key refuses the write, as it does for logs.
+- Until the owner decides, a volume on a provider cannot be snapshotted; the Agent refuses the order.

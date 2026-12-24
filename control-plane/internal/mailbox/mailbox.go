@@ -284,6 +284,32 @@ type LeaseFacts struct {
 // ChainValidator is the finalized-chain fact surface the mailbox validates
 // against (the blockchainbridge RPCClient's shape, narrowed to what this
 // package reads -- a test double stands in for the chain in unit tests).
+// leaseOver reports whether the lease has ended for the stores that hold data for it: its state is
+// Completed or Expired, or the finalized head has reached its end block. The second rule is LH41: a
+// lease that never started stays Created on chain with its end behind it, so the state alone never
+// ends it, and its held data would stay for ever. A lease with no end block (0) is judged by state only.
+// endedAt is leaseOver for a caller that already holds the finalized head (the peer records' MeshHead).
+func endedAt(facts LeaseFacts, finalized uint64) bool {
+	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		return true
+	}
+	return facts.End != 0 && finalized >= uint64(facts.End)
+}
+
+func leaseOver(ctx context.Context, chain ChainValidator, facts LeaseFacts) (bool, error) {
+	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		return true, nil
+	}
+	if facts.End == 0 {
+		return false, nil
+	}
+	head, err := chain.FinalizedBlock(ctx)
+	if err != nil {
+		return false, err
+	}
+	return head >= uint64(facts.End), nil
+}
+
 type ChainValidator interface {
 	// Lease returns the lease's facts and whether the lease exists at the
 	// finalized head. The consumer comes from the SAME value read (no second
@@ -436,6 +462,9 @@ type Server struct {
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
+	// returns is nil unless EnableSnapshotReturns was called (ADR-057 Amendment 8): with the route
+	// off the return path answers 404 and stores nothing.
+	returns *snapshotReturnRoute
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
 	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
@@ -487,6 +516,9 @@ func (s *Server) Handler() http.Handler {
 	})
 	if s.orders != nil {
 		mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
+	}
+	if s.returns != nil {
+		mux.HandleFunc(snapshotReturnsPathBase, s.snapshotReturnsHandler)
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
@@ -712,7 +744,13 @@ func (s *Server) deleteIfDone(ctx context.Context, chain ChainValidator, leaseID
 	if err != nil {
 		return false, err
 	}
-	if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+	over := !exists
+	if exists {
+		if over, err = leaseOver(ctx, chain, facts); err != nil {
+			return false, err
+		}
+	}
+	if over {
 		s.store.Delete(leaseID)
 		return true, nil
 	}
@@ -736,6 +774,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	chain := newSweepReads(s.validator)
 	deleted := s.sweepSnapshotOrders(ctx, chain)
 	deleted += s.sweepPeerRecords(ctx, chain)
+	deleted += s.sweepSnapshotReturns(ctx, chain)
 	deleted += s.sweepLayers(ctx, chain)
 	deleted += s.sweepIngress(ctx, chain)
 	deleted += s.sweepSecretUpdates(ctx, chain)

@@ -11,8 +11,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,11 +23,16 @@ import (
 	"golang.org/x/crypto/curve25519"
 )
 
+// containerIDPattern is a Docker container ID or name: hex or name characters, starting with a letter or digit.
+var containerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
 var (
 	ErrLeaseRequired = errors.New("an active lease is required for overlay allocation")
 	ErrLeaseExpired  = errors.New("lease has expired")
 	ErrPortExhausted = errors.New("wireguard peer port range is exhausted")
 	ErrNotFound      = errors.New("overlay peer not found")
+
+	errDifferentLease = errors.New("workload already has a different lease")
 )
 
 // Request is the minimum authoritative context required to attach a peer.
@@ -103,7 +110,7 @@ func (m *Manager) Allocate(ctx context.Context, request Request) (Allocation, er
 	if existing, ok := m.peers[request.WorkloadID]; ok {
 		m.mu.Unlock()
 		if existing.config.LeaseID != request.LeaseID {
-			return Allocation{}, fmt.Errorf("workload already has a different lease")
+			return Allocation{}, errDifferentLease
 		}
 		return existing.config.Allocation, nil
 	}
@@ -149,6 +156,9 @@ func (m *Manager) Allocate(ctx context.Context, request Request) (Allocation, er
 // Attach adapts Manager to the orchestrator lifecycle. The lease has already
 // been finalized by the caller; this method performs the short-lived peer
 // allocation and namespace attachment atomically.
+//
+// A workload that already has a peer gets a new one: its container may have
+// started again since, with a network namespace the old peer is not in.
 func (m *Manager) Attach(ctx context.Context, workloadID, leaseID, containerID string, expiresAt time.Time) error {
 	return m.AttachWithAllowedIPs(ctx, workloadID, leaseID, containerID, expiresAt, nil)
 }
@@ -170,8 +180,35 @@ func (m *Manager) AttachWithAllowedIPs(ctx context.Context, workloadID, leaseID,
 	if len(allowedIPs) == 0 {
 		allowedIPs = []string{overlayAddress(0)}
 	}
+	if err := m.dropPeer(ctx, workloadID, leaseID); err != nil {
+		return err
+	}
 	_, err := m.Allocate(ctx, Request{WorkloadID: workloadID, LeaseID: leaseID, ContainerID: containerID, ExpiresAt: expiresAt, AllowedIPs: allowedIPs})
 	return err
+}
+
+// dropPeer removes the peer a workload holds for this lease, before a new one is
+// attached. The old container, or its network namespace, may be gone, so a failed
+// detach does not stop it: removing the peer is what ends its access.
+func (m *Manager) dropPeer(ctx context.Context, workloadID, leaseID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state, ok := m.peers[workloadID]
+	if !ok {
+		return nil
+	}
+	if state.config.LeaseID != leaseID {
+		return errDifferentLease
+	}
+	if err := m.backend.DetachNamespace(ctx, state.config); err != nil {
+		slog.Warn("the previous overlay attachment was not detached; its peer is removed", "workload_id", workloadID, "error", err)
+	}
+	if err := m.backend.Revoke(ctx, state.config); err != nil {
+		return err
+	}
+	zero(state.config.PrivateKey)
+	delete(m.peers, workloadID)
+	return nil
 }
 
 // Revoke tears down namespace attachment and the WireGuard peer. Repeating a
@@ -280,7 +317,12 @@ func (b *CommandBackend) Configure(ctx context.Context, peer PeerConfig) error {
 		file.Close()
 		return err
 	}
-	if _, err := file.Write(peer.PrivateKey); err != nil {
+	// wg reads the key file as base64 text: the raw 32 bytes would be refused.
+	if len(peer.PrivateKey) != 32 {
+		file.Close()
+		return errors.New("WireGuard private key must be 32 bytes")
+	}
+	if _, err := file.WriteString(base64.StdEncoding.EncodeToString(peer.PrivateKey)); err != nil {
 		file.Close()
 		return err
 	}
@@ -297,7 +339,12 @@ func (b *CommandBackend) AttachNamespace(ctx context.Context, peer PeerConfig) e
 	// The provider-side runtime resolves the container PID and moves/configures
 	// the workload interface. This command is intentionally explicit and
 	// inspectable; no Docker socket is exposed to workloads.
-	return b.run(ctx, "openinfra-wireguard-attach", peer.ContainerID, peer.Address)
+	// The ID is checked against the form Docker uses, and passed after "--", so an
+	// Agent-supplied value can never be read as an option of the helper.
+	if !containerIDPattern.MatchString(peer.ContainerID) {
+		return errors.New("container ID is not in a valid form")
+	}
+	return b.run(ctx, "openinfra-wireguard-attach", "--", peer.ContainerID, peer.Address)
 }
 func (b *CommandBackend) DetachNamespace(ctx context.Context, peer PeerConfig) error {
 	return b.run(ctx, "openinfra-wireguard-detach", peer.ContainerID, peer.Address)
