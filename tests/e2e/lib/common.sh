@@ -1100,6 +1100,12 @@ start_chain_mode_agent() {
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
+    # The Agent's isolation probe (ADR-079) pulls its image on every deploy. The default is
+    # busybox on Docker Hub, whose anonymous pull limit a shared runner reaches (run 51621686390:
+    # every deploy of suite 82 failed on it). public.ecr.aws serves the same digest, busybox 1.37.0
+    # (index 5cec3fc1...), so the chain-mode Agents probe from there.
+    sed -i "s#^  isolation_probe_image: .*#  isolation_probe_image: public.ecr.aws/docker/library/busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092#" config.yaml
+    grep -q "^  isolation_probe_image: public.ecr.aws/docker/library/busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092\$" config.yaml || { echo "config.yaml: isolation_probe_image was not set" >&2; exit 1; }
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
       # once its escrow is funded on these terms. Opt-in: a suite that sets it
