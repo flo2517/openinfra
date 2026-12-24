@@ -390,3 +390,44 @@ written as a behaviour, not as a mock.
 - Two claims are inferences from the code I read, not verified by a run: that the tenant-signed
   submission path does not validate the digest form (Context, "Digest pins"), and that no
   registry-host allowlist exists in `agent-executor`. Both should be checked by the implementing PR.
+
+## Amendment 1: image pulls run outside the Agent's operation lock (Proposed)
+
+Status: Proposed. Written with the change in `provider-agent/crates/agent-executor/src/lib.rs`
+(`deploy_pulling_outside_lock`). It takes effect when accepted.
+
+Before this amendment the whole deploy ran under `operation_lock`, the image pull included. A pull
+that hung (a registry that accepts the connection and never answers) held the lock for up to the
+pull timeout, so a Stop of another workload on the same Agent waited behind it and could miss its
+deadline.
+
+The order of operations for a deploy is now:
+
+1. Under the lock: the request checks, the tenant grant, the volume checks, and the reservation of
+   the workload's record. A deploy of a workload that already has a pull in flight is refused, and
+   that refusal does not touch the record. Pull slots are checked here too (see 3).
+2. Outside the lock: the image pull (`prepare_image`), bounded by a deadline (240 s, the pull's own
+   180 s timeout sits inside it). A Stop of the workload cancels this pull.
+3. Limits: at most 4 pulls in flight on an Agent, and at most 2 of them for one tenant (the
+   tenant key is the tenant account, or none for a workload without a tenant). A workload refused
+   by a limit is closed as failed, unless a Stop has already closed it.
+4. Under the lock again: `deploy_locked` runs its usual checks before anything is created. A
+   workload stopped during the pull is refused as already stopped, and a workload whose record
+   changed is refused rather than created. The digest check is the same one `create` always made.
+
+Rules this sets:
+
+- A pull holds its reservation, so a second workload cannot take the Agent's last place while
+  the first one's image comes in.
+- A Stop does not wait for a pull. It cancels its own workload's pull and then takes the lock.
+- Two deployments of one workload never run at once: the second is refused while the first is in
+  flight.
+- A failed pull closes the record as `Failed` unless a Stop closed it first.
+
+Tests (in `agent-executor`): a Stop finishes while another tenant's pull hangs; a Stop cancels its
+own pull and the later deployment is refused, with nothing created; a second workload cannot
+overbook the Agent while a pull holds its place, and the refused one never pulls; a second
+deployment of a workload with a pull in flight is refused without touching the first.
+
+Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is retried by the
+Control Plane.
