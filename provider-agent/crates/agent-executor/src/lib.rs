@@ -3187,16 +3187,10 @@ impl DockerExecutor {
             // A failed workload is stopped too: its container, or one that
             // went before it, may have left data (ADR-079 §4).
             // A retained database is over: only its volume waits.
-            if record.runtime != WorkloadRuntime::Container
-                || matches!(
-                    record.phase,
-                    WorkloadPhase::Stopped | WorkloadPhase::Retained
-                )
-            {
+            if record.runtime != WorkloadRuntime::Container || record.phase.is_over() {
                 continue;
             }
-            let foreign =
-                self.state.is_from_another_chain(&record) && self.state.chain_is_confirmed()?;
+            let foreign = self.state.stop_is_confirmed(&record)?;
             if foreign {
                 match self.stop_keeping_data(&record.workload_id, now_unix).await {
                     Ok(false) => {}

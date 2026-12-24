@@ -1738,6 +1738,10 @@ async fn run_predeploy_verification(
         .read_confirmation(lease_id)
         .await
         .map_err(verification_error)?;
+    agent_chain::chain_records::compare_with_lease(local_state, account, lease_id, &lease)
+        .map_err(|error| {
+            PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
+        })?;
     let records = local_state
         .workloads_for_lease(&req.lease_id)
         .map_err(|error| {

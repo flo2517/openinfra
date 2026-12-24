@@ -418,6 +418,14 @@ impl SpecDeliveryHandler {
                 block.memory_mb, scheduled.ram
             ));
         }
+        agent_chain::chain_records::compare_with_lease(
+            &self.local_state,
+            // The watcher only delivers leases of this provider.
+            &lease.provider,
+            lease_id,
+            lease,
+        )
+        .map_err(|error| format!("local state read failed: {error}"))?;
         let records = self
             .local_state
             .workloads_for_lease(&lease_id.to_string())
@@ -618,6 +626,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             let binding = agent_core::local_state::RotationBinding {
                 tsi_public_key: request.tsi_public_key.clone(),
                 secret_names: request.secrets.iter().map(|s| s.name.clone()).collect(),
+                commitment: Some(lease.resource_hash),
             };
             self.local_state
                 .store_rotation_binding(&lease_id.to_string(), &binding)
@@ -669,6 +678,14 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .read_confirmation(lease_id)
             .await
             .map_err(|error| format!("chain read failed: {error}"))?;
+        agent_chain::chain_records::compare_with_lease(
+            &self.local_state,
+            // The watcher only delivers leases of this provider.
+            &lease.provider,
+            lease_id,
+            &lease,
+        )
+        .map_err(|error| format!("local state read failed: {error}"))?;
         // DP14: a database recorded under this lease is not one of the lease's workloads.
         let records: Vec<_> = self
             .local_state

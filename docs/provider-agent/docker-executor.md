@@ -30,11 +30,18 @@ At startup, the Agent inspects every persisted container. Running containers ret
 ### When the chain starts over
 
 Lease numbers start again on a new chain, for example when a testnet is reset. Each record names the
-genesis hash of its chain, and a lease only sees records of its own chain.
+genesis hash of its chain, and a lease only sees records of its own chain. A chain that starts over from
+the same spec file has the same genesis, so the Agent also compares each record with the finalized lease of
+its number. Restart the Agent after a chain was reset: what already runs is compared when it starts.
 
 A wrong `chain.chain_spec_path` looks exactly like a chain that started over. So when the Agent finds
 workloads of another chain that are not over, it stops nothing, takes no new work, and logs `THIS AGENT IS ON
 ANOTHER CHAIN` every ten minutes with the genesis it is on.
+
+While the question is open the Agent does not publish or renew its offer. An offer already on that chain
+stays there, because withdrawing one (`remove_offer`) is not among the calls the Agent may sign: leases may
+still be scheduled to it, are not started, and time out, which costs this provider some of its score. So
+answer soon.
 
 - **The chain spec is wrong.** Put the right file back and restart the Agent. The workloads never stopped.
 - **The chain really changed.** With the Agent running, name the new chain:
@@ -55,12 +62,12 @@ A workload whose own lease term ends is removed as usual, on any chain.
 `chain.stop_other_chain_workloads: true` skips the question. It is off by default and meant for test stacks
 (`make dev-up` sets it): with it, one start on a wrong chain spec stops every workload.
 
-Records written by an older Agent name no chain. The Agent compares each with the finalized lease of the
-same number: it takes the record over when the lease carries the same commitment, and sets it aside when
-the provider, tenant or commitment differs, or when no such lease exists and the workload is over. On
-another chain it compares them again. A record that nothing decides keeps its lease number, runs until its
-own lease's end, and the log names it with `nothing on this one proves which it is from`. Functions stored
-by an older Agent cannot be compared and are set aside.
+A record is the lease's own when the lease carries the same commitment, which covers a random salt. It is
+set aside when the provider, tenant or commitment differs, or when no such lease exists on an up-to-date
+node. While the node is still syncing, a missing lease means nothing. On another chain the record is
+compared again. An older Agent's record that nothing decides keeps its lease number, runs until its own
+lease's end, and the log names it with `nothing on this one proves which it is from`. Functions stored by
+an older Agent cannot be compared and are set aside.
 
 No lease is handled before the chain has given its genesis. With `chain_mode: off` there is no chain to
 compare with and nothing changes.

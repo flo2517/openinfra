@@ -188,6 +188,8 @@ struct WatcherState {
     announced_awaiting: HashSet<u64>,
     /// Off-chain leases logged once as awaiting spec.
     announced_offchain: HashSet<u64>,
+    /// Leases whose local record was compared with the finalized lease.
+    compared: HashSet<u64>,
     /// Leases logged once as converged (already deployed locally).
     converged: HashSet<u64>,
     /// Leases logged once as confirmed-without-local-record (check 4's
@@ -640,7 +642,17 @@ impl PullWatcher {
         // is the watcher-side half of "pushed DeployRequest + pulled lease
         // for the same lease_id → ONE deployment"; the executor's
         // reserve_workload idempotency is the downstream seam.
-        match self.local_record_state(lease_id) {
+        //
+        // The record may be of another chain that numbered its leases alike.
+        let mut local = self.local_record_state(lease_id);
+        if local == LocalRecordState::Present && !self.lock_state().compared.contains(&lease_id) {
+            if let Some(lease) = self.verifier.read_lease(lease_id).await? {
+                self.compare_with_lease(lease_id, &lease);
+                self.lock_state().compared.insert(lease_id);
+                local = self.local_record_state(lease_id);
+            }
+        }
+        match local {
             LocalRecordState::Present => {
                 outcome.deduped += 1;
                 if self.mark_once(&WatcherSetsRef::Converged, lease_id) {
@@ -913,6 +925,7 @@ impl PullWatcher {
         head_number: u64,
         outcome: &mut ScanOutcome,
     ) {
+        self.compare_with_lease(lease_id, lease);
         match self.local_record_state(lease_id) {
             LocalRecordState::Present => {
                 outcome.deduped += 1;
@@ -997,6 +1010,17 @@ impl PullWatcher {
                  lease to release its capacity (reusing the permissionless \
                  abandon_unstarted_lease path, ADR-044 §2/§4)"
             );
+        }
+    }
+
+    fn compare_with_lease(&self, lease_id: u64, lease: &codec::Lease) {
+        if let Err(error) = crate::chain_records::compare_with_lease(
+            &self.local_state,
+            &self.account,
+            lease_id,
+            lease,
+        ) {
+            warn!(lease_id, %error, "pull watcher: a local record could not be compared with its lease");
         }
     }
 
@@ -1718,6 +1742,41 @@ mod tests {
                 assert_eq!(first, 0, "{state:?} lease keeps its container");
                 assert!(stopped.is_empty());
                 assert!(ended.is_empty());
+            }
+        }
+    }
+
+    /// The other chain has a lease of the same number for this provider, and is
+    /// far past the end block of any lease: neither its state nor its height
+    /// says anything about a workload that is not known to be its own.
+    #[tokio::test]
+    async fn another_chains_height_ends_no_workload() {
+        use agent_core::local_state::RecordChain;
+        for named in [None, Some(RecordChain::Genesis([0xaa; 32]))] {
+            for state in [LeaseState::Created, LeaseState::Completed] {
+                let fx = fixture(0x57);
+                fx.chain
+                    .finalized_number
+                    .store(50_000_000, std::sync::atomic::Ordering::SeqCst);
+                reserve_local(&fx.local_state, "w1", 42);
+                if let Some(chain) = named {
+                    fx.local_state
+                        .settle_workload_chain("w1", chain)
+                        .expect("settle");
+                }
+                fx.local_state.bind_chain([0xbb; 32]).expect("bind");
+                let ended = Lease {
+                    state,
+                    ..active_lease(fx.account)
+                };
+                fx.chain.with_lease(42, &ended);
+                let stop = Arc::new(RecordingStop::default());
+                let watcher = PullWatcher {
+                    actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+                    ..fx.watcher
+                };
+                assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 0);
+                assert!(stop.stopped.lock().unwrap().is_empty());
             }
         }
     }

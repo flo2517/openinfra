@@ -659,8 +659,7 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm {
                 continue;
             }
-            let foreign =
-                self.state.is_from_another_chain(&record) && self.state.chain_is_confirmed()?;
+            let foreign = self.state.stop_is_confirmed(&record)?;
             if record.phase == WorkloadPhase::Stopped
                 || (record.phase == WorkloadPhase::Failed && !foreign)
             {
