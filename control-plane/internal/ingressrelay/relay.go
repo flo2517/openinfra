@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"github.com/openinfra/network/internal/challengeframe"
 	"io"
 	"net"
 	"strings"
@@ -43,6 +44,16 @@ type Limits struct {
 	MaxAge          time.Duration
 	CheckTimeout    time.Duration // the Agent's container check (section 9b)
 	DialTimeout     time.Duration
+
+	// Challenges (ADR-069 challenge framing, Proposed amendment): the frame must arrive in ChallengeTimeout, the
+	// Agent's answer in ChallengeAnswerTimeout, and answers are limited per source, per gateway and
+	// in total over ChallengeWindow.
+	ChallengeTimeout       time.Duration
+	ChallengeAnswerTimeout time.Duration
+	ChallengePerSource     int
+	ChallengePerGateway    int
+	ChallengeTotal         int
+	ChallengeWindow        time.Duration
 }
 
 // DefaultLimits are the values of the amendment.
@@ -52,6 +63,8 @@ func DefaultLimits() Limits {
 		Pending: 32, PendingPrefix: 4,
 		OpeningTimeout: 5 * time.Second, Idle: 60 * time.Second, MaxAge: 15 * time.Minute,
 		CheckTimeout: time.Second, DialTimeout: 5 * time.Second,
+		ChallengeTimeout: 2 * time.Second, ChallengeAnswerTimeout: 3 * time.Second,
+		ChallengePerSource: 60, ChallengePerGateway: 60, ChallengeTotal: 600, ChallengeWindow: time.Minute,
 	}
 }
 
@@ -63,8 +76,9 @@ type Checker interface {
 
 // Relay accepts openings on P and passes verified connections to containers.
 type Relay struct {
-	lim     Limits
-	checker Checker
+	lim        Limits
+	checker    Checker
+	challenges *challengeLimiter
 	// lost is set when the Agent's link ends: the relay then accepts nothing until a new
 	// relay is started (LH25).
 	lost   bool
@@ -112,7 +126,8 @@ func (c *conn) close() {
 
 // New makes a relay with the given limits and container checker.
 func New(lim Limits, checker Checker) *Relay {
-	return &Relay{lim: lim, checker: checker, entries: map[lineKey]*entry{}, prefixes: map[string]int{}, lostCh: make(chan struct{})}
+	return &Relay{lim: lim, checker: checker, challenges: newChallengeLimiter(lim),
+		entries: map[lineKey]*entry{}, prefixes: map[string]int{}, lostCh: make(chan struct{})}
 }
 
 // SetLine adds or replaces a lease's line. A changed line closes the lease's open connections.
@@ -258,12 +273,28 @@ func (r *Relay) Handle(c net.Conn) {
 	defer releasePending()
 
 	_ = c.SetDeadline(time.Now().Add(r.lim.OpeningTimeout))
-	buf := make([]byte, OpeningSize)
-	if _, err := io.ReadFull(c, buf); err != nil {
+	var kind [1]byte
+	if _, err := io.ReadFull(c, kind[:]); err != nil {
 		c.Close()
 		return
 	}
-	// A proof (kind 0x01) and any malformed or unknown opening close here, without a nonce.
+	switch kind[0] {
+	case challengeframe.Kind:
+		// A challenge is answered here, and no byte of it reaches the container.
+		r.answerChallenge(c, prefix)
+		return
+	case OpeningKind:
+	default:
+		// An unknown first byte closes with no answer, as before.
+		c.Close()
+		return
+	}
+	buf := make([]byte, OpeningSize)
+	buf[0] = kind[0]
+	if _, err := io.ReadFull(c, buf[1:]); err != nil {
+		c.Close()
+		return
+	}
 	op, err := ParseOpening(buf)
 	if err != nil {
 		c.Close()
