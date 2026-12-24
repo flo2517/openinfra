@@ -769,6 +769,8 @@ impl CloudHypervisorEngine {
                 if let Err(error) = self.tap_backend.detach(&key) {
                     warn!(%key, %error, "failed to detach the tap of an earlier create of this VM");
                 }
+                // VH35: the old slot is freed here, so its guard tables go with it.
+                self.delete_guard_tables(old_slot, &key);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -854,6 +856,41 @@ impl CloudHypervisorEngine {
     /// record, and then its folder if nothing else is left in it. Best effort, idempotent.
     /// ADR-079 amendment 1: the slot record goes last and only once the folder is gone, so a
     /// slot, and with it a uid, is never reused while its old VM's files remain.
+    /// VH35: deletes the guard tables of `slot`. A table already gone is the idempotent case.
+    /// Used when a slot is freed, so no table of a freed slot outlives its VM.
+    fn delete_guard_tables(&self, slot: u32, label: &str) {
+        let Some(network) = &self.network else {
+            return;
+        };
+        let (filter, nat) = super::firewall::guard_tables(slot);
+        let deletes = [
+            vec![
+                "delete".to_string(),
+                "table".to_string(),
+                "inet".to_string(),
+                filter,
+            ],
+            vec![
+                "delete".to_string(),
+                "table".to_string(),
+                "ip".to_string(),
+                nat,
+            ],
+        ];
+        for args in &deletes {
+            match network.runner.run("nft", args) {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if !stderr.contains("No such file") {
+                        warn!(%label, %stderr, "failed to delete a VM guard table");
+                    }
+                }
+                Err(error) => warn!(%label, %error, "failed to run nft for a VM guard"),
+            }
+        }
+    }
+
     async fn teardown_guest(&self, socket_path: &Path) {
         let folder = socket_path.parent().unwrap_or(Path::new("/"));
         let root = folder.parent().unwrap_or(Path::new("/"));
@@ -863,38 +900,9 @@ impl CloudHypervisorEngine {
             .unwrap_or_default()
             .to_string();
         let slot_path = super::network::slot_file(root, &name);
-        if let Some(network) = &self.network {
-            if let Ok(text) = std::fs::read_to_string(&slot_path) {
-                if let Ok(slot) = text.trim().parse::<u32>() {
-                    let (filter, nat) = super::firewall::guard_tables(slot);
-                    let deletes = [
-                        vec![
-                            "delete".to_string(),
-                            "table".to_string(),
-                            "inet".to_string(),
-                            filter,
-                        ],
-                        vec![
-                            "delete".to_string(),
-                            "table".to_string(),
-                            "ip".to_string(),
-                            nat,
-                        ],
-                    ];
-                    for args in &deletes {
-                        match network.runner.run("nft", args) {
-                            Ok(output) if output.status.success() => {}
-                            // A table already gone is the idempotent case.
-                            Ok(output) => {
-                                let stderr = String::from_utf8_lossy(&output.stderr);
-                                if !stderr.contains("No such file") {
-                                    warn!(%name, %stderr, "failed to delete a VM guard table");
-                                }
-                            }
-                            Err(error) => warn!(%name, %error, "failed to run nft for a VM guard"),
-                        }
-                    }
-                }
+        if let Ok(text) = std::fs::read_to_string(&slot_path) {
+            if let Ok(slot) = text.trim().parse::<u32>() {
+                self.delete_guard_tables(slot, &name);
             }
         }
         for path in [
