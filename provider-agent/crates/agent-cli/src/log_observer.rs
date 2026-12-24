@@ -5,8 +5,14 @@
 //! here blocks the executor's save: a start (which may wait for a folder held by a draining session,
 //! SG45) and a stop (which may drain for up to 20 s, SG40) each run on their own thread.
 //!
-//! SG41: one session per lease. A second workload of a lease that is already running is not a second
-//! session; the lease's session ends when its last workload ends.
+//! SG41: one session per lease. A second running workload of a lease that already has a session is
+//! not a second session; the lease's session ends when its last workload ends.
+//! SG48: a start is retried only while its run is still wanted; the lease's ticket is checked before
+//! every try, so a run that ended stops retrying.
+//! SG49: the lease map, the workload map and the session registry are changed under one lock, so an
+//! end that lands between two calls is never lost.
+//! SG50: a refused start is not tried again for the same container, and its reason is logged; a new
+//! container of the lease starts its own attempt.
 
 // Wired by the observation switch in a later change; until then nothing in the Agent calls it.
 #![allow(dead_code)]
@@ -34,24 +40,45 @@ pub trait LogSink: Send {
 pub enum StartError {
     /// The stream folder is still held by a draining session (SG45): try again.
     Busy,
-    /// Any other refusal. The lease's logs are off with this reason; the slot is freed (SG46).
+    /// Any other refusal. The lease's logs are off for this container with this reason (SG46, SG50).
     Refused(String),
 }
 
-/// Starts a lease's session. `Ok(None)` means the lease's logs are off (the setting, the grant, the
-/// recipient key or the write quorum is missing), which is not an error.
+/// Starts a lease's session for one container. `Ok(None)` means the lease's logs are off (the
+/// setting, the grant, the recipient key or the write quorum is missing), which is not an error.
 pub trait SessionStarter: Send + Sync {
-    fn start(&self, lease_id: u64) -> Result<Option<Box<dyn LogSink>>, StartError>;
+    fn start(
+        &self,
+        lease_id: u64,
+        container_id: &str,
+    ) -> Result<Option<Box<dyn LogSink>>, StartError>;
+}
+
+/// What the observer knows about one lease.
+#[derive(Default)]
+struct Lease {
+    /// The workloads of this lease that are running.
+    workloads: HashSet<String>,
+    /// The ticket of the session being started or running, when there is one.
+    ticket: Option<Ticket>,
+    /// The container whose start was refused. It is not tried again while it runs (SG50).
+    refused: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    leases: HashMap<u64, Lease>,
+    /// workload -> its lease, so an end is matched without reading the lease record.
+    lease_of: HashMap<String, u64>,
 }
 
 /// The observer: the executor tells it when a container runs and when its workload ends.
 pub struct LogObserver {
     starter: Arc<dyn SessionStarter>,
     registry: Arc<SessionRegistry<Box<dyn LogSink>>>,
-    /// lease -> the workloads of that lease the observer was told are running.
-    leases: Mutex<HashMap<u64, HashSet<String>>>,
-    /// workload -> its lease, so an end is matched without reading the lease record.
-    lease_of: Mutex<HashMap<String, u64>>,
+    /// SG49: one lock over the lease and workload maps. The registry is only called under it, and
+    /// the registry never calls back, so the order is always state, then registry.
+    state: Arc<Mutex<State>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -65,93 +92,162 @@ impl LogObserver {
         Self {
             starter,
             registry: Arc::new(SessionRegistry::default()),
-            leases: Mutex::new(HashMap::new()),
-            lease_of: Mutex::new(HashMap::new()),
+            state: Arc::new(Mutex::new(State::default())),
         }
     }
 }
 
 impl WorkloadObserver for LogObserver {
-    fn running(&self, workload_id: &str, lease_id: u64, _container_id: &str) {
-        let first = {
-            let mut leases = lock(&self.leases);
-            let workloads = leases.entry(lease_id).or_default();
-            let first = workloads.is_empty();
-            workloads.insert(workload_id.to_string());
-            first
-        };
-        lock(&self.lease_of).insert(workload_id.to_string(), lease_id);
-        // SG41: the lease already has its session (or is starting it).
-        if !first {
+    fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
+        let mut state = lock(&self.state);
+        state.lease_of.insert(workload_id.to_string(), lease_id);
+        let lease = state.leases.entry(lease_id).or_default();
+        lease.workloads.insert(workload_id.to_string());
+        // SG41: the lease already has a session, or a start for it is under way.
+        if lease.ticket.is_some() {
+            return;
+        }
+        // SG50: this container's start was refused; a new container gets its own attempt.
+        if lease.refused.as_deref() == Some(container_id) {
             return;
         }
         let key = lease_id.to_string();
         let Some(ticket) = self.registry.begin(&key) else {
             return;
         };
+        lease.ticket = Some(ticket);
         let starter = Arc::clone(&self.starter);
         let registry = Arc::clone(&self.registry);
+        let state_handle = Arc::clone(&self.state);
+        let container = container_id.to_string();
         thread::spawn(move || {
-            start_and_attach(starter.as_ref(), &registry, &key, ticket, lease_id)
+            start_and_attach(
+                starter.as_ref(),
+                &registry,
+                &state_handle,
+                lease_id,
+                ticket,
+                &container,
+            )
         });
     }
 
     fn ended(&self, workload_id: &str) {
-        let Some(lease_id) = lock(&self.lease_of).remove(workload_id) else {
-            return;
-        };
-        let last = {
-            let mut leases = lock(&self.leases);
-            let Some(workloads) = leases.get_mut(&lease_id) else {
+        let ended_session = {
+            let mut state = lock(&self.state);
+            let Some(lease_id) = state.lease_of.remove(workload_id) else {
                 return;
             };
-            workloads.remove(workload_id);
-            if workloads.is_empty() {
-                leases.remove(&lease_id);
-                true
-            } else {
-                false
+            let Some(lease) = state.leases.get_mut(&lease_id) else {
+                return;
+            };
+            lease.workloads.remove(workload_id);
+            if !lease.workloads.is_empty() {
+                return;
             }
+            state.leases.remove(&lease_id);
+            self.registry.end(&lease_id.to_string())
         };
-        if !last {
-            return;
-        }
-        if let Some(sink) = self.registry.end(&lease_id.to_string()) {
-            // A drain can take up to 20 s: it never runs on the executor's save.
+        // A drain can take up to 20 s: it never runs on the executor's save.
+        if let Some(sink) = ended_session {
             thread::spawn(move || sink.stop());
         }
     }
 }
 
-/// Starts the lease's session under its ticket and attaches it. SG45: a busy folder is retried for a
-/// bounded time. A start that is refused, or that gives up, frees its slot (SG46).
+/// Whether a start is still wanted: its lease exists and its ticket is still the lease's current one.
+fn is_current(state: &Mutex<State>, lease_id: u64, ticket: Ticket) -> bool {
+    lock(state)
+        .leases
+        .get(&lease_id)
+        .is_some_and(|lease| lease.ticket == Some(ticket))
+}
+
+/// Starts the lease's session for one container under its ticket and attaches it. SG45: a busy folder
+/// is retried for a bounded time. SG48: each try first checks the run is still wanted.
 fn start_and_attach(
     starter: &dyn SessionStarter,
     registry: &SessionRegistry<Box<dyn LogSink>>,
-    key: &str,
-    ticket: Ticket,
+    state: &Mutex<State>,
     lease_id: u64,
+    ticket: Ticket,
+    container: &str,
 ) {
+    let key = lease_id.to_string();
     for attempt in 0..RETRY_ATTEMPTS {
-        match starter.start(lease_id) {
+        if !is_current(state, lease_id, ticket) {
+            return;
+        }
+        match starter.start(lease_id, container) {
             Ok(Some(sink)) => {
-                // The workload may have ended while this started: attach hands the session back then.
-                if let Some(late) = registry.attach(key, ticket, sink) {
+                // Attach under the state lock: an end that landed during the start hands the session back.
+                let late = {
+                    let _guard = lock(state);
+                    registry.attach(&key, ticket, sink)
+                };
+                if let Some(late) = late {
                     late.stop();
                 }
                 return;
             }
             Ok(None) => {
-                registry.fail(key, ticket);
+                give_up(
+                    state,
+                    registry,
+                    lease_id,
+                    ticket,
+                    container,
+                    "the lease's logs are off",
+                );
                 return;
             }
-            Err(StartError::Busy) if attempt + 1 < RETRY_ATTEMPTS => thread::sleep(RETRY_EVERY),
-            Err(_) => {
-                registry.fail(key, ticket);
+            Err(StartError::Refused(reason)) => {
+                give_up(state, registry, lease_id, ticket, container, &reason);
                 return;
+            }
+            Err(StartError::Busy) => {
+                if attempt + 1 < RETRY_ATTEMPTS {
+                    thread::sleep(RETRY_EVERY);
+                }
             }
         }
     }
+    give_up(
+        state,
+        registry,
+        lease_id,
+        ticket,
+        container,
+        "the stream folder stayed busy",
+    );
+}
+
+/// A start that will not happen gives its slot back (SG46) and remembers the container, so it is not
+/// tried again while that container runs (SG50). The reason is logged.
+fn give_up(
+    state: &Mutex<State>,
+    registry: &SessionRegistry<Box<dyn LogSink>>,
+    lease_id: u64,
+    ticket: Ticket,
+    container: &str,
+    reason: &str,
+) {
+    let mut guard = lock(state);
+    let Some(lease) = guard.leases.get_mut(&lease_id) else {
+        return;
+    };
+    if lease.ticket != Some(ticket) {
+        return;
+    }
+    lease.ticket = None;
+    lease.refused = Some(container.to_string());
+    registry.fail(&lease_id.to_string(), ticket);
+    tracing::warn!(
+        lease_id,
+        container_id = container,
+        reason,
+        "tenant logs not started for this run"
+    );
 }
 
 #[cfg(test)]
@@ -171,6 +267,7 @@ mod tests {
     struct FakeStarter {
         script: Mutex<VecDeque<Step>>,
         starts: AtomicUsize,
+        sessions: AtomicUsize,
     }
 
     impl FakeStarter {
@@ -178,6 +275,7 @@ mod tests {
             Arc::new(Self {
                 script: Mutex::new(steps.into()),
                 starts: AtomicUsize::new(0),
+                sessions: AtomicUsize::new(0),
             })
         }
     }
@@ -191,12 +289,19 @@ mod tests {
     }
 
     impl SessionStarter for FakeStarter {
-        fn start(&self, _lease_id: u64) -> Result<Option<Box<dyn LogSink>>, StartError> {
+        fn start(
+            &self,
+            _lease_id: u64,
+            _container_id: &str,
+        ) -> Result<Option<Box<dyn LogSink>>, StartError> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             match lock(&self.script).pop_front() {
                 Some(Step::Busy) => Err(StartError::Busy),
                 Some(Step::Refuse) => Err(StartError::Refused("no grant".to_string())),
-                Some(Step::Start(stops)) => Ok(Some(Box::new(CountingSink(stops)))),
+                Some(Step::Start(stops)) => {
+                    self.sessions.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Box::new(CountingSink(stops))))
+                }
                 None => Ok(None),
             }
         }
@@ -214,8 +319,7 @@ mod tests {
 
     #[test]
     fn a_lease_has_one_session_however_many_workloads_run() {
-        // SG41: a second workload of a running lease is not a second session (a second writer on the
-        // same folder would start its own segments at sequence 0).
+        // SG41: a second workload of a running lease is not a second session.
         let stops = Arc::new(AtomicUsize::new(0));
         let starter = FakeStarter::new(vec![Step::Start(Arc::clone(&stops))]);
         let observer = LogObserver::new(starter.clone());
@@ -274,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_refused_start_frees_its_slot_for_the_next_run() {
-        // SG46: a refusal leaves the lease with no session, so the next run may start one.
+        // SG46: after the run ends, the next run of the lease starts again.
         let stops = Arc::new(AtomicUsize::new(0));
         let starter = FakeStarter::new(vec![Step::Refuse, Step::Start(Arc::clone(&stops))]);
         let observer = LogObserver::new(starter.clone());
@@ -291,6 +395,86 @@ mod tests {
         observer.ended("w2");
         wait_until(|| stops.load(Ordering::SeqCst) == 1);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refused_container_is_not_tried_again_but_a_new_one_is() {
+        // SG50: a refusal for c1 is not retried while c1 runs; a new container c2 gets its own attempt.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starter = FakeStarter::new(vec![Step::Refuse, Step::Start(Arc::clone(&stops))]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 11, "c1");
+        wait_until(|| {
+            lock(&observer.state)
+                .leases
+                .get(&11)
+                .is_some_and(|lease| lease.refused.is_some())
+        });
+        observer.running("w2", 11, "c1");
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            starter.starts.load(Ordering::SeqCst),
+            1,
+            "same container: no second try"
+        );
+        observer.running("w3", 11, "c2");
+        wait_until(|| starter.starts.load(Ordering::SeqCst) == 2);
+        assert_eq!(
+            starter.starts.load(Ordering::SeqCst),
+            2,
+            "new container: a new try"
+        );
+    }
+
+    #[test]
+    fn a_run_that_ended_stops_its_start_retrying() {
+        // SG48: the first run ends while its start waits on a busy folder; no further tries follow.
+        let starter = FakeStarter::new(vec![Step::Busy, Step::Busy, Step::Busy]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 13, "c1");
+        wait_until(|| starter.starts.load(Ordering::SeqCst) >= 1);
+        observer.ended("w1");
+        thread::sleep(Duration::from_millis(2500));
+        assert!(
+            starter.starts.load(Ordering::SeqCst) <= 2,
+            "a run that ended is not tried again (tries: {})",
+            starter.starts.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn overlapping_runs_and_ends_leave_no_session_behind() {
+        // SG49: many runs and ends of one lease, from several threads: every session started is stopped
+        // once, and the lease is left with no workload.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let steps = (0..4).map(|_| Step::Start(Arc::clone(&stops))).collect();
+        let starter = FakeStarter::new(steps);
+        let observer = Arc::new(LogObserver::new(starter.clone()));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let observer = Arc::clone(&observer);
+                thread::spawn(move || {
+                    let name = format!("w{i}");
+                    observer.running(&name, 15, "c1");
+                    observer.ended(&name);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("a thread");
+        }
+        thread::sleep(Duration::from_millis(100));
+        let sessions = starter.sessions.load(Ordering::SeqCst);
+        wait_until(|| stops.load(Ordering::SeqCst) == sessions);
+        assert!(
+            lock(&observer.state).leases.is_empty(),
+            "no lease left with a workload"
+        );
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            sessions,
+            "each session started is stopped once"
+        );
     }
 
     #[test]
