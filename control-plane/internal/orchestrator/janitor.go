@@ -42,6 +42,9 @@ type FailedLeaseStore interface {
 type LeaseReleaser interface {
 	ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (blockchainbridge.ReleaseResult, error)
 	EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (blockchainbridge.FinalizedLease, error)
+	// CloseNeverActivatedLease closes a stopped lease that the chain still reads as
+	// Created, and reports done once nothing more is needed (see blockchainbridge).
+	CloseNeverActivatedLease(ctx context.Context, leaseID uint64) (bool, error)
 }
 
 const (
@@ -148,7 +151,21 @@ func (j *LeaseJanitor) sweepDeferredStops(ctx context.Context) error {
 		cancel()
 		if err != nil {
 			if errors.Is(err, blockchainbridge.ErrLeaseNotActivated) {
-				slog.Debug("stopped lease still Created on chain; will retry", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID)
+				closeCtx, closeCancel := context.WithTimeout(ctx, janitorReleaseTimeout)
+				done, closeErr := j.releaser.CloseNeverActivatedLease(closeCtx, lease.LeaseID)
+				closeCancel()
+				switch {
+				case closeErr != nil:
+					slog.Warn("stopped lease could not be closed; will retry", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "error", closeErr)
+				case done:
+					slog.Info("stopped lease closed without activation", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID)
+					if markErr := j.store.MarkLeaseReleased(ctx, lease.WorkloadID); markErr != nil {
+						slog.Error("could not record the closed lease; it will be re-checked", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "error", markErr)
+					}
+					continue
+				default:
+					slog.Debug("stopped lease still open on chain; will retry", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID)
+				}
 			} else {
 				slog.Warn("stopped lease could not be completed; will retry", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "error", err)
 			}
