@@ -135,6 +135,14 @@ pub async fn close_once(
     } = *closer;
     let lease = lease_id.to_string();
     let records = local_state.workloads_for_lease(&lease)?;
+    // Closing makes a kept workload final and removes its data: not on the word
+    // of a lease that may be another chain's.
+    if records
+        .iter()
+        .any(|record| record.phase != WorkloadPhase::Stopped && !local_state.is_named(record))
+    {
+        return Ok(CloseOutcome::NotStopped);
+    }
     let Some(record) = records
         .first()
         .filter(|_| records.iter().all(|record| is_over(record.phase)))
@@ -290,11 +298,32 @@ fn highest(a: UsageTotals, b: UsageTotals) -> UsageTotals {
     }
 }
 
+/// DP23: a database held after its lease ended (`Retained`) is over, so its lease closes like any
+/// other. Its volume is kept by the retention record, not by a running workload.
 fn is_over(phase: WorkloadPhase) -> bool {
     matches!(
         phase,
-        WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Lost
+        WorkloadPhase::Stopped
+            | WorkloadPhase::Failed
+            | WorkloadPhase::Lost
+            | WorkloadPhase::Retained
     )
+}
+
+#[cfg(test)]
+mod dp23_tests {
+    use super::*;
+
+    /// DP23: a lease whose database is retained (its volume held) is closed, not left open.
+    #[test]
+    fn a_retained_database_is_over() {
+        assert!(is_over(WorkloadPhase::Retained));
+        assert!(is_over(WorkloadPhase::Stopped));
+        assert!(!is_over(WorkloadPhase::Running));
+        // DP26: a paused database is not over; its lease is not closed as if it had stopped.
+        assert!(!is_over(WorkloadPhase::Fenced));
+        assert!(!is_over(WorkloadPhase::Starting));
+    }
 }
 
 /// One pass over the workloads of this Agent. `done` holds the leases that need
@@ -307,7 +336,7 @@ pub async fn sweep(
     given_up: &mut BTreeSet<u64>,
 ) -> Result<(), ReleaseError> {
     closer.verifier.readiness().await?;
-    let records = closer.local_state.workloads()?;
+    let records = closer.local_state.chain_workloads()?;
     // Only a lease whose workloads are all stopped for good can be set aside:
     // a failed one may run again and stop later.
     let unfinished: BTreeSet<&str> = records
@@ -413,6 +442,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,

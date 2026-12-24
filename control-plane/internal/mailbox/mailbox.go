@@ -424,10 +424,15 @@ type Logger interface {
 type Server struct {
 	store *Store
 	// layers holds the image-layers parts (ADR-077 Amendment 1), one per lease.
+	// Nil unless ConfigureLayers was called.
 	layers *LayersStore
 	// logGrants holds the log-grant parts (ADR-068 Amendment 2), one per lease.
+	// Nil unless ConfigureLogGrants was called.
 	logGrants *LayersStore
-	secrets   *SecretUpdateStore
+	// ingress holds the declaration slots (ADR-069 Amendment 5, section 3a), up to four per
+	// lease. Nil unless ConfigureIngress was called.
+	ingress *IngressStore
+	secrets *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
@@ -446,17 +451,21 @@ type Server struct {
 	mesh      MeshValidator
 	validator ChainValidator
 	log       Logger
+	// puts limits the PUTs of each source, maxHeld the bytes of all stores.
+	puts     putLimit
+	budgetMu sync.Mutex
+	maxHeld  int
 }
 
 // NewServer builds the mailbox server.
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
-		layers:    NewLayersStore(defaultLayersLeases, defaultLayersPerConsumer),
-		logGrants: NewLayersStoreFor(envelopesig.LogGrant, defaultLayersLeases, defaultLayersPerConsumer),
 		secrets:   NewSecretUpdateStore(),
 		validator: validator,
 		log:       log,
+		puts:      putLimit{max: DefaultPutsPerSourcePerMinute},
+		maxHeld:   DefaultMaxHeldBytes,
 	}
 }
 
@@ -493,11 +502,27 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
+		if leaseID, slot, ok := IngressPath(r.URL.Path); ok {
+			if s.ingress == nil {
+				http.NotFound(w, r)
+				return
+			}
+			s.ingressRoute(w, r, leaseID, slot)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, LayersPathSuffix) {
+			if s.layers == nil {
+				http.NotFound(w, r)
+				return
+			}
 			s.layersRoute(w, r)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, LogGrantPathSuffix) {
+			if s.logGrants == nil {
+				http.NotFound(w, r)
+				return
+			}
 			s.logGrantRoute(w, r)
 			return
 		}
@@ -516,7 +541,7 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT only")
 		}
 	})
-	return mux
+	return s.limitPuts(mux)
 }
 
 func leaseIDFromPath(path string) (uint64, error) {
@@ -614,9 +639,9 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
 		return
 	}
-	if err := s.store.Put(leaseID, body); err != nil {
+	if err := s.admit(len(body), func() error { return s.store.Put(leaseID, body) }); err != nil {
 		status := http.StatusConflict
-		if errors.Is(err, ErrStoreFull) {
+		if errors.Is(err, ErrStoreFull) || errors.Is(err, ErrByteBudget) {
 			status = http.StatusServiceUnavailable
 		}
 		writeError(w, status, err.Error())
@@ -663,7 +688,7 @@ func (s *Server) getEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusNotFound, "mailbox holds no envelope for this lease")
 		return
 	}
-	deleted, err := s.deleteIfDone(r.Context(), leaseID)
+	deleted, err := s.deleteIfDone(r.Context(), s.validator, leaseID)
 	if err != nil {
 		s.log.Warn("GetEnvelope deletion check failed (chain unavailable); serving the envelope anyway",
 			"lease_id", leaseID, "err", err)
@@ -682,8 +707,8 @@ func (s *Server) getEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 // deleteIfDone deletes the held envelope for leaseID when the finalized
 // chain says the lease is confirmed or terminal (or gone -- an abandoned
 // lease has nothing to hold for); returns whether it deleted.
-func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error) {
-	facts, exists, err := s.validator.Lease(ctx, leaseID)
+func (s *Server) deleteIfDone(ctx context.Context, chain ChainValidator, leaseID uint64) (bool, error) {
+	facts, exists, err := chain.Lease(ctx, leaseID)
 	if err != nil {
 		return false, err
 	}
@@ -691,7 +716,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 		s.store.Delete(leaseID)
 		return true, nil
 	}
-	confirmed, err := s.validator.Confirmed(ctx, leaseID)
+	confirmed, err := chain.Confirmed(ctx, leaseID)
 	if err != nil {
 		return false, err
 	}
@@ -708,12 +733,14 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 // failures are logged and skipped (the next sweep retries). Returns the
 // number deleted.
 func (s *Server) SweepOnce(ctx context.Context) int {
-	deleted := s.sweepSnapshotOrders(ctx)
-	deleted += s.sweepPeerRecords(ctx)
-	deleted += s.sweepLayers(ctx)
-	deleted += s.sweepSecretUpdates(ctx)
+	chain := newSweepReads(s.validator)
+	deleted := s.sweepSnapshotOrders(ctx, chain)
+	deleted += s.sweepPeerRecords(ctx, chain)
+	deleted += s.sweepLayers(ctx, chain)
+	deleted += s.sweepIngress(ctx, chain)
+	deleted += s.sweepSecretUpdates(ctx, chain)
 	for _, leaseID := range s.store.LeaseIDs() {
-		didDelete, err := s.deleteIfDone(ctx, leaseID)
+		didDelete, err := s.deleteIfDone(ctx, chain, leaseID)
 		if err != nil {
 			s.log.Warn("sweep: deletion check failed; retrying on the next sweep",
 				"lease_id", leaseID, "err", err)

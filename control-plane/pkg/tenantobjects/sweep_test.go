@@ -306,3 +306,23 @@ func TestASweepDoesNotKeepReadingForANodeThatLiesAboutItsCopy(t *testing.T) {
 		t.Fatalf("after the copy elsewhere: %+v", short)
 	}
 }
+
+func TestALieDoesNotDelayTheRepairOfAnotherNodesLoss(t *testing.T) {
+	f := newFixture(t, 3)
+	if _, err := f.store.Put(context.Background(), "a", bytes.NewReader(pattern(3000)), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	w := &Sweeper{Store: f.store, Nodes: f.addresses(), Grace: time.Hour, now: func() time.Time { return now }}
+	f.nodes[0].set(func() { f.nodes[0].denies = true })
+	if short := sweep(t, w, 1); len(short) != 1 || short[0].Action != SweepIntact {
+		t.Fatalf("a lie: %+v", short)
+	}
+	// Within that grace the liar answers well and another node loses its copy.
+	f.nodes[0].set(func() { f.nodes[0].denies = false })
+	lose(f.nodes[1])
+	now = now.Add(time.Minute)
+	if short := sweep(t, w, 1); len(short) != 1 || short[0].Action != SweepRepaired || holds(f.nodes[1]) != 1 {
+		t.Fatalf("a real loss after a lie: %+v", short)
+	}
+}

@@ -139,3 +139,30 @@ func TestADeletionStartsAtTheFirstNameAndSaysWhereItStopped(t *testing.T) {
 		t.Fatalf("listed from %q", node.asked)
 	}
 }
+
+// SG28: a deletion is refused when the node holds other bytes under a name than the tenant's.
+func TestCheckNamedIDsRefusesOtherBytes(t *testing.T) {
+	node := startNode(t, 1)
+	node.names = map[string]Hash{}
+	name := "observation/7/stdout/a/1"
+	node.names[name] = Hash{1}
+	node.blobs[Hash{1}] = []byte("x")
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(Config{Key: key, Keys: namedNodeKeys{node}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := store.CheckNamedIDs(ctx, node.address, map[string]Hash{name: {1}}); err != nil {
+		t.Fatalf("the same bytes were refused: %v", err)
+	}
+	if err := store.CheckNamedIDs(ctx, node.address, map[string]Hash{name: {2}}); err == nil || !strings.Contains(err.Error(), "other bytes") {
+		t.Fatalf("other bytes under the name were not refused: %v", err)
+	}
+	if err := store.CheckNamedIDs(ctx, node.address, map[string]Hash{"observation/7/stdout/a/9": {2}}); err != nil {
+		t.Fatalf("a name the node does not list is the deletion's to report, not a refusal here: %v", err)
+	}
+}

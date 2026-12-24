@@ -58,14 +58,17 @@ func (r *Republication) Begin() error {
 // End is called with what the pass did. It returns the publication it made,
 // or how long is left before it may make the one it owes.
 func (r *Republication) End(ctx context.Context, report SweepReport) (*PublishResult, time.Duration, error) {
-	for _, result := range report.Short {
-		changed := !bytes.Equal(result.IndexBefore, result.IndexAfter)
-		if changed && r.expected != nil && bytes.Equal(result.IndexBefore, r.expected) {
-			r.expected = result.IndexAfter
+	for _, change := range report.changes {
+		changed := !bytes.Equal(change.before, change.after)
+		if changed && r.expected != nil && bytes.Equal(change.before, r.expected) {
+			r.expected = change.after
 		} else if changed {
 			r.expected = nil
 		}
-		r.owed = r.owed || changed || result.Action == SweepRepaired
+		r.owed = r.owed || (changed && change.owed)
+	}
+	for _, result := range report.Short {
+		r.owed = r.owed || result.Action == SweepRepaired
 	}
 	if !r.owed {
 		return nil, 0, nil

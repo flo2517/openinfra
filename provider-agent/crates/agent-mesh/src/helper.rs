@@ -467,6 +467,13 @@ impl<C: Containers> Helper<C> {
         if !self.ports.contains(&listen_port) {
             return Err("listen port outside the configured range".into());
         }
+        // The list holds one container for each lease: another's interface
+        // goes before it is forgotten, or nothing would ever remove it.
+        let earlier = self.watch().earlier(lease_id, container_id);
+        if let Some(earlier) = earlier {
+            self.detach(lease_id, &earlier).await?;
+            self.watch().detached(lease_id);
+        }
         let ns = self
             .namespace(lease_id, container_id, Purpose::Configure)
             .await?
@@ -723,6 +730,33 @@ mod tests {
             listen_port,
             private_key: Key([1; 32]),
         }
+    }
+
+    /// Cannot say anything about `old`; answers for every other id.
+    struct OldUnknown(Container);
+
+    impl Containers for OldUnknown {
+        async fn inspect(&self, id: &str) -> Result<Option<Container>, String> {
+            if id == OLD_ID {
+                return Err("the old container cannot be looked at".into());
+            }
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    const OLD_ID: &str = "ba9876543210";
+
+    /// One interface for each lease: the container that had it loses it before
+    /// another takes it, or nothing changes.
+    #[tokio::test]
+    async fn an_earlier_containers_interface_is_removed_first() {
+        let new = OldUnknown(container("true", "7"));
+        let helper = Helper::new(new, 51820..=51999, LinkKind::Kernel);
+        helper.watch().attached(7, OLD_ID, Instant::now());
+        let error = helper.handle(attach(ID, 0, 51820)).await.error.unwrap();
+        assert!(error.contains("old container"), "{error}");
+        let later = Instant::now() + 2 * crate::watch::SILENT_AFTER;
+        assert_eq!(helper.watch().silent(later), [(7, OLD_ID.to_string())]);
     }
 
     #[tokio::test]

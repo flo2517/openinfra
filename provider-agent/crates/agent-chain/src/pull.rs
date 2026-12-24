@@ -127,7 +127,7 @@ const SCAN_MAX_PAGES: usize = 16;
 /// so this mirror only decides WHEN the Agent starts trying. A runtime bump
 /// changes it with the exact-match version gate (the Agent refuses the new
 /// runtime until its config moves), never silently.
-const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
+pub const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
 
 /// Abandon enqueues per lease per process lifetime. The submitter's own
 /// bounded attempts (3 per enqueue) already bound submissions; this bounds
@@ -364,11 +364,13 @@ impl PullWatcher {
         };
         let records = self
             .local_state
-            .workloads()
+            .chain_workloads()
             .map_err(|error| error.to_string())?;
         let mut stopped = 0;
         for record in records {
-            if record.phase != WorkloadPhase::Running {
+            // The lease of its number may be another chain's: only the end of its
+            // own term, which the executor watches, stops a workload like that.
+            if record.phase != WorkloadPhase::Running || !self.local_state.is_named(&record) {
                 continue;
             }
             let Ok(lease_id) = record.lease_id.parse::<u64>() else {
@@ -708,6 +710,9 @@ impl PullWatcher {
         };
         if !matches!(lease_state, LeaseState::Created | LeaseState::Active) {
             if self.mark_once(&WatcherSetsRef::NonAbandonable, lease_id) {
+                // IL7b: a lease that ended any other way than the Agent's own abandonment gives
+                // back what the delivery kept aside for it (the handler checks for a record).
+                self.release_kept_layers(lease_id);
                 info!(
                     lease_id,
                     state = ?lease_state,
@@ -738,7 +743,11 @@ impl PullWatcher {
         // component's hook; a named refusal keeps the lease tracked (the
         // timeout remains the fail-closed path's owner); "nothing yet"
         // falls through to the awaiting-spec tracking below.
-        if let Some(delivery) = self.delivery.as_ref() {
+        //
+        // Nothing new starts while a change of chain waits for the operator:
+        // `chain_records` says so in the log.
+        let takes_work = self.local_state.check_new_work().is_ok();
+        if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
             match delivery.try_deliver(lease_id).await {
                 Ok(DeliveryOutcome::Handled) => {
                     outcome.specs_delivered += 1;
@@ -961,6 +970,13 @@ impl PullWatcher {
         }
     }
 
+    /// IL7/IL7b: a lease that will not be deployed gives back what the delivery kept for it.
+    fn release_kept_layers(&self, lease_id: u64) {
+        if let Some(delivery) = self.delivery.clone() {
+            tokio::spawn(async move { delivery.abandoned(lease_id).await });
+        }
+    }
+
     /// The fail-closed enqueue (ADR-044 §4): bounded per lease per process
     /// lifetime (module doc's [`ABANDON_ENQUEUE_LIMIT`]); recovery is a
     /// restart's re-discovery.
@@ -984,6 +1000,11 @@ impl PullWatcher {
         if self.abandon.enqueue(lease_id) {
             *attempts += 1;
             outcome.abandon_enqueued += 1;
+            // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
+            // is given back now (the handler checks that no workload record holds it).
+            if let Some(delivery) = self.delivery.clone() {
+                tokio::spawn(async move { delivery.abandoned(lease_id).await });
+            }
             info!(
                 lease_id,
                 attempt = *attempts,
@@ -1188,6 +1209,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                 },
                 8,
             )
@@ -1562,6 +1584,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                         gpu_devices: Vec::new(),
                     },
                     8,
@@ -1648,6 +1671,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                         gpu_devices: Vec::new(),
                     },
                     8,
