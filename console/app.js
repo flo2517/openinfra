@@ -10,12 +10,15 @@ import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
-import { pinFinalized } from './src/finalized-rpc.js';
+import { pinFinalized, withHash } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
 import { readQueue, queueIdHashOf } from './src/queue.js';
+import { accountBytes, readProviderAccount } from './src/provider-account.js';
+import { readProviderLeases } from './src/provider-leases.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { createReadGuard } from './src/read-guard.js';
+import { readGovernance, finalizedNumber, clearsGovernance } from './src/governance.js';
 import { meshRowCells } from './src/mesh-row.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
@@ -25,7 +28,7 @@ const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
 const RUNTIME_RECHECK_MS = 30_000;
-const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button'), document.querySelector('#bucket-form button'), document.querySelector('#queue-form button')];
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button'), document.querySelector('#bucket-form button'), document.querySelector('#queue-form button'), document.querySelector('#provider-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -166,6 +169,8 @@ async function main() {
   wireMeshView(connection, gate);
   wireBucketView(connection, gate);
   wireQueueView(connection, gate);
+  wireProviderView(connection, gate);
+  const governance = wireGovernanceView(connection);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -179,6 +184,8 @@ async function main() {
       if (seq < appliedSeq) return;
       appliedSeq = seq;
       gate.update(runtime);
+      // CR22: the governance page is outside the gate; rows read on spec 41 go once the chain moves on.
+      if (clearsGovernance(runtime.specVersion)) governance.clear();
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
         document.getElementById('lease-status').textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun bail affiché.`;
@@ -189,6 +196,7 @@ async function main() {
       if (seq < appliedSeq) return;
       appliedSeq = seq;
       gate.update(null);
+      governance.clear();
       catalogueStatus.textContent = 'Version du runtime inconnue : ' + visibleText(error.message);
     }
   };
@@ -411,6 +419,97 @@ function wireBucketView(connection, gate) {
   });
 }
 
+// wireProviderView reads one provider account: its bond, reputation vector and
+// reward points, at one finalized block. Read-only, gated, textContent only. A
+// record that does not decode is never shown in part.
+function wireProviderView(connection, gate) {
+  const form = document.getElementById('provider-form');
+  const status = document.getElementById('provider-status');
+  const detail = document.getElementById('provider-detail');
+  const guard = createReadGuard();
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = guard.begin();
+    detail.hidden = true;
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucun fournisseur lu.';
+      return;
+    }
+    let account;
+    try {
+      account = accountBytes(new FormData(form).get('account'));
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (!guard.isLatest(mine)) return;
+      const runtime = await checkRuntime(rpc);
+      if (!guard.isLatest(mine)) return;
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun fournisseur lu.';
+        return;
+      }
+      const view = await readProviderAccount(rpc, account);
+      if (!guard.isLatest(mine)) return;
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun fournisseur lu.';
+        return;
+      }
+      const put = (id, value) => { document.getElementById(id).textContent = value; };
+      put('provider-stake', view.bond ? view.bond.stake.toString() : '(aucune caution)');
+      put('provider-bond-status', view.bond ? (view.bond.status === 'active' ? 'active' : 'en sortie') : '—');
+      put('provider-bond-available', view.bond && view.bond.availableAt !== null ? String(view.bond.availableAt) : '—');
+      const rep = view.reputation;
+      put('provider-rep-compute', rep ? String(rep.compute) : '(aucune encore)');
+      put('provider-rep-storage', rep ? String(rep.storage) : '(aucune encore)');
+      put('provider-rep-network', rep ? String(rep.network) : '(aucune encore)');
+      put('provider-rep-availability', rep ? String(rep.availability) : '(aucune encore)');
+      put('provider-rep-reliability', rep ? String(rep.reliability) : '(aucune encore)');
+      put('provider-rep-global', rep ? String(rep.global) : '(aucune encore)');
+      put('provider-rewards', view.rewards === null ? '(aucun encore)' : view.rewards.toString());
+      await fillProviderLeases(rpc, account, guard, mine);
+      if (!guard.isLatest(mine)) return;
+      detail.hidden = false;
+      status.textContent = 'Fournisseur lu au bloc finalisé.';
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
+}
+
+// fillProviderLeases lists the leases the provider hosts. A failure is shown in its own
+// status line and never hides the account record above it. Rows are built with textContent.
+async function fillProviderLeases(rpc, account, guard, mine) {
+  const body = document.getElementById('provider-leases');
+  const leasesStatus = document.getElementById('provider-leases-status');
+  body.replaceChildren();
+  leasesStatus.textContent = 'Lecture des baux…';
+  try {
+    const hosted = await readProviderLeases(rpc, account);
+    if (!guard.isLatest(mine)) return;
+    for (const lease of hosted.leases) {
+      const row = document.createElement('tr');
+      for (const value of [lease.id.toString(), visibleText(lease.consumer), lease.state, String(lease.start), String(lease.end)]) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.appendChild(cell);
+      }
+      body.appendChild(row);
+    }
+    leasesStatus.textContent = hosted.leases.length === 0
+      ? `Aucun bail hébergé (${hosted.scanned} baux lus au bloc finalisé).`
+      : `${hosted.leases.length} bail(s) hébergé(s) sur ${hosted.scanned} lus, au bloc finalisé.`;
+  } catch (error) {
+    if (!guard.isLatest(mine)) return;
+    leasesStatus.textContent = 'Baux non lus : ' + visibleText(error.message);
+  }
+}
+
 // wireQueueView reads one queue record: the commitment an owner published, its
 // version and whether it is retired (ADR-060). Read-only, at the finalized block,
 // gated, textContent only. A record that does not decode is never shown in part.
@@ -469,6 +568,106 @@ function wireQueueView(connection, gate) {
       status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
     }
   });
+}
+
+// wireGovernanceView shows the live and the ended proposals of pallet Governance, read at
+// the finalized block. Spec 41 only: any other runtime says the history is not available,
+// and nothing is read from it. Read-only, textContent only (ADR-063).
+const GOVERNANCE_STAGE = {
+  timelocked: 'en attente (délai)',
+  executable: 'exécutable',
+  closed: 'close (expirée)',
+  outdated: 'périmée (avant la mise à jour)',
+  'voting-or-closed': 'en vote ou close (durée du vote non lue)',
+};
+const GOVERNANCE_OUTCOME = {
+  executed: 'exécutée',
+  failed: 'échouée',
+  expired: 'expirée',
+  outdated: 'périmée',
+};
+
+function governanceRow(cells) {
+  const tr = document.createElement('tr');
+  for (const cell of cells) {
+    const td = document.createElement('td');
+    td.textContent = String(cell);
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+function wireGovernanceView(connection) {
+  const form = document.getElementById('governance-form');
+  const status = document.getElementById('governance-status');
+  const liveBody = document.getElementById('governance-live');
+  const endedBody = document.getElementById('governance-ended');
+  const endedTotal = document.getElementById('governance-ended-total');
+  const guard = createReadGuard();
+  form.querySelector('button').disabled = false;
+  const clear = () => {
+    liveBody.replaceChildren();
+    endedBody.replaceChildren();
+    endedTotal.textContent = '';
+  };
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = guard.begin();
+    clear();
+    status.textContent = 'Lecture en cours…';
+    try {
+      // One finalized hash for the whole page: the block number and every read describe it.
+      const request = (method, params) => connection.request(method, params);
+      const hash = await request('chain_getFinalizedHead', []);
+      if (typeof hash !== 'string' || !/^0x[0-9a-f]{64}$/.test(hash)) throw new Error('hash finalisé invalide');
+      const rpc = (method, params) => request(method, withHash(method, params, hash));
+      const block = await finalizedNumber(request, hash);
+      if (!guard.isLatest(mine)) return;
+      const history = await readGovernance(rpc, block);
+      if (!guard.isLatest(mine)) return;
+      if (history.status === 'unavailable') {
+        status.textContent = `Historique de gouvernance non disponible : ce runtime (spec_version ${visibleText(String(history.specVersion))}) ne porte pas ce pallet. Il n’est lu que sur le spec 41.`;
+        return;
+      }
+      for (const p of history.live) {
+        liveBody.appendChild(governanceRow([
+          p.id,
+          GOVERNANCE_STAGE[p.stage] ?? p.stage,
+          p.votes.length,
+          visibleText(p.proposer),
+          visibleText(p.call),
+          p.createdAt,
+          p.approved ? p.executableAt : '—',
+          p.approved ? p.expiresAt : '—',
+        ]));
+      }
+      for (const e of history.ended) {
+        endedBody.appendChild(governanceRow([
+          e.proposalId,
+          GOVERNANCE_OUTCOME[e.outcome] ?? e.outcome,
+          visibleText(e.error) || '—',
+          e.asRoot ? 'oui' : 'non',
+          e.approvals,
+          e.rejections,
+          e.endedAt,
+        ]));
+      }
+      endedTotal.textContent = `Propositions closes au total : ${history.endedTotal}` +
+        (history.truncated ? ' (liste tronquée : trop de propositions à lire)' : '');
+      status.textContent = `Lu au bloc finalisé ${block}. Les erreurs de module sont données en indices (pallet, erreur), faute de métadonnées.`;
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
+  return {
+    clear: () => {
+      const hadRows = liveBody.childElementCount + endedBody.childElementCount > 0;
+      guard.begin();
+      clear();
+      if (hadRows) status.textContent = 'Lecture effacée : le runtime a changé. Relancer la lecture (spec 41 seulement).';
+    },
+  };
 }
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,

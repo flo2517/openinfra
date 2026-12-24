@@ -43,7 +43,7 @@ impl From<&ChainChange> for PendingChange {
     }
 }
 
-fn beside(state_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn beside(state_path: &Path, suffix: &str) -> PathBuf {
     let mut path = state_path.as_os_str().to_owned();
     path.push(suffix);
     PathBuf::from(path)
@@ -57,7 +57,7 @@ fn answer_path(state_path: &Path) -> PathBuf {
     beside(state_path, "-chain-confirmed")
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = beside(path, ".tmp");
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -67,10 +67,16 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(&temporary, path)
+    fs::rename(&temporary, path)?;
+    // The new name itself is on disk only once its directory is.
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::File::open(directory)?.sync_all()
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),

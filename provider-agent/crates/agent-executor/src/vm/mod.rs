@@ -22,7 +22,12 @@
 //! the next PR's job is threading a real wire request through to it.
 
 pub mod cloud_hypervisor;
+pub mod disk;
+pub mod firewall;
+pub mod ids;
 pub mod image;
+pub mod network;
+pub mod seed;
 pub mod tap;
 
 use crate::ExecutorError;
@@ -138,18 +143,88 @@ impl VmExecutor {
         state: Arc<LocalState>,
         settings: ExecutorSettings,
     ) -> Result<Self, ExecutorError> {
+        // VH2: hands each VM's files to the VMM account, which only root can do.
+        check_agent_privilege(unsafe_effective_uid())?;
+        // ADR-079 amendment 1: the VMs' addresses come from an operator subnet, and their
+        // traffic is confined by the shared isolation table, which must be loaded.
+        let vm_subnet = settings.vm_subnet.as_deref().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_SUBNET is not set".to_string(),
+            )
+        })?;
+        // VH2: the VMM's folders must lie outside the Agent's state directory, which only root reads.
+        if settings
+            .vm_sockets_dir
+            .components()
+            .any(|part| part.as_os_str() == ".openinfra-state")
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_SOCKETS_DIR {} is inside the Agent's state directory; use a folder of its own, such as /var/lib/openinfra-vm",
+                settings.vm_sockets_dir.display()
+            )));
+        }
+        let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
+        subnet.check_no_overlap(&network::host_ipv4_networks()?)?;
+        // ADR-079 amendment 1: each slot's VM runs as its own uid and gid, from a range the
+        // operator reserved. The range must hold every slot and clash with no account on the host.
+        let id_text = settings.vm_id_range.as_deref().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_ID_RANGE is not set".to_string(),
+            )
+        })?;
+        let ids = ids::IdRange::parse(id_text)?;
+        ids.check_holds(subnet.slot_capacity())?;
+        ids::check_free_on_host(&ids)?;
+        // The firmware every VM boots: required, and it must be a file.
+        let firmware = settings.vm_firmware.clone().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_FIRMWARE is not set".to_string(),
+            )
+        })?;
+        if !firmware.is_file() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the VM backend is refused: the firmware {} is not a file",
+                firmware.display()
+            )));
+        }
+        let forwarding =
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+        if !firewall::ip_forwarding_enabled(&forwarding) {
+            return Err(ExecutorError::Engine(
+                "the VM backend is refused: IPv4 forwarding is off (net.ipv4.ip_forward must be 1)"
+                    .to_string(),
+            ));
+        }
+        let runner: Arc<dyn crate::rate_limit::CommandRunner> =
+            Arc::new(crate::rate_limit::SystemCommandRunner);
+        firewall::check_isolation_loaded(runner.as_ref())?;
+        cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         let engine = Arc::new(cloud_hypervisor::CloudHypervisorEngine::connect(
             settings.cloud_hypervisor_binary.clone(),
             settings.vm_sockets_dir.clone(),
-            PathBuf::new(),
+            firmware.clone(),
             cloud_hypervisor::VmmSecurityPolicy {
                 setpriv_binary: settings.setpriv_binary.clone(),
-                user: settings.vmm_user.clone(),
-                group: settings.vmm_group.clone(),
                 kvm_group: settings.vmm_kvm_group.clone(),
                 seccomp: true,
+                firmware: firmware.clone(),
             },
-        ));
+            Some(cloud_hypervisor::VmNetwork {
+                subnet,
+                runner,
+                ids,
+            }),
+        )?);
+        if settings.vm_disk_limit_bytes == 0
+            || settings.vm_disk_limit_bytes > disk::MAX_VM_DISK_BYTES
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "VM disk limit {} bytes is outside 1..={} bytes",
+                settings.vm_disk_limit_bytes,
+                disk::MAX_VM_DISK_BYTES
+            )));
+        }
+        cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary).await?;
         let executor = Self::with_parts(
             engine,
             state,
@@ -318,6 +393,36 @@ impl VmExecutor {
     /// any validation, image fetch, or capacity reservation runs -- never
     /// a silent no-op, and never something a malformed request could
     /// short-circuit past.
+    /// VH4: refuses a fresh VM when the disks already reserved for the Agent's VMs, each
+    /// at the operator's limit, do not fit the free space. The reservation counts every VM
+    /// that holds capacity, including the one being deployed (it is already recorded as
+    /// starting), so several VMs cannot together fill the disk.
+    fn check_disk_reservation(&self) -> Result<(), ExecutorError> {
+        let dir = self.settings.vm_sockets_dir.as_path();
+        std::fs::create_dir_all(dir)
+            .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
+        let active = self
+            .state
+            .workloads()?
+            .iter()
+            .filter(|record| {
+                record.runtime == WorkloadRuntime::Vm && record.phase.consumes_capacity()
+            })
+            .count() as u64;
+        let limit = self.settings.vm_disk_limit_bytes;
+        let needed = active.saturating_mul(limit);
+        let free = image::free_bytes(dir)
+            .map_err(|error| ExecutorError::Engine(format!("checking free disk: {error}")))?;
+        if free < needed {
+            return Err(ExecutorError::Engine(format!(
+                "VM disk reservation refused: {active} VM(s) at {limit} bytes each need {needed} bytes, \
+                 {free} bytes free in {}",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn check_vm_workloads_enabled(&self) -> Result<(), ExecutorError> {
         if self.settings.max_vm_workloads == 0 {
             return Err(ExecutorError::VmDisabled);
@@ -371,6 +476,16 @@ impl VmExecutor {
             }
         }
 
+        // VH4: the disk every VM may grow to is reserved against the free
+        // space before any image is downloaded. Checked for a fresh VM only.
+        if record.vm_handle.is_none() {
+            if let Err(error) = self.check_disk_reservation() {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(&record)?;
+                return Err(error);
+            }
+        }
+
         // ADR-033 §4: fetched and digest-verified before any engine call
         // -- never after, mirroring the Docker-side image-pull-before-
         // create ordering, but here the verification is the boot-safety
@@ -394,6 +509,24 @@ impl VmExecutor {
                 return Err(error);
             }
         };
+
+        // VH4: the image's declared virtual size must fit the operator's limit, and
+        // that limit is what was reserved above.
+        if record.vm_handle.is_none() {
+            let limit = self.settings.vm_disk_limit_bytes;
+            let refusal = match disk::qcow2_virtual_size(&image_path) {
+                Ok(size) if size <= limit => None,
+                Ok(size) => Some(format!(
+                    "VM image virtual size is {size} bytes, above the disk limit of {limit} bytes"
+                )),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(message) = refusal {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(&record)?;
+                return Err(ExecutorError::InvalidRequest(message));
+            }
+        }
 
         let handle = match record.vm_handle.clone() {
             Some(handle) => handle,
@@ -475,9 +608,7 @@ impl VmExecutor {
             self.state.store_workload(&record)?;
             return Ok(());
         };
-        if record.phase == WorkloadPhase::Failed {
-            return Ok(());
-        }
+        // A failed VM too: its disk goes with the stop.
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
         match self.shut_down(&handle).await {
@@ -568,11 +699,37 @@ impl VmExecutor {
         Ok(stops)
     }
 
-    /// What [`Self::stop_keeping_data`] left goes.
+    /// The VM form of `DockerExecutor::stop_keeping_volumes_locked`.
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool, ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = self.state.workload(workload_id)?;
+        let ran = record.phase.consumes_capacity();
+        if record.phase.is_over() || record.phase == WorkloadPhase::Stopping {
+            return Ok(false);
+        }
+        if let Some(handle) = record.vm_handle.as_deref() {
+            match self.shut_down(handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        record.phase = WorkloadPhase::Failed;
+        self.state.store_workload(&record)?;
+        if ran {
+            info!(%workload_id, "stopped a VM for good; its disk is kept");
+        }
+        Ok(ran)
+    }
+
+    /// What a stop that kept the data, or a failure, left goes.
     async fn remove_kept(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
         if let Some(handle) = record.vm_handle.take() {
+            match self.shut_down(&handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
             match self.engine.remove(&handle).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -639,6 +796,56 @@ impl VmExecutor {
         Ok(())
     }
 
+    /// The VM form of `DockerExecutor::recheck_lost`.
+    pub async fn recheck_lost(&self) -> Result<Vec<String>, ExecutorError> {
+        fn lost_vm(record: &WorkloadRecord) -> Option<&str> {
+            if record.runtime != WorkloadRuntime::Vm || record.phase != WorkloadPhase::Lost {
+                return None;
+            }
+            record.vm_handle.as_deref()
+        }
+        let mut found = Vec::new();
+        for seen in self.state.workloads()? {
+            let Some(handle) = lost_vm(&seen) else {
+                continue;
+            };
+            if self.engine.inspect(handle).await.is_err() {
+                continue;
+            }
+            // Read again under the lock: a stop may have been under way.
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) => record,
+                Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            // Stopped for good: whoever stops it asks again until it is done.
+            if self.state.is_given_up(&record.workload_id)?
+                || self.state.is_retired(&record.workload_id)?
+            {
+                continue;
+            }
+            let Some(handle) = lost_vm(&record).map(str::to_string) else {
+                continue;
+            };
+            let Ok(observation) = self.engine.inspect(&handle).await else {
+                continue;
+            };
+            if observation.running {
+                // Its tap device may be a new one.
+                record.rate_limited = false;
+                self.apply_rate_limit_if_needed(&mut record, &handle).await;
+                record.phase = WorkloadPhase::Running;
+            } else {
+                record.phase = WorkloadPhase::Failed;
+            }
+            self.state.store_workload(&record)?;
+            info!(workload_id = %record.workload_id, phase = ?record.phase, "a lost VM answered again");
+            found.push(record.workload_id);
+        }
+        Ok(found)
+    }
+
     /// The VM analog of `DockerExecutor::enforce_lease_expiry` -- same
     /// algorithm and clock-skew tolerance, reused verbatim per ADR-033
     /// §3 ("already operates purely against WorkloadPhase/lease_end with
@@ -660,8 +867,9 @@ impl VmExecutor {
                 continue;
             }
             let foreign = self.state.stop_is_confirmed(&record)?;
+            // A failed VM still has its disk on the host.
             if record.phase == WorkloadPhase::Stopped
-                || (record.phase == WorkloadPhase::Failed && !foreign)
+                || (record.phase == WorkloadPhase::Failed && !foreign && record.vm_handle.is_none())
             {
                 continue;
             }
@@ -841,6 +1049,12 @@ impl Executor for VmExecutor {
         self.stop(workload_id).await.map_err(Into::into)
     }
 
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<bool> {
+        self.stop_keeping_volumes(workload_id)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn retire(&self, workload_id: &str) -> anyhow::Result<bool> {
         self.retire(workload_id).await.map_err(Into::into)
     }
@@ -909,6 +1123,9 @@ impl Executor for VmExecutor {
         })
     }
 }
+
+#[cfg(test)]
+mod agent_path_proof;
 
 #[cfg(test)]
 mod tests {
@@ -1054,8 +1271,16 @@ mod tests {
 
     #[async_trait]
     impl ImageFetcher for FakeImageFetcher {
-        async fn fetch(&self, _url: &str) -> Result<Vec<u8>, ExecutorError> {
-            Ok(self.bytes.clone())
+        async fn fetch_to_file(
+            &self,
+            _url: &str,
+            dest: &std::path::Path,
+        ) -> Result<String, ExecutorError> {
+            std::fs::write(dest, &self.bytes)
+                .map_err(|error| ExecutorError::Engine(format!("fake write: {error}")))?;
+            Ok(hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(
+                &self.bytes,
+            ))))
         }
     }
 
@@ -1065,8 +1290,13 @@ mod tests {
         hex::encode(<[u8; 32]>::from(hasher.finalize()))
     }
 
+    /// A qcow2 v3 header declaring a 1 MiB virtual size, then filler bytes.
     fn image_fixture() -> (Vec<u8>, String) {
-        let bytes = b"fake qcow2 bytes".to_vec();
+        let mut bytes = vec![0u8; 80];
+        bytes[0..4].copy_from_slice(b"QFI\xfb");
+        bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+        bytes[24..32].copy_from_slice(&(1u64 << 20).to_be_bytes());
+        bytes.extend_from_slice(b"fake qcow2 bytes");
         let digest = sha256_hex(&bytes);
         (bytes, digest)
     }
@@ -1094,6 +1324,11 @@ mod tests {
         let settings = ExecutorSettings {
             max_vm_workloads,
             vm_image_cache_dir: cache_dir,
+            // A folder of the test's own: the default lies outside the state directory and
+            // cannot be created by a non-root test run.
+            vm_sockets_dir: path.join("vm-sockets"),
+            // Above the fixture's 1 MiB virtual size, and small enough to fit this host's free disk.
+            vm_disk_limit_bytes: 1 << 30,
             ..Default::default()
         };
         VmExecutor::with_engine(
@@ -1150,6 +1385,55 @@ mod tests {
             engine.created.lock().expect("created lock").is_empty(),
             "a digest mismatch must reject before any VM is ever created/booted"
         );
+    }
+
+    /// VH4: a fresh VM is refused, before any download, when its reservation does not fit.
+    #[tokio::test]
+    async fn a_deploy_is_refused_when_its_disk_reservation_does_not_fit() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        vm_executor.settings.vm_disk_limit_bytes = 1 << 62;
+        let workload_id = Uuid::new_v4();
+
+        let error = vm_executor
+            .deploy(request(workload_id, Uuid::new_v4(), &digest))
+            .await
+            .expect_err("the reservation cannot fit");
+        let ExecutorError::Engine(message) = error else {
+            panic!("expected an engine refusal, got {error:?}");
+        };
+        assert!(message.contains("reservation refused"), "{message}");
+        assert!(message.contains("1 VM(s)"), "{message}");
+        assert!(engine.created.lock().expect("created lock").is_empty());
+        let record = vm_executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
+    /// VH4: an image whose declared virtual size is above the limit is refused before a VM exists.
+    #[tokio::test]
+    async fn an_image_above_the_disk_limit_is_refused_before_any_vm_is_created() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        vm_executor.settings.vm_disk_limit_bytes = 1 << 19;
+
+        let error = vm_executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
+            .await
+            .expect_err("the virtual size is above the limit");
+        let ExecutorError::InvalidRequest(message) = error else {
+            panic!("expected an invalid request, got {error:?}");
+        };
+        assert!(message.contains("above the disk limit"), "{message}");
+        assert!(engine.created.lock().expect("created lock").is_empty());
     }
 
     #[tokio::test]
@@ -1354,6 +1638,129 @@ mod tests {
 
         assert_eq!(stopped, vec![request.workload_id.clone()]);
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_vm_that_answers_again_is_taken_back() {
+        for (running, given_up, expected) in [
+            (Some(true), false, WorkloadPhase::Running),
+            (Some(false), false, WorkloadPhase::Failed),
+            (None, false, WorkloadPhase::Lost),
+            (Some(true), true, WorkloadPhase::Lost),
+        ] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let state = &vm_executor.state;
+            let mut record = state.workload(&request.workload_id).expect("record");
+            record.phase = WorkloadPhase::Lost;
+            record.egress_mbps = 10;
+            record.rate_limited = true;
+            state.store_workload(&record).expect("store");
+            if given_up {
+                state.give_up_workload(&request.workload_id).expect("mark");
+            }
+            engine.rate_limit_calls.lock().expect("calls").clear();
+            {
+                let mut observations = engine.observations.lock().expect("observations");
+                match running {
+                    Some(running) => {
+                        observations.get_mut(&handle).expect("observed").running = running;
+                    }
+                    None => {
+                        observations.remove(&handle);
+                    }
+                }
+            }
+
+            let found = vm_executor.recheck_lost().await.expect("recheck");
+
+            let phase = state.workload(&request.workload_id).expect("record").phase;
+            assert_eq!(phase, expected, "{running:?} {given_up}");
+            assert_eq!(found.is_empty(), phase == WorkloadPhase::Lost);
+            let limited = engine.rate_limit_calls.lock().expect("calls").clone();
+            assert_eq!(limited == [(handle, 10)], phase == WorkloadPhase::Running);
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_or_failed_vm_that_runs_is_stopped_and_keeps_its_disk() {
+        for phase in [WorkloadPhase::Lost, WorkloadPhase::Failed] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let mut record = vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            record.phase = phase;
+            vm_executor.state.store_workload(&record).expect("record");
+
+            vm_executor
+                .stop_keeping_volumes(&request.workload_id)
+                .await
+                .expect("stop");
+
+            assert!(
+                !engine.inspect(&handle).await.expect("kept").running,
+                "{phase:?}"
+            );
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vm_stopped_for_good_keeps_its_disk_until_a_stop_or_its_leases_end() {
+        for tenant_stops in [true, false] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            request.lease_end = 1_700_000_000;
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let removed = || engine.removed.lock().expect("removed lock").clone();
+
+            vm_executor
+                .stop_keeping_volumes(&request.workload_id)
+                .await
+                .expect("stopped");
+            vm_executor
+                .enforce_lease_expiry(at(1_699_999_999))
+                .await
+                .expect("expiry");
+            assert!(!engine.inspect(&handle).await.expect("kept").running);
+            assert!(removed().is_empty());
+
+            if tenant_stops {
+                vm_executor.stop(&request.workload_id).await.expect("stop");
+            } else {
+                vm_executor
+                    .enforce_lease_expiry(at(1_700_001_000))
+                    .await
+                    .expect("expiry");
+            }
+            assert_eq!(removed(), [handle]);
+            assert_eq!(
+                vm_executor
+                    .state
+                    .workload(&request.workload_id)
+                    .expect("record")
+                    .phase,
+                WorkloadPhase::Stopped
+            );
+        }
     }
 
     #[tokio::test]
@@ -1695,5 +2102,41 @@ mod tests {
             completed.state,
             agent_api::proto::get_workload_status_response::State::Completed as i32
         );
+    }
+}
+
+/// The effective user id of this process.
+fn unsafe_effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// VH2: the VM backend hands each VM's files to the VMM account, which only root can do.
+/// A non-root Agent refuses to start the backend and says which right is missing.
+pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
+    if effective_uid != 0 {
+        return Err(ExecutorError::Engine(format!(
+            "the VM backend is refused: the Agent runs as uid {effective_uid}, and it needs root \
+             to hand VM files to the VMM account (VH2); run the Agent as root or leave \
+             OPENINFRA_AGENT_VM_ENABLED off"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod privilege_tests {
+    use super::*;
+
+    /// VH2: a non-root Agent refuses the VM backend and the message names the missing right.
+    #[test]
+    fn a_non_root_agent_refuses_the_vm_backend_and_names_the_right() {
+        let error = check_agent_privilege(1001).expect_err("non-root is refused");
+        let ExecutorError::Engine(message) = error else {
+            panic!("expected an engine refusal, got {error:?}");
+        };
+        assert!(message.contains("needs root"), "{message}");
+        assert!(message.contains("uid 1001"), "{message}");
+        assert!(check_agent_privilege(0).is_ok());
     }
 }

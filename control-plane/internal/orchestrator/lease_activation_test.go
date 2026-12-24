@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -159,6 +160,9 @@ func TestWorkloadIsNotRunningWhileTheLeaseStaysCreated(t *testing.T) {
 	}
 	if store.action != "retry" || store.retryCode != "LEASE_NOT_ACTIVE" {
 		t.Fatalf("action = %q code = %q, want a LEASE_NOT_ACTIVE retry and never mark-running", store.action, store.retryCode)
+	}
+	if !strings.Contains(err.Error(), "chain.chain_mode") {
+		t.Fatalf("err = %q, want the message to name chain.chain_mode", err)
 	}
 }
 

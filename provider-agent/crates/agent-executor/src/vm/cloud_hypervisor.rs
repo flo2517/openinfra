@@ -38,7 +38,7 @@
 //! upstream default change can't silently disable it here.
 //!
 //! **Honest limit on what this proves in this sandbox**: there is no
-//! `openinfra-vmm` user, no real `cloud-hypervisor` binary, and no
+//! per-VM uid, no real `cloud-hypervisor` binary, and no
 //! working `/dev/kvm` access here (see `agent-inventory::kvm`'s own doc
 //! comment) -- an actual `setpriv`-wrapped `cloud-hypervisor` process has
 //! never been spawned and observed to have the reduced capability set on
@@ -125,7 +125,9 @@ impl VmmTransport for UnixSocketTransport {
         body: Option<Vec<u8>>,
     ) -> Result<(u16, Vec<u8>), ExecutorError> {
         let client: Client<hyperlocal::UnixConnector> = Client::unix();
-        let uri: hyper::Uri = hyperlocal::Uri::new(&self.socket_path, path).into();
+        // cloud-hypervisor serves its API under /api/v1; the paths the engine names are relative to it.
+        let api_path = format!("/api/v1{path}");
+        let uri: hyper::Uri = hyperlocal::Uri::new(&self.socket_path, &api_path).into();
         let body_bytes = body.unwrap_or_default();
         let has_body = !body_bytes.is_empty();
         let mut builder = Request::builder().method(method).uri(uri);
@@ -162,14 +164,6 @@ pub struct VmmSecurityPolicy {
     /// `SystemCommandRunner`'s own convention of not hardcoding an
     /// absolute path.
     pub setpriv_binary: PathBuf,
-    /// Dedicated unprivileged user the VMM process runs as -- never root,
-    /// never the Agent's own uid (ADR-033 §6's `no-new-privileges`
-    /// equivalent). The operator is responsible for provisioning this
-    /// account and its membership in `kvm_group` (deployment/operational
-    /// setup, not something this Agent process can create for itself
-    /// without already running as root).
-    pub user: String,
-    pub group: String,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules). `wrap` clears every other
     /// supplementary group and adds back only this one -- `/dev/kvm`
@@ -180,16 +174,19 @@ pub struct VmmSecurityPolicy {
     /// Explicit, not left to `cloud-hypervisor`'s own default, so a
     /// future upstream default change cannot silently disable it here.
     pub seccomp: bool,
+    /// The firmware every VMM boots. cloud-hypervisor v55 refuses to start without
+    /// `--firmware` or `--kernel` on its command line, so it is passed here (the VM's own
+    /// config still goes in `vm.create`).
+    pub firmware: PathBuf,
 }
 
 impl Default for VmmSecurityPolicy {
     fn default() -> Self {
         Self {
             setpriv_binary: PathBuf::from("setpriv"),
-            user: "openinfra-vmm".to_string(),
-            group: "openinfra-vmm".to_string(),
             kvm_group: "kvm".to_string(),
             seccomp: true,
+            firmware: PathBuf::from("/usr/share/cloud-hypervisor/hypervisor-fw"),
         }
     }
 }
@@ -199,8 +196,9 @@ impl VmmSecurityPolicy {
     /// --api-socket api_socket`. Order matters and mirrors `setpriv(1)`'s
     /// own documented precedent for this exact combination:
     /// `--reuid`/`--regid` drop the real/effective/saved uid & gid first;
-    /// `--clear-groups` + `--groups` replaces the supplementary group list
-    /// with exactly `kvm_group` (nothing else survives); `--inh-caps`
+    /// `--groups` replaces the supplementary group list with exactly
+    /// `kvm_group` (nothing else survives; setpriv refuses `--clear-groups`
+    /// alongside it, so `--clear-groups` is not passed); `--inh-caps`
     /// *and* `--bounding-set` both narrow to `CAP_NET_ADMIN` (a capability
     /// absent from either set cannot be used, so both must be narrowed,
     /// not just one); `--no-new-privs` matches Docker's own
@@ -209,27 +207,86 @@ impl VmmSecurityPolicy {
     /// `--seccomp` is passed explicitly (never left to
     /// `cloud-hypervisor`'s own default) per this struct's own doc
     /// comment.
-    fn build(&self, binary: &Path, api_socket: &Path) -> std::process::Command {
+    fn build(
+        &self,
+        binary: &Path,
+        api_socket: &Path,
+        owner: (u32, u32),
+        vm_args: &[String],
+        extra_paths: &[LandlockPath],
+    ) -> Result<std::process::Command, ExecutorError> {
+        // VH9: Landlock confines the VMM to its own folder and the paths it needs. The
+        // rules are the whole list of what it may open; there is no unconfined fallback.
+        let folder = api_socket.parent().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "a VM socket has no folder to confine the VMM to".to_string(),
+            )
+        })?;
+        // The access syntax is `access=rw` or `access=r`; the bracketed form is refused by
+        // cloud-hypervisor v55 (checked on the runner).
+        let mut rules = vec![format!("path={},access=rw", folder.display())];
+        for extra in extra_paths {
+            let access = if extra.writable { "rw" } else { "r" };
+            rules.push(format!("path={},access={access}", extra.path.display()));
+        }
+        // ADR-079 amendment 1: the VM's own uid and gid (its slot's id), so no other VM's
+        // VMM runs as it. Every capability is dropped: the tap is owned by this uid, and
+        // the VMM opens it without CAP_NET_ADMIN.
         let mut command = std::process::Command::new(&self.setpriv_binary);
         command
             .arg("--reuid")
-            .arg(&self.user)
+            .arg(owner.0.to_string())
             .arg("--regid")
-            .arg(&self.group)
-            .arg("--clear-groups")
+            .arg(owner.1.to_string())
             .arg("--groups")
             .arg(&self.kvm_group)
-            .arg("--inh-caps=-all,+net_admin")
-            .arg("--bounding-set=-all,+net_admin")
+            .arg("--inh-caps=-all")
+            .arg("--bounding-set=-all")
             .arg("--no-new-privs")
             .arg("--")
             .arg(binary)
             .arg("--seccomp")
             .arg(if self.seccomp { "true" } else { "false" })
+            .arg("--firmware")
+            .arg(&self.firmware)
+            .args(vm_args)
+            .arg("--landlock")
+            .arg("--landlock-rules")
+            .args(&rules)
             .arg("--api-socket")
             .arg(api_socket);
-        command
+        Ok(command)
     }
+}
+
+/// VH2/VH10: hands a folder this Agent created to the VMM account. The folder is opened
+/// without following a link, and the owner and mode are set on that descriptor.
+fn hand_folder_to_vmm(path: &Path, owner: (u32, u32), mode: u32) -> Result<(), ExecutorError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ExecutorError::Engine(format!("the folder {} has a NUL", path.display())))?;
+    // SAFETY: c_path is a valid NUL-terminated path; the returned descriptor is wrapped below.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(ExecutorError::Engine(format!(
+            "opening {} to hand it to the VMM: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: fd is a fresh descriptor this function owns, closed exactly once by File.
+    let folder = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+    super::disk::hand_over_fd(&folder, owner.0, owner.1, mode).map_err(|error| {
+        ExecutorError::Engine(format!(
+            "handing {} to the VMM account: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Spawns (and can kill) the `cloud-hypervisor` subprocess for one VM --
@@ -238,10 +295,15 @@ impl VmmSecurityPolicy {
 /// executing a `cloud-hypervisor` binary this sandbox does not have.
 #[async_trait]
 pub trait VmmProcessSpawner: Send + Sync {
+    /// `extra_paths` are the host paths the VMM may open besides its own folder (its
+    /// firmware and devices), granted by Landlock (VH9).
     async fn spawn(
         &self,
         binary: &Path,
         api_socket: &Path,
+        owner: Option<(u32, u32)>,
+        vm_args: &[String],
+        extra_paths: &[LandlockPath],
     ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError>;
 }
 
@@ -251,9 +313,9 @@ pub trait VmmProcessHandle: Send + Sync {
 }
 
 /// The real spawner: `setpriv`-wrapped `cloud-hypervisor --seccomp true
-/// --api-socket <path>` (no VM config on the command line -- the config
-/// is `PUT /vm.create`'d over the socket once it's up, matching Cloud
-/// Hypervisor's own documented integration path), then polls for the
+/// --firmware <fw> --api-socket <path>` with the VM's own config on the
+/// command line (cloud-hypervisor v55 creates the VM from it at start-up,
+/// so no `vm.create` follows; `start` finds the VM running), then polls for the
 /// socket file to actually appear before returning, bounded by
 /// `SOCKET_READY_TIMEOUT` so a binary-not-found or slow-starting process
 /// can't hang `create()` indefinitely (the same bounded-wait discipline
@@ -277,6 +339,76 @@ impl Default for SystemVmmProcessSpawner {
     }
 }
 
+/// The oldest cloud-hypervisor this Agent will run. Older releases ignore some of the disk
+/// fields this Agent sets (image type, backing files), so an old binary would boot a disk
+/// without the checks that the fields ask for.
+pub const MINIMUM_CLOUD_HYPERVISOR: (u32, u32) = (55, 0);
+
+/// Reads the version from `cloud-hypervisor --version` output, e.g. "cloud-hypervisor v55.0".
+pub fn parse_cloud_hypervisor_version(text: &str) -> Option<(u32, u32)> {
+    let version = text
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('v'))?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Refuses a binary older than `MINIMUM_CLOUD_HYPERVISOR`, or one whose version cannot be read.
+/// VH9 (fail closed): the VMM is confined by Landlock or it does not start. Refused unless the
+/// binary lists `--landlock` and the kernel's LSM list includes `landlock`.
+pub async fn check_landlock_support(binary: &Path) -> Result<(), ExecutorError> {
+    let output = tokio::process::Command::new(binary)
+        .arg("--help")
+        .output()
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("running {} --help: {error}", binary.display()))
+        })?;
+    let help = String::from_utf8_lossy(&output.stdout);
+    if !help
+        .lines()
+        .any(|line| line.trim_start().starts_with("--landlock"))
+    {
+        return Err(ExecutorError::Engine(format!(
+            "the VM backend is refused: {} has no --landlock option, so its VMM cannot be confined",
+            binary.display()
+        )));
+    }
+    let lsm = std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    if !lsm.split(',').any(|name| name.trim() == "landlock") {
+        return Err(ExecutorError::Engine(
+            "the VM backend is refused: this kernel does not enable Landlock (its LSM list has no \
+             landlock), so the VMM cannot be confined"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn check_cloud_hypervisor_version(binary: &Path) -> Result<(), ExecutorError> {
+    let output = tokio::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("running {} --version: {error}", binary.display()))
+        })?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    match parse_cloud_hypervisor_version(&text) {
+        Some(version) if version >= MINIMUM_CLOUD_HYPERVISOR => Ok(()),
+        Some((major, minor)) => Err(ExecutorError::Engine(format!(
+            "cloud-hypervisor v{major}.{minor} is older than v{}.{}: refused",
+            MINIMUM_CLOUD_HYPERVISOR.0, MINIMUM_CLOUD_HYPERVISOR.1
+        ))),
+        None => Err(ExecutorError::Engine(format!(
+            "cloud-hypervisor's version cannot be read from {:?}: refused",
+            text.trim()
+        ))),
+    }
+}
+
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -286,7 +418,15 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         &self,
         binary: &Path,
         api_socket: &Path,
+        owner: Option<(u32, u32)>,
+        vm_args: &[String],
+        extra_paths: &[LandlockPath],
     ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError> {
+        let owner = owner.ok_or_else(|| {
+            ExecutorError::Engine(
+                "the VMM needs its own id: the VM id range is not set".to_string(),
+            )
+        })?;
         if let Some(parent) = api_socket.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|error| {
                 ExecutorError::Engine(format!("creating VM sockets dir: {error}"))
@@ -301,7 +441,10 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         // VmmSecurityPolicy::build -- see this module's top doc comment
         // and VmmSecurityPolicy's own doc comment for exactly what this
         // command line drops/narrows.
-        let mut command: tokio::process::Command = self.policy.build(binary, api_socket).into();
+        let mut command: tokio::process::Command = self
+            .policy
+            .build(binary, api_socket, owner, vm_args, extra_paths)?
+            .into();
         let child = command.kill_on_drop(true).spawn().map_err(|error| {
             ExecutorError::Engine(format!(
                 "spawning {} (via {}): {error}",
@@ -318,6 +461,19 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
                 )));
             }
             tokio::time::sleep(SOCKET_READY_POLL_INTERVAL).await;
+        }
+        // ADR-079 amendment 1: the API socket is 0600, so only the VM's own uid and root can
+        // open it. The folder is 0700 too, so no other VM can reach the path at all.
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            tokio::fs::set_permissions(api_socket, std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|error| {
+                    ExecutorError::Engine(format!(
+                        "setting the API socket of {} to 0600: {error}",
+                        api_socket.display()
+                    ))
+                })?;
         }
         Ok(Box::new(SystemVmmProcessHandle { child: Some(child) }))
     }
@@ -354,10 +510,37 @@ struct TapAttachment {
     attached_at: SystemTime,
 }
 
+/// ADR-079 amendment 1: the subnet the VMs' /30s come from, and the command runner for the
+/// guards. `None` means the engine gives VMs no network of their own (tests only).
+#[derive(Clone)]
+pub struct VmNetwork {
+    pub subnet: super::network::VmSubnet,
+    pub runner: Arc<dyn crate::rate_limit::CommandRunner>,
+    /// ADR-079 amendment 1: the ids slot N's VM runs as.
+    pub ids: super::ids::IdRange,
+}
+
+/// A host path the VMM may open besides its own folder, and whether it may write it (VH9).
+#[derive(Debug, Clone)]
+pub struct LandlockPath {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// What a VM's guest network needs on the host, recorded so a failed start or a remove can undo it.
+#[derive(Debug, Clone)]
+pub struct GuestPlan {
+    pub slot: u32,
+    pub seed: PathBuf,
+    pub guard: PathBuf,
+    pub slot_file: PathBuf,
+}
+
 pub struct CloudHypervisorEngine {
     binary: PathBuf,
     sockets_dir: PathBuf,
     firmware_path: PathBuf,
+    network: Option<VmNetwork>,
     spawner: Arc<dyn VmmProcessSpawner>,
     transport_factory: TransportFactory,
     /// Handle string (the VM's API-socket path, doubling as
@@ -392,11 +575,13 @@ impl CloudHypervisorEngine {
         sockets_dir: PathBuf,
         firmware_path: PathBuf,
         security_policy: VmmSecurityPolicy,
-    ) -> Self {
-        Self::with_parts(
+        network: Option<VmNetwork>,
+    ) -> Result<Self, ExecutorError> {
+        Ok(Self::with_parts(
             binary,
             sockets_dir,
             firmware_path,
+            network,
             Arc::new(SystemVmmProcessSpawner::new(security_policy)),
             Arc::new(|socket_path: PathBuf| -> Arc<dyn VmmTransport> {
                 Arc::new(UnixSocketTransport::new(socket_path))
@@ -406,7 +591,7 @@ impl CloudHypervisorEngine {
             ))),
             RateLimiter::new(Arc::new(crate::rate_limit::SystemCommandRunner)),
             PathBuf::from("/"),
-        )
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -414,6 +599,7 @@ impl CloudHypervisorEngine {
         binary: PathBuf,
         sockets_dir: PathBuf,
         firmware_path: PathBuf,
+        network: Option<VmNetwork>,
         spawner: Arc<dyn VmmProcessSpawner>,
         transport_factory: TransportFactory,
         tap_backend: Arc<dyn TapBackend>,
@@ -424,6 +610,7 @@ impl CloudHypervisorEngine {
             binary,
             sockets_dir,
             firmware_path,
+            network,
             spawner,
             transport_factory,
             processes: Mutex::new(HashMap::new()),
@@ -432,6 +619,20 @@ impl CloudHypervisorEngine {
             rate_limiter,
             sys_root,
         }
+    }
+
+    /// A socket folder no other test shares, so one test's VM copies never collide with
+    /// another's (a copy is created new, and a leftover is refused).
+    #[cfg(test)]
+    fn fresh_test_sockets_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "openinfra-vm-sockets-{}-{index}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     #[cfg(test)]
@@ -460,8 +661,9 @@ impl CloudHypervisorEngine {
     ) -> Self {
         Self::with_parts(
             PathBuf::from("cloud-hypervisor"),
-            std::env::temp_dir(),
+            Self::fresh_test_sockets_dir(),
             PathBuf::from("/usr/share/cloud-hypervisor/CLOUDHV.fd"),
+            None,
             spawner,
             transport_factory,
             tap_backend,
@@ -470,57 +672,293 @@ impl CloudHypervisorEngine {
         )
     }
 
+    /// Each VM has its own folder under the sockets root (VH9): its socket, copy, seed, slot
+    /// and guard files all sit there, and the VMM is confined to it by Landlock.
+    ///
+    /// The folder and the slot record are keyed by the VM's tap name (`oinfra` plus eight hex
+    /// digits), not by the workload id: a Unix socket path is limited to 108 bytes, and a
+    /// workload id is a UUID.
     fn socket_path(&self, name: &str) -> PathBuf {
-        self.sockets_dir.join(format!("{name}.sock"))
+        self.sockets_dir.join(vm_key(name)).join(API_SOCKET_FILE)
+    }
+
+    /// ADR-079 amendment 1: the uid and gid of the VM in `slot`, or none without a network
+    /// (only tests run without one, and they run no VMM).
+    fn owner_for(&self, slot: Option<u32>) -> Result<Option<(u32, u32)>, ExecutorError> {
+        match (&self.network, slot) {
+            (Some(network), Some(slot)) => network.ids.owner_for_slot(slot).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// `create()`'s body, split out only so `create()` itself can wrap it
     /// in one shared tap-cleanup-on-failure block (see `create()`'s doc
     /// comment) instead of repeating that cleanup at every one of this
     /// method's several fallible steps.
+    /// ADR-079 amendment 1: the VM's /30 and slot, its tap address, its guard tables and
+    /// its seed. Everything here is undone by `teardown_guest`.
+    /// ADR-079 amendment 1: takes the lowest free slot and records it in the VM's slot file,
+    /// before anything else of the VM exists, because the slot decides the VM's uid and gid.
+    fn reserve_slot(
+        &self,
+        network: &VmNetwork,
+        spec: &VmSpec,
+        socket_path: &Path,
+    ) -> Result<u32, ExecutorError> {
+        let folder = socket_path.parent().unwrap_or(Path::new("/"));
+        let root = folder.parent().unwrap_or(Path::new("/"));
+        // A slot file a crashed create left for this name holds nothing the VM uses.
+        let slot_path = super::network::slot_file(root, &vm_key(&spec.name));
+        let _ = std::fs::remove_file(&slot_path);
+        let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
+        use std::io::Write as _;
+        let recorded = super::disk::create_new_no_follow(&slot_path)
+            .and_then(|mut file| file.write_all(slot.to_string().as_bytes()));
+        if let Err(error) = recorded {
+            let _ = std::fs::remove_file(&slot_path);
+            return Err(ExecutorError::Engine(format!(
+                "recording the VM slot: {error}"
+            )));
+        }
+        Ok(slot)
+    }
+
+    /// ADR-079 amendment 1: the VM's /30 and slot, its tap address, its guard tables and
+    /// its seed. Everything here is undone by `teardown_guest`.
+    async fn prepare_guest(
+        &self,
+        network: &VmNetwork,
+        spec: &VmSpec,
+        socket_path: &Path,
+        tap_name: &str,
+        slot: u32,
+        owner: Option<(u32, u32)>,
+    ) -> Result<GuestPlan, ExecutorError> {
+        let folder = socket_path.parent().unwrap_or(Path::new("/"));
+        let root = folder.parent().unwrap_or(Path::new("/"));
+        let slot_path = super::network::slot_file(root, &vm_key(&spec.name));
+        let addresses = network.subnet.addresses_for(slot)?;
+        self.tap_backend.assign(
+            tap_name,
+            &format!("{}/{}", addresses.gateway, addresses.prefix),
+        )?;
+        let guard = socket_path.with_extension("guard.nft");
+        let script = super::firewall::guard_script(slot, tap_name, addresses.guest);
+        super::firewall::load_guard(network.runner.as_ref(), &guard, &script)?;
+        let seed = socket_path.with_extension("seed.iso");
+        let _ = std::fs::remove_file(&seed);
+        let guest_network = super::seed::GuestNetwork {
+            address: addresses.guest,
+            prefix: addresses.prefix,
+            gateway: addresses.gateway,
+            dns: Vec::new(),
+        };
+        let files = super::seed::network_seed_files(&spec.name, &guest_network)
+            .map_err(ExecutorError::InvalidRequest)?;
+        let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(n, c)| (*n, c.as_slice())).collect();
+        super::seed::write_seed_for(&seed, &borrowed, owner)
+            .map_err(|error| ExecutorError::Engine(format!("writing the guest seed: {error}")))?;
+        Ok(GuestPlan {
+            slot,
+            seed,
+            guard,
+            slot_file: slot_path,
+        })
+    }
+
+    /// Undoes `prepare_guest` for a VM: its guard tables, its seed, its guard file, its slot
+    /// record, and then its folder if nothing else is left in it. Best effort, idempotent.
+    /// ADR-079 amendment 1: the slot record goes last and only once the folder is gone, so a
+    /// slot, and with it a uid, is never reused while its old VM's files remain.
+    async fn teardown_guest(&self, socket_path: &Path) {
+        let folder = socket_path.parent().unwrap_or(Path::new("/"));
+        let root = folder.parent().unwrap_or(Path::new("/"));
+        let name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let slot_path = super::network::slot_file(root, &name);
+        if let Some(network) = &self.network {
+            if let Ok(text) = std::fs::read_to_string(&slot_path) {
+                if let Ok(slot) = text.trim().parse::<u32>() {
+                    let (filter, nat) = super::firewall::guard_tables(slot);
+                    let deletes = [
+                        vec![
+                            "delete".to_string(),
+                            "table".to_string(),
+                            "inet".to_string(),
+                            filter,
+                        ],
+                        vec![
+                            "delete".to_string(),
+                            "table".to_string(),
+                            "ip".to_string(),
+                            nat,
+                        ],
+                    ];
+                    for args in &deletes {
+                        match network.runner.run("nft", args) {
+                            Ok(output) if output.status.success() => {}
+                            // A table already gone is the idempotent case.
+                            Ok(output) => {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                if !stderr.contains("No such file") {
+                                    warn!(%name, %stderr, "failed to delete a VM guard table");
+                                }
+                            }
+                            Err(error) => warn!(%name, %error, "failed to run nft for a VM guard"),
+                        }
+                    }
+                }
+            }
+        }
+        for path in [
+            socket_path.to_path_buf(),
+            // cloud-hypervisor's lock on its API socket; a killed VMM does not remove it.
+            PathBuf::from(format!("{}.lock", socket_path.display())),
+            socket_path.with_extension("guard.nft"),
+            socket_path.with_extension("seed.iso"),
+            socket_path.with_extension("serial.log"),
+            disk_copy_path(socket_path),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+        match std::fs::remove_dir(folder) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&slot_path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(&slot_path);
+            }
+            Err(error) => warn!(
+                %name,
+                %error,
+                "the VM folder is not empty, so its slot and uid are kept until it is removed"
+            ),
+        }
+    }
+
     async fn create_after_tap(
         &self,
         spec: &VmSpec,
         socket_path: &Path,
         tap_name: &str,
+        slot: Option<u32>,
+        owner: Option<(u32, u32)>,
     ) -> Result<String, ExecutorError> {
-        let process = self.spawner.spawn(&self.binary, socket_path).await?;
-        let transport = (self.transport_factory)(socket_path.to_path_buf());
+        // Each VM writes its own copy of the image. The cached image is
+        // shared by every VM that boots it, so a guest that wrote to it
+        // would change the image another tenant boots.
+        // VH3: the header is checked before anything is copied or booted.
+        super::disk::qcow2_virtual_size(&spec.image_path)?;
+        let disk_path = disk_copy_path(socket_path);
+        // VH1: the sockets folder is made here, before the copy, so a fresh host works.
+        if let Some(folder) = socket_path.parent() {
+            tokio::fs::create_dir_all(folder).await.map_err(|error| {
+                ExecutorError::Engine(format!("creating VM sockets dir: {error}"))
+            })?;
+        }
+        // VH2: the folder is the VMM's to write its sockets in, so it goes to the VMM account.
+        // ADR-079 amendment 1: the folder is the VM's own, 0700, owned by its uid.
+        if let (Some(owner), Some(folder)) = (owner, socket_path.parent()) {
+            hand_folder_to_vmm(folder, owner, 0o700)?;
+        }
+        // VH4: the copy must fit the free space. A qcow2 copy never grows past the
+        // virtual size, which is already bounded above.
+        let needed = std::fs::metadata(&spec.image_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let folder = socket_path.parent().unwrap_or(Path::new("/"));
+        let free = super::image::free_bytes(folder).map_err(|error| {
+            ExecutorError::Engine(format!("checking free disk for VM {}: {error}", spec.name))
+        })?;
+        super::image::check_space(&spec.name, free, needed)?;
+        // VH6: no handle was recorded for this VM, so no VMM owns a copy or a socket
+        // left at its paths. A leftover from an Agent that stopped between the copy
+        // and the record would block this VM for good, so it is removed first.
+        remove_disk_copy(socket_path);
+        let _ = std::fs::remove_file(socket_path);
+        // The copy is new; a planted link is never followed (remove_file took it out).
+        let copy_source = spec.image_path.clone();
+        let copy_target = disk_path.clone();
+        // VH2/VH10: the copy is handed to the VMM account through its descriptor, before
+        // any byte is written, so no path is ever changed after it is opened.
+        tokio::task::spawn_blocking(move || {
+            super::disk::copy_new_for(&copy_source, &copy_target, owner, 0o600)
+        })
+        .await
+        .map_err(|error| ExecutorError::Engine(format!("copy task failed: {error}")))?
+        .map_err(|error| {
+            ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
+        })?;
+        let guest = match (&self.network, slot) {
+            (Some(network), Some(slot)) => Some(
+                self.prepare_guest(network, spec, socket_path, tap_name, slot, owner)
+                    .await?,
+            ),
+            _ => None,
+        };
+        // The firmware is shared by every VM, so it is read-only to each VMM (VH9).
+        let firmware = if spec.firmware_path.as_os_str().is_empty() {
+            self.firmware_path.clone()
+        } else {
+            spec.firmware_path.clone()
+        };
+        let extra_paths = vec![
+            LandlockPath {
+                path: firmware,
+                writable: false,
+            },
+            LandlockPath {
+                path: PathBuf::from("/dev/kvm"),
+                writable: true,
+            },
+            LandlockPath {
+                path: PathBuf::from("/dev/net/tun"),
+                writable: true,
+            },
+        ];
+        // The VM's config goes on the command line. cloud-hypervisor v55 creates the VM at
+        // start-up when it is given --firmware, and then refuses a vm.create with "VM is
+        // already created", so the config cannot follow over the API. The VM boots as its
+        // process starts, and `start` finds it running.
         let memory_bytes = spec.memory_mb.checked_mul(MIB).ok_or_else(|| {
             ExecutorError::InvalidRequest("VM memory limit overflows bytes".to_string())
         })?;
-        let firmware = if spec.firmware_path.as_os_str().is_empty() {
-            &self.firmware_path
-        } else {
-            &spec.firmware_path
-        };
-        // Field names/shape verified against Cloud Hypervisor's own
-        // OpenAPI spec (VmConfig/CpusConfig/MemoryConfig/PayloadConfig/
-        // DiskConfig/NetConfig) -- see this module's top doc comment.
-        // `net[0].tap` names the host tap device by name rather than
-        // supplying a raw fd -- the simpler of Cloud Hypervisor's two
-        // documented options, and the one that doesn't require this
-        // Agent to keep a tap fd alive across the `cloud-hypervisor`
-        // subprocess boundary.
-        let body = serde_json::json!({
-            "cpus": {"boot_vcpus": spec.vcpus, "max_vcpus": spec.vcpus},
-            "memory": {"size": memory_bytes},
-            "payload": {"firmware": firmware.to_string_lossy()},
-            "disks": [{"path": spec.image_path.to_string_lossy(), "readonly": false}],
-            "net": [{"tap": tap_name}],
-        });
-        let body_bytes = serde_json::to_vec(&body).map_err(|error| {
-            ExecutorError::Engine(format!("encoding cloud-hypervisor VmConfig: {error}"))
-        })?;
-        let (status, response) = transport
-            .request(Method::PUT, "/vm.create", Some(body_bytes))
-            .await?;
-        if status != 204 {
-            return Err(ExecutorError::Engine(format!(
-                "cloud-hypervisor vm.create returned HTTP {status}: {}",
-                String::from_utf8_lossy(&response)
-            )));
+        let serial_log = socket_path.with_extension("serial.log");
+        let mut vm_args = vec![
+            "--cpus".to_string(),
+            format!("boot={0},max={0}", spec.vcpus),
+            "--memory".to_string(),
+            format!("size={memory_bytes}"),
+            "--disk".to_string(),
+            format!(
+                "path={},readonly=off,image_type=qcow2,backing_files=off",
+                disk_path.display()
+            ),
+        ];
+        if let Some(plan) = &guest {
+            vm_args.extend([
+                "--disk".to_string(),
+                format!(
+                    "path={},readonly=on,image_type=raw,backing_files=off",
+                    plan.seed.display()
+                ),
+            ]);
         }
+        vm_args.extend([
+            "--net".to_string(),
+            format!("tap={tap_name}"),
+            "--serial".to_string(),
+            format!("file={}", serial_log.display()),
+            "--console".to_string(),
+            "off".to_string(),
+        ]);
+        let process = self
+            .spawner
+            .spawn(&self.binary, socket_path, owner, &vm_args, &extra_paths)
+            .await?;
         let handle = socket_path.to_string_lossy().to_string();
         self.taps.lock().await.insert(
             handle.clone(),
@@ -562,6 +1000,31 @@ fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
     }
 }
 
+/// The API socket's file name inside a VM's folder.
+pub(crate) const API_SOCKET_FILE: &str = "api.sock";
+
+/// The name a VM's folder and slot record go by: its tap name. Short enough for the 108-byte
+/// limit on a Unix socket path, and unique per workload.
+pub(crate) fn vm_key(name: &str) -> String {
+    super::tap::tap_device_name(name)
+}
+
+/// The VM's own copy of its image, beside its API socket (`<name>.sock`
+/// becomes `<name>.disk.qcow2`).
+fn disk_copy_path(socket_path: &Path) -> PathBuf {
+    socket_path.with_extension("disk.qcow2")
+}
+
+/// Removes the VM's image copy. A copy that is already gone is not an error.
+fn remove_disk_copy(socket_path: &Path) {
+    let path = disk_copy_path(socket_path);
+    if let Err(error) = std::fs::remove_file(&path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warn!(path = %path.display(), %error, "failed to remove the VM's image copy");
+        }
+    }
+}
+
 #[async_trait]
 impl VmEngine for CloudHypervisorEngine {
     async fn create(&self, spec: &VmSpec) -> Result<String, ExecutorError> {
@@ -575,18 +1038,55 @@ impl VmEngine for CloudHypervisorEngine {
         // does), but attaching first means a spawn failure's cleanup path
         // below is the only cleanup path this method needs, not two.
         let tap_name = super::tap::tap_device_name(&spec.name);
-        self.tap_backend.attach(&tap_name)?;
-        let result = self.create_after_tap(spec, &socket_path, &tap_name).await;
+        // ADR-079 amendment 1: the slot comes first. It decides the VM's uid, and the tap is
+        // owned by that uid, so the tap is attached with it.
+        let slot = match &self.network {
+            Some(network) => Some(self.reserve_slot(network, spec, &socket_path)?),
+            None => None,
+        };
+        let owner = match self.owner_for(slot) {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.teardown_guest(&socket_path).await;
+                return Err(error);
+            }
+        };
+        let attached = self.tap_backend.attach(&tap_name, owner);
+        if let Err(error) = attached {
+            self.teardown_guest(&socket_path).await;
+            return Err(error);
+        }
+        let result = self
+            .create_after_tap(spec, &socket_path, &tap_name, slot, owner)
+            .await;
         if result.is_err() {
             if let Err(cleanup_error) = self.tap_backend.detach(&tap_name) {
                 warn!(%tap_name, %cleanup_error, "failed to remove tap device after a failed VM create");
             }
+            self.teardown_guest(&socket_path).await;
+            remove_disk_copy(&socket_path);
         }
         result
     }
 
     async fn start(&self, handle: &str) -> Result<(), ExecutorError> {
         let transport = (self.transport_factory)(PathBuf::from(handle));
+        // The VM boots as its process starts (see `create_after_tap`), so it may be running already.
+        let (info_status, info) = transport.request(Method::GET, "/vm.info", None).await?;
+        if info_status == 200 {
+            let running = serde_json::from_slice::<serde_json::Value>(&info)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("state")
+                        .and_then(|state| state.as_str())
+                        .map(str::to_string)
+                })
+                .is_some_and(|state| state == "Running");
+            if running {
+                return Ok(());
+            }
+        }
         let (status, response) = transport.request(Method::PUT, "/vm.boot", None).await?;
         if status != 204 {
             return Err(ExecutorError::Engine(format!(
@@ -670,6 +1170,10 @@ impl VmEngine for CloudHypervisorEngine {
                 warn!(%handle, %error, "failed to remove cloud-hypervisor API socket file");
             }
         }
+        remove_disk_copy(Path::new(handle));
+        // ADR-079 amendment 1: the guard, seed, slot and folder go with the VMM. The slot,
+        // and with it the uid, is freed only once the folder is gone.
+        self.teardown_guest(Path::new(handle)).await;
         // ADR-033 §5: tap teardown happens last, only after the VM itself
         // is confirmed gone -- mirrors vm.delete's own idempotency, since
         // a retried remove() for an already-torn-down VM must not error
@@ -741,7 +1245,7 @@ mod tests {
     // asserted field-by-field. This is the "real, not just documented"
     // half named in this module's top doc comment -- what's NOT proven
     // here is that a real setpriv + cloud-hypervisor process, run on a
-    // real Linux host with a real openinfra-vmm user, actually ends up
+    // real Linux host with real per-VM ids, actually ends up
     // with exactly CAP_NET_ADMIN and no more; that needs a real host (see
     // this PR's own description for the follow-up).
 
@@ -753,12 +1257,20 @@ mod tests {
     }
 
     #[test]
-    fn security_baseline_wraps_the_vmm_with_setpriv_dropping_to_the_dedicated_user() {
+    fn security_baseline_wraps_the_vmm_with_setpriv_dropping_to_the_vms_own_id() {
         let policy = VmmSecurityPolicy::default();
-        let command = policy.build(
-            Path::new("/usr/local/bin/cloud-hypervisor"),
-            Path::new("/tmp/wl-1.sock"),
-        );
+        let command = policy
+            .build(
+                Path::new("/usr/local/bin/cloud-hypervisor"),
+                Path::new("/tmp/wl-1/wl-1.sock"),
+                (200001, 200001),
+                &[],
+                &[LandlockPath {
+                    path: PathBuf::from("/usr/share/cloud-hypervisor/hypervisor-fw"),
+                    writable: false,
+                }],
+            )
+            .expect("build");
 
         assert_eq!(command.get_program().to_string_lossy(), "setpriv");
         let argv = args(&command);
@@ -766,64 +1278,94 @@ mod tests {
             argv,
             vec![
                 "--reuid",
-                "openinfra-vmm",
+                "200001",
                 "--regid",
-                "openinfra-vmm",
-                "--clear-groups",
+                "200001",
                 "--groups",
                 "kvm",
-                "--inh-caps=-all,+net_admin",
-                "--bounding-set=-all,+net_admin",
+                "--inh-caps=-all",
+                "--bounding-set=-all",
                 "--no-new-privs",
                 "--",
                 "/usr/local/bin/cloud-hypervisor",
                 "--seccomp",
                 "true",
+                "--firmware",
+                "/usr/share/cloud-hypervisor/hypervisor-fw",
+                "--landlock",
+                "--landlock-rules",
+                "path=/tmp/wl-1,access=rw",
+                "path=/usr/share/cloud-hypervisor/hypervisor-fw,access=r",
                 "--api-socket",
-                "/tmp/wl-1.sock",
+                "/tmp/wl-1/wl-1.sock",
             ]
         );
     }
 
     #[test]
-    fn security_baseline_never_grants_more_than_net_admin_even_with_custom_accounts() {
-        // A deployment-configured user/group must still narrow to exactly
-        // CAP_NET_ADMIN -- the capability strings are not derived from
-        // user/group at all, so a custom account can never widen them.
+    fn security_baseline_grants_no_capability_and_no_privilege_gain() {
+        // ADR-079 amendment 1: no capability at all, for any VM id and any kvm group.
         let policy = VmmSecurityPolicy {
             setpriv_binary: PathBuf::from("/usr/bin/setpriv"),
-            user: "vmm-provider-7".to_string(),
-            group: "vmm-provider-7".to_string(),
             kvm_group: "kvm-restricted".to_string(),
             seccomp: true,
+            firmware: PathBuf::from("/opt/fw/hypervisor-fw"),
         };
-        let command = policy.build(Path::new("cloud-hypervisor"), Path::new("wl.sock"));
+        let command = policy
+            .build(
+                Path::new("cloud-hypervisor"),
+                Path::new("wl/wl.sock"),
+                (200007, 200007),
+                &[],
+                &[],
+            )
+            .expect("build");
         let argv = args(&command);
-        assert!(argv.contains(&"vmm-provider-7".to_string()));
+        assert!(argv.contains(&"200007".to_string()));
         assert!(argv.contains(&"kvm-restricted".to_string()));
-        assert!(argv.contains(&"--inh-caps=-all,+net_admin".to_string()));
-        assert!(argv.contains(&"--bounding-set=-all,+net_admin".to_string()));
+        assert!(argv.contains(&"--inh-caps=-all".to_string()));
+        assert!(argv.contains(&"--bounding-set=-all".to_string()));
         assert!(argv.contains(&"--no-new-privs".to_string()));
+        assert!(
+            !argv.iter().any(|arg| arg.contains("net_admin")),
+            "no capability is granted"
+        );
     }
 
     #[test]
     fn security_baseline_passes_seccomp_explicitly_never_relying_on_a_default() {
         let enabled = VmmSecurityPolicy::default();
-        assert!(
-            args(&enabled.build(Path::new("cloud-hypervisor"), Path::new("wl.sock")))
-                .windows(2)
-                .any(|pair| pair == ["--seccomp", "true"])
-        );
+        assert!(args(
+            &enabled
+                .build(
+                    Path::new("cloud-hypervisor"),
+                    Path::new("wl/wl.sock"),
+                    (200000, 200000),
+                    &[],
+                    &[]
+                )
+                .expect("build")
+        )
+        .windows(2)
+        .any(|pair| pair == ["--seccomp", "true"]));
 
         let disabled = VmmSecurityPolicy {
             seccomp: false,
             ..VmmSecurityPolicy::default()
         };
-        assert!(
-            args(&disabled.build(Path::new("cloud-hypervisor"), Path::new("wl.sock")))
-                .windows(2)
-                .any(|pair| pair == ["--seccomp", "false"])
-        );
+        assert!(args(
+            &disabled
+                .build(
+                    Path::new("cloud-hypervisor"),
+                    Path::new("wl/wl.sock"),
+                    (200000, 200000),
+                    &[],
+                    &[]
+                )
+                .expect("build")
+        )
+        .windows(2)
+        .any(|pair| pair == ["--seccomp", "false"]));
     }
 
     #[test]
@@ -882,6 +1424,8 @@ mod tests {
 
     struct FakeSpawner {
         calls: StdMutex<Vec<(PathBuf, PathBuf)>>,
+        // The VM config each spawn was given on its command line.
+        vm_args: StdMutex<Vec<Vec<String>>>,
         // ADR-033 §5: when true, spawn() fails every call -- used by the
         // tap-cleanup-on-failure tests below to exercise create()'s
         // cleanup path without needing vm.create itself to fail.
@@ -892,6 +1436,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 calls: StdMutex::new(Vec::new()),
+                vm_args: StdMutex::new(Vec::new()),
                 fails: false,
             }
         }
@@ -901,6 +1446,7 @@ mod tests {
         fn failing() -> Self {
             Self {
                 calls: StdMutex::new(Vec::new()),
+                vm_args: StdMutex::new(Vec::new()),
                 fails: true,
             }
         }
@@ -924,11 +1470,18 @@ mod tests {
             &self,
             binary: &Path,
             api_socket: &Path,
+            _owner: Option<(u32, u32)>,
+            vm_args: &[String],
+            _extra_paths: &[LandlockPath],
         ) -> Result<Box<dyn VmmProcessHandle>, ExecutorError> {
             self.calls
                 .lock()
                 .expect("calls lock")
                 .push((binary.to_path_buf(), api_socket.to_path_buf()));
+            self.vm_args
+                .lock()
+                .expect("vm args lock")
+                .push(vm_args.to_vec());
             if self.fails {
                 return Err(ExecutorError::Engine("spawn failed (test)".to_string()));
             }
@@ -967,7 +1520,7 @@ mod tests {
     }
 
     impl TapBackend for FakeTapBackend {
-        fn attach(&self, name: &str) -> Result<(), ExecutorError> {
+        fn attach(&self, name: &str, _owner: Option<(u32, u32)>) -> Result<(), ExecutorError> {
             self.attached
                 .lock()
                 .expect("attached lock")
@@ -975,6 +1528,10 @@ mod tests {
             if let Some(reason) = self.attach_failures.lock().expect("lock").get(name) {
                 return Err(ExecutorError::Engine(reason.clone()));
             }
+            Ok(())
+        }
+
+        fn assign(&self, _name: &str, _cidr: &str) -> Result<(), ExecutorError> {
             Ok(())
         }
 
@@ -1074,58 +1631,117 @@ mod tests {
         (engine, transport, tap_backend, command_runner)
     }
 
+    /// A real image file with `contents`, unique to this call, so tests
+    /// that run at once never share a source file.
+    fn test_image(contents: &[u8]) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "openinfra-vm-image-{}-{index}.qcow2",
+            std::process::id()
+        ));
+        // A minimal qcow2 v3 header (1 GiB virtual size, no backing file), then the contents.
+        let mut bytes = vec![0u8; 80];
+        bytes[0..4].copy_from_slice(b"QFI\xfb");
+        bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+        bytes[24..32].copy_from_slice(&(1u64 << 30).to_be_bytes());
+        bytes.extend_from_slice(contents);
+        std::fs::write(&path, bytes).expect("write the test image");
+        path
+    }
+
     fn spec() -> VmSpec {
         VmSpec {
             name: "wl-1".to_string(),
             vcpus: 2,
             memory_mb: 1024,
-            image_path: PathBuf::from("/var/lib/openinfra/vm-images/abc.qcow2"),
+            image_path: test_image(b"image bytes"),
             firmware_path: PathBuf::new(),
         }
     }
 
     #[tokio::test]
-    async fn create_sends_the_documented_vm_create_request_and_returns_the_socket_handle() {
-        let (engine, transport) = engine_with_fake_transport();
+    async fn create_puts_the_vm_config_on_the_command_line_and_sends_no_vm_create() {
+        let transport = Arc::new(FakeTransport::default());
+        let transport_for_factory = transport.clone();
+        let spawner = Arc::new(FakeSpawner::default());
+        let engine = CloudHypervisorEngine::for_test(
+            spawner.clone(),
+            Arc::new(move |_socket_path: PathBuf| -> Arc<dyn VmmTransport> {
+                transport_for_factory.clone()
+            }),
+        );
         let handle = engine.create(&spec()).await.expect("create");
-        assert!(handle.ends_with("wl-1.sock"));
+        assert!(handle.ends_with(API_SOCKET_FILE));
+        // cloud-hypervisor v55 creates the VM from its own command line, so no vm.create is sent.
+        assert!(transport.calls.lock().expect("calls").is_empty());
 
-        let calls = transport.calls.lock().expect("calls");
-        assert_eq!(calls.len(), 1);
-        let (method, path, body) = &calls[0];
-        assert_eq!(*method, Method::PUT);
-        assert_eq!(path, "/vm.create");
-        let body: serde_json::Value =
-            serde_json::from_slice(body.as_deref().expect("create has a body")).expect("json");
-        assert_eq!(body["cpus"]["boot_vcpus"], 2);
-        assert_eq!(body["memory"]["size"], 1024 * MIB);
+        let args = spawner.vm_args.lock().expect("vm args")[0].clone();
+        let value_after = |flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
+        assert_eq!(value_after("--cpus").as_deref(), Some("boot=2,max=2"));
         assert_eq!(
-            body["disks"][0]["path"],
-            "/var/lib/openinfra/vm-images/abc.qcow2"
+            value_after("--memory"),
+            Some(format!("size={}", 1024 * MIB))
         );
-        // No per-VM firmware override was set on the spec -- the
-        // engine's own configured default firmware_path must be used.
+        // The VM boots its own copy of the image, never the shared one.
+        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with(&format!("path={},", copy.display()))));
+        assert_ne!(copy, spec().image_path);
+        // The tap this engine attached is the one the VM uses.
         assert_eq!(
-            body["payload"]["firmware"],
-            "/usr/share/cloud-hypervisor/CLOUDHV.fd"
+            value_after("--net"),
+            Some(format!(
+                "tap={}",
+                crate::vm::tap::tap_device_name(&spec().name)
+            ))
         );
-        // ADR-033 §5: the tap device this engine attached must be named
-        // in the net config by exactly the name `vm::tap::tap_device_name`
-        // derives from the spec's own name.
-        assert_eq!(
-            body["net"][0]["tap"],
-            crate::vm::tap::tap_device_name(&spec().name)
-        );
+        assert_eq!(value_after("--console").as_deref(), Some("off"));
+        assert!(value_after("--serial").is_some_and(|value| value.starts_with("file=")));
     }
 
-    #[tokio::test]
-    async fn create_surfaces_a_non_204_response_as_an_error() {
-        let (engine, transport) = engine_with_fake_transport();
-        transport.respond("/vm.create", 400, b"bad config".to_vec());
+    /// Each VM boots its own copy of the image, so a guest cannot change
+    /// the image another VM boots. Removing the VM removes its copy.
+    /// VH10: a folder is handed over through its descriptor, and a link to a folder is refused.
+    #[test]
+    fn a_folder_is_handed_over_by_descriptor_and_a_link_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().expect("dir");
+        let folder = dir.path().join("vm");
+        std::fs::create_dir(&folder).expect("folder");
+        let meta = std::fs::metadata(&folder).expect("meta");
+        hand_folder_to_vmm(&folder, (meta.uid(), meta.gid()), 0o750).expect("hand over");
+        assert_eq!(
+            std::fs::metadata(&folder)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
 
-        let result = engine.create(&spec()).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("400"));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).expect("link");
+        assert!(hand_folder_to_vmm(&link, (meta.uid(), meta.gid()), 0o750).is_err());
+    }
+
+    /// A missing image fails the create before any VM process is started.
+    #[tokio::test]
+    async fn a_missing_image_fails_the_create() {
+        let (engine, transport) = engine_with_fake_transport();
+        let spec = VmSpec {
+            name: "wl-missing-1".to_string(),
+            image_path: PathBuf::from("/nonexistent/openinfra-test-image.qcow2"),
+            ..spec()
+        };
+        assert!(engine.create(&spec).await.is_err());
+        assert!(transport.calls.lock().expect("calls").is_empty());
     }
 
     #[tokio::test]
@@ -1197,7 +1813,7 @@ mod tests {
         let calls = spawner.calls.lock().expect("calls");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, PathBuf::from("cloud-hypervisor"));
-        assert!(calls[0].1.ends_with("wl-1.sock"));
+        assert!(calls[0].1.ends_with(API_SOCKET_FILE));
     }
 
     // --- ADR-033 §5 / issue #176 point 1: tap-device networking wiring
@@ -1205,6 +1821,20 @@ mod tests {
     // FakeTapBackend/FakeCommandRunner doubles above -- see this module's
     // and vm::tap's top doc comments for exactly what this does and does
     // not prove (no real CAP_NET_ADMIN/kernel netlink socket here).
+
+    #[test]
+    fn the_version_is_read_and_an_old_one_is_refused() {
+        assert_eq!(
+            super::parse_cloud_hypervisor_version("cloud-hypervisor v55.0\n"),
+            Some((55, 0))
+        );
+        assert_eq!(
+            super::parse_cloud_hypervisor_version("cloud-hypervisor v54.9"),
+            Some((54, 9))
+        );
+        assert!((54, 9) < super::MINIMUM_CLOUD_HYPERVISOR);
+        assert_eq!(super::parse_cloud_hypervisor_version("garbage"), None);
+    }
 
     #[tokio::test]
     async fn create_attaches_the_tap_device_before_calling_vm_create() {
@@ -1262,9 +1892,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_detaches_the_tap_device_when_vm_create_returns_a_non_204() {
-        let (engine, transport, tap_backend, _runner) = engine_with_networking_fakes();
-        transport.respond("/vm.create", 400, b"bad config".to_vec());
+    async fn create_detaches_the_tap_device_when_the_vmm_cannot_start() {
+        let tap_backend = Arc::new(FakeTapBackend::default());
+        let engine = CloudHypervisorEngine::for_test_full(
+            Arc::new(FakeSpawner {
+                fails: true,
+                ..FakeSpawner::default()
+            }),
+            Arc::new(|_socket_path: PathBuf| -> Arc<dyn VmmTransport> {
+                Arc::new(FakeTransport::default())
+            }),
+            tap_backend.clone(),
+            Arc::new(FakeCommandRunner::default()),
+            std::env::temp_dir(),
+        );
 
         let result = engine.create(&spec()).await;
 
@@ -1273,7 +1914,7 @@ mod tests {
         assert_eq!(
             tap_backend.detached.lock().expect("lock").as_slice(),
             &[expected_tap],
-            "a rejected vm.create must not leave an orphaned tap device"
+            "a VMM that cannot start must not leave an orphaned tap device"
         );
     }
 
@@ -1442,7 +2083,7 @@ mod tests {
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<HyperBody>| {
                     let _ = &socket_path;
                     async move {
-                        assert_eq!(req.uri().path(), "/vm.info");
+                        assert_eq!(req.uri().path(), "/api/v1/vm.info");
                         Ok::<_, hyper::Error>(
                             Response::builder()
                                 .status(200)

@@ -17,6 +17,8 @@ service QueueService {
   rpc DeadLetterRead(DeadLetterReadRequest) returns (DeadLetterReadResponse);
   // ADR-060 Amendment 4: read-only, signed by the producer, never the payload.
   rpc HeldEntry(HeldEntryRequest) returns (HeldEntryResponse);
+  // ADR-084 amendment 1: the node's replica certificate, read-only.
+  rpc ReplicaCertificate(ReplicaCertificateRequest) returns (ReplicaCertificateResponse);
 }
 
 message AppendRequest {
@@ -35,6 +37,12 @@ message AppendRequest {
 
 message AppendResponse {
   string result = 1;             // "stored" or "already_stored"
+  // ADR-084 amendment 1: the replica's signed confirmation. All three are empty
+  // unless the node signs (its key and certificate are configured), and an unsigned
+  // reply never votes.
+  bytes replica_key = 2;         // the node's Ed25519 public key, 32 bytes
+  uint32 status = 3;             // 0x03: durable and caught up
+  bytes signature = 4;           // 64 bytes, over the confirm message
 }
 
 message ReceiveRequest {
@@ -120,4 +128,18 @@ message HeldEntryResponse {
   bool held = 1;
   bytes entry_digest = 2;          // 32 bytes when held
   uint64 finalized_height = 3;
+}
+
+message ReplicaCertificateRequest {}
+
+// The provider's certificate for this node's key (ADR-084 amendment 1). The producer
+// checks it against the provider's present key in the finalized registry.
+message ReplicaCertificateResponse {
+  bytes genesis = 1;               // 32 bytes
+  bytes provider = 2;              // the provider account, 32 bytes
+  bytes node_key = 3;              // 32 bytes, equal to replica_key in AppendResponse
+  string purpose = 4;              // "queue replica"
+  uint64 issued_at = 5;            // unix seconds
+  uint64 not_after = 6;            // unix seconds
+  bytes signature = 7;             // 64 bytes, by the provider's present key
 }

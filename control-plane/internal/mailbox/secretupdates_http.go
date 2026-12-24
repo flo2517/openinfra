@@ -125,6 +125,13 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, ErrLeaseNotActive.Error())
 		return
 	}
+	if over, err := leaseOver(r.Context(), s.validator, facts); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
+		return
+	} else if over {
+		writeError(w, http.StatusConflict, ErrLeaseNotActive.Error())
+		return
+	}
 	genesis, err := s.validator.Genesis(r.Context())
 	if err != nil {
 		s.log.Warn("SecretUpdate PUT validation failed (genesis unavailable); refusing", "lease_id", leaseID)
@@ -231,7 +238,17 @@ func (s *Server) sweepSecretUpdates(ctx context.Context, chain ChainValidator) i
 			s.log.Warn("sweep: secret update check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue
 		}
-		if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		if !exists {
+			s.secrets.DeleteLease(leaseID)
+			deleted++
+			continue
+		}
+		over, err := leaseOver(ctx, chain, facts)
+		if err != nil {
+			s.log.Warn("sweep: secret update end check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			continue
+		}
+		if over {
 			s.secrets.DeleteLease(leaseID)
 			deleted++
 		}

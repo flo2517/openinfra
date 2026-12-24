@@ -231,7 +231,7 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() {
 		for i := range objects {
-			objects[i].Key.Zero()
+			objects[i].Zero()
 		}
 	}()
 	if len(objects) != len(names) {
@@ -271,11 +271,16 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		if !ok {
 			return fmt.Errorf("the grant names object %q, which is not in --list", object.Name)
 		}
+		// The part has one blob and one key a layer, for every node it names.
+		blob, dataKey, ok := object.Shared()
+		if !ok {
+			return fmt.Errorf("object %q has a different ciphertext on each holder, which a layer part cannot carry", object.Name)
+		}
 		part.Layers = append(part.Layers, wireLayer{
 			Digest:   digest,
-			Blob:     hex.EncodeToString(object.BlobID[:]),
+			Blob:     hex.EncodeToString(blob[:]),
 			ObjectID: hex.EncodeToString(object.ObjectID[:]),
-			Key:      hex.EncodeToString(object.Key[:]),
+			Key:      hex.EncodeToString(dataKey[:]),
 			Size:     object.Size,
 		})
 	}

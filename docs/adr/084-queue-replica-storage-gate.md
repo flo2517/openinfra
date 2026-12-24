@@ -67,3 +67,39 @@ that Q2 needs and Q1 did not:
 ## Open for review
 
 - Whether a replica's segment directory needs its own quota, separate from ADR-068's. Proposed: no, reuse ADR-068.
+
+## Amendment 1: replica certificate and signed confirmation (technical)
+
+Status: Accepted 2026-12-23, decided by the coordinator under Florian's delegation. Technical: it adds no money, no change of who may use a queue, and no new trust in a machine Florian has not already trusted.
+
+A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's own key, so a producer needs to know that key belongs to a provider the chain knows. The provider's identity cannot sign every append, so it signs once, offline, a certificate for the node's key.
+
+**Certificate.** The provider's identity signs, offline (`agent-cli`, the provider key never leaves the Agent), with its present Ed25519 key (`Keys.CurrentKey[account]`, or the account's own key when there is none), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 7 days from `issued_at`, compared in whole seconds (QG24, QG28). A short default limits what a stolen node key can do before the provider rotates.
+
+**Node key.** The queue node holds its own Ed25519 key in a 0600 file it creates itself. Nothing else signs for the node. The file is `replica.ed25519` in the node's directory, holding the 32-byte seed in hex.
+
+**Rotated identity.** The certificate names the provider's account, not its key, so the account is the same before and after a rotation. After a rotation the certificate is issued again, signed by the new present key, and the producer verifies it under that key. A certificate signed by the old key is refused at once against the new key, so a rotation never leaves an old vote standing. The registry value read is `Keys.CurrentKey[account]` (or the account when there is none), read at the finalized head.
+
+**Confirmation.** A replica answers an append with its signed status, `replica_key` (the node key), `status` and a signature over `openinfra-queue-confirm-v1 || genesis || entry hash || sequence (u64 BE) || status (u8)`. Status `0x03` (durable and caught up) is the only one that votes. A reply that is unsigned, unsigned for this chain, or for another status does not vote.
+
+**Producer check.** The producer reads the provider's current key from the finalized registry for the provider account, verifies the certificate (genesis, provider, purpose, validity window, signature), caches it, and then verifies each reply with the node key. A rotated provider key invalidates the old certificate at once. An expired or missing certificate means no vote.
+
+**Shared vector.** `control-plane/internal/queuereplica/testdata/replica-cert-vectors.json` is the same file as `provider-agent/crates/agent-core/testdata/replica-cert-vectors.json`. The Go and Rust tests both check the message bytes and the signatures against it.
+
+**Built here.** The node's key file is created by `InitNodeKey`, the one-time init, which refuses a key that exists (a lost key needs a new certificate, QG31). It is 0600 and a link or a file open to others is refused (QG29). The node signs a confirmation only when the entry is durable and the store says the replica is caught up.
+
+The caught-up state is one rule (QG30 to QG36). A replica is caught up only if:
+
+1. the node key and the empty state were created by one init, `queuenode.InitReplica`, which refuses when a key exists or the state holds anything, and writes the empty tip file and the marker;
+2. the state directory (tips and key) is separate from the store directory, and the key is in the state directory;
+3. the tip file parses after cutting only a torn tail; damage before the tail is lost (the tail is cut at open, before anything is appended);
+4. every chain that holds entries has a tip record, and no record is ahead of its chain or names another entry at its sequence;
+5. the marker exists.
+
+Any other state removes the marker at open, and the node signs nothing until a repair (not built). A torn tip is cut and the replica stays caught up only when the store is ahead of exactly that one chain, by exactly one entry (the store is synced before the tip). A damaged length before good records is lost, never cut. Each tip record holds the chain's first retained sequence, written before a segment file is removed; a chain whose files start above it is lost. Each chain's first record (sequence 0) is durable before its first segment. At open, a tip that went back behind the store is raised to the store's tip. A rolled-back tip file is therefore safe at that moment, and a later loss of the store's tail is seen at the next open. A whole-node restore from an old backup (store, state and key together) cannot be detected locally. A new key is not a new member: a provider that lost or restored its disk and runs InitReplica gets a certificate and a caught-up marker for an empty state, and can then confirm a different entry at a sequence it had already confirmed (QG37). So a restore is not safe with a new key and a new certificate alone. Until a repair exists, the producer refuses a certificate older than the last one it saw for that provider, pins one node key per provider and queue version (another key of that provider does not vote), and sets aside a key that has gone back from what it had confirmed. The repair slice adds the start comparison: after every start and init, a replica votes only once three of the four other replicas have given their tips and none is ahead. A node starts by loading its key only; a missing key is an error, never a new one.
+
+The tip file is compacted to one record per chain at open (QG36). A size-triggered compaction is not built yet.
+
+`AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32).
+
+**Not yet built.** The `agent-cli` command that writes a certificate, the repair path that brings a replica that lost its state back to caught up, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).

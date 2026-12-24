@@ -203,16 +203,25 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	var reasons []string
 	historyReason := false
 	for i, entry := range entries {
-		p, err := DecodePayload(entry.Payload)
-		if err != nil {
-			return Result{}, fmt.Errorf("attestobserve: entry %d: %w", entry.Sequence, err)
-		}
-		if p.State != entry.EventType {
-			return Result{}, fmt.Errorf("attestobserve: entry %d: its state is %s but its event is %s", entry.Sequence, p.State, entry.EventType)
-		}
-		payloads[i] = p
-		if p.State == "NOTICE" {
-			result.Notices = append(result.Notices, newNotice(entry.Sequence, p))
+		// SN10: a provider SNAPSHOT is an entry the chain checks, not a state. It is
+		// verified against the entries it names below, and it stays out of the
+		// state and stop rules, so its payload is never read as a layout 2 state.
+		if entry.SubjectType == eventlog.SubjectProviderAttested && entry.EventType == snapshotEventType {
+			if _, err := eventlog.DecodeProviderSnapshotPayload(entry.Payload); err != nil {
+				return Result{}, fmt.Errorf("attestobserve: entry %d: %w", entry.Sequence, err)
+			}
+		} else {
+			p, err := DecodePayload(entry.Payload)
+			if err != nil {
+				return Result{}, fmt.Errorf("attestobserve: entry %d: %w", entry.Sequence, err)
+			}
+			if p.State != entry.EventType {
+				return Result{}, fmt.Errorf("attestobserve: entry %d: its state is %s but its event is %s", entry.Sequence, p.State, entry.EventType)
+			}
+			payloads[i] = p
+			if p.State == "NOTICE" {
+				result.Notices = append(result.Notices, newNotice(entry.Sequence, p))
+			}
 		}
 		check := "provider"
 		if export.ProviderKeyHistory {
@@ -233,15 +242,27 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		})
 	}
 
-	// The state is the last entry's. The stop shown is the first STOPPED after
-	// the last RUNNING: a late Stop RPC writes a second STOPPED.
-	// A NOTICE is a planned stop, not a lifecycle state: the state is the last
-	// lifecycle entry's.
+	if err := eventlog.VerifyProviderSnapshots(entries); err != nil {
+		return Result{}, fmt.Errorf("attestobserve: %w", err)
+	}
+	// The state is the last lifecycle entry's. A NOTICE is a planned stop, not a state,
+	// and a provider snapshot (SN10) is not a state either.
+	// The stop shown is the first STOPPED after the last RUNNING: a late Stop RPC writes a second STOPPED.
+	stateAt := -1
 	for i := len(payloads) - 1; i >= 0; i-- {
+		if payloads[i].State == "" {
+			continue
+		}
+		if stateAt < 0 {
+			stateAt = i
+		}
 		if payloads[i].State != "NOTICE" {
 			result.State = payloads[i].State
 			break
 		}
+	}
+	if stateAt < 0 {
+		return Result{}, errors.New("attestobserve: the log has no state entry")
 	}
 	lastRunning := -1
 	for i, p := range payloads {
@@ -300,7 +321,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	result.WhoAsked = whoAsked(export)
 	if stop < 0 {
 		// Without a stop, the export is for the log's last entry.
-		lastAnchor := "0x" + hex.EncodeToString(last.ChainAnchor.BlockHash[:])
+		lastAnchor := "0x" + hex.EncodeToString(entries[stateAt].ChainAnchor.BlockHash[:])
 		if lastAnchor != export.Anchor {
 			return Result{}, errors.New("attestobserve: the export is for another anchor than the log's last entry")
 		}
@@ -349,6 +370,9 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 
 // completedAtAnchor: K9 passes LEASE_COMPLETED when the lease is Completed at
 // the anchor and its terminal block is at or before the anchor's number.
+// snapshotEventType is the event type of a provider SNAPSHOT (ADR-039 Amendment 2).
+const snapshotEventType = "SNAPSHOT"
+
 func completedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
 	if export.State != "completed" || export.TerminalBlock == "none" {
 		return false, nil

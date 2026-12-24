@@ -12,6 +12,7 @@ import (
 	"github.com/openinfra/network/internal/compositesig"
 	"math/bits"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -518,8 +519,10 @@ const (
 	// gateway's update (ADR-069 Amendment 4). The bridge signs neither.
 	// 39 -> 40: the signed bytes of a metering statement (ADR-029 Amendment 3), which the bridge never signs.
 	// 40 -> 41: storage for ended governance proposals (ADR-049 Amendment 7). No call changes.
-	supportedSpecVersion        = 41
-	supportedTransactionVersion = 26
+	// spec_version 41 -> 42, transaction_version 26 -> 27: submit_proof is removed (ADR-047 Amendment 6).
+	// The bridge never signed it.
+	supportedSpecVersion        = 42
+	supportedTransactionVersion = 27
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -560,35 +563,6 @@ const (
 	// or surface a stale number in the error message; the runtime's
 	// own gate remains authoritative.
 	minProviderStake = uint64(1_000)
-
-	// lockPollInterval bounds how often the context-aware registrar
-	// lock re-checks r.mu while another registration holds it. The
-	// lock is held for seconds at a time (submission + finality
-	// polling), so a 25ms poll is negligible overhead; it exists only
-	// so a cancelled request can stop waiting instead of parking on
-	// sync.Mutex.Lock() forever.
-	lockPollInterval = 25 * time.Millisecond
-
-	// maxTipBumpAttempts and maxTip bound ADR-032 Sec4's tip-bump retry
-	// policy inside submitSigned: on a confirmed 1014 ("Priority is too
-	// low") rejection, retry the same logical call with a strictly
-	// increasing tip -- 1, 2, 4, doubling each attempt, matching this
-	// codebase's existing exponential-backoff style
-	// (providerjoin.Reconciler, orchestrator.Worker) -- for up to
-	// maxTipBumpAttempts resubmissions before giving up and returning the
-	// error to the caller. Since ADR-046/#230 the tip is no longer free:
-	// ChargeTransactionPayment charges AND burns it with the fee (the
-	// runtime's duty refunds give successful duty calls theirs back), so
-	// maxTip is now a real -- if small -- exposure bound on a stuck-entry
-	// retry: 100 units ~ 10% of MinProviderStake, kept at ADR-032's value.
-	// Exhausting maxTipBumpAttempts without success is not
-	// a replacement for #157's MaxBackoff safety net: submitSigned simply
-	// returns the last error, letting the caller's own bounded-retry loop
-	// (providerjoin.Reconciler's backoff, orchestrator.Worker's
-	// RetryPolicy, resourcemarket's MaxWithdrawAttempts) take over exactly
-	// as it does today, including its own unchanged 1012 -> MaxBackoff jump.
-	maxTipBumpAttempts = 3
-	maxTip             = uint64(100)
 )
 
 // ErrActivationBondRequired reports that a provider cannot complete the
@@ -642,7 +616,10 @@ type Registrar struct {
 	// ResolveIdentity (keyrotation.go).
 	actsFor      *[ed25519.PublicKeySize]byte
 	pollInterval time.Duration
-	mu           sync.Mutex
+	mu           fairLock
+	// inflight holds, per call key, the transaction this Registrar submitted that is not final yet
+	// (CP-21, NL3). Guarded by mu.
+	inflight map[string]inflightSubmission
 	// replicaGroupsEnabled gates NEW replica-group submissions (ADR-038
 	// Amendment 1/2). Off by default: the zero value refuses, and an existing
 	// group is still returned on replay.
@@ -652,29 +629,10 @@ type Registrar struct {
 	composite *compositesig.PrivateKey
 }
 
-// lock acquires r.mu, giving up with ctx.Err() if ctx is done first.
-//
-// A plain r.mu.Lock() has no context-aware form, and that turned out to be
-// load-bearing for a real failure mode: one registration stuck waiting on
-// chain finality (a dead client's request context cancels, but the holder
-// keeps the mutex until its own wait ends) made every LATER registration
-// block on the mutex with no cancellation point at all -- an Agent retry
-// loop whose requests each died on their client-side deadline while their
-// server-side handlers parked forever on Lock(), leaving no log line and no
-// state change to explain why (the "subsequent attempts leave no trace"
-// bug). TryLock + a short poll keeps sync.Mutex's semantics (and the
-// zero-value Registrar working) while letting a cancelled caller leave.
+// lock takes the account's FIFO lock, giving up with ctx.Err() if ctx ends
+// first (see fairLock). It returns ErrRegistrarBusy when the line is full.
 func (r *Registrar) lock(ctx context.Context) error {
-	for {
-		if r.mu.TryLock() {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(lockPollInterval):
-		}
-	}
+	return r.mu.acquire(ctx)
 }
 
 type FinalizedLease struct {
@@ -694,7 +652,9 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	if err := r.lock(ctx); err != nil {
 		return FinalizedLease{}, err
 	}
-	defer r.mu.Unlock()
+	// The lock covers the submission only: the finality wait below runs without it (CP-21).
+	unlock := sync.OnceFunc(r.mu.Unlock)
+	defer unlock()
 
 	version, err := r.rpc.RuntimeVersion(ctx)
 	if err != nil {
@@ -718,6 +678,11 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 		return lease, nil
 	}
 	// A consumer also ends a lease it disputes (ADR-029 Amendment 2).
+	if lease.State == leaseStateCreated {
+		// Never activated, so the chain cannot complete it yet. A stop treats this as
+		// deferred closing work instead of a failed stop.
+		return FinalizedLease{}, fmt.Errorf("%w: lease %d cannot transition from state %d to Completed", ErrLeaseNotActivated, leaseID, lease.State)
+	}
 	if lease.State != leaseStateActive && lease.State != leaseStateDisputed {
 		return FinalizedLease{}, fmt.Errorf("lease %d cannot transition from state %d to Completed", leaseID, lease.State)
 	}
@@ -731,18 +696,15 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	if err != nil {
 		return FinalizedLease{}, err
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
-	if err != nil {
-		return FinalizedLease{}, err
-	}
 	// ADR-045 Amendment 2: the bridge account IS the consumer of a custodial
 	// lease, so it completes the lease with the consumer-signed
 	// request_completion -- no Sudo wrapper on the lease path.
 	call := []byte{leasePalletIndex, requestCompletionCallIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
-	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
+	if _, err := r.submitOnce(ctx, "complete:"+strconv.FormatUint(leaseID, 10), call, version, genesis); err != nil {
 		return FinalizedLease{}, err
 	}
+	unlock()
 
 	for {
 		lease, found, err = r.finalizedLease(ctx, leaseID)
@@ -794,7 +756,8 @@ func (r *Registrar) EnsureLeaseCreated(ctx context.Context, leaseID uint64, prov
 	if err := r.lock(ctx); err != nil {
 		return FinalizedLease{}, err
 	}
-	defer r.mu.Unlock()
+	unlock := sync.OnceFunc(r.mu.Unlock)
+	defer unlock()
 	version, err := r.rpc.RuntimeVersion(ctx)
 	if err != nil {
 		return FinalizedLease{}, err
@@ -823,18 +786,15 @@ func (r *Registrar) EnsureLeaseCreated(ctx context.Context, leaseID uint64, prov
 		}
 		return FinalizedLease{}, fmt.Errorf("%w: lease %d is in state %d", ErrLeaseTerminalState, leaseID, lease.State)
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
-	if err != nil {
-		return FinalizedLease{}, err
-	}
 	call := []byte{leasePalletIndex, createLeaseCallIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
 	call = append(call, provider[:]...)
 	call = append(call, resourceHash[:]...)
 	call = binary.LittleEndian.AppendUint32(call, duration)
-	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
+	if _, err := r.submitOnce(ctx, "create:"+strconv.FormatUint(leaseID, 10), call, version, genesis); err != nil {
 		return FinalizedLease{}, err
 	}
+	unlock()
 	for {
 		lease, found, err = r.finalizedLease(ctx, leaseID)
 		if err != nil {
@@ -942,14 +902,10 @@ func (r *Registrar) finalizedLeaseAt(ctx context.Context, head string, leaseID u
 	return lease, true, err
 }
 
-// submitSigned signs call for nonce and submits it, applying ADR-032 Sec4's
-// bounded tip-bump policy: a confirmed 1014 ("Priority is too low", not
-// 1012's "Temporarily banned" -- see IsPriorityTooLow's doc comment for why
-// these two pool rejections need genuinely different responses) retries
-// the exact same logical call with a strictly increasing tip, up to
-// maxTipBumpAttempts times, capped at maxTip. Every top-level call
-// starts this local tip state fresh at 0/no-tip; nothing here is shared
-// across calls beyond the mutex every caller already takes. Any other
+// submitSigned signs call and submits it. A confirmed 1014 ("Priority is too
+// low", not 1012's "Temporarily banned") means another transaction took the
+// slot: the pending nonce is read again and the call is signed at tip 0, up
+// to maxNonceRetries times (CP-21, NL1). Any other
 // error -- including 1012 -- returns immediately on the first attempt, so
 // the caller's own bounded-retry loop (and #157's existing
 // IsTemporarilyBanned -> MaxBackoff jump) is reached unchanged.
@@ -967,11 +923,79 @@ func (r *Registrar) submitSigned(ctx context.Context, call []byte, nonce uint64,
 	if err != nil {
 		return [32]byte{}, err
 	}
-	tip := uint64(0)
+	return r.submitSignedAt(ctx, call, nonce, version, genesis, anchor, nil)
+}
+
+// inflightSubmission is a transaction this Registrar submitted and that is not final yet (CP-21, NL3).
+// deadline is the block number from which the transaction's era has ended: it can no longer be
+// included after that, so a call may be submitted again.
+type inflightSubmission struct {
+	hash     [32]byte
+	nonce    uint64
+	deadline uint64
+}
+
+// submitOnce submits call under key unless an earlier submission under key can still be included.
+// A call whose key is in flight is joined: nothing is signed, and the caller waits for the first
+// transaction's finality. An entry is dropped when its era has ended, when the account's finalized
+// nonce has passed it (the transaction was included, or another took its nonce), or when the node
+// refused it outright (NL5: a refused transaction does not exist, so nothing is joined). The caller
+// holds r.mu, so two callers cannot both sign for one key. joined reports that an earlier transaction
+// was joined.
+func (r *Registrar) submitOnce(ctx context.Context, key string, call []byte, version RuntimeVersion, genesis [32]byte) (bool, error) {
+	anchor, err := r.finalizedEraAnchor(ctx)
+	if err != nil {
+		return false, err
+	}
+	finalized, err := r.finalizedAccountNonce(ctx)
+	if err != nil {
+		return false, err
+	}
+	// Finished entries are removed here, so the map holds only what can still be included (NL6).
+	for k, e := range r.inflight {
+		if anchor.Number >= e.deadline || finalized > e.nonce {
+			delete(r.inflight, k)
+		}
+	}
+	if _, ok := r.inflight[key]; ok {
+		return true, nil
+	}
+	if r.inflight == nil {
+		r.inflight = make(map[string]inflightSubmission)
+	}
+	nonce, err := r.pendingAccountNonce(ctx)
+	if err != nil {
+		return false, err
+	}
+	deadline := anchor.Number + mortalEraPeriod
+	// Recorded as soon as a transaction is signed, before it is sent: a send that is cut short may
+	// still have reached the pool, and the next caller must then join it rather than sign another.
+	record := func(hash [32]byte, sent uint64) {
+		r.inflight[key] = inflightSubmission{hash: hash, nonce: sent, deadline: deadline}
+	}
+	if _, err := r.submitSignedAt(ctx, call, nonce, version, genesis, anchor, record); err != nil {
+		// NL5: the node refused the transaction, so it is not in the pool and must not be joined.
+		// A timeout or a lost connection keeps the record: the transaction may still be there.
+		if isSubmitRejection(err) {
+			delete(r.inflight, key)
+		}
+		return false, err
+	}
+	return false, nil
+}
+
+// submitSignedAt signs call for nonce against anchor and submits it. A confirmed 1014 ("Priority is
+// too low", not 1012's "Temporarily banned") means another transaction took the slot: the pending
+// nonce is read again and the call signed at tip 0, up to maxNonceRetries times (CP-21, NL1). record,
+// when set, is told each signed transaction's hash before it is sent.
+func (r *Registrar) submitSignedAt(ctx context.Context, call []byte, nonce uint64, version RuntimeVersion, genesis [32]byte, anchor EraAnchor, record func([32]byte, uint64)) ([32]byte, error) {
 	for attempt := 0; ; attempt++ {
-		extrinsic, hash, err := r.signCall(call, nonce, tip, version, genesis, anchor)
+		extrinsic, hash, err := r.signCall(call, nonce, 0, version, genesis, anchor)
 		if err != nil {
 			return [32]byte{}, err
+		}
+		if record != nil {
+			record(hash, nonce)
 		}
 		submitted, err := r.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
 		if err == nil {
@@ -980,28 +1004,19 @@ func (r *Registrar) submitSigned(ctx context.Context, call []byte, nonce uint64,
 			}
 			return hash, nil
 		}
-		if !IsPriorityTooLow(err) || attempt >= maxTipBumpAttempts {
+		if !IsPriorityTooLow(err) || attempt >= maxNonceRetries {
 			return [32]byte{}, err
 		}
-		tip = nextTip(tip)
+		select {
+		case <-ctx.Done():
+			return [32]byte{}, ctx.Err()
+		case <-time.After(r.pollInterval):
+		}
+		nonce, err = r.pendingAccountNonce(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
 	}
-}
-
-// nextTip doubles tip (starting at 1 for a zero tip), capped at maxTip. A
-// step of 1 is already sufficient to win the pool's strict-greater-than
-// priority comparison against a same-value stuck entry (ChargeTip's
-// priority = tip + 1, ADR-032 Sec2); doubling matches this codebase's
-// existing exponential-backoff style, not a requirement the priority
-// formula imposes. Bounded via early-return, not a saturating multiply, so
-// this never depends on wraparound behavior even if maxTip is ever raised.
-func nextTip(tip uint64) uint64 {
-	if tip == 0 {
-		return 1
-	}
-	if tip > maxTip/2 {
-		return maxTip
-	}
-	return tip * 2
 }
 
 func NewRegistrarFromPKCS8File(rpc *RPCClient, path string) (*Registrar, error) {
@@ -1391,4 +1406,17 @@ func equal32(left, right []byte) bool {
 		different |= left[index] ^ right[index]
 	}
 	return different == 0
+}
+
+// ErrLeaseNotActivated: the lease exists on chain but was never activated (state
+// Created), so it cannot be completed.
+var ErrLeaseNotActivated = errors.New("lease was never activated on chain")
+
+// LeaseIsActive reports whether the lease is Active in finalized storage.
+func (r *Registrar) LeaseIsActive(ctx context.Context, leaseID uint64) (bool, error) {
+	lease, found, err := r.finalizedLease(ctx, leaseID)
+	if err != nil {
+		return false, err
+	}
+	return found && lease.State == leaseStateActive, nil
 }

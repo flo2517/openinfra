@@ -187,7 +187,8 @@ type objectStoreAdapter struct {
 	store *tenantobjects.Store
 }
 
-// Put stores one object. Node failures that the store did not turn into an
+// Put stores one object, with one ciphertext on every holder: the layer part
+// has one blob and one key a layer (ADR-080 Amendment 1). Node failures that the store did not turn into an
 // error are not reported here; `tenantctl object audit` shows them.
 func (a objectStoreAdapter) Put(ctx context.Context, name string, source io.Reader, nodes []string, replace bool) error {
 	addresses := make([]tenantobjects.NodeAddress, 0, len(nodes))
@@ -198,7 +199,7 @@ func (a objectStoreAdapter) Put(ctx context.Context, name string, source io.Read
 		}
 		addresses = append(addresses, address)
 	}
-	_, err := a.store.Put(ctx, name, source, addresses, replace)
+	_, err := a.store.PutShared(ctx, name, source, addresses, replace)
 	return err
 }
 

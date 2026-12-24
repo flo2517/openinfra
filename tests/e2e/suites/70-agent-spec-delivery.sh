@@ -79,49 +79,15 @@
 #   3. The full stack (make dev-up) -- require_stack_up fails fast like
 #      every suite here.
 #
-# CHAIN-STATE REQUIREMENT (issue #320, filed from #314's review of #281's
-# fresh-stack runs): THIS SUITE REQUIRES A FRESH CHAIN -- or at least a
-# chain no previous suite-70 run has left an on-chain offer on. It is stated
-# here as a requirement on the operator, NOT gated in the script: no tool in
-# the repo enumerates pallet-resource-market's Offers (chainverify reads one
-# named account's offer; nothing lists them all), so a tainted chain is not
-# detectable from inside the suite. On a reused chain the result is a coin
-# toss on account ordering: row 1 can burn its whole budget on a previous
-# run's dead Agent (the submission scheduled there, the envelope never
-# opened), or pass anyway when the tie-break happens to favor the live one.
-# A fresh chain (make dev-clean + make dev-up) is the only reliable starting
-# point -- which is why issue #320 records that the evidence run requires
-# one today.
-#
-# Why the requirement exists -- the disposable Agent's on-chain offer
-# outlives the suite. Since ADR-049 §2 (issue #337) the Agent publishes its
-# own offer (announce_offer, signed with its key, in verify/pull mode) and
-# nothing else ever withdraws it: the Control Plane's root-gated
-# remove_offer_for is retired, and withdrawing (remove_offer) is an operator
-# decision outside the Agent's write set. The dead Agent never runs again, so
-# its offer stays. The pallet has no offer expiry. So every
-# run leaves its dead Agent's account behind as a fully eligible v2 scheduling
-# candidate (the offer is the candidate fact; the published encryption key is
-# inert without it), and the NEXT run's submission can be scheduled to THAT
-# dead Agent instead of the current run's -- seen live through the
-# lexicographic tie-break (#281's runs). Confirmed on the dev chain
-# 2026-12-10: the previous run's Agent -- long dead, its Postgres row gone --
-# still read OFFER_PRESENT via `chainverify offer`.
-#
-# The rejected alternative (named, issue #320's first option): withdraw the
-# offer at exit, from this suite's teardown (the register_cleanup stack it
-# already uses for the Agent, the mailbox and the Control Plane). The pallet
-# call exists and IS self-service -- `remove_offer`, provider-signed
-# (blockchain/pallets/resource-market/src/lib.rs) -- but nothing reachable
-# from this suite can submit it: agent-cli has no such command (its on-chain
-# write set is bounded by ADR-044 §2 to confirm_deployed_by_provider and a
-# failure report on leases naming the provider; any other Agent chain write
-# needs a further ADR), controlplane-admin has no offer command (its
-# revoke-provider is a direct Postgres write, never a chain write), and
-# chainverify is read-only. A one-shot offer-withdrawal command
-# for the Agent's own key (plus the ADR amendment covering it) is the real
-# follow-up; until it lands, a teardown step here would be a withdrawal that
-# silently cannot run -- this documented requirement is the honest fix.
+# CHAIN STATE (issue #320): the disposable Agent's offer must not outlive the
+# suite. The pallet has no offer expiry, so a dead Agent's offer would stay a
+# fully eligible candidate, and a later run's submission could be scheduled to
+# it (seen live, #281's runs). start_chain_mode_agent registers the withdrawal
+# (`agent-cli pause`, ADR-044 Amendment 7) for every suite that uses it. A run
+# killed before its cleanup, or one from before that command existed, still
+# leaves its offer: start again from a fresh chain then (make dev-clean +
+# make dev-up). The per-run zone below also keeps this suite's own submission
+# away from such an offer.
 #
 # KEY ROTATION RUN (E2E_SUITE70_ROTATE_KEY=1, run by suite 71): the Agent
 # never joins the Control Plane, changes its signing key with `agent-cli
@@ -129,7 +95,10 @@
 # payment rows: a partial statement and the closing statement, both signed by
 # the new key and sent by the Agent itself, accepted on chain. Its encryption
 # key changes too (ADR-045 test 9): a spec sealed before the rotation and one
-# sealed after it both open (rows E1 and E2). Rows 2 and 3 do not run.
+# sealed after it both open (rows E1 and E2). Then the replaced seed is erased
+# (the operator's step: stop, delete <encryption.key>.previous, start): a spec
+# sealed to the replaced key is refused, and one sealed to the new key still
+# opens (rows E3 and E4). Rows 2 and 3 do not run.
 #
 # Infra gating: this suite needs the FULL stack; CI's e2e-migrations job
 # runs only suite 30 -- the full matrix, suite 70 included, runs locally
@@ -297,7 +266,7 @@ log "the Agent's encryption key is published (set_encryption_key, ADR-045 §3)"
 agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
   || fail "could not derive the pull agent's chain account (agent-cli account in $agent_dir)"
 [[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "the pull agent's chain account is not 64-hex: '$agent_chain_account'"
-wait_until_reporting 180 5 "the pull agent's on-chain resource offer (the Control Plane's resourcemarket reconciler announces it on its 30s tick -- without it the agent is not a scheduling candidate and row 1 reverts NoEligibleProvider)" --fatal 3 -- \
+wait_until 180 5 "the pull agent's on-chain resource offer (the Control Plane's resourcemarket reconciler announces it on its 30s tick -- without it the agent is not a scheduling candidate and row 1 reverts NoEligibleProvider)" \
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
   || fail "the pull agent's on-chain resource offer never landed within 180s (account $agent_chain_account) -- check the Control Plane's resourcemarket reconciler (docker compose logs control-plane); row 1's submission would revert NoEligibleProvider without it"
 log "the pull agent's on-chain resource offer is present (the candidate fact row 1's submission needs)"
@@ -392,10 +361,104 @@ PY
   log "rotation: the Agent runs with its new key"
   wait_until 180 3 "the Agent to deploy the lease from before the rotation" deployed_from_spec "$before_workload" \
     || { grep -E "$before_lease|refused" "$agent_dir/start.log" | tail -20 >&2 || true
+         echo "rotation: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
          fail "rotation: the Agent did not open the spec of lease $before_lease, sealed to its replaced key (see $agent_dir/start.log)"; }
   before_container() { [[ "$(docker ps --filter "name=openinfra-${before_workload}" --format '{{.ID}}' | wc -l)" == "1" ]]; }
   before_container || fail "rotation: no running container for lease $before_lease"
   echo "row E1  spec sealed to the replaced encryption key: PASS (lease $before_lease, opened after the rotation, container running)"
+
+  # Row E3 uses the alpine image too, so its digest is taken before the row.
+  docker pull -q docker.io/library/alpine:3.20 >/dev/null
+  alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
+
+  # Row E3 (ADR-045 test 9, erasure): once the replaced seed is erased, a spec
+  # sealed to it is refused, and a spec sealed to the new key still opens. The
+  # steps are the operator's procedure: stop the Agent, erase the previous-keys
+  # file, start the Agent again. The lease for the old-key spec is scheduled
+  # before the erasure, and its envelope is put only after it, so the Agent
+  # cannot open it with the seed it still holds.
+  erased_lease_output="$test_dir/tenant-erased.out"
+  erased_workload="$(uuidgen)"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$erased_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 --no-deliver >"$erased_lease_output" 2>&1 \
+    || { cat "$erased_lease_output" >&2; fail "row E3: could not schedule the lease for the erased key's spec"; }
+  erased_lease="$(sed -n 's/^lease: *//p' "$erased_lease_output" | head -1)"
+  [[ "$erased_lease" =~ ^[0-9]+$ ]] || fail "row E3: no lease id for the erased key's spec (see $erased_lease_output)"
+
+  erase_agent_seeds() {
+    local old_pid
+    old_pid="$(cat "$agent_dir/agent.pid")"
+    kill "$old_pid" || fail "row E3: could not stop the Agent"
+    wait_until 60 1 "the Agent to exit (row E3)" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status" \
+      || fail "row E3: the Agent did not exit"
+    [[ -f "$agent_dir/encryption.key.previous" ]] || fail "row E3: there is no previous-keys file to erase"
+    rm -f "$agent_dir/encryption.key.previous"
+    [[ ! -e "$agent_dir/encryption.key.previous" ]] || fail "row E3: the previous-keys file is still there"
+    launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "row E3: the Agent did not start after the erasure"
+    wait_until 120 2 "the restarted Agent to be ready (row E3)" \
+      grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+      || fail "row E3: the restarted Agent never reached its ready state (see $agent_dir/start.log)"
+  }
+  erase_agent_seeds
+  [[ ! -e "$agent_dir/encryption.key.previous" ]] || fail "row E3: the old seed survived the erasure"
+
+  # The spec for the erased lease, sealed to the replaced key (the key that was
+  # on chain before the rotation).
+  erased_salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  erased_envelope="$test_dir/row-e3-envelope.bin"
+  "$E2E_BIN_DIR/specseal" seal \
+    --chain "$chain_rpc" \
+    --provider "$agent_chain_account" \
+    --encryption-key-hex "$old_encryption_key" \
+    --lease-id "$erased_lease" \
+    --workload-id "$erased_workload" \
+    --image "$alpine_ref" \
+    --salt-hex "$erased_salt" \
+    --out "$erased_envelope" >/dev/null \
+    || fail "row E3: specseal could not seal to the replaced key"
+  put_out="$("$E2E_BIN_DIR/tenantctl" put-envelope --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$erased_lease" --envelope "$erased_envelope" 2>&1)" \
+    || fail "row E3: the mailbox refused the consumer-signed envelope ($put_out)"
+  wait_until 180 3 "the Agent to refuse the spec sealed to the erased key" \
+    grep -qE "spec envelope failed to open.*lease_id=$erased_lease|lease_id=$erased_lease.*spec envelope failed to open" "$agent_dir/start.log" \
+    || { echo "row E3: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
+         fail "row E3: the Agent did not refuse the spec sealed to the erased key (see $agent_dir/start.log)"; }
+  if docker ps --filter "name=openinfra-${erased_workload}" --format '{{.ID}}' | grep -q .; then
+    fail "row E3: a container started from the spec sealed to the erased key"
+  fi
+  echo "row E3  spec sealed to the erased key: REFUSED (lease $erased_lease, no container)"
+
+  # A spec sealed to the new key still opens after the erasure.
+  new_workload="$(uuidgen)"
+  new_out="$test_dir/tenant-new.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$new_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$new_out" 2>&1 \
+    || { cat "$new_out" >&2; fail "row E3: the submission sealed to the new key failed"; }
+  new_lease="$(sed -n 's/^lease: *//p' "$new_out" | head -1)"
+  [[ "$new_lease" =~ ^[0-9]+$ ]] && grep -q "delivery:.*HTTP 200" "$new_out" \
+    || { cat "$new_out" >&2; fail "row E3: the new-key lease was not delivered (see $new_out)"; }
+  # The Agent asks for payment terms before it takes a lease, so the new-key lease is funded as
+  # row 1 funds its own: the same prices, a charge limit of 200, and the same wallet as the submit.
+  new_provider="$(sed -n 's/^provider: *//p' "$new_out" | head -1)"
+  [[ -n "$new_provider" ]] || fail "row E3: no provider for the new-key lease (see $new_out)"
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$before_seed" --chain "$chain_rpc" \
+    --lease "$new_lease" --provider "$new_provider" --max-charge 200 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
+    --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$new_out.escrow" 2>&1 \
+    || { cat "$new_out.escrow" >&2; fail "row E3: tenantctl escrow fund failed for the new-key lease"; }
+  echo "row E3  the new-key lease's escrow is funded (lease $new_lease)"
+  wait_until 180 3 "the Agent to deploy the spec sealed to the new key" deployed_from_spec "$new_workload" \
+    || { grep -E "$new_lease" "$agent_dir/start.log" | tail -20 >&2 || true
+         echo "row E3: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
+         fail "row E3: the Agent did not open the spec sealed to the new key after the erasure (see $agent_dir/start.log)"; }
+  echo "row E3  spec sealed to the new key after the erasure: PASS (lease $new_lease, container deployed)"
 fi
 
 # --- THE AC: stop the Control Plane ------------------------------------------
@@ -455,8 +518,6 @@ row1_workload="$(uuidgen)"
 # passed by the digest Docker resolved for them, not by tag.
 docker pull -q docker.io/library/busybox:1.36 >/dev/null
 busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
-docker pull -q docker.io/library/alpine:3.20 >/dev/null
-alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
 
 # On a row 1 deploy failure, keep what decides it: the container's inspect
 # state (status, exit code, error, OOM flag), its last log lines, and the

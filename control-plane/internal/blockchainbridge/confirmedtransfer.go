@@ -65,7 +65,7 @@ func (r *Registrar) signTransfer(ctx context.Context, dest [32]byte, amount uint
 	if err != nil {
 		return nil, none, EraAnchor{}, err
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
+	nonce, err := r.pendingAccountNonce(ctx)
 	if err != nil {
 		return nil, none, EraAnchor{}, err
 	}

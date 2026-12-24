@@ -347,6 +347,8 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	if err != nil {
 		return 1, err
 	}
+	// A test tool on the dev stack: the Agent endpoint is a loopback or Docker address there.
+	client.SetAllowInternal(true)
 	// The chain account is the provider's Ed25519 public key; the provider id
 	// is hex(sha256(public key)), the Agent's own node id (join sets it). The
 	// Agent's identity check compares both with the registration, so both come

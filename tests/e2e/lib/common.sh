@@ -542,6 +542,21 @@ register_and_verify_agent_provider() {
   verify_provider_by_governance "$agent_account"
 }
 
+# withdraw_agent_offer <work_dir> -- a cleanup step: `agent-cli pause` takes a
+# suite Agent's offer off the chain. The pallet has no offer expiry, so an offer
+# left behind would keep drawing the next suites' leases to a dead Agent.
+# Registered before the Agent is launched, so it runs once the Agent is stopped.
+# A failure is said, and never fails the suite.
+withdraw_agent_offer() {
+  local work_dir="$1" output
+  [[ -f "$work_dir/config.yaml" ]] || return 0
+  if output="$(cd "$work_dir" && timeout 180 "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
+    log "the offer of the agent in $work_dir is off the chain"
+  else
+    log "WARNING: the agent in $work_dir may still have an offer on chain; a later suite's lease can go to it: $(tail -n 3 <<<"$output")"
+  fi
+}
+
 # prepare_agent_for_bonded_join <work_dir> <label> -- points an `agent-cli
 # init`'d work dir's chain source at the dev node (operator_node, loopback) and
 # funds the Agent's account via the explicit dev script, so the join flow can
@@ -579,6 +594,7 @@ prepare_agent_for_bonded_join() {
     return 1
   }
   log "$label agent funded ($agent_account) for a bonded join"
+  register_cleanup "withdraw_agent_offer \"$work_dir\""
   # ADR-049 Amendment 3: the Control Plane no longer verifies (or activates) a
   # provider -- register with the Agent's own key, then have the validators
   # verify it through a governance proposal, before the join.
@@ -598,6 +614,8 @@ functions:
   reserved: []
   max_delivered: 4
   max_delivered_memory_mb: 512
+tenant_callers:
+  enabled: true
 tenant_listener:
   enabled: true
   address: 127.0.0.1:${port}
@@ -742,6 +760,9 @@ start_extra_controlplane_worker() {
     export AGENT_CLIENT_TLS_CERT_FILE="$repo_root/deployments/local/certs/client.crt"
     export AGENT_CLIENT_TLS_KEY_FILE="$repo_root/deployments/local/certs/client.key"
     export AGENT_CLIENT_TLS_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
+    # Same dev setting as the Compose control-plane service (deployments/docker-compose.yml): the
+    # dev Agents may announce a private Docker address, so an extra worker must accept it too.
+    export OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS=true
     exec "$E2E_BIN_DIR/controlplane" >"$work_dir/controlplane.log" 2>&1
   ) &
   local worker_pid=$!
@@ -1060,6 +1081,16 @@ start_chain_mode_agent() {
   if [[ -n "$extra_section" ]]; then
     append_section "$work_dir/config.yaml" "$extra_section"
   fi
+  # Dev opt-in for suites whose mailbox is loopback (suite 98): on-chain locators on loopback are
+  # refused by the address policy (#300) unless chain.allow_non_public_locators_dev is set. Set
+  # before the join, so the pull watcher reads it at start. Off unless the suite asks for it.
+  if [[ "${E2E_AGENT_ALLOW_LOOPBACK_LOCATORS:-}" == "1" ]]; then
+    sed -i '/^  allow_non_public_locators_dev:/d' "$work_dir/config.yaml"
+    sed -i '/^chain:/a\  allow_non_public_locators_dev: true' "$work_dir/config.yaml"
+    grep -q "^  allow_non_public_locators_dev: true$" "$work_dir/config.yaml" \
+      || { log "config.yaml: the loopback locator opt-in was not written"; return 1; }
+  fi
+
 
   # ADR-046 §2 operational float, BEFORE the join (owner decision
   # 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: "No Control
@@ -1095,6 +1126,7 @@ start_chain_mode_agent() {
     return 1
   }
   log "${mode} agent funded ($agent_account) via fund-dev-providers.sh"
+  register_cleanup "withdraw_agent_offer \"$work_dir\""
   # ADR-049 Amendment 3: own registration, then the validators' governance
   # verification, before the join (the Control Plane verifies nothing).
   register_and_verify_agent_provider "$work_dir" "$agent_account" || return 1

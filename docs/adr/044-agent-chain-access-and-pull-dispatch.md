@@ -24,6 +24,9 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
+**Amendment 7 (Accepted, 2026-12-24)** adds `remove_offer` to the Agent's write set, signed only while the operator
+has paused the Agent (see "Amendment 7" below).
+
 **Amendment 6 (Accepted, 2026-12-22)** reads the "stopped" and "failed" acknowledgement criterion as what exists
 and names the failure-after-confirmation gap as open (see "Amendment 6" below).
 
@@ -399,6 +402,10 @@ the Agent back to `off`, which suite 90 did not check. Suite 90 now reads the mo
 Agent's log and fails when it is not the one asked for. The criterion for suite 90 stays open until a
 run with that check passes; that run is to be named here.
 
+Proof (2026-12-24): run 51469323352, on `main` at 208e2065, replaces it. Its log says that the running
+Compose Agent is in `pull` and that on-chain scheduling is on, and suite 90 passed with K1 to K9 all
+`pass`. The criterion for suite 90 is met.
+
 ### Not decided here
 
 Pull dispatch on a public network also depends on the multi-operator testnet (#340) and its boot-node
@@ -597,7 +604,18 @@ been read as a promise of two new calls. This amendment says what it requires.
 3. **Stopped** has no provider-signed call. An `Active` lease ends by the tenant's
    `request_completion`, by `expire_lease` (anyone, after the term) or by `dispute_lease`. The Agent
    reads the finalized lease and stops the container when it is terminal or disputed (the pull
-   watcher's sweep, #438). A signed "stopped" would decide nothing the lease state does not already
+   watcher's sweep, #438). A terminal lease also takes the container and its volumes away. A dispute
+   does not: the container is stopped for good, and its volumes stay until the tenant's stop, the
+   ruling or the lease's end, because a dispute is what a tenant opens when a workload went wrong.
+   What a failed or lost workload left goes in the same sweep only when the lease is `Completed` and
+   its consumer is the tenant whose signed spec was deployed. For a lease held by another account, such
+   as a Control Plane's, the Agent cannot tell why it ended: it keeps the data until a `Stop` or the
+   recorded term.
+   This is accepted by the coordinator under the owner's delegation, 2026-12-24. The provider is not
+   paid for the disk it holds in that time: storage is not measured today, for any workload.
+   **The tenant cannot read that data.** The container never starts again, and a snapshot needs an
+   `Active` lease. A tenant that needs its data copies it before it disputes. Every client that offers
+   `dispute_lease` says so before the tenant signs; none offers it today. A signed "stopped" would decide nothing the lease state does not already
    say.
 4. **No new extrinsic, no new storage read.** The Agent's write set stays that of §2 and
    Amendment 1.
@@ -625,3 +643,38 @@ are met.
 
 None new. The rows already cover the three cases: suite 60 (confirm, restart), suite 70 (K5, the
 Agent removes the container of a lease the tenant completed) and the `abandon` tests in `pull.rs`.
+
+## Amendment 7 — the operator can pause the provider (Accepted, 2026-12-24)
+
+Accepted by the coordinator under the repository owner's delegation for technical decisions.
+
+The Agent publishes its own offer (ADR-049 §2), and an offer has no expiry. No shipped tool could take it back, so a
+provider that wanted to leave, or to stop for maintenance, kept receiving leases it would not serve.
+
+### The rule
+
+1. **One more call.** The Agent may sign `pallet-resource-market::remove_offer`, with the provider key. It is the
+   opposite of `announce_offer`, which it signs already, and touches only the signer's own offer.
+2. **Only on the operator's word.** `agent-cli pause` saves the pause next to the Agent's state, then withdraws the
+   offer. A running Agent in `verify` or `pull` reads the pause and withdraws the offer too, so the pause holds even if
+   the command could not reach the chain. The Agent never decides a pause by itself.
+3. **A pause lasts.** It outlives a restart and a new join. Only `agent-cli resume` ends it. When the Agent
+   cannot tell whether it is paused, it signs nothing: it neither offers nor withdraws.
+4. **Nothing else stops.** A lease placed before the withdrawal is deployed, confirmed, metered and ended as usual,
+   and the pallet keeps its committed capacity. The Agent does not refuse a lease because it is paused.
+5. **The Control Plane's scheduler too.** While paused, the heartbeat reports no free CPU, memory or storage, and
+   unchanged totals, so a workload placed off chain does not go to this provider either.
+6. **Resuming** publishes the offer as at the first start: capacity, then zone and VM capability, then GPUs. The
+   Agent's own checks apply (not `Active`, or a change of chain to confirm: no offer).
+
+### What this does not solve
+
+A provider that dies without warning withdraws nothing. Its offer stays, and the chain can still choose it
+(a placement change in the runtime is proposed separately).
+
+### Tests required (additions)
+
+- A withdrawal submits `remove_offer` and nothing else, and submits nothing when there is no offer.
+- An Agent that starts paused withdraws its offer once, never announces it, and offers again once resumed.
+- A paused Agent reports nothing free and unchanged totals.
+- The call index matches the pallet source.

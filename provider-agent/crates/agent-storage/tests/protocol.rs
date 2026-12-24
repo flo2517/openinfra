@@ -1190,8 +1190,8 @@ fn write_grant(
     }
 }
 
-/// The disk a write of up to 4 KiB takes: its bytes and its leaf cache.
-const C: u64 = 8192;
+/// The disk a write of up to 4 KiB takes: its bytes and its two leaf caches.
+const C: u64 = 12288;
 
 fn batch(sequence: u64) -> String {
     format!(

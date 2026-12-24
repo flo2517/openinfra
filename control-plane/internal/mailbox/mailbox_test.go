@@ -98,6 +98,7 @@ func sr25519ConsumerSignature(secret *schnorrkel.SecretKey, genesis [32]byte, le
 type fakeValidator struct {
 	mu         sync.Mutex
 	states     map[uint64]byte
+	ends       map[uint64]uint32
 	consumers  map[uint64][32]byte
 	exists     map[uint64]bool
 	confirmed  map[uint64]bool
@@ -126,6 +127,7 @@ func (v *fakeValidator) setHead(h uint64) {
 func newFakeValidator() *fakeValidator {
 	return &fakeValidator{
 		states:    map[uint64]byte{},
+		ends:      map[uint64]uint32{},
 		consumers: map[uint64][32]byte{},
 		exists:    map[uint64]bool{},
 		confirmed: map[uint64]bool{},
@@ -134,6 +136,13 @@ func newFakeValidator() *fakeValidator {
 }
 
 // withLease scripts a lease whose consumer is the default test consumer.
+// setEnd scripts a lease's end block (bytes 100..104 of its record on chain).
+func (v *fakeValidator) setEnd(leaseID uint64, end uint32) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.ends[leaseID] = end
+}
+
 func (v *fakeValidator) withLease(leaseID uint64, state byte, confirmed bool) {
 	v.withLeaseAndConsumer(leaseID, state, confirmed, testConsumerAccount())
 }
@@ -147,6 +156,14 @@ func (v *fakeValidator) withLeaseAndConsumer(leaseID uint64, state byte, confirm
 	v.states[leaseID] = state
 	v.consumers[leaseID] = consumer
 	v.confirmed[leaseID] = confirmed
+	v.ends[leaseID] = ^uint32(0)
+}
+
+// withEnd scripts the lease's end block (the lease is past it from that block on).
+func (v *fakeValidator) withEnd(leaseID uint64, end uint32) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.ends[leaseID] = end
 }
 
 func (v *fakeValidator) Lease(_ context.Context, leaseID uint64) (LeaseFacts, bool, error) {
@@ -157,7 +174,7 @@ func (v *fakeValidator) Lease(_ context.Context, leaseID uint64) (LeaseFacts, bo
 		return LeaseFacts{}, false, ErrChainUnavailable
 	}
 	state, ok := v.states[leaseID]
-	return LeaseFacts{State: state, Consumer: v.consumers[leaseID]}, v.exists[leaseID] && ok, nil
+	return LeaseFacts{State: state, Consumer: v.consumers[leaseID], End: v.ends[leaseID]}, v.exists[leaseID] && ok, nil
 }
 
 func (v *fakeValidator) Confirmed(_ context.Context, leaseID uint64) (bool, error) {

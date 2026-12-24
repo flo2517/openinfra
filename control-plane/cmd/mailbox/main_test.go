@@ -58,3 +58,16 @@ func TestTheMailboxServesOnlyAnEd25519Certificate(t *testing.T) {
 		t.Fatal("an RSA certificate must be refused: every client would refuse it")
 	}
 }
+
+// LH42: the declaration route needs the background sweep, so the pair is refused at start.
+func TestTheDeclarationRouteRefusesNoSweep(t *testing.T) {
+	if err := checkIngressSweep(true, 0); err == nil {
+		t.Error("--ingress-declarations with --sweep-secs 0 was accepted")
+	}
+	if err := checkIngressSweep(true, 30); err != nil {
+		t.Errorf("--ingress-declarations with a sweep was refused: %v", err)
+	}
+	if err := checkIngressSweep(false, 0); err != nil {
+		t.Errorf("no declaration route, no sweep: refused: %v", err)
+	}
+}
