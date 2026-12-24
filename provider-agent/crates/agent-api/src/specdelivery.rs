@@ -257,6 +257,20 @@ pub trait ImageLayersPrepare: Send + Sync {
     );
     /// The lease is abandoned or ended with nothing deployed: its layers are given back (IL7, IL7b).
     async fn abandoned(&self, lease_id: u64);
+    /// The leases this prepare holds layers for (IL7b). The default holds none.
+    async fn kept_leases(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// IL14: binds the lease's layers to the chain and its commitment; layers stored for another
+    /// binding are given back. The default holds none.
+    async fn bind(
+        &self,
+        _tenant: agent_core::TenantAccount,
+        _lease_id: u64,
+        _genesis: [u8; 32],
+        _commitment: [u8; 32],
+    ) {
+    }
 }
 
 /// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
@@ -839,6 +853,24 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     .image_layers
                     .as_ref()
                     .ok_or_else(|| "this Agent's image layers source is off".to_string())?;
+                // IL14: a stored layer is tied to the chain and the commitment it was fetched for. A
+                // workload record of the number keeps its layers: another chain's workloads are never
+                // stopped or deleted without the operator, so the layers follow the same rule.
+                let held = self
+                    .local_state
+                    .workloads_for_lease(&lease_id.to_string())
+                    .map(|records| !records.is_empty())
+                    .unwrap_or(true);
+                if !held {
+                    let genesis = self
+                        .verifier
+                        .signing_genesis_hash()
+                        .await
+                        .map_err(|error| format!("the chain genesis is not read: {error}"))?;
+                    prepare
+                        .bind(tenant, lease_id, genesis, lease.resource_hash)
+                        .await;
+                }
                 request.image = prepare
                     .prepare(tenant, lease_id, &block.manifest_digest)
                     .await?;
@@ -989,6 +1021,13 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // network, and a value set after the first start would move the workload
         // on the next restart. It is set by the tenant-aware deploy, before a start.
         Ok(())
+    }
+
+    async fn kept_leases(&self) -> Vec<u64> {
+        match self.image_layers.as_ref() {
+            Some(prepare) => prepare.kept_leases().await,
+            None => Vec::new(),
+        }
     }
 
     async fn on_abandoned(&self, lease_id: u64) {
@@ -1229,7 +1268,7 @@ mod tests {
         async fn signing_genesis_hash(
             &self,
         ) -> Result<[u8; 32], agent_chain::verifier::ChainError> {
-            unimplemented!()
+            Ok([0x42; 32])
         }
         async fn account_nonce(
             &self,
