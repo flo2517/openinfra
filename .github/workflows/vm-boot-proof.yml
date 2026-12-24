@@ -198,8 +198,10 @@ jobs:
         run: |
           cd provider-agent
           cargo build -q -p agent-cli
-          sudo ./target/debug/agent-cli network-policy apply
-          sudo nft list table inet openinfra_isolation | head -5
+          # The Agent refuses to start without the VMMs' uid rule for its own id range (VH23), so the
+          # table is loaded with the same range the Agent path uses, and the rule is checked.
+          sudo env OPENINFRA_AGENT_VM_ID_RANGE=1500000000-1500000063 ./target/debug/agent-cli network-policy apply
+          sudo nft list table inet openinfra_isolation | grep "meta skuid 1500000000-1500000063"
       - name: Deploy, serve, stop, restart and check isolation on the Agent path
         run: |
           cd provider-agent
