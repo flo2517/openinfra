@@ -526,7 +526,8 @@ func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, con
 	return tx.Commit(ctx)
 }
 
-const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+// The worker has just seen the lease end, so the janitor has nothing left to do.
+const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),lease_released_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, leaseID uint64) error {
 	return r.markStopped(ctx, item, &leaseID)
@@ -869,33 +870,32 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 // hard-codes the same number.
 const OnChainLeaseFirstID uint64 = 1 << 32
 
-// FailedLease is a FAILED workload whose on-chain scheduling reservation has
-// not yet been released.
-type FailedLease struct {
+// OpenLease is the lease of a workload that no longer runs, not known to have
+// ended on chain.
+type OpenLease struct {
 	WorkloadID string
 	LeaseID    uint64
 }
 
-// ListFailedOnChainLeases returns up to limit FAILED workloads holding a
-// chain-allocated lease whose capacity reservation the janitor has not
-// finished with (lease_released_at IS NULL), oldest failure first.
-func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit int) ([]FailedLease, error) {
+// ListOpenLeases returns up to limit STOPPED or FAILED workloads holding a lease
+// the janitor has not finished with (lease_released_at IS NULL), oldest first.
+func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]OpenLease, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
 		SELECT workload_id, lease_id
 		FROM workloads
-		WHERE state = 'FAILED' AND lease_id >= $1 AND lease_released_at IS NULL
+		WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NOT NULL AND lease_released_at IS NULL
 		ORDER BY updated_at
-		LIMIT $2`, int64(OnChainLeaseFirstID), limit)
+		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var leases []FailedLease
+	var leases []OpenLease
 	for rows.Next() {
-		var lease FailedLease
+		var lease OpenLease
 		var leaseID int64
 		if err := rows.Scan(&lease.WorkloadID, &leaseID); err != nil {
 			return nil, err
@@ -907,11 +907,11 @@ func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit 
 }
 
 // MarkLeaseReleased records that the janitor is finished with the workload's
-// on-chain lease. Idempotent; only a FAILED workload is ever marked.
+// on-chain lease. Idempotent; only a STOPPED or FAILED workload is ever marked.
 func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_released_at = now()
-		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
 	return err
 }
 

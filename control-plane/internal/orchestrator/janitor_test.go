@@ -9,18 +9,18 @@ import (
 	"github.com/openinfra/network/internal/workloadapi"
 )
 
-type fakeFailedLeases struct {
-	leases   []workloadapi.FailedLease
+type fakeOpenLeases struct {
+	leases   []workloadapi.OpenLease
 	released []string
 	listErr  error
 	markErr  error
 }
 
-func (f *fakeFailedLeases) ListFailedOnChainLeases(context.Context, int) ([]workloadapi.FailedLease, error) {
+func (f *fakeOpenLeases) ListOpenLeases(context.Context, int) ([]workloadapi.OpenLease, error) {
 	return f.leases, f.listErr
 }
 
-func (f *fakeFailedLeases) MarkLeaseReleased(_ context.Context, workloadID string) error {
+func (f *fakeOpenLeases) MarkLeaseReleased(_ context.Context, workloadID string) error {
 	f.released = append(f.released, workloadID)
 	return f.markErr
 }
@@ -29,6 +29,13 @@ type scriptedReleaser struct {
 	results map[uint64]blockchainbridge.ReleaseResult
 	errs    map[uint64]error
 	called  []uint64
+	endErr  error
+	ended   []uint64
+}
+
+func (s *scriptedReleaser) EndStoppedLease(_ context.Context, leaseID uint64) (blockchainbridge.LeaseEnd, error) {
+	s.ended = append(s.ended, leaseID)
+	return blockchainbridge.LeaseEnded, s.endErr
 }
 
 func (s *scriptedReleaser) ReleaseUnstartedLease(_ context.Context, leaseID uint64) (blockchainbridge.ReleaseResult, error) {
@@ -36,8 +43,8 @@ func (s *scriptedReleaser) ReleaseUnstartedLease(_ context.Context, leaseID uint
 	return s.results[leaseID], s.errs[leaseID]
 }
 
-func twoLeases() []workloadapi.FailedLease {
-	return []workloadapi.FailedLease{{WorkloadID: "a", LeaseID: 1<<32 + 1}, {WorkloadID: "b", LeaseID: 1<<32 + 2}}
+func twoLeases() []workloadapi.OpenLease {
+	return []workloadapi.OpenLease{{WorkloadID: "a", LeaseID: 1<<32 + 1}, {WorkloadID: "b", LeaseID: 1<<32 + 2}}
 }
 
 // Every finished outcome marks the workload done; a lease that is not yet due
@@ -46,20 +53,24 @@ func TestJanitorMarksFinishedOutcomesAndLeavesNotYetDueAlone(t *testing.T) {
 	for name, tc := range map[string]struct {
 		outcome blockchainbridge.ReleaseOutcome
 		marked  bool
+		ended   int
 	}{
-		"released":     {blockchainbridge.ReleaseReleased, true},
-		"already-gone": {blockchainbridge.ReleaseAlreadyGone, true},
-		"confirmed":    {blockchainbridge.ReleaseDeploymentConfirmed, true},
-		"not-yet-due":  {blockchainbridge.ReleaseNotYetDue, false},
+		"released":     {blockchainbridge.ReleaseReleased, true, 0},
+		"already-gone": {blockchainbridge.ReleaseAlreadyGone, true, 1},
+		"confirmed":    {blockchainbridge.ReleaseDeploymentConfirmed, true, 1},
+		"not-yet-due":  {blockchainbridge.ReleaseNotYetDue, false, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := &fakeFailedLeases{leases: twoLeases()[:1]}
+			store := &fakeOpenLeases{leases: twoLeases()[:1]}
 			releaser := &scriptedReleaser{results: map[uint64]blockchainbridge.ReleaseResult{1<<32 + 1: {Outcome: tc.outcome, BlocksRemaining: 10}}}
 			if err := NewLeaseJanitor(store, releaser, 0).Sweep(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if got := len(store.released) == 1; got != tc.marked {
 				t.Fatalf("marked = %t, want %t", got, tc.marked)
+			}
+			if len(releaser.ended) != tc.ended {
+				t.Fatalf("ended %v, want %d", releaser.ended, tc.ended)
 			}
 		})
 	}
@@ -68,7 +79,7 @@ func TestJanitorMarksFinishedOutcomesAndLeavesNotYetDueAlone(t *testing.T) {
 // One lease's failure must not block the rest of the batch, and the failed one
 // is not marked (it is retried on a later sweep).
 func TestJanitorContinuesPastAFailingRelease(t *testing.T) {
-	store := &fakeFailedLeases{leases: twoLeases()}
+	store := &fakeOpenLeases{leases: twoLeases()}
 	releaser := &scriptedReleaser{
 		errs:    map[uint64]error{1<<32 + 1: blockchainbridge.ErrReleaseNotFinalized},
 		results: map[uint64]blockchainbridge.ReleaseResult{1<<32 + 2: {Outcome: blockchainbridge.ReleaseReleased}},
@@ -87,7 +98,7 @@ func TestJanitorContinuesPastAFailingRelease(t *testing.T) {
 // A store failure while recording is logged and the lease is simply
 // re-checked next sweep -- the chain side is idempotent.
 func TestJanitorSurvivesAFailedMark(t *testing.T) {
-	store := &fakeFailedLeases{leases: twoLeases(), markErr: errors.New("db down")}
+	store := &fakeOpenLeases{leases: twoLeases(), markErr: errors.New("db down")}
 	releaser := &scriptedReleaser{results: map[uint64]blockchainbridge.ReleaseResult{
 		1<<32 + 1: {Outcome: blockchainbridge.ReleaseReleased}, 1<<32 + 2: {Outcome: blockchainbridge.ReleaseReleased},
 	}}
@@ -100,14 +111,14 @@ func TestJanitorSurvivesAFailedMark(t *testing.T) {
 }
 
 func TestJanitorSurfacesAListFailure(t *testing.T) {
-	store := &fakeFailedLeases{listErr: errors.New("db down")}
+	store := &fakeOpenLeases{listErr: errors.New("db down")}
 	if err := NewLeaseJanitor(store, &scriptedReleaser{}, 0).Sweep(context.Background()); err == nil {
 		t.Fatal("a list failure must surface")
 	}
 }
 
 func TestJanitorStopsWhenTheContextIsCancelled(t *testing.T) {
-	store := &fakeFailedLeases{leases: twoLeases()}
+	store := &fakeOpenLeases{leases: twoLeases()}
 	releaser := &scriptedReleaser{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -116,5 +127,23 @@ func TestJanitorStopsWhenTheContextIsCancelled(t *testing.T) {
 	}
 	if len(releaser.called) != 0 {
 		t.Fatal("nothing may be released after cancellation")
+	}
+}
+
+// A lease the Control Plane numbered has no reservation to release: only its
+// end is asked for, again on the next sweep if that failed.
+func TestJanitorEndsAnOffChainLease(t *testing.T) {
+	for _, endErr := range []error{nil, errors.New("node down")} {
+		store := &fakeOpenLeases{leases: []workloadapi.OpenLease{{WorkloadID: "a", LeaseID: 7}}}
+		releaser := &scriptedReleaser{endErr: endErr}
+		if err := NewLeaseJanitor(store, releaser, 0).Sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(releaser.called) != 0 || len(releaser.ended) != 1 {
+			t.Fatalf("released %v, ended %v", releaser.called, releaser.ended)
+		}
+		if marked := len(store.released) == 1; marked != (endErr == nil) {
+			t.Fatalf("marked = %t with error %v", marked, endErr)
+		}
 	}
 }

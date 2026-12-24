@@ -228,6 +228,9 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
+      # Development only: this Redis has no password. Anywhere else REDIS_URL
+      # must carry one, or the Control Plane refuses to start.
+      OPENINFRA_DEV_REDIS_INSECURE: "true"
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       SUBSTRATE_SIGNER_KEY_FILE: /run/openinfra-tls/bridge-key.pem
       OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED: "${OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED:-false}"
