@@ -193,10 +193,13 @@ if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
   # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
   workload_id="$(uuidgen)"
   # tenantctl takes an image pinned by digest only (suite 70 does the same)
-  docker pull -q docker.io/library/busybox:1.36 >/dev/null
-  busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
+  # registry.k8s.io/pause, not busybox: the submit gives the workload no command, so busybox's
+  # default `sh` reads EOF and exits at once, and the Agent then refuses the deploy with "did not
+  # reach the required state" (suite 70 has the same note). pause sits idle.
+  docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+  pause_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
   "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
-    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "$busybox_ref" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "$pause_ref" \
     --workload-id "$workload_id" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
     --duration-blocks 20000 --wait-secs 120 >"$work/submit.out" 2>&1 \
     || fail "tenantctl submit failed: $(cat "$work/submit.out")"
