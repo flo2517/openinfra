@@ -229,7 +229,7 @@ func readCompact(b []byte) (uint64, []byte, error) {
 // EnableReplicaGroups turns NEW replica-group submissions on or off. Off by
 // default; nothing in this package turns it on.
 func (r *Registrar) EnableReplicaGroups(enabled bool) {
-	r.mu.Lock()
+	r.mu.acquireBlocking()
 	defer r.mu.Unlock()
 	r.replicaGroupsEnabled = enabled
 }
@@ -319,7 +319,7 @@ func (r *Registrar) ScheduleReplicaGroup(ctx context.Context, req ReplicaGroupRe
 	if err != nil {
 		return ReplicaGroupDecision{}, fmt.Errorf("decode genesis hash: %w", err)
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
+	nonce, err := r.pendingAccountNonce(ctx)
 	if err != nil {
 		return ReplicaGroupDecision{}, err
 	}

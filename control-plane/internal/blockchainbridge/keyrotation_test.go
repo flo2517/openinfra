@@ -64,6 +64,8 @@ func storageNode(t *testing.T, storage map[string][]byte) *RPCClient {
 		switch c.Method {
 		case "chain_getFinalizedHead":
 			result = "0xhead"
+		case "system_accountNextIndex":
+			result = uint64(0)
 		case "state_getStorage":
 			key, _ := c.Params[0].(string)
 			if value, ok := storage[key]; ok {

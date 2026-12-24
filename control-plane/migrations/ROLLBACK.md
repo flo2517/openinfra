@@ -100,6 +100,11 @@ DROP INDEX IF EXISTS workloads_failed_onchain_lease_idx;
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_released_at;
 ```
 
+## 000037_busy_wait.sql
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS busy_since;
+```
+
 ## 000035_lease_release_checked.sql
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_checked_at;

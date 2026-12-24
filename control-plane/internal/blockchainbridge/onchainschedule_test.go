@@ -144,6 +144,8 @@ type fakeScheduleChain struct {
 	onSubmit  func(*fakeScheduleChain)
 	// head is the finalized block number the fake reports (0 = 100).
 	head uint64
+	// refuse is how many of the next submissions the node refuses outright (1010, invalid).
+	refuse int
 }
 
 const fakeScheduleHead = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -186,6 +188,8 @@ func (f *fakeScheduleChain) handler(t *testing.T) http.HandlerFunc {
 			reply(fmt.Sprintf("%q", fakeScheduleHead))
 		case "state_getRuntimeVersion":
 			reply(fmt.Sprintf(`{"specVersion":%d,"transactionVersion":%d}`, supportedSpecVersion, supportedTransactionVersion))
+		case "system_accountNextIndex":
+			reply("0")
 		case "state_getStorage":
 			var key string
 			_ = json.Unmarshal(req.Params[0], &key)
@@ -207,8 +211,17 @@ func (f *fakeScheduleChain) handler(t *testing.T) http.HandlerFunc {
 			}
 			f.mu.Lock()
 			f.submitted = append(f.submitted, raw)
+			refused := f.refuse > 0
+			if refused {
+				f.refuse--
+			}
 			hook := f.onSubmit
 			f.mu.Unlock()
+			if refused {
+				// A refused transaction is not in the pool (NL5).
+				writeRPC(t, w, req.ID, nil, &RPCError{Code: 1010, Message: "Invalid Transaction"})
+				return
+			}
 			if hook != nil {
 				hook(f)
 			}

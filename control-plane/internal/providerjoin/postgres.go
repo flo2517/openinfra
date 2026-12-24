@@ -421,6 +421,23 @@ func (r *PostgresRepository) RecordChainRegistrationFailure(ctx context.Context,
 	return nil
 }
 
+// RecordChainRegistrationBusy implements ChainRegistrationStore. It schedules the
+// next attempt and leaves attempt_count alone: a busy refusal sent nothing (NL7).
+func (r *PostgresRepository) RecordChainRegistrationBusy(ctx context.Context, providerID string, attemptErr error, nextAttemptAt time.Time) error {
+	command, err := r.pool.Exec(ctx, `
+		UPDATE provider_chain_registrations
+		SET state = 'RETRY', next_attempt_at = $2, last_error = $3, updated_at = now()
+		WHERE provider_id = $1 AND state IN ('READY', 'RETRY')`,
+		providerID, nextAttemptAt, attemptErr.Error())
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrProviderNotFound
+	}
+	return nil
+}
+
 func (r *PostgresRepository) challengeByBeginRequestID(ctx context.Context, requestID string) (Challenge, error) {
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,

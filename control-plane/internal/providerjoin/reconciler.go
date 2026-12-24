@@ -31,6 +31,10 @@ type ChainRegistrationStore interface {
 	// terminal is true, marks the registration FAILED so it stops being
 	// picked up -- an explicit terminal state rather than a silent hang.
 	RecordChainRegistrationFailure(ctx context.Context, providerID string, attemptErr error, nextAttemptAt time.Time, terminal bool) error
+	// RecordChainRegistrationBusy schedules another attempt after the registrar
+	// refused it as busy (blockchainbridge.ErrRegistrarBusy). Nothing was sent, so
+	// the attempt counter does not move and the registration is never terminal (NL7).
+	RecordChainRegistrationBusy(ctx context.Context, providerID string, attemptErr error, nextAttemptAt time.Time) error
 }
 
 // Activator is the subset of Repository the Reconciler needs to finalize a
@@ -184,6 +188,10 @@ func (r *Reconciler) reconcileOne(ctx context.Context, registration PendingChain
 	}
 	extrinsicHash, blockHash, blockNumber, err := r.registrar.EnsureActive(attemptCtx, publicKey)
 	if err != nil {
+		if errors.Is(err, blockchainbridge.ErrRegistrarBusy) {
+			r.busy(ctx, registration.ProviderID, err)
+			return
+		}
 		nextAttemptNumber := registration.AttemptCount + 1
 		r.fail(ctx, registration.ProviderID, err, nextAttemptNumber, nextAttemptNumber >= r.cfg.MaxAttempts)
 		return
@@ -220,6 +228,17 @@ func (r *Reconciler) fail(ctx context.Context, providerID string, attemptErr err
 	nextAttemptAt := r.now().UTC().Add(backoff)
 	if recErr := r.store.RecordChainRegistrationFailure(ctx, providerID, attemptErr, nextAttemptAt, terminal); recErr != nil {
 		slog.Error("reconciler: failed to record chain registration attempt", "provider_id", providerID, "error", recErr)
+	}
+}
+
+// busy reschedules a registration the registrar refused as busy. The attempt was
+// never sent, so it is not counted and cannot end the registration (NL7); the retry
+// comes after one base backoff.
+func (r *Reconciler) busy(ctx context.Context, providerID string, attemptErr error) {
+	slog.Warn("reconciler: registrar busy, retrying without counting an attempt", "provider_id", providerID, "error", attemptErr)
+	nextAttemptAt := r.now().UTC().Add(r.cfg.BaseBackoff)
+	if recErr := r.store.RecordChainRegistrationBusy(ctx, providerID, attemptErr, nextAttemptAt); recErr != nil {
+		slog.Error("reconciler: failed to record busy retry", "provider_id", providerID, "error", recErr)
 	}
 }
 
