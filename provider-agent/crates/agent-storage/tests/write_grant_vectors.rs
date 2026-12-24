@@ -102,3 +102,65 @@ fn the_node_agrees_with_the_shared_vectors() {
         );
     }
 }
+
+/// The Agent's decoder and the node's check read the same bytes: a case whose body is malformed is
+/// refused by both, every other body decodes to the vector's terms, and a changed body fails only
+/// the signature (SG-decoder: one reading of the signed bytes).
+#[test]
+fn the_decoder_reads_the_shared_bodies_the_same_way_as_the_node() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../sdk/vectors/storage-write-grant.json"
+    ))
+    .unwrap();
+    let key =
+        CompositeKeyPair::from_seed(ParamSet::Composite65, &bytes(&vectors, "composite_seed"))
+            .unwrap();
+    let terms = &vectors["terms"];
+    let mut ok_cases = 0;
+    for case in vectors["cases"].as_array().unwrap() {
+        let name = text(case, "name");
+        let grant = WriteGrant {
+            body: bytes(case, "body"),
+            public_key: key.public_key(),
+            signature: bytes(case, "signature"),
+        };
+        match text(case, "expect") {
+            "malformed" => {
+                assert!(
+                    write::decode_body(&grant.body).is_err(),
+                    "{name}: a malformed body decodes"
+                );
+            }
+            "bad_signature" => {
+                // The body was changed after signing: it still decodes, and only the signature fails.
+                write::decode_body(&grant.body).unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(
+                    write::verify_grant(&grant).unwrap_err(),
+                    WriteError::BadSignature,
+                    "{name}"
+                );
+            }
+            _ => {
+                let verified =
+                    write::verify_grant(&grant).unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(verified.tenant, key.public_key()[..32]);
+                assert_eq!(verified.body.genesis, hash(terms, "genesis"));
+                assert_eq!(verified.body.lease, number(terms, "lease"));
+                assert_eq!(verified.body.agent, hash(terms, "agent"));
+                assert_eq!(verified.body.streams, number(terms, "streams") as u8);
+                assert_eq!(verified.body.max_day_bytes, number(terms, "max_day_bytes"));
+                assert_eq!(
+                    verified.body.max_total_bytes,
+                    number(terms, "max_total_bytes")
+                );
+                assert_eq!(verified.body.expiry_height, number(terms, "expiry_height"));
+                assert_eq!(
+                    verified.body.nodes.len(),
+                    terms["nodes"].as_array().unwrap().len()
+                );
+                ok_cases += 1;
+            }
+        }
+    }
+    assert!(ok_cases >= 1, "the decoder checked no body that verifies");
+}

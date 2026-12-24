@@ -135,7 +135,7 @@ impl PartialSettler {
         }
         self.verifier.readiness().await?;
         let genesis = self.verifier.signing_genesis_hash().await?;
-        for record in self.local_state.workloads()? {
+        for record in self.local_state.chain_workloads()? {
             if record.phase != WorkloadPhase::Running {
                 continue;
             }
@@ -221,7 +221,9 @@ impl PartialSettler {
             return Ok(PartialOutcome::BelowMinimum { charge });
         }
 
+        let genesis = verifier.signing_genesis_hash().await?;
         let statement = Statement {
+            genesis_hash: &genesis,
             workload_id,
             lease_id: &lease,
             sequence: sample.sequence,
@@ -329,6 +331,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,
@@ -386,6 +389,7 @@ mod tests {
         let extrinsic = setup.chain.submitted_extrinsics().remove(0);
         let signature: [u8; 64] = extrinsic[extrinsic.len() - 64..].try_into().unwrap();
         let statement = Statement {
+            genesis_hash: &[0xaa; 32],
             workload_id: "workload-7",
             lease_id: "7",
             sequence: 4,

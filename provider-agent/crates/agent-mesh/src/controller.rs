@@ -16,6 +16,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -36,6 +37,10 @@ pub const MAX_FINALITY_LAG: u64 = 20;
 /// the runtime's source.
 pub const BLOCK_TIME: Duration = Duration::from_secs(3);
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(UNREACHABLE_AFTER_SECS);
+/// What a pass waits for the chain. It is under the 10 s between passes, so
+/// that a slow source does not stretch them past the 15 s the address bounds of
+/// ADR-065 Amendment 1 need.
+pub const READ_LIMIT: Duration = Duration::from_secs(8);
 /// Blocks before a key that has not shown up on-chain is submitted again.
 const REPUBLISH_AFTER: u64 = 20;
 const STATE_FILE: &str = "state.json";
@@ -246,6 +251,71 @@ pub struct Controller<C, R, H> {
 /// 24 hours.
 const OLD_ADDRESS_BLOCKS: u64 = 24 * 3_600 / BLOCK_TIME.as_secs();
 
+/// What a lease's pass read: the head, and, when the lease is in a network,
+/// its membership, whether it is over, and the network's members.
+type Seen = (Head, Option<(Membership, bool, Vec<Member>)>);
+
+/// `read`, unless the pass's time for the chain is over.
+async fn within<T>(
+    deadline: tokio::time::Instant,
+    read: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| Err("the chain source is too slow".into()))
+}
+
+/// Reads what a lease's pass needs. Each read is at the source's head of the
+/// moment: that is looked at again, so that a source that went back gives no
+/// view.
+async fn view<C: MeshChain>(chain: &C, head: Head, lease_id: u64) -> Result<Seen, String> {
+    let read = network(chain, head, lease_id).await?;
+    chain.head().await?;
+    Ok(read)
+}
+
+/// The members are read side by side: a full network takes no more round trips
+/// than a small one.
+async fn network<C: MeshChain>(chain: &C, head: Head, lease_id: u64) -> Result<Seen, String> {
+    let at = head.hash;
+    let Some(own) = chain.membership(at, lease_id).await? else {
+        return Ok((head, None));
+    };
+    let (state, slots) = tokio::join!(
+        chain.lease(at, lease_id),
+        chain.slots(at, own.consumer, own.network_tag)
+    );
+    let ended = !state?.is_some_and(|l| l.open);
+    let listed = slots?.into_iter().enumerate();
+    let listed = listed.filter_map(|(slot, occupant)| Some((slot, occupant?)));
+    let own_network = &own;
+    let members = join_all(listed.map(|(slot, occupant)| async move {
+        let (membership, state) =
+            tokio::join!(chain.membership(at, occupant), chain.lease(at, occupant));
+        let (Some(membership), Some(state)) = (membership?, state?) else {
+            return Ok(None);
+        };
+        // Only what the membership itself confirms.
+        let consistent = membership.consumer == own_network.consumer
+            && membership.network_tag == own_network.network_tag
+            && usize::from(membership.slot) == slot;
+        Ok::<_, String>(consistent.then(|| Member {
+            lease_id: occupant,
+            slot: membership.slot,
+            wg_public_key: membership.wg_public_key,
+            open: state.open,
+            end_block: state.end_block,
+            signer: state.signer,
+        }))
+    }))
+    .await;
+    let members = members
+        .into_iter()
+        .filter_map(Result::transpose)
+        .collect::<Result<_, _>>()?;
+    Ok((head, Some((own, ended, members))))
+}
+
 /// What to say of one peer, keeping `since` at its last handshake.
 fn link(handshake: Option<&Handshake>, since: &mut Instant, now: Now) -> Link {
     if let Some(at) = handshake.and_then(|h| h.at) {
@@ -385,12 +455,29 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             }
         }
         self.dialer.prune(now.monotonic);
-        let head = self.chain.head().await;
+        let deadline = tokio::time::Instant::now() + READ_LIMIT;
+        let head = within(deadline, self.chain.head()).await;
         if let Ok(head) = &head {
             self.on_chain_of(head.genesis);
         }
-        for lease in leases {
-            let report = match self.one(lease, &head, now).await {
+        // Every lease is read at once, so that a slow source delays the pass
+        // once and not once for each lease. A lease with no tenant is not read.
+        let chain = &self.chain;
+        let views = join_all(leases.iter().map(|lease| {
+            let head = &head;
+            async move {
+                match (lease.tenant, head) {
+                    (None, _) => None,
+                    (Some(_), Ok(head)) => {
+                        Some(within(deadline, view(chain, *head, lease.lease_id)).await)
+                    }
+                    (Some(_), Err(error)) => Some(Err(error.clone())),
+                }
+            }
+        }))
+        .await;
+        for (lease, view) in leases.iter().zip(views) {
+            let report = match self.one(lease, view, now).await {
                 Ok(report) => report,
                 Err(error) => Report::Failed(error),
             };
@@ -414,27 +501,19 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         self.genesis = genesis;
     }
 
+    /// `view` is what was read for the lease, or `None` when it has no tenant.
     async fn one(
         &mut self,
         lease: &LocalLease,
-        head: &Result<Head, String>,
+        view: Option<Result<Seen, String>>,
         now: Now,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
-        if lease.tenant.is_none() {
+        let Some(view) = view else {
             self.leave(lease_id, false).await?;
             return Ok(Report::Refused);
-        }
-        let read = match head {
-            Ok(head) => match self.read(*head, lease_id).await {
-                // Each read is at the source's head of the moment: looked at
-                // again, so that a source that went back gives no view.
-                Ok(read) => self.chain.head().await.map(|_| read),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error.clone()),
         };
-        let (head, found) = match read {
+        let (head, found) = match view {
             Ok(read) => read,
             Err(error) => {
                 // A short outage keeps the tunnels; a longer one, or none
@@ -718,48 +797,6 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
     /// The lease's membership and its network's members, all at `head`. The
     /// flag says that the lease itself is over, not merely out of a network.
     #[allow(clippy::type_complexity)]
-    async fn read(
-        &self,
-        head: Head,
-        lease_id: u64,
-    ) -> Result<(Head, Option<(Membership, bool, Vec<Member>)>), String> {
-        let at = head.hash;
-        let Some(own) = self.chain.membership(at, lease_id).await? else {
-            return Ok((head, None));
-        };
-        let ended = !self
-            .chain
-            .lease(at, lease_id)
-            .await?
-            .is_some_and(|l| l.open);
-        let slots = self.chain.slots(at, own.consumer, own.network_tag).await?;
-        let mut members = Vec::new();
-        for (slot, occupant) in slots.into_iter().enumerate() {
-            let Some(occupant) = occupant else { continue };
-            let Some(membership) = self.chain.membership(at, occupant).await? else {
-                continue;
-            };
-            let Some(state) = self.chain.lease(at, occupant).await? else {
-                continue;
-            };
-            // Only what the membership itself confirms.
-            let consistent = membership.consumer == own.consumer
-                && membership.network_tag == own.network_tag
-                && usize::from(membership.slot) == slot;
-            if consistent {
-                members.push(Member {
-                    lease_id: occupant,
-                    slot: membership.slot,
-                    wg_public_key: membership.wg_public_key,
-                    open: state.open,
-                    end_block: state.end_block,
-                    signer: state.signer,
-                });
-            }
-        }
-        Ok((head, Some((own, ended, members))))
-    }
-
     /// The private key to configure, after publishing whatever the chain is
     /// missing, and whether the chain shows it.
     async fn key(

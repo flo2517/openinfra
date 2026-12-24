@@ -4,7 +4,8 @@
 //! The signature covers, in this order:
 //!
 //! ```text
-//! "openinfra-metering-v2\0"
+//! "openinfra-metering-v3\0"
+//!   ++ genesis_hash  (32 bytes)
 //!   ++ be_u32(len(workload_id)) ++ workload_id
 //!   ++ be_u32(len(lease_id)) ++ lease_id
 //!   ++ be_u64(sequence) ++ be_u64(period_start) ++ be_u64(period_end)
@@ -14,6 +15,9 @@
 //!   ++ be_u64(network_ingress_mb) ++ be_u64(gpu_seconds)
 //!   ++ u8(final_statement)  (0 or 1)
 //! ```
+//!
+//! `genesis_hash` is the genesis block hash of the lease's chain: a statement
+//! holds on that chain only (Amendment 3).
 //!
 //! The six counters are totals since the lease began (Amendment 1).
 //! `control-plane/internal/metering` verifies the same bytes, and
@@ -33,11 +37,13 @@ pub const COMPLETE_AND_PAYOUT_CALL_INDEX: u8 = 1;
 /// `stream_settle`'s call index in `pallet-escrow`.
 pub const STREAM_SETTLE_CALL_INDEX: u8 = 8;
 
-const DOMAIN: &[u8] = b"openinfra-metering-v2\0";
+const DOMAIN: &[u8] = b"openinfra-metering-v3\0";
 
 /// The fields of one statement, before its signature.
 #[derive(Debug, Clone, Copy)]
 pub struct Statement<'a> {
+    /// The genesis block hash of the chain the lease is on.
+    pub genesis_hash: &'a [u8; 32],
     pub workload_id: &'a str,
     pub lease_id: &'a str,
     pub sequence: u64,
@@ -51,6 +57,7 @@ pub struct Statement<'a> {
 impl Statement<'_> {
     pub fn signed_bytes(&self) -> Vec<u8> {
         let mut signed = DOMAIN.to_vec();
+        signed.extend_from_slice(self.genesis_hash);
         for text in [self.workload_id, self.lease_id] {
             signed.extend_from_slice(&(text.len() as u32).to_be_bytes());
             signed.extend_from_slice(text.as_bytes());

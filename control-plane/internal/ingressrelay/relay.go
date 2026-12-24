@@ -1,0 +1,375 @@
+package ingressrelay
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Line is one lease's entry in the table the Agent gives the relay (Amendment 5, section 9a).
+// The relay reads neither the chain nor the registry: the Agent fills the line and removes it
+// when any of these changes.
+type Line struct {
+	Lease         uint64
+	HostPort      string // the address as published, byte for byte: P
+	Container     string // host:port of the container on the workload bridge
+	ContainerID   string
+	ContainerPort uint16 // C, the port the tenant declared
+	Genesis       [32]byte
+	Provider      [32]byte
+	Gateway       [32]byte
+	GatewayKey    ed25519.PublicKey // the gateway's transport key at the Agent's finalized head
+	Digest        [32]byte          // the declaration's digest
+}
+
+// Limits are the relay's bounds (Amendment 5, section 7).
+type Limits struct {
+	PerLease        int           // connections for one lease, all gateways
+	PerGatewayLease int           // connections one gateway may hold in one lease
+	PerAgent        int           // connections in total
+	Pending         int           // openings not yet verified, in total
+	PendingPrefix   int           // openings not yet verified, per address prefix (IPv6 /64, IPv4 address)
+	OpeningTimeout  time.Duration // an opening must finish in this long
+	Idle            time.Duration
+	MaxAge          time.Duration
+	CheckTimeout    time.Duration // the Agent's container check (section 9b)
+	DialTimeout     time.Duration
+}
+
+// DefaultLimits are the values of the amendment.
+func DefaultLimits() Limits {
+	return Limits{
+		PerLease: 64, PerGatewayLease: 16, PerAgent: 256,
+		Pending: 32, PendingPrefix: 4,
+		OpeningTimeout: 5 * time.Second, Idle: 60 * time.Second, MaxAge: 15 * time.Minute,
+		CheckTimeout: time.Second, DialTimeout: 5 * time.Second,
+	}
+}
+
+// Checker asks the Agent whether a lease is still the container it names, running at that address
+// (section 9b). The Agent answers from Docker at that moment. An error or a timeout is a no.
+type Checker interface {
+	Check(ctx context.Context, lease uint64, containerID, containerAddr string) (bool, error)
+}
+
+// Relay accepts openings on P and passes verified connections to containers.
+type Relay struct {
+	lim     Limits
+	checker Checker
+
+	mu       sync.Mutex
+	entries  map[uint64]*entry
+	total    int
+	pending  int
+	prefixes map[string]int
+}
+
+type entry struct {
+	line  Line
+	conns map[*conn]struct{}
+	perGW map[[32]byte]int
+}
+
+type conn struct {
+	lease   uint64
+	gateway [32]byte
+	client  net.Conn
+	backend net.Conn
+	once    sync.Once
+}
+
+func (c *conn) close() {
+	c.once.Do(func() {
+		c.client.Close()
+		if c.backend != nil {
+			c.backend.Close()
+		}
+	})
+}
+
+// New makes a relay with the given limits and container checker.
+func New(lim Limits, checker Checker) *Relay {
+	return &Relay{lim: lim, checker: checker, entries: map[uint64]*entry{}, prefixes: map[string]int{}}
+}
+
+// SetLine adds or replaces a lease's line. A changed line closes the lease's open connections.
+func (r *Relay) SetLine(l Line) error {
+	if len(l.HostPort) == 0 || len(l.HostPort) > MaxHostPort || l.ContainerPort == 0 || len(l.GatewayKey) != ed25519.PublicKeySize {
+		return ErrMalformed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[l.Lease]; ok {
+		if e.line.HostPort == l.HostPort && e.line.Container == l.Container && e.line.ContainerID == l.ContainerID &&
+			e.line.ContainerPort == l.ContainerPort && e.line.Gateway == l.Gateway && e.line.Digest == l.Digest &&
+			e.line.Provider == l.Provider && e.line.Genesis == l.Genesis && string(e.line.GatewayKey) == string(l.GatewayKey) {
+			return nil
+		}
+		r.closeLocked(l.Lease)
+	}
+	r.entries[l.Lease] = &entry{line: l, conns: map[*conn]struct{}{}, perGW: map[[32]byte]int{}}
+	return nil
+}
+
+// RemoveLine drops a lease and closes its connections.
+func (r *Relay) RemoveLine(lease uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeLocked(lease)
+	delete(r.entries, lease)
+}
+
+// CloseAll drops every line and closes every connection. The relay calls it when it loses the Agent.
+func (r *Relay) CloseAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for lease := range r.entries {
+		r.closeLocked(lease)
+	}
+	r.entries = map[uint64]*entry{}
+}
+
+// closeLocked closes a lease's connections. The caller holds r.mu.
+func (r *Relay) closeLocked(lease uint64) {
+	e, ok := r.entries[lease]
+	if !ok {
+		return
+	}
+	for c := range e.conns {
+		c.close()
+	}
+	r.total -= len(e.conns)
+	e.conns = map[*conn]struct{}{}
+	e.perGW = map[[32]byte]int{}
+}
+
+// Serve accepts connections on ln until ctx is done or ln fails.
+func (r *Relay) Serve(ctx context.Context, ln net.Listener) error {
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go r.Handle(c)
+	}
+}
+
+func prefixOf(addr net.Addr) string {
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	// IPv6: the /64 is the unit.
+	return strings.ToLower(ip.Mask(net.CIDRMask(64, 128)).String())
+}
+
+// Handle runs one connection: the opening, the proof of the signature, the container check, and
+// the forwarding. Every refusal closes the connection, and no byte reaches the container before
+// the checks have passed.
+func (r *Relay) Handle(c net.Conn) {
+	prefix := prefixOf(c.RemoteAddr())
+	if !r.takePending(prefix) {
+		c.Close()
+		return
+	}
+	pendingHeld := true
+	releasePending := func() {
+		if pendingHeld {
+			pendingHeld = false
+			r.releasePending(prefix)
+		}
+	}
+	defer releasePending()
+
+	_ = c.SetDeadline(time.Now().Add(r.lim.OpeningTimeout))
+	buf := make([]byte, OpeningSize)
+	if _, err := io.ReadFull(c, buf); err != nil {
+		c.Close()
+		return
+	}
+	// A proof (kind 0x01) and any malformed or unknown opening close here, without a nonce.
+	op, err := ParseOpening(buf)
+	if err != nil {
+		c.Close()
+		return
+	}
+	r.mu.Lock()
+	e, ok := r.entries[op.Lease]
+	var line Line
+	if ok {
+		line = e.line
+	}
+	r.mu.Unlock()
+	if !ok || line.Digest != op.Digest || line.Gateway != op.Gateway {
+		c.Close()
+		return
+	}
+	var nonce [NonceSize]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		c.Close()
+		return
+	}
+	if _, err := c.Write(nonce[:]); err != nil {
+		c.Close()
+		return
+	}
+	sig := make([]byte, ed25519.SignatureSize)
+	if _, err := io.ReadFull(c, sig); err != nil {
+		c.Close()
+		return
+	}
+	msg, err := Message(line.Genesis, line.Gateway, line.Provider, line.Lease, line.HostPort, line.ContainerPort, line.Digest, nonce)
+	if err != nil || !VerifyGateway(line.GatewayKey, msg, sig) {
+		c.Close()
+		return
+	}
+	releasePending()
+
+	// Admission: the lease's line may have changed while the signature was checked, so the
+	// check is against the line now.
+	cn := &conn{lease: op.Lease, gateway: op.Gateway, client: c}
+	if !r.admit(cn) {
+		c.Close()
+		return
+	}
+	defer r.release(cn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), r.lim.CheckTimeout)
+	okCheck, err := r.checker.Check(ctx, line.Lease, line.ContainerID, line.Container)
+	cancel()
+	if err != nil || !okCheck {
+		cn.close()
+		return
+	}
+	backend, err := net.DialTimeout("tcp", line.Container, r.lim.DialTimeout)
+	if err != nil {
+		cn.close()
+		return
+	}
+	if !r.attach(cn, backend) {
+		cn.close()
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	r.forward(cn)
+}
+
+// takePending reserves an opening slot for an address prefix.
+func (r *Relay) takePending(prefix string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending >= r.lim.Pending || r.prefixes[prefix] >= r.lim.PendingPrefix {
+		return false
+	}
+	r.pending++
+	r.prefixes[prefix]++
+	return true
+}
+
+func (r *Relay) releasePending(prefix string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pending--
+	r.prefixes[prefix]--
+	if r.prefixes[prefix] == 0 {
+		delete(r.prefixes, prefix)
+	}
+}
+
+// admit reserves a connection for the lease and the gateway, within the limits.
+func (r *Relay) admit(cn *conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.entries[cn.lease]
+	if !ok {
+		return false
+	}
+	if len(e.conns) >= r.lim.PerLease || e.perGW[cn.gateway] >= r.lim.PerGatewayLease || r.total >= r.lim.PerAgent {
+		return false
+	}
+	e.conns[cn] = struct{}{}
+	e.perGW[cn.gateway]++
+	r.total++
+	return true
+}
+
+// attach records the backend connection, if the connection is still admitted.
+func (r *Relay) attach(cn *conn, backend net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.entries[cn.lease]
+	if !ok {
+		return false
+	}
+	if _, admitted := e.conns[cn]; !admitted {
+		return false
+	}
+	cn.backend = backend
+	return true
+}
+
+func (r *Relay) release(cn *conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[cn.lease]; ok {
+		if _, admitted := e.conns[cn]; admitted {
+			delete(e.conns, cn)
+			e.perGW[cn.gateway]--
+			if e.perGW[cn.gateway] == 0 {
+				delete(e.perGW, cn.gateway)
+			}
+			r.total--
+		}
+	}
+	cn.close()
+}
+
+// forward copies bytes both ways, with an idle limit and a maximum age.
+func (r *Relay) forward(cn *conn) {
+	timer := time.AfterFunc(r.lim.MaxAge, cn.close)
+	defer timer.Stop()
+	done := make(chan struct{}, 2)
+	pipe := func(dst, src net.Conn) {
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(r.lim.Idle))
+			n, err := src.Read(buf)
+			if n > 0 {
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		done <- struct{}{}
+	}
+	go pipe(cn.backend, cn.client)
+	go pipe(cn.client, cn.backend)
+	<-done
+	cn.close()
+	<-done
+}
+
+var errNoAgent = errors.New("ingressrelay: no agent")

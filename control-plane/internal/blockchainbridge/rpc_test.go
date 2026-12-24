@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,5 +90,29 @@ func TestNewRPCClientValidatesEndpoint(t *testing.T) {
 				t.Fatalf("expected %q to be rejected", endpoint)
 			}
 		})
+	}
+}
+
+func TestRPCClientReadsTheGenesisHash(t *testing.T) {
+	result := `"0x` + strings.Repeat("ab", 32) + `"`
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		if !bytes.Contains(body, []byte(`"method":"chain_getBlockHash","params":[0]`)) {
+			t.Errorf("unexpected request %s", body)
+		}
+		_, _ = fmt.Fprintf(writer, `{"jsonrpc":"2.0","id":1,"result":%s}`, result)
+	}))
+	defer server.Close()
+	client, err := NewRPCClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := client.GenesisHash(context.Background())
+	if err != nil || genesis != [32]byte(bytes.Repeat([]byte{0xab}, 32)) {
+		t.Fatalf("genesis %x, %v", genesis, err)
+	}
+	result = `null`
+	if _, err := client.GenesisHash(context.Background()); err == nil {
+		t.Fatal("a chain without a block 0 gave a genesis hash")
 	}
 }

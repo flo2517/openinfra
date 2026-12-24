@@ -1173,6 +1173,78 @@ mod caller_tests {
     }
 
     /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
+    /// DP36 reproduction: the record says Fenced while its container runs (the Agent died between
+    /// starting the container and writing Running). Another writer is elected. The gate must stop the
+    /// container on every pass, not only on the pass that paused it.
+    #[tokio::test]
+    async fn a_fenced_record_whose_container_runs_is_stopped_while_another_writer_is_elected() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp36-fenced-runs");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        assert_eq!(
+            recheck_write_gate(&engine, &p, 2, &mut memory)
+                .await
+                .expect("ok"),
+            GatePass::default()
+        );
+        // The crash state: Fenced in the record, container still running.
+        let id = state
+            .workloads()
+            .unwrap()
+            .into_iter()
+            .find(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .expect("the database record")
+            .workload_id;
+        let mut record = state.workload(&id).unwrap();
+        record.phase = agent_core::local_state::WorkloadPhase::Fenced;
+        state.store_workload(&record).unwrap();
+        engine.calls.lock().unwrap().clear();
+        // Another writer is elected; the gate runs twice.
+        let other = Epoch(Ok(Observation {
+            epoch: 4,
+            writer: "agent-b".into(),
+            finalized_height: 11,
+        }));
+        let q = DatabasePath {
+            epochs: &other,
+            state,
+            ..path(true, &other, &a)
+        };
+        for now in [3, 4] {
+            recheck_write_gate(&engine, &q, now, &mut memory)
+                .await
+                .expect("the gate acts");
+        }
+        assert!(
+            engine.calls.lock().unwrap().iter().any(|c| c == "stop"),
+            "a Fenced container that runs must be stopped by the gate"
+        );
+    }
+
     #[tokio::test]
     async fn a_database_stops_when_this_agent_is_no_longer_the_writer() {
         let engine = FakeEngine::default();

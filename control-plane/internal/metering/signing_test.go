@@ -1,12 +1,15 @@
 package metering
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"testing"
 
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 )
+
+var fixtureGenesis = [32]byte(bytes.Repeat([]byte{0x45}, 32))
 
 // TestMeteringSignedBytesMatchRustFixture is the cross-language pin for
 // ADR-029 §6's canonical byte encoding, the same convention
@@ -33,15 +36,15 @@ func TestMeteringSignedBytesMatchRustFixture(t *testing.T) {
 		GpuSeconds:            0,
 	}
 
-	const expectedWireBytesHex = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000"
+	const expectedWireBytesHex = "6f70656e696e6672612d6d65746572696e672d76330045454545454545454545454545454545454545454545454545454545454545450000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000"
 
-	signed := signedBytes(summary)
+	signed := signedBytes(fixtureGenesis, summary)
 	if got := hex.EncodeToString(signed); got != expectedWireBytesHex {
 		t.Fatalf("signed bytes changed -- update this fixture and the mirrored Rust one together\n got: %s\nwant: %s", got, expectedWireBytesHex)
 	}
 
 	const fixturePublicKeyHex = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
-	const fixtureSignatureHex = "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d871781a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d23900"
+	const fixtureSignatureHex = "24b200481de77c70d488f72f471ea45b8ed1446bb96a9136680b84fc24da2efd8ae54da452cb673da74cd543098da10d713d696e4de4ca11c16c76a1960a1807"
 
 	publicKey, err := hex.DecodeString(fixturePublicKeyHex)
 	if err != nil {
@@ -51,13 +54,13 @@ func TestMeteringSignedBytesMatchRustFixture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode fixture signature: %v", err)
 	}
-	if !verifySignature(ed25519.PublicKey(publicKey), summary, signature) {
+	if !verifySignature(ed25519.PublicKey(publicKey), fixtureGenesis, summary, signature) {
 		t.Fatal("fixture signature must verify against the pinned canonical bytes")
 	}
 
 	tampered := append([]byte(nil), signature...)
 	tampered[0] ^= 0xFF
-	if verifySignature(ed25519.PublicKey(publicKey), summary, tampered) {
+	if verifySignature(ed25519.PublicKey(publicKey), fixtureGenesis, summary, tampered) {
 		t.Fatal("a tampered signature must not verify")
 	}
 }
@@ -75,7 +78,7 @@ func TestSignedBytesChangeWhenAnyFieldChanges(t *testing.T) {
 			NetworkEgressMb: 1, NetworkIngressMb: 1, GpuSeconds: 1,
 		}
 	}
-	baseline := signedBytes(baseSummary())
+	baseline := signedBytes(fixtureGenesis, baseSummary())
 
 	variants := []func(*sharedv1.MeteringSummary){
 		func(s *sharedv1.MeteringSummary) { s.WorkloadId = "workload-2" },
@@ -95,7 +98,7 @@ func TestSignedBytesChangeWhenAnyFieldChanges(t *testing.T) {
 	for i, mutate := range variants {
 		variant := baseSummary()
 		mutate(variant)
-		if hex.EncodeToString(signedBytes(variant)) == hex.EncodeToString(baseline) {
+		if hex.EncodeToString(signedBytes(fixtureGenesis, variant)) == hex.EncodeToString(baseline) {
 			t.Fatalf("variant %d did not change the signed bytes", i)
 		}
 	}

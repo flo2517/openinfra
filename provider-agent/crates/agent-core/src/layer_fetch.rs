@@ -11,7 +11,7 @@ use crate::lease_layers::{
 };
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -184,60 +184,76 @@ fn fetch_layer_bounded(
         rand::random::<u64>()
     ));
     let mut last_error = LayerFetchError::NotFound;
-
-    for source in sources {
-        let helper = spawn_reader(Arc::clone(source), digest.to_string());
-        let outcome = stream_from_helper(&helper, &partial_path, cap, deadline, cancel, stall);
-        // RD3d: a helper still inside its read when the fetch leaves, whatever the reason
-        // (stall, timeout, cancel, size, write error), is counted against the lease's account.
-        if !helper.finished.load(Ordering::SeqCst) {
-            if let Some((registry, key)) = owner {
-                if let Ok(mut records) = registry.write() {
-                    records
-                        .fetches()
-                        .note_stuck(key, Arc::clone(&helper.finished));
-                }
-            }
-        }
-        match outcome {
-            Ok(actual) if actual == digest => {
-                // IW3: the link fails if a final file is already there, so a file in use
-                // is never replaced. An existing file is kept only if its bytes hash to
-                // the digest.
-                let linked = fs::hard_link(&partial_path, &final_path);
-                let _ = fs::remove_file(&partial_path);
-                match linked {
-                    Ok(()) => return Ok(final_path),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        return match hash_file(&final_path) {
-                            Ok(existing) if existing == digest => Ok(final_path),
-                            _ => Err(LayerFetchError::Io(
-                                "a different file already holds this digest".to_string(),
-                            )),
-                        };
+    // RH9: a source that answers "not here" in the first pass (a holder that failed once, while
+    // another holds the digest) is asked again in a second pass, after the others have had
+    // their turn. Without it, a later failure leaves the layer failed although that source
+    // would have served it.
+    let mut skipped: Vec<usize> = Vec::new();
+    let first_pass: Vec<usize> = (0..sources.len()).collect();
+    for (pass, indexes) in [first_pass, Vec::new()].into_iter().enumerate() {
+        let indexes = if pass == 0 {
+            indexes
+        } else {
+            std::mem::take(&mut skipped)
+        };
+        for index in indexes {
+            let source = &sources[index];
+            let helper = spawn_reader(Arc::clone(source), digest.to_string());
+            let outcome = stream_from_helper(&helper, &partial_path, cap, deadline, cancel, stall);
+            // RD3d: a helper still inside its read when the fetch leaves, whatever the reason
+            // (stall, timeout, cancel, size, write error), is counted against the lease's account.
+            if !helper.finished.load(Ordering::SeqCst) {
+                if let Some((registry, key)) = owner {
+                    if let Ok(mut records) = registry.write() {
+                        records
+                            .fetches()
+                            .note_stuck(key, Arc::clone(&helper.finished));
                     }
-                    Err(error) => return Err(LayerFetchError::Io(error.to_string())),
                 }
             }
-            Ok(_) => {
-                let _ = fs::remove_file(&partial_path);
-                last_error = LayerFetchError::Mismatch;
-            }
-            Err(LayerFetchError::NotFound) => {
-                // This source does not hold the digest: the next one is asked.
-                let _ = fs::remove_file(&partial_path);
-            }
-            Err(LayerFetchError::Stalled) => {
-                let _ = fs::remove_file(&partial_path);
-                return Err(LayerFetchError::Stalled);
-            }
-            Err(error @ (LayerFetchError::TimedOut | LayerFetchError::Cancelled)) => {
-                let _ = fs::remove_file(&partial_path);
-                return Err(error);
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&partial_path);
-                last_error = error;
+            match outcome {
+                Ok(actual) if actual == digest => {
+                    // IW3: the link fails if a final file is already there, so a file in use
+                    // is never replaced. An existing file is kept only if its bytes hash to
+                    // the digest.
+                    let linked = fs::hard_link(&partial_path, &final_path);
+                    let _ = fs::remove_file(&partial_path);
+                    match linked {
+                        Ok(()) => return Ok(final_path),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return match hash_file(&final_path) {
+                                Ok(existing) if existing == digest => Ok(final_path),
+                                _ => Err(LayerFetchError::Io(
+                                    "a different file already holds this digest".to_string(),
+                                )),
+                            };
+                        }
+                        Err(error) => return Err(LayerFetchError::Io(error.to_string())),
+                    }
+                }
+                Ok(_) => {
+                    let _ = fs::remove_file(&partial_path);
+                    last_error = LayerFetchError::Mismatch;
+                }
+                Err(LayerFetchError::NotFound) => {
+                    // This source does not hold the digest: the next one is asked.
+                    let _ = fs::remove_file(&partial_path);
+                    if pass == 0 {
+                        skipped.push(index);
+                    }
+                }
+                Err(LayerFetchError::Stalled) => {
+                    let _ = fs::remove_file(&partial_path);
+                    return Err(LayerFetchError::Stalled);
+                }
+                Err(error @ (LayerFetchError::TimedOut | LayerFetchError::Cancelled)) => {
+                    let _ = fs::remove_file(&partial_path);
+                    return Err(error);
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&partial_path);
+                    last_error = error;
+                }
             }
         }
     }
@@ -385,6 +401,8 @@ pub struct ImageLimits {
     pub disk_bytes: u64,
     /// The most bytes the image's layers may unpack to, summed (FN13).
     pub unpacked_bytes: u64,
+    /// The most tar entries the image's layers may hold, summed over all of them.
+    pub max_entries: u64,
     /// Time allowed for the whole fetch of one image.
     pub deadline: Duration,
     /// How long one read may make no progress before it is abandoned (RD3c).
@@ -400,6 +418,7 @@ impl Default for ImageLimits {
             image_bytes: DEFAULT_LAYER_CAP_BYTES,
             disk_bytes: u64::MAX,
             unpacked_bytes: DEFAULT_UNPACKED_CAP_BYTES,
+            max_entries: MAX_TAR_ENTRIES,
             deadline: Duration::from_secs(30 * 60),
             read_stall: READ_STALL_LIMIT,
         }
@@ -639,12 +658,17 @@ pub fn fetch_image_blobs_owned(
     // FN13: the layers' unpacked size is bounded, not only their stored size. The config is the
     // first blob and is not a layer. A refusal drops the reservation, so the blobs go with it.
     let mut unpacked: u64 = 0;
+    let mut entries_used: u64 = 0;
     let deadline = Some(Instant::now() + limits.deadline);
     for blob in manifest.blobs.iter().skip(1) {
         let path = dest_dir.join(blob.as_str().trim_start_matches("sha256:"));
         let budget = limits.unpacked_bytes.saturating_sub(unpacked);
-        match unpacked_bytes_of(&path, budget, cancel, deadline, MAX_TAR_ENTRIES) {
-            Ok(size) => unpacked = unpacked.saturating_add(size),
+        let entries_left = limits.max_entries.saturating_sub(entries_used);
+        match unpacked_layer_of(&path, budget, cancel, deadline, entries_left) {
+            Ok((size, entries)) => {
+                unpacked = unpacked.saturating_add(size);
+                entries_used = entries_used.saturating_add(entries);
+            }
             Err(CountError::Refused(reason)) => return Err(LeaseImageError::Limit(reason)),
             Err(CountError::Read(error)) => return Err(LeaseImageError::Read(error)),
             Err(CountError::Cancelled) => return Err(LeaseImageError::LeaseEnded),
@@ -666,16 +690,43 @@ pub fn fetch_image_blobs_owned(
 
 /// Tar entries one layer may hold. A header is 512 bytes, so 200,000 of them are about 100 MiB of
 /// bare headers: a bound against inode exhaustion, far above any real layer.
-const MAX_TAR_ENTRIES: u64 = 200_000;
+///
+/// This is the default for a whole image: the entries of all its layers are counted together, and
+/// `ImageLimits::max_entries` sets the limit. A disk can run out of inodes well before it runs out of
+/// bytes, so the count is bounded on its own.
+const MAX_TAR_ENTRIES: u64 = 100_000;
 
 /// PAX extended headers are read whole, so they are bounded.
 const MAX_PAX_BYTES: u64 = 1024 * 1024;
+
+/// GNU long-name headers are read whole, so they are bounded too.
+const MAX_LONG_NAME_BYTES: u64 = 64 * 1024;
+
+/// Every entry costs at least one 4 KiB block on disk, whatever its declared size: a file, a
+/// directory or a link takes an inode and a block, so a layer of empty entries is not free.
+const MIN_ENTRY_BYTES: u64 = 4096;
+
+/// The PAX records a layer may carry: names and times. A record that gives a size, a sparse map or
+/// anything else is refused.
+const PAX_KEYS: &[&str] = &[
+    "path",
+    "linkpath",
+    "mtime",
+    "atime",
+    "ctime",
+    "uid",
+    "gid",
+    "uname",
+    "gname",
+    "comment",
+    "hdrcharset",
+];
 
 /// Why a layer was not counted. Only `Refused` and `Read` describe the layer or the disk; `Cancelled`
 /// and `TimedOut` say the fetch ended first.
 #[derive(Debug, PartialEq, Eq)]
 enum CountError {
-    /// The layer is not a stream the limit can measure, or unpacks past the budget.
+    /// The layer is not on the allow-list, or would unpack past the budget.
     Refused(&'static str),
     /// Reading the layer failed locally. Not a refusal of the layer: a later try may succeed.
     Read(String),
@@ -685,23 +736,29 @@ enum CountError {
     TimedOut,
 }
 
-/// FN13: the bytes one stored layer unpacks to, counted the way the unpacker reads it.
+/// FN13: the bytes a stored layer will write to disk, counted only for a layer on the allow-list.
 ///
-/// * A gzip layer must start with a gzip member header (`1f 8b 08`), and every member is counted:
-///   the unpacker reads them all, not only the first.
-/// * A plain layer must start with a valid tar header block; any other compression (zstd, xz, bzip2)
-///   is refused, because the unpacker sniffs the bytes, not the declared media type.
-/// * The stream is walked as tar headers. A sparse entry (type `S`, or a PAX `GNU.sparse.*` record)
-///   is refused: its header declares a size that is not in the stream, and the unpacker writes the
-///   zeroes out to that size. A PAX `size` record is honoured, as the unpacker does.
-/// * Reading stops at the budget, and checks the cancel flag and the deadline on every chunk.
-fn unpacked_bytes_of(
+/// The allow-list is deliberately small. A layer is either:
+/// * one complete gzip stream with nothing after it (one member, no trailing bytes), whose content is
+///   a plain tar archive; or
+/// * a plain tar archive.
+///
+/// A plain tar archive starts with a valid header block that does not start like a compressed
+/// stream, holds only regular files, directories, links and PAX or GNU long-name headers, and sizes
+/// come only from the header of each entry: a PAX `size` record is refused. Only a regular file
+/// writes bytes, so the count is the sum of the regular files' sizes. Each one is checked against the
+/// budget before its data is read. Directories and links must carry no data. The archive must end
+/// with its two zero blocks, and only zero bytes may follow them.
+///
+/// Reading checks the cancel flag and the deadline on every chunk.
+/// The bytes one layer writes and the entries it holds. `max_entries` is what the image has left.
+fn unpacked_layer_of(
     path: &Path,
     budget: u64,
     cancel: &AtomicBool,
     deadline: Option<Instant>,
     max_entries: u64,
-) -> Result<u64, CountError> {
+) -> Result<(u64, u64), CountError> {
     let read_error = |error: std::io::Error| CountError::Read(error.to_string());
     let mut file = fs::File::open(path).map_err(read_error)?;
     let mut head = [0u8; 512];
@@ -715,37 +772,54 @@ fn unpacked_bytes_of(
         }
     }
     if got == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     file.seek(SeekFrom::Start(0)).map_err(read_error)?;
-    let gzip = got >= 3 && head[..3] == [0x1f, 0x8b, 0x08];
-    let source: Box<dyn Read> = if gzip {
-        Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(file)))
-    } else {
-        if !is_tar_block(&head[..got]) {
+    let mut reader = BufReader::new(file);
+    if got >= 3 && head[..3] == [0x1f, 0x8b, 0x08] {
+        let written = {
+            let mut stream = CountedStream {
+                source: Box::new(flate2::bufread::GzDecoder::new(&mut reader)),
+                cancel,
+                deadline,
+                chunk: vec![0u8; 64 * 1024],
+            };
+            walk_tar(&mut stream, budget, max_entries)?
+        };
+        // The gzip stream ended. Anything left in the layer after it is refused, so a second member
+        // or a trailer is never silently left out of the count.
+        if !reader.fill_buf().map_err(read_error)?.is_empty() {
             return Err(CountError::Refused(
-                "a layer is neither a gzip stream nor a tar stream",
+                "a layer has data after its gzip stream",
             ));
         }
-        Box::new(BufReader::new(file))
-    };
-    let mut stream = CountedStream {
-        source,
-        total: 0,
-        budget,
-        cancel,
-        deadline,
-        chunk: vec![0u8; 64 * 1024],
-    };
-    walk_tar(&mut stream, max_entries)?;
-    Ok(stream.total)
+        Ok(written)
+    } else {
+        let mut stream = CountedStream {
+            source: Box::new(reader),
+            cancel,
+            deadline,
+            chunk: vec![0u8; 64 * 1024],
+        };
+        walk_tar(&mut stream, budget, max_entries)
+    }
 }
 
-/// Reads from the decompressed stream and counts every byte of it against the budget.
-struct CountedStream<'a> {
-    source: Box<dyn Read>,
-    total: u64,
+/// The bytes one layer writes, for the tests.
+#[cfg(test)]
+fn unpacked_bytes_of(
+    path: &Path,
     budget: u64,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    max_entries: u64,
+) -> Result<u64, CountError> {
+    unpacked_layer_of(path, budget, cancel, deadline, max_entries).map(|(bytes, _)| bytes)
+}
+
+/// Reads from the decompressed stream, checking the cancel flag and the deadline before each read.
+struct CountedStream<'a> {
+    source: Box<dyn Read + 'a>,
     cancel: &'a AtomicBool,
     deadline: Option<Instant>,
     chunk: Vec<u8>,
@@ -767,10 +841,10 @@ impl CountedStream<'_> {
         let mut got = 0;
         while got < buf.len() {
             self.check()?;
-            let read = match self.source.read(&mut buf[got..]) {
+            match self.source.read(&mut buf[got..]) {
                 Ok(0) => break,
-                Ok(read) => read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(read) => got += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 // A malformed compressed stream is a refusal of the layer, not a read failure.
                 Err(error)
                     if matches!(
@@ -785,59 +859,55 @@ impl CountedStream<'_> {
                     ))
                 }
                 Err(error) => return Err(CountError::Read(error.to_string())),
-            };
-            got += read;
-            self.total = self.total.saturating_add(read as u64);
-            if self.total > self.budget {
-                return Err(CountError::Refused(
-                    "the layers unpack to more than the unpacked limit",
-                ));
             }
         }
         Ok(got)
     }
 
-    /// Reads and discards `count` bytes. Stops early, without error, at the end of the stream.
+    /// Reads and discards exactly `count` bytes. A stream that ends first is refused.
     fn skip(&mut self, mut count: u64) -> Result<(), CountError> {
         while count > 0 {
             let want = count.min(self.chunk.len() as u64) as usize;
             let mut chunk = std::mem::take(&mut self.chunk);
             let got = self.fill(&mut chunk[..want]);
             self.chunk = chunk;
-            let got = got?;
-            if got < want {
-                return Ok(());
+            if got? < want {
+                return Err(CountError::Refused("a layer ends inside an entry"));
             }
             count -= want as u64;
         }
         Ok(())
     }
 
-    /// Reads a whole PAX extended header, for its records.
-    fn read_pax(&mut self, size: u64) -> Result<Vec<u8>, CountError> {
-        if size > MAX_PAX_BYTES {
-            return Err(CountError::Refused("a PAX header is larger than the limit"));
-        }
+    /// Reads exactly `size` bytes, for a PAX or long-name header's records.
+    fn read_exact_bytes(&mut self, size: u64) -> Result<Vec<u8>, CountError> {
         let mut data = vec![0u8; size as usize];
-        let got = self.fill(&mut data)?;
-        data.truncate(got);
+        if self.fill(&mut data)? < data.len() {
+            return Err(CountError::Refused("a layer ends inside an entry"));
+        }
         Ok(data)
     }
 }
 
-/// True when the first bytes of a plain layer are a tar header (or an all-zero end-of-archive block).
-fn is_tar_block(block: &[u8]) -> bool {
-    if block.len() < 512 {
+/// The first four bytes of a stream the unpacker sniffs as a compression format. A plain tar layer
+/// must not start with one, because the unpacker would decompress it instead.
+fn starts_with_compression_magic(block: &[u8]) -> bool {
+    block.starts_with(&[0x1f, 0x8b])
+        || block.starts_with(b"BZh")
+        || block.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
+        || block.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || block.starts_with(&[0x04, 0x22, 0x4d, 0x18])
+        || block.starts_with(b"LZIP")
+        // zstd skippable frames: magic 0x184D2A5X, little-endian.
+        || (block.len() >= 4 && (0x50..=0x5f).contains(&block[0]) && block[1..4] == [0x2a, 0x4d, 0x18])
+}
+
+/// The tar checksum of a header block: the sum of its bytes with the checksum field read as spaces.
+fn header_checksum_ok(block: &[u8]) -> bool {
+    let Some(stored) = parse_tar_octal(&block[148..156]) else {
         return false;
-    }
-    if block[..512].iter().all(|byte| *byte == 0) {
-        return true;
-    }
-    let stored = match parse_tar_octal(&block[148..156]) {
-        Some(value) => value,
-        None => return false,
     };
-    let computed: u64 = block[..512]
+    let computed: u64 = block
         .iter()
         .enumerate()
         .map(|(index, byte)| {
@@ -886,50 +956,40 @@ fn tar_entry_size(block: &[u8]) -> Result<u64, CountError> {
     Ok(value)
 }
 
-/// Walks the decompressed stream as tar entries. Refuses sparse entries and too many entries.
-fn walk_tar(stream: &mut CountedStream<'_>, max_entries: u64) -> Result<(), CountError> {
-    let mut block = [0u8; 512];
-    let mut entries: u64 = 0;
-    // The size a PAX `size` record gives the next entry. The unpacker uses it instead of the header's.
-    let mut pax_size: Option<u64> = None;
-    loop {
-        let got = stream.fill(&mut block)?;
-        if got < block.len() {
-            // The stream ends inside a header: nothing more can be written from it.
-            return Ok(());
-        }
-        if block.iter().all(|byte| *byte == 0) {
-            continue;
-        }
-        entries += 1;
-        if entries > max_entries {
-            return Err(CountError::Refused("a layer has too many tar entries"));
-        }
-        let kind = block[156];
-        let header_size = tar_entry_size(&block)?;
-        if kind == b'S' {
-            return Err(CountError::Refused("a layer has a sparse tar entry"));
-        }
-        if kind == b'x' || kind == b'g' {
-            let data = stream.read_pax(header_size)?;
-            for (key, value) in pax_records(&data)? {
-                if key.starts_with("GNU.sparse.") {
-                    return Err(CountError::Refused("a layer has a sparse tar entry"));
-                }
-                if key == "size" && kind == b'x' {
-                    pax_size = Some(
-                        value
-                            .parse::<u64>()
-                            .map_err(|_| CountError::Refused("a PAX size record is malformed"))?,
-                    );
-                }
-            }
-            stream.skip(padding(header_size))?;
-            continue;
-        }
-        let size = pax_size.take().unwrap_or(header_size);
-        stream.skip(size.saturating_add(padding(size)))?;
+/// The name of a header: the bytes before its first NUL.
+fn header_name(block: &[u8]) -> &[u8] {
+    let name = &block[..100];
+    &name[..name
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(name.len())]
+}
+
+/// The name an entry is written under: a PAX path or a GNU long name when there is one, otherwise the
+/// header's name, with its ustar prefix in front. The name is checked against the rules on the
+/// name as written, so a prefix or a long name cannot hide a trailing slash.
+fn effective_name(block: &[u8], long_name: Option<Vec<u8>>, pax_path: Option<Vec<u8>>) -> Vec<u8> {
+    if let Some(path) = pax_path {
+        return path;
     }
+    if let Some(name) = long_name {
+        return name;
+    }
+    let name = header_name(block).to_vec();
+    if &block[257..262] == b"ustar" {
+        let prefix = &block[345..500];
+        let prefix = &prefix[..prefix
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(prefix.len())];
+        if !prefix.is_empty() {
+            let mut full = prefix.to_vec();
+            full.push(b'/');
+            full.extend(name);
+            return full;
+        }
+    }
+    name
 }
 
 /// The zero bytes that round a tar entry up to a whole block.
@@ -937,10 +997,164 @@ fn padding(size: u64) -> u64 {
     (512 - size % 512) % 512
 }
 
-/// The `length key=value` records of a PAX extended header, as (key, value) pairs.
-fn pax_records(data: &[u8]) -> Result<Vec<(String, String)>, CountError> {
+/// Walks the decompressed stream as a plain tar archive on the allow-list, and returns the bytes it
+/// writes: the sum of its regular files' sizes.
+fn walk_tar(
+    stream: &mut CountedStream<'_>,
+    budget: u64,
+    max_entries: u64,
+) -> Result<(u64, u64), CountError> {
+    let mut block = [0u8; 512];
+    let mut entries: u64 = 0;
+    let mut written: u64 = 0;
+    let mut first = true;
+    let mut zero_blocks = 0u8;
+    // A GNU long name or a PAX path applies to the next real entry only.
+    let mut long_name: Option<Vec<u8>> = None;
+    let mut pax_path: Option<Vec<u8>> = None;
+    loop {
+        let got = stream.fill(&mut block)?;
+        if got == 0 {
+            return Err(CountError::Refused(
+                "the layer does not end with an end-of-archive marker",
+            ));
+        }
+        if got < block.len() {
+            return Err(CountError::Refused("the layer ends inside a tar header"));
+        }
+        if first {
+            first = false;
+            if starts_with_compression_magic(&block) {
+                return Err(CountError::Refused(
+                    "a plain layer starts like a compressed stream",
+                ));
+            }
+        }
+        if block.iter().all(|byte| *byte == 0) {
+            zero_blocks += 1;
+            if zero_blocks == 2 {
+                finish_archive(stream)?;
+                return Ok((written, entries));
+            }
+            continue;
+        }
+        if zero_blocks == 1 {
+            return Err(CountError::Refused("a zero block is followed by an entry"));
+        }
+        if !header_checksum_ok(&block) {
+            return Err(CountError::Refused("a tar header checksum is wrong"));
+        }
+        entries += 1;
+        if entries > max_entries {
+            return Err(CountError::Refused("the image has too many tar entries"));
+        }
+        // The size comes from this header only. A PAX size record is refused below.
+        let size = tar_entry_size(&block)?;
+        match block[156] {
+            b'0' => {
+                let name = effective_name(&block, long_name.take(), pax_path.take());
+                if name.ends_with(b"/") {
+                    return Err(CountError::Refused(
+                        "a regular file is named like a directory",
+                    ));
+                }
+                written = written.saturating_add(size.max(MIN_ENTRY_BYTES));
+                if written > budget {
+                    return Err(CountError::Refused(
+                        "the layers unpack to more than the unpacked limit",
+                    ));
+                }
+                stream.skip(size.saturating_add(padding(size)))?;
+            }
+            0 => {
+                return Err(CountError::Refused(
+                    "a layer has an old-format entry, which is refused",
+                ))
+            }
+            b'5' | b'1' | b'2' => {
+                if size != 0 {
+                    return Err(CountError::Refused("a directory or link carries data"));
+                }
+                long_name.take();
+                pax_path.take();
+                written = written.saturating_add(MIN_ENTRY_BYTES);
+                if written > budget {
+                    return Err(CountError::Refused(
+                        "the layers unpack to more than the unpacked limit",
+                    ));
+                }
+            }
+            b'x' => {
+                if size > MAX_PAX_BYTES {
+                    return Err(CountError::Refused("a PAX header is larger than the limit"));
+                }
+                let data = stream.read_exact_bytes(size)?;
+                if let Some(path) = check_pax_records(&data)? {
+                    pax_path = Some(path);
+                }
+                stream.skip(padding(size))?;
+            }
+            b'g' => {
+                if size > MAX_PAX_BYTES {
+                    return Err(CountError::Refused("a PAX header is larger than the limit"));
+                }
+                let data = stream.read_exact_bytes(size)?;
+                if check_pax_records(&data)?.is_some() {
+                    return Err(CountError::Refused(
+                        "a global PAX header names entries, which is refused",
+                    ));
+                }
+                stream.skip(padding(size))?;
+            }
+            b'L' => {
+                if size > MAX_LONG_NAME_BYTES {
+                    return Err(CountError::Refused("a long name is larger than the limit"));
+                }
+                let data = stream.read_exact_bytes(size)?;
+                let end = data
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(data.len());
+                long_name = Some(data[..end].to_vec());
+                stream.skip(padding(size))?;
+            }
+            b'K' => {
+                if size > MAX_LONG_NAME_BYTES {
+                    return Err(CountError::Refused("a long name is larger than the limit"));
+                }
+                stream.skip(size.saturating_add(padding(size)))?;
+            }
+            b'S' => return Err(CountError::Refused("a layer has a sparse tar entry")),
+            _ => {
+                return Err(CountError::Refused(
+                    "a layer has an entry of an unknown type",
+                ))
+            }
+        }
+    }
+}
+
+/// After the end-of-archive marker only zero bytes may follow, up to the end of the stream.
+fn finish_archive(stream: &mut CountedStream<'_>) -> Result<(), CountError> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let got = stream.fill(&mut buf)?;
+        if got == 0 {
+            return Ok(());
+        }
+        if buf[..got].iter().any(|byte| *byte != 0) {
+            return Err(CountError::Refused(
+                "a layer has data after its end-of-archive marker",
+            ));
+        }
+    }
+}
+
+/// Checks the `length key=value` records of a PAX extended header against the allow-list. Returns the
+/// `path` record, which names the next entry.
+fn check_pax_records(data: &[u8]) -> Result<Option<Vec<u8>>, CountError> {
     let malformed = || CountError::Refused("a PAX header is malformed");
-    let mut records = Vec::new();
+    let mut path = None;
     let mut rest = data;
     while !rest.is_empty() {
         let space = rest
@@ -954,14 +1168,30 @@ fn pax_records(data: &[u8]) -> Result<Vec<(String, String)>, CountError> {
         if length <= space + 1 || length > rest.len() {
             return Err(malformed());
         }
-        let record = &rest[space + 1..length];
-        let record = record.strip_suffix(b"\n").ok_or_else(malformed)?;
+        let record = rest[space + 1..length]
+            .strip_suffix(b"\n")
+            .ok_or_else(malformed)?;
         let text = std::str::from_utf8(record).map_err(|_| malformed())?;
         let (key, value) = text.split_once('=').ok_or_else(malformed)?;
-        records.push((key.to_owned(), value.to_owned()));
+        if key.starts_with("GNU.sparse.") {
+            return Err(CountError::Refused("a layer has a sparse tar entry"));
+        }
+        // Extended attributes are refused on purpose (ADR-057 Amendment 1): a file capability in a
+        // tenant's image would be a privilege granted by accident.
+        if key.contains(".xattr.") || key.starts_with("SCHILY.xattr") {
+            return Err(CountError::Refused(
+                "a layer carries extended attributes, which are refused",
+            ));
+        }
+        if !PAX_KEYS.contains(&key) {
+            return Err(CountError::Refused("a PAX record is not allowed"));
+        }
+        if key == "path" {
+            path = Some(value.as_bytes().to_vec());
+        }
         rest = &rest[length..];
     }
-    Ok(records)
+    Ok(path)
 }
 
 /// ADR-077 layers fetch, step 2 (the only step that takes the records). Opens the lease's
@@ -1240,6 +1470,50 @@ mod tests {
         assert_eq!(partial_files(tmp.path()), 0);
     }
 
+    /// Answers "not here" on its first call and serves the bytes after (a holder that failed once).
+    struct FlakyThenGood {
+        bytes: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LayerSource for FlakyThenGood {
+        fn open(&self, _digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(Cursor::new(self.bytes.clone()))))
+        }
+    }
+
+    struct Broken;
+
+    impl LayerSource for Broken {
+        fn open(&self, _digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            Err(std::io::Error::other("the holder is gone"))
+        }
+    }
+
+    #[test]
+    fn a_skipped_holder_is_asked_again_whatever_the_order() {
+        // RH9: the flaky holder says "not here" first; the broken one fails after it. The flaky
+        // holder must be asked again and serve the layer, in either order.
+        let bytes = b"layer bytes".to_vec();
+        let digest = sha256_digest(&bytes);
+        let flaky: SourceRef = Arc::new(FlakyThenGood {
+            bytes: bytes.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let broken: SourceRef = Arc::new(Broken);
+        for order in [
+            vec![Arc::clone(&flaky), Arc::clone(&broken)],
+            vec![Arc::clone(&broken), Arc::clone(&flaky)],
+        ] {
+            let tmp = dir();
+            let fetched = fetch_layer(&digest, &order, tmp.path(), DEFAULT_LAYER_CAP_BYTES);
+            assert!(fetched.is_ok(), "{fetched:?}");
+        }
+    }
+
     #[test]
     fn a_bad_source_is_skipped_and_leaves_no_partial_file() {
         let bytes = b"good".to_vec();
@@ -1358,6 +1632,129 @@ mod lease_image_tests {
     }
 
     // A manifest whose config and layer are real bytes, plus the store holding all of it.
+    /// An image whose manifest names every layer given, in order.
+    fn image_with_layers(layers: &[Vec<u8>]) -> (String, HashMap<String, Vec<u8>>) {
+        let config_bytes = b"config".to_vec();
+        let config = format!("sha256:{}", sha256_hex(&config_bytes));
+        let digests: Vec<String> = layers
+            .iter()
+            .map(|bytes| format!("sha256:{}", sha256_hex(bytes)))
+            .collect();
+        let parsed: Vec<ImageDigest> = digests
+            .iter()
+            .map(|digest| ImageDigest::parse(digest).unwrap())
+            .collect();
+        let layer_refs: Vec<(&str, u64, &ImageDigest)> = layers
+            .iter()
+            .zip(&parsed)
+            .map(|(bytes, digest)| {
+                (
+                    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    bytes.len() as u64,
+                    digest,
+                )
+            })
+            .collect();
+        let manifest = canonical_manifest(
+            "application/vnd.docker.distribution.manifest.v2+json",
+            (
+                "application/vnd.docker.container.image.v1+json",
+                config_bytes.len() as u64,
+                &ImageDigest::parse(&config).unwrap(),
+            ),
+            &layer_refs,
+        );
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let mut store = HashMap::new();
+        store.insert(config, config_bytes);
+        for (digest, bytes) in digests.iter().zip(layers) {
+            store.insert(digest.clone(), bytes.clone());
+        }
+        store.insert(manifest_digest.clone(), manifest);
+        (manifest_digest, store)
+    }
+
+    /// The entry limit is for the whole image too: two layers that each hold two entries are refused
+    /// together under a limit of three, and accepted under four.
+    #[test]
+    fn the_entry_limit_is_counted_over_the_whole_image() {
+        use super::layer_deploy_tests::{archive, gzip, tar_header_named};
+        let dirs = |names: &[&[u8]]| {
+            gzip(&archive(
+                &names
+                    .iter()
+                    .map(|name| tar_header_named(name, 0, b'5').to_vec())
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let first = dirs(&[b"a/", b"b/"]);
+        let second = dirs(&[b"c/", b"d/"]);
+        let limits = |max_entries: u64| ImageLimits {
+            max_entries,
+            ..limits()
+        };
+        let (digest, store) = image_with_layers(std::slice::from_ref(&first));
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        assert!(
+            fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(3), &registry).is_ok()
+        );
+        let (digest, store) = image_with_layers(&[first, second]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let refused = fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(3), &registry);
+        assert!(matches!(refused, Err(LeaseImageError::Limit(_))));
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let (digest, store) = image_with_layers(&[dirs(&[b"a/", b"b/"]), dirs(&[b"c/", b"d/"])]);
+        assert!(
+            fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(4), &registry).is_ok()
+        );
+    }
+
+    /// FN13j: the unpacked limit is for the whole image. Two layers that each pass alone are refused
+    /// together when their sum is past the limit.
+    #[test]
+    fn the_unpacked_limit_is_counted_over_the_whole_image() {
+        use super::layer_deploy_tests::{archive, gzip, tar_file};
+        const MIB: u64 = 1024 * 1024;
+        let first = gzip(&archive(&[tar_file(b"a", &vec![1u8; 600 * 1024])]));
+        let second = gzip(&archive(&[tar_file(b"b", &vec![2u8; 600 * 1024])]));
+        let limits = || ImageLimits {
+            unpacked_bytes: MIB,
+            blob_bytes: 2 * MIB,
+            image_bytes: 4 * MIB,
+            ..limits()
+        };
+        let alone_dir = tempfile::tempdir().unwrap();
+        let (alone_digest, alone_store) = image_with_layers(std::slice::from_ref(&first));
+        let alone_registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        assert!(fetch_image_blobs(
+            &alone_digest,
+            &[src(alone_store)],
+            alone_dir.path(),
+            limits(),
+            &alone_registry,
+        )
+        .is_ok());
+        let both_dir = tempfile::tempdir().unwrap();
+        let (both_digest, both_store) = image_with_layers(&[first, second]);
+        let both_registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let result = fetch_image_blobs(
+            &both_digest,
+            &[src(both_store)],
+            both_dir.path(),
+            limits(),
+            &both_registry,
+        );
+        assert!(matches!(
+            result,
+            Err(LeaseImageError::Limit(
+                "the layers unpack to more than the unpacked limit"
+            ))
+        ));
+    }
+
     fn image() -> (String, HashMap<String, Vec<u8>>, String) {
         let config_bytes = b"config".to_vec();
         // FN13: a layer must be a stream the unpacked-size count can measure, so the fixture layer is
@@ -1779,7 +2176,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let adapter_for = |disk_bytes: u64| LayerFunctionFetch {
-            sources: vec![src(store.clone())],
+            sources: fixed_sources(vec![src(store.clone())]),
             dest_dir: dir.path().to_path_buf(),
             limits: ImageLimits {
                 disk_bytes,
@@ -2241,7 +2638,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let adapter = LayerFunctionFetch {
-            sources: vec![src(store)],
+            sources: fixed_sources(vec![src(store)]),
             dest_dir: dir.path().to_path_buf(),
             limits: limits(),
             registry: registry.clone(),
@@ -2268,7 +2665,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
-                sources: vec![src(store)],
+                sources: fixed_sources(vec![src(store)]),
                 dest_dir: dir.path().to_path_buf(),
                 limits: limits(),
                 registry: Arc::new(RwLock::new(LeaseLayers::new())),
@@ -2290,7 +2687,7 @@ mod lease_image_tests {
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
-                sources: vec![src(store)],
+                sources: fixed_sources(vec![src(store)]),
                 dest_dir: dir.path().to_path_buf(),
                 limits: limits(),
                 registry: registry.clone(),
@@ -2389,11 +2786,52 @@ mod lease_image_tests {
 /// (ADR-077). `live` answers the finalized lease state for a tenant and lease number, and is
 /// asked again at the accept, so nothing is cached.
 pub struct LayerFunctionFetch {
-    pub sources: Vec<SourceRef>,
+    /// Where the layers of one deployment come from. The factory runs once per fetch (per
+    /// deployment), and the sources it returns are dropped when that fetch ends, so one lease's
+    /// grant never serves another (ADR-077 I2, wiring).
+    pub sources: Arc<dyn LayerSourceFactory>,
     pub dest_dir: std::path::PathBuf,
     pub limits: ImageLimits,
     pub registry: Arc<RwLock<LeaseLayers>>,
     pub live: Arc<dyn Fn(crate::TenantAccount, u64) -> LiveRead + Send + Sync>,
+}
+
+/// Why a deployment's sources cannot be built yet, or ever (ADR-077 LY11).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SourceError {
+    /// Not yet: the mailbox did not answer, or the part is not published yet. The function waits.
+    Retry(String),
+    /// Final: the part is invalid or refused. The function is refused with this reason.
+    Refuse(String),
+}
+
+/// The sources of one deployment, built for its lease and tenant.
+pub trait LayerSourceFactory: Send + Sync {
+    /// The sources for this lease, or why none can be built yet or at all. A failure is never
+    /// replaced by another source.
+    fn sources_for(
+        &self,
+        tenant: crate::TenantAccount,
+        lease: u64,
+    ) -> Result<Vec<SourceRef>, SourceError>;
+}
+
+/// A fixed list of sources, the same for every deployment (the dev folder source).
+pub struct FixedSources(pub Vec<SourceRef>);
+
+impl LayerSourceFactory for FixedSources {
+    fn sources_for(
+        &self,
+        _tenant: crate::TenantAccount,
+        _lease: u64,
+    ) -> Result<Vec<SourceRef>, SourceError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A factory over a fixed list of sources, as the dev folder source uses it.
+pub fn fixed_sources(sources: Vec<SourceRef>) -> Arc<dyn LayerSourceFactory> {
+    Arc::new(FixedSources(sources))
 }
 
 impl LayerFunctionFetch {
@@ -2410,7 +2848,15 @@ impl LayerFunctionFetch {
         // digest part only, so a restored function is fetched, not refused as unpinned.
         let manifest_digest = manifest_digest_of(manifest_digest);
         let key = LeaseKey { tenant, lease };
-        let sources: Vec<SourceRef> = self.sources.iter().map(Arc::clone).collect();
+        // The deployment's own sources, built now and dropped when this fetch ends. A refusal
+        // names its reason; nothing falls back to another source.
+        let sources = self
+            .sources
+            .sources_for(tenant, lease)
+            .map_err(|error| match error {
+                SourceError::Retry(reason) => E::NotYet(reason),
+                SourceError::Refuse(reason) => E::Refused(reason),
+            })?;
         let live = || (self.live)(tenant, lease);
         fetch_for_function_cancellable(
             key,
@@ -2456,11 +2902,82 @@ mod function_adapter_tests {
     use super::*;
     use crate::function_tie::{FunctionFetchError, FunctionImageFetch};
 
+    /// A factory that refuses, and counts how often it is asked.
+    struct RefusingFactory(std::sync::atomic::AtomicUsize);
+
+    impl LayerSourceFactory for RefusingFactory {
+        fn sources_for(
+            &self,
+            _tenant: crate::TenantAccount,
+            _lease: u64,
+        ) -> Result<Vec<SourceRef>, SourceError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SourceError::Refuse("the layer part is invalid".to_string()))
+        }
+    }
+
+    /// A factory that asks to be tried again (LY11).
+    struct RetryingFactory;
+
+    impl LayerSourceFactory for RetryingFactory {
+        fn sources_for(
+            &self,
+            _tenant: crate::TenantAccount,
+            _lease: u64,
+        ) -> Result<Vec<SourceRef>, SourceError> {
+            Err(SourceError::Retry("the mailbox did not answer".to_string()))
+        }
+    }
+
+    #[test]
+    fn a_part_not_yet_published_or_a_mailbox_down_is_not_yet_not_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = LayerFunctionFetch {
+            sources: Arc::new(RetryingFactory),
+            dest_dir: dir.path().to_path_buf(),
+            limits: ImageLimits::default(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let tenant = crate::TenantAccount::from_committed_lease([7u8; 32]);
+        let digest = format!("sha256:{}", "c".repeat(64));
+        match adapter.fetch_for_function(tenant, 3, &digest) {
+            Err(FunctionFetchError::NotYet(reason)) => {
+                assert!(reason.contains("mailbox"), "{reason}")
+            }
+            other => panic!("expected not yet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_invalid_part_is_a_final_refusal_with_its_reason_and_nothing_else_is_used() {
+        // The factory runs once per fetch and its refusal is the deployment's answer: the adapter
+        // reports it as a refusal with that reason, and no other source is tried.
+        let dir = tempfile::tempdir().unwrap();
+        let factory = Arc::new(RefusingFactory(std::sync::atomic::AtomicUsize::new(0)));
+        let adapter = LayerFunctionFetch {
+            sources: factory.clone(),
+            dest_dir: dir.path().to_path_buf(),
+            limits: ImageLimits::default(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let tenant = crate::TenantAccount::from_committed_lease([7u8; 32]);
+        let digest = format!("sha256:{}", "c".repeat(64));
+        match adapter.fetch_for_function(tenant, 3, &digest) {
+            Err(FunctionFetchError::Refused(reason)) => {
+                assert!(reason.contains("invalid"), "{reason}")
+            }
+            other => panic!("expected a refusal with its reason, got {other:?}"),
+        }
+        assert_eq!(factory.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn with_no_source_the_adapter_says_not_yet_and_never_ends_the_function() {
         let dir = tempfile::tempdir().unwrap();
         let adapter = LayerFunctionFetch {
-            sources: Vec::new(),
+            sources: fixed_sources(Vec::new()),
             dest_dir: dir.path().to_path_buf(),
             limits: ImageLimits::default(),
             registry: Arc::new(RwLock::new(LeaseLayers::new())),
@@ -2560,7 +3077,7 @@ mod layer_deploy_tests {
         let dir = tempfile::tempdir().unwrap();
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
-                sources: Vec::new(),
+                sources: fixed_sources(Vec::new()),
                 dest_dir: dir.path().to_path_buf(),
                 limits: ImageLimits::default(),
                 registry: Arc::new(RwLock::new(LeaseLayers::new())),
@@ -2577,9 +3094,9 @@ mod layer_deploy_tests {
     }
 
     /// A 512-byte tar header with a valid checksum, for the counting tests.
-    fn tar_header(size: u64, kind: u8) -> [u8; 512] {
+    pub(super) fn tar_header_named(name: &[u8], size: u64, kind: u8) -> [u8; 512] {
         let mut block = [0u8; 512];
-        block[..4].copy_from_slice(b"f.nm");
+        block[..name.len()].copy_from_slice(name);
         block[100..108].copy_from_slice(b"0000644\0");
         block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
         block[148..156].copy_from_slice(b"        ");
@@ -2591,31 +3108,48 @@ mod layer_deploy_tests {
         block
     }
 
-    /// One PAX record, `length key=value\n` with its own length counted in.
-    fn pax_record(key_value: &str) -> Vec<u8> {
-        let body = format!(" {key_value}\n");
-        let mut length = body.len() + 1;
-        loop {
-            let record = format!("{length}{body}");
-            if record.len() == length {
-                return record.into_bytes();
-            }
-            length = record.len();
-        }
+    fn tar_header(size: u64, kind: u8) -> [u8; 512] {
+        tar_header_named(b"f.nm", size, kind)
     }
 
-    fn gzip(data: &[u8]) -> Vec<u8> {
+    /// A regular file entry: its header, its data and the padding that rounds it to a block.
+    pub(super) fn tar_file(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = tar_header_named(name, data.len() as u64, b'0').to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len() + padding(data.len() as u64) as usize, 0);
+        out
+    }
+
+    /// A PAX extended header holding one `length key=value` record, then the entry it applies to.
+    fn pax_file(record: &str) -> Vec<u8> {
+        let body = format!(" {record}\n");
+        let mut length = body.len() + 1;
+        let record = loop {
+            let text = format!("{length}{body}");
+            if text.len() == length {
+                break text.into_bytes();
+            }
+            length = text.len();
+        };
+        let mut out = tar_header_named(b"p", record.len() as u64, b'x').to_vec();
+        out.extend_from_slice(&record);
+        out.resize(out.len() + padding(record.len() as u64) as usize, 0);
+        out
+    }
+
+    /// A complete plain archive: the entries, then the two zero blocks that end it.
+    pub(super) fn archive(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut out: Vec<u8> = entries.concat();
+        out.extend(vec![0u8; 1024]);
+        out
+    }
+
+    pub(super) fn gzip(data: &[u8]) -> Vec<u8> {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(data).unwrap();
         encoder.finish().unwrap()
-    }
-
-    fn padded(data: &[u8]) -> Vec<u8> {
-        let mut out = data.to_vec();
-        out.resize(data.len() + padding(data.len() as u64) as usize, 0);
-        out
     }
 
     fn count_layer(path: &Path, budget: u64) -> Result<u64, CountError> {
@@ -2630,40 +3164,56 @@ mod layer_deploy_tests {
     }
 
     const MIB: u64 = 1024 * 1024;
+    const SPARSE_CLAIM: u64 = (1 << 33) - 1;
 
-    /// FN13: a gzip layer is counted by what it unpacks to, and a small one that unpacks large is
-    /// refused at its budget without being read to the end.
+    fn refused(result: Result<u64, CountError>, reason: &str) -> bool {
+        matches!(result, Err(CountError::Refused(message)) if message == reason)
+    }
+
+    /// FN13: a gzip layer is counted by the bytes it writes, and a small one that writes a lot is
+    /// refused at its budget.
     #[test]
-    fn a_layer_is_counted_by_its_unpacked_size_and_refused_past_the_budget() {
+    fn a_layer_is_counted_by_its_written_bytes_and_refused_past_the_budget() {
         let dir = tempfile::tempdir().unwrap();
-        let bomb = write_layer(&dir, "bomb", &gzip(&vec![0u8; 64 * 1024 * 1024]));
-        // 64 MiB unpacks from a layer of a few kilobytes: refused against a 1 MiB budget.
+        let big = archive(&[tar_file(b"big", &vec![0u8; 64 * 1024 * 1024])]);
+        let bomb = write_layer(&dir, "bomb", &gzip(&big));
+        // 64 MiB is written from a layer of a few kilobytes: refused against a 1 MiB budget.
         assert!(std::fs::metadata(&bomb).unwrap().len() < MIB);
         assert!(matches!(
             count_layer(&bomb, MIB),
             Err(CountError::Refused(_))
         ));
         assert_eq!(count_layer(&bomb, 128 * MIB), Ok(64 * MIB));
-        // An empty layer unpacks to nothing and is never refused for its size.
+        // An empty layer writes nothing and is never refused for its size.
         let empty = write_layer(&dir, "empty", b"");
         assert_eq!(count_layer(&empty, 0), Ok(0));
     }
 
-    /// FN13b: the unpacker reads every gzip member, so a second member is counted too.
+    /// FN13b: a second gzip member, or any byte after the first, is refused: the layer is one stream.
     #[test]
-    fn a_second_gzip_member_is_counted() {
+    fn a_second_gzip_member_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut bytes = gzip(&[0u8; 512]);
-        bytes.extend(gzip(&vec![0u8; 64 * 1024 * 1024]));
+        let mut bytes = gzip(&archive(&[tar_file(b"a", &[1u8; 16])]));
+        bytes.extend(gzip(&archive(&[tar_file(
+            b"b",
+            &vec![0u8; 64 * 1024 * 1024],
+        )])));
         let layer = write_layer(&dir, "two-members", &bytes);
+        assert!(refused(
+            count_layer(&layer, 128 * MIB),
+            "a layer has data after its gzip stream"
+        ));
+        let mut trailer = gzip(&archive(&[tar_file(b"a", &[1u8; 16])]));
+        trailer.extend_from_slice(b"junk");
+        let trailer = write_layer(&dir, "trailer", &trailer);
+        // The decoder may report the junk as a malformed stream first; either way it is refused.
         assert!(matches!(
-            count_layer(&layer, MIB),
+            count_layer(&trailer, MIB),
             Err(CountError::Refused(_))
         ));
-        assert_eq!(count_layer(&layer, 128 * MIB), Ok(64 * MIB + 512));
     }
 
-    /// FN13b: a layer the unpacker would sniff as another compression is refused, not counted as tar.
+    /// FN13b: a layer the unpacker would sniff as another format is refused, not counted as tar.
     #[test]
     fn a_stream_that_is_neither_gzip_nor_tar_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2680,7 +3230,7 @@ mod layer_deploy_tests {
             Err(CountError::Refused(_))
         ));
         // A truncated gzip is a malformed stream, a refusal rather than a read failure.
-        let mut cut = gzip(&vec![0u8; 1024 * 1024]);
+        let mut cut = gzip(&archive(&[tar_file(b"big", &vec![0u8; 1024 * 1024])]));
         cut.truncate(cut.len() / 2);
         let cut = write_layer(&dir, "cut", &cut);
         assert!(matches!(
@@ -2689,74 +3239,158 @@ mod layer_deploy_tests {
         ));
     }
 
-    /// A plain tar layer is counted by its headers and its data, and refused past its budget.
+    /// FN13b: a plain layer whose first bytes are a compression magic is refused. The unpacker
+    /// decompresses such a layer, so its header bytes are not the archive it would write.
     #[test]
-    fn a_plain_tar_layer_is_counted_through_its_headers() {
+    fn a_plain_layer_that_starts_like_a_compressed_stream_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut bytes = tar_header(3072, b'0').to_vec();
-        bytes.extend(vec![7u8; 3072]);
-        let tar = write_layer(&dir, "tar", &bytes);
+        let mut zstd_skippable = archive(&[tar_file(b"x", &[0u8; 8])]);
+        zstd_skippable[..4].copy_from_slice(&[0x50, 0x2a, 0x4d, 0x18]);
+        let layer = write_layer(&dir, "skippable", &zstd_skippable);
+        assert!(matches!(
+            count_layer(&layer, MIB),
+            Err(CountError::Refused(_))
+        ));
+    }
+
+    /// A plain tar layer is counted by its regular files' sizes, and refused past its budget.
+    #[test]
+    fn a_plain_tar_layer_is_counted_by_its_regular_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = write_layer(&dir, "tar", &archive(&[tar_file(b"f", &vec![7u8; 3072])]));
         assert!(matches!(
             count_layer(&tar, 1024),
             Err(CountError::Refused(_))
         ));
-        assert_eq!(count_layer(&tar, 4 * 1024), Ok(512 + 3072));
+        // Each entry costs at least 4 KiB, so the 3 KiB file counts as one block.
+        assert_eq!(count_layer(&tar, 4 * 1024), Ok(MIN_ENTRY_BYTES));
     }
 
-    /// FN13c: a sparse entry is refused even though its stream is 512 bytes; its header claims 8 GiB
-    /// (the largest size an octal field holds), far past the budget.
+    /// FN13c: a sparse entry is refused whatever its stream length; its header claims 8 GiB.
     #[test]
     fn a_sparse_entry_is_refused_whatever_its_stream_length() {
         let dir = tempfile::tempdir().unwrap();
-        let sparse = write_layer(&dir, "sparse", &tar_header((1 << 33) - 1, b'S'));
-        assert_eq!(
-            count_layer(&sparse, MIB),
-            Err(CountError::Refused("a layer has a sparse tar entry"))
+        let sparse = write_layer(
+            &dir,
+            "sparse",
+            &archive(&[tar_header(SPARSE_CLAIM, b'S').to_vec()]),
         );
+        assert!(refused(
+            count_layer(&sparse, MIB),
+            "a layer has a sparse tar entry"
+        ));
     }
 
     /// FN13c: a PAX record that declares a GNU sparse map is refused like the sparse type.
     #[test]
     fn a_pax_sparse_record_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let record = pax_record("GNU.sparse.realsize=1099511627776");
-        let mut bytes = tar_header(record.len() as u64, b'x').to_vec();
-        bytes.extend(padded(&record));
-        bytes.extend(tar_header(0, b'0'));
-        let layer = write_layer(&dir, "pax-sparse", &bytes);
-        assert_eq!(
+        let mut entries = pax_file("GNU.sparse.realsize=1099511627776");
+        entries.extend(tar_header(0, b'0'));
+        let layer = write_layer(&dir, "pax-sparse", &archive(&[entries]));
+        assert!(refused(
             count_layer(&layer, MIB),
-            Err(CountError::Refused("a layer has a sparse tar entry"))
-        );
-    }
-
-    /// The PAX `size` record sets the size the unpacker writes for the next entry, so the walk must
-    /// skip that many bytes and count them, not the header's zero.
-    #[test]
-    fn a_pax_size_record_is_honoured_as_the_unpacker_does() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = pax_record("size=2048");
-        let mut bytes = tar_header(record.len() as u64, b'x').to_vec();
-        bytes.extend(padded(&record));
-        bytes.extend(tar_header(0, b'0'));
-        bytes.extend(vec![9u8; 2048]);
-        let layer = write_layer(&dir, "pax-size", &bytes);
-        assert_eq!(count_layer(&layer, MIB), Ok(512 + 512 + 512 + 2048));
-        assert!(matches!(
-            count_layer(&layer, 1024),
-            Err(CountError::Refused(_))
+            "a layer has a sparse tar entry"
         ));
     }
 
-    /// FN13c: the number of entries is bounded, so bare headers cannot exhaust inodes.
+    /// FN13c, FN13g: a PAX size record would change the size the unpacker writes, so it is refused.
+    /// The size comes from the header only.
+    #[test]
+    fn a_pax_size_record_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = pax_file("size=2048");
+        entries.extend(tar_file(b"f", &[9u8; 2048]));
+        let layer = write_layer(&dir, "pax-size", &archive(&[entries]));
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a PAX record is not allowed"
+        ));
+    }
+
+    /// FN13f: a directory, a symlink or a hardlink that carries data is refused. The data would be
+    /// skipped over by one reader and parsed as entries by another.
+    #[test]
+    fn a_directory_or_link_that_carries_data_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = vec![0u8; 2048];
+        for kind in *b"521" {
+            let mut entry = tar_header_named(b"d/", hidden.len() as u64, kind).to_vec();
+            entry.extend_from_slice(&hidden);
+            let layer = write_layer(&dir, "carry", &archive(&[entry]));
+            assert!(refused(
+                count_layer(&layer, MIB),
+                "a directory or link carries data"
+            ));
+        }
+    }
+
+    /// FN13f: a regular file named like a directory is refused, since readers disagree on its type.
+    #[test]
+    fn a_regular_file_named_like_a_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer(&dir, "slash", &archive(&[tar_file(b"d/", &[0u8; 512])]));
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a regular file is named like a directory"
+        ));
+    }
+
+    /// Extended attributes (`SCHILY.xattr.*`) are refused with their own reason: a file capability in a
+    /// tenant's image is a privilege that must not be granted by accident (ADR-057 Amendment 1).
+    #[test]
+    fn extended_attributes_are_refused_with_their_own_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = pax_file("SCHILY.xattr.security.capability=AAAA");
+        entries.extend(tar_file(b"bin/tool", &[0u8; 16]));
+        let layer = write_layer(&dir, "xattr", &archive(&[entries]));
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a layer carries extended attributes, which are refused"
+        ));
+    }
+
+    /// FN13g: an entry of a type not on the list is refused, whatever it would write.
+    #[test]
+    fn an_entry_of_an_unknown_type_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer(
+            &dir,
+            "char",
+            &archive(&[tar_header_named(b"c", 0, b'3').to_vec()]),
+        );
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a layer has an entry of an unknown type"
+        ));
+    }
+
+    /// FN13f: a layer that does not end with its end-of-archive marker, or has data after it, is
+    /// refused.
+    #[test]
+    fn the_archive_must_end_properly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut open = tar_file(b"f", &[1u8; 16]);
+        let open_layer = write_layer(&dir, "open", &open);
+        assert!(refused(
+            count_layer(&open_layer, MIB),
+            "the layer does not end with an end-of-archive marker"
+        ));
+        open.extend(vec![0u8; 1024]);
+        open.extend(tar_file(b"g", &[2u8; 16]));
+        let after = write_layer(&dir, "after", &open);
+        assert!(refused(
+            count_layer(&after, MIB),
+            "a layer has data after its end-of-archive marker"
+        ));
+    }
+
+    /// FN13g: the number of entries is bounded, so bare headers cannot exhaust inodes.
     #[test]
     fn a_layer_with_too_many_entries_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut bytes = Vec::new();
-        for _ in 0..5 {
-            bytes.extend(tar_header(0, b'0'));
-        }
-        let layer = write_layer(&dir, "headers", &bytes);
+        let entries: Vec<Vec<u8>> = (0..5).map(|_| tar_file(b"x", &[])).collect();
+        let layer = write_layer(&dir, "headers", &archive(&entries));
         let cancel = AtomicBool::new(false);
         assert!(matches!(
             unpacked_bytes_of(&layer, MIB, &cancel, None, 4),
@@ -2764,16 +3398,143 @@ mod layer_deploy_tests {
         ));
         assert_eq!(
             unpacked_bytes_of(&layer, MIB, &cancel, None, 5),
-            Ok(5 * 512)
+            Ok(5 * MIN_ENTRY_BYTES)
         );
     }
 
-    /// FN13d: the count stops at the cancel flag and at the deadline, and a local read error is a
-    /// read error, not a refusal of the layer.
+    /// GNU long names and ordinary directories, links and PAX names and times are allowed: they are
+    /// how ordinary builds write their layers.
+    #[test]
+    fn ordinary_entries_are_counted_by_their_regular_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("dir/{}", "n".repeat(150)).into_bytes();
+        let mut long_name =
+            tar_header_named(b"././@LongLink", long.len() as u64 + 1, b'L').to_vec();
+        long_name.extend_from_slice(&long);
+        long_name.push(0);
+        long_name.resize(long_name.len() + padding(long.len() as u64 + 1) as usize, 0);
+        let mut entries = vec![
+            pax_file("mtime=1700000000"),
+            tar_header_named(b"dir/", 0, b'5').to_vec(),
+            tar_header_named(b"dir/link", 0, b'2').to_vec(),
+            long_name,
+            tar_file(b"dir/data", &[5u8; 700]),
+        ];
+        entries.push(tar_header_named(b"dir/hard", 0, b'1').to_vec());
+        let layer = write_layer(&dir, "ordinary", &gzip(&archive(&entries)));
+        // Four entries, each costing one 4 KiB block whatever its size.
+        assert_eq!(count_layer(&layer, MIB), Ok(4 * MIN_ENTRY_BYTES));
+    }
+
+    /// Run by suite 98 on a layer a real builder wrote, with `FN13_LAYER_FILE` set to its path:
+    /// `cargo test -p agent-core layer_fetch::layer_deploy_tests::layer_file_is_counted -- --ignored --exact --nocapture`.
+    #[test]
+    #[ignore = "run by the e2e suite with FN13_LAYER_FILE"]
+    fn layer_file_is_counted() {
+        let path = std::env::var("FN13_LAYER_FILE").expect("set FN13_LAYER_FILE to a layer file");
+        let cancel = AtomicBool::new(false);
+        let count = unpacked_bytes_of(
+            Path::new(&path),
+            DEFAULT_UNPACKED_CAP_BYTES,
+            &cancel,
+            None,
+            MAX_TAR_ENTRIES,
+        );
+        println!("FN13_LAYER_COUNT {count:?}");
+        assert!(count.is_ok(), "the layer is refused: {count:?}");
+    }
+
+    /// A GNU long-name header naming the entry after it.
+    fn long_name_file(name: &[u8]) -> Vec<u8> {
+        let mut data = name.to_vec();
+        data.push(0);
+        let mut out = tar_header_named(b"././@LongLink", data.len() as u64, b'L').to_vec();
+        out.extend_from_slice(&data);
+        out.resize(out.len() + padding(data.len() as u64) as usize, 0);
+        out
+    }
+
+    /// FN13f: a regular file whose name ends in a slash is refused however the name is given: in the
+    /// header, in a GNU long name, in a PAX path, or in the ustar prefix.
+    #[test]
+    fn a_regular_file_named_with_a_trailing_slash_is_refused_however_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = "a regular file is named like a directory";
+        let via_long = write_layer(
+            &dir,
+            "long",
+            &archive(&[long_name_file(b"d/"), tar_file(b"x", &[0u8; 16])]),
+        );
+        assert!(refused(count_layer(&via_long, MIB), refusal));
+        let via_pax = write_layer(
+            &dir,
+            "pax",
+            &archive(&[pax_file("path=d/"), tar_file(b"x", &[0u8; 16])]),
+        );
+        assert!(refused(count_layer(&via_pax, MIB), refusal));
+        let mut prefixed = tar_header_named(b"", 0, b'0');
+        prefixed[345] = b'd';
+        prefixed[148..156].copy_from_slice(b"        ");
+        let sum: u64 = prefixed.iter().map(|byte| u64::from(*byte)).sum();
+        prefixed[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let via_prefix = write_layer(&dir, "prefix", &archive(&[prefixed.to_vec()]));
+        assert!(refused(count_layer(&via_prefix, MIB), refusal));
+    }
+
+    /// FN13f: the old entry type (a null type byte) is refused outright.
+    #[test]
+    fn the_old_entry_type_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer(
+            &dir,
+            "old",
+            &archive(&[tar_header_named(b"f", 0, 0).to_vec()]),
+        );
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a layer has an old-format entry, which is refused"
+        ));
+    }
+
+    /// FN13j: every entry costs at least 4 KiB, so empty entries count against the budget.
+    #[test]
+    fn every_entry_costs_at_least_4_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let ten: Vec<Vec<u8>> = (0..10).map(|_| tar_file(b"f", &[])).collect();
+        let nine: Vec<Vec<u8>> = (0..9).map(|_| tar_file(b"f", &[])).collect();
+        let budget = 10 * MIN_ENTRY_BYTES - 1;
+        let ten_layer = write_layer(&dir, "ten", &archive(&ten));
+        assert!(refused(
+            count_layer(&ten_layer, budget),
+            "the layers unpack to more than the unpacked limit"
+        ));
+        let nine_layer = write_layer(&dir, "nine", &archive(&nine));
+        assert_eq!(count_layer(&nine_layer, budget), Ok(9 * MIN_ENTRY_BYTES));
+        let dirs = write_layer(
+            &dir,
+            "dirs",
+            &archive(&[
+                tar_header_named(b"a/", 0, b'5').to_vec(),
+                tar_header_named(b"b/", 0, b'5').to_vec(),
+                tar_header_named(b"c/", 0, b'5').to_vec(),
+            ]),
+        );
+        assert!(refused(
+            count_layer(&dirs, 2 * MIN_ENTRY_BYTES),
+            "the layers unpack to more than the unpacked limit"
+        ));
+    }
+
+    /// FN13d: the count stops at the cancel flag and at the deadline, and a missing layer is a read
+    /// error, not a refusal.
     #[test]
     fn cancel_and_the_deadline_stop_the_count() {
         let dir = tempfile::tempdir().unwrap();
-        let bomb = write_layer(&dir, "bomb", &gzip(&vec![0u8; 64 * 1024 * 1024]));
+        let bomb = write_layer(
+            &dir,
+            "bomb",
+            &gzip(&archive(&[tar_file(b"big", &vec![0u8; 64 * 1024 * 1024])])),
+        );
         let cancel = AtomicBool::new(true);
         assert_eq!(
             unpacked_bytes_of(&bomb, 128 * MIB, &cancel, None, MAX_TAR_ENTRIES),
