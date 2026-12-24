@@ -242,6 +242,17 @@ pub trait Executor: Send + Sync {
     ) -> anyhow::Result<String> {
         self.deploy(req).await
     }
+    /// ADR-058: records the managed database's container as the tenant workload's own container, so the
+    /// lease's consumers find the one that runs. The default refuses: an executor that cannot record it
+    /// cannot take a database spec.
+    async fn attach_managed_container(
+        &self,
+        _req: &DeployRequest,
+        _tenant: agent_core::TenantAccount,
+        _container_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this executor cannot record a managed database container")
+    }
     /// The executor's own request checks, run before any layer is fetched for the request (IL11).
     /// The default accepts it.
     async fn check_deploy(&self, _req: &DeployRequest) -> anyhow::Result<()> {

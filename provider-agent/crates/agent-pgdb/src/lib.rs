@@ -639,6 +639,7 @@ pub mod caller;
 pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
+pub mod started;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
 pub use rules::{check_start_files, hba_conf, init_sql, server_command};
 

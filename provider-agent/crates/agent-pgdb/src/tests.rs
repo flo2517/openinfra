@@ -11,12 +11,29 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// Whether `inspect` reports the containers running (after a start, as Docker does).
+    report_running: bool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
     fail_volume: bool,
     fail_isolation: bool,
     fail_disk_quota: bool,
     volume_sizes: Mutex<Vec<Option<i64>>>,
+}
+
+/// The group step, counted: it runs once per start that reaches it.
+#[derive(Default)]
+struct CountingHook {
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl crate::started::StartedHook for CountingHook {
+    async fn started(&self, _id: &str) -> Result<(), String> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// The uid the fake engine reports for the postgres user. As root it is the official image's 999; as
@@ -78,8 +95,13 @@ impl ContainerEngine for FakeEngine {
     }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
         Ok(ContainerObservation {
-            running: false,
-            status: "exited".into(),
+            running: self.report_running,
+            status: if self.report_running {
+                "running"
+            } else {
+                "exited"
+            }
+            .into(),
         })
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -1610,6 +1632,80 @@ mod caller_tests {
         assert!(state.gate_stopped_ids().expect("read").is_empty());
     }
 
+    /// The gate's restart of a database it stopped goes through the group step before it returns.
+    #[tokio::test]
+    async fn the_gates_restart_goes_through_the_group_step() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp54-restart-step");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        assert_eq!(stopped.stopped.len(), 1);
+        // A restart: the memory is gone, and the reads are back at a newer height.
+        let mut fresh = HashMap::new();
+        let back = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let r = DatabasePath {
+            epochs: &back,
+            state,
+            ..path(true, &back, &a)
+        };
+        let hook = std::sync::Arc::new(CountingHook::default());
+        let restart_engine = crate::started::GuardedEngine::new(
+            std::sync::Arc::new(FakeEngine {
+                report_running: true,
+                ..Default::default()
+            }),
+            Some(hook.clone()),
+        );
+        let restarted = recheck_write_gate(&restart_engine, &r, 20_000, &mut fresh)
+            .await
+            .expect("restart");
+        assert_eq!(restarted.restarted, stopped.stopped);
+        assert_eq!(
+            hook.starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the gate's restart goes through the group step"
+        );
+    }
+
     /// ADR-075 Amendment 2: a block without a valid group id is refused before anything is created.
     #[test]
     fn a_block_without_a_valid_group_id_is_refused() {
@@ -2592,6 +2688,37 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 1);
     }
 
+    /// DP54: a database of another chain is not started, and not written to by the gate, until the
+    /// operator confirms the change.
+    #[tokio::test]
+    async fn dp54_a_database_of_another_chain_is_not_started_until_confirmed() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        h.state
+            .bind_chain([1u8; 32])
+            .expect("bind the chain this Agent serves");
+        h.state
+            .settle_workload_chain(
+                DATABASE_ID,
+                agent_core::local_state::RecordChain::Genesis([9u8; 32]),
+            )
+            .expect("name the record's chain");
+
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+        assert!(pass
+            .refused
+            .iter()
+            .any(|(id, r)| id == DATABASE_ID && r.contains("another chain")));
+    }
+
     /// DP50: a refused lease waits a minute before the next look; a failed read starts nothing.
     #[tokio::test]
     async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {
@@ -2693,6 +2820,27 @@ mod start_pass_tests {
             h.admission.start_pass(&mut memory, &gate, Instant::now()),
             stop
         );
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+    }
+
+    /// ADR-058: a tenant's stop retains the database before its container goes. If the Agent stops in
+    /// between, the start loop finds a Retained record with an Active lease and a down container, and it
+    /// must not start the database.
+    #[tokio::test]
+    async fn a_retained_database_is_not_started_after_a_crash_in_the_stop() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut retained = h.state.workload(DATABASE_ID).expect("record");
+        retained.phase = WorkloadPhase::Retained;
+        h.state.store_workload(&retained).expect("retain");
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
         assert!(pass.started.is_empty());
         assert_eq!(starts(&h.engine), 0);
     }

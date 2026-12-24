@@ -470,6 +470,10 @@ pub async fn recheck_write_gate(
             Ok(record) => record,
             Err(_) => continue,
         };
+        // DP54: the gate does not write to a database of another chain until the operator confirms it.
+        if path.state.is_from_another_chain(&record) {
+            continue;
+        }
         let state = memory
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {

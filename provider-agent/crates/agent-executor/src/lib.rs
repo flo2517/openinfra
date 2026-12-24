@@ -2776,6 +2776,18 @@ impl DockerExecutor {
             // ask again.
             return Ok(discarded?);
         }
+        // ADR-058: a tenant's stop of a lease that holds managed databases retains each database before its
+        // container goes: the data stays, and the start loop cannot bring the database back, even if the
+        // Agent stops before the container does.
+        if !agent_core::local_state::is_database_record_id(workload_id) {
+            let until = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0)
+                .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+            self.state
+                .retain_databases_of_lease(&record.lease_id, until)?;
+        }
         record.phase = WorkloadPhase::Stopping;
         self.save_workload(&record)?;
         // Issue #17: a stopped container is also removed, or it stays on the
@@ -5099,6 +5111,51 @@ impl DockerExecutor {
     pub fn operation_lock(&self) -> std::sync::Arc<Mutex<()>> {
         std::sync::Arc::clone(&self.operation_lock)
     }
+
+    /// The step after a managed database's container has started and is running (ADR-058, ADR-035 §3):
+    /// its tenant's security groups, then Running. The same order as an ordinary start (the container
+    /// runs, then its groups, then Running). Called only from the database engine's start, which holds
+    /// the operation lock (DP27), so this does not take it. A start gives the container a new interface,
+    /// so the groups are owed again, even after a restart by Docker or by the Agent. A failure leaves
+    /// the tenant record Failed: the start loop does not start it again, and the container is stopped
+    /// with its data kept.
+    pub async fn managed_started(&self, container_id: &str) -> Result<(), String> {
+        let mut record = self
+            .state
+            .workloads()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|r| {
+                r.container_id.as_deref() == Some(container_id)
+                    && !agent_core::local_state::is_database_record_id(&r.workload_id)
+            })
+            .ok_or_else(|| format!("no tenant record names {container_id}: nothing is started"))?;
+        if !matches!(
+            record.phase,
+            WorkloadPhase::Starting | WorkloadPhase::Running
+        ) {
+            return Err(format!(
+                "the tenant record of {container_id} is {:?}: nothing is started",
+                record.phase
+            ));
+        }
+        record.phase = WorkloadPhase::Starting;
+        record.security_groups_applied = false;
+        self.save_workload(&record)
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = self
+            .apply_security_groups_or_fail(&mut record, container_id)
+            .await
+        {
+            record.phase = WorkloadPhase::Failed;
+            let _ = self.save_workload(&record);
+            return Err(error.to_string());
+        }
+        record.phase = WorkloadPhase::Running;
+        self.save_workload(&record)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -5144,6 +5201,23 @@ impl Executor for DockerExecutor {
         tenant: TenantAccount,
     ) -> Result<String> {
         self.deploy_and_tidy(request, Some(tenant)).await
+    }
+
+    async fn attach_managed_container(
+        &self,
+        request: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        let (mut candidate, _spec) = self.deployment(request)?;
+        candidate.tenant = Some(tenant.account());
+        candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
+        self.state
+            .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.state
+            .attach_database_container(&candidate.workload_id, container_id)?;
+        Ok(())
     }
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
@@ -5547,6 +5621,17 @@ impl Executor for RoutingExecutor {
             Ok(agent_api::proto::Runtime::Vm) => self.deploy(req).await,
             _ => self.docker.deploy_for_tenant(req, tenant).await,
         }
+    }
+
+    async fn attach_managed_container(
+        &self,
+        req: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        self.docker
+            .attach_managed_container(req, tenant, container_id)
+            .await
     }
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
@@ -10955,6 +11040,52 @@ mod tests {
         assert_eq!(calls[1].0, container_id);
     }
 
+    /// The managed database's step (`managed_started`): the groups are applied again on every start, and a
+    /// failure leaves the tenant record Failed, so nothing is Running without its groups.
+    #[tokio::test]
+    async fn managed_started_applies_the_groups_on_every_start_and_a_failure_leaves_the_record_failed(
+    ) {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let workload_id = request.workload_id.clone();
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let calls = || engine.security_group_calls.lock().expect("calls").len();
+        assert_eq!(calls(), 1);
+
+        // A start of the managed container: the record is Starting again, so its groups are owed again.
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        executor.state.store_workload(&record).expect("store");
+        executor
+            .managed_started(&container_id)
+            .await
+            .expect("groups applied");
+        assert_eq!(calls(), 2, "the groups are applied again on the start");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+
+        // A start whose groups fail: the record is Failed, and the step says so.
+        engine
+            .security_group_failures
+            .lock()
+            .expect("failures")
+            .insert(container_id.clone(), "no enforcement".to_string());
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        executor.state.store_workload(&record).expect("store");
+        assert!(executor.managed_started(&container_id).await.is_err());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
     #[tokio::test]
     async fn deploy_rejects_negative_egress_mbps() {
         let directory = tempfile::tempdir().expect("directory");
@@ -13704,6 +13835,53 @@ mod start_gate_tests {
 }
 
 #[cfg(test)]
+mod il4_reference_tests {
+    use super::removable_mirror_reference;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_loopback_mirror_name_with_a_digest_is_removable() {
+        assert!(removable_mirror_reference(&format!(
+            "127.0.0.1:5055/lease/app@{DIGEST}"
+        )));
+        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
+    }
+
+    #[test]
+    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
+        use super::pinned_mirror_parts;
+        let mirror = "127.0.0.1:5055";
+        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
+        for bad in [
+            format!("127.0.0.1:6000/app@{DIGEST}"),
+            format!("evil.example:5055/app@{DIGEST}"),
+            format!("{mirror}/app"),
+            format!("{mirror}/app@sha256:XYZ"),
+            format!("{mirror}/../app@{DIGEST}"),
+        ] {
+            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn anything_else_never_reaches_docker() {
+        for bad in [
+            "evil.example:80/app",
+            "127.0.0.1:5055/../etc",
+            "127.0.0.1:5055/a b",
+            "127.0.0.1:5055/a/../b",
+            "127.0.0.1:5055/app@sha256:XYZ",
+            "127.0.0.1:5055/app?x=1",
+            "app",
+            "",
+        ] {
+            assert!(!removable_mirror_reference(bad), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod passwd_uid_tests {
     use super::passwd_uid;
 
@@ -13760,52 +13938,5 @@ mod passwd_uid_tests {
     fn another_file_is_refused() {
         let archive = tar_entry("group", b'0', PASSWD);
         assert!(passwd_uid(&archive, "postgres").is_err());
-    }
-}
-
-#[cfg(test)]
-mod il4_reference_tests {
-    use super::removable_mirror_reference;
-
-    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn a_loopback_mirror_name_with_a_digest_is_removable() {
-        assert!(removable_mirror_reference(&format!(
-            "127.0.0.1:5055/lease/app@{DIGEST}"
-        )));
-        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
-    }
-
-    #[test]
-    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
-        use super::pinned_mirror_parts;
-        let mirror = "127.0.0.1:5055";
-        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
-        for bad in [
-            format!("127.0.0.1:6000/app@{DIGEST}"),
-            format!("evil.example:5055/app@{DIGEST}"),
-            format!("{mirror}/app"),
-            format!("{mirror}/app@sha256:XYZ"),
-            format!("{mirror}/../app@{DIGEST}"),
-        ] {
-            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn anything_else_never_reaches_docker() {
-        for bad in [
-            "evil.example:80/app",
-            "127.0.0.1:5055/../etc",
-            "127.0.0.1:5055/a b",
-            "127.0.0.1:5055/a/../b",
-            "127.0.0.1:5055/app@sha256:XYZ",
-            "127.0.0.1:5055/app?x=1",
-            "app",
-            "",
-        ] {
-            assert!(!removable_mirror_reference(bad), "{bad}");
-        }
     }
 }
