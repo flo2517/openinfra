@@ -77,18 +77,31 @@ type GrantTerms struct {
 	NotAfter time.Time
 }
 
+// DelegatedCopy is what one holder has of a delegated object. Key opens it: it
+// belongs only inside something sealed for the reader, never in the clear, and
+// the caller zeroes it.
+type DelegatedCopy struct {
+	Holder string
+	BlobID Hash
+	Key    tenantsecrets.DEK
+}
+
 // Delegated is one object of a grant, with what its reader needs to fetch and
-// open it. Key is the object's data key: it belongs only inside something
-// sealed for the reader, never in the clear, and the caller zeroes it.
+// open it, holder by holder.
 type Delegated struct {
 	Name     string
 	ObjectID [tenantsecrets.ObjectIDSize]byte
-	Key      tenantsecrets.DEK
 	// Size is the plaintext size; BlobSize that of the stored blob.
 	Size     uint64
-	BlobID   Hash
 	BlobSize uint64
-	Holders  []string
+	Copies   []DelegatedCopy
+}
+
+// Zero clears the keys of a delegated object.
+func (d *Delegated) Zero() {
+	for i := range d.Copies {
+		d.Copies[i].Key.Zero()
+	}
 }
 
 // Delegate signs a grant to read the named objects, and returns it with what
@@ -113,7 +126,7 @@ func (s *Store) Delegate(names []string, key *GrantKey, terms GrantTerms) (*stor
 	objects := make([]Delegated, 0, len(names))
 	fail := func(err error) (*storagev1.ReadGrant, []Delegated, error) {
 		for i := range objects {
-			objects[i].Key.Zero()
+			objects[i].Zero()
 		}
 		return nil, nil, err
 	}
@@ -128,7 +141,7 @@ func (s *Store) Delegate(names []string, key *GrantKey, terms GrantTerms) (*stor
 		if !ok {
 			return fail(fmt.Errorf("%w: %q", ErrNoSuchObject, name))
 		}
-		if len(e.BlobID) != len(Hash{}) || len(e.ObjectID) != tenantsecrets.ObjectIDSize || e.Size > MaxObjectSize {
+		if !e.wellFormed() {
 			return fail(fmt.Errorf("tenantobjects: the index entry of %q is damaged", name))
 		}
 		if err := checkEntry(s.root, name, e); err != nil {
@@ -139,12 +152,25 @@ func (s *Store) Delegate(names []string, key *GrantKey, terms GrantTerms) (*stor
 		if err != nil {
 			return fail(err)
 		}
-		object := Delegated{
-			Name: name, ObjectID: id, Key: dataKey, Size: e.Size,
-			BlobID: Hash(e.BlobID), BlobSize: blobSize(e.Size), Holders: append([]string(nil), e.Holders...),
+		object := Delegated{Name: name, ObjectID: id, Size: e.Size, BlobSize: blobSize(e.Size)}
+		for i, holder := range e.Holders {
+			key, err := e.copyKey(dataKey, i)
+			if err != nil {
+				object.Zero()
+				dataKey.Zero()
+				return fail(err)
+			}
+			object.Copies = append(object.Copies, DelegatedCopy{Holder: holder, BlobID: e.blobID(i), Key: key})
 		}
+		dataKey.Zero()
 		objects = append(objects, object)
-		granted = append(granted, &storagev1.GrantedBlob{BlobId: object.BlobID[:], SizeBytes: object.BlobSize})
+		for _, h := range e.blobs() {
+			granted = append(granted, &storagev1.GrantedBlob{BlobId: h.blob, SizeBytes: object.BlobSize})
+		}
+		if len(granted) > MaxGrantBlobs {
+			return fail(fmt.Errorf("tenantobjects: a grant lists at most %d blobs, one for each holder of an object "+
+				"that has a ciphertext per holder: name fewer objects", MaxGrantBlobs))
+		}
 	}
 	grant, err := signGrant(key, terms, granted)
 	if err != nil {
