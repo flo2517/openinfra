@@ -86,6 +86,10 @@ type OwnIntakeConfig struct {
 	RecordCheck OwnRecordCheck // nil: nothing is opened
 	CNAMECheck  OwnCNAMECheck  // nil: nothing is opened
 	Table       *ownname.Table
+	// LeaseOver, when set, is called once the sweep gets a clear answer that a lease has
+	// ended. Wire it to RouteBuilder.LeaseOver so the route drops too. Nil closes the
+	// lease's names only.
+	LeaseOver func(lease uint64)
 	// StatePath keeps the declarations and the revision floor (DN27). Empty keeps them in
 	// memory only.
 	StatePath string
@@ -167,6 +171,8 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 // be called only when the finalized chain says the lease is over, or its pin or statement
 // is lost (DN29). A route that is merely dropped does not end a lease's names.
 func (in *OwnIntake) LeaseEnded(lease uint64) int {
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
 	in.mu.Lock()
 	for name, d := range in.decls {
 		if d.Lease == lease {
@@ -506,11 +512,31 @@ func (in *OwnIntake) Sweep(ctx context.Context) {
 	ctx = WithFinalizedHead(ctx, hash)
 	in.mu.Lock()
 	names := make([]string, 0, len(in.decls))
-	for n := range in.decls {
+	leases := map[uint64]bool{}
+	for n, d := range in.decls {
 		names = append(names, n)
+		leases[d.Lease] = true
 	}
 	in.mu.Unlock()
 	sort.Strings(names)
+	// A lease the finalized chain clearly says is over ends its names and its route. An
+	// unreadable or unknown lease closes nothing here.
+	ids := make([]uint64, 0, len(leases))
+	for l := range leases {
+		ids = append(ids, l)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, lease := range ids {
+		facts, found, err := in.cfg.Leases.LeaseFacts(ctx, lease)
+		if err != nil || !found || !facts.Over {
+			continue
+		}
+		if in.cfg.LeaseOver != nil {
+			in.cfg.LeaseOver(lease)
+		} else {
+			in.LeaseEnded(lease)
+		}
+	}
 	for _, n := range names {
 		in.sweepOne(ctx, n, number)
 	}
@@ -566,6 +592,12 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 	}
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
+	in.mu.Lock()
+	_, still := in.decls[name]
+	in.mu.Unlock()
+	if !still {
+		return // the lease ended while the lookup ran: nothing is opened (DN29)
+	}
 	next := ownname.DecideName(d.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
 	switch next.Routed {
 	case "":
