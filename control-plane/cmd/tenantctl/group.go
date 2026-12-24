@@ -168,6 +168,27 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	commitment := tenantclient.GroupCommitment(hashes)
+	submit := tenantclient.GroupSubmitOptions{
+		Replicas: specs,
+		Salts:    salts,
+		Params: tenantclient.ScheduleParams{
+			Profile:          uint8(profileV),
+			CPUMillicores:    uint32(cpu),
+			RAMMB:            *ramMB,
+			StorageGB:        *storageGB,
+			Zone:             *zone,
+			MinReputationBps: uint16(reputation),
+			RequiresVM:       *requiresVM,
+			DurationBlocks:   uint32(duration),
+			DeliveryLocators: locators,
+		},
+		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
+		PollInterval: time.Second,
+	}
+	placed, err := client.GroupPlaced(ctx, submit)
+	if err != nil {
+		return err
+	}
 	free, err := client.FreeBalance(ctx)
 	if err != nil {
 		return fmt.Errorf("read the free balance: %w", err)
@@ -184,27 +205,13 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "deposit:       %d per replica, %d in total (held per lease, released when the lease ends)\n", perReplica, total)
 	fmt.Fprintf(out, "free balance:  %d\n", free)
 	fmt.Fprintln(out, "transaction fee: added by the chain on top of the deposit; not shown (this client does not compute it)")
-	if free < total {
+	if placed {
+		fmt.Fprintln(out, "already placed: this request is on chain; resuming delivery (no deposit check, no second signature or fee)")
+	} else if free < total {
 		return fmt.Errorf("the free balance %d cannot hold the %d deposit: fund the account first (tenantctl balance; deployments/scripts/fund-dev-providers.sh)", free, total)
 	}
 
-	result, err := tenantclient.SubmitGroup(ctx, client, tenantclient.GroupSubmitOptions{
-		Replicas: specs,
-		Salts:    salts,
-		Params: tenantclient.ScheduleParams{
-			Profile:          uint8(profileV),
-			CPUMillicores:    uint32(cpu),
-			RAMMB:            *ramMB,
-			StorageGB:        *storageGB,
-			Zone:             *zone,
-			MinReputationBps: uint16(reputation),
-			RequiresVM:       *requiresVM,
-			DurationBlocks:   uint32(duration),
-			DeliveryLocators: locators,
-		},
-		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
-		PollInterval: time.Second,
-	})
+	result, err := tenantclient.SubmitGroup(ctx, client, submit)
 	if result.Commitment != ([32]byte{}) {
 		fmt.Fprintf(out, "commitment:    %x\n", result.Commitment)
 	}

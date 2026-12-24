@@ -14,9 +14,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -118,36 +120,48 @@ func GroupCommitment(specHashes [][32]byte) [32]byte {
 // It checks the arguments before any RPC call, refuses clearly when the chain
 // lacks the call, signs the call with the tenant's own key, and reports success
 // only after the group record is finalized and each lease matches its spec.
-func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (GroupResult, error) {
+// groupPlan is one group request built and checked before anything is signed.
+type groupPlan struct {
+	result      GroupResult
+	specs       [][]byte
+	hashes      [][32]byte
+	call        []byte
+	version     blockchainbridge.RuntimeVersion
+	requestHash [32]byte
+}
+
+// planGroup builds the request: the replicas, the commitment and the call. It
+// reads the chain (call, runtime version) but signs nothing.
+func (c *Client) planGroup(ctx context.Context, opts GroupSubmitOptions) (groupPlan, error) {
 	var result GroupResult
 	n := len(opts.Replicas)
 	if n < 1 || n > blockchainbridge.MaxReplicasPerGroup {
-		return result, ErrGroupReplicas
+		return groupPlan{result: result}, ErrGroupReplicas
 	}
 	if len(opts.Salts) != 0 && len(opts.Salts) != n {
-		return result, fmt.Errorf("tenantclient: %d salts for %d replicas (give one per replica, or none)", len(opts.Salts), n)
+		return groupPlan{result: result}, fmt.Errorf("tenantclient: %d salts for %d replicas (give one per replica, or none)", len(opts.Salts), n)
 	}
 	if len(opts.Params.DeliveryLocators) == 0 {
-		return result, errors.New("tenantclient: at least one delivery locator is required (ADR-045 §4)")
+		return groupPlan{result: result}, errors.New("tenantclient: at least one delivery locator is required (ADR-045 §4)")
 	}
 	if len(opts.Params.DeliveryLocators) > MaxDeliveryLocators {
-		return result, ErrTooManyLocators
+		return groupPlan{result: result}, ErrTooManyLocators
 	}
 	for _, locator := range opts.Params.DeliveryLocators {
 		if len(locator) > LocatorLen {
-			return result, ErrLocatorTooLong
+			return groupPlan{result: result}, ErrLocatorTooLong
 		}
 	}
 
 	if err := CheckGroupCall(ctx, c); err != nil {
-		return result, err
+		return groupPlan{result: result}, err
 	}
 	version, err := c.RuntimeVersion(ctx)
 	if err != nil {
-		return result, err
+		return groupPlan{result: result}, err
 	}
 	if err := c.EnsureVersion(ctx); err != nil {
-		return result, err
+		return groupPlan{result: result}, err
 	}
 
 	specs := make([][]byte, n)
@@ -155,7 +169,7 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	seen := make(map[[32]byte]struct{}, n)
 	for i := range opts.Replicas {
 		if err := ValidateSpecLimits(opts.Replicas[i]); err != nil {
-			return result, fmt.Errorf("replica %d: %w", i, err)
+			return groupPlan{result: result}, fmt.Errorf("replica %d: %w", i, err)
 		}
 		salt := []byte(nil)
 		if len(opts.Salts) != 0 {
@@ -163,19 +177,19 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		} else {
 			salt = make([]byte, 32)
 			if _, err := rand.Read(salt); err != nil {
-				return result, err
+				return groupPlan{result: result}, err
 			}
 		}
 		spec, err := BuildSpecBytes(opts.Replicas[i], salt)
 		if err != nil {
-			return result, fmt.Errorf("replica %d: %w", i, err)
+			return groupPlan{result: result}, fmt.Errorf("replica %d: %w", i, err)
 		}
 		hash, err := SpecHash(spec)
 		if err != nil {
-			return result, err
+			return groupPlan{result: result}, err
 		}
 		if _, dup := seen[hash]; dup {
-			return result, ErrGroupDuplicateSpec
+			return groupPlan{result: result}, ErrGroupDuplicateSpec
 		}
 		seen[hash] = struct{}{}
 		specs[i], hashes[i] = spec, hash
@@ -210,19 +224,46 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		Shared:           shared,
 	}, blockchainbridge.SpecVersionTenantV2)
 	if err != nil {
-		return result, err
+		return groupPlan{result: result}, err
 	}
 
+	return groupPlan{result: result, specs: specs, hashes: hashes, call: call, version: version,
+		requestHash: blockchainbridge.ReplicaGroupRequestHash(call)}, nil
+}
+
+// SubmitGroup places a replica group: it signs and submits the call once, waits
+// for the group record, then delivers each replica's sealed spec. A group that
+// is already placed by this request is resumed: it is not signed again.
+func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (GroupResult, error) {
+	plan, err := c.planGroup(ctx, opts)
+	if err != nil {
+		return plan.result, err
+	}
+	result, specs, hashes, call, version := plan.result, plan.specs, plan.hashes, plan.call, plan.version
+	n := len(opts.Replicas)
 	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return result, err
 	}
-	nonce, err := c.AccountNonce(ctx)
+	placed, err := c.groupRecordMatches(ctx, result.Commitment, plan.requestHash)
 	if err != nil {
 		return result, err
 	}
-	if _, err := c.SignAndSubmit(ctx, call, nonce, version, genesis); err != nil {
-		return result, fmt.Errorf("submit schedule_replica_group: %w", err)
+	var submitted string
+	var sinceBlock uint64
+	if !placed {
+		nonce, err := c.AccountNonce(ctx)
+		if err != nil {
+			return result, err
+		}
+		sinceBlock, err = blockchainbridge.FinalizedNumber(ctx, c.rpc)
+		if err != nil {
+			return result, fmt.Errorf("finalized block before submit: %w", err)
+		}
+		submitted, err = c.SignAndSubmit(ctx, call, nonce, version, genesis)
+		if err != nil {
+			return result, fmt.Errorf("submit schedule_replica_group: %w", err)
+		}
 	}
 
 	timeout := opts.WaitTimeout
@@ -233,8 +274,13 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	if poll <= 0 {
 		poll = time.Second
 	}
-	requestHash := blockchainbridge.ReplicaGroupRequestHash(call)
-	leases, err := c.waitForScheduledGroup(ctx, result.Commitment, requestHash, hashes, timeout, poll)
+	leases, err := c.waitForScheduledGroup(ctx, result.Commitment, plan.requestHash, hashes, timeout, poll)
+	if errors.Is(err, ErrTimedOut) {
+		// No record: the call was refused or never included. Say which, by the
+		// pallet's error name when the block shows one.
+		return result, fmt.Errorf("the group record did not appear: %s (the request was submitted; re-running with the SAME salts is the same request)",
+			c.explainSubmission(ctx, submitted, sinceBlock))
+	}
 	if err != nil {
 		return result, fmt.Errorf("wait for the group record: %w (the request was submitted; re-running with the SAME salts is the same request)", err)
 	}
@@ -262,6 +308,31 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		return result, errors.Join(failures...)
 	}
 	return result, nil
+}
+
+// explainSubmission reports how the submitted extrinsic fared on chain, from its
+// first finalized block after sinceBlock: its pallet error by name when it
+// failed, or why no outcome is known yet.
+func (c *Client) explainSubmission(ctx context.Context, submitted string, sinceBlock uint64) string {
+	raw, err := hex.DecodeString(strings.TrimPrefix(submitted, "0x"))
+	if err != nil || len(raw) != 32 {
+		return "the node returned an unreadable extrinsic hash " + submitted
+	}
+	var hash [32]byte
+	copy(hash[:], raw)
+	octx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	outcome := c.extrinsicOutcome
+	if outcome == nil {
+		outcome = func(ctx context.Context, hash [32]byte, since uint64) (string, error) {
+			return blockchainbridge.ExtrinsicOutcome(ctx, c.rpc, hash, since)
+		}
+	}
+	text, err := outcome(octx, hash, sinceBlock)
+	if err != nil {
+		return "no finalized outcome for the extrinsic (" + err.Error() + ")"
+	}
+	return "the extrinsic was " + text
 }
 
 // waitForScheduledGroup polls the group record at the finalized head until it
@@ -443,4 +514,36 @@ func CheckGroupCall(ctx context.Context, c *Client) error {
 		return ErrGroupSchedulingDisabled
 	}
 	return nil
+}
+
+// GroupPlaced reports whether this exact request is already on chain under its
+// commitment, so a retry can skip the deposit check and the signature and go on
+// to delivery. A record under the same commitment with other terms is refused.
+func (c *Client) GroupPlaced(ctx context.Context, opts GroupSubmitOptions) (bool, error) {
+	plan, err := c.planGroup(ctx, opts)
+	if err != nil {
+		return false, err
+	}
+	return c.groupRecordMatches(ctx, plan.result.Commitment, plan.requestHash)
+}
+
+// groupRecordMatches reads the group record at the finalized head: found and
+// placed with this request's hash is true; found with other terms is refused.
+func (c *Client) groupRecordMatches(ctx context.Context, commitment, requestHash [32]byte) (bool, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return false, err
+	}
+	value, found, err := c.rpc.Storage(ctx, blockchainbridge.ScheduledGroupStorageKey(c.Account(), commitment), head)
+	if err != nil || !found {
+		return false, err
+	}
+	gotRequest, _, _, err := blockchainbridge.DecodeScheduledGroup(value)
+	if err != nil {
+		return false, err
+	}
+	if gotRequest != requestHash {
+		return false, ErrGroupOtherTerms
+	}
+	return true, nil
 }
