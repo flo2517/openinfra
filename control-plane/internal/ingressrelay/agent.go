@@ -185,7 +185,8 @@ func (l *link) read() {
 			if err != nil {
 				return
 			}
-			if err := l.relay.SetLine(line); err != nil {
+			// A refused line ends only that line (LH33): an expired or refused line does not end the link.
+			if err := l.relay.SetLine(line); err != nil && !errors.Is(err, ErrRefused) && !errors.Is(err, ErrMalformed) {
 				return
 			}
 		case "remove":

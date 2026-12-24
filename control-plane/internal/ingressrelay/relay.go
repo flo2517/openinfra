@@ -70,10 +70,16 @@ type Relay struct {
 	lost bool
 
 	mu       sync.Mutex
-	entries  map[uint64]*entry
+	entries  map[lineKey]*entry
 	total    int
 	pending  int
 	prefixes map[string]int
+}
+
+// lineKey names a line: one per lease and gateway (LH31). A lease may have up to four lines.
+type lineKey struct {
+	lease   uint64
+	gateway [32]byte
 }
 
 type entry struct {
@@ -85,6 +91,9 @@ type entry struct {
 type conn struct {
 	lease   uint64
 	gateway [32]byte
+	key     lineKey
+	// entry is the line the opening was made against; admission refuses a line that was replaced (LH32).
+	entry   *entry
 	client  net.Conn
 	backend net.Conn
 	once    sync.Once
@@ -101,7 +110,7 @@ func (c *conn) close() {
 
 // New makes a relay with the given limits and container checker.
 func New(lim Limits, checker Checker) *Relay {
-	return &Relay{lim: lim, checker: checker, entries: map[uint64]*entry{}, prefixes: map[string]int{}}
+	return &Relay{lim: lim, checker: checker, entries: map[lineKey]*entry{}, prefixes: map[string]int{}}
 }
 
 // SetLine adds or replaces a lease's line. A changed line closes the lease's open connections.
@@ -114,15 +123,16 @@ func (r *Relay) SetLine(l Line) error {
 	if r.lost || (l.Expires != 0 && time.Now().Unix() >= l.Expires) {
 		return ErrRefused
 	}
-	if e, ok := r.entries[l.Lease]; ok {
+	key := lineKey{lease: l.Lease, gateway: l.Gateway}
+	if e, ok := r.entries[key]; ok {
 		if e.line.HostPort == l.HostPort && e.line.Container == l.Container && e.line.ContainerID == l.ContainerID &&
 			e.line.ContainerPort == l.ContainerPort && e.line.Gateway == l.Gateway && e.line.Digest == l.Digest &&
 			e.line.Provider == l.Provider && e.line.Genesis == l.Genesis && string(e.line.GatewayKey) == string(l.GatewayKey) {
 			return nil
 		}
-		r.closeLocked(l.Lease)
+		r.closeLocked(key)
 	}
-	r.entries[l.Lease] = &entry{line: l, conns: map[*conn]struct{}{}, perGW: map[[32]byte]int{}}
+	r.entries[key] = &entry{line: l, conns: map[*conn]struct{}{}, perGW: map[[32]byte]int{}}
 	return nil
 }
 
@@ -130,23 +140,36 @@ func (r *Relay) SetLine(l Line) error {
 func (r *Relay) RemoveLine(lease uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.closeLocked(lease)
-	delete(r.entries, lease)
+	for k := range r.entries {
+		if k.lease == lease {
+			r.closeLocked(k)
+			delete(r.entries, k)
+		}
+	}
+}
+
+// RemoveGateway drops one line of a lease and closes its connections (LH33: only that line).
+func (r *Relay) RemoveGateway(lease uint64, gateway [32]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := lineKey{lease: lease, gateway: gateway}
+	r.closeLocked(k)
+	delete(r.entries, k)
 }
 
 // CloseAll drops every line and closes every connection. The relay calls it when it loses the Agent.
 func (r *Relay) CloseAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for lease := range r.entries {
-		r.closeLocked(lease)
+	for k := range r.entries {
+		r.closeLocked(k)
 	}
-	r.entries = map[uint64]*entry{}
+	r.entries = map[lineKey]*entry{}
 }
 
 // closeLocked closes a lease's connections. The caller holds r.mu.
-func (r *Relay) closeLocked(lease uint64) {
-	e, ok := r.entries[lease]
+func (r *Relay) closeLocked(key lineKey) {
+	e, ok := r.entries[key]
 	if !ok {
 		return
 	}
@@ -223,7 +246,7 @@ func (r *Relay) Handle(c net.Conn) {
 		return
 	}
 	r.mu.Lock()
-	e, ok := r.entries[op.Lease]
+	e, ok := r.entries[lineKey{lease: op.Lease, gateway: op.Gateway}]
 	var line Line
 	if ok {
 		line = e.line
@@ -260,7 +283,7 @@ func (r *Relay) Handle(c net.Conn) {
 
 	// Admission: the lease's line may have changed while the signature was checked, so the
 	// check is against the line now.
-	cn := &conn{lease: op.Lease, gateway: op.Gateway, client: c}
+	cn := &conn{lease: op.Lease, gateway: op.Gateway, client: c, key: lineKey{lease: op.Lease, gateway: op.Gateway}, entry: e}
 	if !r.admit(cn) {
 		c.Close()
 		return
@@ -316,8 +339,8 @@ func (r *Relay) releasePending(prefix string) {
 func (r *Relay) admit(cn *conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.entries[cn.lease]
-	if !ok {
+	e, ok := r.entries[cn.key]
+	if !ok || e != cn.entry {
 		return false
 	}
 	if len(e.conns) >= r.lim.PerLease || e.perGW[cn.gateway] >= r.lim.PerGatewayLease || r.total >= r.lim.PerAgent {
@@ -333,8 +356,8 @@ func (r *Relay) admit(cn *conn) bool {
 func (r *Relay) attach(cn *conn, backend net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.entries[cn.lease]
-	if !ok {
+	e, ok := r.entries[cn.key]
+	if !ok || e != cn.entry {
 		return false
 	}
 	if _, admitted := e.conns[cn]; !admitted {
@@ -347,7 +370,7 @@ func (r *Relay) attach(cn *conn, backend net.Conn) bool {
 func (r *Relay) release(cn *conn) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e, ok := r.entries[cn.lease]; ok {
+	if e, ok := r.entries[cn.key]; ok {
 		if _, admitted := e.conns[cn]; admitted {
 			delete(e.conns, cn)
 			e.perGW[cn.gateway]--
