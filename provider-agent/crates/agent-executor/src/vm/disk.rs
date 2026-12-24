@@ -70,14 +70,53 @@ fn virtual_size_from_header(header: &[u8; HEADER_LEN]) -> Result<u64, ExecutorEr
 /// Copies `source` to a new `destination`. An existing file there is never overwritten, so a
 /// planted link or a leftover copy is refused rather than followed.
 pub fn copy_new(source: &Path, destination: &Path) -> std::io::Result<u64> {
+    copy_new_for(source, destination, None, 0o600)
+}
+
+/// Copies `source` to a new file at `destination`, which must not exist. The file is opened
+/// without following a link and, when `owner` is given, handed to that account and mode
+/// through its descriptor (fchown, fchmod) before any byte is written. A path is never
+/// changed after it is opened, so a link swapped in later cannot redirect the hand-off.
+pub fn copy_new_for(
+    source: &Path,
+    destination: &Path,
+    owner: Option<(u32, u32)>,
+    mode: u32,
+) -> std::io::Result<u64> {
     let mut from = File::open(source)?;
-    let mut to = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
+    let mut to = create_new_no_follow(destination)?;
+    if let Some((uid, gid)) = owner {
+        hand_over_fd(&to, uid, gid, mode)?;
+    }
     let copied = std::io::copy(&mut from, &mut to)?;
     to.flush()?;
     Ok(copied)
+}
+
+/// Creates `path` (which must not exist) without following a link in its last component.
+pub fn create_new_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// fchown and fchmod on an open file or folder: the hand-off by descriptor (VH10).
+pub fn hand_over_fd(file: &File, uid: u32, gid: u32, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    // SAFETY: fd is an open descriptor owned by `file`, which outlives both calls.
+    if unsafe { libc::fchown(fd, uid, gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

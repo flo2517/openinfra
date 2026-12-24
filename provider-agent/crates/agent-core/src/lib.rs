@@ -1073,6 +1073,10 @@ pub struct ExecutorSettings {
     /// its own hard ceiling.
     #[serde(default = "default_vm_disk_limit_bytes")]
     pub vm_disk_limit_bytes: u64,
+    /// ADR-079 amendment 1: the subnet the VMs' /30s are cut from, one per slot. No
+    /// default: the VM backend refuses to start without it.
+    #[serde(default)]
+    pub vm_subnet: Option<String>,
     /// ADR-033 §7 / issue #168 point 4: the operator's explicit opt-in to
     /// running the VM execution backend at all, distinct from
     /// `max_vm_workloads`. The ADR is explicit that hardware capability
@@ -1092,13 +1096,16 @@ pub struct ExecutorSettings {
     /// `agent_executor::vm::cloud_hypervisor::VmmSecurityPolicy`.
     #[serde(default = "default_setpriv_binary")]
     pub setpriv_binary: PathBuf,
-    /// Dedicated unprivileged user/group the VMM process runs as -- never
-    /// root, never the Agent's own uid (ADR-033 §6). The operator
-    /// provisions this account; the Agent does not create it.
-    #[serde(default = "default_vmm_account")]
-    pub vmm_user: String,
-    #[serde(default = "default_vmm_account")]
-    pub vmm_group: String,
+    /// ADR-079 amendment 1 (per-VM ids): the numeric uid and gid range the VMs run as,
+    /// written `START-END`. Slot N runs as START+N (uid and gid). Reserved by the operator
+    /// for the VMs alone: no default, the VM backend refuses to start without it, and the
+    /// range must not overlap an existing user, group, or subordinate range.
+    #[serde(default)]
+    pub vm_id_range: Option<String>,
+    /// The firmware every VM boots (hypervisor-fw or CLOUDHV.fd). No default: the VM backend
+    /// refuses to start unless the operator names a file that exists.
+    #[serde(default)]
+    pub vm_firmware: Option<PathBuf>,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules).
     #[serde(default = "default_vmm_kvm_group")]
@@ -1122,7 +1129,9 @@ fn default_cloud_hypervisor_binary() -> PathBuf {
 }
 
 fn default_vm_sockets_dir() -> PathBuf {
-    PathBuf::from(".openinfra-state/vm-sockets")
+    // VH2: outside the Agent's state directory, which is root-only, so the VMM account can
+    // reach its own folder.
+    PathBuf::from("/var/lib/openinfra-vm")
 }
 
 fn default_vm_disk_limit_bytes() -> u64 {
@@ -1144,10 +1153,6 @@ pub fn default_isolation_probe_image() -> String {
 
 fn default_secrets_dir() -> PathBuf {
     PathBuf::from("/run/openinfra/secrets")
-}
-
-fn default_vmm_account() -> String {
-    "openinfra-vmm".to_string()
 }
 
 fn default_vmm_kvm_group() -> String {
@@ -1180,12 +1185,13 @@ impl Default for ExecutorSettings {
             cloud_hypervisor_binary: default_cloud_hypervisor_binary(),
             vm_sockets_dir: default_vm_sockets_dir(),
             vm_disk_limit_bytes: default_vm_disk_limit_bytes(),
+            vm_subnet: None,
             // ADR-033 §7: off by default even on KVM-capable hardware --
             // see this field's own doc comment.
             vm_enabled: false,
             setpriv_binary: default_setpriv_binary(),
-            vmm_user: default_vmm_account(),
-            vmm_group: default_vmm_account(),
+            vm_id_range: None,
+            vm_firmware: None,
             vmm_kvm_group: default_vmm_kvm_group(),
         }
     }
