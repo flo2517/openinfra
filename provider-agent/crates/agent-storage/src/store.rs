@@ -43,8 +43,47 @@ fn journal_bytes(length: u64) -> u64 {
 /// content, its leaf cache and its challenge leaf cache, each in whole blocks.
 pub(crate) fn disk_bytes(size: u64) -> u64 {
     let blocks = |bytes: u64| bytes.div_ceil(DISK_BLOCK) * DISK_BLOCK;
-    let challenge = blocks(size.div_ceil(challenge::LEAF_BYTES as u64) * 32);
+    let challenge = blocks(challenge_cache_bytes(size));
     blocks(size) + blocks(merkle::leaf_count(size) * 32) + challenge
+}
+
+/// The number of challenge leaves of a blob of `size` bytes.
+fn challenge_count(size: u64) -> u64 {
+    size.div_ceil(challenge::LEAF_BYTES as u64)
+}
+
+/// The size of a blob's challenge cache: its whole challenge tree.
+fn challenge_cache_bytes(size: u64) -> u64 {
+    let leaves = usize::try_from(challenge_count(size)).unwrap_or(usize::MAX);
+    32 * merkle::level_sizes(leaves)
+        .map(|len| len as u64)
+        .sum::<u64>()
+}
+
+/// The path of leaf `index` read from a cached tree of `leaves` leaves, or
+/// `None` if the cache does not have the size of one. The caller checks the
+/// path against the root.
+fn cached_path(cache: &Path, leaves: usize, index: usize, bytes: u64) -> Option<Vec<Hash>> {
+    use std::io::{Read, Seek};
+
+    let mut file = std::fs::File::open(cache).ok()?;
+    if file.metadata().ok()?.len() != bytes {
+        return None;
+    }
+    let (mut at, mut offset) = (index, 0u64);
+    let mut path = Vec::new();
+    for len in merkle::level_sizes(leaves) {
+        if at ^ 1 < len {
+            let mut sibling = [0; 32];
+            file.seek(io::SeekFrom::Start(offset + 32 * (at ^ 1) as u64))
+                .ok()?;
+            file.read_exact(&mut sibling).ok()?;
+            path.push(sibling);
+        }
+        offset += 32 * len as u64;
+        at >>= 1;
+    }
+    Some(path)
 }
 
 /// What the operator allows.
@@ -523,6 +562,51 @@ impl Store {
         Ok((leaf, path))
     }
 
+    /// One challenge leaf of a blob and its path to `root`, the blob's
+    /// challenge root. It reads the path from the cached tree and hashes only
+    /// that, so that a challenge costs the same however large the blobs are; a
+    /// cache that no longer gives `root` is rebuilt from the blob.
+    pub async fn challenge_sample(
+        &self,
+        tenant: &TenantKey,
+        id: &Hash,
+        root: &Hash,
+        index: u64,
+    ) -> Result<(Vec<u8>, Vec<Hash>), StoreError> {
+        let size = self.size(tenant, id).await?;
+        let count = challenge_count(size);
+        if index >= count {
+            return Err(StoreError::NoSuchLeaf);
+        }
+        let leaf = self.read_challenge_leaf(tenant, id, index).await?;
+        let cache = self.challenge_path(tenant, id);
+        let (leaves, at) = (
+            usize::try_from(count).map_err(|_| StoreError::NoSuchLeaf)?,
+            usize::try_from(index).map_err(|_| StoreError::NoSuchLeaf)?,
+        );
+        let bytes = challenge_cache_bytes(size);
+        let cached = tokio::task::spawn_blocking(move || cached_path(&cache, leaves, at, bytes))
+            .await
+            .map_err(io::Error::other)?;
+        let gives_root = |leaf: &[u8], path: &[Hash]| {
+            merkle::root_from_path(leaf, index, count, path).as_ref() == Some(root)
+        };
+        if let Some(path) = cached {
+            if gives_root(&leaf, &path) {
+                return Ok((leaf, path));
+            }
+        }
+        // Read whole, checked against the identifier, and cached again.
+        let tree = merkle::Tree::new(self.challenge_leaves(tenant, id, None).await?)
+            .ok_or(StoreError::Corrupt)?;
+        let leaf = self.read_challenge_leaf(tenant, id, index).await?;
+        let path = tree.path(at).ok_or(StoreError::NoSuchLeaf)?;
+        if !gives_root(&leaf, &path) {
+            return Err(StoreError::Corrupt);
+        }
+        Ok((leaf, path))
+    }
+
     /// The hashes of the 4 KiB challenge leaves of a blob (ADR-080). With the
     /// root of an accepted commitment, a cache that still gives it is used;
     /// otherwise the blob is read whole and checked against its identifier.
@@ -536,8 +620,9 @@ impl Store {
         let size = file.metadata().await?.len();
         if let Some(root) = root {
             if let Ok(cached) = tokio::fs::read(self.challenge_path(tenant, id)).await {
-                if cached.len() as u64 == size.div_ceil(challenge::LEAF_BYTES as u64) * 32 {
-                    let leaves: Vec<Hash> = cached.as_chunks::<32>().0.to_vec();
+                if cached.len() as u64 == challenge_cache_bytes(size) {
+                    let count = 32 * challenge_count(size) as usize;
+                    let leaves: Vec<Hash> = cached[..count].as_chunks::<32>().0.to_vec();
                     if merkle::root(&leaves).as_ref() == Some(root) {
                         return Ok(leaves);
                     }
@@ -555,10 +640,13 @@ impl Store {
         {
             return Err(StoreError::Corrupt);
         }
+        let cache = merkle::Tree::new(leaves.clone())
+            .ok_or(StoreError::Corrupt)?
+            .concat();
         // Under the lock, so that a delete cannot leave the cache behind.
         let _usage = self.usage();
         if self.blob_path(tenant, id).exists() {
-            if let Err(error) = write_cache(&self.challenge_path(tenant, id), &leaves.concat()) {
+            if let Err(error) = write_cache(&self.challenge_path(tenant, id), &cache) {
                 tracing::warn!(%error, "could not write a challenge leaf cache");
             }
         }
@@ -817,6 +905,11 @@ mod tests {
         upload.commit().await
     }
 
+    /// A challenge cache as the store writes it.
+    fn whole(leaves: &[Hash]) -> Vec<u8> {
+        merkle::Tree::new(leaves.to_vec()).unwrap().concat()
+    }
+
     fn files(root: &Path) -> Vec<String> {
         let mut names = Vec::new();
         let Ok(tenants) = fs::read_dir(root.join("blobs")) else {
@@ -856,7 +949,8 @@ mod tests {
 
         // A cache that no longer gives the root is rebuilt from the blob.
         let path = store.challenge_path(&ALICE, &id);
-        fs::write(&path, vec![0; leaves.len() * 32]).unwrap();
+        let cached = fs::read(&path).unwrap();
+        fs::write(&path, vec![0; cached.len()]).unwrap();
         let root = tree.root();
         assert_eq!(
             store
@@ -865,12 +959,37 @@ mod tests {
                 .unwrap(),
             leaves
         );
-        assert_eq!(fs::read(&path).unwrap(), leaves.concat());
+        assert_eq!(fs::read(&path).unwrap(), whole(&leaves));
+
+        // A sample reads its path from the cache; a level above the leaves that
+        // was spoiled is found out and the cache rebuilt.
+        for index in [0, 1, 255, 257] {
+            let (leaf, proof) = store
+                .challenge_sample(&ALICE, &id, &root, index)
+                .await
+                .unwrap();
+            assert_eq!(Some(proof), merkle::path(&leaves, index as usize));
+            assert_eq!(leaf, data.chunks(4096).nth(index as usize).unwrap());
+        }
+        let mut spoiled = whole(&leaves);
+        spoiled[32 * leaves.len()..].fill(0);
+        fs::write(&path, &spoiled).unwrap();
+        let (_, proof) = store.challenge_sample(&ALICE, &id, &root, 0).await.unwrap();
+        assert_eq!(Some(proof), merkle::path(&leaves, 0));
+        assert_eq!(fs::read(&path).unwrap(), whole(&leaves));
+        assert!(matches!(
+            store.challenge_sample(&ALICE, &id, &root, 258).await,
+            Err(StoreError::NoSuchLeaf)
+        ));
 
         // A blob whose bytes changed is not given a new root.
         let mut spoiled = data.clone();
         spoiled[0] ^= 1;
         fs::write(store.blob_path(&ALICE, &id), &spoiled).unwrap();
+        assert!(matches!(
+            store.challenge_sample(&ALICE, &id, &root, 0).await,
+            Err(StoreError::Corrupt)
+        ));
         fs::remove_file(&path).unwrap();
         assert!(matches!(
             store.challenge_leaves(&ALICE, &id, Some(&root)).await,
@@ -889,7 +1008,7 @@ mod tests {
         put(&store, ALICE, &small, id).await.unwrap();
         let leaves = store.challenge_leaves(&ALICE, &id, None).await.unwrap();
         let cache = store.challenge_path(&ALICE, &id);
-        assert_eq!(fs::read(&cache).unwrap(), leaves.concat());
+        assert_eq!(fs::read(&cache).unwrap(), whole(&leaves));
         assert_eq!(held_bytes(dir.path()).unwrap(), disk_bytes(9000));
     }
 

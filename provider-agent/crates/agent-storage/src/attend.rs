@@ -10,7 +10,6 @@
 //!
 //! Nothing calls this yet: the duty of a round comes from the chain.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +37,7 @@ use crate::answers;
 use crate::challenge::{
     answer_statement, challenge_statement, deadline, tls_statement, Challenge, Commitment, Sums,
 };
-use crate::merkle::{self, Hash};
+use crate::merkle::Hash;
 use crate::server::node_certificate;
 use crate::storagev1::storage_challenge_service_client::StorageChallengeServiceClient;
 use crate::storagev1::{
@@ -262,62 +261,41 @@ impl Responder {
         }
     }
 
-    /// The proofs of the samples, in their order. A blob's leaf hashes are read
-    /// once, whatever the number of its samples.
+    /// The proofs of the samples, in their order.
     async fn prove(
         &self,
         duty: &Duty,
         samples: &[(usize, u64)],
     ) -> Result<Vec<ChallengeAnswer>, AttendError> {
-        // (commitment, blob) -> the samples that fall in the blob.
-        let mut wanted = BTreeMap::new();
-        for (at, &(commitment, leaf)) in samples.iter().enumerate() {
-            let place = duty.held[commitment]
+        let mut answers = Vec::with_capacity(samples.len());
+        for &(commitment, leaf) in samples {
+            let held = &duty.held[commitment];
+            let place = held
                 .sums
                 .locate(leaf)
                 .ok_or_else(|| AttendError::Refused("a sample past the commitment".into()))?;
-            wanted
-                .entry((commitment, place.blob))
-                .or_insert_with(Vec::new)
-                .push((at, place));
-        }
-        let mut answers = vec![None; samples.len()];
-        for ((commitment, blob), places) in wanted {
-            let held = &duty.held[commitment];
-            let entry = held.sums.entries()[blob];
-            let leaves = self
+            let entry = held.sums.entries()[place.blob];
+            let (leaf, path) = self
                 .store
-                .challenge_leaves(&held.owner, &entry.blob_id, Some(&entry.root))
+                .challenge_sample(&held.owner, &entry.blob_id, &entry.root, place.local)
                 .await
                 .map_err(lost)?;
-            for (at, place) in places {
-                let leaf = self
-                    .store
-                    .read_challenge_leaf(&held.owner, &entry.blob_id, place.local)
-                    .await
-                    .map_err(lost)?;
-                let path = usize::try_from(place.local)
-                    .ok()
-                    .and_then(|local| merkle::path(&leaves, local))
-                    .ok_or_else(|| AttendError::Refused("a leaf past its blob".into()))?;
-                answers[at] = Some(ChallengeAnswer {
-                    leaf,
-                    blob_path: path.iter().map(|hash| hash.to_vec()).collect(),
-                    blob_leaves: entry.leaves,
-                    path: place
-                        .path
-                        .iter()
-                        .map(|step| CommitmentStep {
-                            hash: step.hash.to_vec(),
-                            leaves: step.leaves,
-                            left: step.left,
-                        })
-                        .collect(),
-                });
-            }
+            answers.push(ChallengeAnswer {
+                leaf,
+                blob_path: path.iter().map(|hash| hash.to_vec()).collect(),
+                blob_leaves: entry.leaves,
+                path: place
+                    .path
+                    .iter()
+                    .map(|step| CommitmentStep {
+                        hash: step.hash.to_vec(),
+                        leaves: step.leaves,
+                        left: step.left,
+                    })
+                    .collect(),
+            });
         }
-        // Every sample was filed under one blob above.
-        Ok(answers.into_iter().flatten().collect())
+        Ok(answers)
     }
 
     /// Connects to `address` and returns the stream with the key the other side

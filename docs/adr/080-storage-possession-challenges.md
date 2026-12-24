@@ -143,8 +143,8 @@ node  = SHA-256("openinfra-storage-commitment-node-v1" || left || left leaves as
 ```
 
   It divides as RFC 6962 divides. The challenge tree of a blob is the RFC 6962 tree over its sealed bytes
-  cut into 4 KiB leaves. A node keeps the leaf hashes beside its blobs (32 bytes for 4 KiB, 0.8 % of the
-  disk).
+  cut into 4 KiB leaves. A node keeps the whole tree of each blob beside it (under 64 bytes for 4 KiB, 1.6 % of
+  the disk), so that answering a sample hashes one path, however much the node holds.
 - **Deadline: 10 seconds for each MiB of leaves asked** (256 leaves), a part counting whole.
 - **Score: 10000 if all verify in time, else 0.** A fraction score would be useless: a node holding most of
   its data would never fail.
