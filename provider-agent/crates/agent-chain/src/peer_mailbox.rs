@@ -300,7 +300,7 @@ mod tests {
             .to_bytes();
         let options = DeliveryOptions {
             allow_non_public_locators_dev: dev,
-            resolver: None,
+            ..Default::default()
         };
         let mailbox = HttpPeerMailbox::new(chain, Arc::new(identity), operator, options).unwrap();
         Agent {

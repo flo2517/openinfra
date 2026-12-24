@@ -23,13 +23,13 @@
 //!   410 when the lease is confirmed or terminal (the mailbox deletes at
 //!   confirmation/terminal -- ADR-045 §4/§6).
 //!
-//! The transport is `http://` only in this slice, named honestly: the
-//! envelope's confidentiality and integrity do not come from the transport
-//! (HPKE + the commitment check carry them), and an `https://` locator is
-//! refused loudly rather than dialled over an implicit TLS default
-//! (ADR-048's posture -- no transport default is left to the library). A
-//! TLS mailbox transport is future work; a locator that needs one stays a
-//! withheld spec (timeout -> abandonment), never a silent downgrade.
+//! An on-chain locator is `http://` only: the envelope's confidentiality and
+//! integrity do not come from the transport (HPKE + the commitment check carry
+//! them), and an `https://` locator is refused loudly rather than dialled over
+//! an implicit TLS default (ADR-048's posture -- no transport default is left
+//! to the library). It stays a withheld spec (timeout -> abandonment), never a
+//! silent downgrade. An operator's own mailbox may be `https://`, verified
+//! against the certificate bundle configured for it and nothing else.
 //!
 //! **Locator addresses (#300, ADR-045 §4's "public service endpoint").**
 //! The tenant writes the locators, so their ADDRESSES are untrusted input
@@ -211,6 +211,10 @@ pub struct DeliveryOptions {
     /// The hostname resolver; `None` = [`SystemHostResolver`]. Tests mock
     /// it (the DNS-rebinding test answers "public then private").
     pub resolver: Option<Arc<dyn HostResolver>>,
+    /// The PEM certificates that vouch for the operator's `https://`
+    /// mailboxes: one bundle for each mailbox, in the same order, or one for
+    /// all of them. No other authority is trusted.
+    pub operator_ca: Vec<Vec<u8>>,
 }
 
 /// How the bounded half of an attempt ended.
@@ -229,6 +233,9 @@ pub(crate) struct Mailboxes {
     verifier: Arc<dyn ChainVerifier>,
     operator: Vec<String>,
     http: reqwest::Client,
+    /// The client of each `https://` operator mailbox, by its base URL: each
+    /// trusts that mailbox's bundle alone.
+    https: std::collections::HashMap<String, reqwest::Client>,
     /// #300: the explicit dev/E2E opt-in (DEFAULT OFF) letting on-chain
     /// locators name non-public addresses; operator-configured mailboxes
     /// are exempt regardless.
@@ -245,19 +252,41 @@ impl Mailboxes {
         operator: &[String],
         options: DeliveryOptions,
     ) -> Result<Self, String> {
-        let mut validated = Vec::with_capacity(operator.len());
-        for mailbox in operator {
-            validated.push(validate_mailbox_base(mailbox)?);
+        let bundles = &options.operator_ca;
+        if bundles.len() > 1 && bundles.len() != operator.len() {
+            return Err(format!(
+                "{} certificate bundles for {} mailboxes: give one for each, in the same order, \
+                 or one for all",
+                bundles.len(),
+                operator.len()
+            ));
         }
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
+        let mut validated = Vec::with_capacity(operator.len());
+        let mut https = std::collections::HashMap::new();
+        for (index, mailbox) in operator.iter().enumerate() {
+            let (base, tls) = validate_operator_mailbox(mailbox)?;
+            if tls {
+                let bundle = bundles.get(index).or(bundles.first()).ok_or(
+                    "an https:// mailbox needs the certificate bundle that vouches for it",
+                )?;
+                let config = crate::source_operator::tls13_config(bundle)
+                    .map_err(|error| format!("mailbox certificate bundle: {error}"))?;
+                let client = http_client()
+                    .use_preconfigured_tls(config)
+                    .build()
+                    .map_err(|error| format!("mailbox HTTPS client: {error}"))?;
+                https.insert(base.clone(), client);
+            }
+            validated.push(base);
+        }
+        let http = http_client()
             .build()
             .map_err(|error| format!("mailbox HTTP client: {error}"))?;
         Ok(Self {
             verifier,
             operator: validated,
             http,
+            https,
             allow_non_public_locators_dev: options.allow_non_public_locators_dev,
             resolver: options
                 .resolver
@@ -341,7 +370,8 @@ impl Mailboxes {
     ) -> Result<reqwest::RequestBuilder, String> {
         if !candidate.onchain {
             let url = format!("{}{path}", candidate.base);
-            return Ok(self.http.request(method, url));
+            let client = self.https.get(&candidate.base).unwrap_or(&self.http);
+            return Ok(client.request(method, url));
         }
         let target = resolve_locator_target(
             self.resolver.as_ref(),
@@ -357,6 +387,13 @@ impl Mailboxes {
             .request(method, url)
             .header(reqwest::header::HOST, target.host_header))
     }
+}
+
+/// What every mailbox client shares: a bound on one request, and no redirect.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// The body of a mailbox's answer, or `None` once it passes `limit`: enforced
@@ -1182,12 +1219,11 @@ fn split_host_port(authority: &str) -> Result<(String, u16), String> {
     }
 }
 
-/// Validates an operator-configured mailbox (or an on-chain locator's
-/// content) as a base URL: `http://` + a host, no credentials, no query or
-/// fragment. Returns the normalized base (trailing `/` trimmed). The
-/// `https://` refusal is the named transport boundary (module doc): the
-/// envelope's security does not ride the transport, and no implicit TLS
-/// default is dialled (ADR-048's posture).
+/// Validates an on-chain locator's content as a base URL: `http://` + a host,
+/// no credentials, no query or fragment. Returns the normalized base (trailing
+/// `/` trimmed). The `https://` refusal is the named transport boundary (module
+/// doc): the envelope's security does not ride the transport, and no implicit
+/// TLS default is dialled (ADR-048's posture).
 fn validate_mailbox_base(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1218,6 +1254,20 @@ fn validate_mailbox_base(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// An operator's mailbox: by the rules of [`validate_mailbox_base`], and
+/// `https://` too, which its own certificate bundle verifies. The flag says
+/// which. An on-chain locator stays `http://`.
+fn validate_operator_mailbox(raw: &str) -> Result<(String, bool), String> {
+    match raw.split_at_checked(8) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https://") => {
+            // What follows the scheme is held to the same rules.
+            let base = validate_mailbox_base(&format!("http://{rest}"))?;
+            Ok((base.replacen("http://", "https://", 1), true))
+        }
+        _ => validate_mailbox_base(raw).map(|base| (base, false)),
+    }
 }
 
 /// Strips a leading `http://` (case-insensitive), returning the remainder;
@@ -1611,6 +1661,112 @@ mod tests {
             1_700_000_000_000u64.to_le_bytes().to_vec(),
         );
         (chain, private, envelope)
+    }
+
+    type Authority = (rcgen::Certificate, rcgen::KeyPair);
+
+    fn authority() -> Authority {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    /// Answers 200 over TLS 1.3 with a certificate for 127.0.0.1.
+    async fn tls_mailbox(authority: &Authority) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &authority.0, &authority.1)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            agent_tls::openinfra_crypto_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut head = [0u8; 4096];
+                let _ = stream.read(&mut head).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        base
+    }
+
+    fn operator_mailboxes(urls: &[String], ca: &[&Authority]) -> Result<Mailboxes, String> {
+        let options = DeliveryOptions {
+            operator_ca: ca.iter().map(|a| a.0.pem().into_bytes()).collect(),
+            ..Default::default()
+        };
+        let chain = Arc::new(crate::testutil::TestChain::new());
+        Mailboxes::new(chain, urls, options)
+    }
+
+    async fn status(mailboxes: &Mailboxes, base: &str) -> Result<u16, String> {
+        let candidate = Candidate {
+            base: base.to_string(),
+            onchain: false,
+        };
+        let request = mailboxes
+            .request(&candidate, reqwest::Method::GET, "/x")
+            .await?;
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        Ok(response.status().as_u16())
+    }
+
+    #[tokio::test]
+    async fn an_https_operator_mailbox_is_verified_by_its_own_authority() {
+        let (ours, theirs) = (authority(), authority());
+        let a = tls_mailbox(&ours).await;
+        let b = tls_mailbox(&theirs).await;
+        let urls = [a.clone(), b.clone()];
+
+        let each = operator_mailboxes(&urls, &[&ours, &theirs]).expect("one bundle each");
+        assert_eq!(status(&each, &a).await, Ok(200));
+        assert_eq!(status(&each, &b).await, Ok(200));
+
+        // One operator's authority does not vouch for the other's mailbox.
+        let swapped = operator_mailboxes(&urls, &[&theirs, &ours]).expect("builds");
+        assert!(status(&swapped, &a).await.is_err());
+        assert!(status(&swapped, &b).await.is_err());
+
+        let one = operator_mailboxes(&urls, &[&ours]).expect("one bundle for all");
+        assert_eq!(status(&one, &a).await, Ok(200));
+        assert!(status(&one, &b).await.is_err());
+    }
+
+    #[test]
+    fn an_https_operator_mailbox_needs_a_bundle() {
+        let ours = authority();
+        let url = "https://mailbox.example.org".to_string();
+        let urls = [url.clone(), "http://127.0.0.1:8081".to_string()];
+        assert!(operator_mailboxes(&urls, &[]).is_err());
+        assert!(operator_mailboxes(&urls, &[&ours, &ours, &ours]).is_err());
+        let options = DeliveryOptions {
+            operator_ca: vec![b"no certificate here".to_vec()],
+            ..Default::default()
+        };
+        let chain = Arc::new(crate::testutil::TestChain::new());
+        assert!(Mailboxes::new(chain, &[url], options).is_err());
+        assert!(operator_mailboxes(&urls, &[&ours]).is_ok());
+        assert!(operator_mailboxes(&urls[1..], &[]).is_ok());
     }
 
     #[tokio::test]

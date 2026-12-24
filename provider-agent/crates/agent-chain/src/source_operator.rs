@@ -176,25 +176,32 @@ fn endpoint_refused(endpoint: &str, reason: &str) -> ChainError {
 /// [`agent_tls::openinfra_crypto_provider`]'s explicit provider, TLS 1.3
 /// only, and the operator-configured PEM roots.
 fn operator_tls_config(ca_path: &Path) -> Result<rustls::ClientConfig, ChainError> {
-    let provider = agent_tls::openinfra_crypto_provider();
     let ca_pem = std::fs::read(ca_path).map_err(|error| {
         ChainError::EndpointRefused(format!("read operator_node_tls_ca_path: {error}"))
     })?;
+    tls13_config(&ca_pem).map_err(|error| {
+        ChainError::EndpointRefused(format!("operator_node_tls_ca_path: {error}"))
+    })
+}
+
+/// The Agent's TLS client policy (ADR-048 §2) with `ca_pem` as the only
+/// authorities.
+pub(crate) fn tls13_config(ca_pem: &[u8]) -> Result<rustls::ClientConfig, String> {
+    let provider = agent_tls::openinfra_crypto_provider();
     let mut root_store = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut ca_pem.as_slice()) {
-        let cert = cert.map_err(|error| {
-            ChainError::EndpointRefused(format!("parse operator_node_tls_ca_path PEM: {error}"))
-        })?;
+    for cert in rustls_pemfile::certs(&mut &ca_pem[..]) {
+        let cert = cert.map_err(|error| format!("parse PEM: {error}"))?;
         root_store
             .add(cert)
-            .map_err(|error| ChainError::EndpointRefused(format!("add TLS root: {error}")))?;
+            .map_err(|error| format!("add TLS root: {error}"))?;
+    }
+    if root_store.is_empty() {
+        return Err("no PEM certificate".to_owned());
     }
     Ok(
         rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|error| {
-                ChainError::EndpointRefused(format!("TLS 1.3 provider/config mismatch: {error}"))
-            })?
+            .map_err(|error| format!("TLS 1.3 provider/config mismatch: {error}"))?
             .with_root_certificates(root_store)
             .with_no_client_auth(),
     )

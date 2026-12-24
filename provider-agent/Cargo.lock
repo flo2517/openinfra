@@ -72,6 +72,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "rand 0.8.7",
+ "rcgen",
  "reqwest",
  "rustls",
  "rustls-pemfile",
