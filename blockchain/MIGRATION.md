@@ -90,3 +90,17 @@ already `Active` with an exiting or withdrawn bond keeps that status until its n
 On a chain that is upgraded in place (such as a testnet), check `providerRegistry.providers` against
 `providerRegistry.providerBonds` after the upgrade. Governance can suspend a provider found that way
 (`providerRegistry.set_status(provider, Suspended)`); it then needs an active bond to come back.
+
+## Spec 45: before the upgrade
+
+No migration runs. Two things to check on the running chain just before `apply-upgrade`:
+
+1. **No ruling on a round dispute may be waiting in governance.** `network-validator`'s `resolve_dispute` takes one more
+   argument from spec 45 on, so a proposal that carries it, opened before, can't be read after. Look for a proposal in
+   `governance.proposals` whose call starts with the bytes `0x1008`. Execute it before the upgrade. If it can't be
+   executed in time, let the upgrade pass, remove it with `governance.expire`, and propose the ruling again with the
+   corrected score, before the dispute's `expires_at`. As at every upgrade, any other open proposal is outdated too and
+   has to be proposed again.
+2. **List the leases of `create_lease` (id below 2^32) that are still `Created` while their workload runs.** From spec 45
+   on, anyone may close such a lease once it is 4096 blocks old, and its Agent then stops the workload and removes its
+   volumes. Have the provider activate the lease first.
