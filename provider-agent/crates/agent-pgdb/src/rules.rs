@@ -435,6 +435,7 @@ pub fn check_start_files(secrets_dir: &std::path::Path) -> Result<(), PgError> {
         HBA_FILE_NAME,
         SERVER_CERT_NAME,
         SERVER_KEY_NAME,
+        DATABASE_CA_NAME,
     ] {
         if !secrets_dir.join(name).is_file() {
             return Err(PgError::Refused(format!(
@@ -557,11 +558,12 @@ mod access_tests {
             HBA_FILE_NAME,
             SERVER_CERT_NAME,
             SERVER_KEY_NAME,
+            DATABASE_CA_NAME,
         ] {
             std::fs::write(dir.join(name), b"x").expect("write");
         }
         assert!(check_start_files(&dir).is_ok());
-        std::fs::remove_file(dir.join(SERVER_KEY_NAME)).expect("remove");
+        std::fs::remove_file(dir.join(DATABASE_CA_NAME)).expect("remove");
         assert!(check_start_files(&dir).is_err());
     }
 }
