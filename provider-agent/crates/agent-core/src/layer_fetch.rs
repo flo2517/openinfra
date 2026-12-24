@@ -754,18 +754,23 @@ fn fetch_image_blobs_into(
     };
     // IL25: when the reservation does not fit, the kept sets of the other leases are given back
     // first (those no fetch is using), and only then is the disk full.
-    if reserve(registry).is_err() {
-        let given = registry
-            .write()
-            .map(|mut guard| guard.evict_idle_kept(owner))
-            .unwrap_or_default();
-        let in_use = registry
-            .read()
-            .map(|guard| guard.digests_in_use())
-            .unwrap_or_default();
-        remove_unused_blobs(dest_dir, &given, &in_use);
-    }
-    reserve(registry).map_err(|reason| {
+    // One reservation only: a successful `reserve` adds the bytes, so it is not called again.
+    let reserved = match reserve(registry) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let given = registry
+                .write()
+                .map(|mut guard| guard.evict_idle_kept(owner))
+                .unwrap_or_default();
+            let in_use = registry
+                .read()
+                .map(|guard| guard.digests_in_use())
+                .unwrap_or_default();
+            remove_unused_blobs(dest_dir, &given, &in_use);
+            reserve(registry)
+        }
+    };
+    reserved.map_err(|reason| {
         if total > limits.disk_bytes {
             LeaseImageError::DiskLimit(reason)
         } else {
