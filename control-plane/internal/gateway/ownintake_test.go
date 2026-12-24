@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,6 +40,8 @@ type ownFixture struct {
 	recordOK   bool
 	table      *ownname.Table
 	live       map[uint64]bool
+	leasePort  OwnLeasePort
+	overHooks  []uint64
 }
 
 func newOwnFixture(t *testing.T) *ownFixture {
@@ -56,6 +59,7 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	copy(f.presentKey[:], priv.PublicKey()[:32])
 	f.cname = func(string) (bool, bool) { return false, true }
 	f.recordOK = true
+	f.leasePort = func(context.Context, uint64) (uint16, bool, error) { return 8443, true, nil }
 	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
 	return f
 }
@@ -77,6 +81,8 @@ func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 		Table:      f.table,
 		PresentKey: func(context.Context, [32]byte) ([32]byte, error) { return f.presentKey, nil },
 	}
+	cfg.LeasePort = f.leasePort
+	cfg.LeaseOver = func(lease uint64) { f.overHooks = append(f.overHooks, lease) }
 	if f.recordOK {
 		cfg.RecordCheck = perHash(func([32]byte) ownname.Outcome { return ownname.AgreedPresent })
 	}
@@ -708,5 +714,66 @@ func TestOwnIntakeAReadErrorTurnsSavesOff(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatal("the unreadable state was touched")
+	}
+}
+
+// The declared port must equal the container port of the lease's signed record (ADR-069 §8).
+func TestOwnIntakePortMustMatchTheLeaseRecord(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	f.leasePort = func(context.Context, uint64) (uint16, bool, error) { return 9000, true, nil }
+	in.cfg.LeasePort = f.leasePort
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusUnprocessableEntity {
+		t.Fatalf("a different port answered %d", code)
+	}
+	if _, _, ok := f.table.Holder("shop.example.com"); ok {
+		t.Fatal("a refused port opened the name")
+	}
+}
+
+func TestOwnIntakeVersionOneRecordRefusesTheName(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	in.cfg.LeasePort = func(context.Context, uint64) (uint16, bool, error) { return 0, true, nil }
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusUnprocessableEntity {
+		t.Fatalf("a record without a container port answered %d", code)
+	}
+}
+
+func TestOwnIntakeWaitsWhileTheLeaseRecordIsMissing(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	in.cfg.LeasePort = func(context.Context, uint64) (uint16, bool, error) { return 0, false, nil }
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusAccepted {
+		t.Fatalf("a missing record answered %d", code)
+	}
+	if _, _, ok := f.table.Holder("shop.example.com"); ok {
+		t.Fatal("a missing record opened the name")
+	}
+}
+
+// DN29: the sweep ends a lease only on a clear answer from the finalized chain.
+func TestOwnIntakeSweepEndsALeaseOnlyOnAClearAnswer(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("setup answered %d", code)
+	}
+	f.leases.err = errors.New("chain unreadable")
+	f.leases.facts.Over = true
+	in.Sweep(context.Background())
+	if len(f.overHooks) != 0 {
+		t.Fatal("an unreadable chain ended the lease")
+	}
+	f.leases.err = nil
+	f.leases.facts.Over = false
+	in.Sweep(context.Background())
+	if len(f.overHooks) != 0 {
+		t.Fatal("a lease that is not over was ended")
+	}
+	f.leases.facts.Over = true
+	in.Sweep(context.Background())
+	if len(f.overHooks) != 1 || f.overHooks[0] != 7 {
+		t.Fatalf("a clear answer did not call LeaseOver: %v", f.overHooks)
 	}
 }

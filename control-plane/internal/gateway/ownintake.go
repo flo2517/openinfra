@@ -90,12 +90,19 @@ type OwnIntakeConfig struct {
 	// ended. Wire it to RouteBuilder.LeaseOver so the route drops too. Nil closes the
 	// lease's names only.
 	LeaseOver func(lease uint64)
+	// LeasePort reads the container port C the lease's signed endpoint record declares
+	// (ADR-069 Amendment 5 §4). The declaration's port must equal it. found false: the
+	// record is not there yet, so the name waits. Nil: nothing is opened.
+	LeasePort OwnLeasePort
 	// StatePath keeps the declarations and the revision floor (DN27). Empty keeps them in
 	// memory only.
 	StatePath string
 	// Now is the clock for the record rules; nil uses time.Now.
 	Now func() time.Time
 }
+
+// OwnLeasePort reads a lease's declared container port from its signed endpoint record.
+type OwnLeasePort func(ctx context.Context, lease uint64) (port uint16, found bool, err error)
 
 // OwnIntake serves POST /v2/ingress for own-domain declarations.
 type OwnIntake struct {
@@ -253,6 +260,13 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	if code, msg := in.portCheck(ctx, d); code != 0 {
+		w.WriteHeader(code)
+		if msg != "" {
+			_, _ = w.Write([]byte(msg + "\n"))
+		}
+		return
+	}
 	if code := in.revisionCheck(d, digest, hex.EncodeToString(account[:])); code != 0 {
 		w.WriteHeader(code)
 		return
@@ -345,6 +359,27 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	in.record(d, account, h, digest, in.now())
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// portCheck compares the declared port with the container port of the lease's signed record.
+// A record that is not there yet makes the name wait (202, nothing opened). A version 1 record
+// has no container port and refuses the name, as does a different port.
+func (in *OwnIntake) portCheck(ctx context.Context, d ownname.Declaration) (int, string) {
+	if in.cfg.LeasePort == nil {
+		return http.StatusAccepted, "" // nothing is opened without a port source
+	}
+	port, found, err := in.cfg.LeasePort(ctx, d.Lease)
+	switch {
+	case err != nil:
+		return http.StatusServiceUnavailable, ""
+	case !found:
+		return http.StatusAccepted, ""
+	case port == 0:
+		return http.StatusUnprocessableEntity, "the lease record declares no container port (version 1)"
+	case port != d.Port:
+		return http.StatusUnprocessableEntity, "the declared port differs from the lease record's container port"
+	}
+	return 0, ""
 }
 
 // leaseCheck returns the lease's account and zero, or a status code to refuse with. The
