@@ -51,12 +51,13 @@ fn script(allow: &[Cidr]) -> Result<String> {
     let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     // VH16: the VMs' uid range, the same setting the Agent reads, so its VMMs are refused by uid.
     let vm_uids = match std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
-        Ok(text) => {
+        // Compose passes the variable empty when no VM backend is set up: that is no range.
+        Ok(text) if !text.trim().is_empty() => {
             let range = agent_executor::vm::ids::IdRange::parse(&text)
                 .with_context(|| format!("OPENINFRA_AGENT_VM_ID_RANGE: {text}"))?;
             Some((range.start, range.end))
         }
-        Err(_) => None,
+        _ => None,
     };
     Ok(isolation::ruleset_for_vms(
         allow,

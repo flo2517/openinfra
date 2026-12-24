@@ -1349,15 +1349,21 @@ impl VmEngine for CloudHypervisorEngine {
         if let Some(process) = self.processes.lock().await.get_mut(handle) {
             process.kill().await?;
         }
+        // VH22b: the slot record is the only way to find this VM's processes once the Agent has
+        // restarted. Without it, nothing is known to be killed, so a missing or unreadable record is
+        // an error and not a stop that did not happen.
         if self.network.is_some() {
-            if let Ok(text) =
-                std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
-            {
-                if let Ok(slot) = text.trim().parse::<u32>() {
-                    if let Some((uid, _)) = self.owner_for(Some(slot))? {
-                        kill_processes_of_uid(uid).await?;
-                    }
-                }
+            let text = std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
+                .map_err(|error| {
+                    ExecutorError::Engine(format!(
+                        "cannot read the slot of VM {handle}, so its processes cannot be found: {error}"
+                    ))
+                })?;
+            let slot = text.trim().parse::<u32>().map_err(|error| {
+                ExecutorError::Engine(format!("the slot of VM {handle} is not a number: {error}"))
+            })?;
+            if let Some((uid, _)) = self.owner_for(Some(slot))? {
+                kill_processes_of_uid(uid).await?;
             }
         }
         Ok(())
@@ -2204,6 +2210,14 @@ mod tests {
         let tap_name = crate::vm::tap::tap_device_name(&spec().name);
         let detached = tap_backend.detached.lock().expect("lock").clone();
         assert_eq!(detached, vec![tap_name.clone(), tap_name]);
+    }
+
+    // VH22b: a VM with no slot record cannot have its processes found, so the kill is an error.
+    #[tokio::test]
+    async fn kill_of_a_vm_with_no_slot_record_is_an_error() {
+        let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let engine = with_a_network(engine);
+        assert!(engine.kill("oinfra0a1b2c3d").await.is_err());
     }
 
     // VH-hung: kill stops the VMM and keeps the folder, the disk copy and the tap for the data that stays.
