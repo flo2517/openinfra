@@ -3,6 +3,10 @@
 //
 //	gwtool register <rpc> <gateway-key.pem> <transport-public.bin> <endpoint>
 //	gwtool read <rpc> <mailbox-url> <ca.crt> <transport-key.pem> <gateway-account-hex> <provider-account-hex> <lease> [block-offset]
+//	gwtool probe <rpc> <mailbox-url> <ca.crt> <transport-key.pem> <gateway-account-hex> <lease> [block-offset]
+//
+// probe makes the same signed GET and prints the HTTP status and the body, whatever they are,
+// so that two refusals can be compared (no leak of which check refused).
 //
 // read is a registered gateway's signed GET through the real client. It verifies the record
 // with gateway.VerifyLeaseRecord (provider signature, lease, genesis, shape, time), then checks
@@ -19,6 +23,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -39,6 +44,8 @@ func main() {
 		err = register(os.Args[2:])
 	case "read":
 		err = read(os.Args[2:])
+	case "probe":
+		err = probe(os.Args[2:])
 	default:
 		usage()
 	}
@@ -244,5 +251,97 @@ func read(a []string) error {
 		return fmt.Errorf("a record with one changed byte was accepted")
 	}
 	fmt.Println("changed copy refused: ok")
+	return nil
+}
+
+// probe prints the mailbox's status and body for one signed GET. It exits 0 whatever the answer.
+func probe(a []string) error {
+	if len(a) != 6 && len(a) != 7 {
+		usage()
+	}
+	lease, err := strconv.ParseUint(a[5], 10, 64)
+	if err != nil {
+		return err
+	}
+	ca, err := os.ReadFile(a[2])
+	if err != nil {
+		return err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca) {
+		return fmt.Errorf("bad CA file")
+	}
+	pemRaw, err := os.ReadFile(a[3])
+	if err != nil {
+		return err
+	}
+	blk, _ := pem.Decode(pemRaw)
+	if blk == nil {
+		return fmt.Errorf("transport key is not PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		return err
+	}
+	key, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return fmt.Errorf("transport key is not ed25519")
+	}
+	account, err := hex32(a[4])
+	if err != nil {
+		return err
+	}
+	gh, err := rpc(a[0], "chain_getBlockHash", 0)
+	if err != nil {
+		return err
+	}
+	genesis, err := hex32(strings.TrimPrefix(strings.Trim(string(gh), "\""), "0x"))
+	if err != nil {
+		return err
+	}
+	fh, err := rpc(a[0], "chain_getFinalizedHead")
+	if err != nil {
+		return err
+	}
+	raw, err := rpc(a[0], "chain_getHeader", strings.Trim(string(fh), "\""))
+	if err != nil {
+		return err
+	}
+	var hdr struct {
+		Number string `json:"number"`
+	}
+	if err := json.Unmarshal(raw, &hdr); err != nil {
+		return err
+	}
+	block, err := strconv.ParseUint(strings.TrimPrefix(hdr.Number, "0x"), 16, 64)
+	if err != nil {
+		return err
+	}
+	if len(a) == 7 {
+		delta, err := strconv.ParseInt(a[6], 10, 64)
+		if err != nil {
+			return err
+		}
+		block = uint64(int64(block) + delta)
+	}
+	mailbox := gateway.NormalMailbox(a[1])
+	sig := gateway.SignLeaseGet(key, genesis, mailbox, lease, account, block)
+	req, err := http.NewRequest(http.MethodGet, mailbox+"/lease-endpoint-records/"+strconv.FormatUint(lease, 10), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Openinfra-Gateway", hex.EncodeToString(account[:]))
+	req.Header.Set("X-Openinfra-Block", strconv.FormatUint(block, 10))
+	req.Header.Set("X-Openinfra-Signature", hex.EncodeToString(sig))
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Printf("status: none (%v)\n", err)
+		return nil
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	fmt.Printf("status: %d\nbody: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
 	return nil
 }

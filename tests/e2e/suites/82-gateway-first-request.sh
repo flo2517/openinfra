@@ -188,4 +188,15 @@ done
 [[ "$stopped" == yes ]] || fail "check 8: lease $lease_id is still served after its workload was stopped"
 log "check 8 (stopped workload): the record of lease $lease_id is no longer served"
 
-log "suite 82: checks 7 and 9 are not written yet (7 needs the ingress declaration tool, 9 needs a no-leak comparison of refusals)"
+# Check 9: the refusals do not say which check refused. An unregistered gateway asking for the
+# stopped lease gets the same status and body as a registered gateway asking for that lease.
+unregistered_answer="$("$stack_dir/gwtool" probe "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" \
+  "$gw_dir/unregistered.pem" "$unregistered_account" "$lease_id" 2>&1)"
+registered_answer="$("$stack_dir/gwtool" probe "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" \
+  "$gw_dir/transport.pem" "$gw_account" "$lease_id" 2>&1)"
+grep -q "^status: 404" <<<"$unregistered_answer" || fail "check 9: an unregistered gateway did not get a 404: $unregistered_answer"
+[[ "$unregistered_answer" == "$registered_answer" ]] \
+  || fail "check 9: the two refusals differ: [$unregistered_answer] against [$registered_answer]"
+log "check 9 (no leak): an unregistered gateway and a registered one get the same refusal for lease $lease_id: $(head -1 <<<"$registered_answer")"
+
+log "suite 82: check 7 is not written yet (it needs a lease whose consumer is the wallet, and a running gateway intake)"
