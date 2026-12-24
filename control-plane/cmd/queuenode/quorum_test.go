@@ -41,10 +41,21 @@ type fakeRegistry struct {
 func (r fakeRegistry) Queue(_, _ [32]byte) (queueregistry.Record, error) { return r.rec, nil }
 func (r fakeRegistry) FinalizedHeight() (uint64, error)                  { return r.height, nil }
 
-// fakeLeases gives lease 1 to the tenant.
-type fakeLeases struct{ consumer [32]byte }
+// fakeLeases is one node's view of the chain's leases: it accepts only the lease of its own
+// provider, as the real chainLeases does (QG64).
+type fakeLeases struct {
+	consumer [32]byte
+	provider [32]byte            // this node's provider
+	holders  map[uint64][32]byte // lease -> provider the chain holds it for
+}
 
-func (f fakeLeases) Consumer(id uint64) ([32]byte, bool) { return f.consumer, id == 1 }
+func (f fakeLeases) Consumer(id uint64) ([32]byte, bool) {
+	p, ok := f.holders[id]
+	if !ok || p != f.provider {
+		return [32]byte{}, false
+	}
+	return f.consumer, true
+}
 
 // fakeKeysReader reports each provider's present key as its account (no rotation here)
 // at one finalized head.
@@ -60,6 +71,7 @@ func (r fakeKeysReader) Read(_ context.Context, _ [][32]byte, _, _ [32]byte) (qu
 
 // replicaNode is one real queue node: its provider, its key files and its running server.
 type replicaNode struct {
+	lease    uint64
 	provider [32]byte
 	nodeKey  [32]byte
 	cert     queuereplica.Certificate
@@ -70,11 +82,12 @@ type replicaNode struct {
 
 // startFiveNodes writes each replica's key and certificate to disk and starts it through
 // openNode, the same start-up the queuenode program uses.
-func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, leases queuenode.LeaseChecker,
+func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, consumer [32]byte,
 	bundle *queueregistry.Bundle, providers []ed25519.PrivateKey) []*replicaNode {
 	t.Helper()
 	now := time.Now()
 	var out []*replicaNode
+	holders := map[uint64][32]byte{}
 	for i := 0; i < queuequorum.SignedReplicas; i++ {
 		dir := t.TempDir()
 		stateDir := filepath.Join(dir, "state")
@@ -103,6 +116,8 @@ func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, leases que
 		if _, err := admissions.Install(reg, bundle); err != nil {
 			t.Fatal(err)
 		}
+		// Each node gets its own lease, for its own provider (QG64).
+		leases := fakeLeases{consumer: consumer, provider: provider, holders: holders}
 		node, store, err := openNode(nodeSetup{
 			ListenAddr: "127.0.0.1:0", StoreDir: filepath.Join(dir, "store"), StateDir: stateDir,
 			ReplayDir: filepath.Join(dir, "replay"), Genesis: genesis, Provider: provider,
@@ -115,7 +130,8 @@ func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, leases que
 		if err := node.Start(); err != nil {
 			t.Fatalf("replica %d start: %v", i, err)
 		}
-		out = append(out, &replicaNode{provider: provider, nodeKey: signer.PublicKey(), cert: c, node: node, store: store, addr: node.Addr()})
+		holders[uint64(i+1)] = provider
+		out = append(out, &replicaNode{lease: uint64(i + 1), provider: provider, nodeKey: signer.PublicKey(), cert: c, node: node, store: store, addr: node.Addr()})
 	}
 	t.Cleanup(func() {
 		for _, r := range out {
@@ -150,7 +166,7 @@ type dialOpts struct {
 }
 
 // signedDial dials one replica; each call carries the tenant's signed headers for that replica.
-func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, provider [32]byte, opts dialOpts) *grpc.ClientConn {
+func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, provider [32]byte, lease uint64, opts dialOpts) *grpc.ClientConn {
 	t.Helper()
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
@@ -163,7 +179,7 @@ func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, prov
 			if err != nil {
 				return err
 			}
-			headers, err := callerauth.SignedHeaders(key, genesis, provider, method, 1, time.Minute, time.Now(), callerauth.GRPCFrame(body))
+			headers, err := callerauth.SignedHeaders(key, genesis, provider, method, lease, time.Minute, time.Now(), callerauth.GRPCFrame(body))
 			if err != nil {
 				return err
 			}
@@ -252,7 +268,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 	}
 	rec := queueregistry.Record{Found: true, Commitment: commitment, Version: 1}
 	reg := fakeRegistry{rec: rec, height: 100}
-	nodes := startFiveNodes(t, genesis, reg, fakeLeases{consumer: consumer}, bundle, provKeys)
+	nodes := startFiveNodes(t, genesis, reg, consumer, bundle, provKeys)
 
 	keys := map[[32]byte][32]byte{}
 	entries := make([]queuequorum.ReplicaEntry, 0, len(nodes))
@@ -284,7 +300,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 		if idx == far {
 			opts.delay = 300 * time.Millisecond
 		}
-		r.Client = queuev1.NewQueueServiceClient(signedDial(t, n.addr, tenantPriv, genesis, n.provider, opts))
+		r.Client = queuev1.NewQueueServiceClient(signedDial(t, n.addr, tenantPriv, genesis, n.provider, n.lease, opts))
 	}
 	pins, err := queuequorum.OpenPins(t.TempDir(), genesis, queueID[:], producerVersion, false)
 	if err != nil {
@@ -372,7 +388,7 @@ func TestOneForkDoesNotStopTheQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	liar := queuev1.NewQueueServiceClient(signedDial(t, env.nodes[0].addr, env.tenant, env.genesis, env.nodes[0].provider, dialOpts{}))
+	liar := queuev1.NewQueueServiceClient(signedDial(t, env.nodes[0].addr, env.tenant, env.genesis, env.nodes[0].provider, env.nodes[0].lease, dialOpts{}))
 	if _, err := liar.Append(context.Background(), &queuev1.AppendRequest{QueueId: env.queueID[:],
 		ProducerKey: liarEntry.ProducerKey[:], Sequence: 2, PrevEntryHash: env.prev[:], PayloadHash: liarEntry.PayloadHash[:],
 		CiphertextHash: liarEntry.CiphertextHash[:], Deadline: 1000, CompositePublicKey: env.producer.PublicKey(),

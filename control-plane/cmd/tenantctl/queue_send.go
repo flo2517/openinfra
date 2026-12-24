@@ -392,10 +392,8 @@ func runQueueSend(args []string, out io.Writer) error {
 		if dir == "" {
 			dir = filepath.Dir(*walletPath)
 		}
-		// Pins are written before anything is sent, so a pending first entry with no pin file was
-		// never sent: it is not a reason to refuse (QG68).
-		hasEntries := st.Sequence > 0
-		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, hasEntries, *firstSend || st.Sequence == 0,
+		hasEntries, allowNew := quorumPinState(st, *firstSend)
+		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, hasEntries, allowNew,
 			*walletPath, *acceptGenesis, edSeed, genesis, *ttl, time.Now)
 		if err != nil {
 			return err
@@ -424,6 +422,13 @@ func runQueueSend(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "sequence: %d\nresult: %s\n", seq, result)
 	return nil
+}
+
+// quorumPinState says whether the queue's pin file must already exist (hasEntries), and whether a
+// first version may be pinned now (allowNew). Pins are written before anything is sent, so a pending
+// first entry with no pin file was never sent: it is not a reason to refuse (QG68).
+func quorumPinState(st producerState, firstSend bool) (hasEntries, allowNew bool) {
+	return st.Sequence > 0, firstSend || st.Sequence == 0
 }
 
 // acquireSendLock takes an exclusive, non-blocking lock on the state path's

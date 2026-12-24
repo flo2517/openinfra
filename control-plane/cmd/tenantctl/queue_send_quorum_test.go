@@ -83,3 +83,36 @@ func TestRPCGenesisMustMatchTheFlag(t *testing.T) {
 		t.Fatal("a different chain must be refused")
 	}
 }
+
+// QG68: a first entry that was recorded as pending but never sent has no pin file, and that is not
+// a refusal. The state is read back from a file, as the command reads it.
+func TestPendingFirstEntryWithoutPinFileIsNotRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wallet.queue-00.state")
+	pending := producerState{Pending: &pendingSend{Sequence: 1, EntryHash: strings.Repeat("ab", 32)}}
+	if err := saveProducerState(path, pending); err != nil {
+		t.Fatal(err)
+	}
+	st, err := loadProducerState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasEntries, allowNew := quorumPinState(st, false)
+	if hasEntries {
+		t.Fatal("a pending first entry must not require a pin file: it was never sent")
+	}
+	if !allowNew {
+		t.Fatal("the first version may be pinned by the first send")
+	}
+	// A queue with a confirmed entry does require its pin file.
+	sent := producerState{Sequence: 3, PrevEntryHash: strings.Repeat("cd", 32)}
+	if err := saveProducerState(path, sent); err != nil {
+		t.Fatal(err)
+	}
+	st, err = loadProducerState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasEntries, _ := quorumPinState(st, false); !hasEntries {
+		t.Fatal("a queue with confirmed entries must require its pin file")
+	}
+}
