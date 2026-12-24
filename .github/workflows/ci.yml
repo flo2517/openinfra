@@ -301,7 +301,7 @@ jobs:
           #     red on main (issue #291's review, 2026-12-09).
           # tests/e2e and deployments: provider-agent's pinned-image test reads those
           # files (every digest-pinned reference in them must be accepted).
-          if grep -qE "^(provider-agent|protocol|blockchain/runtime|tests/e2e|deployments)/" "${CHANGED_FILE}"; then
+          if grep -qE "^(provider-agent|protocol|blockchain/runtime|tests/e2e|deployments|control-plane/internal/(callerauth|challengeframe|gateway|networkvalidator|storagerecord|tenantcall)/testdata|docs/adr/vectors|sdk/vectors)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -758,7 +758,7 @@ jobs:
           # parity vectors (ADR-038 §7, issue #50) are read by this
           # workspace's pallet-scheduling tests too, so a vectors-only
           # change must run this job as well as the control-plane one.
-          if grep -qE "^(blockchain|sdk/metadata|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
+          if grep -qE "^(blockchain|sdk/metadata|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata|sdk/vectors)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
