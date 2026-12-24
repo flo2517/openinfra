@@ -2088,6 +2088,29 @@ impl LocalState {
         Ok(())
     }
 
+    /// ADR-058: names the managed database's container as the workload's own container, so the lease's
+    /// consumers find the container that runs. The workload is Starting with that container from now on.
+    pub fn attach_database_container(
+        &self,
+        workload_id: &str,
+        container_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        record.container_id = Some(container_id.to_string());
+        record.phase = WorkloadPhase::Starting;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn workloads(&self) -> Result<Vec<WorkloadRecord>, LocalStateError> {
         self.workloads
             .iter()

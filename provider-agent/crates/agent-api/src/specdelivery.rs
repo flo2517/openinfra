@@ -74,15 +74,23 @@ pub struct VerifiedDatabaseLease {
     pub lease_end_unix: i64,
 }
 
+/// What an admitted database is: the managed container, which is the lease's only container when the
+/// spec carries a database block (ADR-058). `created_here` is false when an earlier delivery of the same
+/// spec placed it (DP19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedDatabase {
+    pub created_here: bool,
+    pub container_id: String,
+}
+
 #[async_trait]
 pub trait DatabaseAdmission: Send + Sync {
-    /// Admits (or refuses) the block for the verified lease. `Ok(true)` means this call created the
-    /// database; `Ok(false)` means it was already there from an earlier delivery of the spec (DP19).
+    /// Admits (or refuses) the block for the verified lease, and returns the managed container.
     async fn admit(
         &self,
         block: &DatabaseBlock,
         lease: &VerifiedDatabaseLease,
-    ) -> Result<bool, String>;
+    ) -> Result<AdmittedDatabase, String>;
 
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
     /// is stopped and its volume is removed, or it is refused if it cannot be undone.
@@ -96,9 +104,9 @@ pub async fn decide_database_block(
     admission: Option<&dyn DatabaseAdmission>,
     block: Option<&DatabaseBlock>,
     lease: &VerifiedDatabaseLease,
-) -> Result<bool, String> {
+) -> Result<Option<AdmittedDatabase>, String> {
     match (admission, block) {
-        (_, None) => Ok(false),
+        (_, None) => Ok(None),
         // ADR-075 Amendment 1: reuse of a retained volume is refused until its path is accepted.
         (_, Some(block)) if !block.reuse_lease_id.is_empty() => Err(
             "this spec asks to reuse a retained database volume (ADR-075 Amendment 1); reuse is \
@@ -110,7 +118,7 @@ pub async fn decide_database_block(
              enabled on this Agent, so nothing was created"
                 .into(),
         ),
-        (Some(admission), Some(block)) => admission.admit(block, lease).await,
+        (Some(admission), Some(block)) => admission.admit(block, lease).await.map(Some),
     }
 }
 
@@ -672,9 +680,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
         }
 
-        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default.
-        crate::secrets::refuse_database_block(request.database.as_ref())
-            .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default. With no admission
+        // wired (the switch is off) the refusal is here; with one, the admission decides below.
+        if self.database.is_none() {
+            crate::secrets::refuse_database_block(request.database.as_ref())
+                .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        }
 
         // -- ADR-051 §4: persist the lease's rotation binding (the TSI public
         // key the sealed spec commits, and the secret names) before the deploy,
@@ -845,20 +856,35 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .map_err(|error| format!("the lease's commitment is not kept: {error}"))?;
         // DP19: only a database this call created is withdrawn when the deploy fails; one placed by an
         // earlier delivery of the same spec is left alone.
-        let database_created_here = decide_database_block(
+        let admitted = decide_database_block(
             self.database.as_deref(),
             request.database.as_ref(),
             &database_lease,
         )
         .await
         .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        let database_created_here = admitted.as_ref().is_some_and(|a| a.created_here);
         // Deploy through the same executor, then refuse or record. IL11: a refused deploy keeps the
         // prepared layers for the next try, unless the request itself is refused for good, in which
         // case they are given back.
-        let deployed = self
-            .executor
-            .deploy_for_tenant(request.clone(), tenant)
-            .await;
+        // ADR-058: with a database block the managed container is the lease's only container, so the
+        // ordinary deploy is not run; a spec without a block takes the ordinary deploy, as before.
+        let deployed = match admitted.as_ref() {
+            // The lease's record names the managed container, so every consumer that reads the workload's
+            // container finds the one that runs. A record that cannot be written refuses the deploy, and
+            // the database is withdrawn (DP14).
+            Some(database) => self
+                .executor
+                .attach_managed_container(&request, tenant, &database.container_id)
+                .await
+                .map(|()| database.container_id.clone())
+                .map_err(|error| anyhow::anyhow!("the managed container is not recorded: {error}")),
+            None => {
+                self.executor
+                    .deploy_for_tenant(request.clone(), tenant)
+                    .await
+            }
+        };
         if let (Some(prepare), Err(error)) = (prepared.as_ref(), deployed.as_ref()) {
             let final_reason = self
                 .executor
@@ -1587,6 +1613,144 @@ mod tests {
             *executor.0.lock().unwrap(),
             vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
         );
+    }
+
+    /// The managed database's admission in the delivery test: it names one container.
+    struct FakeAdmission;
+
+    #[async_trait]
+    impl DatabaseAdmission for FakeAdmission {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+        ) -> Result<AdmittedDatabase, String> {
+            Ok(AdmittedDatabase {
+                created_here: true,
+                container_id: "managed-1".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Records what a database spec does to the executor: an ordinary deploy, or a managed container.
+    struct ManagedRecorder {
+        deploys: std::sync::Mutex<Vec<String>>,
+        attached: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Executor for ManagedRecorder {
+        async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String> {
+            self.deploys.lock().unwrap().push(req.workload_id);
+            Ok("ordinary-1".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn attach_managed_container(
+            &self,
+            req: &DeployRequest,
+            _tenant: agent_core::TenantAccount,
+            container_id: &str,
+        ) -> anyhow::Result<()> {
+            self.attached
+                .lock()
+                .unwrap()
+                .push(format!("{}={container_id}", req.workload_id));
+            Ok(())
+        }
+    }
+
+    /// ADR-058: with a database block the managed container is the lease's only container. The ordinary
+    /// deploy is not run, and the managed container is recorded on the workload.
+    #[tokio::test]
+    async fn a_database_spec_runs_only_the_managed_container() {
+        let executor = Arc::new(ManagedRecorder {
+            deploys: std::sync::Mutex::new(Vec::new()),
+            attached: std::sync::Mutex::new(Vec::new()),
+        });
+        let (state, _dir) = local_state();
+        let chain = Arc::new(ConfirmationChain {
+            confirmation: 0,
+            gpus: 0,
+        });
+        let handler = SpecDeliveryHandler::new(Arc::clone(&executor) as _, None, chain, state)
+            .with_database_admission(Arc::new(FakeAdmission));
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let mut request =
+            DeployRequest::decode(&spec_bytes("tenant-wl-db", 1.0, 256)[SPEC_SALT_LEN..])
+                .expect("decode");
+        request.database = Some(DatabaseBlock {
+            engine: "postgres".to_string(),
+            version: 18,
+            image: request.image.clone(),
+            members: 1,
+            storage_bytes: 0,
+            memory_bytes: 0,
+            nano_cpus: 0,
+            pids_limit: 0,
+            username: "tenant".to_string(),
+            database: "app".to_string(),
+            server_key: vec![0x11; 32],
+            reuse_lease_id: String::new(),
+            group_id: vec![0x22; 32],
+        });
+        let mut spec = vec![0xa5u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+
+        handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect("the managed database is the deploy");
+
+        assert!(
+            executor.deploys.lock().unwrap().is_empty(),
+            "the ordinary deploy must not run for a database spec"
+        );
+        assert_eq!(
+            *executor.attached.lock().unwrap(),
+            vec!["tenant-wl-db=managed-1".to_string()]
+        );
+    }
+
+    /// The no-block path is unchanged: an ordinary deploy, and no managed container is recorded.
+    #[tokio::test]
+    async fn a_spec_without_a_database_block_takes_the_ordinary_deploy() {
+        let executor = Arc::new(ManagedRecorder {
+            deploys: std::sync::Mutex::new(Vec::new()),
+            attached: std::sync::Mutex::new(Vec::new()),
+        });
+        let (state, _dir) = local_state();
+        let chain = Arc::new(ConfirmationChain {
+            confirmation: 0,
+            gpus: 0,
+        });
+        let handler = SpecDeliveryHandler::new(Arc::clone(&executor) as _, None, chain, state)
+            .with_database_admission(Arc::new(FakeAdmission));
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-plain", 1.0, 256)))
+            .await
+            .expect("the ordinary deploy");
+        assert_eq!(
+            *executor.deploys.lock().unwrap(),
+            vec!["tenant-wl-plain".to_string()]
+        );
+        assert!(executor.attached.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

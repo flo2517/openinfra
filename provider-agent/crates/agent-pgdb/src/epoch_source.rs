@@ -240,7 +240,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         &self,
         block: &agent_api::proto::DatabaseBlock,
         lease: &agent_api::specdelivery::VerifiedDatabaseLease,
-    ) -> Result<bool, String> {
+    ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
         let Some(chain) = self.chain.as_ref() else {
             return Err(require_epoch_source(None)
                 .map_err(|e| e.to_string())
@@ -272,11 +272,33 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         .await
         {
             // Created by this call.
-            Ok(Some(_)) => Ok(true),
+            Ok(Some((instance, _))) => Ok(agent_api::specdelivery::AdmittedDatabase {
+                created_here: true,
+                container_id: instance.container_id,
+            }),
             // Nothing to place: the block is absent (not reached from a database spec).
-            Ok(None) => Ok(false),
-            // DP14/DP19: the same spec for the same lease was placed by an earlier delivery.
-            Err(crate::PgError::AlreadyPlaced) => Ok(false),
+            Ok(None) => Err("the database block placed nothing".to_string()),
+            // DP14/DP19: the same spec for the same lease was placed by an earlier delivery; its
+            // managed container is the one that record names.
+            Err(crate::PgError::AlreadyPlaced) => {
+                let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
+                    .map_err(|reason| format!("the database group id: {reason}"))?;
+                let holder = self
+                    .state
+                    .database_group_holder(&lease.tenant.account(), &group)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "the earlier database is not recorded".to_string())?;
+                let container_id = self
+                    .state
+                    .workload(&holder)
+                    .map_err(|error| error.to_string())?
+                    .container_id
+                    .ok_or_else(|| "the earlier database has no container".to_string())?;
+                Ok(agent_api::specdelivery::AdmittedDatabase {
+                    created_here: false,
+                    container_id,
+                })
+            }
             Err(error) => Err(error.to_string()),
         }
     }

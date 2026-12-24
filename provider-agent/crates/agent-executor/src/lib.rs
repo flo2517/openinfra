@@ -4331,6 +4331,23 @@ impl Executor for DockerExecutor {
         self.deploy_and_tidy(request, Some(tenant)).await
     }
 
+    async fn attach_managed_container(
+        &self,
+        request: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        let (mut candidate, _spec) = self.deployment(request)?;
+        candidate.tenant = Some(tenant.account());
+        candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
+        self.state
+            .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.state
+            .attach_database_container(&candidate.workload_id, container_id)?;
+        Ok(())
+    }
+
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
         let _guard = self.operation_lock.lock().await;
         self.restart_locked(workload_id, consumer).await
@@ -4708,6 +4725,17 @@ impl Executor for RoutingExecutor {
             Ok(agent_api::proto::Runtime::Vm) => self.deploy(req).await,
             _ => self.docker.deploy_for_tenant(req, tenant).await,
         }
+    }
+
+    async fn attach_managed_container(
+        &self,
+        req: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        self.docker
+            .attach_managed_container(req, tenant, container_id)
+            .await
     }
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
