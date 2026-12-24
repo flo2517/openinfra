@@ -36,11 +36,12 @@ pub trait ReturnSpool: Sync {
     fn forget_sent(&self, lease_id: u64, sequence: u64) -> Result<(), String>;
 }
 
-/// One pass's output before the manifest is sealed. The DEK is the snapshot's own key.
+/// One pass's output before the summary is sealed. The DEK is the snapshot's own key.
+/// `summary` is the encoded pass summary (ADR-057 Amendment 9); the tenant's client builds and signs the manifest.
 pub struct ReturnedPass {
     pub identity: Identity,
     pub dek: [u8; 32],
-    pub manifest: Vec<u8>,
+    pub summary: Vec<u8>,
 }
 
 /// Runs one pass for a lease's order. An error means the pass discarded what it sealed.
@@ -185,7 +186,7 @@ impl<'a> Driver<'a> {
         let sequence = pass.identity.order_sequence;
         let entry = self.seal(lease, &pass);
         pass.dek.zeroize();
-        pass.manifest.zeroize();
+        pass.summary.zeroize();
         let entry = entry?;
         // Kept before it is handed on, so a copy that is not sent is still there to be sent again.
         self.spool
@@ -456,7 +457,7 @@ impl<'a> Driver<'a> {
             ));
         }
         let (sealed, bucket) =
-            return_record::seal_manifest(&pass.dek, &pass.identity, &pass.manifest)
+            return_record::seal_manifest(&pass.dek, &pass.identity, &pass.summary)
                 .map_err(|e| e.to_string())?;
         if sealed.len() > self.max_inline {
             return Err(format!(
@@ -536,7 +537,7 @@ mod tests {
                     order_sequence: run,
                 },
                 dek: DEK,
-                manifest: vec![7u8; self.manifest_len.load(Ordering::SeqCst)],
+                summary: vec![7u8; self.manifest_len.load(Ordering::SeqCst)],
             })
         }
     }
