@@ -37,4 +37,12 @@ func TestTenantStopIsAvailableForAFailedWorkload(t *testing.T) {
 	if !strings.Contains(source, "compte encore dans votre quota") {
 		t.Fatal("a FAILED row must say that the workload still counts toward the quota")
 	}
+	// LJ11: stopping a failed workload deletes its kept data, so the row says so
+	// and the stop takes a second, confirming click.
+	if !strings.Contains(source, "supprime les données conservées") {
+		t.Fatal("a FAILED row must say that stopping it deletes the kept data")
+	}
+	if !strings.Contains(source, "Confirmer la suppression") || !strings.Contains(source, "dataset.confirmed") {
+		t.Fatal("stopping a FAILED workload must ask for confirmation first")
+	}
 }
