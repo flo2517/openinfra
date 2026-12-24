@@ -59,6 +59,17 @@ func (s SummaryV1) check() error {
 			return fmt.Errorf("%w: chunk index %d at position %d", ErrSummaryEncoding, c.Index, i)
 		}
 	}
+	// Each chunk's length is the sealed size of the blocks its place in the cut holds.
+	nBlocks := (s.StreamLen + BlockSize - 1) / BlockSize
+	for i, c := range s.Chunks {
+		here := uint64(BlocksPerChunk)
+		if rest := nBlocks - uint64(i)*BlocksPerChunk; rest < here {
+			here = rest
+		}
+		if c.CiphertextLen != here*uint64(sealedBlockLen) {
+			return fmt.Errorf("%w: chunk %d length %d is not its cut", ErrSummaryEncoding, i, c.CiphertextLen)
+		}
+	}
 	return nil
 }
 
@@ -101,7 +112,8 @@ func (s SummaryV1) Encode() ([]byte, error) {
 
 // DecodeSummaryV1 parses canonical summary bytes. It refuses a wrong magic or format, a serialization,
 // block size, consistency or reserved byte it does not know, a stream length out of range, a chunk count
-// that is not the canonical cut, a chunk whose index is not its position, and trailing bytes.
+// that is not the canonical cut, a chunk whose index is not its position, a chunk whose length is not its cut,
+// and trailing bytes.
 func DecodeSummaryV1(data []byte) (SummaryV1, error) {
 	var s SummaryV1
 	r := bytes.NewReader(data)
@@ -188,6 +200,9 @@ func DecodeSummaryV1(data []byte) (SummaryV1, error) {
 	}
 	if r.Len() != 0 {
 		return s, fmt.Errorf("%w: %d trailing bytes", ErrSummaryEncoding, r.Len())
+	}
+	if err := s.check(); err != nil {
+		return s, err
 	}
 	return s, nil
 }

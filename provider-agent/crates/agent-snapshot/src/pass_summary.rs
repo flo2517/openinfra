@@ -14,7 +14,7 @@
 //! u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)`
 
 use crate::order::SnapshotOrder;
-use crate::seal::{self, ChunkInfo, BLOCKS_PER_CHUNK, BLOCK_SIZE};
+use crate::seal::{self, ChunkInfo, BLOCKS_PER_CHUNK, BLOCK_SIZE, SEALED_BLOCK};
 
 /// The summary's magic. Not the manifest's: a summary is never read as a manifest.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"OISNAPSM";
@@ -150,12 +150,22 @@ impl PassSummary {
                 return Err(SummaryError("chunk index is not its position"));
             }
         }
+        // Each chunk's length is the sealed size of the blocks its place in the cut holds.
+        let blocks = self.stream_len.div_ceil(BLOCK_SIZE as u64);
+        for (position, chunk) in self.chunks.iter().enumerate() {
+            let first = position as u64 * BLOCKS_PER_CHUNK as u64;
+            let here = blocks.saturating_sub(first).min(BLOCKS_PER_CHUNK as u64);
+            if chunk.len != here * SEALED_BLOCK as u64 {
+                return Err(SummaryError("chunk length is not its cut"));
+            }
+        }
         Ok(())
     }
 
     /// Parses canonical summary bytes. Refuses a wrong magic or format, a serialization, block size,
     /// consistency or reserved byte it does not know, a stream length out of range, a chunk count that
-    /// is not the canonical cut, a chunk whose index is not its position, and trailing bytes.
+    /// is not the canonical cut, a chunk whose index is not its position, a chunk whose length is not
+    /// its cut, and trailing bytes.
     pub fn decode(data: &[u8]) -> Result<Self, SummaryError> {
         let mut c = Cursor { data, at: 0 };
         if c.take(8)? != SUMMARY_MAGIC {
@@ -210,7 +220,7 @@ impl PassSummary {
         if c.rest() != 0 {
             return Err(SummaryError("trailing bytes"));
         }
-        Ok(Self {
+        let summary = Self {
             snapshot_id,
             chain_genesis,
             lease_id,
@@ -221,7 +231,9 @@ impl PassSummary {
             pass_salt,
             consistency,
             chunks,
-        })
+        };
+        summary.check()?;
+        Ok(summary)
     }
 }
 
@@ -318,6 +330,11 @@ mod tests {
         let mut trailing = good.clone();
         trailing.push(0);
         assert!(PassSummary::decode(&trailing).is_err());
+        // A wrong length in the one chunk's record, which is the last eight bytes.
+        let mut wrong_length = good.clone();
+        let n = wrong_length.len();
+        wrong_length[n - 8..].copy_from_slice(&(2 * 4112 + 1u64).to_le_bytes());
+        assert!(PassSummary::decode(&wrong_length).is_err());
         assert!(PassSummary::decode(&good[..good.len() - 1]).is_err());
     }
 
