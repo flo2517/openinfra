@@ -73,7 +73,7 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object pull      --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> (--account <hex> | --wallet <file>) [--discard]
    or: tenantctl object buckets   --root <file> --key <file> --chain <json-rpc> --nodes ... (--account <hex> | --wallet <file>)
    or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
-   or: tenantctl object commit    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --wallet <file> --max-deposit <units>
+   or: tenantctl object commit    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --wallet <file> --max-deposit <units> [--replace]
    or: tenantctl object uncommit  --key <file> --chain <json-rpc> --nodes ... --wallet <file>
    or: tenantctl object status    --index <file> [--root <file>]
    or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
@@ -167,7 +167,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.lease, "lease", "", "`grant`: the lease the reader serves")
 	flags.StringVar(&f.account, "account", "", "an account, 64 hex digits (`tenantctl account` prints yours): for `grant` the one the lease must belong to; for `pull` and `buckets` the publishing one, when the wallet is not at hand")
 	flags.DurationVar(&f.ttl, "ttl", defaultGrantTTL, "`grant`: how long the grant lasts, up to the lease's end; by default the shorter of 24h and what is left of the lease")
-	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
+	flags.BoolVar(&f.replace, "replace", false, "`put`: replace an object of the same name; `commit`: replace a node's commitment to another list")
 	flags.StringVar(&f.bucket, "bucket", "", "the published bucket's name; it never goes on chain")
 	flags.StringVar(&f.wallet, "wallet", "", "the wallet that signs the bucket's pointer (and pays for it)")
 	flags.BoolVar(&f.discard, "discard", false, "let `pull` drop changes that were not published")

@@ -62,6 +62,44 @@ func (s CommitmentState) NextSequence() uint64 {
 	return 1
 }
 
+// Replaced are the terms a proposal of root and leaves would put another list
+// in the place of: those waiting for the node, or else those accepted and not
+// ended. Nil if there is no other list.
+func (s CommitmentState) Replaced(root [32]byte, leaves uint64) *CommitmentTerms {
+	for _, stands := range []*CommitmentTerms{s.Proposed, s.accepted()} {
+		if stands != nil && (stands.Root != root || stands.Leaves != leaves) {
+			return stands
+		}
+	}
+	return nil
+}
+
+func (s CommitmentState) accepted() *CommitmentTerms {
+	if s.Ending {
+		return nil
+	}
+	return s.Accepted
+}
+
+// shows reports whether s holds terms, proposed or already accepted. earlier is
+// the proposal that was waiting when they were submitted, which the chain goes
+// on showing until theirs takes its place.
+func (s CommitmentState) shows(terms CommitmentTerms, earlier *CommitmentTerms) (bool, error) {
+	switch {
+	case s.Accepted != nil && *s.Accepted == terms:
+		return true, nil
+	case s.Accepted != nil && s.Accepted.Sequence >= terms.Sequence:
+		return false, ErrCommitmentSequence
+	case s.Proposed == nil || s.Proposed.Sequence < terms.Sequence:
+		return false, nil
+	case *s.Proposed == terms:
+		return true, nil
+	case earlier != nil && *s.Proposed == *earlier:
+		return false, nil
+	}
+	return false, ErrCommitmentSequence
+}
+
 // EncodeProposeCommitmentCall encodes propose_commitment(node, sequence,
 // root_hash, leaf_count).
 func EncodeProposeCommitmentCall(node [32]byte, terms CommitmentTerms) []byte {
@@ -157,21 +195,16 @@ func (c *Client) CommitmentHold(ctx context.Context) (uint64, error) {
 // ProposeCommitment signs and submits terms for node and waits for the
 // finalized chain to show them, proposed or already accepted.
 func (c *Client) ProposeCommitment(ctx context.Context, node [32]byte, terms CommitmentTerms, wait time.Duration) error {
+	before, err := c.CommitmentState(ctx, node)
+	if err != nil {
+		return err
+	}
 	return c.submitAndWait(ctx, EncodeProposeCommitmentCall(node, terms), wait, func(ctx context.Context) (bool, error) {
 		state, err := c.CommitmentState(ctx, node)
 		if err != nil {
 			return false, err
 		}
-		if state.Accepted != nil && *state.Accepted == terms {
-			return true, nil
-		}
-		if state.Proposed == nil || state.Proposed.Sequence < terms.Sequence {
-			return false, nil
-		}
-		if *state.Proposed != terms {
-			return false, ErrCommitmentSequence
-		}
-		return true, nil
+		return state.shows(terms, before.Proposed)
 	})
 }
 

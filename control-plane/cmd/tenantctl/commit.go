@@ -46,6 +46,11 @@ func commitObjects(ctx context.Context, store *tenantobjects.Store, chain tenant
 			fmt.Fprintf(stdout, "%s\talready committed\tsequence %d, %d objects\n", address, a.Sequence, list.Blobs)
 			continue
 		}
+		if other := state.Replaced(terms.Root, terms.Leaves); other != nil && !f.replace {
+			return fmt.Errorf("node %s: your wallet already has another list of %d leaves there (sequence %d), "+
+				"and this index gives %d: a node has one commitment per wallet, so --replace puts this list in its place "+
+				"and the objects only the other one names are no longer checked", address, other.Leaves, other.Sequence, terms.Leaves)
+		}
 		terms.Sequence = state.NextSequence()
 		if err := client.ProposeCommitment(ctx, address.Account, terms, chainWait); err != nil {
 			return fmt.Errorf("node %s: %w", address, err)

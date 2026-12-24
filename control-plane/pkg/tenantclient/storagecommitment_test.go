@@ -53,4 +53,43 @@ func TestACommitmentCallAndItsRecords(t *testing.T) {
 	}
 }
 
+func TestProposedTermsAreToldFromTheOnesTheyReplace(t *testing.T) {
+	old := CommitmentTerms{Sequence: 1, Root: [32]byte{1}, Leaves: 10}
+	ours := CommitmentTerms{Sequence: 1, Root: [32]byte{2}, Leaves: 20}
+	theirs := CommitmentTerms{Sequence: 1, Root: [32]byte{3}, Leaves: 30}
+	for _, c := range []struct {
+		state CommitmentState
+		shown bool
+		fails bool
+	}{
+		{state: CommitmentState{}},
+		{state: CommitmentState{Proposed: &old}},
+		{state: CommitmentState{Proposed: &ours}, shown: true},
+		{state: CommitmentState{Accepted: &ours}, shown: true},
+		{state: CommitmentState{Proposed: &theirs}, fails: true},
+		// The earlier proposal was accepted before ours arrived.
+		{state: CommitmentState{Accepted: &old}, fails: true},
+	} {
+		shown, err := c.state.shows(ours, &old)
+		if shown != c.shown || (err != nil) != c.fails {
+			t.Fatalf("%+v: %v %v", c.state, shown, err)
+		}
+	}
+
+	for _, c := range []struct {
+		state    CommitmentState
+		replaced *CommitmentTerms
+	}{
+		{CommitmentState{}, nil},
+		{CommitmentState{Accepted: &ours, Proposed: &ours}, nil},
+		{CommitmentState{Accepted: &old}, &old},
+		{CommitmentState{Accepted: &old, Ending: true}, nil},
+		{CommitmentState{Accepted: &ours, Proposed: &theirs}, &theirs},
+	} {
+		if got := c.state.Replaced(ours.Root, ours.Leaves); got != c.replaced {
+			t.Fatalf("%+v: replaces %+v", c.state, got)
+		}
+	}
+}
+
 func zeros(bytes int) string { return hex.EncodeToString(make([]byte, bytes)) }
