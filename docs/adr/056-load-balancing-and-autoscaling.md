@@ -305,9 +305,9 @@ Refs #348. Related: #54 (gateway nodes, no ADR), #62 (auto-healing), #146 (real 
 observation, ADR-053), #255 (roadmap tracker), ADR-012, ADR-020 (not accepted), ADR-026 (zones),
 ADR-038 (scheduling), ADR-043 (kill test), ADR-044 (pull dispatch), ADR-050 (signatures).
 
-## Amendment 1 (Proposed): the replica-group commitment
+## Amendment 1 (Accepted): the replica-group commitment
 
-**Status: Proposed.** It takes effect when the owner or the coordinator accepts it, which follows the security read. It changes no runtime code. The pallet already accepts the commitment as a caller's idempotency key, and this amendment says how a client forms it.
+**Status: Accepted, decided by the coordinator under the owner's delegation for technical ADRs.** It follows the security read of #1184 at 434e8269 and of #1186 at 4f593893. It changes no runtime code. The pallet already accepts the commitment as a caller's idempotency key, and this amendment says how a client forms it.
 
 **Why it is needed.** ADR-056 §1 names the group commitment as "the hash of the signed group spec" and gives no formula. A commitment cannot change once groups exist, because the chain keys the group record by it. So the formula is fixed here, before any group is placed.
 
