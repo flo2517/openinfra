@@ -134,6 +134,13 @@ func run() error {
 	// signature, then verify everything after it against the snapshot's
 	// EventID as the chain's starting prev hash. A log that was never
 	// pruned takes the genesis path below.
+	trusted, err := trustedSignersFromEnv()
+	if err != nil {
+		return err
+	}
+	if err := checkTrustedSigners(entries, trusted); err != nil {
+		return err
+	}
 	compositeKeys, checked, err := compositeKeysFromEnv()
 	if err != nil {
 		return err
@@ -168,6 +175,37 @@ func run() error {
 	fmt.Println(verdict)
 	fmt.Printf("eventwitness: head event_id=%x sequence=%d\n", entries[len(entries)-1].EventID, entries[len(entries)-1].Sequence)
 	reportCompositeCoverage(entries, checked)
+	return nil
+}
+
+// trustedSignersFromEnv reads EVENTWITNESS_TRUSTED_SIGNERS, the comma-separated hex Ed25519 keys
+// the witness trusts to sign this subject's events. It is required: a witness must be given its
+// signers and never takes them from the log it checks, which a rewritten log could claim for itself.
+func trustedSignersFromEnv() (map[[32]byte]bool, error) {
+	raw := strings.TrimSpace(os.Getenv("EVENTWITNESS_TRUSTED_SIGNERS"))
+	if raw == "" {
+		return nil, errors.New("EVENTWITNESS_TRUSTED_SIGNERS is required: list the signer keys this witness trusts (a log is not trusted for its own signers)")
+	}
+	trusted := make(map[[32]byte]bool)
+	for _, item := range strings.Split(raw, ",") {
+		key, err := hex.DecodeString(strings.TrimSpace(item))
+		if err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("EVENTWITNESS_TRUSTED_SIGNERS: each entry must be a 32-byte hex Ed25519 key")
+		}
+		var k [32]byte
+		copy(k[:], key)
+		trusted[k] = true
+	}
+	return trusted, nil
+}
+
+// checkTrustedSigners refuses any entry whose signer is not one the witness was given (CP-14).
+func checkTrustedSigners(entries []eventlog.Entry, trusted map[[32]byte]bool) error {
+	for _, entry := range entries {
+		if !trusted[entry.SignerPublicKey] {
+			return fmt.Errorf("REJECTED at sequence %d: the signer is not in EVENTWITNESS_TRUSTED_SIGNERS", entry.Sequence)
+		}
+	}
 	return nil
 }
 
