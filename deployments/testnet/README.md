@@ -41,8 +41,12 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
    OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP=1000001 \
    OPENINFRA_PUBLIC_TESTNET_TREASURY=<32-byte hex> \
      cargo run -p openinfra-node -- export-chain-spec --chain public-testnet --raw \
+     | ../deployments/testnet/mark-new-chain.py \
      > ../deployments/testnet/material/chain-spec.json
    ```
+   `mark-new-chain.py` puts a random value in the genesis state, so each export is a chain of its own with its
+   own genesis hash. To reset the testnet, export a new spec. Never restart one from the old file: signed
+   messages and the Agents' records of the old chain would still fit the new one.
    Add the network's mailbox list to the spec, at least two mailboxes of different
    operators, as described in "The published mailbox list" of
    `docs/provider-agent/endpoint-records.md`. Without it, each operator has to
