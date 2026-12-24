@@ -265,6 +265,13 @@ pub struct SecurityGroupRule {
     pub remote_ip_prefix: String,
 }
 
+/// The new end of a lease, and whether it moved for the first time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedLeaseEnd {
+    pub end: i64,
+    pub first: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadRecord {
     pub workload_id: String,
@@ -340,6 +347,10 @@ pub struct WorkloadRecord {
     /// fabricate" principle for locally-synthesized authority.
     #[serde(default)]
     pub lease_end: Option<i64>,
+    /// ADR-028 Amendment 1: the first `lease_end`, kept once the end has been
+    /// moved later. `None` while it never moved.
+    #[serde(default)]
+    pub first_lease_end: Option<i64>,
     /// ADR-054 §4: the Agent-local GPU refs assigned to this workload. They
     /// stay held until the record is `Stopped` or `Failed`.
     #[serde(default)]
@@ -1306,24 +1317,31 @@ impl LocalState {
         if !self.marks_term_ends.load(Ordering::Relaxed) {
             return Ok(());
         }
-        self.term_ends
-            .insert(record.workload_id.as_bytes(), &lease_id.to_be_bytes())?;
+        let mut mark = lease_id.to_be_bytes().to_vec();
+        mark.extend_from_slice(&unix_now().to_be_bytes());
+        self.term_ends.insert(record.workload_id.as_bytes(), mark)?;
         self.database.flush()?;
         Ok(())
     }
 
-    /// The marked workloads, with their leases.
-    pub fn term_ends(&self) -> Result<Vec<(String, u64)>, LocalStateError> {
+    /// The marked workloads, with their leases and the Unix time of the stop. A
+    /// mark written without a time has 0.
+    pub fn term_ends(&self) -> Result<Vec<(String, u64, u64)>, LocalStateError> {
         let mut out = Vec::new();
         for item in self.term_ends.iter() {
             let (key, value) = item?;
-            let lease_id: [u8; 8] = value
-                .as_ref()
-                .try_into()
-                .map_err(|_| LocalStateError::CorruptEventHead("term end mark".to_string()))?;
+            let mut mark = [0u8; 16];
+            if !matches!(value.len(), 8 | 16) {
+                return Err(LocalStateError::CorruptEventHead(
+                    "term end mark".to_string(),
+                ));
+            }
+            mark[..value.len()].copy_from_slice(&value);
+            let mark = u128::from_be_bytes(mark);
             out.push((
                 String::from_utf8_lossy(&key).into_owned(),
-                u64::from_be_bytes(lease_id),
+                (mark >> 64) as u64,
+                mark as u64,
             ));
         }
         Ok(out)
@@ -2242,12 +2260,56 @@ impl LocalState {
         };
         // The caller's copy may be older than the moment the chain was named.
         let mut record = record.clone();
-        record.chain = serde_json::from_slice::<WorkloadRecord>(&stored)?.chain;
+        let stored: WorkloadRecord = serde_json::from_slice(&stored)?;
+        record.chain = stored.chain;
+        // Or older than the last move of the lease's end.
+        if stored.first_lease_end.is_some() && stored.lease_id == record.lease_id {
+            record.first_lease_end = stored.first_lease_end;
+            record.lease_end = record.lease_end.max(stored.lease_end);
+        }
         self.note_running(&record)?;
         self.workloads
             .insert(record.workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
         Ok(())
+    }
+
+    /// ADR-028 Amendment 1: moves the end of a workload's lease later, to at most
+    /// `longest` seconds after its first estimate. Never earlier. `None` when
+    /// nothing changed.
+    pub fn postpone_lease_end(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        end: i64,
+        longest: i64,
+    ) -> Result<Option<MovedLeaseEnd>, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        let Some(current) = record.lease_end else {
+            return Ok(None);
+        };
+        let first = record.first_lease_end.unwrap_or(current);
+        let end = end.min(first.saturating_add(longest));
+        if record.lease_id != lease_id || record.phase.is_over() || end <= current {
+            return Ok(None);
+        }
+        let moved = MovedLeaseEnd {
+            end,
+            first: record.first_lease_end.is_none(),
+        };
+        record.first_lease_end = Some(first);
+        record.lease_end = Some(end);
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(Some(moved))
     }
 
     /// Records what a verified deploy left on the workload it just started.
@@ -2861,6 +2923,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2912,6 +2975,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2961,6 +3025,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3021,6 +3086,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3073,6 +3139,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3096,6 +3163,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3318,6 +3386,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3607,7 +3676,9 @@ mod event_head_tests {
             state.mark_term_end(&leased("w1", "7")).unwrap();
         }
         let state = LocalState::open_bounded(&path).expect("reopen");
-        assert_eq!(state.term_ends().unwrap(), [("w1".to_string(), 7)]);
+        let marks = state.term_ends().unwrap();
+        assert_eq!((marks.len(), marks[0].0.as_str(), marks[0].1), (1, "w1", 7));
+        assert!(unix_now().abs_diff(marks[0].2) < 60, "the time of the stop");
         let id = state
             .queue_term_end("w1", b"entry")
             .unwrap()
@@ -3619,6 +3690,38 @@ mod event_head_tests {
         assert!(state.term_ends().unwrap().is_empty());
         assert_eq!(state.queue_term_end("w1", b"entry").unwrap(), None);
         assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
+
+    /// ADR-028 Amendment 1.
+    #[test]
+    fn a_leases_end_moves_later_within_its_bound_also_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        let mut old = leased("w1", "7");
+        old.lease_end = Some(1_000);
+        let end = |state: &LocalState| state.workload("w1").unwrap().lease_end;
+        let moved = |state: &LocalState, lease: &str, to: i64| {
+            state
+                .postpone_lease_end("w1", lease, to, 500)
+                .unwrap()
+                .map(|moved| (moved.end, moved.first))
+        };
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.reserve_workload(&old, 1).unwrap();
+            assert_eq!(moved(&state, "7", 999), None, "never earlier");
+            assert_eq!(moved(&state, "8", 1_200), None, "another lease");
+            assert_eq!(moved(&state, "7", 1_200), Some((1_200, true)));
+            // A copy read before the move is written back.
+            state.store_workload(&old).unwrap();
+            assert_eq!(end(&state), Some(1_200));
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(moved(&state, "7", 1_800), Some((1_500, false)));
+        assert_eq!(moved(&state, "7", 9_000), None, "the bound counts once");
+        old.phase = WorkloadPhase::Stopped;
+        state.store_workload(&old).unwrap();
+        assert_eq!(end(&state), Some(1_500));
     }
 
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
@@ -3639,6 +3742,7 @@ mod event_head_tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
