@@ -1122,6 +1122,12 @@ start_chain_mode_agent() {
         grep -qx "$setting" config.yaml || { echo "config.yaml: '$setting' was not set" >&2; exit 1; }
       done
     fi
+    if [[ -n "${E2E_AGENT_EXHAUSTED_STOP_SECS:-}" ]]; then
+      # The wait between the notice and the stop of a workload whose escrow can
+      # pay nothing more (one hour by default).
+      sed -i "s/^  exhausted_stop_secs: .*/  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}/" config.yaml
+      grep -qx "  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}" config.yaml || { echo "config.yaml: exhausted_stop_secs was not set" >&2; exit 1; }
+    fi
     if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
       # Optional placement zone (ADR-026): the Agent declares it in its join
       # capabilities and in its on-chain offer (declare_offer_attributes), and a
