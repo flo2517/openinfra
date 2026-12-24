@@ -5872,15 +5872,7 @@ async fn managed_database_admission(
         let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            // The start loop (DP43): restarts a database whose container stopped on its own, after the
-            // lease check on the finalized chain. A refusal is logged with its reason.
-            let pass = gate_admission.start_pass(&mut start_memory, started).await;
-            for id in &pass.started {
-                info!(workload = %id, "the start loop started a managed database again");
-            }
-            for (id, reason) in &pass.refused {
-                warn!(workload = %id, %reason, "the start loop started nothing");
-            }
+            // The write gate first (DP15); the start loop then reads the same fence state (DP49).
             let now_ms = started.elapsed().as_millis() as u64;
             match gate_admission.gate_pass(&mut memory, now_ms).await {
                 Ok(pass) => {
@@ -5891,7 +5883,18 @@ async fn managed_database_admission(
                         info!(workload = %id, "the write gate started a managed database again");
                     }
                 }
-                Err(error) => warn!(%error, "the write gate pass failed; the next pass runs"),
+                Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
+            }
+            // The start loop (DP43): restarts a database whose container stopped on its own, after the
+            // fence and the lease check on the finalized chain. A refusal is logged with its reason.
+            let pass = gate_admission
+                .start_pass(&mut start_memory, &memory, started)
+                .await;
+            for id in &pass.started {
+                info!(workload = %id, "the start loop started a managed database again");
+            }
+            for (id, reason) in &pass.refused {
+                warn!(workload = %id, %reason, "the start loop started nothing");
             }
         }
     });

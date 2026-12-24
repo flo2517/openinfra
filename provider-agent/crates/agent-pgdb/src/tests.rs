@@ -2353,3 +2353,363 @@ async fn a_database_without_its_three_files_or_with_another_name_is_not_created(
     );
     assert!(engine.created.lock().unwrap().is_empty());
 }
+
+/// The start loop's tests (DP37, DP49, DP50, DP51). The finalized chain is a fake that reads one
+/// lease record and a fixed head, through the production decoder.
+mod start_pass_tests {
+    use super::*;
+    use crate::epoch_source::{EpochBoard, PgDatabaseAdmission, START_ATTEMPTS};
+    use agent_chain::codec::{Lease, LeaseState};
+    use agent_chain::verifier::{
+        ChainVerifier, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    };
+    use agent_core::local_state::{LocalState, WorkloadPhase, WorkloadRecord, WorkloadRuntime};
+    use agent_core::ExecutorSettings;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct LeaseChain {
+        lease: Option<Lease>,
+        head: u64,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl ChainVerifier for LeaseChain {
+        fn source_name(&self) -> &'static str {
+            "lease-test"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, agent_chain::ChainError> {
+            Ok(FinalizedHead {
+                hash: [7; 32],
+                number: self.head,
+            })
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, agent_chain::ChainError> {
+            Ok(RuntimeVersionInfo {
+                spec_version: 1,
+                transaction_version: 1,
+            })
+        }
+        async fn lag_status(&self) -> Result<LagStatus, agent_chain::ChainError> {
+            Ok(LagStatus {
+                finalized: self.finalized_head().await?,
+                announced: None,
+                finalized_head_stale: None,
+            })
+        }
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::ChainError> {
+            if self.fail {
+                return Err(agent_chain::ChainError::NotSynced("reads disabled".into()));
+            }
+            if key != agent_chain::codec::leases_storage_key(7).as_slice() {
+                return Ok(None);
+            }
+            Ok(self.lease.as_ref().map(|lease| lease.encode()))
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::ChainError> {
+            Ok(Vec::new())
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], agent_chain::ChainError> {
+            Ok([0; 32])
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, agent_chain::ChainError> {
+            Ok(0)
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), agent_chain::ChainError> {
+            Ok(())
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            ExpectedRuntimeVersion {
+                spec_version: 1,
+                transaction_version: 1,
+            }
+        }
+        fn max_finality_lag(&self) -> u64 {
+            5
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    fn active_lease(end: u32) -> Lease {
+        Lease {
+            provider: [1; 32],
+            consumer: [2; 32],
+            resource_hash: [3; 32],
+            start: 1,
+            end,
+            state: LeaseState::Active,
+        }
+    }
+
+    const DATABASE_ID: &str = "pgdb-6f1d2c3e-0000-4000-8000-000000000001";
+
+    struct Harness {
+        engine: Arc<FakeEngine>,
+        admission: PgDatabaseAdmission,
+        state: Arc<LocalState>,
+        _dir: std::path::PathBuf,
+    }
+
+    /// A database record that the start loop may start: running phase, container down, lease 7,
+    /// and the material files in its mount.
+    fn harness(chain: LeaseChain) -> Harness {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgdb-state-{}", Uuid::new_v4()));
+        let state = Arc::new(LocalState::open(&dir).expect("open state"));
+        let st = store("start-pass");
+        let secrets = st.dir_for(DATABASE_ID);
+        std::fs::create_dir_all(&secrets).unwrap();
+        for name in [
+            crate::rules::PASSWORD_SECRET_NAME,
+            crate::rules::HBA_FILE_NAME,
+            crate::rules::SERVER_CERT_NAME,
+            crate::rules::SERVER_KEY_NAME,
+            crate::rules::DATABASE_CA_NAME,
+        ] {
+            std::fs::write(secrets.join(name), b"x").unwrap();
+        }
+        let record = WorkloadRecord {
+            chain: None,
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: DATABASE_ID.to_string(),
+            lease_id: "7".to_string(),
+            image: DIGEST.to_string(),
+            spec_hash: [1; 32],
+            container_id: Some("c-1".to_string()),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        };
+        state.reserve_workload(&record, 10).expect("reserve record");
+        state.store_workload(&record).expect("store record");
+        let engine = Arc::new(FakeEngine::default());
+        let admission = PgDatabaseAdmission {
+            engine: engine.clone(),
+            store: st,
+            chain: None,
+            genesis: [0; 32],
+            board: Arc::new(EpochBoard::new()),
+            operations: Arc::new(tokio::sync::Mutex::new(())),
+            me: "0xagent-a".to_string(),
+            enabled: true,
+            container_bytes: 1024 * 1024,
+            max_staleness_ms: 60_000,
+            policy: Arc::new(
+                agent_executor::policy_for_tests(&ExecutorSettings {
+                    tenant_networks: true,
+                    tenant_network_denied_accounts: Some(Vec::new()),
+                    ..Default::default()
+                })
+                .expect("policy"),
+            ),
+            state: state.clone(),
+            max_workloads: 10,
+            disk_capacity_bytes: 1 << 40,
+            lease_chain: Some(Arc::new(chain)),
+        };
+        Harness {
+            engine,
+            admission,
+            state,
+            _dir: dir,
+        }
+    }
+
+    /// A gate memory whose fence allows writes now (a verified epoch, read just now).
+    fn gate_allowing() -> crate::caller::GateMemory {
+        let mut gate = crate::caller::GateMemory::new();
+        gate.insert(
+            DATABASE_ID.to_string(),
+            crate::caller::GateState {
+                fence: fence_writer(2),
+            },
+        );
+        gate
+    }
+
+    fn starts(engine: &FakeEngine) -> usize {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "start")
+            .count()
+    }
+
+    /// DP49: a fence that refuses writes starts nothing, even with an Active lease and a down container.
+    #[tokio::test]
+    async fn dp49_a_refusing_write_fence_starts_nothing() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        let pass = h
+            .admission
+            .start_pass(
+                &mut memory,
+                &crate::caller::GateMemory::new(),
+                Instant::now(),
+            )
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+        assert!(pass
+            .refused
+            .iter()
+            .any(|(id, r)| id == DATABASE_ID && r.contains("write fence")));
+
+        // The same database starts once the fence allows writes.
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+        assert_eq!(starts(&h.engine), 1);
+    }
+
+    /// DP50: a refused lease waits a minute before the next look; a failed read starts nothing.
+    #[tokio::test]
+    async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {
+        let h = harness(LeaseChain {
+            lease: Some(Lease {
+                state: LeaseState::Created,
+                ..active_lease(10_000)
+            }),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        let started = Instant::now();
+        let first = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), started)
+            .await;
+        assert_eq!(first.refused.len(), 1);
+        let (_, next_ms) = memory[DATABASE_ID];
+        assert!(
+            next_ms >= 60_000,
+            "the refusal waits a minute, got {next_ms} ms"
+        );
+
+        // The next pass, straight after, does not look again.
+        let second = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), started)
+            .await;
+        assert!(second.refused.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+
+        // A failed read refuses and starts nothing.
+        let failing = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: true,
+        });
+        let pass = failing
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&failing.engine), 0);
+    }
+
+    /// DP51: a container that starts and dies again counts each start; after START_ATTEMPTS the
+    /// database is left alone.
+    #[tokio::test]
+    async fn dp51_every_start_counts_and_the_loop_stops_after_the_limit() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            let pass = h
+                .admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            assert_eq!(pass.started.len(), 1);
+            // The backoff is not what this test measures: make the next attempt due now.
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
+        assert_eq!(memory[DATABASE_ID].0, START_ATTEMPTS);
+
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
+    }
+
+    /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while
+    /// the loop waits for the lock wins.
+    #[tokio::test]
+    async fn dp37_a_stop_that_lands_while_the_loop_waits_for_the_lock_wins() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let guard = h.admission.operations.clone().lock_owned().await;
+        let mut stopped = h.state.workload(DATABASE_ID).expect("record");
+        let state = h.state.clone();
+        let stop = async move {
+            stopped.phase = WorkloadPhase::Stopped;
+            state.store_workload(&stopped).expect("stop");
+            drop(guard);
+        };
+        let mut memory = Default::default();
+        let gate = gate_allowing();
+        let (pass, ()) = tokio::join!(
+            h.admission.start_pass(&mut memory, &gate, Instant::now()),
+            stop
+        );
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+    }
+
+    /// DP52: a created database has its access file in the mount before the container starts.
+    #[tokio::test]
+    async fn dp52_create_writes_the_access_file_to_the_mount() {
+        let engine = FakeEngine::default();
+        let st = store("hba");
+        let s = spec();
+        create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
+            .await
+            .unwrap();
+        let dir = engine.created.lock().unwrap()[0]
+            .secrets_dir
+            .clone()
+            .unwrap();
+        assert!(dir.join(crate::rules::HBA_FILE_NAME).is_file());
+    }
+}
