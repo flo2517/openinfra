@@ -72,6 +72,7 @@ pub mod provided_leases;
 pub mod published_ports;
 pub mod pull;
 pub mod register;
+pub mod relay_link;
 pub mod relay_opening;
 pub mod relay_wire;
 pub mod return_channel;

@@ -1,26 +1,33 @@
 //! The Agent's ingress switch (ADR-069 Amendment 5, section 3a). Off unless
 //! `OPENINFRA_AGENT_INGRESS_PORT_RANGE` is set (for example "20000-20999"). With it set, the other
-//! ingress settings are required: the Agent's public IP literal, the relay's socket and the uid
-//! that owns it. Partial settings are refused at start-up, never guessed.
+//! ingress settings are required: the Agent's public IP literal, the socket the Agent listens on
+//! for the relay, and the relay's uid. Partial settings are refused at start-up, never guessed.
+//!
+//! The relay runs as a user of its own. The operator gives the socket's folder to the Agent, with
+//! the relay's group and mode 0710, and the Agent's user belongs to that group: the socket takes
+//! the folder's group. The relay shares the Agent's network namespace, where the Agent reads
+//! whether P listens.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_chain::callerauth_leases::read_finalized_lease_window;
 use agent_chain::delivery::SpecDelivery;
 use agent_chain::gateway_registry::read_gateway_entry;
 use agent_chain::hybridkem::PrivateKey;
 use agent_chain::ingress_slots::SlotFloors;
-use agent_chain::ingress_wiring::{
-    pass, GatewayEntries, PassInput, RunningContainer, RunningContainers,
-};
+use agent_chain::ingress_wiring::{pass, GatewayEntries, PassInput, RunningContainers};
 use agent_chain::published_ports::{PortRange, PublishedPorts};
-use agent_chain::verifier::ChainVerifier;
+use agent_chain::relay_link::RelayLink;
+use agent_chain::verifier::{ChainVerifier, LagStatus};
 use agent_core::challenge_gate::GatewayEntry;
 use agent_core::local_state::LocalState;
+use agent_executor::LeaseContainers;
 use tracing::{info, warn};
 
-use crate::lease_records::{clear_container_port, local_lease_ids, set_container_port};
+use crate::lease_records::{local_lease_ids, publish_relay_endpoints};
 
 pub const PORT_RANGE_ENV: &str = "OPENINFRA_AGENT_INGRESS_PORT_RANGE";
 pub const PUBLIC_IP_ENV: &str = "OPENINFRA_AGENT_INGRESS_PUBLIC_IP";
@@ -84,69 +91,140 @@ impl GatewayEntries for VerifierEntries {
     }
 }
 
-/// The container lookup until agent-executor's implementation lands: no container is found, so no
-/// line is sent. The switch is off by default, and this stub keeps the pass from sending anything.
-pub struct NoContainers;
+/// Whether something on this host listens on TCP `port`, read from the kernel's tables: the
+/// relay may listen on an address that is not the public one.
+fn listens(port: u16) -> bool {
+    const LISTEN: &str = "0A";
+    let suffix = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .any(|table| {
+            table.lines().skip(1).any(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                fields.next().is_some_and(|local| local.ends_with(&suffix))
+                    && fields.nth(1) == Some(LISTEN)
+            })
+        })
+}
 
-impl RunningContainers for NoContainers {
-    fn running(&self, _lease: u64) -> Option<RunningContainer> {
-        None
+/// What a lease's record names while the relay serves it: the published `public_ip:P` and the
+/// container port C. `None` until a relay holds a line of the lease and P listens.
+fn relay_endpoint(relay: &RelayLink, lease: u64) -> Option<(String, u16)> {
+    let (host_port, container_port) = relay.endpoint(lease)?;
+    let port = crate::lease_records::port_of(&host_port).ok()?;
+    listens(port).then_some((host_port, container_port))
+}
+
+/// The relay is another user than the Agent and than root (ADR-069 Amendment 5, section 9): it
+/// holds no key, no Docker access and no capability, and a firewall rule can name it.
+fn relay_user(relay_uid: u32, agent_uid: u32) -> Result<(), String> {
+    if relay_uid == 0 || relay_uid == agent_uid {
+        return Err(format!(
+            "{RELAY_UID_ENV} must be a user of the relay's own, not root and not the Agent's"
+        ));
+    }
+    Ok(())
+}
+
+/// How often the chain view and the leases behind the lines are looked at.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// The longest wait for one chain read in that look.
+const LOOK_WITHIN: Duration = Duration::from_secs(5);
+/// ADR-069 Amendment 5, section 6: a view this far behind, or without progress for this long,
+/// closes every line.
+const MAX_BLOCKS_BEHIND: u64 = 20;
+const MAX_STALE: Duration = Duration::from_secs(60);
+
+/// The finalized head's progress, as this look has seen it.
+struct ChainView {
+    head: u64,
+    advanced: Instant,
+}
+
+impl ChainView {
+    fn too_old(&mut self, lag: Option<&LagStatus>, now: Instant) -> bool {
+        let mut behind = false;
+        if let Some(lag) = lag {
+            if lag.finalized.number > self.head {
+                self.head = lag.finalized.number;
+                self.advanced = now;
+            }
+            behind = lag.announced.is_some_and(|announced| {
+                announced.number.saturating_sub(lag.finalized.number) > MAX_BLOCKS_BEHIND
+            }) || lag
+                .finalized_head_stale
+                .is_some_and(|stale| stale > MAX_STALE);
+        }
+        behind || now.duration_since(self.advanced) > MAX_STALE
     }
 }
 
-/// Applies a pass's actions to the per-lease state: a set records the gateway and C, a remove drops
-/// the gateway and, with its last gateway, C.
-pub fn apply_actions(
-    actions: &[agent_chain::ingress_wiring::RelayAction],
-    held: &mut std::collections::HashMap<u64, std::collections::BTreeSet<[u8; 32]>>,
-) {
-    use agent_chain::ingress_wiring::RelayAction;
-    for action in actions {
-        match action {
-            RelayAction::Set(line) => {
-                held.entry(line.lease).or_default().insert(line.gateway);
-                set_container_port(line.lease, line.container_port);
-            }
-            RelayAction::Remove { lease, gateway } => {
-                if let Some(gateways) = held.get_mut(lease) {
-                    gateways.remove(gateway);
-                    if gateways.is_empty() {
-                        held.remove(lease);
-                        clear_container_port(*lease);
-                    }
-                }
+/// Whether the lease may be served: Active at the finalized head and before its end. `None` when
+/// the chain did not answer, which changes nothing by itself.
+async fn serves(verifier: &dyn ChainVerifier, lease: u64) -> Option<bool> {
+    let read = tokio::time::timeout(LOOK_WITHIN, read_finalized_lease_window(verifier, lease))
+        .await
+        .ok()?
+        .ok()?;
+    Some(
+        read.lease
+            .is_some_and(|(view, end)| view.active && read.head < u64::from(end)),
+    )
+}
+
+/// Closes, between two passes, what may no longer be served.
+async fn watch_chain(verifier: Arc<dyn ChainVerifier>, relay: RelayLink) {
+    let mut view = ChainView {
+        head: 0,
+        advanced: Instant::now(),
+    };
+    let mut was_too_old = false;
+    let mut tick = tokio::time::interval(LOOK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let lag = tokio::time::timeout(LOOK_WITHIN, verifier.lag_status())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let too_old = view.too_old(lag.as_ref(), Instant::now());
+        relay.set_closed(too_old);
+        if too_old != was_too_old {
+            warn!(
+                too_old,
+                "ingress: the chain view changed; lines are closed while it is too old"
+            );
+            was_too_old = too_old;
+        }
+        for lease in relay.leases() {
+            if serves(verifier.as_ref(), lease).await == Some(false) {
+                relay.remove_lease(lease);
             }
         }
     }
 }
 
-/// A lease that is no longer live at the finalized head: a remove for each of its held lines, then
-/// its published port is released. The state is kept if the send fails, so the next pass retries.
-pub fn end_lease(
+/// A lease that is no longer this Agent's at the finalized head: its lines end, its published
+/// port is released and its slot floors are forgotten.
+fn end_lease(
     lease: u64,
-    held: &mut std::collections::HashMap<u64, std::collections::BTreeSet<[u8; 32]>>,
+    relay: &RelayLink,
     ports: &mut PublishedPorts,
-    relay_socket: &Path,
-    relay_uid: u32,
-) -> std::io::Result<()> {
-    let Some(gateways) = held.get(&lease).cloned() else {
-        return Ok(());
-    };
-    let actions: Vec<agent_chain::ingress_wiring::RelayAction> = gateways
-        .iter()
-        .map(|gateway| agent_chain::ingress_wiring::RelayAction::Remove {
-            lease,
-            gateway: *gateway,
-        })
-        .collect();
-    let mut conn = agent_chain::ingress_wiring::connect(relay_socket, relay_uid)?;
-    agent_chain::ingress_wiring::send(&mut conn, &actions)?;
-    held.remove(&lease);
-    clear_container_port(lease);
-    ports
-        .release(lease)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    Ok(())
+    floors: &mut SlotFloors,
+) -> Result<(), String> {
+    relay.remove_lease(lease);
+    ports.release(lease).map_err(|e| e.to_string())?;
+    floors.forget_lease(lease).map_err(|e| e.to_string())
+}
+
+/// The leases a pass visits: the local ones, and those that still hold a port or a line, so that
+/// one which ended while the Agent was down is freed too.
+fn leases_to_visit(local: Vec<u64>, ports: &PublishedPorts, relay: &RelayLink) -> Vec<u64> {
+    let mut leases: BTreeSet<u64> = local.into_iter().collect();
+    leases.extend(ports.leased());
+    leases.extend(relay.leases());
+    leases.into_iter().collect()
 }
 
 /// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
@@ -159,15 +237,31 @@ pub fn spawn(
     key: PrivateKey,
     account: [u8; 32],
 ) -> anyhow::Result<()> {
+    let own = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?);
+    relay_user(config.relay_uid, own).map_err(|e| anyhow::anyhow!("ingress: {e}"))?;
     let mut floors = SlotFloors::open(&config.floors_path)
         .map_err(|e| anyhow::anyhow!("ingress: the slot floors could not be opened: {e}"))?;
     let mut ports = PublishedPorts::open(&config.ports_path, config.range)
         .map_err(|e| anyhow::anyhow!("ingress: {e}"))?;
     let entries = VerifierEntries(Arc::clone(&verifier));
+    let containers: Arc<dyn RunningContainers> = Arc::new(
+        LeaseContainers::connect(Arc::clone(&local))
+            .map_err(|e| anyhow::anyhow!("ingress: {e}"))?,
+    );
+    let relay = RelayLink::listen(
+        &config.relay_socket,
+        config.relay_uid,
+        Arc::clone(&containers),
+    )
+    .map_err(|e| anyhow::anyhow!("ingress: the relay socket cannot be opened: {e}"))?;
+    let published = relay.clone();
+    // The live link is the only source: after a restart nothing is served until the relay is back
+    // and holds a line, and the records name the Agent's own endpoint until then.
+    publish_relay_endpoints(move |lease| relay_endpoint(&published, lease));
+    tokio::spawn(watch_chain(Arc::clone(&verifier), relay.clone()));
     tokio::spawn(async move {
-        let mut held: std::collections::HashMap<u64, std::collections::BTreeSet<[u8; 32]>> =
-            std::collections::HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let head = match verifier.finalized_head().await {
@@ -181,25 +275,23 @@ pub fn spawn(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let leases = match local_lease_ids(&local) {
-                Ok(leases) => leases,
-                Err(e) => {
-                    warn!(error = %e, "ingress: the lease list could not be read; this pass is skipped");
-                    continue;
-                }
-            };
-            for lease in leases {
-                let fetched = match delivery.fetch_ingress_slots(lease, account).await {
+            let local_ids = local_lease_ids(&local).unwrap_or_else(|e| {
+                warn!(error = %e, "ingress: the local lease list could not be read");
+                Vec::new()
+            });
+            let (sender, mut fetches) = tokio::sync::mpsc::unbounded_channel();
+            delivery.fetch_ingress_slots_each(
+                &leases_to_visit(local_ids, &ports, &relay),
+                account,
+                sender,
+            );
+            // Each lease is applied as soon as it is read: a slow one holds no other back.
+            while let Some((lease, outcome)) = fetches.recv().await {
+                let fetched = match outcome {
                     Ok(Some(fetched)) => fetched,
                     Ok(None) => {
-                        if let Err(e) = end_lease(
-                            lease,
-                            &mut held,
-                            &mut ports,
-                            &config.relay_socket,
-                            config.relay_uid,
-                        ) {
-                            warn!(lease, error = %e, "ingress: the lease's lines could not be removed; they are retried next pass");
+                        if let Err(e) = end_lease(lease, &relay, &mut ports, &mut floors) {
+                            warn!(lease, error = %e, "ingress: the ended lease could not be cleared");
                         }
                         continue;
                     }
@@ -208,6 +300,20 @@ pub fn spawn(
                         continue;
                     }
                 };
+                match serves(verifier.as_ref(), lease).await {
+                    Some(true) => {}
+                    Some(false) => {
+                        relay.remove_lease(lease);
+                        continue;
+                    }
+                    None => {
+                        warn!(
+                            lease,
+                            "ingress: the lease could not be read; existing lines are kept"
+                        );
+                        continue;
+                    }
+                }
                 let input = PassInput {
                     lease,
                     provider: account,
@@ -217,18 +323,16 @@ pub fn spawn(
                     floors: &mut floors,
                     ports: &mut ports,
                     public_ip: &config.public_ip,
-                    relay_socket: &config.relay_socket,
-                    relay_uid: config.relay_uid,
+                    relay: &relay,
                 };
-                match pass(input, &fetched, &entries, &NoContainers).await {
+                match pass(input, &fetched, &entries, containers.as_ref()).await {
                     Ok(plan) => {
-                        apply_actions(&plan.actions, &mut held);
                         for why in plan.refused {
                             info!(lease, "ingress: {why}");
                         }
                     }
                     Err(e) => {
-                        warn!(lease, error = %e, "ingress: the relay could not be reached; existing lines are kept")
+                        warn!(lease, error = %e, "ingress: no published port; existing lines are kept")
                     }
                 }
             }
@@ -309,120 +413,91 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lease_end_tests {
+mod relay_tests {
     use super::*;
-    use agent_chain::ingress_wiring::RelayAction;
-    use agent_chain::published_ports::PortRange;
-    use std::collections::{BTreeSet, HashMap};
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::net::UnixListener;
+    use agent_chain::ingress_wiring::RunningContainer;
+    use agent_chain::verifier::FinalizedHead;
 
-    fn line(
-        lease: u64,
-        gateway: [u8; 32],
-        container_port: u16,
-    ) -> agent_chain::relay_wire::RelayLine {
-        agent_chain::relay_wire::RelayLine {
-            lease,
-            host_port: "203.0.113.7:20443".into(),
-            container: format!("10.0.0.5:{container_port}"),
-            container_id: "c".into(),
-            container_port,
-            genesis: [1; 32],
-            provider: [2; 32],
-            gateway,
-            gateway_key: [4; 32],
-            digest: [5; 32],
-            expires: 4_000_000_000,
+    struct NoContainer;
+
+    #[async_trait::async_trait]
+    impl RunningContainers for NoContainer {
+        async fn running(&self, _lease: u64) -> Result<Option<RunningContainer>, String> {
+            Ok(None)
+        }
+    }
+
+    fn head(number: u64) -> FinalizedHead {
+        FinalizedHead {
+            hash: [0; 32],
+            number,
+        }
+    }
+
+    fn lag(finalized: u64, announced: u64) -> LagStatus {
+        LagStatus {
+            finalized: head(finalized),
+            announced: Some(head(announced)),
+            finalized_head_stale: None,
         }
     }
 
     #[test]
-    fn a_set_records_c_and_the_last_remove_clears_it() {
-        let mut held = HashMap::new();
-        apply_actions(
-            &[RelayAction::Set(Box::new(line(9, [7; 32], 8080)))],
-            &mut held,
-        );
-        assert_eq!(crate::lease_records::container_port_of(9), 8080);
-        apply_actions(
-            &[RelayAction::Remove {
-                lease: 9,
-                gateway: [7; 32],
-            }],
-            &mut held,
-        );
-        assert_eq!(
-            crate::lease_records::container_port_of(9),
-            0,
-            "no declaration left: version 1"
-        );
-        assert!(held.is_empty());
+    fn a_silent_or_late_chain_is_too_old() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut view = ChainView {
+            head: 0,
+            advanced: start,
+        };
+        assert!(!view.too_old(Some(&lag(100, 100)), start));
+        assert!(!view.too_old(Some(&lag(101, 121)), after(50)), "20 behind");
+        assert!(view.too_old(Some(&lag(102, 123)), after(51)), "21 behind");
+        assert!(!view.too_old(Some(&lag(102, 102)), after(111)), "60 s");
+        assert!(view.too_old(Some(&lag(102, 102)), after(112)), "stalled");
+        assert!(view.too_old(None, after(112)), "no answer is no progress");
+        assert!(!view.too_old(Some(&lag(103, 103)), after(113)));
     }
 
     #[test]
-    fn a_lease_that_ends_removes_each_line_and_releases_its_port() {
-        let dir = std::env::temp_dir().join(format!("ingress-end-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("relay.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let reader = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut all = Vec::new();
-            s.read_to_end(&mut all).unwrap();
-            all
-        });
+    fn the_relay_is_neither_root_nor_the_agent() {
+        assert!(relay_user(990, 991).is_ok());
+        assert!(relay_user(0, 991).is_err());
+        assert!(relay_user(991, 991).is_err());
+    }
+
+    /// A lease that ended while the Agent was down: it has no workload here and no line, only
+    /// what is on disk.
+    #[tokio::test]
+    async fn a_port_left_by_an_earlier_run_is_visited_and_freed() {
+        let folder = tempfile::tempdir().unwrap();
         let mut ports = PublishedPorts::open(
-            &dir.join("ports.json"),
-            PortRange::parse("20000-20999").unwrap(),
+            &folder.path().join("ports.json"),
+            PortRange::parse("20000-20001").unwrap(),
         )
         .unwrap();
-        ports.port_for(9).unwrap();
-        let mut held: HashMap<u64, BTreeSet<[u8; 32]>> = HashMap::new();
-        held.insert(9, BTreeSet::from([[7u8; 32], [8u8; 32]]));
-        set_container_port(9, 8080);
-        let uid = std::fs::metadata(&path).unwrap().uid();
-        end_lease(9, &mut held, &mut ports, &path, uid).unwrap();
-        let bytes = reader.join().unwrap();
-        let mut frames = 0;
-        let mut at = 0;
-        while at < bytes.len() {
-            let n = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-            let body: serde_json::Value =
-                serde_json::from_slice(&bytes[at + 4..at + 4 + n]).unwrap();
-            assert_eq!(body["op"], "remove");
-            assert_eq!(body["lease"], 9);
-            frames += 1;
-            at += 4 + n;
-        }
-        assert_eq!(frames, 2, "one remove for each held line");
-        assert!(held.is_empty());
-        assert_eq!(ports.get(9), None, "the port is released");
-        assert_eq!(crate::lease_records::container_port_of(9), 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        ports.port_for(5).unwrap();
+        let mut floors = SlotFloors::open(&folder.path().join("floors.json")).unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let relay = RelayLink::listen(
+            &folder.path().join("ingress").join("relay.sock"),
+            uid,
+            Arc::new(NoContainer),
+        )
+        .unwrap();
+
+        assert_eq!(leases_to_visit(vec![7], &ports, &relay), vec![5, 7]);
+        end_lease(5, &relay, &mut ports, &mut floors).unwrap();
+        assert_eq!(ports.get(5), None);
+        assert_eq!(leases_to_visit(vec![7], &ports, &relay), vec![7]);
     }
 
     #[test]
-    fn a_failed_send_keeps_the_state_for_the_next_pass() {
-        let dir = std::env::temp_dir().join(format!("ingress-end-fail-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut ports = PublishedPorts::open(
-            &dir.join("ports.json"),
-            PortRange::parse("20000-20999").unwrap(),
-        )
-        .unwrap();
-        ports.port_for(9).unwrap();
-        let mut held: HashMap<u64, BTreeSet<[u8; 32]>> = HashMap::new();
-        held.insert(9, BTreeSet::from([[7u8; 32]]));
-        let missing = dir.join("no-relay.sock");
-        assert!(end_lease(9, &mut held, &mut ports, &missing, 0).is_err());
-        assert_eq!(
-            held.get(&9).map(|g| g.len()),
-            Some(1),
-            "the line is still held"
-        );
-        assert_eq!(ports.get(9), Some(20000), "the port is still held");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_port_counts_only_while_something_listens_on_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(listens(port));
+        drop(listener);
+        assert!(!listens(port));
     }
 }

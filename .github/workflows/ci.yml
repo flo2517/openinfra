@@ -396,6 +396,28 @@ jobs:
           OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
             docker_integration_notices_a_container_that_stops_by_itself -- --nocapture | tee exits.log
           grep -q '^noticed after ' exits.log
+          # The address the ingress relay gets for a lease, reached from the host.
+          OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
+            docker_integration_finds_a_leases_container -- --nocapture | tee found.log
+          grep -q '^reached: ' found.log
+      - name: Set up Go, for the ingress relay
+        if: steps.guard.outputs.run == 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: control-plane/go.sum
+      - name: A request through the ingress relay to a container (ADR-069 Amendment 5)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        run: |
+          set -euo pipefail
+          (cd ../control-plane && go build -o "$RUNNER_TEMP/ingressrelay" ./cmd/ingressrelay)
+          docker pull -q nginxinc/nginx-unprivileged:1.27-alpine
+          OPENINFRA_TEST_INGRESSRELAY="$RUNNER_TEMP/ingressrelay" \
+            OPENINFRA_TEST_HTTP_IMAGE=nginxinc/nginx-unprivileged:1.27-alpine \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_the_relay_serves -- --nocapture | tee served.log
+          grep -q '^served: ' served.log
       - name: Test the snapshot pause against the Docker daemon (ADR-057)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent

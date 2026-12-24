@@ -3,6 +3,7 @@ pub mod container_stats;
 pub mod function_target;
 pub mod gpu_assignment;
 pub mod isolation;
+mod lease_containers;
 pub mod observation_logs;
 mod rate_limit;
 pub mod secret_store;
@@ -31,6 +32,7 @@ use bollard::network::{CreateNetworkOptions, ListNetworksOptions};
 use bollard::Docker;
 use futures_util::StreamExt;
 use gpu_assignment::{GpuAssignmentError, GpuAssignments};
+pub use lease_containers::LeaseContainers;
 pub use rate_limit::{CommandRunner, RateLimiter, SystemCommandRunner};
 pub use secret_store::{SecretStore, SECRETS_MOUNT_PATH};
 pub use security_group::SecurityGroupEnforcer;
@@ -7132,6 +7134,8 @@ mod tests {
             ("agent-cli/src/main.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
+            // The name of the network a record says its container is on.
+            ("agent-executor/src/lease_containers.rs", 1),
             ("agent-executor/src/lib.rs", 4),
             ("agent-executor/src/tenant_network.rs", 1),
         ];

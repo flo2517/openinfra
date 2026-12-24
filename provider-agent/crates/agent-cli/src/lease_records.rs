@@ -74,31 +74,30 @@ pub struct Inputs {
     pub store_path: PathBuf,
 }
 
-/// The container port C of each lease that has an accepted declaration, written by the ingress
-/// pass. The publisher signs version 2 for those leases and version 1 for the rest.
-static CONTAINER_PORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u16>>> =
-    std::sync::OnceLock::new();
+/// Where the ingress relay serves a lease: the published `public_ip:P` and the container port C.
+type RelayEndpoints = Box<dyn Fn(u64) -> Option<(String, u16)> + Send + Sync>;
 
-fn container_ports() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, u16>> {
-    CONTAINER_PORTS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+/// Set once by the ingress pass when it is on. Without it every record is version 1.
+static RELAY_ENDPOINTS: std::sync::OnceLock<RelayEndpoints> = std::sync::OnceLock::new();
+
+pub fn publish_relay_endpoints(
+    source: impl Fn(u64) -> Option<(String, u16)> + Send + Sync + 'static,
+) {
+    let _ = RELAY_ENDPOINTS.set(Box::new(source));
 }
 
-/// Records C for a lease with an accepted declaration.
-pub fn set_container_port(lease: u64, port: u16) {
-    container_ports().insert(lease, port);
-}
-
-/// Forgets a lease's C once it has no accepted declaration left.
-pub fn clear_container_port(lease: u64) {
-    container_ports().remove(&lease);
-}
-
-/// The container port the publisher signs for a lease; zero means version 1.
-pub fn container_port_of(lease: u64) -> u16 {
-    container_ports().get(&lease).copied().unwrap_or(0)
+/// A lease the relay serves is signed as version 2: the relay's `public_ip:P`, its port, and C
+/// (ADR-069 Amendment 5). The others keep the Agent's own endpoint, as version 1.
+fn served_by_relay(spec: &mut LeaseSpec, endpoint: Option<(String, u16)>) {
+    let Some((host_port, container_port)) = endpoint else {
+        return;
+    };
+    let Ok(port) = port_of(&host_port) else {
+        return;
+    };
+    spec.host_port = host_port;
+    spec.port = port;
+    spec.container_port = container_port;
 }
 
 /// The port of a record endpoint (`host:port` or `[v6]:port`). The record's port must be the
@@ -213,10 +212,12 @@ async fn run(
                 port,
             )
         });
-        // ADR-069 Amendment 5: a lease with an accepted declaration is signed as version 2 with C.
         let leases = leases.map(|mut specs| {
             for spec in &mut specs {
-                spec.container_port = container_port_of(spec.lease_id);
+                let endpoint = RELAY_ENDPOINTS
+                    .get()
+                    .and_then(|source| source(spec.lease_id));
+                served_by_relay(spec, endpoint);
             }
             specs
         });
@@ -319,6 +320,31 @@ mod tests {
         assert_eq!(specs[0].port, 8443);
         assert_eq!(specs[0].lifetime, LIFETIME_SECS);
         assert_eq!(specs[0].host_port, "203.0.113.5:8443");
+    }
+
+    #[test]
+    fn a_lease_the_relay_serves_is_published_at_the_relays_address() {
+        let me = [1u8; 32];
+        let reads = vec![(1, view(me, LeaseViewState::Active))];
+        let mut specs = live_specs(&reads, me, [7u8; 32], [8u8; 32], "203.0.113.5:8443", 8443);
+        served_by_relay(&mut specs[0], None);
+        assert_eq!(
+            (
+                specs[0].host_port.as_str(),
+                specs[0].port,
+                specs[0].container_port
+            ),
+            ("203.0.113.5:8443", 8443, 0)
+        );
+        served_by_relay(&mut specs[0], Some(("203.0.113.9:20443".to_string(), 8080)));
+        assert_eq!(
+            (
+                specs[0].host_port.as_str(),
+                specs[0].port,
+                specs[0].container_port
+            ),
+            ("203.0.113.9:20443", 20443, 8080)
+        );
     }
 
     #[test]

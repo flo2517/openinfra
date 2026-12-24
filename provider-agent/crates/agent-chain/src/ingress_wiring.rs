@@ -3,17 +3,16 @@
 //! withdrawals to the relay socket. The caller decides whether this runs at all (an off switch in
 //! agent-cli). Nothing here reads the chain beyond the gateway entry it is given.
 
-use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::io;
 
 use agent_core::challenge_gate::GatewayEntry;
 
 use crate::delivery::IngressSlotFetch;
 use crate::hybridkem::PrivateKey;
 use crate::ingress_slots::{read_slot, DeclaredSlot, ReadOutcome, SlotFloors};
-use crate::relay_wire::{remove_frame, set_frame, RelayLine};
+use crate::published_ports::SlotLines;
+use crate::relay_link::RelayLink;
+use crate::relay_wire::RelayLine;
 
 /// A container of this Agent that runs a lease. The Agent's Docker client implements this in
 /// agent-executor; agent-chain knows nothing of Docker.
@@ -26,8 +25,10 @@ pub struct RunningContainer {
     pub address: String,
 }
 
+#[async_trait::async_trait]
 pub trait RunningContainers: Send + Sync {
-    fn running(&self, lease: u64) -> Option<RunningContainer>;
+    /// The container that runs `lease` here. `Ok(None)`: none does. `Err`: it could not be told.
+    async fn running(&self, lease: u64) -> Result<Option<RunningContainer>, String>;
 }
 
 /// The gateway's registry entry, read from the finalized chain. A read can fail; a failure keeps
@@ -47,6 +48,8 @@ pub enum RelayAction {
 /// What the plan decided, and each slot it refused with the reason (for the logs).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SlotPlan {
+    /// The lease's lines, slot by slot, once the actions are applied.
+    pub lines: SlotLines,
     pub actions: Vec<RelayAction>,
     pub refused: Vec<String>,
 }
@@ -96,19 +99,16 @@ pub fn line_for(
     })
 }
 
-fn push_remove(
-    out: &mut SlotPlan,
-    removed: &mut std::collections::BTreeSet<[u8; 32]>,
-    lease: u64,
-    gateway: [u8; 32],
-) {
-    if removed.insert(gateway) {
-        out.actions.push(RelayAction::Remove { lease, gateway });
-    }
+/// Drops every slot that names `gateway`.
+fn forget(lines: &mut SlotLines, gateway: &[u8; 32]) {
+    lines.retain(|_, held| held != gateway);
 }
 
 /// Reads the lease's slots in order through the floors and plans the relay's actions.
-/// `gateway_entry` reads the registry for one gateway account (None when there is none).
+///
+/// The lines a lease keeps are those its slots name (AW13): a slot that changes, withdraws or is
+/// refused gives up what it named, and a slot that could not be read, or whose gateway could not
+/// be looked up, keeps it. The removals come first in the plan.
 #[allow(clippy::too_many_arguments)]
 pub async fn plan(
     fetch: &IngressSlotFetch,
@@ -124,12 +124,15 @@ pub async fn plan(
     containers: &dyn RunningContainers,
 ) -> SlotPlan {
     let mut out = SlotPlan::default();
-    // One Remove per (lease, gateway) per plan, however many slots ask for it.
-    let mut removed = std::collections::BTreeSet::new();
+    let before = ports.slot_lines(lease);
+    let mut after = before.clone();
+    // Gateways whose slot withdrew: their line is removed whether it is on record or not.
+    let mut gone = std::collections::BTreeSet::new();
+    let mut sets: Vec<Box<RelayLine>> = Vec::new();
     for (i, frame) in fetch.frames.iter().enumerate() {
         let Some(frame) = frame else { continue };
         let slot = i as u8;
-        match read_slot(
+        let ds = match read_slot(
             frame,
             &fetch.consumer,
             &fetch.genesis,
@@ -140,88 +143,117 @@ pub async fn plan(
             private_key,
             floors,
         ) {
-            Err(e) => out.refused.push(format!("slot {slot}: {e}")),
-            Ok(ReadOutcome::Withdrawn { gateway }) => {
-                push_remove(&mut out, &mut removed, lease, gateway);
+            Err(e) => {
+                out.refused.push(format!("slot {slot}: {e}"));
+                continue;
             }
-            Ok(ReadOutcome::Declared(ds)) => {
-                let gw = ds.declaration.gateway;
-                let entry = match gateways.entry(&gw).await {
-                    Ok(entry) => entry,
-                    Err(why) => {
-                        out.refused.push(format!(
-                            "slot {slot}: the registry read failed ({why}); existing lines are kept"
-                        ));
-                        continue;
-                    }
-                };
-                let held = ports.held_gateways(lease);
-                let container = containers.running(lease);
-                // AW3: a lost container takes every line of the lease down.
-                let Some(container) = container else {
-                    for g in held {
-                        push_remove(&mut out, &mut removed, lease, g);
-                    }
-                    out.refused.push(format!(
-                        "slot {slot}: no running container; the lease's lines are removed"
-                    ));
-                    continue;
-                };
-                // AW3: a gateway that left the registry loses its line.
-                let Some(entry) = entry else {
-                    if held.contains(&gw) {
-                        push_remove(&mut out, &mut removed, lease, gw);
-                    }
-                    out.refused.push(format!(
-                        "slot {slot}: the gateway is not in the registry; no line"
-                    ));
-                    continue;
-                };
-                // AW9: a declaration takes a port only once the gateway and the container are known.
-                // AW4 (AW11): a new C is compared only with the other gateways' lines. With none of
-                // them holding a line, this declaration sets the lease's C.
-                if held.iter().any(|g| *g != gw) {
-                    if let Some(held_c) = ports.container_port(lease) {
-                        if held_c != ds.declaration.port {
-                            out.refused.push(format!(
-                                "slot {slot}: a second declaration with another container port is refused"
-                            ));
-                            continue;
-                        }
-                    }
-                }
-                let port = match ports.port_for_at(lease, now) {
-                    Ok(port) => port,
-                    Err(e) => {
-                        out.refused.push(format!("slot {slot}: {e}"));
-                        continue;
-                    }
-                };
-                if let Err(e) = ports.set_container_port(lease, ds.declaration.port) {
-                    out.refused.push(format!("slot {slot}: {e}"));
-                    continue;
-                }
-                let published = format!("{public_ip}:{port}");
-                match line_for(
-                    &ds,
-                    lease,
-                    provider,
-                    &published,
-                    Some(&entry),
-                    Some(&container),
-                ) {
-                    Ok(line) => {
-                        // AW3: the slot names this gateway now; the lease's other gateways go.
-                        for g in held.iter().filter(|g| **g != gw) {
-                            push_remove(&mut out, &mut removed, lease, *g);
-                        }
-                        out.actions.push(RelayAction::Set(Box::new(line)));
-                    }
-                    Err(why) => out.refused.push(format!("slot {slot}: {why}")),
-                }
+            Ok(ReadOutcome::Withdrawn { gateway }) => {
+                after.remove(&slot);
+                forget(&mut after, &gateway);
+                sets.retain(|line| line.gateway != gateway);
+                gone.insert(gateway);
+                continue;
+            }
+            Ok(ReadOutcome::Declared(ds)) => ds,
+        };
+        let gw = ds.declaration.gateway;
+        let entry = match gateways.entry(&gw).await {
+            Ok(entry) => entry,
+            Err(why) => {
+                out.refused.push(format!(
+                    "slot {slot}: the registry read failed ({why}); existing lines are kept"
+                ));
+                continue;
+            }
+        };
+        let container = match containers.running(lease).await {
+            Ok(container) => container,
+            Err(why) => {
+                out.refused.push(format!(
+                    "slot {slot}: cannot tell what runs the lease ({why}); existing lines are kept"
+                ));
+                continue;
+            }
+        };
+        // AW3: a lost container takes every line of the lease down.
+        let Some(container) = container else {
+            after.clear();
+            sets.clear();
+            out.refused.push(format!(
+                "slot {slot}: no running container; the lease's lines are removed"
+            ));
+            continue;
+        };
+        // What the slot named before is replaced, whatever becomes of the new declaration.
+        after.remove(&slot);
+        // AW3: a gateway that left the registry loses its line.
+        let Some(entry) = entry else {
+            forget(&mut after, &gw);
+            sets.retain(|line| line.gateway != gw);
+            out.refused.push(format!(
+                "slot {slot}: the gateway is not in the registry; no line"
+            ));
+            continue;
+        };
+        // AW9: a declaration takes a port only once the gateway and the container are known.
+        // AW4 (AW11): a new C is compared only with the other gateways' lines. With none of them
+        // holding a line, this declaration sets the lease's C.
+        if after.values().any(|held| *held != gw)
+            && ports
+                .container_port(lease)
+                .is_some_and(|held| held != ds.declaration.port)
+        {
+            forget(&mut after, &gw);
+            sets.retain(|line| line.gateway != gw);
+            out.refused.push(format!(
+                "slot {slot}: a second declaration with another container port is refused"
+            ));
+            continue;
+        }
+        let port = match ports.port_for_at(lease, now) {
+            Ok(port) => port,
+            Err(e) => {
+                out.refused.push(format!("slot {slot}: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = ports.set_container_port(lease, ds.declaration.port) {
+            out.refused.push(format!("slot {slot}: {e}"));
+            continue;
+        }
+        let published = format!("{public_ip}:{port}");
+        match line_for(
+            &ds,
+            lease,
+            provider,
+            &published,
+            Some(&entry),
+            Some(&container),
+        ) {
+            Ok(line) => {
+                // A gateway in two slots: the later revision is the one the floors let through.
+                forget(&mut after, &gw);
+                after.insert(slot, gw);
+                sets.retain(|line| line.gateway != gw);
+                sets.push(Box::new(line));
+            }
+            Err(why) => {
+                forget(&mut after, &gw);
+                sets.retain(|line| line.gateway != gw);
+                out.refused.push(format!("slot {slot}: {why}"));
             }
         }
     }
+    gone.extend(before.values().copied());
+    for held in after.values() {
+        gone.remove(held);
+    }
+    out.actions.extend(
+        gone.into_iter()
+            .map(|gateway| RelayAction::Remove { lease, gateway }),
+    );
+    out.actions.extend(sets.into_iter().map(RelayAction::Set));
+    out.lines = after;
     out
 }
 
@@ -236,12 +268,11 @@ pub struct PassInput<'a> {
     pub ports: &'a mut crate::published_ports::PublishedPorts,
     /// The Agent's public IP literal; the published address is this with the lease's port P.
     pub public_ip: &'a str,
-    pub relay_socket: &'a Path,
-    pub relay_uid: u32,
+    pub relay: &'a RelayLink,
 }
 
-/// One pass for one lease: choose the lease's P, plan from the fetched slots, and send the actions
-/// to the relay. The relay socket is touched only when there is something to send.
+/// One pass for one lease: choose the lease's P, plan from the fetched slots, and put the actions
+/// into the relay's table, which the link to the relay sends.
 pub async fn pass(
     input: PassInput<'_>,
     fetch: &IngressSlotFetch,
@@ -262,59 +293,25 @@ pub async fn pass(
         containers,
     )
     .await;
-    if !plan.actions.is_empty() {
-        let mut conn = connect(input.relay_socket, input.relay_uid)?;
-        send(&mut conn, &plan.actions)?;
-        // AW3: the record moves only after the relay has the frames. Sets are recorded first, so a
-        // switch to another gateway does not empty the lease before its new line is recorded (AW11).
-        for action in plan
-            .actions
-            .iter()
-            .filter(|a| matches!(a, RelayAction::Set(_)))
-        {
-            if let RelayAction::Set(line) = action {
-                input
-                    .ports
-                    .add_line(line.lease, line.gateway)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut plan = plan;
+    for action in &plan.actions {
+        match action {
+            RelayAction::Set(line) => {
+                if let Err(why) = input.relay.set((**line).clone()) {
+                    plan.refused.push(format!("the line is not sent: {why}"));
+                    input.relay.remove(line.lease, line.gateway);
+                    plan.lines.retain(|_, held| *held != line.gateway);
+                }
             }
-        }
-        for action in plan.actions.iter() {
-            if let RelayAction::Remove { lease, gateway } = action {
-                input
-                    .ports
-                    .drop_line(*lease, *gateway)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-            }
+            RelayAction::Remove { lease, gateway } => input.relay.remove(*lease, *gateway),
         }
     }
+    // AW3: the record moves only after the relay's table has the change.
+    input
+        .ports
+        .record_lines(input.lease, plan.lines.clone())
+        .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(plan)
-}
-
-/// Connects to the relay socket and refuses it unless the socket belongs to the expected uid
-/// (the relay runs as its own user; the Agent checks the owner before it sends anything).
-pub fn connect(path: &Path, expected_uid: u32) -> io::Result<UnixStream> {
-    let owner = std::fs::metadata(path)?.uid();
-    if owner != expected_uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the relay socket is not owned by the expected user",
-        ));
-    }
-    UnixStream::connect(path)
-}
-
-/// Writes the plan's actions to the relay, one frame each.
-pub fn send(w: &mut impl Write, actions: &[RelayAction]) -> io::Result<()> {
-    for a in actions {
-        let frame = match a {
-            RelayAction::Set(line) => set_frame(line),
-            RelayAction::Remove { lease, gateway } => remove_frame(*lease, gateway),
-        }
-        .map_err(io::Error::other)?;
-        w.write_all(&frame)?;
-    }
-    w.flush()
 }
 
 #[cfg(test)]
@@ -322,8 +319,8 @@ mod tests {
     use super::*;
     use crate::ingress_slots::parse_declaration;
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
 
     fn vector() -> serde_json::Value {
         let path = concat!(
@@ -433,9 +430,10 @@ mod tests {
     }
 
     struct Fixed(Option<RunningContainer>);
+    #[async_trait::async_trait]
     impl RunningContainers for Fixed {
-        fn running(&self, _lease: u64) -> Option<RunningContainer> {
-            self.0.clone()
+        async fn running(&self, _lease: u64) -> Result<Option<RunningContainer>, String> {
+            Ok(self.0.clone())
         }
     }
 
@@ -535,45 +533,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pass_with_nothing_accepted_never_touches_the_relay_socket() {
-        let dir = std::env::temp_dir().join(format!("wiring-pass-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
+    async fn a_pass_sends_an_accepted_declaration_to_the_relay_and_nothing_else() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let mut floors = SlotFloors::open(&dir.path().join("floors.json")).unwrap();
         let mut ports = crate::published_ports::PublishedPorts::open(
-            &dir.join("ports.json"),
+            &dir.path().join("ports.json"),
             crate::published_ports::PortRange::parse("20000-20999").unwrap(),
         )
         .unwrap();
-        let (_, key) = crate::hybridkem::generate_keypair().unwrap();
-        // A socket path that does not exist: a pass that tried to connect would fail.
-        let missing = dir.join("no-relay.sock");
-        // One garbage frame in slot 0: refused by the reader, so nothing is sent.
-        let fetch = IngressSlotFetch {
-            genesis: [1; 32],
-            consumer: [2; 32],
-            frames: [Some(vec![0u8; 100]), None, None, None],
+        let socket = dir.path().join("relay").join("relay.sock");
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let relay =
+            RelayLink::listen(&socket, me, std::sync::Arc::new(Fixed(Some(container())))).unwrap();
+        let mut run = async |frames| {
+            let fetch = IngressSlotFetch {
+                genesis: d.genesis,
+                consumer: d.account,
+                frames,
+            };
+            let input = PassInput {
+                lease: d.lease,
+                provider: [3; 32],
+                now: 1_000,
+                head_block: 100,
+                private_key: &private,
+                floors: &mut floors,
+                ports: &mut ports,
+                public_ip: "203.0.113.7",
+                relay: &relay,
+            };
+            let registry = Registry(Ok(Some(entry())));
+            let plan = pass(input, &fetch, &registry, &Fixed(Some(container())))
+                .await
+                .unwrap();
+            (plan, ports.get(d.lease))
         };
-        let input = PassInput {
-            lease: 7,
-            provider: [3; 32],
-            now: 1_000,
-            head_block: 100,
-            private_key: &key,
-            floors: &mut floors,
-            ports: &mut ports,
-            public_ip: "203.0.113.7",
-            relay_socket: &missing,
-            relay_uid: 0,
-        };
-        let plan = pass(input, &fetch, &NoEntries, &Fixed(None)).await.unwrap();
+
+        // A garbage frame is refused by the reader: the table stays empty.
+        let (plan, port) = run([Some(vec![0u8; 100]), None, None, None]).await;
         assert!(plan.actions.is_empty());
         assert_eq!(plan.refused.len(), 1);
-        assert_eq!(
-            ports.get(7),
-            None,
-            "nothing accepted, so no port is taken (AW9)"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(port, None, "nothing accepted, so no port is taken (AW9)");
+        let (plan, _) = run([Some(frame), None, None, None]).await;
+        assert_eq!(plan.refused, Vec::<String>::new());
+
+        let mut to = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut length = [0; 4];
+        to.read_exact(&mut length).await.unwrap();
+        let mut body = vec![0; u32::from_be_bytes(length) as usize];
+        to.read_exact(&mut body).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["op"], "set");
+        assert_eq!(body["line"]["lease"], d.lease);
+        assert_eq!(body["line"]["host_port"], "203.0.113.7:20000");
     }
 
     fn aw3_floors() -> SlotFloors {
@@ -602,7 +615,9 @@ mod tests {
         fetch.consumer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
-        ports.add_line(d.lease, old).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, old)]))
+            .unwrap();
         let got = plan(
             &fetch,
             d.lease,
@@ -636,7 +651,9 @@ mod tests {
         fetch.consumer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
-        ports.add_line(d.lease, d.gateway).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway)]))
+            .unwrap();
         let got = plan(
             &fetch,
             d.lease,
@@ -668,8 +685,9 @@ mod tests {
         fetch.consumer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
-        ports.add_line(d.lease, [9u8; 32]).unwrap();
-        ports.add_line(d.lease, d.gateway).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway), (1, [9u8; 32])]))
+            .unwrap();
         let got = plan(
             &fetch,
             d.lease,
@@ -700,7 +718,9 @@ mod tests {
         fetch.consumer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
-        ports.add_line(d.lease, d.gateway).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway)]))
+            .unwrap();
         let got = plan(
             &fetch,
             d.lease,
@@ -732,11 +752,13 @@ mod tests {
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         // C = 80 from an earlier declaration, then the withdrawal is recorded (last line gone).
-        ports.add_line(d.lease, d.gateway).unwrap();
         ports
             .set_container_port(d.lease, d.port.wrapping_add(1))
             .unwrap();
-        ports.drop_line(d.lease, d.gateway).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway)]))
+            .unwrap();
+        ports.record_lines(d.lease, SlotLines::new()).unwrap();
         let got = plan(
             &fetch,
             d.lease,
@@ -767,7 +789,9 @@ mod tests {
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         // The same gateway declared C = 80 earlier; its newer revision now names another port.
-        ports.add_line(d.lease, d.gateway).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway)]))
+            .unwrap();
         ports
             .set_container_port(d.lease, d.port.wrapping_add(1))
             .unwrap();
@@ -804,7 +828,9 @@ mod tests {
             crate::published_ports::PortRange::parse("20000-20999").unwrap(),
         )
         .unwrap();
-        ports.add_line(d.lease, [9u8; 32]).unwrap();
+        ports
+            .record_lines(d.lease, SlotLines::from([(1, [9u8; 32])]))
+            .unwrap();
         ports
             .set_container_port(d.lease, d.port.wrapping_add(1))
             .unwrap();
@@ -839,6 +865,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two gateways, one a slot: both lines stand from one pass to the next, and only the slot
+    /// that changes gives up its line.
+    #[tokio::test]
+    async fn aw13_two_gateways_keep_their_lines_over_several_passes() {
+        let tenant = crate::ingress_slots::tests::Tenant::new();
+        let (a, b, c) = ([0xa1; 32], [0xb2; 32], [0xc3; 32]);
+        let mut fetch = IngressSlotFetch {
+            genesis: tenant.genesis,
+            consumer: tenant.account(),
+            frames: [
+                Some(tenant.frame(0, 1, a, 80)),
+                Some(tenant.frame(1, 1, b, 80)),
+                None,
+                None,
+            ],
+        };
+        let mut floors = aw3_floors();
+        let mut ports = fresh_ports();
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let relay = RelayLink::listen(
+            &dir.path().join("relay").join("relay.sock"),
+            me,
+            std::sync::Arc::new(Fixed(Some(container()))),
+        )
+        .unwrap();
+        let registry = Registry(Ok(Some(entry())));
+        let containers = Fixed(Some(container()));
+        macro_rules! run {
+            () => {
+                pass(
+                    PassInput {
+                        lease: 7,
+                        provider: [3; 32],
+                        now: 1_000,
+                        head_block: 100,
+                        private_key: &tenant.private,
+                        floors: &mut floors,
+                        ports: &mut ports,
+                        public_ip: "203.0.113.7",
+                        relay: &relay,
+                    },
+                    &fetch,
+                    &registry,
+                    &containers,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let removes = |plan: &SlotPlan| {
+            plan.actions
+                .iter()
+                .filter_map(|action| match action {
+                    RelayAction::Remove { gateway, .. } => Some(*gateway),
+                    RelayAction::Set(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            let plan = run!();
+            assert_eq!(plan.refused, Vec::<String>::new());
+            assert_eq!(removes(&plan), Vec::<[u8; 32]>::new());
+            assert_eq!(ports.held_gateways(7), vec![a, b]);
+            assert_eq!(ports.container_port(7), Some(80));
+        }
+        // A slot that could not be read this time keeps its line.
+        let second = fetch.frames[1].take();
+        assert_eq!(removes(&run!()), Vec::<[u8; 32]>::new());
+        assert_eq!(ports.held_gateways(7), vec![a, b]);
+        fetch.frames[1] = second;
+        // Slot 1 now names another gateway: its old line goes, the other stays.
+        fetch.frames[1] = Some(tenant.frame(1, 2, c, 80));
+        assert_eq!(removes(&run!()), vec![b]);
+        assert_eq!(ports.held_gateways(7), vec![a, c]);
+        // Another container port from one of two gateways: refused, and its line goes.
+        fetch.frames[1] = Some(tenant.frame(1, 3, c, 8080));
+        let plan = run!();
+        assert_eq!(removes(&plan), vec![c]);
+        assert_eq!(ports.held_gateways(7), vec![a]);
+        assert_eq!(ports.container_port(7), Some(80));
+    }
+
     #[tokio::test]
     async fn empty_slots_plan_nothing() {
         let dir = std::env::temp_dir().join(format!("wiring-empty-{}", std::process::id()));
@@ -866,65 +975,6 @@ mod tests {
         )
         .await;
         assert_eq!(p, SlotPlan::default());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_relay_socket_owned_by_another_uid_is_refused() {
-        let dir = std::env::temp_dir().join(format!("wiring-uid-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("relay.sock");
-        let _listener = UnixListener::bind(&path).unwrap();
-        let mine = std::fs::metadata(&path).unwrap().uid();
-        assert!(connect(&path, mine).is_ok());
-        let err = connect(&path, mine.wrapping_add(1)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_actions_reach_the_relay_socket_in_order() {
-        let dir = std::env::temp_dir().join(format!("wiring-send-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("relay.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let reader = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut all = Vec::new();
-            s.read_to_end(&mut all).unwrap();
-            all
-        });
-        let mine = std::fs::metadata(&path).unwrap().uid();
-        let mut conn = connect(&path, mine).unwrap();
-        let line = line_for(
-            &declared(),
-            7,
-            [2; 32],
-            PUBLISHED,
-            Some(&entry()),
-            Some(&container()),
-        )
-        .unwrap();
-        let actions = vec![
-            RelayAction::Set(Box::new(line)),
-            RelayAction::Remove {
-                lease: 7,
-                gateway: [9; 32],
-            },
-        ];
-        send(&mut conn, &actions).unwrap();
-        drop(conn);
-        let bytes = reader.join().unwrap();
-        let first = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-        let first_json: serde_json::Value = serde_json::from_slice(&bytes[4..4 + first]).unwrap();
-        assert_eq!(first_json["op"], "set");
-        let rest = &bytes[4 + first..];
-        let second_json: serde_json::Value = serde_json::from_slice(
-            &rest[4..4 + u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize],
-        )
-        .unwrap();
-        assert_eq!(second_json["op"], "remove");
-        assert_eq!(second_json["lease"], 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
