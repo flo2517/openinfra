@@ -1760,6 +1760,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let lease_expiry_vm = Arc::clone(&vm);
         tokio::spawn(async move {
             loop {
+                // Before the lease pass, which then sees what runs.
+                if let Err(error) = lease_expiry_vm.recheck_lost().await {
+                    error!(%error, "could not look again at the lost VMs");
+                }
                 match lease_expiry_vm
                     .enforce_lease_expiry(std::time::SystemTime::now())
                     .await
