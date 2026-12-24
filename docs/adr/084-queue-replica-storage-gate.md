@@ -107,3 +107,25 @@ The tip file is compacted to one record per chain at open (QG36). A size-trigger
 Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl queue send` asks for TLS 1.3 at any other address. Nothing in the repository yet connects the two: the Agent does not serve the queue. Before a real network, a TLS listener on each replica and the matching client setting must both land, and this ADR must name the owner of that step.
 
 **Not yet built.** The `agent-cli` command that writes a certificate, the repair path that brings a replica that lost its state back to caught up, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).
+
+## Amendment 2: repair of a replica that is behind (QG56, design, proposed)
+
+A replica that missed entries refuses the next send (its store has a hole), and stays behind until repaired. The repair replays
+the missing entries from healthy replicas, in order, and each replayed entry is checked before it is stored.
+
+- Who asks: the queue's producer, or a provider of the queue's replica set, with a request signed under the caller rules (ADR-084 §3).
+  A healthy replica answers only those callers, and only within a limit on entries and bytes per answer.
+- Entries: the behind replica sends a challenge (random nonce, its own provider account, the queue id, the range [from, to]).
+  Each healthy replica answers with its present key: "I hold entry N with body hash H", the block height it read at (within a
+  fixed window of the finalized head), the challenge and the range in the signed bytes. The answer does not carry the body.
+- Check: the behind replica counts W answers from distinct providers of the replica set (itself not counted), each signed with
+  the provider's present key read at its own finalized head, the same way as a send. Answers must agree on the body hash.
+- Body: the replica takes the body from one agreeing answer, or from the peer read (option (a)), and verifies the producer's
+  composite signature and the entry hash. Then the sequence must be the next one (no hole), and the entry is stored.
+- Stop: the first entry that fails any check is not stored, and the entries before it stay. The replica reports what it holds
+  and stays behind until a later repair.
+- Fork: if the local store holds a different entry at a sequence in the range, the repair refuses and reports a fork.
+- Freshness: an answer outside the height window, or with a challenge or range that does not match, does not count.
+
+Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
+answer or only as a source.
