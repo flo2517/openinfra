@@ -255,6 +255,11 @@ impl Mesh {
             let mut last = BTreeMap::new();
             loop {
                 ticks.tick().await;
+                // The keys of workloads that wait for the operator's word on a
+                // change of chain stay as they are.
+                if local_state.check_new_work().is_err() {
+                    continue;
+                }
                 // An unreadable state is not an empty one: that would take
                 // every lease out of the mesh.
                 let leases = match local_state.chain_workloads() {

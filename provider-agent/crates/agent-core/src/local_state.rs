@@ -59,6 +59,11 @@ const PAYOUT_TREE: &str = "payout-release-v1";
 /// Leases whose records from before the genesis was recorded were proven to
 /// belong to a chain. Keys are the chain's genesis, then the lease id.
 const ADOPTED_TREE: &str = "adopted-leases-v1";
+/// Workloads of another chain that were stopped with their data kept, and until
+/// when (Unix seconds). Keys are workload ids.
+const KEPT_TREE: &str = "kept-workloads-v1";
+/// The chain whose operator agreed to stop what runs for other chains.
+const CONFIRMED_CHAIN_KEY: &[u8] = b"confirmed_chain";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -98,6 +103,11 @@ pub enum LocalStateError {
     ChainUnknown,
     #[error("the Agent's records are already bound to another chain")]
     ChainChanged,
+    #[error(
+        "this Agent still has workloads of another chain and takes no new work until its \
+         operator runs `agent-cli confirm-chain`"
+    )]
+    ChainUnconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,8 +339,9 @@ pub struct WorkloadRecord {
 pub enum RecordChain {
     /// The chain's genesis hash.
     Genesis([u8; 32]),
-    /// Not the chain the Agent was on when it checked; which one is not known.
-    Other,
+    /// Not the chain with this genesis, on which it was compared with the lease
+    /// of its number. On any other chain it is compared again.
+    NotOn([u8; 32]),
 }
 
 /// The chain the lease numbers of this process are read on.
@@ -341,6 +352,16 @@ enum ChainScope {
     /// A chain is configured and its genesis is not known yet.
     Awaiting,
     Bound([u8; 32]),
+}
+
+/// Workloads of another chain that still have something on this host, while the
+/// operator has not confirmed the chain the Agent is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainChange {
+    /// The chain the Agent is on.
+    pub genesis: [u8; 32],
+    /// By (workload id, lease id).
+    pub workloads: Vec<(String, String)>,
 }
 
 /// What [`LocalState::bind_chain`] found that this chain cannot vouch for.
@@ -605,6 +626,7 @@ pub struct LocalState {
     retired: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
+    kept: sled::Tree,
     chain: RwLock<ChainScope>,
     workload_lock: Mutex<()>,
 }
@@ -626,6 +648,7 @@ impl LocalState {
         let retired = database.open_tree(RETIRED_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
+        let kept = database.open_tree(KEPT_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -642,6 +665,7 @@ impl LocalState {
             retired,
             payouts,
             adopted,
+            kept,
             chain: RwLock::new(ChainScope::Off),
             workload_lock: Mutex::new(()),
         })
@@ -677,15 +701,28 @@ impl LocalState {
                 _ => *scope = ChainScope::Bound(genesis),
             }
         }
+        // A confirmation covers one change: coming back and leaving again by
+        // mistake must ask again.
+        if self
+            .confirmed_chain()?
+            .is_some_and(|chain| chain != genesis)
+        {
+            self.database.remove(CONFIRMED_CHAIN_KEY)?;
+        }
         let mut found = ForeignRecords::default();
         for record in self.workloads()? {
             let entry = (record.workload_id.clone(), record.lease_id.clone());
             if self.is_from_another_chain(&record) {
                 found.workloads.push(entry);
-            } else if record.chain.is_none() {
+                continue;
+            }
+            // Its own lease's end counts again.
+            self.kept.remove(record.workload_id.as_bytes())?;
+            if !self.is_named(&record) {
                 found.unproven_workloads.push(entry);
             }
         }
+        self.database.flush()?;
         for tree in [&self.functions, &self.refused_functions, &self.rotations] {
             for key in tree.iter().keys() {
                 let key = key?;
@@ -704,9 +741,91 @@ impl LocalState {
     pub fn is_from_another_chain(&self, record: &WorkloadRecord) -> bool {
         match (self.scope(), record.chain) {
             (ChainScope::Bound(genesis), Some(RecordChain::Genesis(own))) => own != genesis,
-            (ChainScope::Bound(_), Some(RecordChain::Other)) => true,
+            (ChainScope::Bound(genesis), Some(RecordChain::NotOn(checked))) => checked == genesis,
             _ => false,
         }
+    }
+
+    /// Whether the record is known to be of the chain this process serves. With
+    /// no chain there is nothing to know.
+    pub fn is_named(&self, record: &WorkloadRecord) -> bool {
+        match self.scope() {
+            ChainScope::Off => true,
+            ChainScope::Awaiting => false,
+            ChainScope::Bound(genesis) => record.chain == Some(RecordChain::Genesis(genesis)),
+        }
+    }
+
+    fn confirmed_chain(&self) -> Result<Option<[u8; 32]>, LocalStateError> {
+        Ok(self
+            .database
+            .get(CONFIRMED_CHAIN_KEY)?
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_ref()).ok()))
+    }
+
+    /// Whether what runs for another chain may be stopped: the operator
+    /// confirmed the chain this process serves.
+    pub fn chain_is_confirmed(&self) -> Result<bool, LocalStateError> {
+        Ok(match self.scope() {
+            ChainScope::Bound(genesis) => self.confirmed_chain()? == Some(genesis),
+            _ => false,
+        })
+    }
+
+    /// The operator's confirmation. Refused for any chain but the one served.
+    pub fn confirm_chain(&self, genesis: [u8; 32]) -> Result<(), LocalStateError> {
+        match self.scope() {
+            ChainScope::Bound(bound) if bound == genesis => {
+                self.database.insert(CONFIRMED_CHAIN_KEY, &genesis)?;
+                self.database.flush()?;
+                Ok(())
+            }
+            ChainScope::Bound(_) => Err(LocalStateError::ChainChanged),
+            _ => Err(LocalStateError::ChainUnknown),
+        }
+    }
+
+    /// The change of chain the operator has still to confirm, if any.
+    pub fn chain_change(&self) -> Result<Option<ChainChange>, LocalStateError> {
+        let ChainScope::Bound(genesis) = self.scope() else {
+            return Ok(None);
+        };
+        if self.chain_is_confirmed()? {
+            return Ok(None);
+        }
+        let workloads: Vec<_> = self
+            .workloads()?
+            .into_iter()
+            .filter(|record| {
+                record.phase != WorkloadPhase::Stopped && self.is_from_another_chain(record)
+            })
+            .map(|record| (record.workload_id, record.lease_id))
+            .collect();
+        Ok((!workloads.is_empty()).then_some(ChainChange { genesis, workloads }))
+    }
+
+    /// No lease is started before the operator has confirmed a change of chain.
+    pub fn check_new_work(&self) -> Result<(), LocalStateError> {
+        match self.chain_change()? {
+            Some(_) => Err(LocalStateError::ChainUnconfirmed),
+            None => Ok(()),
+        }
+    }
+
+    /// Until when the data of a stopped workload of another chain is kept.
+    pub fn kept_until(&self, workload_id: &str) -> Result<Option<i64>, LocalStateError> {
+        Ok(self
+            .kept
+            .get(workload_id.as_bytes())?
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok())
+            .map(i64::from_be_bytes))
+    }
+
+    pub fn keep_until(&self, workload_id: &str, until: i64) -> Result<(), LocalStateError> {
+        self.kept
+            .insert(workload_id.as_bytes(), &until.to_be_bytes())?;
+        self.kept.flush()?;
+        Ok(())
     }
 
     /// The workloads whose lease number may be read on this chain. A record
@@ -720,7 +839,7 @@ impl LocalState {
         Ok(records)
     }
 
-    /// Names the chain of a record that has none. `Genesis` takes the rotation
+    /// Names the chain of a record whose chain is not known. `Genesis` takes the rotation
     /// binding of its lease along, since that was written by the same deploy.
     pub fn settle_workload_chain(
         &self,
@@ -732,7 +851,7 @@ impl LocalState {
             .lock()
             .map_err(|_| LocalStateError::LockPoisoned)?;
         let mut record = self.workload(workload_id)?;
-        if record.chain.is_some() {
+        if matches!(record.chain, Some(RecordChain::Genesis(_))) {
             return Ok(());
         }
         record.chain = Some(chain);
@@ -1406,7 +1525,7 @@ impl LocalState {
         }
         if let Some(encoded) = self.workloads.get(candidate.workload_id.as_bytes())? {
             let existing: WorkloadRecord = serde_json::from_slice(&encoded)?;
-            if existing.spec_hash != candidate.spec_hash {
+            if existing.spec_hash != candidate.spec_hash || self.is_from_another_chain(&existing) {
                 return Err(LocalStateError::WorkloadConflict(
                     candidate.workload_id.clone(),
                 ));
@@ -1429,6 +1548,7 @@ impl LocalState {
             }
             return Ok(Reservation::Existing);
         }
+        self.check_new_work()?;
         self.check_capacity(candidate.runtime, max_active)?;
         self.workloads.insert(
             candidate.workload_id.as_bytes(),
@@ -1453,6 +1573,10 @@ impl LocalState {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .filter(|record| record.runtime == runtime && record.holds_slot())
+            // Stopped with its data kept: it uses no CPU and no memory.
+            .filter(|record| {
+                record.phase != WorkloadPhase::Failed || !self.is_from_another_chain(record)
+            })
             .count();
         if active >= max_active {
             return Err(LocalStateError::WorkloadCapacity(max_active));
@@ -1702,6 +1826,7 @@ pub struct StoredFunction {
 
 impl LocalState {
     pub fn store_function(&self, record: &StoredFunction) -> Result<(), LocalStateError> {
+        self.check_new_work()?;
         self.functions.insert(
             self.lease_key(&record.lease_id.to_be_bytes())?,
             serde_json::to_vec(record)?,
@@ -2732,6 +2857,11 @@ mod event_head_tests {
         assert_eq!(state.function_refusal(43).expect("refusal"), None);
         assert!(state.refused_function_leases().expect("leases").is_empty());
         assert_eq!(state.rotation_binding("42").expect("binding"), None);
+        assert!(matches!(
+            state.reserve_workload(&leased("new", "42"), 8),
+            Err(LocalStateError::ChainUnconfirmed)
+        ));
+        state.confirm_chain(NEW_CHAIN).expect("confirm");
         state
             .reserve_workload(&leased("new", "42"), 8)
             .expect("reserve");
@@ -2827,7 +2957,7 @@ mod event_head_tests {
 
         // A chain once named stays, also when a caller writes an older copy back.
         state
-            .settle_workload_chain("w1", RecordChain::Other)
+            .settle_workload_chain("w1", RecordChain::NotOn(OLD_CHAIN))
             .expect("ignored");
         state.store_workload(&leased("w1", "42")).expect("store");
         assert_eq!(

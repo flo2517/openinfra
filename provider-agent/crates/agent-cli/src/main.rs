@@ -126,6 +126,16 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Confirms that the chain really changed, for example a testnet that
+    /// started over, to an Agent that found workloads of another chain. It then
+    /// stops them, keeps their data until their lease's end and at least 24
+    /// hours, and takes new work. The Agent keeps running.
+    ConfirmChain {
+        /// The genesis hash of the chain the Agent is on now, from its log: 32
+        /// bytes, hex, with or without 0x.
+        #[arg(long)]
+        genesis_hex: String,
+    },
     Doctor,
     Status,
     /// ADR-044 Amendment 1 rule 3: place this provider's on-chain bond
@@ -1056,8 +1066,16 @@ async fn handle_start(dev: bool) -> Result<()> {
         None
     };
     if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-        agent_chain::chain_records::start(Arc::clone(verifier), account, Arc::clone(&local_state))
-            .await;
+        agent_chain::chain_records::start(
+            Arc::clone(verifier),
+            account,
+            Arc::clone(&local_state),
+            agent_chain::chain_records::OperatorChoice {
+                state_path: config.executor.state_path.clone(),
+                without_asking: config.chain.stop_other_chain_workloads,
+            },
+        )
+        .await;
     }
     // ADR-077 LS3/LS8: the liveness answer is read from the finalized chain, for this provider.
     let image_layers_liveness = match (chain_verifier.clone(), chain_account) {
@@ -2972,13 +2990,31 @@ async fn ensure_join_verifier(
 
 /// ADR-053 Amendment 4: signs the provider's key statement with the local
 /// composite identity, bound to the given genesis.
+fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
+    hex::decode(genesis_hex.trim_start_matches("0x"))
+        .map_err(|error| anyhow::anyhow!("--genesis-hex is not hex: {error}"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("--genesis-hex must be 32 bytes"))
+}
+
+fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
+    let genesis = parse_genesis(genesis_hex)?;
+    let state_path = load_config()?.executor.state_path;
+    let pending = agent_core::chain_change::confirm(&state_path, genesis)?;
+    println!(
+        "confirmed: the Agent will stop {} workload(s) of another chain and keep their data until \
+         their lease's end, and at least 24 hours",
+        pending.workloads.len()
+    );
+    for (workload_id, lease_id) in pending.workloads {
+        println!("  workload {workload_id} (lease {lease_id} of the other chain)");
+    }
+    Ok(())
+}
+
 fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
     let config = load_config()?;
-    let genesis_bytes = hex::decode(genesis_hex.trim_start_matches("0x"))
-        .map_err(|error| anyhow::anyhow!("--genesis-hex is not hex: {error}"))?;
-    let genesis: [u8; 32] = genesis_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("--genesis-hex must be 32 bytes"))?;
+    let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
     let statement = agent_core::provider_key_statement::sign_statement(&key, &genesis)?;
@@ -4086,6 +4122,7 @@ async fn main() -> Result<()> {
         Commands::ProviderKeyStatement { genesis_hex, out } => {
             handle_provider_key_statement(&genesis_hex, out.as_deref())?
         }
+        Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,

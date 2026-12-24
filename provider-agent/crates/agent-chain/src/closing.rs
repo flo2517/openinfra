@@ -135,6 +135,14 @@ pub async fn close_once(
     } = *closer;
     let lease = lease_id.to_string();
     let records = local_state.workloads_for_lease(&lease)?;
+    // Closing makes a kept workload final and removes its data: not on the word
+    // of a lease that may be another chain's.
+    if records
+        .iter()
+        .any(|record| record.phase != WorkloadPhase::Stopped && !local_state.is_named(record))
+    {
+        return Ok(CloseOutcome::NotStopped);
+    }
     let Some(record) = records
         .first()
         .filter(|_| records.iter().all(|record| is_over(record.phase)))
