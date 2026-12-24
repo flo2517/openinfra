@@ -284,6 +284,13 @@ is accepted, and the signing context below keeps a version-2 declaration from be
 10. expiry: u64 block number, big endian
 11. composite signature over fields 1 to 10 (ADR-050)
 
+The signed bytes are fields 1 to 10 concatenated in this order, with no separator and no length in front of
+field 1: the 30 bytes of the signing context come first, then each field in its encoding. Every reader builds
+the same bytes this way, and nothing else is signed under this context.
+
+The revision counter of field 9 is kept per pair of lease and full name, not per lease. A second name on a
+lease has its own sequence, so an accepted revision for one name never closes the route of another name.
+
 The record hash `h` of ADR-082 Amendment 1 is computed from fields 2, 3, 6 and 7, so a renewal (new revision and
 expiry) keeps the same `h` and does not cut the route.
 
