@@ -106,10 +106,17 @@ func (cfg *LoopConfig) applyDefaults() {
 // evidenced and may still have to close.
 type pendingClose struct {
 	evidencedAt time.Time
+	// committee is the round's seats for this provider.
+	committee [][32]byte
 	// nextBlock is the finalized block before which there is nothing to
 	// do: this validator's next turn to call close_round.
 	nextBlock uint64
 	attempts  int
+	// waiting is set while the ended round still misses submissions.
+	waiting bool
+	// turnsFrom is the block the turns are counted from, 0 until the round
+	// can be closed.
+	turnsFrom uint64
 }
 
 // Run polls the finalized head on cfg.PollInterval until ctx is
@@ -239,6 +246,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	}
 	for _, key := range assignments {
 		challengeAndSubmit(ctx, cfg, self, key, ls, done, pending, lastUnscored)
+		if state := pending[key]; state != nil && state.committee == nil {
+			state.committee = blockchainbridge.Committee(key.provider, key.round, candidates, cfg.TargetCommitteeSize, roundSeed)
+		}
 	}
 
 	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
@@ -264,10 +274,9 @@ func scoredFailed(err error, registered, recentlyLive bool) bool {
 }
 
 // unattemptedEvidenceHash is the payload_hash of a failed score with no challenge
-// behind it: there is no payload to hash. The pallet refuses a payload_hash that
-// another validator already submitted for the round (CopiedEvidence), so each
-// validator's must be its own. The nonce keeps it unpredictable, as a challenge's
-// random payload does: nobody can submit it first to block this validator.
+// behind it: there is no payload to hash. It is bound to this validator and this
+// round, and the nonce keeps it unpredictable, as a challenge's random payload
+// is.
 func unattemptedEvidenceHash(self [32]byte, key roundKey, reason string) (hash, nonce [32]byte, err error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return hash, nonce, err
@@ -496,12 +505,23 @@ func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pe
 				logger.Info("networkvalidator: round ended without quorum, not closing it", "submissions", len(submissions))
 				delete(pending, key)
 			}
+			state.waiting = true
 			continue
 		}
 
+		// While the round still accepts evidence, the chain closes it only
+		// with every seat's submission (ADR-011 Amendment 2).
+		complete := allSubmitted(state.committee, submissions)
+		if currentRound-key.round <= 1 && !complete {
+			state.waiting = true
+			continue
+		}
+
+		if state.turnsFrom == 0 {
+			state.turnsFrom = turnsStart(cfg.RoundLength, key.round, blockNumber, state.waiting, complete)
+		}
 		step := closeStepBlocks(cfg.RoundLength, cfg.TargetCommitteeSize)
-		roundEnd := (key.round + 1) * cfg.RoundLength.blocks()
-		if slot := roundEnd + closeTurn(key, self, submissions)*step; blockNumber < slot {
+		if slot := state.turnsFrom + closeTurn(key, self, submissions)*step; blockNumber < slot {
 			state.nextBlock = slot
 			continue
 		}
@@ -520,6 +540,33 @@ func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pe
 			delete(pending, key)
 		}
 	}
+}
+
+// turnsStart is the block the turns to close a round are counted from: the
+// first one at which the chain takes the call. That is the end of the round
+// when every seat had submitted by then, the end of its evidence when a seat
+// stays silent, and otherwise the block at which the last submission was
+// seen, which the daemons share to within a poll.
+func turnsStart(length RoundLength, round, blockNumber uint64, waited, complete bool) uint64 {
+	switch evidenceEnd := (round + 2) * length.blocks(); {
+	case !complete:
+		return evidenceEnd
+	case waited:
+		return min(blockNumber, evidenceEnd)
+	default:
+		return (round + 1) * length.blocks()
+	}
+}
+
+// allSubmitted reports whether every seat of committee has a submission. An
+// unknown committee has not.
+func allSubmitted(committee [][32]byte, submissions []blockchainbridge.Submission) bool {
+	for _, member := range committee {
+		if !slices.ContainsFunc(submissions, func(s blockchainbridge.Submission) bool { return s.Validator == member }) {
+			return false
+		}
+	}
+	return len(committee) > 0
 }
 
 // closeTurn is this validator's place among the submitters of one round,

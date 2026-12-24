@@ -216,3 +216,38 @@ func TestAnOlderRecordDoesNotReplaceANewerKeptOne(t *testing.T) {
 		t.Fatalf("served %q after an older record arrived; want the newer 8.8.8.8:8443", got)
 	}
 }
+
+// After a key rotation (ADR-049 Amendment 6) the chain names a new present key. A record
+// signed by the new key routes; the same lease's record signed by the replaced key does not.
+func TestAfterARotationOnlyTheNewKeysRecordRoutes(t *testing.T) {
+	_, oldPriv, _ := ed25519.GenerateKey(nil)
+	newPub, newPriv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	var newKey [32]byte
+	copy(newKey[:], newPub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{
+		number: 1000, found: true, leases: []uint64{7, 8},
+		facts: map[uint64]blockchainbridge.LeaseFacts{
+			7: {Provider: provider, Active: true, End: 2000},
+			8: {Provider: provider, Active: true, End: 2000},
+		},
+		present: map[[32]byte][32]byte{provider: newKey},
+	}
+	recs := fakeRecords{wire: map[uint64][]byte{
+		7: signedRecord(t, newPriv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000),
+		8: signedRecord(t, oldPriv, genesis, provider, 8, "9.9.9.9:8443", 1_798_000_000),
+	}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	view, found, err := src.FinalizedView(pinnedHead(), [32]byte{6}, [32]byte{5})
+	if err != nil || !found {
+		t.Fatalf("found %v err %v", found, err)
+	}
+	if _, ok := view.Targets[7]; !ok {
+		t.Fatalf("the new key's record did not route after the rotation")
+	}
+	if _, ok := view.Targets[8]; ok {
+		t.Fatalf("a record signed by the replaced key routed after the rotation")
+	}
+}

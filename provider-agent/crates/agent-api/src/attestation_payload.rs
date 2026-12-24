@@ -102,12 +102,16 @@ pub enum NoticeCause {
     /// The lease's escrow can pay nothing more. The workload is stopped once
     /// the Agent's wait (`chain.exhausted_stop_secs`) has run out.
     EscrowExhausted,
+    /// The lease's term ends at `planned_stop_block`. Written when the Agent
+    /// starts the workload, from the lease's own end block.
+    LeaseEnd,
 }
 
 impl NoticeCause {
     pub fn as_str(self) -> &'static str {
         match self {
             NoticeCause::EscrowExhausted => "ESCROW_EXHAUSTED",
+            NoticeCause::LeaseEnd => "LEASE_END",
         }
     }
 }
@@ -118,6 +122,16 @@ pub fn notice(cause: NoticeCause, planned_stop_unix: u64) -> Vec<u8> {
     format!(
         "{{\"cause\":\"{}\",\"layout\":{LAYOUT},\"planned_stop_unix\":{planned_stop_unix},\"state\":\"NOTICE\"}}",
         cause.as_str()
+    )
+    .into_bytes()
+}
+
+/// Payload of a LEASE_END notice, layout 2: the block at which the lease's term
+/// ends (its `end`, a finalized block number). Keys sorted by hand.
+pub fn lease_end_notice(planned_stop_block: u64) -> Vec<u8> {
+    format!(
+        "{{\"cause\":\"{}\",\"layout\":{LAYOUT},\"planned_stop_block\":{planned_stop_block},\"state\":\"NOTICE\"}}",
+        NoticeCause::LeaseEnd.as_str()
     )
     .into_bytes()
 }
@@ -206,7 +220,10 @@ mod vector_tests {
             String::from_utf8(running("c1", Commitment::NotVerified).unwrap()).unwrap(),
             String::from_utf8(stopped(StopReason::ControlPlaneRequested)).unwrap(),
             String::from_utf8(stopped(StopReason::LeaseCompleted)).unwrap(),
+            String::from_utf8(stopped(StopReason::ProviderStatement)).unwrap(),
+            String::from_utf8(stopped(StopReason::Abandoned)).unwrap(),
             String::from_utf8(notice(NoticeCause::EscrowExhausted, 1_700_000_000)).unwrap(),
+            String::from_utf8(lease_end_notice(123_456)).unwrap(),
         ];
         assert_eq!(want, got.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     }

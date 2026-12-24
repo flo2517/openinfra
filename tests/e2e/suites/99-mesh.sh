@@ -6,7 +6,10 @@
 # tenant's own transactions (tenantctl mesh), and the real openinfra-mesh-helper
 # with kernel WireGuard.
 #
-# Never run yet with kernel WireGuard.
+# First passed with kernel WireGuard in CI run 51451725613 (2026-12-23): all 12
+# rows, 2522 s. Rollback's other half (ADR-065 §9, the Control Plane's overlay
+# stays usable) is not a row here: TestOverlayStaysUsableBesideTheMesh and the
+# agent-mesh test turning_the_mesh_off_removes_only_what_the_mesh_made cover it.
 # Acceptance criteria: notes/k8-acceptance-2026-12-23.md (C1 to C13).
 #
 # E2E_MESH_ROWS=k8 stops after row 3: the kill test's K8 row in suite 90.

@@ -1102,6 +1102,27 @@ admission.
 - A suspension is itself a proposal, so stopping a validator takes the vote and the timelock.
 - Admission does not change who may hold one of the `MaxValidators` seats.
 
+### Addendum: a proposal does not outlive the runtime it was made for (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
+
+A proposal stores the bytes of its call, and their meaning belongs to the runtime they were written
+for.
+
+- The upgrade records the last block of the old runtime (`Governance::RuntimeSince`). A proposal made
+  up to that block can no longer be voted or executed (`RuntimeChanged`), approved or not. Anyone can remove it at once with
+  `expire`, which frees its proposer's slot.
+- **What was approved has to be proposed, voted and delayed again** if it is still wanted.
+- **An emergency recovery is not blocked.** Its proposal only authorizes the hash of the new code,
+  and that authorization is kept by `frame_system`, not by the proposal. Applying the code needs no
+  proposal. Validators can propose again from the first block of the new runtime.
+- Limit: a ruling or a suspension still waiting for its delay when an upgrade lands is lost too, and
+  a dispute can then run out before a new vote ends. Anyone may apply an upgrade once its hash is
+  authorized, so the rule is on the vote: validators do not execute an upgrade authorization while a
+  ruling or a suspension is open, except in an emergency.
+
+Tests required: a proposal voted before an upgrade cannot be executed after it, one still open
+cannot be voted, both can be removed at once, and a new one passes; an authorized upgrade can still be
+applied after an unrelated proposal went stale.
+
 ## Amendment 5: offline recovery keys (principle accepted, design proposed)
 
 The owner accepted the principle on 2026-12-22: before the chain carries real value, a set of offline

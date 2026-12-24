@@ -15,7 +15,8 @@
 #      spec is runtime-version-specific and must be regenerated whenever the
 #      runtime changes.
 #   2. The genesis depends on the dev sudo key (OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE)
-#      and, for openinfra-dev, on the issue #312 funder key
+#      and, for openinfra-dev, on the Control Plane's key
+#      (OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE), on the issue #312 funder key
 #      (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE -- the Compose stack endows it
 #      at genesis) and on the governance members
 #      (OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE, ADR-049 Amendment 4), all
@@ -78,7 +79,12 @@
 # Environment:
 #   OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE  the dev sudo public key (hex file);
 #                                       defaults to
-#                                       deployments/local/chain/bridge-public.hex
+#                                       deployments/local/chain/sudo-public.hex
+#   OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE  the Control Plane's public key (hex
+#                                       file; issue #336); defaults to
+#                                       deployments/local/chain/bridge-public.hex.
+#                                       Passed like the funder key, for
+#                                       --chain openinfra-dev only.
 #   OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE  the dev funder public key (hex
 #                                       file; issue #312); defaults to
 #                                       deployments/local/chain/funder-public.hex.
@@ -88,8 +94,8 @@
 #                                       funder at genesis -- docker-compose.yml
 #                                       sets the variable); --chain openinfra-
 #                                       local (the standalone blockchain-testnet)
-#                                       runs without it and exports the
-#                                       bridge-only genesis of before, matching
+#                                       runs without it and exports a
+#                                       genesis with the sudo key alone, matching
 #                                       that stack. An export whose genesis does
 #                                       not match the chain it points at is a
 #                                       different genesis state root -- the spec
@@ -134,7 +140,7 @@ if [[ ${#boot_nodes[@]} -eq 0 ]]; then
   exit 2
 fi
 
-sudo_key_file="${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE:-$repo_root/deployments/local/chain/bridge-public.hex}"
+sudo_key_file="${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE:-$repo_root/deployments/local/chain/sudo-public.hex}"
 if [[ ! -f "$sudo_key_file" ]]; then
   echo "sudo public key file not found: $sudo_key_file (run deployments/scripts/generate-dev-certs.sh first, or set OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE)" >&2
   exit 1
@@ -146,12 +152,23 @@ fi
 # same endowment or its genesis state root will not match the chain the
 # Agent's light client syncs against. The standalone openinfra-local
 # testnet (deployments/local/blockchain-testnet) runs without the variable
-# -- its genesis, and so its export, stays bridge-only.
+# -- its genesis, and so its export, has the sudo key alone.
 funder_key_file=""
 if [[ "$chain" == "openinfra-dev" ]]; then
   funder_key_file="${OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE:-$repo_root/deployments/local/chain/funder-public.hex}"
   if [[ ! -f "$funder_key_file" ]]; then
     echo "funder public key file not found: $funder_key_file (run deployments/scripts/generate-dev-certs.sh first, or set OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE)" >&2
+    exit 1
+  fi
+fi
+
+# ADR-049 §7 (issue #336): the same for the Control Plane's account, which is not
+# the sudo key.
+bridge_key_file=""
+if [[ "$chain" == "openinfra-dev" ]]; then
+  bridge_key_file="${OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE:-$repo_root/deployments/local/chain/bridge-public.hex}"
+  if [[ ! -f "$bridge_key_file" ]]; then
+    echo "bridge public key file not found: $bridge_key_file (run deployments/scripts/generate-dev-certs.sh first, or set OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE)" >&2
     exit 1
   fi
 fi
@@ -177,6 +194,11 @@ if [[ -n "$funder_key_file" ]]; then
   spec_env+=(OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE="$funder_key_file")
   docker_env+=(-e OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE=/run/funder-key.hex)
   docker_mounts+=(-v "$funder_key_file:/run/funder-key.hex:ro")
+fi
+if [[ -n "$bridge_key_file" ]]; then
+  spec_env+=(OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE="$bridge_key_file")
+  docker_env+=(-e OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE=/run/bridge-key.hex)
+  docker_mounts+=(-v "$bridge_key_file:/run/bridge-key.hex:ro")
 fi
 if [[ -n "$members_file" ]]; then
   spec_env+=(OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE="$members_file")

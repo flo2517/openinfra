@@ -158,6 +158,7 @@ pub struct ExchangeParts {
     pub decryption_key: PrivateKey,
     /// The operator's mailboxes and address policy, as for spec delivery.
     pub mailboxes: Vec<String>,
+    pub mailbox_ca: Vec<Vec<u8>>,
     pub allow_non_public_locators_dev: bool,
 }
 
@@ -202,6 +203,7 @@ pub fn configured(
             identity,
             decryption_key,
             mailboxes: config.chain.mailboxes.clone(),
+            mailbox_ca: config.chain.mailbox_ca_bundles()?,
             allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
         },
     }))
@@ -221,6 +223,7 @@ impl Mesh {
             DeliveryOptions {
                 allow_non_public_locators_dev: parts.allow_non_public_locators_dev,
                 resolver: None,
+                operator_ca: parts.mailbox_ca,
             },
         )
         .map_err(|error| anyhow::anyhow!("mesh mailboxes: {error}"))?;
@@ -255,9 +258,14 @@ impl Mesh {
             let mut last = BTreeMap::new();
             loop {
                 ticks.tick().await;
+                // The keys of workloads that wait for the operator's word on a
+                // change of chain stay as they are.
+                if local_state.check_new_work().is_err() {
+                    continue;
+                }
                 // An unreadable state is not an empty one: that would take
                 // every lease out of the mesh.
-                let leases = match local_state.workloads() {
+                let leases = match local_state.chain_workloads() {
                     Ok(records) => local_leases(records),
                     Err(error) => {
                         warn!(%error, "mesh: cannot read the local state; pass skipped");

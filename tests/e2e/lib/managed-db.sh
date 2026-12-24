@@ -3,17 +3,8 @@
 #
 # Requires: a root shell (or sudo), Docker, and the Agent built as agent-cli.
 
-# Mounts an XFS image with project quotas and makes it Docker's data root, so
-# `--storage-opt size=` is enforced (ADR-079 section 4). Destructive to that
-# Docker daemon's data: run it only on a dedicated runner.
-mdb_xfs_docker_root() {
-  local img="$1" mnt="$2"
-  truncate -s 12G "$img"
-  mkfs.xfs -q "$img"
-  mkdir -p "$mnt"
-  mount -o loop,pquota "$img" "$mnt"
-  mkdir -p "$mnt/docker"
-}
+# The XFS quota disk is a separate Docker daemon, started by tests/e2e/lib/quota-docker.sh. The runner's
+# own Docker is never reconfigured here.
 
 # Refuses unless the pinned image is a digest reference (ADR-058 section 1).
 mdb_require_digest() {
@@ -26,11 +17,14 @@ mdb_require_digest() {
 # Writes past a quota-bound container's limit and expects the write to fail.
 mdb_expect_quota_enforced() {
   local image="$1" limit="$2" name="$3"
+  # A refused create (for example, no quota support) is a failure, not a pass.
+  # Exit 1 only when the write stops with "No space left" (the quota); a write that goes through is
+  # exit 2, and any other failure (for example, a missing directory) is exit 3. Only 1 passes.
   docker create --name "$name" --storage-opt "size=$limit" "$image" \
-    sh -c 'dd if=/dev/zero of=/var/tmp/fill bs=1M count=2048 2>/dev/null; echo $?' >/dev/null
+    sh -c 'mkdir -p /var/tmp && dd if=/dev/zero of=/var/tmp/ok bs=1M count=1 2>/dev/null || exit 3; dd if=/dev/zero of=/var/tmp/fill bs=1M count=2048 2>/var/tmp/err; if grep -q "No space left" /var/tmp/err; then exit 1; fi; exit 2' >/dev/null || return 1
   docker start "$name" >/dev/null 2>&1 || true
   local code
-  code="$(docker wait "$name")"
+  code="$(docker wait "$name" 2>/dev/null)" || code=""
   docker rm -f "$name" >/dev/null 2>&1 || true
-  [ "$code" != "0" ]
+  [ "$code" = "1" ]
 }

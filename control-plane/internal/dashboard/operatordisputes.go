@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/openinfra/network/internal/metering"
 )
@@ -51,7 +52,16 @@ func (s *Server) resolveDispute(w http.ResponseWriter, r *http.Request) {
 	if outcome == metering.DisputeStatusResolvedRefundPayer {
 		action = auditActionDisputeResolveRefundPayer
 	}
-	dispute, err := s.meteringService.ResolveDispute(ctx, disputeID, outcome, actor.UserID)
+	// The success row is written in the resolution's own transaction: a decision
+	// without its audit row is not kept.
+	record := func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO audit_events (event_id, occurred_at, actor_user_id, actor_role, action, target_type, target_id, outcome)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			uuid.NewString(), s.now().UTC(), actor.UserID, actor.Role, action, auditTargetDispute, disputeID, auditOutcomeSuccess)
+		return err
+	}
+	dispute, err := s.meteringService.ResolveDispute(ctx, disputeID, outcome, actor.UserID, record)
 	switch {
 	case errors.Is(err, metering.ErrDisputeResolverIsConsumer):
 		s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeDenied)
@@ -70,6 +80,5 @@ func (s *Server) resolveDispute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "dispute could not be resolved"})
 		return
 	}
-	s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeSuccess)
 	writeJSON(w, http.StatusOK, dispute)
 }
