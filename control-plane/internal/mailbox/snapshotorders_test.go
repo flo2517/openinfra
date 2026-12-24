@@ -282,7 +282,7 @@ func TestSnapshotOrderSequenceNeverReusedAfterItsEntryIsDropped(t *testing.T) {
 func snapshotServer(t *testing.T) (*Server, *fakeValidator, *Store, *recordingLogger) {
 	t.Helper()
 	server, validator, store, log := testServer(t)
-	server.EnableSnapshotOrders(DefaultMaxSnapshotLeases)
+	server.enableSnapshotOrdersInMemory(DefaultMaxSnapshotLeases)
 	return server, validator, store, log
 }
 
