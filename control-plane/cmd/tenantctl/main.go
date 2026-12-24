@@ -135,6 +135,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "ingress" {
 		return runIngress(args[1:])
 	}
+	if len(args) > 0 && args[0] == "own-domain" {
+		return runOwnDomain(args[1:])
+	}
 	if len(args) > 0 && args[0] == "snapshot" {
 		return runSnapshot(args[1:], os.Stdout, os.Stderr)
 	}
