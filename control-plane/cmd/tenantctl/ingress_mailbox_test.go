@@ -565,3 +565,33 @@ func TestAPendingSlotIsNotChosenForAnotherGateway(t *testing.T) {
 		t.Fatal("a pending slot was chosen for a new declaration")
 	}
 }
+
+// The declare and withdraw commands send the declaration the slot carries to the gateway's
+// intake. An accepted answer is success; any other answer is reported with the mailbox kept.
+func TestTheIntakeGetsTheDeclarationAndItsAnswerIsReported(t *testing.T) {
+	var got []byte
+	code := http.StatusNoContent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/ingress" {
+			t.Errorf("intake got %s %s", r.Method, r.URL.Path)
+		}
+		got, _ = io.ReadAll(r.Body)
+		w.WriteHeader(code)
+	}))
+	defer srv.Close()
+
+	d := gateway.IngressDeclaration{Label: "shop", Lease: 7, Port: 443, Revision: 9, Expiry: 1000}
+	if err := sendToIntake(srv.URL, d); err != nil {
+		t.Fatalf("accepted intake reported as failure: %v", err)
+	}
+	want, _ := encodeIngressFile(d)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("intake got a different body than the declaration")
+	}
+
+	code = http.StatusServiceUnavailable
+	err := sendToIntake(srv.URL, d)
+	if err == nil || !strings.Contains(err.Error(), "run the same command again") {
+		t.Fatalf("refused intake error %v does not say how to recover", err)
+	}
+}

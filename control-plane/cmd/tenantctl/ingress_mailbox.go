@@ -426,6 +426,9 @@ type ingressSend struct {
 	label   string
 	port    uint16
 	expiry  uint64
+	// sent, when set, receives the signed declaration the mailbox slot carries. The caller
+	// sends the same declaration to the gateway's intake, so the two places never disagree.
+	sent *gateway.IngressDeclaration
 }
 
 // runIngressSend is the shared path of publish and unpublish.
@@ -516,7 +519,17 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 		// A withdrawal whose PUT did not finish is still pending: the mailbox may hold it, so
 		// it can be sent again. Only a settled withdrawal answers "already withdrawn".
 		if record.Withdrawn && !record.Pending {
-			return fmt.Errorf("slot %d is already withdrawn", slot)
+			// Settled in the mailbox already. Running again must still reach the gateway, so the
+			// stored withdrawal is handed to the caller, and no frame is sent.
+			stored, err := declarationFromFile(record.Declaration)
+			if err != nil {
+				return fmt.Errorf("the state file's withdrawal for slot %d: %w", slot, err)
+			}
+			if s.sent != nil {
+				*s.sent = stored
+			}
+			step("slot %d is already withdrawn in the mailbox (revision %d): no frame is sent again", slot, record.Revision)
+			return nil
 		}
 		prev, err := declarationFromFile(record.Declaration)
 		if err != nil {
@@ -534,6 +547,9 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	signed, err := gateway.Sign(ck, d)
 	if err != nil {
 		return err
+	}
+	if s.sent != nil {
+		*s.sent = signed
 	}
 	step("2/7 slot %d chosen (revision %d); declaration signed with the composite key", slot, revision)
 	notAfter := uint64(time.Now().Add(s.validFor).Unix())
@@ -678,11 +694,12 @@ func runIngressPublish(args []string) error {
 	expiry := flags.Uint64("expiry", 0, "the expiry block; at most one day (28800 blocks) past the finalized head")
 	slot := flags.Int("slot", -1, "the slot 0 to 3 (default: the gateway's slot, or the first free one)")
 	revision := flags.Uint64("revision", 0, "the revision (default: above everything written for the slot)")
+	intake := flags.String("intake", "", "the gateway's intake base URL, https or loopback http (e.g. http://127.0.0.1:8090)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *lease == 0 || *expiry == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || *gatewayHex == "" {
-		return errors.New("usage: tenantctl ingress declare --wallet <seed> --chain <rpc> --mailbox <url> --lease <id> --state <file> --gateway <hex32> --label <name> --port <n> --expiry <block> [--slot n] [--revision n] [--valid-for 12h]")
+	if *lease == 0 || *expiry == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || *gatewayHex == "" || *intake == "" {
+		return errors.New("usage: tenantctl ingress declare --wallet <seed> --chain <rpc> --mailbox <url> --intake <url> --lease <id> --state <file> --gateway <hex32> --label <name> --port <n> --expiry <block> [--slot n] [--revision n] [--valid-for 12h]")
 	}
 	g, err := ingressHex32(*gatewayHex)
 	if err != nil {
@@ -696,10 +713,34 @@ func runIngressPublish(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runIngressSend(ctx, ingressChainFlags{wallet: wallet, chainRPC: chainRPC, trustRPC: trustRPC, genesis: genesis}, ingressSend{
+	var sent gateway.IngressDeclaration
+	if err := runIngressSend(ctx, ingressChainFlags{wallet: wallet, chainRPC: chainRPC, trustRPC: trustRPC, genesis: genesis}, ingressSend{
 		mailbox: *mailbox, statePath: *statePath, lease: *lease, slot: *slot, revision: *revision,
-		validFor: *validFor, gateway: g, label: *label, port: uint16(*port), expiry: *expiry,
-	})
+		validFor: *validFor, gateway: g, label: *label, port: uint16(*port), expiry: *expiry, sent: &sent,
+	}); err != nil {
+		return err
+	}
+	return sendToIntake(*intake, sent)
+}
+
+// sendToIntake posts the declaration the mailbox slot carries to the gateway's intake. It runs
+// after the slot, so a failure here leaves the slot as it is and says so. Running the command
+// again sends a new revision to both places, or, for a withdrawal, resends the stored one.
+func sendToIntake(intake string, d gateway.IngressDeclaration) error {
+	body, err := encodeIngressFile(d)
+	if err != nil {
+		return err
+	}
+	status, reply, err := postIngress(intake, body)
+	if err != nil {
+		return fmt.Errorf("the mailbox has the declaration, but the gateway intake was not reached (%v). Run the same command again: it sends the gateway its copy", err)
+	}
+	fmt.Printf("gateway intake answered %d: %s\n", status, meaningOf(status, reply))
+	switch status {
+	case http.StatusNoContent, http.StatusAccepted:
+		return nil
+	}
+	return fmt.Errorf("the gateway intake did not accept the declaration (%d). The mailbox keeps its copy; run the same command again once the gateway is ready", status)
 }
 
 // runIngressUnpublish withdraws the declaration in one slot: a later revision whose expiry is
@@ -710,11 +751,12 @@ func runIngressUnpublish(args []string) error {
 	slot := flags.Int("slot", -1, "the slot to withdraw, 0 to 3")
 	gatewayHex := flags.String("gateway", "", "instead of --slot: the gateway whose declaration to withdraw (found in --state)")
 	revision := flags.Uint64("revision", 0, "the revision (default: above everything written for the slot)")
+	intake := flags.String("intake", "", "the gateway's intake base URL, https or loopback http (e.g. http://127.0.0.1:8090)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *lease == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || (*slot < 0 && *gatewayHex == "") {
-		return errors.New("usage: tenantctl ingress withdraw --wallet <seed> --chain <rpc> --mailbox <url> --lease <id> --state <file> (--slot <n> | --gateway <hex32>) [--valid-for 24h]")
+	if *lease == 0 || *mailbox == "" || *chainRPC == "" || *wallet == "" || *intake == "" || (*slot < 0 && *gatewayHex == "") {
+		return errors.New("usage: tenantctl ingress withdraw --wallet <seed> --chain <rpc> --mailbox <url> --intake <url> --lease <id> --state <file> (--slot <n> | --gateway <hex32>) [--valid-for 24h]")
 	}
 	var gw [32]byte
 	if *gatewayHex != "" {
@@ -728,10 +770,14 @@ func runIngressUnpublish(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runIngressSend(ctx, ingressChainFlags{wallet: wallet, chainRPC: chainRPC, trustRPC: trustRPC, genesis: genesis}, ingressSend{
+	var sent gateway.IngressDeclaration
+	if err := runIngressSend(ctx, ingressChainFlags{wallet: wallet, chainRPC: chainRPC, trustRPC: trustRPC, genesis: genesis}, ingressSend{
 		mailbox: *mailbox, statePath: *statePath, lease: *lease, slot: *slot, revision: *revision,
-		validFor: *validFor, withdraw: true, gateway: gw,
-	})
+		validFor: *validFor, withdraw: true, gateway: gw, sent: &sent,
+	}); err != nil {
+		return err
+	}
+	return sendToIntake(*intake, sent)
 }
 
 // flagSet reports whether a flag was given on the command line.
