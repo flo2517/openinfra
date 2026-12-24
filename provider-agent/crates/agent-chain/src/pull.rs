@@ -839,6 +839,8 @@ impl PullWatcher {
                 record.phase == WorkloadPhase::Failed
                     && record.container_id.is_some()
                     && record.verified_deploy.is_some()
+                    // DP40: a database restarts only through the write gate and its epoch, never here.
+                    && !agent_core::local_state::is_database_record_id(&record.workload_id)
             })
             .collect();
         if restartable.is_empty() {
@@ -1461,7 +1463,20 @@ mod tests {
         tenant: [u8; 32],
         commitment: Option<[u8; 32]>,
     ) -> (Fixture, Arc<RecordingStop>) {
-        let workload_id = "00000000-0000-4000-8000-000000000007";
+        failed_workload_named(
+            fx,
+            "00000000-0000-4000-8000-000000000007",
+            tenant,
+            commitment,
+        )
+    }
+
+    fn failed_workload_named(
+        fx: Fixture,
+        workload_id: &str,
+        tenant: [u8; 32],
+        commitment: Option<[u8; 32]>,
+    ) -> (Fixture, Arc<RecordingStop>) {
         reserve_local(&fx.local_state, workload_id, 7);
         let mut record = fx.local_state.workload(workload_id).expect("record");
         record.phase = WorkloadPhase::Failed;
@@ -1504,6 +1519,35 @@ mod tests {
         }
         assert_eq!(actions.restarted.lock().unwrap()[0].1, lease.consumer);
         assert_eq!(fx.abandon.pending(), 0);
+    }
+
+    /// DP40: a failed database with the same recorded commitment is not restarted here, while the
+    /// same record as an ordinary workload is.
+    #[tokio::test]
+    async fn a_failed_database_is_not_restarted_by_the_pull_watcher() {
+        let fx = fixture(0x51);
+        let lease = active_lease(fx.account);
+        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        let (fx, actions) = failed_workload_named(
+            fx,
+            "pgdb-00000000-0000-4000-8000-000000000007",
+            lease.consumer,
+            Some(lease.resource_hash),
+        );
+        scan_at(&fx, 100).await;
+        assert!(actions.restarted.lock().unwrap().is_empty());
+
+        // The same record under an ordinary name is restarted at the same block: the refusal is the name.
+        let fx = fixture(0x51);
+        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        let (fx, actions) = failed_workload_named(
+            fx,
+            "00000000-0000-4000-8000-000000000007",
+            lease.consumer,
+            Some(lease.resource_hash),
+        );
+        scan_at(&fx, 100).await;
+        assert_eq!(actions.restarted.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

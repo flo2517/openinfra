@@ -4144,6 +4144,8 @@ impl DockerExecutor {
         if record.runtime != WorkloadRuntime::Container
             || record.phase != WorkloadPhase::Failed
             || record.verified_deploy.is_none()
+            // DP40: a database restarts only through the write gate and its epoch.
+            || agent_core::local_state::is_database_record_id(workload_id)
             || record.tenant != Some(consumer)
             // Closed with its lease (ADR-029): it never runs again.
             || self.state.is_retired(workload_id)?
