@@ -232,3 +232,27 @@ func TestPutLimitCountsAnIPv6SiteAsWell(t *testing.T) {
 		t.Fatal("a source outside that /48 was refused")
 	}
 }
+
+// Whoever holds a whole IPv6 /32 has 65,536 /48s. They get a tenth of the table
+// at most, and the others stay counted each on its own.
+func TestPutLimitCountsAnIPv6Slash32AsWell(t *testing.T) {
+	l := &putLimit{max: 2}
+	accepted := 0
+	for i := 0; i < 3*maxPutSources; i++ {
+		if l.allow(fmt.Sprintf("2001:db8:%x:%x::", i/8, i%8)) {
+			accepted++
+		}
+	}
+	// The counted entries, then one budget for the rest of the /32.
+	if want := maxSourcesPer32 + l.max; accepted != want {
+		t.Fatalf("accepted = %d, want %d", accepted, want)
+	}
+	if len(l.counts) != maxSourcesPer32+1 || l.overflow != 0 {
+		t.Fatalf("entries = %d, overflow = %d", len(l.counts), l.overflow)
+	}
+	for _, other := range []string{"2001:db9::", "192.0.2.1"} {
+		if !l.allow(other) {
+			t.Fatalf("%s was refused", other)
+		}
+	}
+}
