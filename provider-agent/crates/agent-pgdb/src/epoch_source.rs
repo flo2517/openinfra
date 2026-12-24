@@ -242,14 +242,6 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         lease: &agent_api::specdelivery::VerifiedDatabaseLease,
         secrets: &[agent_api::proto::SecretFile],
     ) -> Result<bool, String> {
-        // The tenant's server certificate, key and verifier are not written into the database's mount yet:
-        // until they are, a database with secrets is refused, and nothing is created.
-        if !secrets.is_empty() {
-            return Err(
-                "the database's certificate and verifier are not wired on this Agent yet; nothing was created"
-                    .into(),
-            );
-        }
         let Some(chain) = self.chain.as_ref() else {
             return Err(require_epoch_source(None)
                 .map_err(|e| e.to_string())
@@ -268,7 +260,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             .elapsed()
             .as_millis() as u64;
         let path = self.path(&own);
-        match crate::caller::place(
+        match crate::caller::place_with_material(
             self.engine.as_ref(),
             &self.store,
             &path,
@@ -277,6 +269,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             lease.lease_end_unix,
             lease.tenant,
             now_ms,
+            secrets,
         )
         .await
         {

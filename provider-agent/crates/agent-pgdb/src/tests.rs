@@ -21,6 +21,11 @@ struct FakeEngine {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
+    async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok((user == "postgres").then_some(999))
+    }
+
     async fn remove_keeping_volumes(
         &self,
         _container_id: &str,
@@ -210,9 +215,16 @@ async fn provision_attaches_the_granted_network_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw-secret-value", &good_placement())
-        .await
-        .unwrap();
+    let inst = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     assert_eq!(
@@ -236,9 +248,16 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw-secret-value", &good_placement())
-        .await
-        .unwrap();
+    let inst = create_database(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     let dir = created[0].secrets_dir.clone().unwrap();
@@ -262,9 +281,11 @@ async fn a_host_without_the_policy_or_the_quota_creates_nothing() {
         };
         let st = store("refused");
         let s = spec();
-        assert!(create_database(&engine, &st, &s, "pw", &good_placement())
-            .await
-            .is_err());
+        assert!(
+            create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
+                .await
+                .is_err()
+        );
         assert!(engine.calls.lock().unwrap().is_empty());
         assert!(engine.volume_sizes.lock().unwrap().is_empty());
         assert!(!st.dir_for(&s.workload_id.to_string()).exists());
@@ -277,7 +298,15 @@ async fn a_tag_image_never_reaches_the_engine() {
     let mut s = spec();
     s.image = "postgres:16".into();
     assert!(matches!(
-        provision(&engine, &store("tag"), &s, "pw", &good_placement()).await,
+        provision_with_material(
+            &engine,
+            &store("tag"),
+            &s,
+            "pw",
+            &good_placement(),
+            &tenant_files()
+        )
+        .await,
         Err(PgError::Refused(_))
     ));
     assert!(engine.calls.lock().unwrap().is_empty());
@@ -303,7 +332,7 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw", &good_placement())
+    let inst = create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
         .await
         .unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
@@ -448,11 +477,16 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(
-            create_database(&engine, &s, &spec, "pw-123-abc", &good_placement())
-                .await
-                .is_err()
-        );
+        assert!(create_database(
+            &engine,
+            &s,
+            &spec,
+            "pw-123-abc",
+            &good_placement(),
+            &tenant_files()
+        )
+        .await
+        .is_err());
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"
@@ -897,9 +931,10 @@ mod backup_job_tests {
 
 #[cfg(test)]
 mod caller_tests {
+    use super::place;
     use super::*;
     use crate::caller::{
-        database_key, gate, place, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
+        database_key, gate, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
         EpochReader, GatePass,
     };
     use agent_api::proto::DatabaseBlock;
@@ -2176,4 +2211,101 @@ mod caller_tests {
         // A tenant's workload id must be a plain UUID, so it can never equal a database key.
         assert!(uuid::Uuid::parse_str(&key).is_err());
     }
+}
+
+/// The placement tests place a database with the tenant's three files, as a sealed spec does.
+#[allow(clippy::too_many_arguments)]
+async fn place(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &crate::caller::DatabasePath<'_>,
+    block: Option<&agent_api::proto::DatabaseBlock>,
+    lease_id: &str,
+    lease_end: i64,
+    tenant: TenantAccount,
+    now_ms: u64,
+) -> Result<Option<(PgInstance, agent_core::epoch_fence::EpochFence<String>)>, PgError> {
+    crate::caller::place_with_material(
+        engine,
+        store,
+        path,
+        block,
+        lease_id,
+        lease_end,
+        tenant,
+        now_ms,
+        &tenant_files(),
+    )
+    .await
+}
+
+/// The tenant's three files, as the sealed spec carries them.
+fn tenant_files() -> Vec<SecretFile> {
+    [
+        (crate::SERVER_CERT_NAME, b"CERT".to_vec()),
+        (crate::SERVER_KEY_NAME, b"KEY-BYTES".to_vec()),
+        (crate::SCRAM_VERIFIER_NAME, b"SCRAM$verifier".to_vec()),
+    ]
+    .into_iter()
+    .map(|(name, value)| SecretFile {
+        name: name.to_string(),
+        value,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn the_tenant_files_reach_the_mount_and_the_server_key_is_0400_owned_by_the_image_user() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let engine = FakeEngine::default();
+    let st = store("material");
+    let s = spec();
+    provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
+    let dir = st.dir_for(&database_secret_key(s.workload_id));
+    assert_eq!(
+        std::fs::read(dir.join(crate::SERVER_CERT_NAME)).unwrap(),
+        b"CERT"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(crate::SCRAM_VERIFIER_NAME)).unwrap(),
+        b"SCRAM$verifier"
+    );
+    let key = std::fs::metadata(dir.join(crate::SERVER_KEY_NAME)).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o400);
+    // The fake engine reports the postgres user as 999 (see `image_user_uid` above).
+    assert_eq!(key.uid(), 999);
+}
+
+#[tokio::test]
+async fn a_database_without_its_three_files_or_with_another_name_is_not_created() {
+    let engine = FakeEngine::default();
+    let mut missing = tenant_files();
+    missing.pop();
+    let st = store("missing");
+    let s = spec();
+    assert!(
+        provision_with_material(&engine, &st, &s, "pw", &good_placement(), &missing)
+            .await
+            .is_err()
+    );
+    let mut extra = tenant_files();
+    extra.push(SecretFile {
+        name: "anything.txt".to_string(),
+        value: b"x".to_vec(),
+    });
+    assert!(
+        provision_with_material(&engine, &st, &s, "pw", &good_placement(), &extra)
+            .await
+            .is_err()
+    );
+    assert!(engine.created.lock().unwrap().is_empty());
 }
