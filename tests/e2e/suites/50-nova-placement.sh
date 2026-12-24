@@ -101,7 +101,7 @@ log "fixtures ready: user=$user_id project=$project_id"
 # else is scheduled onto the always-on Compose provider-agent by other
 # suites/tests in the same session.
 deploy_agent_dir="$(mktemp -d)"
-deploy_provider_id="$(start_provider_agent "$deploy_agent_dir" 50099)" \
+deploy_provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$deploy_agent_dir" 50099)" \
   || fail "deploy agent failed to join/start"
 log "disposable provider $deploy_provider_id joined and heartbeating"
 
