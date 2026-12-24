@@ -70,6 +70,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
+/// The Control Plane takes "not found" for a workload that is stopped, so only a
+/// record that does not exist is answered that way.
+fn record_read_error(error: LocalStateError) -> Status {
+    match error {
+        LocalStateError::WorkloadNotFound(_) => Status::not_found("workload not found"),
+        error => Status::internal(error.to_string()),
+    }
+}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
@@ -1248,13 +1257,10 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         self.local_state
             .give_up_workload(&workload_id)
             .map_err(|error| Status::internal(error.to_string()))?;
-        let before = match self.local_state.workload(&workload_id) {
-            Ok(record) => record,
-            Err(LocalStateError::WorkloadNotFound(_)) => {
-                return Err(Status::not_found("workload not found"));
-            }
-            Err(error) => return Err(Status::internal(error.to_string())),
-        };
+        let before = self
+            .local_state
+            .workload(&workload_id)
+            .map_err(record_read_error)?;
         info!("gRPC: StopKeepingData received for workload {workload_id}");
         let refused = |error: String| {
             Ok(Response::new(StopKeepingDataResponse {
@@ -1879,6 +1885,14 @@ mod tests {
 
         assert_eq!(status.code(), tonic::Code::NotFound);
         assert!(status.message().contains("missing-workload"));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_not_an_unknown_workload() {
+        let unknown = record_read_error(LocalStateError::WorkloadNotFound("w1".to_string()));
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        let unreadable = record_read_error(LocalStateError::LockPoisoned);
+        assert_eq!(unreadable.code(), tonic::Code::Internal);
     }
 
     #[test]

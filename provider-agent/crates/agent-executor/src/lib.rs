@@ -3763,13 +3763,15 @@ impl DockerExecutor {
     async fn stop_keeping_volumes_locked(&self, workload_id: &str) -> Result<bool> {
         let mut record = self.state.workload(workload_id)?;
         let ran = record.phase.consumes_capacity();
-        // Over already, or a stop is under way. The container of a lost one
-        // could not be read, so it may still run.
-        if (!ran && record.phase != WorkloadPhase::Lost) || record.phase == WorkloadPhase::Stopping
-        {
+        // Over already, or a stop is under way. A lost or failed one is asked
+        // about: its container may still run, when it could not be read or when
+        // stopping it after a failed start failed too.
+        if record.phase.is_over() || record.phase == WorkloadPhase::Stopping {
             return Ok(false);
         }
-        if agent_core::local_state::is_database_record_id(workload_id) {
+        if record.phase != WorkloadPhase::Failed
+            && agent_core::local_state::is_database_record_id(workload_id)
+        {
             // Its volume outlives the stop (ADR-075 Amendment 1). The retention
             // counts from the lease's end, not from now.
             let now = SystemTime::now()
@@ -3794,7 +3796,9 @@ impl DockerExecutor {
         self.erase_secrets(workload_id);
         record.phase = WorkloadPhase::Failed;
         self.save_workload(&record)?;
-        info!(%workload_id, "stopped a workload for good; its data is kept");
+        if ran {
+            info!(%workload_id, "stopped a workload for good; its data is kept");
+        }
         Ok(ran)
     }
 
@@ -7668,28 +7672,34 @@ mod tests {
         assert_eq!(engine.started.lock().expect("started").len(), 1);
     }
 
-    /// Docker did not answer for it, which does not mean that it stopped.
+    /// Docker did not answer for it, or its stop after a failed start failed:
+    /// neither means that it stopped.
     #[tokio::test]
-    async fn a_lost_workload_that_runs_is_stopped_and_keeps_its_volumes() {
-        let directory = tempfile::tempdir().expect("directory");
-        let engine = Arc::new(FakeEngine::default());
-        let executor = executor(engine.clone(), directory.path(), 1);
-        let request = new_request();
-        let id = executor.deploy(request.clone()).await.expect("deploy");
-        let mut record = executor
-            .state
-            .workload(&request.workload_id)
-            .expect("record");
-        record.phase = WorkloadPhase::Lost;
-        executor.state.store_workload(&record).expect("lost");
+    async fn a_lost_or_failed_workload_that_runs_is_stopped_and_keeps_its_volumes() {
+        for phase in [WorkloadPhase::Lost, WorkloadPhase::Failed] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let request = new_request();
+            let id = executor.deploy(request.clone()).await.expect("deploy");
+            let mut record = executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            record.phase = phase;
+            executor.state.store_workload(&record).expect("record");
 
-        executor
-            .stop_keeping_volumes(&request.workload_id)
-            .await
-            .expect("stop");
+            executor
+                .stop_keeping_volumes(&request.workload_id)
+                .await
+                .expect("stop");
 
-        assert!(!engine.inspect(&id).await.expect("kept").running);
-        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+            assert!(
+                !engine.inspect(&id).await.expect("kept").running,
+                "{phase:?}"
+            );
+            assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+        }
     }
 
     /// A verified tenant's workload that ran, went down and was marked Failed.

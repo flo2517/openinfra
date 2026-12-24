@@ -571,8 +571,7 @@ impl VmExecutor {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
         let ran = record.phase.consumes_capacity();
-        if (!ran && record.phase != WorkloadPhase::Lost) || record.phase == WorkloadPhase::Stopping
-        {
+        if record.phase.is_over() || record.phase == WorkloadPhase::Stopping {
             return Ok(false);
         }
         if let Some(handle) = record.vm_handle.as_deref() {
@@ -583,7 +582,9 @@ impl VmExecutor {
         }
         record.phase = WorkloadPhase::Failed;
         self.state.store_workload(&record)?;
-        info!(%workload_id, "stopped a VM for good; its disk is kept");
+        if ran {
+            info!(%workload_id, "stopped a VM for good; its disk is kept");
+        }
         Ok(ran)
     }
 
@@ -1387,28 +1388,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_vm_that_runs_is_stopped_and_keeps_its_disk() {
-        let directory = tempfile::tempdir().expect("dir");
-        let cache = directory.path().join("cache");
-        let (bytes, digest) = image_fixture();
-        let engine = Arc::new(FakeVmEngine::default());
-        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
-        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
-        let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
-        let mut record = vm_executor
-            .state
-            .workload(&request.workload_id)
-            .expect("record");
-        record.phase = WorkloadPhase::Lost;
-        vm_executor.state.store_workload(&record).expect("lost");
+    async fn a_lost_or_failed_vm_that_runs_is_stopped_and_keeps_its_disk() {
+        for phase in [WorkloadPhase::Lost, WorkloadPhase::Failed] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let mut record = vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            record.phase = phase;
+            vm_executor.state.store_workload(&record).expect("record");
 
-        vm_executor
-            .stop_keeping_volumes(&request.workload_id)
-            .await
-            .expect("stop");
+            vm_executor
+                .stop_keeping_volumes(&request.workload_id)
+                .await
+                .expect("stop");
 
-        assert!(!engine.inspect(&handle).await.expect("kept").running);
-        assert!(engine.removed.lock().expect("removed lock").is_empty());
+            assert!(
+                !engine.inspect(&handle).await.expect("kept").running,
+                "{phase:?}"
+            );
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
     }
 
     #[tokio::test]

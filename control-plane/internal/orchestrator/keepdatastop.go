@@ -16,7 +16,8 @@ const (
 	// keepDataStopInterval is the Agents' heartbeat cadence: a provider that is
 	// back gets its stops with its next heartbeat.
 	keepDataStopInterval = 15 * time.Second
-	keepDataStopTimeout  = 45 * time.Second
+	// keepDataStopTimeout is one provider's whole turn in a sweep.
+	keepDataStopTimeout = 45 * time.Second
 	// A provider with many stops, or one that does not answer, takes only its
 	// own share of a sweep.
 	keepDataStopsPerProvider = 10
@@ -41,10 +42,11 @@ type KeepDataStopper struct {
 	store     KeepDataStopStore
 	directory ProviderDirectory
 	client    KeepDataStopClient
+	turn      time.Duration
 }
 
 func NewKeepDataStopper(store KeepDataStopStore, directory ProviderDirectory, client KeepDataStopClient) *KeepDataStopper {
-	return &KeepDataStopper{store: store, directory: directory, client: client}
+	return &KeepDataStopper{store: store, directory: directory, client: client, turn: keepDataStopTimeout}
 }
 
 // Run sweeps until ctx is done.
@@ -95,13 +97,15 @@ func (s *KeepDataStopper) Sweep(ctx context.Context) error {
 }
 
 // sendAll sends one provider's stops, and leaves the rest for the next sweep
-// when one gets no answer: a dead provider costs one timeout a sweep.
+// when one gets no answer or the provider's turn is over.
 func (s *KeepDataStopper) sendAll(ctx context.Context, provider agentmanager.RegisteredProvider, stops []workloadapi.KeepDataStop) {
+	turn, cancel := context.WithTimeout(ctx, s.turn)
+	defer cancel()
 	for _, stop := range stops {
-		if ctx.Err() != nil {
+		if turn.Err() != nil {
 			return
 		}
-		finished := s.send(ctx, provider, stop.WorkloadID)
+		finished := s.send(turn, provider, stop.WorkloadID)
 		if err := s.store.MarkKeepDataStop(ctx, stop.WorkloadID, finished); err != nil {
 			slog.Error("could not record a stop that keeps the data; it will be sent again", "workload_id", stop.WorkloadID, "error", err)
 		}
@@ -113,9 +117,7 @@ func (s *KeepDataStopper) sendAll(ctx context.Context, provider agentmanager.Reg
 
 // send returns whether the Agent gave its last word.
 func (s *KeepDataStopper) send(ctx context.Context, provider agentmanager.RegisteredProvider, workloadID string) bool {
-	callCtx, cancel := context.WithTimeout(ctx, keepDataStopTimeout)
-	defer cancel()
-	err := s.client.StopKeepingData(callCtx, provider, workloadID)
+	err := s.client.StopKeepingData(ctx, provider, workloadID)
 	log := slog.With("workload_id", workloadID, "provider_id", provider.ProviderID)
 	switch {
 	case err == nil:
