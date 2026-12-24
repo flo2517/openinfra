@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bufio"
 	"compress/gzip"
 	"crypto/sha256"
@@ -111,10 +112,10 @@ func orderLayersByDiffIDs(layers []imagelayers.Layer, diffIDs []string) ([]image
 	return ordered, nil
 }
 
-// unpackedWarnBytes is the unpacked size of one image at which publish warns. An Agent accepts
-// 1 GiB of unpacked layers per image by default (layer_fetch DEFAULT_UNPACKED_CAP_BYTES), so an image
-// above it can be refused on the provider. A warning here reaches the customer at publish.
-const unpackedWarnBytes int64 = 1 << 30
+// unpackedWarnBytes is the unpacked size of one image at which publish warns: the Agent's default
+// unpacked cap per image (layer_fetch DEFAULT_UNPACKED_CAP_BYTES, 10 GiB). An image above it can be
+// refused on a provider that keeps the default. A warning here reaches the customer at publish.
+const unpackedWarnBytes int64 = 10 << 30
 
 // unpackedTotal is the bytes the layers unpack to, one count per position the config names, since
 // the Agent counts a repeated layer at each position.
@@ -135,7 +136,7 @@ func unpackedWarning(total int64) string {
 	if total <= unpackedWarnBytes {
 		return ""
 	}
-	return fmt.Sprintf("warning: the image unpacks to %d bytes (%.2f GiB). An Agent accepts 1 GiB of unpacked layers per image by default, so a provider may refuse this image. A provider can raise its limit.", total, float64(total)/float64(1<<30))
+	return fmt.Sprintf("warning: the image unpacks to %d bytes (%.2f GiB). An Agent accepts 10 GiB of unpacked layers per image by default, so a provider may refuse this image. A provider can raise its limit.", total, float64(total)/float64(1<<30))
 }
 
 // leftOutLayers names the layer files the config does not name: they are not pushed.
@@ -165,4 +166,57 @@ func uniqueLayers(layers []imagelayers.Layer) []imagelayers.Layer {
 		}
 	}
 	return out
+}
+
+// maxImageEntries is the most tar entries an image may hold, summed over its layers at each
+// position: the Agent refuses an image above it (layer_fetch MAX_TAR_ENTRIES, 100,000). A variable
+// so a test can lower it.
+var maxImageEntries int64 = 100000
+
+// tarEntries counts the entries of one gzip layer's tar archive.
+func tarEntries(path string) (int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	zr, err := gzip.NewReader(file)
+	if err != nil {
+		return 0, fmt.Errorf("not a gzip layer: %w", err)
+	}
+	reader := tar.NewReader(zr)
+	var count int64
+	for {
+		_, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return count, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("tar: %w", err)
+		}
+		count++
+	}
+}
+
+// entryCount is the tar entries of the image, one count per position the config names, since the
+// Agent counts a repeated layer at each position.
+func entryCount(ordered []imagelayers.Layer) (int64, error) {
+	var total int64
+	for _, layer := range ordered {
+		n, err := tarEntries(layer.Path)
+		if err != nil {
+			return 0, fmt.Errorf("layer %s: %w", layer.Digest, err)
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// entriesWarning is the line publish prints when the image holds more entries than the Agent accepts,
+// or "". Such an image is refused on the provider.
+func entriesWarning(entries int64) string {
+	if entries <= maxImageEntries {
+		return ""
+	}
+	return fmt.Sprintf("warning: the image holds %d tar entries. An Agent refuses an image above %d, so a provider will refuse this image: merge the small files into fewer layers.", entries, maxImageEntries)
 }

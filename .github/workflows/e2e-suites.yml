@@ -70,8 +70,12 @@ permissions:
   contents: read
 
 # One run at a time per branch; a queued run waits rather than sharing the stack.
+# GitHub keeps one running and one waiting run per group, and a new run replaces the
+# waiting one. The group therefore includes the requested suites: two runs on the same
+# ref with different suites run side by side, and only runs asking for the same suites
+# queue behind each other.
 concurrency:
-  group: e2e-suites-${{ github.ref }}
+  group: e2e-suites-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.suites }}-${{ inputs.groups }}
   cancel-in-progress: false
 
 jobs:
@@ -289,6 +293,20 @@ jobs:
           restore-keys: |
             buildx-node-v1-
 
+      - name: Say whether the node cache is there
+        # A miss means the node is built from scratch, which takes about an hour more.
+        # The run summary says so before the build starts, so nobody waits blindly.
+        env:
+          WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+        run: |
+          if [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+            echo "Node cache: found for this blockchain/ tree ($WANTED_NODE_KEY)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Node cache: no node cache for this content (key $WANTED_NODE_KEY), building it, about an hour more." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::no node cache for this content; building the node, about an hour more"
+          fi
+
       - name: Restore the other images' build cache
         id: restore-other
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -345,6 +363,8 @@ jobs:
           done
 
       - name: Bring up the dev stack
+        # A cold node build takes about 50 minutes; the cap only stops a real hang.
+        timeout-minutes: 90
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
@@ -657,12 +677,27 @@ jobs:
           echo "::warning::node-image-cache is still running after 5 minutes; falling back to the latest main cache, so the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
+        id: restore-node
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/buildx-node-cache
           key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
           restore-keys: |
             buildx-node-v1-
+
+      - name: Say whether the node cache is there
+        # A miss means the node is built from scratch, which takes about an hour more.
+        # The run summary says so before the build starts, so nobody waits blindly.
+        env:
+          WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+        run: |
+          if [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+            echo "Node cache: found for this blockchain/ tree ($WANTED_NODE_KEY)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Node cache: no node cache for this content (key $WANTED_NODE_KEY), building it, about an hour more." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::no node cache for this content; building the node, about an hour more"
+          fi
 
       - name: Restore the other images' build cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -691,6 +726,8 @@ jobs:
           done
 
       - name: Bring up the dev stack
+        # A cold node build takes about 50 minutes; the cap only stops a real hang.
+        timeout-minutes: 90
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache

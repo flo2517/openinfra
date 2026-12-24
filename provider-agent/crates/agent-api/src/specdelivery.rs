@@ -1078,7 +1078,18 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .workloads_for_lease(&lease_id.to_string())
             .map(|records| !records.is_empty())
             .unwrap_or(true);
-        if !held {
+        // IL13: a function lease has no workload record. Its stored function, or its function waiting
+        // for an image, holds the layers in the same way, so they are not given back.
+        let function_held = self
+            .local_state
+            .functions()
+            .map(|stored| stored.iter().any(|record| record.lease_id == lease_id))
+            .unwrap_or(true);
+        let waiting = self
+            .pending_ties
+            .as_ref()
+            .is_some_and(|ties| ties.holds(lease_id));
+        if !held && !function_held && !waiting {
             prepare.abandoned(lease_id).await;
         }
     }
@@ -2724,6 +2735,35 @@ mod tests {
         // Without the layers source there is nothing to give back.
         let (plain, _dir2) = self::handler(Arc::clone(&executor), 0);
         plain.on_abandoned(77).await;
+    }
+
+    #[tokio::test]
+    async fn il13_an_abandoned_function_lease_keeps_its_layers() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        handler
+            .local_state
+            .store_function(&agent_core::local_state::StoredFunction {
+                lease_id: 78,
+                image_digest: format!("sha256:{}", "a".repeat(64)),
+                memory_mb: 128,
+                max_duration_ms: 1000,
+                lease_end_unix: u64::MAX,
+            })
+            .unwrap();
+        handler.on_abandoned(78).await;
+        assert!(prepare.abandoned.lock().unwrap().is_empty());
+        handler.on_abandoned(79).await;
+        assert_eq!(*prepare.abandoned.lock().unwrap(), vec![79]);
     }
 
     #[tokio::test]

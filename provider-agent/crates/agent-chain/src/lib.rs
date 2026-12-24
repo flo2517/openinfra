@@ -46,6 +46,7 @@ pub mod delivery;
 pub mod eclipse;
 pub mod encryption;
 pub mod epoch_reader;
+pub mod finalized_cache;
 pub mod gateway_registry;
 pub mod granted_store;
 pub mod hybridkem;

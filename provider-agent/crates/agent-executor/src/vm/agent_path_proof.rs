@@ -859,6 +859,54 @@ async fn the_agent_process_serves_a_vm_over_grpc_through_kill_and_term() {
 
 /// Step 2 of the VM proof, (d): a VM whose lease ends is stopped by the Agent's own lease pass,
 /// and nothing is left behind. The Agent is a real process (as in the test above).
+/// VH37 (uid): a slot whose uid still runs a process this Agent does not know is not given out.
+/// The process stands in for a VM left on disk by an Agent with other settings.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn a_slot_whose_uid_runs_an_unknown_process_is_not_given_out() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
+    // The first slot of the range is the first uid of the range.
+    let range_start: u32 = required("OPENINFRA_AGENT_VM_ID_RANGE")
+        .split('-')
+        .next()
+        .expect("range start")
+        .parse()
+        .expect("range start is a number");
+    let mut stranger = std::process::Command::new("setpriv")
+        .args([
+            &format!("--reuid={range_start}"),
+            &format!("--regid={range_start}"),
+            "--clear-groups",
+            "sleep",
+            "120",
+        ])
+        .spawn()
+        .expect("a process of the slot's uid");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets))
+        .await
+        .expect("the VM backend starts");
+    executor.image_fetcher = Arc::new(LocalImage {
+        path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+        sha256,
+    });
+    let id = "5f0c2a10-0000-4000-8000-000000000011";
+    let refused = executor
+        .deploy(request(id, &required("OPENINFRA_VM_PROOF_IMAGE_SHA256")))
+        .await;
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    let message = match refused {
+        Err(error) => error.to_string(),
+        Ok(handle) => panic!("a slot with a running process of its uid was given out: {handle}"),
+    };
+    assert!(message.contains("still runs processes"), "{message}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
 async fn a_vm_is_stopped_when_its_lease_ends() {
