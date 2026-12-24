@@ -86,19 +86,27 @@ tenant_fund_output="$(SUBSTRATE_RPC_URL="$chain_rpc" \
   "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite101-tenant" 2>&1)" \
   || fail "fund-dev-providers.sh failed for the tenant: $tenant_fund_output"
 
-# --- three storage nodes (as suite 96), each a joined provider with its storage section ----
+# The read grant the Agent presents: a node serves a read only for a tenant that names this grant
+# key, and only with the chain on (as suite 95 does). Without it every read is refused at the TLS
+# handshake, which the Agent reports as "the node could not be reached".
+grant_key_id="$("$tenantctl" object grant-key --key "$work/storage.key" 2>/dev/null)"
+[[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"
+
+# --- three storage nodes (as suite 95 and 96), each a joined provider with its storage section ----
 nodes=()
 for i in 1 2 3; do
   cat >"$work/storage-$i.yaml" <<YAML
 storage:
   enabled: true
   listen_address: 127.0.0.1:$((50280 + i))
+  allow_private_address: true
   quota_bytes: 1000000000
   tenants:
     - public_key: "$tenant_key"
       quota_bytes: 500000000
+      grant_key_id: "$grant_key_id"
 YAML
-  provider_id="$(start_provider_agent "$work/node-$i" "$((50283 + i))" "$work/storage-$i.yaml")" \
+  provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work/node-$i" "$((50283 + i))" "$work/storage-$i.yaml")" \
     || fail "storage node $i did not join: $provider_id"
   account="$(cd "$work/node-$i" && "$E2E_BIN_DIR/agent-cli" account)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for storage node $i"
