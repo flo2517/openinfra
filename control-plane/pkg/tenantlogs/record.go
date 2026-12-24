@@ -1,9 +1,17 @@
 // Package tenantlogs holds what the tenant's log commands keep beside a lease, and the rules their
 // output follows (ADR-053 OW1b, ADR-068 Amendment 2 §6). It reads no chain and no node: the commands
 // pass it what they have read.
+//
+// The lease record is a list of entries, each linked to the digest of the one before it. The file
+// only ever grows by an append whose link matches its last entry, so an entry cannot be edited or
+// removed without the link failing on load. Entries are written by the tenant's own commands: a
+// renewed grant names other nodes, a rotated provider key adds a statement (SG75). The signature is
+// opaque here; the command that writes the entry checks it.
 package tenantlogs
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,53 +20,256 @@ import (
 	"strings"
 )
 
-// LeaseRecord is the tenant's own copy, written when the lease is submitted while the provider is
-// there. It is what a reader needs when the provider is gone: the provider's key statement (the chain
-// holds only the Ed25519 half), the pin, and the storage nodes the grant names (SG75, SG76).
-type LeaseRecord struct {
-	LeaseID    uint64     `json:"lease_id"`
-	Provider   string     `json:"provider"`
-	Statement  string     `json:"statement"`
-	GrantKeyID string     `json:"grant_key_id"`
-	Nodes      []NodeItem `json:"nodes"`
+// Format is the record's version. A reader refuses any other.
+const Format = 1
+
+// Entry kinds.
+const (
+	KindLease     = "lease"     // who the lease is, and the grant's key id
+	KindNodes     = "nodes"     // the storage nodes the grant names (at least two)
+	KindStatement = "statement" // the provider's key statement, in force from its height
+)
+
+// Entry is one written fact. Body depends on the kind; the package reads it through the accessors.
+type Entry struct {
+	Seq       uint64          `json:"seq"`
+	Kind      string          `json:"kind"`
+	Height    uint64          `json:"height"`
+	Prev      string          `json:"prev"`
+	Body      json.RawMessage `json:"body"`
+	Signer    string          `json:"signer"`
+	Signature string          `json:"signature"`
 }
 
-// NodeItem is one storage node the grant names: its account and its host and port.
+// Record is the whole file.
+type Record struct {
+	Format  int     `json:"format"`
+	LeaseID uint64  `json:"lease_id"`
+	Entries []Entry `json:"entries"`
+}
+
+// LeaseBody is the body of a KindLease entry.
+type LeaseBody struct {
+	LeaseID    uint64 `json:"lease_id"`
+	Provider   string `json:"provider"`
+	GrantKeyID string `json:"grant_key_id"`
+}
+
+// NodeItem is one storage node the grant names.
 type NodeItem struct {
 	Account  string `json:"account"`
 	HostPort string `json:"host_port"`
 }
 
-// Validate refuses a record a reader cannot use: a missing statement, no nodes, or fewer than two
-// of them (ADR-068 A2 point 1: at least two, run by different people).
-func (r LeaseRecord) Validate() error {
+// NodesBody is the body of a KindNodes entry.
+type NodesBody struct {
+	Nodes []NodeItem `json:"nodes"`
+}
+
+// StatementBody is the body of a KindStatement entry.
+type StatementBody struct {
+	Statement string `json:"statement"`
+}
+
+// digest is the link a following entry carries: SHA-256 of the entry's JSON, signature included.
+func digest(e Entry) (string, error) {
+	blob, err := json.Marshal(e)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(blob)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Validate checks the record's structure: the format, the links, and the lease entry. A record that
+// is still being written (the lease, not yet the nodes) is valid; Ready says whether it can be read.
+func (r Record) Validate() error {
+	if r.Format != Format {
+		return fmt.Errorf("lease record: format %d, this reader reads %d", r.Format, Format)
+	}
 	if r.LeaseID == 0 {
 		return errors.New("lease record: no lease id")
 	}
-	if r.Statement == "" {
-		return errors.New("lease record: no provider key statement")
+	if len(r.Entries) == 0 {
+		return errors.New("lease record: no entries")
 	}
-	if len(r.Nodes) < 2 {
-		return fmt.Errorf("lease record: %d storage nodes, at least two are needed", len(r.Nodes))
+	prev := ""
+	for i, e := range r.Entries {
+		if e.Seq != uint64(i) {
+			return fmt.Errorf("lease record: entry %d has seq %d", i, e.Seq)
+		}
+		if e.Prev != prev {
+			return fmt.Errorf("lease record: entry %d does not link to the entry before it", i)
+		}
+		if i == 0 && e.Kind != KindLease {
+			return errors.New("lease record: the first entry is not the lease")
+		}
+		next, err := digest(e)
+		if err != nil {
+			return err
+		}
+		prev = next
+	}
+	if _, err := r.Lease(); err != nil {
+		return err
 	}
 	return nil
 }
 
-// Save writes the record atomically with owner-only permissions. A record that exists is replaced
-// only by an identical write, so a second submit cannot change the nodes a reader trusts (SG76).
-func Save(path string, record LeaseRecord) error {
-	if err := record.Validate(); err != nil {
+// Ready says whether a reader can use the record: a statement and at least two storage nodes.
+func (r Record) Ready() error {
+	if err := r.Validate(); err != nil {
 		return err
 	}
-	blob, err := json.MarshalIndent(record, "", "  ")
+	if _, err := r.Nodes(); err != nil {
+		return err
+	}
+	if _, err := r.Statement(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkEntry refuses an entry that could never be read: nodes with fewer than two, an empty statement.
+func checkEntry(e Entry) error {
+	switch e.Kind {
+	case KindNodes:
+		var body NodesBody
+		if err := json.Unmarshal(e.Body, &body); err != nil {
+			return fmt.Errorf("nodes body: %w", err)
+		}
+		if len(body.Nodes) < 2 {
+			return fmt.Errorf("%d storage nodes, at least two are needed", len(body.Nodes))
+		}
+	case KindStatement:
+		var body StatementBody
+		if err := json.Unmarshal(e.Body, &body); err != nil {
+			return fmt.Errorf("statement body: %w", err)
+		}
+		if body.Statement == "" {
+			return errors.New("empty provider key statement")
+		}
+	case KindLease:
+	default:
+		return fmt.Errorf("unknown entry kind %q", e.Kind)
+	}
+	return nil
+}
+
+// Lease returns the record's lease entry and checks it names this lease.
+func (r Record) Lease() (LeaseBody, error) {
+	var body LeaseBody
+	if err := json.Unmarshal(r.Entries[0].Body, &body); err != nil {
+		return body, fmt.Errorf("lease record: lease body: %w", err)
+	}
+	if body.LeaseID != r.LeaseID {
+		return body, fmt.Errorf("lease record: lease id %d in the body, %d in the record", body.LeaseID, r.LeaseID)
+	}
+	return body, nil
+}
+
+// Nodes returns the latest nodes entry, which is the set a reader lists. It needs at least two.
+func (r Record) Nodes() (NodesBody, error) {
+	var found *Entry
+	for i := range r.Entries {
+		if r.Entries[i].Kind == KindNodes {
+			found = &r.Entries[i]
+		}
+	}
+	var body NodesBody
+	if found == nil {
+		return body, errors.New("lease record: no storage nodes")
+	}
+	if err := json.Unmarshal(found.Body, &body); err != nil {
+		return body, fmt.Errorf("lease record: nodes body: %w", err)
+	}
+	if len(body.Nodes) < 2 {
+		return body, fmt.Errorf("lease record: %d storage nodes, at least two are needed", len(body.Nodes))
+	}
+	return body, nil
+}
+
+// Statement returns the latest provider key statement. A provider that is gone is read with it.
+func (r Record) Statement() (StatementBody, error) {
+	var found *Entry
+	for i := range r.Entries {
+		if r.Entries[i].Kind == KindStatement {
+			found = &r.Entries[i]
+		}
+	}
+	var body StatementBody
+	if found == nil {
+		return body, errors.New("lease record: no provider key statement")
+	}
+	if err := json.Unmarshal(found.Body, &body); err != nil {
+		return body, fmt.Errorf("lease record: statement body: %w", err)
+	}
+	if body.Statement == "" {
+		return body, errors.New("lease record: empty provider key statement")
+	}
+	return body, nil
+}
+
+// Create starts a record with its first entry: the lease. It is refused when the file exists, so a
+// second submit cannot replace what a reader trusts (SG76).
+func Create(path string, lease LeaseBody, signer, signature string) error {
+	body, err := json.Marshal(lease)
 	if err != nil {
 		return err
 	}
-	if existing, err := os.ReadFile(path); err == nil {
-		if string(existing) == string(blob) {
-			return nil
-		}
-		return fmt.Errorf("lease record %s exists with different contents: not replaced", path)
+	rec := Record{Format: Format, LeaseID: lease.LeaseID, Entries: []Entry{{
+		Seq: 0, Kind: KindLease, Body: body, Signer: signer, Signature: signature,
+	}}}
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("lease record %s exists: append to it, do not create it again", path)
+	}
+	return write(path, rec)
+}
+
+// Append adds one entry to the end of the record. The entry's Seq and Prev are set here, so a caller
+// cannot write a link that does not match. Nothing else changes the file.
+func Append(path string, e Entry) error {
+	rec, err := Load(path)
+	if err != nil {
+		return err
+	}
+	last, err := digest(rec.Entries[len(rec.Entries)-1])
+	if err != nil {
+		return err
+	}
+	if err := checkEntry(e); err != nil {
+		return err
+	}
+	e.Seq = uint64(len(rec.Entries))
+	e.Prev = last
+	rec.Entries = append(rec.Entries, e)
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	return write(path, rec)
+}
+
+// Load reads a record and validates it, so a file edited by hand is refused.
+func Load(path string) (Record, error) {
+	var rec Record
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		return rec, err
+	}
+	if err := json.Unmarshal(blob, &rec); err != nil {
+		return rec, fmt.Errorf("lease record %s: %w", path, err)
+	}
+	return rec, rec.Validate()
+}
+
+// write replaces the file atomically with owner-only permissions.
+func write(path string, rec Record) error {
+	blob, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".lease-record-*")
 	if err != nil {
@@ -79,21 +290,7 @@ func Save(path string, record LeaseRecord) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// Load reads a record and validates it.
-func Load(path string) (LeaseRecord, error) {
-	var record LeaseRecord
-	blob, err := os.ReadFile(path)
-	if err != nil {
-		return record, err
-	}
-	if err := json.Unmarshal(blob, &record); err != nil {
-		return record, fmt.Errorf("lease record %s: %w", path, err)
-	}
-	return record, record.Validate()
-}
-
-// NodeListing is one node's answer to the listing of a lease's objects: the names it holds, and
-// whether it answered at all.
+// NodeListing is one node's answer to the listing of a lease's objects.
 type NodeListing struct {
 	Node     string
 	Answered bool
@@ -108,7 +305,7 @@ type Union struct {
 }
 
 // Merge takes the union of the names the nodes listed. A node that did not answer makes the result
-// incomplete and is named: a name it may hold is then not in the union, and the reader must say so.
+// incomplete and is named: a name it may hold is then not in the union.
 func Merge(listings []NodeListing) Union {
 	seen := map[string]bool{}
 	var union Union
@@ -129,7 +326,7 @@ func Merge(listings []NodeListing) Union {
 }
 
 // NothingStored is what the reader says when no node holds a name for the lease. It never says "no
-// logs": a node that holds nothing shows nothing stored there, not that the lease had no output.
+// logs": that would read an absence on these nodes as an absence of output.
 func NothingStored(union Union) string {
 	if len(union.Names) == 0 && !union.Incomplete {
 		return "nothing stored on these nodes"

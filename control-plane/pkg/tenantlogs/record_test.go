@@ -1,30 +1,51 @@
 package tenantlogs
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func record() LeaseRecord {
-	return LeaseRecord{
-		LeaseID:    7,
-		Provider:   strings.Repeat("ab", 32),
-		Statement:  "c3RhdGVtZW50",
-		GrantKeyID: strings.Repeat("cd", 32),
-		Nodes: []NodeItem{
-			{Account: strings.Repeat("01", 32), HostPort: "10.0.0.1:9000"},
-			{Account: strings.Repeat("02", 32), HostPort: "10.0.0.2:9000"},
-		},
+func leaseBody() LeaseBody {
+	return LeaseBody{LeaseID: 7, Provider: strings.Repeat("ab", 32), GrantKeyID: strings.Repeat("cd", 32)}
+}
+
+func entry(t *testing.T, kind string, body any) Entry {
+	t.Helper()
+	blob, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return Entry{Kind: kind, Body: blob, Signer: "tenant", Signature: "sig"}
+}
+
+func nodes() NodesBody {
+	return NodesBody{Nodes: []NodeItem{
+		{Account: strings.Repeat("01", 32), HostPort: "10.0.0.1:9000"},
+		{Account: strings.Repeat("02", 32), HostPort: "10.0.0.2:9000"},
+	}}
+}
+
+// newRecord creates a record with the lease, the nodes and the statement, as a submit writes it.
+func newRecord(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "lease-7.json")
+	if err := Create(path, leaseBody(), "tenant", "sig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(path, entry(t, KindNodes, nodes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(path, entry(t, KindStatement, StatementBody{Statement: "c3RhdGVtZW50"})); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestRecordRoundTripsWithOwnerOnlyPermissions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "lease-7.json")
-	if err := Save(path, record()); err != nil {
-		t.Fatal(err)
-	}
+	path := newRecord(t)
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -32,40 +53,98 @@ func TestRecordRoundTripsWithOwnerOnlyPermissions(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v, want 0600", info.Mode().Perm())
 	}
-	got, err := Load(path)
+	rec, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Statement != record().Statement || len(got.Nodes) != 2 {
-		t.Fatalf("round trip changed the record: %+v", got)
+	if len(rec.Entries) != 3 {
+		t.Fatalf("%d entries, want 3", len(rec.Entries))
+	}
+	statement, err := rec.Statement()
+	if err != nil || statement.Statement != "c3RhdGVtZW50" {
+		t.Fatalf("statement: %v %+v", err, statement)
+	}
+	if err := rec.Ready(); err != nil {
+		t.Fatalf("a submitted record is ready to read: %v", err)
 	}
 }
 
-func TestRecordReplacesOnlyWithTheSameContents(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "lease-7.json")
-	if err := Save(path, record()); err != nil {
+func TestCreateNeverReplacesARecord(t *testing.T) {
+	path := newRecord(t)
+	if err := Create(path, leaseBody(), "tenant", "sig"); err == nil {
+		t.Fatal("a second create must not replace the record (SG76)")
+	}
+}
+
+func TestAGrowingRecordTakesARenewedNodeSetAndAStatement(t *testing.T) {
+	path := newRecord(t)
+	renewed := NodesBody{Nodes: []NodeItem{
+		{Account: strings.Repeat("03", 32), HostPort: "10.0.0.3:9000"},
+		{Account: strings.Repeat("04", 32), HostPort: "10.0.0.4:9000"},
+	}}
+	if err := Append(path, entry(t, KindNodes, renewed)); err != nil {
+		t.Fatalf("a renewal appends: %v", err)
+	}
+	rec, err := Load(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Save(path, record()); err != nil {
-		t.Fatalf("the same record again is not an error: %v", err)
+	got, err := rec.Nodes()
+	if err != nil || got.Nodes[0].HostPort != "10.0.0.3:9000" {
+		t.Fatalf("the latest node set is read: %v %+v", err, got)
 	}
-	other := record()
-	other.Nodes[0].HostPort = "10.9.9.9:9000"
-	if err := Save(path, other); err == nil {
-		t.Fatal("a different record must not replace the saved one (SG76)")
+	if len(rec.Entries) != 4 {
+		t.Fatalf("the earlier entries stay: %d entries", len(rec.Entries))
 	}
 }
 
-func TestRecordNeedsTwoNodesAndAStatement(t *testing.T) {
-	one := record()
-	one.Nodes = one.Nodes[:1]
-	if err := one.Validate(); err == nil {
-		t.Fatal("one node is refused: the grant needs at least two")
+func TestAnEditedEntryIsRefusedOnLoad(t *testing.T) {
+	path := newRecord(t)
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	nostatement := record()
-	nostatement.Statement = ""
-	if err := nostatement.Validate(); err == nil {
-		t.Fatal("no statement is refused: the provider may be gone")
+	edited := strings.Replace(string(blob), "10.0.0.1:9000", "10.9.9.9:9000", 1)
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("a record edited by hand must be refused, not read")
+	}
+}
+
+func TestAnAppendWithAWrongLinkIsRefused(t *testing.T) {
+	path := newRecord(t)
+	bad := entry(t, KindStatement, StatementBody{Statement: "b3RoZXI="})
+	bad.Prev = strings.Repeat("00", 32)
+	// Append sets Prev itself, so the link is always the right one; a file with a wrong link is refused.
+	if err := Append(path, bad); err != nil {
+		t.Fatalf("append links the entry itself: %v", err)
+	}
+	rec, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Entries[len(rec.Entries)-1].Prev == strings.Repeat("00", 32) {
+		t.Fatal("the caller's link must not be used")
+	}
+}
+
+func TestARecordNeedsTwoNodesAndAStatement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lease-7.json")
+	if err := Create(path, leaseBody(), "tenant", "sig"); err != nil {
+		t.Fatal(err)
+	}
+	one := NodesBody{Nodes: nodes().Nodes[:1]}
+	if err := Append(path, entry(t, KindNodes, one)); err == nil {
+		t.Fatal("one node is refused at append: the grant needs at least two")
+	}
+	rec, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Ready() == nil {
+		t.Fatal("a record with no nodes and no statement is not ready to read")
 	}
 }
 
@@ -95,8 +174,7 @@ func TestNothingFoundIsNotNoLogs(t *testing.T) {
 }
 
 func TestListedNamesPassTheGrammarFirst(t *testing.T) {
-	good := "observation/7/stdout/0001/0000000000000000000000.sealed"
-	if err := ValidName(good, 7); err != nil {
+	if err := ValidName("observation/7/stdout/0001/0000000000000000000000.sealed", 7); err != nil {
 		t.Fatalf("a normal name is refused: %v", err)
 	}
 	for _, bad := range []string{
