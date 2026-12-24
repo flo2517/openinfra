@@ -192,9 +192,9 @@ func (l *link) read() {
 				return
 			}
 		case "remove":
-			// LH25: a remove names the gateway whose line ends; without one, every line of the lease.
+			// LH25 and RW2: a remove names the gateway whose line ends. One that names none is
+			// ignored: it must not drop the lease's other gateways' lines.
 			if m.Gateway == "" {
-				l.relay.RemoveLine(m.Lease)
 				break
 			}
 			gw, err := decodeHex32(m.Gateway)

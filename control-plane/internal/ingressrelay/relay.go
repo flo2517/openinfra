@@ -120,8 +120,8 @@ func (r *Relay) SetLine(l Line) error {
 	if len(l.HostPort) == 0 || len(l.HostPort) > MaxHostPort || l.ContainerPort == 0 || len(l.GatewayKey) != ed25519.PublicKeySize {
 		return ErrMalformed
 	}
-	if l.Expires == 0 {
-		return ErrMalformed // LH25: a line without an end is not taken (0 would mean no end)
+	if l.Expires <= 0 {
+		return ErrMalformed // LH25, RW3: a line without an end, or an end at or below zero, is not taken
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
