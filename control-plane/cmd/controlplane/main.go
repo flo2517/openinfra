@@ -374,6 +374,9 @@ func run() error {
 	// into any container on any real deploy (see Worker.SetVolumeAttachments'
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
+	if err := refuseWireGuardInterface(os.Getenv("WIREGUARD_INTERFACE")); err != nil {
+		return err
+	}
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
 		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", wireguard.DefaultFirstPort)
 		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", wireguard.DefaultLastPort)
@@ -867,4 +870,15 @@ func parseEventLogEnabled(raw string) (bool, error) {
 		return true, err
 	}
 	return parsed, nil
+}
+
+// refuseWireGuardInterface refuses WIREGUARD_INTERFACE at startup. The overlay cannot add a peer
+// today (the peer key is not in the form wg accepts), and it puts one interface key on the Control
+// Plane's host. The P2P mesh (ADR-065) replaces it. Nothing that works today is lost, since no peer
+// can be added.
+func refuseWireGuardInterface(value string) error {
+	if value == "" {
+		return nil
+	}
+	return errors.New("WIREGUARD_INTERFACE is refused: the WireGuard overlay cannot add a peer today; the P2P mesh (ADR-065) replaces it. Unset WIREGUARD_INTERFACE")
 }
