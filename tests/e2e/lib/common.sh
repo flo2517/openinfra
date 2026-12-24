@@ -105,7 +105,7 @@ save_failure_diagnostics() {
     [[ -n "$f" && -f "$f" ]] && cp "$f" "$dir/process-$(basename "$(dirname "$f")")-$(basename "$f")" 2>/dev/null || true
   done <"$_diag_work_logs"
   psql_exec "SELECT workload_id, state, provider_id, lease_id, attempt_count, error_code, last_error, next_attempt_at, updated_at FROM workloads ORDER BY updated_at DESC LIMIT 20" \
-    >"$dir/workloads.txt" 2>&1 || true
+    >"$dir/workloads.log" 2>&1 || true
 }
 
 run_cleanups() {
