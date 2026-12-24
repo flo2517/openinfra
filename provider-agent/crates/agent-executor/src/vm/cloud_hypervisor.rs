@@ -559,7 +559,12 @@ impl CloudHypervisorEngine {
             ExecutorError::Engine(format!("checking free disk for VM {}: {error}", spec.name))
         })?;
         super::image::check_space(&spec.name, free, needed)?;
-        // VH6: the copy is new; a leftover or a planted link is refused.
+        // VH6: no handle was recorded for this VM, so no VMM owns a copy or a socket
+        // left at its paths. A leftover from an Agent that stopped between the copy
+        // and the record would block this VM for good, so it is removed first.
+        remove_disk_copy(socket_path);
+        let _ = std::fs::remove_file(socket_path);
+        // The copy is new; a planted link is never followed (remove_file took it out).
         let copy_source = spec.image_path.clone();
         let copy_target = disk_path.clone();
         tokio::task::spawn_blocking(move || super::disk::copy_new(&copy_source, &copy_target))
@@ -1263,6 +1268,32 @@ mod tests {
 
         engine.remove(&handle).await.expect("remove");
         assert!(!copy.exists(), "remove deletes the VM's copy");
+    }
+
+    /// VH6: a copy left by an earlier Agent that stopped before recording the VM does
+    /// not block a new create for the same name.
+    #[tokio::test]
+    async fn a_leftover_copy_from_an_earlier_attempt_does_not_block_the_create() {
+        let (engine, _transport) = engine_with_fake_transport();
+        let spec = VmSpec {
+            name: "wl-leftover-1".to_string(),
+            ..spec()
+        };
+        let leftover = engine.socket_path(&spec.name).with_extension("disk.qcow2");
+        std::fs::create_dir_all(leftover.parent().expect("parent")).expect("dir");
+        std::fs::write(&leftover, b"left behind by a crash").expect("leftover");
+
+        let handle = engine
+            .create(&spec)
+            .await
+            .expect("create past the leftover");
+        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
+        assert_eq!(
+            std::fs::read(&copy).expect("the new copy exists"),
+            std::fs::read(&spec.image_path).expect("the image"),
+            "the new copy is the image, not the leftover"
+        );
+        engine.remove(&handle).await.expect("remove");
     }
 
     /// A missing image fails the create before any VM process is started.
