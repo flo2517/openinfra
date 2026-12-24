@@ -276,6 +276,9 @@ impl LeaseEntry {
 #[derive(Debug, Default)]
 pub struct LeaseLayers {
     by_key: BTreeMap<LeaseKey, LeaseEntry>,
+    /// IL21: the blobs a try of a lease brought and verified, kept for its next try. In use until
+    /// the lease ends or is refused, or is accepted.
+    kept: BTreeMap<LeaseKey, BTreeSet<Digest>>,
     /// IL14: the chain and the commitment each lease's layers were stored for. A lease number is
     /// unique on one chain only: after a chain reset the same number is another lease.
     bindings: BTreeMap<LeaseKey, ([u8; 32], [u8; 32])>,
@@ -805,6 +808,18 @@ impl LeaseLayers {
         for key in keys {
             blobs.extend(self.end_lease(key, mirror).blobs);
         }
+        // IL21: the blobs kept for the lease's next try are given back with it.
+        let kept: Vec<LeaseKey> = self
+            .kept
+            .keys()
+            .filter(|key| key.lease == lease)
+            .copied()
+            .collect();
+        for key in kept {
+            if let Some(digests) = self.kept.remove(&key) {
+                blobs.extend(digests);
+            }
+        }
         EndedLease { blobs }
     }
 
@@ -907,7 +922,98 @@ impl LeaseLayers {
             .values()
             .flat_map(|entry| entry.covered.iter().cloned())
             .chain(self.fetching.keys().cloned())
+            .chain(self.kept.values().flat_map(|set| set.iter().cloned()))
             .collect()
+    }
+
+    /// IL21: keeps the blobs a try of `key` brought, for its next try. A lease that already ended
+    /// keeps none.
+    /// IL25: one kept set per tenant. A later try of another lease of the same tenant replaces the
+    /// earlier set, and the blobs of the replaced set are returned for the caller to remove when
+    /// no lease needs them.
+    pub fn keep_verified(&mut self, key: LeaseKey, digests: &[Digest]) -> Vec<Digest> {
+        if self.ended_since(key.lease, 0) {
+            return Vec::new();
+        }
+        let others: Vec<LeaseKey> = self
+            .kept
+            .keys()
+            .filter(|other| other.tenant == key.tenant && **other != key)
+            .copied()
+            .collect();
+        let mut replaced = Vec::new();
+        for other in others {
+            if let Some(set) = self.kept.remove(&other) {
+                replaced.extend(set);
+            }
+        }
+        self.kept
+            .entry(key)
+            .or_default()
+            .extend(digests.iter().cloned());
+        replaced
+    }
+
+    /// IL23: whether a try of `key` kept this blob for its next try. Only the lease's own set
+    /// counts: a file another lease or tenant left in the folder is not kept for this one.
+    pub fn holds_kept(&self, key: LeaseKey, digest: &Digest) -> bool {
+        self.kept.get(&key).is_some_and(|set| set.contains(digest))
+    }
+
+    /// IL29: the kept sets no fetch is using, the lowest lease number (the oldest) first, with
+    /// their blobs. The caller picks which to give back.
+    pub fn idle_kept(&self, except: Option<LeaseKey>) -> Vec<(LeaseKey, Vec<Digest>)> {
+        let mut idle: Vec<(LeaseKey, Vec<Digest>)> = self
+            .kept
+            .iter()
+            .filter(|(key, set)| {
+                Some(**key) != except && !set.iter().any(|d| self.fetching.contains_key(d))
+            })
+            .map(|(key, set)| (*key, set.iter().cloned().collect()))
+            .collect();
+        idle.sort_by_key(|(key, _)| key.lease);
+        idle
+    }
+
+    /// IL29: the blobs in use by live leases and fetches, not counting the kept sets.
+    pub fn digests_in_use_uncounted(&self) -> BTreeSet<Digest> {
+        self.by_key
+            .values()
+            .flat_map(|entry| entry.covered.iter().cloned())
+            .chain(self.fetching.keys().cloned())
+            .collect()
+    }
+
+    /// IL29: the blobs kept by any lease not in `except`.
+    pub fn kept_digests_except(&self, except: &[LeaseKey]) -> BTreeSet<Digest> {
+        self.kept
+            .iter()
+            .filter(|(key, _)| !except.contains(key))
+            .flat_map(|(_, set)| set.iter().cloned())
+            .collect()
+    }
+
+    /// IL29: gives back the kept sets of these leases; returns their blobs for the caller to remove
+    /// when no lease needs them.
+    pub fn take_kept(&mut self, keys: &[LeaseKey]) -> Vec<Digest> {
+        let mut given = Vec::new();
+        for key in keys {
+            if let Some(set) = self.kept.remove(key) {
+                given.extend(set);
+            }
+        }
+        given
+    }
+
+    /// IL21: the lease's blobs are covered now (accepted), so nothing is kept for it.
+    pub fn forget_kept(&mut self, key: LeaseKey) {
+        self.kept.remove(&key);
+    }
+
+    /// The number of leases with kept blobs (test support, IL21).
+    #[cfg(test)]
+    pub fn kept_leases(&self) -> usize {
+        self.kept.len()
     }
 
     /// The lease a name belongs to, for the serve path's liveness check (FN7).
