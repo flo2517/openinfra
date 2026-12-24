@@ -319,7 +319,7 @@ func (r *Registrar) ScheduleReplicaGroup(ctx context.Context, req ReplicaGroupRe
 	if err != nil {
 		return ReplicaGroupDecision{}, fmt.Errorf("decode genesis hash: %w", err)
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
+	nonce, err := r.pendingAccountNonce(ctx)
 	if err != nil {
 		return ReplicaGroupDecision{}, err
 	}
