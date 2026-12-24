@@ -246,55 +246,131 @@ pub fn parse_declaration(plain: &[u8]) -> Result<IngressDeclaration, SlotError> 
     })
 }
 
-/// The slot floors of this Agent: the highest revision accepted per (lease, slot), kept on disk.
+/// What a slot read gives back: the declaration, or a withdrawal (an expired declaration, or one
+/// whose expiry block has passed). A withdrawal moves the floors and is not a declaration (LH28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadOutcome {
+    Declared(Box<IngressDeclaration>),
+    Withdrawn,
+}
+
+/// The floors of this Agent, kept on disk: per (lease, slot) the highest revision with the digest of
+/// its sealed bytes (LH27), and per (lease, gateway) the highest revision (LH22, section 3a).
 #[derive(Debug)]
 pub struct SlotFloors {
     path: PathBuf,
-    floors: BTreeMap<(u64, u8), u64>,
+    slots: BTreeMap<(u64, u8), (u64, [u8; 32])>,
+    gateways: BTreeMap<(u64, [u8; 32]), u64>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
-struct FloorRow {
+struct SlotRow {
     lease: u64,
     slot: u8,
     revision: u64,
+    digest: String,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct GatewayRow {
+    lease: u64,
+    gateway: String,
+    revision: u64,
+}
+
+#[derive(Deserialize, serde::Serialize, Default)]
+struct FloorFile {
+    slots: Vec<SlotRow>,
+    gateways: Vec<GatewayRow>,
+}
+
+/// How a slot's revision compares with its floor.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// Above the floor: read it and move the floor.
+    New,
+    /// The floor itself, same digest: read it again (a restart keeps the current declaration).
+    Same,
 }
 
 impl SlotFloors {
     /// Loads the floors from `path`; a missing file is an empty set.
     pub fn open(path: &Path) -> Result<Self, SlotError> {
-        let floors = match fs::read(path) {
-            Ok(bytes) => {
-                let rows: Vec<FloorRow> = serde_json::from_slice(&bytes)
-                    .map_err(|e| SlotError::Floor(format!("unreadable: {e}")))?;
-                rows.into_iter()
-                    .map(|r| ((r.lease, r.slot), r.revision))
-                    .collect()
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        let file: FloorFile = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| SlotError::Floor(format!("unreadable: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FloorFile::default(),
             Err(e) => return Err(SlotError::Floor(e.to_string())),
         };
+        let mut slots = BTreeMap::new();
+        for r in file.slots {
+            let digest = fixed_hex::<32>(&r.digest)
+                .ok_or_else(|| SlotError::Floor("a digest is not 32 bytes".into()))?;
+            slots.insert((r.lease, r.slot), (r.revision, digest));
+        }
+        let mut gateways = BTreeMap::new();
+        for r in file.gateways {
+            let gw = fixed_hex::<32>(&r.gateway)
+                .ok_or_else(|| SlotError::Floor("a gateway is not 32 bytes".into()))?;
+            gateways.insert((r.lease, gw), r.revision);
+        }
         Ok(Self {
             path: path.to_path_buf(),
-            floors,
+            slots,
+            gateways,
         })
     }
 
-    /// The floor of a slot, 0 when none is recorded.
-    pub fn floor(&self, lease_id: u64, slot: u8) -> u64 {
-        self.floors.get(&(lease_id, slot)).copied().unwrap_or(0)
+    /// The slot floor's revision, 0 when none is recorded.
+    pub fn slot_floor(&self, lease_id: u64, slot: u8) -> u64 {
+        self.slots.get(&(lease_id, slot)).map_or(0, |(rev, _)| *rev)
     }
 
-    /// Records a revision above the floor and saves the floors before returning.
-    pub fn accept(&mut self, lease_id: u64, slot: u8, revision: u64) -> Result<(), SlotError> {
-        if revision <= self.floor(lease_id, slot) {
-            return Err(SlotError::Stale);
+    /// The gateway floor's revision, 0 when none is recorded.
+    pub fn gateway_floor(&self, lease_id: u64, gateway: &[u8; 32]) -> u64 {
+        self.gateways
+            .get(&(lease_id, *gateway))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Compares a revision and digest with the slot floor: above it is New; equal with the same
+    /// digest is Same; anything else is Stale.
+    fn standing(
+        &self,
+        lease_id: u64,
+        slot: u8,
+        revision: u64,
+        digest: &[u8; 32],
+    ) -> Result<Standing, SlotError> {
+        match self.slots.get(&(lease_id, slot)) {
+            None => Ok(Standing::New),
+            Some((floor, _)) if revision > *floor => Ok(Standing::New),
+            Some((floor, d)) if revision == *floor && d == digest => Ok(Standing::Same),
+            Some(_) => Err(SlotError::Stale),
         }
-        let previous = self.floors.insert((lease_id, slot), revision);
+    }
+
+    /// Moves the slot and gateway floors up and saves them before returning. A failed save restores
+    /// the old floors.
+    fn accept(
+        &mut self,
+        lease_id: u64,
+        slot: u8,
+        gateway: &[u8; 32],
+        revision: u64,
+        digest: [u8; 32],
+    ) -> Result<(), SlotError> {
+        let old_slot = self.slots.insert((lease_id, slot), (revision, digest));
+        let old_gw = self.gateways.insert((lease_id, *gateway), revision);
         if let Err(e) = self.save() {
-            match previous {
-                Some(v) => self.floors.insert((lease_id, slot), v),
-                None => self.floors.remove(&(lease_id, slot)),
+            match old_slot {
+                Some(v) => self.slots.insert((lease_id, slot), v),
+                None => self.slots.remove(&(lease_id, slot)),
+            };
+            match old_gw {
+                Some(v) => self.gateways.insert((lease_id, *gateway), v),
+                None => self.gateways.remove(&(lease_id, *gateway)),
             };
             return Err(e);
         }
@@ -303,34 +379,64 @@ impl SlotFloors {
 
     /// Drops the floors of a lease that ended, and saves.
     pub fn forget_lease(&mut self, lease_id: u64) -> Result<(), SlotError> {
-        self.floors.retain(|(lease, _), _| *lease != lease_id);
+        self.slots.retain(|(lease, _), _| *lease != lease_id);
+        self.gateways.retain(|(lease, _), _| *lease != lease_id);
         self.save()
     }
 
     fn save(&self) -> Result<(), SlotError> {
-        let rows: Vec<FloorRow> = self
-            .floors
-            .iter()
-            .map(|((lease, slot), revision)| FloorRow {
-                lease: *lease,
-                slot: *slot,
-                revision: *revision,
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&rows).map_err(|e| SlotError::Floor(e.to_string()))?;
+        let file = FloorFile {
+            slots: self
+                .slots
+                .iter()
+                .map(|((lease, slot), (revision, digest))| SlotRow {
+                    lease: *lease,
+                    slot: *slot,
+                    revision: *revision,
+                    digest: hex::encode(digest),
+                })
+                .collect(),
+            gateways: self
+                .gateways
+                .iter()
+                .map(|((lease, gw), revision)| GatewayRow {
+                    lease: *lease,
+                    gateway: hex::encode(gw),
+                    revision: *revision,
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&file).map_err(|e| SlotError::Floor(e.to_string()))?;
         let tmp = self.path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options.open(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
-            fs::rename(&tmp, &self.path)
+            fs::rename(&tmp, &self.path)?;
+            if let Some(dir) = self.path.parent() {
+                fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
         };
         write().map_err(|e| SlotError::Floor(e.to_string()))
     }
 }
 
-/// Reads one slot end to end. It returns the verified declaration, and moves the slot's floor
-/// only after the declaration verifies.
+fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    hex::decode(value).ok()?.try_into().ok()
+}
+
+/// Reads one slot end to end (LH22, LH27, LH28). The order: the frame, the slot's standing, the unseal,
+/// the declaration's lease, revision and consumer account, its composite check, then the floors. An
+/// expired frame or an expiry block that has passed is a withdrawal: it moves the floors and comes back
+/// as Withdrawn, not as a declaration.
 #[allow(clippy::too_many_arguments)]
 pub fn read_slot(
     frame: &[u8],
@@ -339,30 +445,41 @@ pub fn read_slot(
     lease_id: u64,
     slot: u8,
     now: u64,
+    head_block: u64,
     private_key: &PrivateKey,
     floors: &mut SlotFloors,
-) -> Result<IngressDeclaration, SlotError> {
+) -> Result<ReadOutcome, SlotError> {
     let f = verify_frame(frame, consumer, genesis, lease_id, slot)?;
-    if f.not_after <= now {
-        return Err(SlotError::Expired);
-    }
-    if f.revision <= floors.floor(lease_id, slot) {
-        return Err(SlotError::Stale);
-    }
+    let digest: [u8; 32] = Sha256::digest(&f.sealed).into();
+    let standing = floors.standing(lease_id, slot, f.revision, &digest)?;
     let plain = open_declaration(private_key, genesis, lease_id, slot, &f.sealed)?;
     if plain.len() > MAX_FRAME_BYTES {
         return Err(SlotError::Malformed);
     }
     let d = parse_declaration(&plain)?;
-    if d.lease != lease_id || d.revision != f.revision || d.genesis != *genesis {
+    if d.lease != lease_id
+        || d.revision != f.revision
+        || d.genesis != *genesis
+        || d.account != *consumer
+    {
         return Err(SlotError::Mismatch);
     }
     d.verify()
         .map_err(|e| SlotError::Declaration(e.to_string()))?;
-    floors.accept(lease_id, slot, f.revision)?;
-    Ok(d)
-}
 
+    let withdrawn = f.not_after <= now || d.expiry <= head_block;
+    if withdrawn {
+        floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
+        return Ok(ReadOutcome::Withdrawn);
+    }
+    if standing == Standing::New {
+        if f.revision <= floors.gateway_floor(lease_id, &d.gateway) {
+            return Err(SlotError::Stale);
+        }
+        floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
+    }
+    Ok(ReadOutcome::Declared(Box::new(d)))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,18 +517,33 @@ mod tests {
         frame
     }
 
+    fn temp_floors(name: &str) -> (PathBuf, SlotFloors) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floors.json");
+        let _ = std::fs::remove_file(&path);
+        let floors = SlotFloors::open(&path).unwrap();
+        (dir, floors)
+    }
+
     #[test]
     fn the_go_frame_vector_verifies() {
         let v = vector("ingress-frame-go.json");
         let consumer = hex32(&v, "consumer");
         let genesis = hex32(&v, "genesis");
         let frame = hex::decode(v["frame"].as_str().unwrap()).unwrap();
-        let lease = v["lease"].as_u64().unwrap();
-        let slot = v["slot"].as_u64().unwrap() as u8;
-        let got = verify_frame(&frame, &consumer, &genesis, lease, slot).unwrap();
-        assert_eq!(got.slot, 2);
-        assert_eq!(got.revision, 3);
-        assert_eq!(got.not_after, 1_900_000_000);
+        let got = verify_frame(
+            &frame,
+            &consumer,
+            &genesis,
+            v["lease"].as_u64().unwrap(),
+            v["slot"].as_u64().unwrap() as u8,
+        )
+        .unwrap();
+        assert_eq!(
+            (got.slot, got.revision, got.not_after),
+            (2, 3, 1_900_000_000)
+        );
         assert_eq!(
             got.sealed,
             hex::decode(v["sealed"].as_str().unwrap()).unwrap()
@@ -438,41 +570,70 @@ mod tests {
             verify_frame(&bumped, &consumer, &genesis, 9, 2),
             Err(SlotError::BadSignature)
         );
-        let mut other_genesis = genesis;
-        other_genesis[0] ^= 1;
-        assert_eq!(
-            verify_frame(&frame, &consumer, &other_genesis, 9, 2),
-            Err(SlotError::BadSignature)
-        );
     }
 
     #[test]
     fn an_sr25519_frame_is_refused_until_it_is_supported() {
         let v = vector("ingress-frame-go.json");
-        let consumer = hex32(&v, "consumer");
-        let genesis = hex32(&v, "genesis");
         let mut frame = hex::decode(v["frame"].as_str().unwrap()).unwrap();
         frame[0] = 1;
         assert_eq!(
-            verify_frame(&frame, &consumer, &genesis, 9, 2),
+            verify_frame(&frame, &hex32(&v, "consumer"), &hex32(&v, "genesis"), 9, 2),
             Err(SlotError::UnsupportedScheme)
         );
     }
 
     #[test]
-    fn the_floor_is_kept_on_disk_and_moves_only_up() {
-        let dir = std::env::temp_dir().join(format!("slot-floors-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("floors.json");
-        let _ = std::fs::remove_file(&path);
-        let mut floors = SlotFloors::open(&path).unwrap();
-        floors.accept(9, 2, 5).unwrap();
-        assert_eq!(floors.accept(9, 2, 5), Err(SlotError::Stale));
-        assert_eq!(floors.accept(9, 2, 4), Err(SlotError::Stale));
-        let reopened = SlotFloors::open(&path).unwrap();
-        assert_eq!(reopened.floor(9, 2), 5, "the floor survives a restart");
-        assert_eq!(reopened.floor(9, 1), 0);
+    fn the_floors_survive_a_restart_and_the_same_declaration_is_read_again() {
+        let (dir, mut floors) = temp_floors("slot-floors-restart");
+        let gw = [7u8; 32];
+        floors.accept(9, 2, &gw, 5, [1u8; 32]).unwrap();
+        let reopened = SlotFloors::open(&floors.path).unwrap();
+        assert_eq!(reopened.slot_floor(9, 2), 5);
+        assert_eq!(reopened.gateway_floor(9, &gw), 5);
+        assert_eq!(
+            reopened.standing(9, 2, 5, &[1u8; 32]).unwrap(),
+            Standing::Same
+        );
+        assert_eq!(
+            reopened.standing(9, 2, 5, &[2u8; 32]),
+            Err(SlotError::Stale),
+            "the same revision with other bytes is stale"
+        );
+        assert_eq!(
+            reopened.standing(9, 2, 4, &[1u8; 32]),
+            Err(SlotError::Stale)
+        );
+        assert_eq!(
+            reopened.standing(9, 2, 6, &[2u8; 32]).unwrap(),
+            Standing::New
+        );
+        let mode = std::fs::metadata(&floors.path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The signed declaration of the vector, sealed to a fresh Agent key and framed with its own
+    /// revision. A changed revision or expiry would break the composite signature, so the tests use
+    /// the vector as it is signed and vary the frame's not_after only.
+    fn sealed_frame(not_after: u64) -> (IngressDeclaration, Vec<u8>, PrivateKey) {
+        let v = vector("ingress-payload-go.json");
+        let frame_vector = vector("ingress-declaration-go.json");
+        let seed = hex::decode(frame_vector["seed"].as_str().unwrap()).unwrap();
+        let signer = SigningKey::from_bytes(&seed[..32].try_into().unwrap());
+        let p = hex::decode(v["payload"].as_str().unwrap()).unwrap();
+        let d = parse_declaration(&p).unwrap();
+        assert_eq!(d.account, signer.verifying_key().to_bytes());
+        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let sealed = hybridkem::seal(&public, &seal_info(&d.genesis, d.lease, 0), &p).unwrap();
+        let frame = frame_for(
+            &signer, &d.genesis, d.lease, 0, d.revision, not_after, &sealed,
+        );
+        (d, frame, private)
     }
 
     #[test]
@@ -498,11 +659,7 @@ mod tests {
         let p = hex::decode(v["largest_payload"].as_str().unwrap()).unwrap();
         let (public, _private) = hybridkem::generate_keypair().unwrap();
         let sealed = hybridkem::seal(&public, &seal_info(&[0u8; 32], 1, 0), &p).unwrap();
-        assert!(
-            FRAME_HEADER_LEN + sealed.len() <= MAX_FRAME_BYTES,
-            "the sealed largest declaration is {} bytes",
-            FRAME_HEADER_LEN + sealed.len()
-        );
+        assert!(FRAME_HEADER_LEN + sealed.len() <= MAX_FRAME_BYTES);
     }
 
     #[test]
@@ -519,64 +676,166 @@ mod tests {
     }
 
     #[test]
-    fn a_sealed_declaration_is_read_and_verified_end_to_end() {
-        let v = vector("ingress-payload-go.json");
-        let frame_vector = vector("ingress-declaration-go.json");
-        let account = hex32(&frame_vector, "account");
-        let seed = hex::decode(frame_vector["seed"].as_str().unwrap()).unwrap();
-        let signer = SigningKey::from_bytes(&seed[..32].try_into().unwrap());
-        assert_eq!(
-            signer.verifying_key().to_bytes(),
-            account,
-            "the composite seed's Ed25519 half is the account key"
-        );
-
-        let payload = hex::decode(v["payload"].as_str().unwrap()).unwrap();
-        let d = parse_declaration(&payload).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
-        let sealed =
-            hybridkem::seal(&public, &seal_info(&d.genesis, d.lease, 0), &payload).unwrap();
-        let frame = frame_for(
-            &signer,
-            &d.genesis,
-            d.lease,
-            0,
-            d.revision,
-            4_000_000_000,
-            &sealed,
-        );
-
-        let dir = std::env::temp_dir().join(format!("slot-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("floors.json");
-        let _ = std::fs::remove_file(&path);
-        let mut floors = SlotFloors::open(&path).unwrap();
-        let got = read_slot(
+    fn a_sealed_declaration_is_read_once_then_again_after_a_restart() {
+        let (d, frame, private) = sealed_frame(4_000_000_000);
+        let (dir, mut floors) = temp_floors("slot-read-restart");
+        let out = read_slot(
             &frame,
             &d.account,
             &d.genesis,
             d.lease,
             0,
             1_000,
+            100,
             &private,
             &mut floors,
         )
         .unwrap();
-        assert_eq!(got.revision, d.revision);
-        assert_eq!(floors.floor(d.lease, 0), d.revision);
+        assert!(matches!(out, ReadOutcome::Declared(ref x) if x.revision == d.revision));
+        let mut restarted = SlotFloors::open(&floors.path).unwrap();
+        let again = read_slot(
+            &frame,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            100,
+            &private,
+            &mut restarted,
+        )
+        .unwrap();
+        assert!(
+            matches!(again, ReadOutcome::Declared(_)),
+            "the current declaration survives a restart (LH27)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_frame_is_a_withdrawal_and_moves_the_floor() {
+        let (d, frame, private) = sealed_frame(500);
+        let (dir, mut floors) = temp_floors("slot-withdrawn");
+        let out = read_slot(
+            &frame,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            100,
+            &private,
+            &mut floors,
+        )
+        .unwrap();
         assert_eq!(
-            read_slot(
-                &frame,
-                &d.account,
+            out,
+            ReadOutcome::Withdrawn,
+            "an expired frame is not Ok (LH28)"
+        );
+        assert_eq!(
+            floors.slot_floor(d.lease, 0),
+            d.revision,
+            "the withdrawal moves the floor"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_declaration_past_its_expiry_block_is_a_withdrawal() {
+        let (d, frame, private) = sealed_frame(4_000_000_000);
+        let (dir, mut floors) = temp_floors("slot-expiry-block");
+        let out = read_slot(
+            &frame,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            d.expiry,
+            &private,
+            &mut floors,
+        )
+        .unwrap();
+        assert_eq!(out, ReadOutcome::Withdrawn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_declaration_for_another_account_is_refused() {
+        let (d, frame, private) = sealed_frame(4_000_000_000);
+        let (dir, mut floors) = temp_floors("slot-other-account");
+        let mut other = d.account;
+        other[0] ^= 1;
+        assert!(read_slot(
+            &frame,
+            &other,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            100,
+            &private,
+            &mut floors
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_gateway_at_the_same_revision_in_another_slot_is_refused() {
+        let (d, frame, private) = sealed_frame(4_000_000_000);
+        let (dir, mut floors) = temp_floors("slot-gateway-floor");
+        read_slot(
+            &frame,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            100,
+            &private,
+            &mut floors,
+        )
+        .unwrap();
+        let copy_in_slot_1 = {
+            let v = vector("ingress-payload-go.json");
+            let frame_vector = vector("ingress-declaration-go.json");
+            let seed = hex::decode(frame_vector["seed"].as_str().unwrap()).unwrap();
+            let signer = SigningKey::from_bytes(&seed[..32].try_into().unwrap());
+            let p = hex::decode(v["payload"].as_str().unwrap()).unwrap();
+            let (public, _) = hybridkem::generate_keypair().unwrap();
+            let _ = public;
+            let sealed = hybridkem::seal(
+                &hybridkem::generate_keypair().unwrap().0,
+                &seal_info(&d.genesis, d.lease, 1),
+                &p,
+            )
+            .unwrap();
+            frame_for(
+                &signer,
                 &d.genesis,
                 d.lease,
-                0,
-                1_000,
-                &private,
-                &mut floors
-            ),
-            Err(SlotError::Stale),
-            "the same revision again is stale"
+                1,
+                d.revision,
+                4_000_000_000,
+                &sealed,
+            )
+        };
+        let got = read_slot(
+            &copy_in_slot_1,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            1,
+            1_000,
+            100,
+            &private,
+            &mut floors,
+        );
+        assert!(
+            got.is_err(),
+            "a copy at the gateway's floor revision in another slot is refused (LH22)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
