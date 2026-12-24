@@ -884,3 +884,30 @@ lease: without a stop from the Control Plane the container runs until the end pl
 The consumer closes at once, anyone else only from the timeout on. Refused for a scheduled id, an `Active`,
 `Disputed` or `Completed` lease, one past its `end`, and a second time. The escrow comes back whole and the
 provider receives nothing; a paused escrow is refundable later; a disputed one is untouched.
+
+## Amendment 10: an ended lease says why (Accepted 2026-12-24, decided by the coordinator under Florian's delegation for technical ADRs)
+
+Refs #800.
+
+A lease that ends gets one entry in `Lease::LeaseEnds`: the reason and the block.
+
+| Reason | The call or event that ended it |
+| --- | --- |
+| `TenantStopped` | `request_completion` |
+| `ProviderClosed` | the escrow accepted the provider's closing statement |
+| `TermOver` | `expire_lease` |
+| `GovernanceRuling` | `resolve_lease_dispute` |
+| `CancelledBeforeStart` | the consumer's `cancel_unstarted_lease` or `close_unstarted_lease` |
+| `AbandonedBeforeStart` | `abandon_unstarted_lease`, or `close_unstarted_lease` by another account after the timeout |
+
+The first entry stays. It is written in the dispatch that ends the lease and is kept as long as the lease record.
+
+It is storage and not only an event because a node that prunes old blocks drops their events. A reader gets the
+entry from any later block, with a proof.
+
+It decides nothing: no payment, deposit, reward or penalty reads it. The lease record keeps its layout, so there is
+no migration. A lease that ended before this version has no entry, and a reader says that the reason was not
+recorded. A provider's fault is not a reason: the chain has no such fact.
+
+The tenant's signature stays the proof that the tenant asked (ADR-039 Amendment 3): `TenantStopped` says which call
+ended the lease, and the K9 reader still finds that call.
