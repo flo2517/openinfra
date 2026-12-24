@@ -175,6 +175,11 @@ func apply(view *View, entry eventlog.Entry) error {
 			view.RetryCode = code
 			return nil
 		}
+		// A busy wait is written by workloadapi each time the registrar refuses
+		// a submission (NL9): not a lifecycle state, so the view does not change.
+		if _, ok := strings.CutPrefix(entry.EventType, "BUSY_WAIT:"); ok {
+			return nil
+		}
 		return fmt.Errorf("%w: %q at sequence %d", ErrUnknownEventType, entry.EventType, entry.Sequence)
 	}
 	return nil
