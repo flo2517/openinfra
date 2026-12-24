@@ -99,25 +99,38 @@ func TestTXTStringIsTheExactAdrFormat(t *testing.T) {
 
 func caa(tag, value string) caaRecord { return caaRecord{Tag: tag, Value: value} }
 
-func TestCAARuleNeedsTheCustomersAccountAndDNS01(t *testing.T) {
-	const acct = "https://ca.example/acct/1"
-	ok := []caaRecord{caa("issue", "ca.example; accounturi="+acct+"; validationmethods=dns-01")}
-	if err := checkOwnCAA(ok, acct); err != nil {
-		t.Fatalf("a set naming the customer's account for dns-01 must pass: %v", err)
+const testCA = "ca.example"
+const testAcct = "https://ca.example/acct/1"
+
+// DN56: every issue and issuewild record must be nobody or strict; one strict issue record is needed.
+func TestCAARuleRefusesEveryRecordThatLetsAnotherAuthorityIssue(t *testing.T) {
+	good := caa("issue", testCA+"; accounturi="+testAcct+"; validationmethods=dns-01")
+	wildNobody := caa("issuewild", ";")
+	if bad, err := checkOwnCAA([]caaRecord{good, wildNobody, caa("iodef", "mailto:x@example.org")}, testCA, testAcct); err != nil || len(bad) != 0 {
+		t.Fatalf("a strict issue record, issuewild nobody and iodef pass: %v %v", bad, err)
 	}
-	for name, set := range map[string][]caaRecord{
-		"no records":      nil,
-		"other account":   {caa("issue", "ca.example; accounturi=https://ca.example/acct/2; validationmethods=dns-01")},
-		"http-01 allowed": {caa("issue", "ca.example; accounturi="+acct+"; validationmethods=http-01")},
-		"no account":      {caa("issue", "ca.example")},
-		"iodef only":      {caa("iodef", "mailto:x@example.org")},
-	} {
-		if err := checkOwnCAA(set, acct); err == nil {
+	refused := map[string][]caaRecord{
+		"no records":            nil,
+		"only issuewild strict": {caa("issuewild", testCA+"; accounturi="+testAcct+"; validationmethods=dns-01")},
+		"a second authority":    {good, caa("issue", "other.example; accounturi=https://other.example/acct/9; validationmethods=dns-01")},
+		"http-01 with dns-01":   {caa("issue", testCA+"; accounturi="+testAcct+"; validationmethods=http-01,dns-01")},
+		"wildcard for another":  {good, caa("issuewild", "other.example; accounturi=https://other.example/acct/9; validationmethods=dns-01")},
+		"account given twice":   {caa("issue", testCA+"; accounturi="+testAcct+"; accounturi="+testAcct+"; validationmethods=dns-01")},
+		"only nobody for issue": {caa("issue", ";")},
+		"other account":         {caa("issue", testCA+"; accounturi=https://ca.example/acct/2; validationmethods=dns-01")},
+		"method given twice":    {caa("issue", testCA+"; accounturi="+testAcct+"; validationmethods=dns-01; validationmethods=dns-01")},
+	}
+	for name, set := range refused {
+		if _, err := checkOwnCAA(set, testCA, testAcct); err == nil {
 			t.Fatalf("%s: the rule must refuse", name)
 		}
 	}
-	if err := checkOwnCAA(ok, ""); err == nil {
-		t.Fatal("no account URI given: the rule must refuse")
+	bad, err := checkOwnCAA([]caaRecord{good, caa("issue", "other.example; accounturi=https://other.example/acct/9; validationmethods=dns-01")}, testCA, testAcct)
+	if err == nil || len(bad) != 1 || bad[0].Value != "other.example; accounturi=https://other.example/acct/9; validationmethods=dns-01" {
+		t.Fatalf("the record to remove must be named: %v %v", bad, err)
+	}
+	if _, err := checkOwnCAA([]caaRecord{good}, "", testAcct); err == nil {
+		t.Fatal("no --ca-domain: the rule must refuse, there is no placeholder")
 	}
 }
 
@@ -192,6 +205,8 @@ type ownTestRig struct {
 	stateDir string
 	wallet   *compositesig.PrivateKey
 	rotated  *compositesig.PrivateKey
+	// noRecordAgreement makes the gateway answer 202 for declarations: the string is not seen yet.
+	noRecordAgreement bool
 }
 
 func newOwnTestRig(t *testing.T) *ownTestRig {
@@ -220,7 +235,21 @@ func newOwnTestRig(t *testing.T) *ownTestRig {
 		Head:       func(context.Context) (string, uint64, error) { return "0xhead", r.chain.number, nil },
 		PresentKey: func(context.Context, [32]byte) ([32]byte, error) { return r.chain.present, nil },
 		CNAMECheck: func(context.Context, string) (bool, bool) { return false, true },
-		Table:      table,
+		// The record check agrees: a declaration is then 204, done. Without it the gateway says 202.
+		RecordCheck: func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {
+			out := make([]ownname.Outcome, len(wants))
+			for i := range out {
+				out[i] = ownname.AgreedPresent
+				if r.noRecordAgreement {
+					out[i] = ownname.Unknown
+				}
+			}
+			return out
+		},
+		// The lease's signed record declares the port the tool sends (8080). Without a port source
+		// the gateway says 202 for everything.
+		LeasePort: func(context.Context, uint64) (uint16, bool, error) { return 8080, true, nil },
+		Table:     table,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -260,6 +289,7 @@ func (r *ownTestRig) args(wallet string, extra ...string) []string {
 		"--state-dir", r.stateDir,
 		"--dns", "127.0.0.1:53",
 		"--ca-account-uri", "https://ca.example/acct/1",
+		"--ca-domain", "ca.example",
 		"--expiry", "1100",
 	}
 	return append(base, extra...)
@@ -285,7 +315,7 @@ func TestDeclareResignWithdrawRoundTripsThroughTheRealIntake(t *testing.T) {
 	if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
 		t.Fatalf("declare: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "gateway answered 202") {
+	if !strings.Contains(out.String(), "gateway answered 204") {
 		t.Fatalf("declare was not accepted:\n%s", out.String())
 	}
 	first := r.state(t).Names["tenant.example.org"].Leases["7"]
@@ -319,7 +349,7 @@ func TestDeclareResignWithdrawRoundTripsThroughTheRealIntake(t *testing.T) {
 	if err := runOwnResign(r.args("rotated", "--lease", "7"), &out); err != nil {
 		t.Fatalf("resign: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "gateway answered 202") {
+	if !strings.Contains(out.String(), "gateway answered 204") {
 		t.Fatalf("resign was not accepted:\n%s", out.String())
 	}
 	resigned := r.state(t).Names["tenant.example.org"].Leases["7"]

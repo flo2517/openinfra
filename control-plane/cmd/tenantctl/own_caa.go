@@ -179,45 +179,73 @@ func effectiveCAA(ctx context.Context, server, name string, query dnsQueryFunc) 
 	return nil, nil
 }
 
-// checkOwnCAA accepts a CAA set that names accountURI for issue or issuewild with the DNS-01 method.
-// An empty set, or one that names no such account, does not restrict issuance to the customer.
-func checkOwnCAA(set []caaRecord, accountURI string) error {
-	if accountURI == "" {
-		return errors.New("no --ca-account-uri given: the name's issuance is not restricted to the customer's account")
+// checkOwnCAA applies the CAA rule of ADR-082 Amendment 1 to the whole effective set (DN56): a
+// certificate authority may issue as soon as one record allows it, so every issue and issuewild
+// record must be nobody (";") or strict, and at least one strict issue record must exist. It returns
+// the records to remove, and an error when the rule is not met.
+func checkOwnCAA(set []caaRecord, caDomain, accountURI string) ([]caaRecord, error) {
+	if caDomain == "" || accountURI == "" {
+		return nil, errors.New("--ca-domain and --ca-account-uri are needed: the rule names the customer's authority and account")
 	}
+	if len(set) == 0 {
+		return nil, errors.New("the name has no CAA records: any certificate authority may issue")
+	}
+	var bad []caaRecord
+	strict := false
 	for _, r := range set {
-		tag := strings.ToLower(r.Tag)
-		if tag != "issue" && tag != "issuewild" {
-			continue
-		}
-		parts := strings.Split(r.Value, ";")
-		var account, methods string
-		for _, p := range parts[1:] {
-			kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
-			if len(kv) != 2 {
+		switch strings.ToLower(r.Tag) {
+		case "issue", "issuewild":
+			if strings.TrimSpace(r.Value) == ";" {
 				continue
 			}
-			switch strings.ToLower(kv[0]) {
-			case "accounturi":
-				account = kv[1]
-			case "validationmethods":
-				methods = kv[1]
+			if !strictCAA(r.Value, caDomain, accountURI) {
+				bad = append(bad, r)
+				continue
 			}
-		}
-		if account != accountURI {
-			continue
-		}
-		for _, m := range strings.Split(methods, ",") {
-			if strings.TrimSpace(m) == "dns-01" {
-				return nil
+			if strings.ToLower(r.Tag) == "issue" {
+				strict = true
 			}
+		default:
+			// iodef, issuemail and unknown properties do not decide issuance
 		}
 	}
-	return errors.New("the name's CAA records do not restrict issuance to the customer's account with dns-01")
+	if len(bad) > 0 {
+		return bad, errors.New("some CAA records let another authority, account or method issue")
+	}
+	if !strict {
+		return nil, errors.New("no issue record names the customer's authority, account and dns-01")
+	}
+	return nil, nil
 }
 
-// ownCAAGate checks the name's CAA rule before a declaration is sent. Without the rule it refuses,
-// and prints the record to add, unless --allow-unrestricted-caa is set.
+// strictCAA reports whether one issue value names exactly the customer's authority, with their
+// account given once and dns-01 given once as the only method.
+func strictCAA(value, caDomain, accountURI string) bool {
+	parts := strings.Split(value, ";")
+	if !strings.EqualFold(strings.TrimSpace(parts[0]), caDomain) {
+		return false
+	}
+	accounts, methods := 0, 0
+	account, method := "", ""
+	for _, p := range parts[1:] {
+		kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch strings.ToLower(kv[0]) {
+		case "accounturi":
+			accounts++
+			account = kv[1]
+		case "validationmethods":
+			methods++
+			method = kv[1]
+		}
+	}
+	return accounts == 1 && methods == 1 && account == accountURI && method == "dns-01"
+}
+
+// ownCAAGate checks the name's CAA rule before a declaration is sent. When the rule is not met it
+// prints the records to remove and the records to add, and refuses, unless --allow-unrestricted-caa.
 func ownCAAGate(ctx context.Context, f *ownFlags, name string, out io.Writer) error {
 	server, err := ownDNSServer(*f.dns)
 	if err != nil {
@@ -227,7 +255,7 @@ func ownCAAGate(ctx context.Context, f *ownFlags, name string, out io.Writer) er
 	if err != nil {
 		return fmt.Errorf("CAA check for %s: %w", name, err)
 	}
-	err = checkOwnCAA(set, *f.caURI)
+	bad, err := checkOwnCAA(set, *f.caDomain, *f.caURI)
 	if err == nil {
 		return nil
 	}
@@ -235,7 +263,13 @@ func ownCAAGate(ctx context.Context, f *ownFlags, name string, out io.Writer) er
 		fmt.Fprintf(out, "CAA: %v. Going on: --allow-unrestricted-caa is set.\n", err)
 		return nil
 	}
-	fmt.Fprintf(out, "add this CAA record at %s, then run again:\n  %s CAA 0 issue \"%s; accounturi=%s; validationmethods=dns-01\"\n",
-		name, name, *f.caDomain, *f.caURI)
+	for _, r := range bad {
+		fmt.Fprintf(out, "remove this CAA record at %s: %s CAA 0 %s \"%s\"\n", name, name, r.Tag, r.Value)
+	}
+	if *f.caDomain != "" && *f.caURI != "" {
+		fmt.Fprintf(out, "add at %s:\n  %s CAA 0 issue \"%s; accounturi=%s; validationmethods=dns-01\"\n  %s CAA 0 issuewild \";\"\n",
+			name, name, *f.caDomain, *f.caURI, name)
+	}
+	fmt.Fprintln(out, "Note: certificate authorities must honour accounturi and validationmethods only from 15 March 2027; check that yours does.")
 	return fmt.Errorf("CAA: %w (pass --allow-unrestricted-caa to go on anyway)", err)
 }

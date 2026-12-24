@@ -327,7 +327,7 @@ func newOwnFlags(cmd string) *ownFlags {
 		dryRun:   fs.Bool("dry-run", false, "sign and print, but do not send and do not save"),
 		dns:      fs.String("dns", "", "the DNS resolver for the TXT and CAA lookups, host:port (default: the first nameserver in /etc/resolv.conf)"),
 		caURI:    fs.String("ca-account-uri", "", "the customer's account URI at the certificate authority (CAA accounturi)"),
-		caDomain: fs.String("ca-domain", "<ca-domain>", "the certificate authority's domain, shown in the CAA advice"),
+		caDomain: fs.String("ca-domain", "", "the certificate authority's domain, required for the CAA rule (for example letsencrypt.org)"),
 		allowCAA: fs.Bool("allow-unrestricted-caa", false, "go on although the name's CAA records do not restrict issuance to the customer's account"),
 	}
 }
@@ -385,7 +385,7 @@ func runOwnDeclare(args []string, out io.Writer) error {
 	defer ck.Wipe()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	ch, ls, err := ownAttach(ctx, f, ck, *f.lease)
+	_, ls, err := ownAttach(ctx, f, ck, *f.lease)
 	if err != nil {
 		return err
 	}
@@ -410,6 +410,11 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		}
 		nm = &ownName{Salt: hex.EncodeToString(salt[:]), Leases: map[string]*ownEntry{}}
 		st.Names[*f.name] = nm
+		// DN57: the salt is saved before anything is printed, so the string printed now is the one
+		// a later run prints again, whether or not the gateway has seen it.
+		if err := saveOwnState(path, st); err != nil {
+			return err
+		}
 	}
 	saltB, err := parseHex32Flag("the stored salt", nm.Salt)
 	if err != nil {
@@ -428,12 +433,6 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "publish this TXT string at _openinfra.%s:\n  %s\n", *f.name, txtOf(h))
-	for lk, e := range nm.Leases {
-		if e.H != hex.EncodeToString(h[:]) {
-			fmt.Fprintf(out, "after the gateway accepts it, remove the older string of lease %s: %s\n", lk, ownTXTPrefix+e.H)
-		}
-	}
-	_ = ch
 	if *f.dryRun || *f.intake == "" {
 		fmt.Fprintln(out, "not sent (--dry-run or no --intake)")
 		return nil
@@ -443,14 +442,26 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "gateway answered %d: %s\n", status, reply)
-	if !ownAnswerOK(status) {
-		return fmt.Errorf("the gateway did not accept the declaration (%d)", status)
+	switch {
+	case status == http.StatusNoContent:
+		// DN58: only 204 is done. The entry is stored, and the older strings may go.
+		lk := strconv.FormatUint(*f.lease, 10)
+		nm.Leases[lk] = &ownEntry{
+			Lease: *f.lease, Port: uint16(*f.port), Gateway: *f.gateway, Genesis: *f.genesis,
+			Key: hex.EncodeToString(ck.PublicKey()[:32]), Revision: rev, Expiry: *f.expiry, H: hex.EncodeToString(h[:]),
+		}
+		for other, e := range nm.Leases {
+			if other != lk {
+				fmt.Fprintf(out, "the gateway has the new string: remove the older string of lease %s: %s\n", other, ownTXTPrefix+e.H)
+			}
+		}
+		return saveOwnState(path, st)
+	case status == http.StatusAccepted:
+		// DN58: 202 is not open. Nothing is stored, so a later run goes on from the same state.
+		fmt.Fprintln(out, "not open yet: publish the string above, then run again. Nothing is stored, and the older string stays.")
+		return nil
 	}
-	nm.Leases[strconv.FormatUint(*f.lease, 10)] = &ownEntry{
-		Lease: *f.lease, Port: uint16(*f.port), Gateway: *f.gateway, Genesis: *f.genesis,
-		Key: hex.EncodeToString(ck.PublicKey()[:32]), Revision: rev, Expiry: *f.expiry, H: hex.EncodeToString(h[:]),
-	}
-	return saveOwnState(path, st)
+	return fmt.Errorf("the gateway did not accept the declaration (%d)", status)
 }
 
 // runOwnResign re-declares every stored name of the lease that was signed with an older key, with
@@ -524,7 +535,7 @@ func runOwnResign(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "%s (lease %s): publish %s, then remove %s\n", name, lk, txtOf(h), ownTXTPrefix+e.H)
+		fmt.Fprintf(out, "%s (lease %s): publish %s\n", name, lk, txtOf(h))
 		if *f.dryRun || *f.intake == "" {
 			continue
 		}
@@ -533,9 +544,15 @@ func runOwnResign(args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "  gateway answered %d: %s\n", status, reply)
-		if !ownAnswerOK(status) {
+		if status == http.StatusAccepted {
+			// DN58: 202 is not open; the state keeps the old key, so a later resign goes on.
+			fmt.Fprintf(out, "  not open yet: publish the string, then run again\n")
+			continue
+		}
+		if status != http.StatusNoContent {
 			return fmt.Errorf("%s: the gateway did not accept the declaration (%d)", name, status)
 		}
+		fmt.Fprintf(out, "  the gateway has the new string: remove %s\n", ownTXTPrefix+e.H)
 		e.Key = signing
 		e.Revision = rev
 		e.Expiry = *f.expiry
@@ -634,11 +651,15 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 			return err
 		}
 	}
+	skipped := 0
 	for _, lease := range leases {
 		if *f.lease == 0 {
 			ls, err := readOwnLease(ctx, ch, lease)
 			if err != nil {
-				return err
+				// DN59: a lease that is over ends its names with it; the others still go.
+				fmt.Fprintf(out, "lease %d is not live (%v): skipped, its name ends with it\n", lease, err)
+				skipped++
+				continue
 			}
 			if err := requirePresent(ck, ls); err != nil {
 				return err
@@ -680,15 +701,18 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 		}
 		if nm != nil {
 			delete(nm.Leases, lk)
+			if len(nm.Leases) == 0 {
+				delete(st.Names, *f.name)
+			}
+			if err := saveOwnState(path, st); err != nil {
+				return err
+			}
 		}
 	}
-	if *f.dryRun || *f.intake == "" {
-		return nil
+	if skipped > 0 {
+		fmt.Fprintf(out, "%d lease(s) skipped: not live on chain\n", skipped)
 	}
-	if nm != nil && len(nm.Leases) == 0 {
-		delete(st.Names, *f.name)
-	}
-	return saveOwnState(path, st)
+	return nil
 }
 
 // runOwnStatus shows the stored names of the chain, the lease's state on chain when --lease is given,
