@@ -1,0 +1,80 @@
+# Temporary check (removed before the PR merges): the real agent-cli, run as the runner's ordinary user,
+# binds its relay socket in a folder owned by that user with the relay's group and mode 2710 (AW12), and
+# the relay's user can connect to it.
+name: Agent socket check (temporary)
+
+on:
+  push:
+    branches: [claude/agent-ingress-side]
+
+permissions:
+  contents: read
+
+jobs:
+  socket:
+    name: Real Agent binds its relay socket as an ordinary user
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: "1.98.0"
+      - name: Build agent-cli
+        working-directory: provider-agent
+        run: cargo build -p agent-cli
+      - name: Start the Agent as the runner's user and check its socket
+        env:
+          RUNNER_LOG_DIR: ${{ runner.temp }}
+        run: |
+          set -uo pipefail
+          bin="$PWD/provider-agent/target/debug/agent-cli"
+          relay_user=ingressrelay
+          sudo useradd -r -U "$relay_user"
+          folder=/run/agent-socket-check
+          sudo mkdir -p "$folder"
+          sudo chown "$(id -un):$relay_user" "$folder"
+          sudo chmod 2710 "$folder"
+          home="$RUNNER_TEMP/agent-home"
+          mkdir -p "$home"
+          cd "$home" || exit 1
+          "$bin" init --chain-mode off >init.log 2>&1 || { cat init.log; exit 1; }
+          key="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          sed -i "s/^  portal_keys: \[\]/  portal_keys:\n    - $key/" config.yaml
+          OPENINFRA_AGENT_INGRESS_PORT_RANGE=20599-20599 \
+          OPENINFRA_AGENT_INGRESS_PUBLIC_IP=127.0.0.1 \
+          OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$folder/agent.sock" \
+          OPENINFRA_AGENT_INGRESS_RELAY_UID="$(id -u "$relay_user")" \
+            "$bin" start --lease-records >start.log 2>&1 &
+          agent_pid=$!
+          socket_ok=0
+          for _ in $(seq 1 60); do
+            if [[ -S "$folder/agent.sock" ]]; then socket_ok=1; break; fi
+            sleep 1
+          done
+          echo "--- folder: $(stat -c '%U:%G %a %n' "$folder")"
+          echo "--- socket: $(stat -c '%U:%G %a %n' "$folder/agent.sock" 2>&1)"
+          echo "--- agent process: $(ps -o user=,group=,args= -p "$agent_pid" | cut -c1-120)"
+          if [[ "$socket_ok" -ne 1 ]]; then
+            echo "SOCKET CHECK FAIL: the Agent did not bind its socket"
+            tail -n 40 start.log
+            kill "$agent_pid" 2>/dev/null
+            exit 1
+          fi
+          echo "SOCKET CHECK: the Agent bound its socket as $(id -un)"
+          sudo -n -u "$relay_user" python3 -c "
+          import socket, sys
+          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          s.connect(sys.argv[1])
+          print('RELAY CONNECT OK as', __import__('os').getuid())
+          s.close()
+          " "$folder/agent.sock"
+          relay_rc=$?
+          kill "$agent_pid" 2>/dev/null
+          wait "$agent_pid" 2>/dev/null
+          sudo rm -rf "$folder"
+          exit "$relay_rc"
