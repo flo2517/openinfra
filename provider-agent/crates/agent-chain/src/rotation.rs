@@ -43,6 +43,77 @@ pub enum RotationError {
          the key files as they are"
     )]
     NotFinalized,
+    #[error(
+        "a key rotation was stopped part way, and the chain does not show its new key yet: run \
+         rotate-key again, and start the Agent once it has finished"
+    )]
+    NotShownYet,
+    #[error("the rotation marker could not be written or removed: {0}")]
+    Marker(String),
+    #[error("the encryption key could not be replaced: {0}")]
+    Encryption(String),
+}
+
+/// RA8 (#793): a rotation writes this marker before it adopts the next identity key, and removes it once the
+/// encryption key has been replaced. A marker left at start means a rotation was stopped in between.
+pub fn marker_path(key_path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = key_path.as_os_str().to_owned();
+    name.push(".rotating");
+    name.into()
+}
+
+/// Whether a rotation was stopped part way (RA8).
+pub fn marker_exists(key_path: &std::path::Path) -> bool {
+    marker_path(key_path).exists()
+}
+
+/// Writes the marker, durably, before the identity key is adopted (RA8).
+pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
+    let path = marker_path(key_path);
+    std::fs::write(&path, b"rotation in progress\n")
+        .and_then(|()| std::fs::File::open(&path)?.sync_all())
+        .and_then(|()| match path.parent() {
+            Some(dir) => std::fs::File::open(dir)?.sync_all(),
+            None => Ok(()),
+        })
+        .map_err(|error| RotationError::Marker(error.to_string()))
+}
+
+/// Removes the marker once the encryption key is replaced (RA8). A marker already gone is not an error.
+pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
+    match std::fs::remove_file(marker_path(key_path)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(RotationError::Marker(error.to_string())),
+    }
+}
+
+/// RA8 (#793): finishes a rotation that was stopped part way, before the Agent starts. Until the chain shows the next
+/// identity key as present, the Agent would sign with a key the chain no longer accepts, so the start is refused.
+/// Once it shows it, the key is adopted (with the marker written first) and the encryption key is replaced, then
+/// the marker is removed. Returns whether anything was finished, so the caller can ask for a fresh start.
+pub async fn finish_unfinished<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    key_path: &std::path::Path,
+    encryption_key_path: &std::path::Path,
+) -> Result<bool, RotationError> {
+    let identity = Ed25519IdentityManager::new(key_path.to_path_buf())?;
+    let next = identity.next_key()?;
+    if next.is_none() && !marker_exists(key_path) {
+        return Ok(false);
+    }
+    if let Some(next) = next {
+        let account = identity.account().await?;
+        if present_key(verifier, &account).await? != next.public_key() {
+            return Err(RotationError::NotShownYet);
+        }
+        write_marker(key_path)?;
+        identity.adopt_next_key()?;
+    }
+    crate::encryption::replace_key_pair(encryption_key_path)
+        .map_err(|error| RotationError::Encryption(error.to_string()))?;
+    clear_marker(key_path)?;
+    Ok(true)
 }
 
 /// Moves the provider to a new key: writes it to disk, submits the rotation
@@ -315,6 +386,131 @@ mod tests {
         assert_eq!(
             chain.read_active_validator_set().await.expect("read"),
             vec![[1; 32], [3; 32]]
+        );
+    }
+
+    /// RA8 (#793): a rotation stopped after its submission is finished by the next start, once the chain shows the
+    /// next key; the start then has nothing more to finish.
+    #[tokio::test]
+    async fn an_interrupted_rotation_is_finished_before_start_once_the_chain_shows_the_key() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let next = identity
+            .next_key()
+            .expect("next")
+            .expect("kept")
+            .public_key();
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            next.to_vec(),
+        );
+
+        assert!(finish_unfinished(&chain, &key_path, &encryption)
+            .await
+            .expect("finished"));
+        let adopted = Ed25519IdentityManager::new(key_path.clone()).expect("reload");
+        assert_eq!(
+            adopted.get_public_key().await.expect("key"),
+            hex::encode(next)
+        );
+        assert!(!marker_exists(&key_path));
+        assert!(!finish_unfinished(&chain, &key_path, &encryption)
+            .await
+            .expect("nothing left"));
+    }
+
+    /// RA8 (#793): while the chain does not show the next key, the start is refused and nothing is adopted.
+    #[tokio::test]
+    async fn a_start_is_refused_while_the_chain_does_not_show_the_interrupted_key() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let before = identity.get_public_key().await.expect("key");
+
+        assert!(matches!(
+            finish_unfinished(&chain, &key_path, &encryption).await,
+            Err(RotationError::NotShownYet)
+        ));
+        assert!(
+            identity.next_key().expect("next").is_some(),
+            "the next key is kept"
+        );
+        assert!(!marker_exists(&key_path));
+        assert_eq!(
+            Ed25519IdentityManager::new(key_path.clone())
+                .expect("reload")
+                .get_public_key()
+                .await
+                .expect("key"),
+            before
+        );
+    }
+
+    /// RA8 (#793): a stop between the adoption and the replacement of the encryption key leaves the marker; the next
+    /// start replaces the encryption key and removes the marker, and does not submit a new rotation.
+    #[tokio::test]
+    async fn a_stop_after_the_adoption_is_finished_by_the_next_start() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let next = identity
+            .next_key()
+            .expect("next")
+            .expect("kept")
+            .public_key();
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            next.to_vec(),
+        );
+        let submitted = chain.submission_count();
+        write_marker(&key_path).expect("marker");
+        identity.adopt_next_key().expect("adopted");
+
+        assert!(finish_unfinished(&chain, &key_path, &encryption)
+            .await
+            .expect("finished"));
+        assert!(!marker_exists(&key_path));
+        assert_eq!(
+            chain.submission_count(),
+            submitted,
+            "nothing is submitted again"
         );
     }
 }

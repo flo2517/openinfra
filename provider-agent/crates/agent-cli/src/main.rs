@@ -706,6 +706,7 @@ async fn handle_rotate_key() -> Result<()> {
         &agent_chain::submit::SubmitTiming::default(),
     )
     .await?;
+    agent_chain::rotation::write_marker(&config.security.key_path)?;
     let identity = identity.adopt_next_key()?;
     println!(
         "Rotated: the provider account {} is now signed for by the key {}",
@@ -717,6 +718,7 @@ async fn handle_rotate_key() -> Result<()> {
     agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
         |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
     )?;
+    agent_chain::rotation::clear_marker(&config.security.key_path)?;
     println!(
         "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
          to open running leases; delete that file once they have ended, and not before the \
@@ -1412,11 +1414,28 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
     // exists.
-    if identity_manager.next_key_path().exists() {
-        warn!(
-            "a key rotation is unfinished: stop the Agent and run `openinfra-agent rotate-key`. \
-             If the chain has already taken the new key, nothing this Agent signs is accepted"
-        );
+    // RA8 (#793): a rotation stopped part way is finished here, before the Agent signs anything with its old key.
+    // While the chain does not show the new key, the start is refused.
+    if identity_manager.next_key_path().exists()
+        || agent_chain::rotation::marker_exists(&config.security.key_path)
+    {
+        let Some(verifier) = chain_verifier.as_ref() else {
+            anyhow::bail!(
+                "a key rotation was stopped part way, and it needs the chain to finish: \
+                 configure the chain, then start the Agent again"
+            );
+        };
+        if agent_chain::rotation::finish_unfinished(
+            verifier.as_ref(),
+            &config.security.key_path,
+            &config.chain.encryption_key_path,
+        )
+        .await?
+        {
+            anyhow::bail!(
+                "the key rotation that was stopped part way is finished: start the Agent again"
+            );
+        }
     }
     let chain_account: Option<[u8; 32]> = if chain_verifier.is_some() {
         Some(identity_manager.account().await?)
