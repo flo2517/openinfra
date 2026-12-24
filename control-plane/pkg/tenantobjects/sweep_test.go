@@ -12,7 +12,7 @@ import (
 // holderNodes are the nodes an entry lists, in its order.
 func holderNodes(t *testing.T, f *fixture, name string) []*fakeNode {
 	t.Helper()
-	e, _, err := f.store.entry(name)
+	e, err := f.store.entry(name)
 	if err != nil {
 		t.Fatal(err)
 	}

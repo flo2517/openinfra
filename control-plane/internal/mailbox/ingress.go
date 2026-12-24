@@ -248,7 +248,13 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		writeError(w, http.StatusNotFound, ErrUnknownLease.Error())
 		return
 	}
-	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+	over, err := leaseOver(r.Context(), s.validator, facts)
+	if err != nil {
+		s.log.Warn("PutIngress validation failed (finalized head unavailable); refusing", "lease_id", leaseID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
+		return
+	}
+	if over {
 		writeError(w, http.StatusConflict, ErrLeaseTerminal.Error())
 		return
 	}
@@ -311,10 +317,14 @@ func (s *Server) getIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		return
 	}
 	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	var over bool
+	if err == nil && exists {
+		over, err = leaseOver(r.Context(), s.validator, facts)
+	}
 	switch {
 	case err != nil:
 		s.log.Warn("GetIngress ended-lease check failed (chain unavailable); serving the frame anyway", "lease_id", leaseID, "err", err)
-	case !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired:
+	case !exists || over:
 		s.ingress.DeleteLease(leaseID)
 		writeError(w, http.StatusGone, "the lease has ended; its declarations were deleted (section 3a)")
 		return
@@ -340,7 +350,15 @@ func (s *Server) sweepIngress(ctx context.Context, chain ChainValidator) int {
 			s.log.Warn("sweep: declaration check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue
 		}
-		if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		over := !exists
+		if exists {
+			over, err = leaseOver(ctx, chain, facts)
+			if err != nil {
+				s.log.Warn("sweep: declaration end check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+				continue
+			}
+		}
+		if over {
 			if s.ingress.DeleteLease(leaseID) {
 				removed++
 			}

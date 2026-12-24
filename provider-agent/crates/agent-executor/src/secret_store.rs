@@ -24,7 +24,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 
 use agent_api::proto::SecretFile;
@@ -92,6 +94,18 @@ impl SecretStore {
         workload_id: &str,
         secrets: &[SecretFile],
     ) -> Result<PathBuf, ExecutorError> {
+        self.materialize_with(workload_id, secrets, &[])
+    }
+
+    /// Like `materialize`, with an owner and a mode for the files named in `modes`. A file not named
+    /// keeps the default (mode 0444, owned by the Agent). BR15: a database's key must be 0400 and owned by
+    /// the user that reads it in its image; the owner is set only when given, and a failed chown refuses.
+    pub fn materialize_with(
+        &self,
+        workload_id: &str,
+        secrets: &[SecretFile],
+        modes: &[(&str, FileMode)],
+    ) -> Result<PathBuf, ExecutorError> {
         // The id becomes a path component: it must be a UUID (the same gate
         // the executor applies), never a path.
         if !is_secret_key(workload_id) {
@@ -102,7 +116,7 @@ impl SecretStore {
         validate_secrets(secrets).map_err(|reason| {
             ExecutorError::InvalidRequest(format!("the spec's secrets are refused: {reason}"))
         })?;
-        let result = self.write_all(workload_id, secrets);
+        let result = self.write_all(workload_id, secrets, modes);
         if result.is_err() {
             let _ = self.erase(workload_id);
         }
@@ -113,6 +127,7 @@ impl SecretStore {
         &self,
         workload_id: &str,
         secrets: &[SecretFile],
+        modes: &[(&str, FileMode)],
     ) -> Result<PathBuf, ExecutorError> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -145,6 +160,15 @@ impl SecretStore {
                 )));
             }
         }
+        // BR20: a mode entry that names no secret of this request is refused, never ignored: a typo would
+        // leave a key at the default mode.
+        for (name, _) in modes {
+            if !secrets.iter().any(|secret| secret.name == *name) {
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "a file mode names {name:?}, which is not among the secrets: nothing was written"
+                )));
+            }
+        }
         let dir = self.dir_for(workload_id);
         // A leftover directory from a crashed earlier attempt is erased, so a
         // retry never mixes old and new values.
@@ -157,7 +181,12 @@ impl SecretStore {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
             .map_err(|e| io_error("set the workload's secret directory mode", &e))?;
         for secret in secrets {
-            write_atomic(&dir, &secret.name, &secret.value)
+            let mode = modes
+                .iter()
+                .find(|(name, _)| *name == secret.name)
+                .map(|(_, mode)| *mode)
+                .unwrap_or(FileMode::DEFAULT);
+            write_atomic(&dir, &secret.name, &secret.value, mode)
                 .map_err(|e| io_error(&format!("write secret {:?}", secret.name), &e))?;
         }
         Ok(dir)
@@ -206,7 +235,15 @@ impl SecretStore {
         // A temp file left by a crashed earlier rotation would make create_new
         // fail for every later attempt, so it is removed first.
         let _ = fs::remove_file(dir.join(format!(".{name}.tmp")));
-        write_atomic(&dir, name, value)
+        // A rotated file keeps its mode and its owner (BR15, BR19). A file whose mode cannot be read is
+        // refused, never rewritten with the default: a 0400 key must not turn into a 0444 one.
+        let current =
+            fs::metadata(dir.join(name)).map_err(|e| io_error("read the secret's mode", &e))?;
+        let file_mode = FileMode {
+            mode: current.permissions().mode() & 0o7777,
+            owner: Some(current.uid()),
+        };
+        write_atomic(&dir, name, value, file_mode)
             .map_err(|e| io_error(&format!("rotate secret {name:?}"), &e))
     }
 
@@ -271,7 +308,22 @@ fn io_error(context: &str, error: &std::io::Error) -> ExecutorError {
     ExecutorError::Engine(format!("secrets: could not {context}: {error}"))
 }
 
-fn write_atomic(dir: &Path, name: &str, value: &[u8]) -> std::io::Result<()> {
+/// The owner and mode of one file of a mount. The default is 0444, owned by the Agent (what the mount
+/// always did). A given owner is applied with chown, which needs the privilege to do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMode {
+    pub mode: u32,
+    pub owner: Option<u32>,
+}
+
+impl FileMode {
+    pub const DEFAULT: FileMode = FileMode {
+        mode: 0o444,
+        owner: None,
+    };
+}
+
+fn write_atomic(dir: &Path, name: &str, value: &[u8], file_mode: FileMode) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let mut file = OpenOptions::new()
         .write(true)
@@ -281,7 +333,10 @@ fn write_atomic(dir: &Path, name: &str, value: &[u8]) -> std::io::Result<()> {
     file.write_all(value)?;
     file.sync_all()?;
     drop(file);
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(file_mode.mode))?;
+    if let Some(owner) = file_mode.owner {
+        std::os::unix::fs::chown(&tmp, Some(owner), None)?;
+    }
     fs::rename(&tmp, dir.join(name))
 }
 
@@ -592,5 +647,68 @@ mod key_space_tests {
         assert!(!is_secret_key(".."));
         // A tenant's workload id must be a plain UUID: the database form does not parse as one.
         assert!(uuid::Uuid::parse_str(&format!("pgdb-{uuid}")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod file_mode_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn a_named_file_gets_its_mode_and_the_others_keep_the_default() {
+        let base = std::env::temp_dir().join(format!("secret-modes-{}", Uuid::new_v4()));
+        let store = SecretStore::allowing_disk(&base);
+        let id = format!("pgdb-{}", Uuid::new_v4());
+        let files = [
+            SecretFile {
+                name: "server.key".into(),
+                value: b"key".to_vec(),
+            },
+            SecretFile {
+                name: "pg_hba.conf".into(),
+                value: b"hba".to_vec(),
+            },
+        ];
+        let dir = store
+            .materialize_with(
+                &id,
+                &files,
+                &[(
+                    "server.key",
+                    FileMode {
+                        mode: 0o400,
+                        owner: None,
+                    },
+                )],
+            )
+            .expect("materialize");
+        let mode = |n: &str| std::fs::metadata(dir.join(n)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("server.key"), 0o400);
+        assert_eq!(mode("pg_hba.conf"), 0o444);
+        // A rotation keeps the mode the file was written with, and its owner (BR19).
+        let owner_before = std::fs::metadata(dir.join("server.key")).unwrap().uid();
+        store.rotate(&id, "server.key", b"key-2").expect("rotate");
+        assert_eq!(mode("server.key"), 0o400);
+        assert_eq!(
+            std::fs::metadata(dir.join("server.key")).unwrap().uid(),
+            owner_before
+        );
+        // BR20: a mode entry that names no secret of the request is refused, and nothing is written.
+        let other = format!("pgdb-{}", Uuid::new_v4());
+        let typo = store.materialize_with(
+            &other,
+            &files,
+            &[(
+                "server.kye",
+                FileMode {
+                    mode: 0o400,
+                    owner: None,
+                },
+            )],
+        );
+        assert!(typo.is_err());
+        assert!(!store.dir_for(&other).exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

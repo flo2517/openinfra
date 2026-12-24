@@ -12,10 +12,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const DOMAIN: &[u8] = b"openinfra/ingress-endpoint/v1\0";
 pub const VERSION: u8 = 1;
+/// Version 2 adds the container port (C) after the port: the route opens only when C is the
+/// declared port (ADR-069 Amendment 5, section 3).
+pub const VERSION_2: u8 = 2;
 pub const MAX_LIFETIME: u32 = 3600;
 pub const MAX_HOST_PORT: usize = 64;
 const FUTURE_SKEW: u64 = 60;
-const SIGNED_MAX: usize = 217;
+const SIGNED_MAX: usize = 219;
 const SIG_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +27,8 @@ pub struct LeaseRecord {
     pub lease_id: u64,
     pub provider: [u8; 32],
     pub port: u16,
+    /// The container port (C). Zero means a version 1 record.
+    pub container_port: u16,
     pub key_fingerprint: [u8; 32],
     pub signed_at: u64,
     pub lifetime: u32,
@@ -39,11 +44,18 @@ impl LeaseRecord {
     pub fn signed_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(SIGNED_MAX);
         b.extend_from_slice(DOMAIN);
-        b.push(VERSION);
+        b.push(if self.container_port != 0 {
+            VERSION_2
+        } else {
+            VERSION
+        });
         b.extend_from_slice(&self.genesis);
         b.extend_from_slice(&self.lease_id.to_le_bytes());
         b.extend_from_slice(&self.provider);
         b.extend_from_slice(&self.port.to_le_bytes());
+        if self.container_port != 0 {
+            b.extend_from_slice(&self.container_port.to_le_bytes());
+        }
         b.extend_from_slice(&self.key_fingerprint);
         b.extend_from_slice(&self.signed_at.to_le_bytes());
         b.extend_from_slice(&self.lifetime.to_le_bytes());
@@ -251,15 +263,24 @@ fn parse_signed(b: &[u8]) -> Result<LeaseRecord, RecordRefused> {
     if take(DOMAIN.len())? != DOMAIN {
         return Err(RecordRefused);
     }
-    if take(1)?[0] != VERSION {
-        return Err(RecordRefused);
-    }
+    let version = take(1)?[0];
     let mut genesis = [0u8; 32];
     genesis.copy_from_slice(take(32)?);
     let lease_id = u64::from_le_bytes(take(8)?.try_into().map_err(|_| RecordRefused)?);
     let mut provider = [0u8; 32];
     provider.copy_from_slice(take(32)?);
     let port = u16::from_le_bytes(take(2)?.try_into().map_err(|_| RecordRefused)?);
+    let container_port = match version {
+        VERSION => 0,
+        VERSION_2 => {
+            let c = u16::from_le_bytes(take(2)?.try_into().map_err(|_| RecordRefused)?);
+            if c == 0 {
+                return Err(RecordRefused);
+            }
+            c
+        }
+        _ => return Err(RecordRefused),
+    };
     let mut key_fingerprint = [0u8; 32];
     key_fingerprint.copy_from_slice(take(32)?);
     let signed_at = u64::from_le_bytes(take(8)?.try_into().map_err(|_| RecordRefused)?);
@@ -277,6 +298,7 @@ fn parse_signed(b: &[u8]) -> Result<LeaseRecord, RecordRefused> {
         lease_id,
         provider,
         port,
+        container_port,
         key_fingerprint,
         signed_at,
         lifetime,
@@ -449,6 +471,7 @@ mod address_fixture_tests {
                 lease_id: 1,
                 provider: [0; 32],
                 port: 8443,
+                container_port: 0,
                 key_fingerprint: [0; 32],
                 signed_at: 0,
                 lifetime: 60,
@@ -494,6 +517,47 @@ mod is_public_tests {
             "nothing",
         ] {
             assert!(!is_public(private), "{private}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn arr32(v: &serde_json::Value, key: &str) -> [u8; 32] {
+        hex::decode(v[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The gateway's version 2 vector (testdata/lease-endpoint-record-v2.json): the record verifies,
+    /// and each listed refusal is refused.
+    #[test]
+    fn the_v2_vector_verifies_and_its_refusals_are_refused() {
+        let v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/lease-endpoint-record-v2.json"))
+                .unwrap();
+        let key = SigningKey::from_bytes(&arr32(&v, "seed_hex"));
+        let public = key.verifying_key();
+        let genesis = arr32(&v, "genesis_hex");
+        let provider = arr32(&v, "provider_hex");
+        let lease = v["lease_id"].as_u64().unwrap();
+        let now = v["read_at"].as_u64().unwrap();
+        let wire = hex::decode(v["wire_hex"].as_str().unwrap()).unwrap();
+        let r = verify(&wire, &genesis, &provider, lease, &public, now).unwrap();
+        assert_eq!(r.container_port, 8080);
+        assert_eq!(r.port, 20443);
+        assert_eq!(r.host_port, "203.0.113.7:20443");
+        for case in v["refusals"].as_array().unwrap() {
+            let bad = hex::decode(case["wire_hex"].as_str().unwrap()).unwrap();
+            assert!(
+                verify(&bad, &genesis, &provider, lease, &public, now).is_err(),
+                "refusal '{}' was read",
+                case["name"]
+            );
         }
     }
 }

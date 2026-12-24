@@ -1,6 +1,7 @@
 package storagechallenge
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -128,24 +129,29 @@ func TestABlobListedTwiceOrAnEmptyOneIsRefused(t *testing.T) {
 
 func TestEveryCommitmentIsSampled(t *testing.T) {
 	c := Challenge{Nonce: Hash{1}}
-	for _, n := range []int{1, 3, MinSamples, 40, MaxCommitments} {
+	for _, n := range []int{1, 3, 15, 16, MaxCommitments} {
 		commitments := make([]Commitment, n)
 		for i := range commitments {
 			commitments[i].Leaves = uint64(i + 1)
 		}
 		samples, err := c.Samples(commitments)
-		if err != nil || len(samples) != max(MinSamples, n) {
+		if err != nil || len(samples) != max(MinSamples, SamplesEach*n) {
 			t.Fatalf("%d commitments: %d samples, %v", n, len(samples), err)
 		}
-		seen := map[int]bool{}
+		seen := map[int]int{}
 		for _, s := range samples {
-			seen[s.Commitment] = true
+			seen[s.Commitment]++
 			if s.Leaf >= commitments[s.Commitment].Leaves {
 				t.Fatalf("%d commitments: leaf %d out of range", n, s.Leaf)
 			}
 		}
 		if len(seen) != n {
 			t.Fatalf("%d commitments, %d sampled", n, len(seen))
+		}
+		for c, asked := range seen {
+			if asked < SamplesEach {
+				t.Fatalf("%d commitments: %d leaves of the %dth", n, asked, c)
+			}
 		}
 	}
 	if _, err := c.Samples(make([]Commitment, MaxCommitments+1)); err == nil {
@@ -154,7 +160,7 @@ func TestEveryCommitmentIsSampled(t *testing.T) {
 	if _, err := c.Samples([]Commitment{{}}); err == nil {
 		t.Fatal("an empty commitment")
 	}
-	if Deadline(16) != 10*time.Second || Deadline(17) != 20*time.Second || Deadline(256) != 160*time.Second {
+	if Deadline(200) != 10*time.Second || Deadline(257) != 20*time.Second || Deadline(3328) != 130*time.Second {
 		t.Fatal("deadline")
 	}
 }
@@ -171,6 +177,19 @@ type vectorFile struct {
 		Nonce     string         `json:"nonce"`
 		Samples   []vectorSample `json:"samples"`
 	} `json:"challenge"`
+	Statements vectorStatements `json:"statements"`
+}
+
+// vectorStatements are the bytes signed for the challenge above, in round
+// Round at time TimeUnix, with a validator signature of 64 bytes of 6, leaves
+// hashing to 7, a TLS key of 8 and an expiry of ExpiresUnix.
+type vectorStatements struct {
+	Round       uint64 `json:"round"`
+	TimeUnix    uint64 `json:"time_unix"`
+	ExpiresUnix uint64 `json:"expires_unix"`
+	Challenge   string `json:"challenge"`
+	Answer      string `json:"answer"`
+	TLS         string `json:"tls"`
 }
 
 type vectorCommitment struct {
@@ -246,6 +265,13 @@ func vectors(t *testing.T) vectorFile {
 	for _, s := range samples {
 		out.Challenge.Samples = append(out.Challenge.Samples, vectorSample{s.Commitment, s.Leaf})
 	}
+	st := vectorStatements{Round: 9, TimeUnix: 1_700_000_000, ExpiresUnix: 1_700_003_600}
+	signed := ChallengeStatement(challenge, st.Round, st.TimeUnix)
+	signature := bytes.Repeat([]byte{6}, 64)
+	st.Challenge = hex.EncodeToString(signed)
+	st.Answer = hex.EncodeToString(AnswerStatement(signed, signature, Hash{7}))
+	st.TLS = hex.EncodeToString(TLSStatement(challenge.Genesis, challenge.Validator, Hash{8}, st.ExpiresUnix))
+	out.Statements = st
 	return out
 }
 

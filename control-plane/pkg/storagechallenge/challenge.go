@@ -28,13 +28,16 @@ import (
 
 const (
 	// LeafSize is the size of every leaf of a challenge tree but the last.
-	LeafSize = 64 << 10
-	// MinSamples is the fewest leaves one validator asks for.
-	MinSamples = 16
+	LeafSize = 4 << 10
+	// MinSamples is the fewest leaves one validator asks for, and
+	// SamplesEach the fewest it asks of each commitment.
+	MinSamples  = 200
+	SamplesEach = 13
 	// MaxCommitments is the most commitments a node holds at once.
 	MaxCommitments = 256
-	// deadlinePerSamples is how long a node has for MinSamples leaves.
-	deadlinePerSamples = 10 * time.Second
+	// A node has deadlinePerMiB for each leavesPerMiB leaves asked.
+	deadlinePerMiB = 10 * time.Second
+	leavesPerMiB   = (1 << 20) / LeafSize
 	// maxDepth bounds a commitment path.
 	maxDepth = 64
 )
@@ -247,7 +250,7 @@ func (c Challenge) Samples(commitments []Commitment) ([]Sample, error) {
 	if len(commitments) == 0 || len(commitments) > MaxCommitments {
 		return nil, errors.New("storagechallenge: no commitment, or too many")
 	}
-	samples := make([]Sample, max(MinSamples, len(commitments)))
+	samples := make([]Sample, max(MinSamples, SamplesEach*len(commitments)))
 	for j := range samples {
 		at := j % len(commitments)
 		if commitments[at].Leaves == 0 {
@@ -264,8 +267,8 @@ func (c Challenge) Samples(commitments []Commitment) ([]Sample, error) {
 	return samples, nil
 }
 
-// Deadline is how long a node has to answer n samples: 10 seconds for each 16,
-// a part of 16 counting whole.
+// Deadline is how long a node has to answer n samples: 10 seconds for each MiB
+// of leaves asked, a part counting whole.
 func Deadline(n int) time.Duration {
-	return deadlinePerSamples * time.Duration((n+MinSamples-1)/MinSamples)
+	return deadlinePerMiB * time.Duration((n+leavesPerMiB-1)/leavesPerMiB)
 }

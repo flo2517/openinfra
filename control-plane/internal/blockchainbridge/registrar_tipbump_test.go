@@ -91,6 +91,8 @@ var (
 // Every submission's bytes are recorded, in order, in *calls.
 func tipBumpMockServer(t *testing.T, errorCodes []int64, calls *[][]byte) *httptest.Server {
 	t.Helper()
+	// taken counts the slots other transactions took: each 1014 means one more nonce is taken.
+	taken := uint64(0)
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -108,6 +110,9 @@ func tipBumpMockServer(t *testing.T, errorCodes []int64, calls *[][]byte) *httpt
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"parentHash":%q,"number":%q,"stateRoot":%q,"extrinsicsRoot":%q}}`,
 				req.ID, tipBumpFinalizedHash, tipBumpFinalizedNumber, tipBumpFinalizedHash, tipBumpFinalizedHash)
 			return
+		case "system_accountNextIndex":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%d}`, req.ID, taken)
+			return
 		case "author_submitExtrinsic":
 		default:
 			t.Fatalf("unexpected RPC method %q", req.Method)
@@ -124,6 +129,9 @@ func tipBumpMockServer(t *testing.T, errorCodes []int64, calls *[][]byte) *httpt
 		*calls = append(*calls, raw)
 
 		if attemptIndex < len(errorCodes) {
+			if errorCodes[attemptIndex] == 1014 {
+				taken++
+			}
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":%d,"message":"mock rejection"}}`, req.ID, errorCodes[attemptIndex])
 			return
 		}
@@ -137,43 +145,6 @@ func testSubmitSignedArgs() (call []byte, nonce uint64, version RuntimeVersion, 
 	nonce = 0
 	version = RuntimeVersion{SpecVersion: supportedSpecVersion, TransactionVersion: supportedTransactionVersion}
 	return call, nonce, version, genesis
-}
-
-// TestSubmitSignedBumpsTipOnPriorityTooLowAndResubmits is the core ADR-032
-// Sec4 behavior: exactly one 1014 triggers exactly one bounded tip bump
-// and a resubmission with a strictly higher tip, which then succeeds.
-func TestSubmitSignedBumpsTipOnPriorityTooLowAndResubmits(t *testing.T) {
-	var calls [][]byte
-	server := tipBumpMockServer(t, []int64{1014}, &calls)
-	defer server.Close()
-	rpc, err := NewRPCClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("configure RPC client: %v", err)
-	}
-	registrar := newTipBumpTestRegistrar(t, rpc)
-
-	call, nonce, version, genesis := testSubmitSignedArgs()
-	hash, err := registrar.submitSigned(context.Background(), call, nonce, version, genesis)
-	if err != nil {
-		t.Fatalf("submitSigned: expected success after one bounded tip bump, got %v", err)
-	}
-	if hash == ([32]byte{}) {
-		t.Fatal("submitSigned returned a zero hash on success")
-	}
-	if len(calls) != 2 {
-		t.Fatalf("expected exactly 2 submission attempts (1 initial + 1 bump), got %d", len(calls))
-	}
-	firstTip := decodeExtrinsicTip(t, calls[0])
-	secondTip := decodeExtrinsicTip(t, calls[1])
-	if firstTip != 0 {
-		t.Fatalf("first attempt should carry tip 0, got %d", firstTip)
-	}
-	if secondTip <= firstTip {
-		t.Fatalf("resubmission tip (%d) must be strictly higher than the first attempt's tip (%d)", secondTip, firstTip)
-	}
-	if secondTip != 1 {
-		t.Fatalf("resubmission tip = %d, want 1 (nextTip(0))", secondTip)
-	}
 }
 
 // TestSubmitSignedDoesNotBumpOnANonPriorityTooLowError is the regression
@@ -219,75 +190,74 @@ func TestSubmitSignedDoesNotBumpOnANonPriorityTooLowError(t *testing.T) {
 	}
 }
 
-// TestSubmitSignedCapsTipBumpAttemptsIndependently: a run of 1014s that
-// never resolves must stop bumping after exactly maxTipBumpAttempts
-// resubmissions (maxTipBumpAttempts + 1 total attempts, including the
-// initial tip-0 submission), returning the last 1014 error to the caller
-// rather than retrying forever -- the cap this ADR is explicit about not
-// letting become another unbounded-escalation gap.
-func TestSubmitSignedCapsTipBumpAttemptsIndependently(t *testing.T) {
-	alwaysTooLow := make([]int64, maxTipBumpAttempts+5) // more failures than the cap allows
-	for i := range alwaysTooLow {
-		alwaysTooLow[i] = 1014
+func decodeExtrinsicNonce(t *testing.T, raw []byte) uint64 {
+	t.Helper()
+	_, lenOffset, err := decodeCompactUint(raw)
+	if err != nil {
+		t.Fatalf("decode extrinsic length prefix: %v", err)
 	}
+	body := raw[lenOffset:]
+	const fixedPrefix = 1 + 1 + 32 + 1 + 64
+	afterEra := body[fixedPrefix:][2:]
+	nonce, _, err := decodeCompactUint(afterEra)
+	if err != nil {
+		t.Fatalf("decode nonce: %v", err)
+	}
+	return nonce
+}
+
+// NL1 (CP-21): a priority refusal re-reads the pending nonce and signs again at tip 0; the tip is
+// never raised, because a higher tip would evict the transaction that took the slot.
+func TestSubmitSignedReReadsTheNonceAndKeepsTipZero(t *testing.T) {
 	var calls [][]byte
-	server := tipBumpMockServer(t, alwaysTooLow, &calls)
+	server := tipBumpMockServer(t, []int64{1014}, &calls)
 	defer server.Close()
 	rpc, err := NewRPCClient(server.URL, server.Client())
 	if err != nil {
 		t.Fatalf("configure RPC client: %v", err)
 	}
 	registrar := newTipBumpTestRegistrar(t, rpc)
-
 	call, nonce, version, genesis := testSubmitSignedArgs()
-	_, err = registrar.submitSigned(context.Background(), call, nonce, version, genesis)
-	if err == nil {
-		t.Fatal("expected submitSigned to give up and return an error once bump attempts are exhausted")
+	if _, err := registrar.submitSigned(context.Background(), call, nonce, version, genesis); err != nil {
+		t.Fatalf("submitSigned: expected success after one re-read, got %v", err)
 	}
-	if !IsPriorityTooLow(err) {
-		t.Fatalf("expected the exhausted error to still be a 1014, got %v", err)
+	if len(calls) != 2 {
+		t.Fatalf("want 2 submissions, got %d", len(calls))
 	}
-	wantAttempts := maxTipBumpAttempts + 1 // the initial attempt plus every bump
-	if len(calls) != wantAttempts {
-		t.Fatalf("expected exactly %d submission attempts (attempt cap), got %d", wantAttempts, len(calls))
+	if n := decodeExtrinsicNonce(t, calls[1]); n != 1 {
+		t.Fatalf("resubmission nonce = %d, want the re-read pending nonce 1", n)
 	}
-
-	tips := make([]uint64, len(calls))
 	for i, raw := range calls {
-		tips[i] = decodeExtrinsicTip(t, raw)
-	}
-	for i := 1; i < len(tips); i++ {
-		if tips[i] <= tips[i-1] {
-			t.Fatalf("tip sequence %v is not strictly increasing at index %d", tips, i)
-		}
-	}
-	for _, tip := range tips {
-		if tip > maxTip {
-			t.Fatalf("tip %d exceeds maxTip (%d) -- the tip cap was not respected", tip, maxTip)
+		if tip := decodeExtrinsicTip(t, raw); tip != 0 {
+			t.Fatalf("submission %d carries tip %d; the tip must stay 0", i, tip)
 		}
 	}
 }
 
-// TestNextTipDoublesFromOneAndCapsAtMaxTip pins nextTip's exact sequence
-// (ADR-032 Sec4: 1, 2, 4, doubling) and proves the cap holds independently
-// of how many times it's called -- not just within the 3 calls
-// submitSigned's own attempt cap ever actually makes.
-func TestNextTipDoublesFromOneAndCapsAtMaxTip(t *testing.T) {
-	tip := uint64(0)
-	var sequence []uint64
-	for i := 0; i < 20; i++ {
-		tip = nextTip(tip)
-		sequence = append(sequence, tip)
+// The re-read is bounded: after maxNonceRetries refusals the last one is returned, at tip 0.
+func TestSubmitSignedStopsRereadingAfterTheBound(t *testing.T) {
+	codes := make([]int64, maxNonceRetries+5)
+	for i := range codes {
+		codes[i] = 1014
 	}
-	want := []uint64{1, 2, 4, 8, 16, 32, 64, 100, 100, 100}
-	for i, w := range want {
-		if sequence[i] != w {
-			t.Fatalf("nextTip sequence[%d] = %d, want %d (full sequence so far: %v)", i, sequence[i], w, sequence[:i+1])
-		}
+	var calls [][]byte
+	server := tipBumpMockServer(t, codes, &calls)
+	defer server.Close()
+	rpc, err := NewRPCClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatalf("configure RPC client: %v", err)
 	}
-	for _, tip := range sequence {
-		if tip > maxTip {
-			t.Fatalf("nextTip produced %d, exceeding maxTip (%d)", tip, maxTip)
+	registrar := newTipBumpTestRegistrar(t, rpc)
+	call, nonce, version, genesis := testSubmitSignedArgs()
+	if _, err := registrar.submitSigned(context.Background(), call, nonce, version, genesis); !IsPriorityTooLow(err) {
+		t.Fatalf("want the last 1014 returned, got %v", err)
+	}
+	if len(calls) != maxNonceRetries+1 {
+		t.Fatalf("attempts = %d, want %d", len(calls), maxNonceRetries+1)
+	}
+	for i, raw := range calls {
+		if tip := decodeExtrinsicTip(t, raw); tip != 0 {
+			t.Fatalf("attempt %d carries tip %d", i, tip)
 		}
 	}
 }

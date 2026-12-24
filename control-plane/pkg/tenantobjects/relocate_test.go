@@ -81,7 +81,7 @@ func TestARepairFollowsAMovedNodeAndCopiesNothing(t *testing.T) {
 	if holders := loaded.Objects["a"].Holders; !slices.Contains(holders, after) || slices.Contains(holders, before) {
 		t.Fatalf("holders: %v", holders)
 	}
-	if loaded.RecordDates[after] != 100 || loaded.Version != datedIndexVersion {
+	if loaded.RecordDates[after] != 100 || loaded.Version != copiesIndexVersion {
 		t.Fatalf("version %d, dates %v", loaded.Version, loaded.RecordDates)
 	}
 
@@ -152,6 +152,9 @@ func TestAnAddressIsNotTriedForEveryAccountThatNamesItInOnePass(t *testing.T) {
 	}
 	if l.refuse(at(silentPerPass), now) == nil {
 		t.Fatal("one address was tried past the bound")
+	}
+	if err := l.refuse(at(silentPerPass), now.Add(silentFor)); err != nil {
+		t.Fatalf("an hour later, without a pass: %v", err)
 	}
 	l.newPass()
 	if err := l.refuse(at(silentPerPass), now); err != nil {

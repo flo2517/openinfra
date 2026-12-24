@@ -44,7 +44,9 @@ const (
 	unansweredFor = 24 * time.Hour
 	// silentPerPass bounds the looks at one address that come to nothing in one
 	// pass, whatever accounts name it: a provider can sign anyone's address.
+	// A process that repairs without passes starts over after silentFor.
 	silentPerPass = 8
+	silentFor     = time.Hour
 )
 
 // look is one account's node looked for at one address.
@@ -59,11 +61,17 @@ type look struct {
 type looks struct {
 	mu     sync.Mutex
 	until  map[look]time.Time
-	inPass map[string]int
+	inPass map[string]silences
+}
+
+// silences are the looks at one address that came to nothing, since the first.
+type silences struct {
+	count int
+	since time.Time
 }
 
 func newLooks() *looks {
-	return &looks{until: map[look]time.Time{}, inPass: map[string]int{}}
+	return &looks{until: map[look]time.Time{}, inPass: map[string]silences{}}
 }
 
 // refuse says why a look is not to be made, or nil.
@@ -73,8 +81,8 @@ func (l *looks) refuse(at look, now time.Time) error {
 	if now.Before(l.until[at]) {
 		return fmt.Errorf("%s did not answer before and is not tried again yet", at.target)
 	}
-	if l.inPass[at.target] >= silentPerPass {
-		return fmt.Errorf("%s did not answer too often in this pass", at.target)
+	if s := l.inPass[at.target]; s.count >= silentPerPass && now.Sub(s.since) < silentFor {
+		return fmt.Errorf("%s did not answer too often", at.target)
 	}
 	return nil
 }
@@ -83,7 +91,12 @@ func (l *looks) failed(at look, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.until[at] = now.Add(unansweredFor)
-	l.inPass[at.target]++
+	s := l.inPass[at.target]
+	if s.count == 0 || now.Sub(s.since) >= silentFor {
+		s = silences{since: now}
+	}
+	s.count++
+	l.inPass[at.target] = s
 }
 
 func (l *looks) newPass() {
@@ -174,27 +187,41 @@ func (s *Store) recordMove(ctx context.Context, name string, id Hash, from, to s
 		return nil, err
 	}
 	e, ok := loaded.Objects[name]
-	if !ok || !bytes.Equal(e.BlobID, id[:]) {
+	// The object must still have, at from, the blob the new node proved.
+	at := -1
+	if ok && e.wellFormed() {
+		for i, holder := range e.Holders {
+			if e.blobID(i) == id && (holder == from || at < 0 && !e.perHolder()) {
+				at = i
+			}
+		}
+	}
+	if at < 0 {
 		return nil, ErrNoSuchObject
 	}
 	if err := checkEntry(s.root, name, e); err != nil {
 		return nil, err
 	}
 	move := &Move{From: from, To: to, Unmoved: digestOf(loaded.Objects)}
-	found := false
-	holders := make([]string, 0, len(e.Holders))
-	for _, holder := range e.Holders {
-		if holder == from {
-			found, holder = true, to
-		}
-		if !slices.Contains(holders, holder) {
-			holders = append(holders, holder)
-		}
-	}
-	if !found {
+	if e.Holders[at] != from {
 		return nil, nil
 	}
-	e.Holders = holders
+	if e.perHolder() {
+		// One account holds one copy, so to is not already a holder.
+		e.Holders = slices.Clone(e.Holders)
+		e.Holders[at] = to
+	} else {
+		holders := make([]string, 0, len(e.Holders))
+		for _, holder := range e.Holders {
+			if holder == from {
+				holder = to
+			}
+			if !slices.Contains(holders, holder) {
+				holders = append(holders, holder)
+			}
+		}
+		e.Holders = holders
+	}
 	loaded.Objects[name] = e
 	move.Moved = digestOf(loaded.Objects)
 	if loaded.RecordDates == nil {

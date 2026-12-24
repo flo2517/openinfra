@@ -11,6 +11,7 @@ package s3gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
@@ -368,8 +369,16 @@ func (g *Gateway) warn(failed []tenantobjects.NodeFailure) {
 	}
 }
 
+// etag is the same for every copy of an object: the blob id of one that has a
+// single ciphertext, and otherwise a hash of the content's version, as long, so
+// that no client takes it for an MD5.
 func etag(object tenantobjects.Object) string {
-	return `"` + hex.EncodeToString(object.BlobID) + `"`
+	id := object.BlobID
+	if len(id) == 0 {
+		sum := sha256.Sum256(append([]byte("openinfra-object-etag-v1\x00"), object.Version...))
+		id = sum[:]
+	}
+	return `"` + hex.EncodeToString(id) + `"`
 }
 
 func (g *Gateway) put(w http.ResponseWriter, r *http.Request, bucket, key, payload string) {

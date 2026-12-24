@@ -154,7 +154,10 @@ func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provide
 	if err == nil {
 		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
 		if err == nil {
-			t := gateway.Target{Endpoint: rec.HostPort, Port: rec.Port, Account: provider, Genesis: s.Genesis, Key: append([]byte(nil), present[:]...)}
+			// The address is the record's: host_port, P (port) and C (container_port). The key
+			// comes from the chain, never from the record (GP4).
+			t := gateway.TargetOf(rec)
+			t.Key = append([]byte(nil), present[:]...)
 			// GC17: a record older than the one kept under the same key does not replace it,
 			// and the newer kept address is the one served.
 			s.mu.Lock()

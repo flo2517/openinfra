@@ -83,7 +83,7 @@ pub fn set_encryption_key_call(public_key: &PublicKey) -> Vec<u8> {
 /// persisting a fresh seed when the file does not exist yet. A present file
 /// whose length is not exactly 32 bytes is a refusal, never an overwrite.
 pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey), KeyFileError> {
-    if path.exists() {
+    if path_exists(path)? {
         let seed =
             Zeroizing::new(
                 keyfile::read_private_key(path).map_err(|error| KeyFileError::Io {
@@ -128,12 +128,25 @@ pub fn reload_previous_keys(path: &Path, store: &PreviousKeys) -> Result<usize, 
     })
 }
 
-fn reload_from_file(path: &Path, store: &PreviousKeys) -> Result<usize, KeyFileError> {
-    let previous = previous_key_path(path);
-    let present = previous.try_exists().map_err(|error| KeyFileError::Io {
-        path: previous.display().to_string(),
+/// Whether a path exists. An error from looking is an error, never "absent".
+fn path_exists(path: &Path) -> Result<bool, KeyFileError> {
+    path.try_exists().map_err(|error| KeyFileError::Io {
+        path: path.display().to_string(),
         error: error.to_string(),
-    })?;
+    })
+}
+
+fn reload_from_file(path: &Path, store: &PreviousKeys) -> Result<usize, KeyFileError> {
+    // The key file itself must still be in its folder. A folder that is no longer
+    // mounted can look empty, and an empty folder must not read as deleted keys.
+    if !path_exists(path)? {
+        return Err(KeyFileError::Io {
+            path: path.display().to_string(),
+            error: "the key file is not in its folder; the replaced keys are kept".to_string(),
+        });
+    }
+    let previous = previous_key_path(path);
+    let present = path_exists(&previous)?;
     if !present {
         sync_folder_of(path)?;
         let dropped = store.len();
@@ -195,7 +208,7 @@ pub fn load_previous_keys(path: &Path) -> Result<Vec<PrivateKey>, KeyFileError> 
 /// the chain may still list any of them (the new one is published only once the
 /// Agent has started).
 pub fn replace_key_pair(path: &Path) -> Result<(), KeyFileError> {
-    if path.exists() {
+    if path_exists(path)? {
         // A file that does not load is reported, not filed with the good ones.
         let (current, _) = load_or_generate_key_pair(path)?;
         let previous = previous_key_path(path);
@@ -220,11 +233,7 @@ const SEED_LEN: usize = 32;
 /// The content of the file of replaced seeds: empty when there is none.
 fn read_previous_seeds(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
     // Only "not found" means there are no replaced keys; any other failure is an error.
-    let present = path.try_exists().map_err(|error| KeyFileError::Io {
-        path: path.display().to_string(),
-        error: error.to_string(),
-    })?;
-    if !present {
+    if !path_exists(path)? {
         return Ok(Zeroizing::new(Vec::new()));
     }
     let seeds =
@@ -445,6 +454,50 @@ mod tests {
         assert_eq!(opener.open(b"info", &sealed).expect("opens"), b"spec");
     }
 
+    /// ADR-045 §6 and test 9: a rotation erases what was sealed to the old key
+    /// once the old seed is gone. A new spec sealed to the new key opens, and an
+    /// old envelope opens only while the previous-keys file holds its seed.
+    #[test]
+    fn deleting_the_previous_keys_erases_what_was_sealed_to_them() {
+        use crate::secret_opener::ProviderEnvelopeOpener;
+        use agent_core::secret_rotation::EnvelopeOpener;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        let (_, first) = load_or_generate_key_pair(&path).expect("first");
+        let old_envelope = hybridkem::seal(&first, b"info", b"old spec").expect("seal old");
+
+        replace_key_pair(&path).expect("replace");
+        let (current, second) = load_or_generate_key_pair(&path).expect("second");
+        let new_envelope = hybridkem::seal(&second, b"info", b"new spec").expect("seal new");
+
+        // The new spec opens with the current key alone.
+        let alone = ProviderEnvelopeOpener::new(current.clone());
+        assert_eq!(
+            alone.open(b"info", &new_envelope).expect("opens"),
+            b"new spec"
+        );
+
+        // The old spec opens while the replaced seed is kept.
+        let kept = ProviderEnvelopeOpener::new(current.clone())
+            .with_previous(PreviousKeys::new(load_previous_keys(&path).expect("kept")));
+        assert_eq!(
+            kept.open(b"info", &old_envelope).expect("opens"),
+            b"old spec"
+        );
+
+        // Deleting the previous-keys file is the erasure step: the old envelope
+        // then opens with nothing, and the current key does not open it either.
+        std::fs::remove_file(previous_key_path(&path)).expect("delete previous keys");
+        assert!(load_previous_keys(&path).expect("none left").is_empty());
+        let erased = ProviderEnvelopeOpener::new(current);
+        assert!(erased.open(b"info", &old_envelope).is_err());
+        assert_eq!(
+            erased.open(b"info", &new_envelope).expect("opens"),
+            b"new spec"
+        );
+    }
+
     #[test]
     fn a_reload_drops_an_erased_key_without_a_restart() {
         use crate::secret_opener::ProviderEnvelopeOpener;
@@ -522,6 +575,21 @@ mod tests {
         assert_eq!(store.len(), 1, "nothing was erased");
         let opener = ProviderEnvelopeOpener::new(current).with_previous(store);
         assert_eq!(opener.open(b"info", &sealed).expect("still opens"), b"spec");
+    }
+
+    #[test]
+    fn a_reload_keeps_every_key_when_the_key_file_itself_is_gone() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        load_or_generate_key_pair(&path).expect("first");
+        replace_key_pair(&path).expect("replace");
+        let store = PreviousKeys::new(load_previous_keys(&path).expect("kept"));
+
+        // The folder came back empty: neither file is there, so this is not a deletion.
+        std::fs::remove_file(&path).expect("take the key file away");
+        std::fs::remove_file(previous_key_path(&path)).expect("take the replaced file away");
+        assert!(reload_previous_keys(&path, &store).is_err());
+        assert_eq!(store.len(), 1, "nothing was erased from an empty folder");
     }
 
     #[test]

@@ -101,6 +101,58 @@ type SpecInputs struct {
 	// carried by the function block, so Image must be empty, and deploy-time secrets
 	// are not accepted (Stage 1 has none).
 	Function *FunctionInputs
+	// Database, when set, makes this a managed PostgreSQL 18 database (ADR-058, field 19). The database
+	// block carries its image, limits and the tenant's pinned key; the three database secrets
+	// (server.crt, server.key, scram_verifier) ride the sealed spec like any other secret.
+	Database *DatabaseInputs
+}
+
+// DatabaseInputs is the managed database block of a spec (ADR-058, ADR-075 Amendment 2).
+type DatabaseInputs struct {
+	// Image is name@sha256:<64 lowercase hex>. A tag is refused.
+	Image string
+	// StorageBytes, MemoryBytes, NanoCPUs and PidsLimit are the database's own limits, added to the
+	// workload's commitment by the Agent (DP8).
+	StorageBytes uint64
+	MemoryBytes  int64
+	NanoCPUs     int64
+	PidsLimit    int64
+	// ServerKey is the SHA-256 of the server certificate's SPKI (32 bytes): the pin clients check.
+	ServerKey []byte
+	// GroupID is the tenant's random 32-byte group id (ADR-075 Amendment 2), kept by the tenant.
+	GroupID []byte
+}
+
+// DatabaseSecretNames are the only secrets a database spec carries (DP16 revision 3).
+var DatabaseSecretNames = []string{"server.crt", "server.key", "scram_verifier"}
+
+// ValidateDatabase checks a database block before anything is signed or sent.
+func ValidateDatabase(d DatabaseInputs) error {
+	if !digestRef.MatchString(d.Image) {
+		return fmt.Errorf("tenantclient: the database image must be name@sha256:<64 lowercase hex>; a tag is refused")
+	}
+	if len(d.ServerKey) != 32 {
+		return fmt.Errorf("tenantclient: the database server key pin must be 32 bytes, got %d", len(d.ServerKey))
+	}
+	if len(d.GroupID) != 32 {
+		return fmt.Errorf("tenantclient: the database group id must be 32 bytes, got %d", len(d.GroupID))
+	}
+	if allZero(d.GroupID) {
+		return fmt.Errorf("tenantclient: the database group id must not be all zero")
+	}
+	if d.StorageBytes == 0 || d.MemoryBytes <= 0 || d.NanoCPUs <= 0 || d.PidsLimit <= 0 {
+		return fmt.Errorf("tenantclient: the database limits must be positive")
+	}
+	return nil
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // FunctionInputs is the function block of a serverless spec (ADR-045 Amendment 5).
@@ -189,8 +241,22 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		if err := ValidateFunction(*inputs.Function); err != nil {
 			return nil, err
 		}
-	} else if inputs.Image == "" {
+	} else if inputs.Image == "" && inputs.Database == nil {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
+	}
+	if inputs.Database != nil {
+		if inputs.Function != nil {
+			return nil, fmt.Errorf("tenantclient: a database spec cannot also be a function")
+		}
+		if err := ValidateDatabase(*inputs.Database); err != nil {
+			return nil, err
+		}
+		if inputs.Image != "" && inputs.Image != inputs.Database.Image {
+			return nil, fmt.Errorf("tenantclient: a database spec's image is its database image")
+		}
+		if !sameNames(inputs.Secrets, DatabaseSecretNames) {
+			return nil, fmt.Errorf("tenantclient: a database spec carries exactly the secrets %v", DatabaseSecretNames)
+		}
 	}
 	if inputs.GPUCount < 0 || inputs.GPUCount > MaxGPUsPerWorkload {
 		return nil, fmt.Errorf("tenantclient: the GPU count must be between 0 and %d, got %d", MaxGPUsPerWorkload, inputs.GPUCount)
@@ -218,6 +284,23 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
+	}
+	if inputs.Database != nil {
+		request.Image = inputs.Database.Image
+		request.Database = &agentv1.DatabaseBlock{
+			Engine:       "postgres",
+			Version:      18,
+			Image:        inputs.Database.Image,
+			Members:      1,
+			StorageBytes: inputs.Database.StorageBytes,
+			MemoryBytes:  inputs.Database.MemoryBytes,
+			NanoCpus:     inputs.Database.NanoCPUs,
+			PidsLimit:    inputs.Database.PidsLimit,
+			Username:     "tenant",
+			Database:     "app",
+			ServerKey:    append([]byte(nil), inputs.Database.ServerKey...),
+			GroupId:      append([]byte(nil), inputs.Database.GroupID...),
+		}
 	}
 	if inputs.Function != nil {
 		request.Function = &agentv1.FunctionSpec{
@@ -268,4 +351,21 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 // lease's resource_hash becomes.
 func SpecHash(specBytes []byte) ([32]byte, error) {
 	return specdomain.Commitment(specBytes)
+}
+
+// sameNames reports whether the secrets carry exactly the names given, each once.
+func sameNames(secrets []tenantsecrets.Secret, names []string) bool {
+	if len(secrets) != len(names) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, secret := range secrets {
+		seen[secret.Name] = true
+	}
+	for _, name := range names {
+		if !seen[name] {
+			return false
+		}
+	}
+	return len(seen) == len(names)
 }

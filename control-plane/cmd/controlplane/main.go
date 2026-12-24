@@ -94,6 +94,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("parse Redis URL: %w", err)
 	}
+	if err := checkRedisAuthentication(redisOptions); err != nil {
+		return err
+	}
 	redisClient := redis.NewClient(redisOptions)
 	defer redisClient.Close()
 	if err := redisClient.Ping(pingCtx).Err(); err != nil {
@@ -269,6 +272,8 @@ func run() error {
 	// validation/hashing/persistence path a `workloadctl submit` gRPC
 	// call would.
 	workloadService := workloadapi.NewService(workloadRepository)
+	// A RUNNING report from the Agent is applied only once its lease is Active on chain.
+	workloadService = workloadService.WithLeaseActiveChecker(registrar)
 	// ADR-033 §7: the operator-configured, narrow guest-image allowlist a
 	// VM workload's image URL must match -- comma-separated host/path
 	// prefixes (e.g. "https://cloud-images.ubuntu.com/,https://cloud.debian.org/images/cloud/"),
@@ -342,6 +347,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Provider Agent client: %w", err)
 	}
+	// The same development switch as the join: Agent endpoints may resolve to internal addresses
+	// only on the dev stack, never on a network with real providers.
+	agentClient.SetAllowInternal(strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true"))
 	logPortalKey(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"))
 	// pallet-resource-market's on-chain Offers are published by each Agent with
 	// its own key (announce_offer, ADR-049 §2 / issue #337): the Control Plane
@@ -392,6 +400,7 @@ func run() error {
 		// under-deliver once its traffic is encapsulated. SetOverlay flips
 		// both itself; there is no separate ranker call to make here.
 		worker.SetOverlay(overlay)
+		workloadService.RequireOverlay()
 		slog.Info("WireGuard workload overlay enabled", "interface", interfaceName, "first_port", firstPort, "last_port", lastPort)
 	}
 	// ADR-035 §3 / issue #170: without this, DEPLOYING dispatch never
@@ -404,10 +413,10 @@ func run() error {
 	worker.SetSecurityGroupResolver(neutron.NewPostgresPortSecurityResolver(neutron.NewPostgresPortRepository(pool), neutron.NewPostgresSecurityGroupRepository(pool)))
 	go worker.Run(ctx)
 	// ADR-038 §2 / issue #50: give back the on-chain capacity of workloads
-	// that ended FAILED. Runs whether or not the on-chain scheduling flag is
-	// on -- it only ever acts on FAILED rows holding a chain-allocated lease
-	// (none exist while the feature has never been used), and a lease
-	// scheduled before the flag was turned off must still be released.
+	// that no longer run. Runs whether or not the on-chain scheduling flag is
+	// on: a lease scheduled before the flag was turned off must still be
+	// released.
+	go orchestrator.NewKeepDataStopper(workloadRepository, directory, agentClient).Run(ctx)
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
@@ -594,6 +603,24 @@ func run() error {
 func safeHTTPListener(address string) (net.Listener, error) {
 	return loopbackHTTPListener(address, "OPENINFRA_DEV_DASHBOARD_INSECURE",
 		"dashboard without authentication must bind to loopback; local Compose may explicitly set OPENINFRA_DEV_DASHBOARD_INSECURE=true")
+}
+
+// checkRedisAuthentication refuses a Redis reached over a network without a
+// password. Loopback and Unix sockets stay on this machine, and local Compose
+// sets its own flag, as it does for the listeners below.
+func checkRedisAuthentication(options *redis.Options) error {
+	if options.Password != "" || options.Network == "unix" ||
+		strings.EqualFold(os.Getenv("OPENINFRA_DEV_REDIS_INSECURE"), "true") {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(options.Addr)
+	if err != nil {
+		return fmt.Errorf("parse Redis address: %w", err)
+	}
+	if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return errors.New("REDIS_URL must carry a password unless Redis is on loopback; local Compose may explicitly set OPENINFRA_DEV_REDIS_INSECURE=true")
 }
 
 // loopbackHTTPListener is safeHTTPListener's general form, reused by
