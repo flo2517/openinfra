@@ -189,6 +189,13 @@ pub struct VolumeRetention {
     /// The volume's size limit in bytes: what the retained volume takes from the provider's disk.
     #[serde(default)]
     pub volume_bytes: i64,
+    /// DP77: how long the volume is kept once the chain's clock first reads it as ended: the retention
+    /// period for a database that ran, zero for one that never started.
+    #[serde(default)]
+    pub chain_period_secs: i64,
+    /// DP77: the finalized chain time at which the volume may go, set at the first sweep after the end.
+    #[serde(default)]
+    pub chain_until: Option<i64>,
 }
 
 /// Every retention entry by workload id, an undecodable one as its own error (DP80c).
@@ -2043,6 +2050,53 @@ impl LocalState {
         Ok(Some(entry))
     }
 
+    /// DP77: sets how long the volume is kept once the chain reads it as ended. A deadline already set stays.
+    pub fn set_volume_chain_period(
+        &self,
+        workload_id: &str,
+        period_secs: i64,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
+            return Ok(());
+        };
+        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
+        if entry.chain_until.is_none() {
+            entry.chain_period_secs = period_secs;
+            self.retention
+                .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+            self.retention.flush()?;
+        }
+        Ok(())
+    }
+
+    /// DP77: anchors the volume's end in the finalized chain's time: the first reading after the end plus its
+    /// period. An anchor already set stays. Returns the entry, if there is one.
+    pub fn anchor_volume_chain(
+        &self,
+        workload_id: &str,
+        chain_now: i64,
+    ) -> Result<Option<VolumeRetention>, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
+            return Ok(None);
+        };
+        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
+        if entry.chain_until.is_none() {
+            entry.chain_until = Some(chain_now.saturating_add(entry.chain_period_secs));
+            self.retention
+                .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+            self.retention.flush()?;
+        }
+        Ok(Some(entry))
+    }
+
     /// ADR-075 Amendment 2: the database that holds (tenant, group id) on this Agent, if any.
     pub fn database_group_holder(
         &self,
@@ -2410,6 +2464,8 @@ impl LocalState {
                     "{id} has no volume retention: it is not stopped"
                 )));
             }
+            // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
+            self.set_volume_chain_period(id, DATABASE_VOLUME_RETENTION_SECS)?;
             let mut record = self.workload(id)?;
             record.phase = WorkloadPhase::Retained;
             self.store_workload(&record)?;
@@ -3452,6 +3508,8 @@ mod tests {
                         volume_name: format!("vol-{id}"),
                         retained_until: None,
                         volume_bytes: 1,
+                        chain_period_secs: 0,
+                        chain_until: None,
                     },
                 )
                 .expect("retention");
@@ -3968,6 +4026,12 @@ mod event_head_tests {
 /// The prefix of a database's record id (DP10): a tenant's workload id is always a plain UUID, so
 /// no record with this prefix is one of a lease's workloads.
 pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
+
+/// DP81: the one name of a database's data volume, from its record id. Placement, the start that mounts it
+/// again, and the sweep that deletes it all use this function.
+pub fn database_volume_name(record_id: &str) -> String {
+    format!("openinfra-pgdata-{record_id}")
+}
 
 /// Whether a local-state record belongs to a managed database rather than a workload.
 /// DP44: the secret folder that holds a managed database's CA key. It is named from the database's

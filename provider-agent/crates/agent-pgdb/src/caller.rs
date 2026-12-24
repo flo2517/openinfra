@@ -113,7 +113,10 @@ pub fn spec_from_block(
     Ok(PgSpec {
         workload_id,
         image: block.image.clone(),
-        volume_name: format!("openinfra-pgdata-{workload_id}"),
+        // DP81: the record id names the volume, the same name the start and the sweep use.
+        volume_name: agent_core::local_state::database_volume_name(&crate::database_secret_key(
+            workload_id,
+        )),
         memory_bytes: block.memory_bytes,
         nano_cpus: block.nano_cpus,
         pids_limit: block.pids_limit,
@@ -284,6 +287,8 @@ pub async fn place_with_material(
                 volume_name: spec.volume_name.clone(),
                 retained_until: None,
                 volume_bytes: spec.disk_limits.volume_bytes,
+                chain_period_secs: 0,
+                chain_until: None,
             },
         )
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
@@ -298,6 +303,10 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
+    // DP76: the marker goes down before the container is created, so a crash in between still counts as ran.
+    path.state
+        .note_container_created(&key)
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
     match crate::provision_with_material(engine, store, &spec, &password, &placement, material)
         .await
     {
@@ -396,6 +405,10 @@ pub async fn withdraw(
                 path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
             )
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+        // DP77: the chain's clock adds the retention period to its first reading after the withdraw.
+        path.state
+            .set_volume_chain_period(&id, agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS)
+            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     }
     // BR17: the CA key goes with the database, at its withdraw.
     store
@@ -447,7 +460,7 @@ fn phase_now(state: &LocalState, workload_id: &str) -> Option<WorkloadPhase> {
 
 /// The volume a database container mounts, derived from its record id (see `place`).
 pub fn database_volume_name(workload_id: &str) -> String {
-    format!("openinfra-pgdata-{workload_id}")
+    agent_core::local_state::database_volume_name(workload_id)
 }
 
 /// DP49: whether the write fence of this database allows writes now, from the gate's own state.

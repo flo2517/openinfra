@@ -24,6 +24,23 @@ struct FakeEngine {
     fail_isolation: bool,
     fail_disk_quota: bool,
     volume_sizes: Mutex<Vec<Option<i64>>>,
+    /// The volumes this fake holds (created by `ensure_volume`, removed by a wipe).
+    volumes: Mutex<Vec<String>>,
+    /// The volume names each start mounts, as Docker is asked to mount them.
+    start_mounts: Mutex<Vec<String>>,
+    /// The volumes a wipe has removed, in order.
+    removed: Mutex<Vec<String>>,
+    /// Volumes a wipe refuses (DP82).
+    refused_wipes: Mutex<Vec<String>>,
+    /// Volumes a container still names (DP78).
+    volumes_in_use: Mutex<Vec<String>>,
+    /// When set, a wipe announces itself and waits until released (DP79, DP83).
+    wipe_gate: Mutex<
+        Option<(
+            std::sync::Arc<tokio::sync::Notify>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+    >,
 }
 
 /// The group step, counted: it runs once per start that reaches it.
@@ -96,6 +113,12 @@ impl ContainerEngine for FakeEngine {
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("start".into());
+        if let agent_core::gate::StartMounts::Volumes(names) = _mounts {
+            self.start_mounts
+                .lock()
+                .unwrap()
+                .extend(names.iter().map(|name| name.to_string()));
+        }
         if self.start_fails.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ExecutorError::Engine(
                 "the groups could not be applied".into(),
@@ -107,9 +130,30 @@ impl ContainerEngine for FakeEngine {
         self.calls.lock().unwrap().push("stop".into());
         Ok(())
     }
-    async fn remove_volume_securely(&self, _name: &str) -> Result<(), ExecutorError> {
+    async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove_volume".into());
+        let gate = self.wipe_gate.lock().unwrap().clone();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        if self.refused_wipes.lock().unwrap().iter().any(|v| v == name) {
+            return Err(ExecutorError::Engine("the volume is busy".into()));
+        }
+        self.volumes.lock().unwrap().retain(|v| v != name);
+        self.removed.lock().unwrap().push(name.to_string());
         Ok(())
+    }
+    async fn volume_in_use(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self
+            .volumes_in_use
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v == name))
+    }
+    async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self.volumes.lock().unwrap().iter().any(|v| v == name))
     }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
         if self
@@ -177,6 +221,7 @@ impl ContainerEngine for FakeEngine {
         size_bytes: Option<i64>,
     ) -> Result<(), ExecutorError> {
         self.volume_sizes.lock().unwrap().push(size_bytes);
+        self.volumes.lock().unwrap().push(_name.to_string());
         if self.fail_volume {
             return Err(ExecutorError::InvalidRequest("volume refused".into()));
         }
@@ -1016,6 +1061,7 @@ mod caller_tests {
     };
     use agent_api::proto::DatabaseBlock;
     use agent_core::local_state::{LocalState, WorkloadPhase};
+    use std::sync::Arc;
 
     struct Epoch(Result<Observation<String>, ()>);
     impl EpochReader for Epoch {
@@ -1100,6 +1146,320 @@ mod caller_tests {
         ));
         assert!(!gate(&path(false, &e, &a), None).unwrap());
         assert!(gate(&path(true, &e, &a), Some(&b)).unwrap());
+    }
+
+    fn executor_on(
+        engine: &Arc<FakeEngine>,
+        state: &Arc<LocalState>,
+    ) -> agent_executor::DockerExecutor {
+        agent_executor::DockerExecutor::with_engine(
+            engine.clone(),
+            state.clone(),
+            agent_core::ExecutorSettings::default(),
+        )
+        .expect("executor")
+    }
+
+    /// A chain clock whose reading the test sets.
+    struct Clock(std::sync::Mutex<Option<i64>>);
+
+    #[async_trait]
+    impl agent_executor::FinalizedClock for Clock {
+        async fn finalized_unix(&self) -> Option<i64> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// A local state the placement and a real executor share, so the sweep sees what the placement wrote.
+    fn real_state() -> Arc<LocalState> {
+        let dir = std::env::temp_dir().join(format!("pgdb-real-{}", Uuid::new_v4()));
+        Arc::new(LocalState::open(&dir).expect("state"))
+    }
+
+    fn path_on<'a>(
+        state: &'a LocalState,
+        epochs: &'a Epoch,
+        policy: &'a agent_executor::TenantNetworkPolicy,
+    ) -> DatabasePath<'a> {
+        DatabasePath {
+            me: "agent-a".into(),
+            enabled: true,
+            container_bytes: 1 << 30,
+            max_staleness_ms: 10_000,
+            wall_unix: 1_700_000_000,
+            epochs,
+            board: None,
+            operations: None,
+            policy,
+            state,
+            max_workloads: 8,
+            disk_capacity_bytes: 1 << 40,
+        }
+    }
+
+    /// A database of `tenant` placed for `lease`, in `group`, and started, as the start pass starts it.
+    async fn placed_and_running(
+        engine: &FakeEngine,
+        st: &SecretStore,
+        path: &DatabasePath<'_>,
+        tenant: TenantAccount,
+        lease: &str,
+        group: u8,
+    ) -> (PgInstance, String) {
+        let mut b = block();
+        b.group_id = vec![group; 32];
+        let (instance, _) = place(
+            engine,
+            st,
+            path,
+            Some(&b),
+            lease,
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let id = crate::database_secret_key(database_key(&tenant, lease));
+        engine
+            .start(
+                &instance.container_id,
+                agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
+            )
+            .await
+            .expect("started");
+        (instance, id)
+    }
+
+    /// DP76 and DP81: what a real placement writes. The run marker is written, and the volume it names is the
+    /// one a start mounts again.
+    #[tokio::test]
+    async fn a_real_placement_records_a_run_and_names_the_volume_its_start_mounts() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("real-1");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let (instance, _) = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let id = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        assert!(
+            state.container_was_created(&id).unwrap(),
+            "DP76: a placed database does not record that it ran"
+        );
+        assert_eq!(
+            instance.volume_name,
+            crate::caller::database_volume_name(&id),
+            "DP81: the placement names a volume that a start does not mount"
+        );
+        assert!(state
+            .volume_retentions()
+            .unwrap()
+            .iter()
+            .any(|(key, entry)| key == &id && entry.volume_name == instance.volume_name));
+    }
+
+    /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
+    /// the chain's clock, and when the volume goes, its group claim goes with it.
+    #[tokio::test]
+    async fn a_database_that_ran_is_kept_for_the_retention_on_the_chain_clock_then_wiped_and_released(
+    ) {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-2");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdraw"));
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a database that ran lost its volume at the withdraw"
+        );
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
+        let retention = agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() = Some(1_000_000 + retention - 1);
+        assert!(
+            executor
+                .sweep_expired_database_volumes()
+                .await
+                .unwrap()
+                .is_empty(),
+            "the volume went before the retention had passed on the chain"
+        );
+        *clock.0.lock().unwrap() = Some(1_000_000 + retention);
+        assert_eq!(
+            executor.sweep_expired_database_volumes().await.unwrap(),
+            vec![id.clone()]
+        );
+        assert_eq!(
+            engine.removed.lock().unwrap().clone(),
+            vec![instance.volume_name.clone()]
+        );
+        assert!(
+            state
+                .database_group_claims()
+                .unwrap()
+                .iter()
+                .all(|claim| claim.2 != id),
+            "DP80: the group claim is still held after the volume is gone"
+        );
+        assert!(state
+            .volume_retentions()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key != &id));
+    }
+
+    /// DP82 on the real path: a volume that cannot be wiped does not stop the next one from going.
+    #[tokio::test]
+    async fn a_volume_that_cannot_be_wiped_does_not_hold_up_the_others() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-3");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (stuck, _) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        let (_, _) = placed_and_running(&engine, &st, &p, tenant, "lease-2", 8).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .unwrap());
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-2")
+            .await
+            .unwrap());
+        engine
+            .refused_wipes
+            .lock()
+            .unwrap()
+            .push(stuck.volume_name.clone());
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() =
+            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+
+        let removed = executor.sweep_expired_database_volumes().await.unwrap();
+
+        assert_eq!(removed.len(), 1, "the other volume was not deleted");
+        let wiped = engine.removed.lock().unwrap().clone();
+        assert_eq!(wiped.len(), 1);
+        assert_ne!(wiped[0], stuck.volume_name);
+    }
+
+    /// DP83 on the real path: a wipe that takes long does not hold the lease pass.
+    #[tokio::test]
+    async fn a_long_wipe_does_not_hold_up_the_lease_pass() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-4");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (_, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .unwrap());
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = Arc::new(executor_on(&engine, &state).with_chain_clock(clock.clone()));
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() =
+            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *engine.wipe_gate.lock().unwrap() = Some((started.clone(), release.clone()));
+
+        let sweeping = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.sweep_expired_database_volumes().await })
+        };
+        started.notified().await;
+        let pass = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.enforce_lease_expiry(std::time::SystemTime::now()),
+        )
+        .await;
+        assert!(pass.is_ok(), "the lease pass waited for the wipe");
+        assert!(pass.unwrap().is_ok());
+        release.notify_one();
+        assert_eq!(sweeping.await.unwrap().unwrap(), vec![id]);
+    }
+
+    /// DP79 on the real path: an Agent that stops in the middle of a wipe does the wipe again, to the end, when
+    /// it next runs, and the reservation of the first run does not stay behind.
+    #[tokio::test]
+    async fn a_wipe_cut_short_is_done_again_by_the_next_pass() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-5");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .unwrap());
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = Arc::new(executor_on(&engine, &state).with_chain_clock(clock.clone()));
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() =
+            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *engine.wipe_gate.lock().unwrap() = Some((started.clone(), release));
+
+        let sweeping = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.sweep_expired_database_volumes().await })
+        };
+        started.notified().await;
+        sweeping.abort();
+        let _ = sweeping.await;
+        *engine.wipe_gate.lock().unwrap() = None;
+
+        assert_eq!(
+            executor.sweep_expired_database_volumes().await.unwrap(),
+            vec![id]
+        );
+        assert_eq!(
+            engine.removed.lock().unwrap().clone(),
+            vec![instance.volume_name.clone()]
+        );
     }
 
     #[tokio::test]
@@ -2579,6 +2939,8 @@ mod caller_tests {
                         volume_name: format!("v-{n}"),
                         retained_until: None,
                         volume_bytes: 1 << 30,
+                        chain_period_secs: 0,
+                        chain_until: None,
                     },
                 )
                 .unwrap();
