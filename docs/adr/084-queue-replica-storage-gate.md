@@ -197,3 +197,53 @@ Open until accepted: the exact certificate fields and their encoding, and the re
   branch, and it is not needed for the repair PRs.
 - TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
 - The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.
+
+## Amendment 4: replacing one replica of a queue (design, proposed, no code)
+
+A replica that is lost is replaced by a new one, with the queue's entries carried over. Nothing here is built yet. Quorum numbers
+as in this ADR: R = 5 replicas, W = 3 confirmations.
+
+Steps, in order:
+
+1. **Freeze.** The owner signs a freeze for queue Q at version v. Each survivor that receives it writes it to disk, then
+   answers with a signed statement: its tip at freeze (sequence and entry hash). From then on it accepts no append under v. It
+   still serves reads, receives and acks. The freeze needs at least three of the four survivors to answer. With fewer, the
+   owner aborts and nothing has changed.
+2. **Fix P.** P is the highest sequence that any frozen survivor holds with a valid producer signature and a valid chain link,
+   and never higher than the highest tip in the signed freeze statements. Why three of four: an entry confirmed by the lost
+   replica and two survivors sits on two survivors; a three-of-four freeze misses at most one of them.
+3. **Carry over.** During a freeze, a survivor's repair takes every body up to P that verifies (producer signature, chain link,
+   the answering node's certificate) from any frozen peer, even if one peer holds it. This is a rule for the freeze only; it
+   does not return a vote to a replica that lost its disk (QG100). Two valid bodies at one sequence are a fork: both are kept,
+   the fork is reported, and nothing is chosen.
+4. **Commit.** The owner signs version v+1 with the new replica list, P, and the hash of each survivor's freeze statement, and
+   puts the commitment on chain. The chain refuses the commit unless three survivors' freeze statements are present, and each
+   of them reaches P.
+5. **Newcomer.** The newcomer stores what it receives. It signs nothing that counts until it holds every entry up to P and reads
+   not-held after P. Then it writes its caught-up marker, as in repair.
+6. **After the commit.** The survivors act on v+1 only, once the chain shows it. A node frozen at v that sees v+1 moves on, and
+   never returns to v.
+
+Why the two sets cannot confirm side by side: old quorum {lost, s1, s2} and new quorum {newcomer, s3, s4} share nobody. Safety comes
+from steps 2 and 5: P covers every entry that an old quorum could have confirmed, and the newcomer confirms nothing until it holds
+those entries too. A survivor that slept through the freeze can confirm under v only with three votes, and after a three-of-four
+freeze only one old node is unfrozen, so it cannot.
+
+Stopping halfway:
+- Before the commit: the owner signs an unfreeze at version v, and survivors resume appends. Nothing is lost; the owner retries.
+- After the commit: the survivors carry on at v+1; they need three of them caught up to P.
+- Never neither: before the commit the old set is the only one that can confirm, and after it the new set is.
+
+Cases the design must answer:
+- **A producer signs two bodies and blocks the change.** The change does not wait for the producer. The freeze statements name
+  each survivor's tip, so two bodies at one sequence are seen as a fork at or below P, both kept and reported. The commit goes on.
+  The producer's own chain stops (ADR-060 fork rule); the queue does not.
+- **A survivor raises P without end.** P is capped by the freeze statements that the owner received, so no survivor can raise it
+  afterwards. A survivor cannot invent a body: a body needs the producer's signature. A survivor that holds more bodies than the
+  others cannot move P above its own signed tip.
+
+The producer sees "this queue is being replaced, try again" while frozen. It never sees an acknowledgement for an entry that is not
+confirmed under v.
+
+Open: the freeze, unfreeze and statement formats (signed core, domain strings); the producer's status code; the owner's resume
+command.
