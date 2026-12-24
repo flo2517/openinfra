@@ -1193,6 +1193,15 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             req.workload_id
         );
 
+        if req.workload_id.is_empty() || req.workload_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid workload id"));
+        }
+        // As for `stop_keeping_data`: no deployment that comes later, or that
+        // was still waiting, starts it.
+        self.local_state
+            .give_up_workload(&req.workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+
         let (tx, rx) = oneshot::channel();
 
         let attested_workload_id = req.workload_id.clone();
@@ -2327,6 +2336,48 @@ mod tests {
         assert_eq!(sent.len(), 1, "only what ran and was stopped");
         assert_eq!(sent[0].event_type, "STOPPED");
         assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
+    }
+
+    #[tokio::test]
+    async fn no_deployment_starts_after_a_stop() {
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(
+            Arc::new(NoopExecutor),
+            event_bus,
+            Arc::new(RecordingEvents::default()),
+        );
+        let local_state = server.local_state.clone();
+        let waiting = |id: &str| workload_record(id, "9", WorkloadPhase::Provisioning);
+        // Refused from before the stop runs, so none slips in behind it.
+        let refused = {
+            let local_state = local_state.clone();
+            let waiting = waiting("unknown");
+            tokio::spawn(async move {
+                let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await else {
+                    panic!("expected a stop");
+                };
+                let reserved = local_state.reserve_workload(&waiting, 8);
+                let _ = responder.send(Ok(()));
+                matches!(reserved, Err(LocalStateError::WorkloadGivenUp(_)))
+            })
+        };
+        let stop = |workload_id: String| {
+            provider_agent_service_server::ProviderAgentService::stop(
+                &server,
+                Request::new(StopRequest { workload_id }),
+            )
+        };
+
+        for bad in [String::new(), "w".repeat(65)] {
+            let error = stop(bad).await.expect_err("invalid id");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
+        let answer = stop("unknown".to_string()).await.expect("answer");
+        assert!(answer.into_inner().success);
+        assert!(refused.await.expect("joined"));
+        local_state
+            .reserve_workload(&waiting("another"), 8)
+            .expect("another workload");
     }
 
     #[tokio::test]

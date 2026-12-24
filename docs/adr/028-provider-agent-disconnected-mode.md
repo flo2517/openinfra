@@ -236,7 +236,8 @@ construction, not by a race-prone ordering convention layered on top.
   stopped it becomes `Failed`, and with no answer it stays `Lost`.
 - **A tenant's stop of a failed workload deletes what was kept** (added 2026-12-24). The Control Plane
   records it and sends a plain `Stop` at each sweep until the Agent answers, also to an Agent that was
-  away. `Stop` fails while the container could not be removed, so that it is sent again.
+  away. `Stop` fails while the container or one of its volumes could not be removed, so that it is sent
+  again. It also refuses every later deployment of that workload id, as `StopKeepingData` does.
 
 ### 5. Partition vs. genuine death: explicitly not distinguishable, and this ADR does not pretend otherwise
 
