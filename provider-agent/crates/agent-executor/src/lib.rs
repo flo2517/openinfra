@@ -210,6 +210,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn prepare_image(&self, _image: &str) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// Whether `image` is already present under its pinned digest, so that a deploy needs no pull
+    /// and takes no pull slot (PQ3a). An engine with nothing to pull keeps this default.
+    async fn image_present(&self, _image: &str) -> bool {
+        false
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -441,6 +446,24 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
 /// digit first).
 /// IP1: the longest wait for an image inspect.
 const IMAGE_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a pull may stay silent after an event with this status (PQ3b). Downloads report
+/// progress often, so a silent download is a stalled registry. Verifying and extracting, and
+/// anything else, may be quiet for longer. The first event is bounded too: the manifest fetch.
+const DOWNLOAD_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const PHASE_SILENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn silence_limit_after(status: Option<&str>) -> std::time::Duration {
+    match status {
+        None => DOWNLOAD_SILENCE,
+        Some(status)
+            if status.starts_with("Pulling fs layer") || status.starts_with("Downloading") =>
+        {
+            DOWNLOAD_SILENCE
+        }
+        Some(_) => PHASE_SILENCE,
+    }
+}
 
 /// ADR-052 §1: a container image is valid only as `name@sha256:<64 lowercase
 /// hex>`. Returns the name and the digest, or `None` for a tag-only,
@@ -901,14 +924,28 @@ impl BollardEngine {
             from_image: image.to_string(),
             ..Default::default()
         };
+        // PQ3b: a registry that goes silent while the layers download is given up on after
+        // DOWNLOAD_SILENCE. Verifying and extracting may be quiet for much longer on a slow disk,
+        // so the limit after those events is PHASE_SILENCE. Each event sets the limit for the next.
         let mut stream = self.docker.create_image(Some(options), None, None);
         let pull = async {
-            while let Some(event) = stream.next().await {
-                event.map_err(|error| {
-                    ExecutorError::Engine(format!("pulling image {image}: {error}"))
-                })?;
+            let mut limit = silence_limit_after(None);
+            loop {
+                match tokio::time::timeout(limit, stream.next()).await {
+                    Err(_) => {
+                        return Err(ExecutorError::Engine(format!(
+                            "no progress for {limit:?} pulling image {image}"
+                        )))
+                    }
+                    Ok(None) => return Ok(()),
+                    Ok(Some(event)) => {
+                        let info = event.map_err(|error| {
+                            ExecutorError::Engine(format!("pulling image {image}: {error}"))
+                        })?;
+                        limit = silence_limit_after(info.status.as_deref());
+                    }
+                }
             }
-            Ok(())
         };
         tokio::time::timeout(IMAGE_PULL_TIMEOUT, pull)
             .await
@@ -1490,6 +1527,14 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 impl ContainerEngine for BollardEngine {
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
         self.ensure_pinned_image_present(image).await
+    }
+
+    async fn image_present(&self, image: &str) -> bool {
+        // Docker answers for a pinned reference only when it holds that digest.
+        matches!(
+            tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image)).await,
+            Ok(Ok(_))
+        )
     }
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -2202,12 +2247,68 @@ pub trait WorkloadObserver: Send + Sync {
 /// An image pull in progress, outside `operation_lock` (see `deploy_pulling_outside_lock`).
 struct PullEntry {
     tenant: Option<[u8; 32]>,
-    cancel: tokio::sync::watch::Sender<bool>,
+    cancel: tokio::sync::watch::Sender<PullCancel>,
+    since: tokio::time::Instant,
+}
+
+/// How a pull ends early: a Stop of its workload, or a newer deployment taking its place (PQ3c).
+/// A pull that is `Evicted` no longer counts against the limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullCancel {
+    Running,
+    Stopped,
+    Evicted,
 }
 
 /// Image pulls at once on this Agent, and how many of them one tenant may hold.
 const MAX_PULLS_IN_FLIGHT: usize = 4;
 const MAX_PULLS_PER_TENANT: usize = 2;
+/// A pull at least this old can give its place to a newcomer when the Agent's pulls are full (PQ3c).
+const PULL_EVICT_AGE: Duration = Duration::from_secs(60);
+
+/// Whether a pull still holds its place (it has not been evicted).
+fn live(pull: &PullEntry) -> bool {
+    *pull.cancel.borrow() == PullCancel::Running
+}
+
+/// PQ3c: when every pull slot is taken, the oldest pull of the tenant holding the most pulls gives
+/// its place to a newcomer of another tenant holding fewer. Only a pull older than PULL_EVICT_AGE is
+/// given up. Returns whether a place was freed.
+fn give_place_to_newcomer(
+    pulls: &mut HashMap<String, PullEntry>,
+    newcomer: Option<[u8; 32]>,
+) -> bool {
+    let mut counts: HashMap<Option<[u8; 32]>, usize> = HashMap::new();
+    for pull in pulls.values().filter(|pull| live(pull)) {
+        *counts.entry(pull.tenant).or_default() += 1;
+    }
+    let newcomer_count = counts.get(&newcomer).copied().unwrap_or(0);
+    let Some(largest) = counts.values().copied().max() else {
+        return false;
+    };
+    if largest <= newcomer_count {
+        return false;
+    }
+    let now = tokio::time::Instant::now();
+    let victim = pulls
+        .iter()
+        .filter(|(_, pull)| {
+            live(pull)
+                && counts.get(&pull.tenant).copied() == Some(largest)
+                && now.duration_since(pull.since) >= PULL_EVICT_AGE
+        })
+        .min_by_key(|(_, pull)| pull.since)
+        .map(|(id, _)| id.clone());
+    match victim {
+        Some(id) => {
+            if let Some(pull) = pulls.get(&id) {
+                let _ = pull.cancel.send_replace(PullCancel::Evicted);
+            }
+            true
+        }
+        None => false,
+    }
+}
 
 pub struct DockerExecutor {
     engine: Arc<dyn ContainerEngine>,
@@ -4460,9 +4561,10 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        let image_held = self.image_held_locally(&request).await;
         let pull = {
             let _guard = self.operation_lock.lock().await;
-            self.reserve_before_pull(&request, tenant)?
+            self.reserve_before_pull(&request, tenant, image_held)?
         };
         self.finish_deploy(request, tenant, pull).await
     }
@@ -4473,14 +4575,23 @@ impl DockerExecutor {
         &self,
         request: DeployRequest,
         tenant: Option<TenantAccount>,
-        pull: Option<(String, tokio::sync::watch::Receiver<bool>)>,
+        pull: Option<(String, tokio::sync::watch::Receiver<PullCancel>)>,
     ) -> Result<String> {
         let workload_id = request.workload_id.clone();
         if let Some((image, cancelled)) = pull {
+            let state = cancelled.clone();
             if let Err(error) = self
                 .pull_outside_lock(&workload_id, &image, cancelled)
                 .await
             {
+                if *state.borrow() == PullCancel::Evicted {
+                    // PQ3c: a newer deployment took this pull's place. Busy, not failed: the record
+                    // stays as it is and the Control Plane retries this deployment later.
+                    return Err(agent_api::BusyRefusal(format!(
+                        "the image pull of workload {workload_id} gave its place to a newer deployment; try again"
+                    ))
+                    .into());
+                }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
                 return Err(error.into());
@@ -4500,16 +4611,34 @@ impl DockerExecutor {
     }
 
     /// The reason a new pull cannot start now under the Agent's pull limits, or None when it can.
+    /// When the Agent's pulls are all taken, a newcomer may take the place of an old pull (PQ3c).
     fn pull_refusal(&self, tenant: Option<[u8; 32]>) -> Option<&'static str> {
-        let pulls = self.pulls.lock().expect("pulls lock");
-        if pulls.len() >= MAX_PULLS_IN_FLIGHT {
-            Some("this Agent has as many image pulls in progress as it allows; retry later")
-        } else if pulls.values().filter(|pull| pull.tenant == tenant).count()
+        let mut pulls = self.pulls.lock().expect("pulls lock");
+        if pulls
+            .values()
+            .filter(|pull| pull.tenant == tenant && live(pull))
+            .count()
             >= MAX_PULLS_PER_TENANT
         {
-            Some("this tenant has its share of image pulls in progress; retry later")
-        } else {
+            return Some("this tenant has its share of image pulls in progress; retry later");
+        }
+        if pulls.values().filter(|pull| live(pull)).count() < MAX_PULLS_IN_FLIGHT {
+            return None;
+        }
+        if give_place_to_newcomer(&mut pulls, tenant) {
             None
+        } else {
+            Some("this Agent has as many image pulls in progress as it allows; retry later")
+        }
+    }
+
+    /// Whether the request's image is already local. Asked outside `operation_lock`, so a slow
+    /// Docker answer does not hold the Agent's other operations; a request that cannot name an
+    /// image is not held and goes through the usual refusals.
+    async fn image_held_locally(&self, request: &DeployRequest) -> bool {
+        match self.deployment(request) {
+            Ok((_, spec)) => self.engine.image_present(&spec.image).await,
+            Err(_) => false,
         }
     }
 
@@ -4521,7 +4650,8 @@ impl DockerExecutor {
         &self,
         request: &DeployRequest,
         tenant: Option<TenantAccount>,
-    ) -> Result<Option<(String, tokio::sync::watch::Receiver<bool>)>> {
+        image_held: bool,
+    ) -> Result<Option<(String, tokio::sync::watch::Receiver<PullCancel>)>> {
         self.check_served_mirror_reference(request, tenant.as_ref())?;
         let (mut candidate, spec) = self.deployment(request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
@@ -4543,13 +4673,14 @@ impl DockerExecutor {
             ))
             .into());
         }
-        let needs_pull = self.state.workload(&workload_id).map_or(true, |record| {
-            record.container_id.is_none()
-                && !matches!(
-                    record.phase,
-                    WorkloadPhase::Stopping | WorkloadPhase::Stopped
-                )
-        });
+        let needs_pull = !image_held
+            && self.state.workload(&workload_id).map_or(true, |record| {
+                record.container_id.is_none()
+                    && !matches!(
+                        record.phase,
+                        WorkloadPhase::Stopping | WorkloadPhase::Stopped
+                    )
+            });
         if needs_pull {
             if let Some(reason) = self.pull_refusal(candidate.tenant) {
                 return Err(agent_api::BusyRefusal(reason.to_string()).into());
@@ -4566,14 +4697,19 @@ impl DockerExecutor {
         {
             return Ok(None);
         }
+        if !needs_pull {
+            // The image is held, so the deploy takes no pull slot: create() finds it locally.
+            return Ok(None);
+        }
         // Reserving changes neither the container nor a Stopping/Stopped phase, so the pull
         // checked above is the one taken here. Only pulls finishing can free a slot meanwhile.
-        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(PullCancel::Running);
         self.pulls.lock().expect("pulls lock").insert(
             workload_id.clone(),
             PullEntry {
                 tenant: candidate.tenant,
                 cancel,
+                since: tokio::time::Instant::now(),
             },
         );
         Ok(Some((spec.image, cancelled)))
@@ -4585,7 +4721,7 @@ impl DockerExecutor {
         &self,
         workload_id: &str,
         image: &str,
-        mut cancelled: tokio::sync::watch::Receiver<bool>,
+        mut cancelled: tokio::sync::watch::Receiver<PullCancel>,
     ) -> Result<(), ExecutorError> {
         const PULL_DEADLINE: Duration = Duration::from_secs(240);
         let pull = tokio::time::timeout(PULL_DEADLINE, self.engine.prepare_image(image));
@@ -4595,8 +4731,8 @@ impl DockerExecutor {
                     "timed out after {PULL_DEADLINE:?} pulling image {image}"
                 )))
             }),
-            _ = cancelled.wait_for(|stopped| *stopped) => Err(ExecutorError::InvalidRequest(format!(
-                "the image pull for workload {workload_id} was cancelled by its stop"
+            _ = cancelled.wait_for(|state| *state != PullCancel::Running) => Err(ExecutorError::InvalidRequest(format!(
+                "the image pull for workload {workload_id} was cancelled"
             ))),
         };
         self.pulls.lock().expect("pulls lock").remove(workload_id);
@@ -4606,7 +4742,7 @@ impl DockerExecutor {
     /// A Stop of a workload whose image is being pulled cancels that pull.
     fn cancel_pull(&self, workload_id: &str) {
         if let Some(pull) = self.pulls.lock().expect("pulls lock").get(workload_id) {
-            let _ = pull.cancel.send_replace(true);
+            let _ = pull.cancel.send_replace(PullCancel::Stopped);
         }
     }
 
@@ -4644,9 +4780,10 @@ impl Executor for DockerExecutor {
     /// The place is taken under the lock here; the pull and the start are the returned future.
     async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
         let workload_id = req.workload_id.clone();
+        let image_held = self.image_held_locally(&req).await;
         let reserved = {
             let _guard = self.operation_lock.lock().await;
-            self.reserve_before_pull(&req, None)
+            self.reserve_before_pull(&req, None, image_held)
         };
         Box::pin(async move {
             let result = match reserved {
@@ -5281,6 +5418,14 @@ mod tests {
 
         async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
             Ok(self.image_refs.lock().unwrap().clone())
+        }
+
+        async fn image_present(&self, image: &str) -> bool {
+            self.image_refs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|held| held == image)
         }
 
         async fn verify_isolation(&self) -> Result<(), ExecutorError> {
@@ -5919,6 +6064,164 @@ mod tests {
         );
         assert!(!engine.pulls_started.lock().unwrap().contains(&third_image));
         for (id, _) in &pulls {
+            executor.stop(id).await.expect("the pulling workload stops");
+        }
+    }
+
+    /// PQ3a: an image already held takes no pull slot. With the tenant's pull share full, a
+    /// deployment of a held image still goes ahead, and it starts no pull.
+    /// PQ3c: with every pull slot taken, an old pull of the tenant holding the most gives its place
+    /// to a newcomer. The victim is refused as busy, not failed, and keeps its record.
+    #[tokio::test]
+    async fn an_old_pull_of_the_largest_tenant_gives_its_place_to_a_newcomer_and_is_busy_not_failed(
+    ) {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut held = Vec::new();
+        for (digest, owner) in [('1', 1), ('2', 1), ('3', 2), ('4', 2)] {
+            let req = request_with_image(Uuid::new_v4(), digest);
+            engine.hang_pulls_of(&req.image);
+            let image = req.image.clone();
+            let id = req.workload_id.clone();
+            let executor2 = executor.clone();
+            let task = tokio::spawn(async move {
+                executor2
+                    .deploy_pulling_outside_lock(req, Some(tenant(owner)))
+                    .await
+            });
+            wait_until_pulled(&engine, &image).await;
+            held.push((id, task));
+        }
+        // Every pull is old enough to be given up.
+        for pull in executor.pulls.lock().unwrap().values_mut() {
+            pull.since -= PULL_EVICT_AGE + Duration::from_secs(1);
+        }
+        let newcomer = request_with_image(Uuid::new_v4(), '5');
+        let newcomer_image = newcomer.image.clone();
+        let newcomer_id = newcomer.workload_id.clone();
+        let newcomer_task = {
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                executor
+                    .deploy_pulling_outside_lock(newcomer, Some(tenant(3)))
+                    .await
+            })
+        };
+        wait_until_pulled(&engine, &newcomer_image).await;
+        // The oldest pull of tenant 1 (the first one started) is the victim.
+        let (victim_id, victim_task) = held.remove(0);
+        let refused = victim_task
+            .await
+            .expect("the victim's task ends")
+            .expect_err("the victim gives up its place");
+        assert!(
+            refused.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "the victim is refused as busy"
+        );
+        let victim_record = executor
+            .state
+            .workload(&victim_id)
+            .expect("the victim keeps its record");
+        assert_ne!(
+            victim_record.phase,
+            WorkloadPhase::Failed,
+            "the victim is not failed"
+        );
+        executor
+            .stop(&newcomer_id)
+            .await
+            .expect("the newcomer's pull is stopped");
+        let _ = newcomer_task.await;
+        for (id, _) in &held {
+            executor.stop(id).await.expect("the remaining pulls stop");
+        }
+    }
+
+    /// PQ3c: a pull younger than PULL_EVICT_AGE keeps its place; the newcomer is refused as busy.
+    #[tokio::test]
+    async fn a_young_pull_keeps_its_place_and_the_newcomer_is_refused() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut ids = Vec::new();
+        for (digest, owner) in [('1', 1), ('2', 1), ('3', 2), ('4', 2)] {
+            let req = request_with_image(Uuid::new_v4(), digest);
+            engine.hang_pulls_of(&req.image);
+            let image = req.image.clone();
+            ids.push(req.workload_id.clone());
+            let executor2 = executor.clone();
+            tokio::spawn(async move {
+                let _ = executor2
+                    .deploy_pulling_outside_lock(req, Some(tenant(owner)))
+                    .await;
+            });
+            wait_until_pulled(&engine, &image).await;
+        }
+        let newcomer = request_with_image(Uuid::new_v4(), '5');
+        let refused = executor
+            .deploy_pulling_outside_lock(newcomer, Some(tenant(3)))
+            .await
+            .expect_err("no pull is older than the eviction age");
+        assert!(refused.downcast_ref::<agent_api::BusyRefusal>().is_some());
+        for id in &ids {
+            executor.stop(id).await.expect("the pulling workload stops");
+        }
+    }
+
+    #[test]
+    fn a_silent_download_is_given_up_sooner_than_a_verify_or_extract() {
+        assert_eq!(silence_limit_after(None), DOWNLOAD_SILENCE);
+        assert_eq!(
+            silence_limit_after(Some("Pulling fs layer")),
+            DOWNLOAD_SILENCE
+        );
+        assert_eq!(silence_limit_after(Some("Downloading")), DOWNLOAD_SILENCE);
+        assert_eq!(
+            silence_limit_after(Some("Verifying Checksum")),
+            PHASE_SILENCE
+        );
+        assert_eq!(
+            silence_limit_after(Some("Download complete")),
+            PHASE_SILENCE
+        );
+        assert_eq!(silence_limit_after(Some("Extracting")), PHASE_SILENCE);
+        assert_eq!(silence_limit_after(Some("Waiting")), PHASE_SILENCE);
+    }
+
+    #[tokio::test]
+    async fn a_held_image_takes_no_pull_slot_so_a_full_share_does_not_refuse_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut pulls = Vec::new();
+        for digest in ['1', '2'] {
+            let req = request_with_image(Uuid::new_v4(), digest);
+            engine.hang_pulls_of(&req.image);
+            let image = req.image.clone();
+            pulls.push(req.workload_id.clone());
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                let _ = executor
+                    .deploy_pulling_outside_lock(req, Some(tenant(1)))
+                    .await;
+            });
+            wait_until_pulled(&engine, &image).await;
+        }
+        let held = request_with_image(Uuid::new_v4(), '4');
+        engine.image_refs.lock().unwrap().push(held.image.clone());
+        let id = held.workload_id.clone();
+        let image = held.image.clone();
+        executor
+            .deploy_pulling_outside_lock(held, Some(tenant(1)))
+            .await
+            .expect("a held image is deployed without a pull slot");
+        assert!(
+            !engine.pulls_started.lock().unwrap().contains(&image),
+            "no pull starts for a held image"
+        );
+        assert!(executor.state.workload(&id).is_ok());
+        for id in &pulls {
             executor.stop(id).await.expect("the pulling workload stops");
         }
     }
