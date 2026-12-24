@@ -4346,7 +4346,7 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
 
     async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
         self.executor
-            .stop_disputed(workload_id)
+            .stop_keeping_volumes(workload_id)
             .await
             .map_err(|error| error.to_string())
     }

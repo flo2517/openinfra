@@ -243,10 +243,10 @@ pub trait Executor: Send + Sync {
     async fn delete_volume(&self, _volume_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor does not support Cinder volumes")
     }
-    /// Stops a workload whose lease is disputed, for good, and keeps its
-    /// container and its volumes: they go at the lease's end or the tenant's
-    /// stop.
-    async fn stop_disputed(&self, _workload_id: &str) -> anyhow::Result<()> {
+    /// Stops a workload for good and keeps its container and its volumes: they
+    /// go at the lease's end or the tenant's stop. For a disputed lease, and
+    /// for a deployment the Control Plane gave up on.
+    async fn stop_keeping_volumes(&self, _workload_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor cannot stop a workload and keep its data")
     }
     /// Makes a stopped, failed or lost workload final, before its lease is
@@ -1233,6 +1233,39 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         }
     }
 
+    /// A workload that no longer runs, or that is unknown, is left as it is.
+    async fn stop_keeping_data(
+        &self,
+        request: Request<StopKeepingDataRequest>,
+    ) -> Result<Response<StopKeepingDataResponse>, Status> {
+        let workload_id = request.into_inner().workload_id;
+        let Ok(before) = self.local_state.workload(&workload_id) else {
+            return Err(Status::not_found("workload not found"));
+        };
+        info!("gRPC: StopKeepingData received for workload {workload_id}");
+        if let Err(error) = self.executor.stop_keeping_volumes(&workload_id).await {
+            return Ok(Response::new(StopKeepingDataResponse {
+                success: false,
+                error: error.to_string(),
+            }));
+        }
+        if let (Some(emitter), Ok(lease_id), true) = (
+            self.provider_events.as_ref(),
+            before.lease_id.parse::<u64>(),
+            before.phase.consumes_capacity(),
+        ) {
+            // As for `stop`: the container stopped because the Control Plane asked.
+            let payload = crate::attestation_payload::stopped(
+                crate::attestation_payload::StopReason::ControlPlaneRequested,
+            );
+            emitter.record(&workload_id, lease_id, "STOPPED", payload);
+        }
+        Ok(Response::new(StopKeepingDataResponse {
+            success: true,
+            error: String::new(),
+        }))
+    }
+
     async fn get_workload_status(
         &self,
         request: Request<GetWorkloadStatusRequest>,
@@ -1839,6 +1872,10 @@ mod tests {
         async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
             unimplemented!("not exercised by MeasureBandwidth tests")
         }
+        async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(workload_id != "refused", "refused by the test executor");
+            Ok(())
+        }
         async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
             unimplemented!("not exercised by MeasureBandwidth tests")
         }
@@ -2199,6 +2236,44 @@ mod tests {
         assert_eq!(sent[0].subject_type, "PROVIDER_ATTESTED");
         assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
         assert_eq!(sent[0].sequence, 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_keeps_the_data_is_attested_once() {
+        let events = Arc::new(RecordingEvents::default());
+        // Nothing reads the event bus: it never becomes a `Stop`.
+        let (event_bus, _receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        for (workload_id, lease_id, phase) in [
+            ("w1", "9", WorkloadPhase::Running),
+            ("refused", "10", WorkloadPhase::Running),
+            ("w2", "11", WorkloadPhase::Failed),
+        ] {
+            server
+                .local_state
+                .reserve_workload(&workload_record(workload_id, lease_id, phase), 8)
+                .expect("reserve workload");
+        }
+        let stop = |workload_id: &str| {
+            provider_agent_service_server::ProviderAgentService::stop_keeping_data(
+                &server,
+                Request::new(StopKeepingDataRequest {
+                    workload_id: workload_id.to_string(),
+                }),
+            )
+        };
+
+        assert!(!stop("refused").await.expect("answer").into_inner().success);
+        assert!(stop("w2").await.expect("answer").into_inner().success);
+        assert!(stop("w1").await.expect("answer").into_inner().success);
+        let unknown = stop("unknown").await.expect_err("unknown workload");
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+
+        settle(&events, 1).await;
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "only what ran and was stopped");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
     }
 
     #[tokio::test]
