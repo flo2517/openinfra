@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,12 +74,59 @@ func TestAWrongValueIsRefusedAndNamesTheLayer(t *testing.T) {
 	}
 }
 
-func TestTwoLayersWithOneContentAreRefused(t *testing.T) {
+func TestARepeatedDiffIDIsPlacedAtEachPosition(t *testing.T) {
 	dir := t.TempDir()
-	a, idA := writeGzipLayer(t, dir, "a", []byte("same"), 1)
-	b, _ := writeGzipLayer(t, dir, "b", []byte("same"), 1)
-	if _, err := orderLayersByDiffIDs([]imagelayers.Layer{a, b}, []string{idA, idA}); err == nil {
-		t.Fatal("two layers with one content must be refused")
+	empty, idEmpty := writeGzipLayer(t, dir, "empty", []byte(""), 1)
+	top, idTop := writeGzipLayer(t, dir, "top", []byte("top layer"), 1)
+	got, err := orderLayersByDiffIDs([]imagelayers.Layer{empty, top}, []string{idEmpty, idTop, idEmpty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Path != empty.Path || got[1].Path != top.Path || got[2].Path != empty.Path {
+		t.Fatalf("a layer the config repeats must be placed at each position, got %v", got)
+	}
+	if unique := uniqueLayers(got); len(unique) != 2 {
+		t.Fatalf("each stored layer is pushed once, got %d", len(unique))
+	}
+}
+
+func TestALayerFileNoDiffIDNamesIsLeftOut(t *testing.T) {
+	dir := t.TempDir()
+	a, idA := writeGzipLayer(t, dir, "a", []byte("first layer"), 1)
+	b, _ := writeGzipLayer(t, dir, "b", []byte("not in the image"), 1)
+	got, err := orderLayersByDiffIDs([]imagelayers.Layer{a, b}, []string{idA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != a.Path {
+		t.Fatalf("a file the config does not name is not part of the image, got %v", got)
+	}
+}
+
+func TestTheCanonicalManifestListsARepeatedLayerAtEachPosition(t *testing.T) {
+	pushed := imagelayers.Manifest{Layers: []imagelayers.LayerEntry{
+		{Digest: "sha256:cfg", Size: 10},
+		{Digest: "sha256:empty", Size: 20},
+		{Digest: "sha256:top", Size: 30},
+	}}
+	path := filepath.Join(t.TempDir(), "manifest.json")
+	if _, err := writeCanonicalManifestOrdered(path, pushed, "sha256:cfg", []string{"sha256:empty", "sha256:top", "sha256:empty"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Layers []struct {
+			Digest string `json:"digest"`
+		} `json:"layers"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Layers) != 3 || m.Layers[0].Digest != "sha256:empty" || m.Layers[1].Digest != "sha256:top" || m.Layers[2].Digest != "sha256:empty" {
+		t.Fatalf("the manifest must list the layers in the config's order, got %+v", m.Layers)
 	}
 }
 
