@@ -1987,6 +1987,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             records.records.clone(),
                             records.mirror.clone(),
                         );
+                        image_layers_source::sweep_unused_at_start(
+                            &records.blob_dir,
+                            &local_state,
+                            &records.mirror,
+                        );
                         handler = handler.with_image_layers(Arc::new(
                             image_layers_source::OrdinaryImagePrepare::new(
                                 Arc::new(fetch),
