@@ -20,8 +20,21 @@ Inside a tar archive:
 - Directories, hard links and symbolic links carry no data.
 - A regular file's name does not end in `/`.
 - The archive ends with its two zero blocks, and only zero bytes follow them.
-- The size of a layer is the sum of its regular files' sizes. A layer is refused if that sum passes
-  the unpacked limit (1 GiB by default, set in the Agent). The number of entries is bounded (200,000).
+- The size of a layer is the sum of its regular files' sizes. The image is refused if the sum of its
+  layers passes the unpacked limit (`OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES`, 10 GiB by default, set in
+  the Agent). The number of entries is bounded (100,000 by default, `OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES`).
+
+## Disk room
+
+The unpacked layers go to Docker's data root, which the Agent reads from Docker. Before a download,
+the layer folder must hold the image's compressed bytes above the disk floor. After the download, the
+exact unpacked size plus the compressed copy Docker keeps must fit above the floor of Docker's disk,
+less what other downloads and pulls hold. That room is held until the pull has ended.
+
+- A room that is short now is a retry: the image waits for other pulls, and idle layers of ended or
+  retried leases on the same disk are given back first.
+- An image that can never fit above the floor of the disk is refused for good.
+- The unpacked limit is the setting itself, not the room: a layer that unpacks past it is refused for good.
 
 ## Extended attributes are refused
 

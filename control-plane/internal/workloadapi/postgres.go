@@ -761,7 +761,9 @@ func (r *PostgresRepository) BeginScheduling(ctx context.Context, item Workload)
 // Serializable transaction: two concurrent AssignLease calls racing to
 // fill the same provider's last slot will not both read "capacity still
 // free" before either commits -- Postgres aborts the loser with a
-// serialization failure, surfaced here as ErrConflict so the worker
+// serialization failure. An aborted transaction left nothing behind (no
+// lease id on the row, no event), so the whole transaction runs again here,
+// up to assignLeaseTries times. After that it is ErrConflict, so the worker
 // retries the whole scheduling step (a different, or by-then-recovered,
 // provider may be chosen next attempt).
 //
@@ -772,7 +774,25 @@ func (r *PostgresRepository) BeginScheduling(ctx context.Context, item Workload)
 // reconstructible), and mixing an eventually-consistent Redis read into
 // an atomicity argument would not actually prevent overcommit, only look
 // like it did.
-func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (leaseID uint64, err error) {
+func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (uint64, error) {
+	for try := 1; ; try++ {
+		leaseID, err := r.assignLeaseOnce(ctx, item, providerID, resourceHash, capacity)
+		if !isSerializationFailure(err) {
+			return leaseID, err
+		}
+		if try == assignLeaseTries {
+			return 0, ErrConflict
+		}
+	}
+}
+
+// assignLeaseTries bounds how often AssignLease runs its transaction.
+const assignLeaseTries = 3
+
+// assignLeaseOnce is one run of AssignLease's transaction. It returns a
+// serialization failure as it is, from whichever statement reported it: the
+// event's own statements run in this transaction too.
+func (r *PostgresRepository) assignLeaseOnce(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (leaseID uint64, err error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return 0, err
@@ -791,9 +811,6 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
-	if isSerializationFailure(err) {
-		return 0, ErrConflict
-	}
 	if err != nil {
 		return 0, err
 	}
@@ -813,7 +830,7 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		RETURNING lease_id`,
 		item.WorkloadID, providerID, resourceHash[:], item.Version, item.WorkerID,
 	).Scan(&leaseID)
-	if errors.Is(err, pgx.ErrNoRows) || isSerializationFailure(err) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrConflict
 	}
 	if err != nil {
@@ -827,16 +844,10 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 	// storage (the provider's own activate_lease follows the deploy). So this event's chain_anchor is nil (item.LeaseID is still
 	// "" at this point, see chainAnchorFromItem); MarkLeased below is the
 	// first WorkloadLifecycle event with a real anchor.
-	if err := r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
-		if errors.Is(err, ErrConflict) {
-			return 0, ErrConflict
-		}
+	if err = r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
 		return 0, err
 	}
 	if err = tx.Commit(ctx); err != nil {
-		if isSerializationFailure(err) {
-			return 0, ErrConflict
-		}
 		return 0, err
 	}
 	return leaseID, nil
@@ -1000,8 +1011,8 @@ func (r *PostgresRepository) MarkKeepDataStop(ctx context.Context, stop KeepData
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent
-// transaction. AssignLease checks this at every statement so a losing racer
-// always surfaces as ErrConflict (retryable) rather than an opaque internal
+// transaction. AssignLease runs its transaction again on it, and returns
+// ErrConflict (retryable) when it keeps losing, rather than an opaque internal
 // error the caller doesn't know how to handle.
 func isSerializationFailure(err error) bool {
 	var postgresError *pgconn.PgError
