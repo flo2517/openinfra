@@ -176,3 +176,16 @@ Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
   while the round can be disputed.
 - Rounds closed before their scores were kept are slashed under §2.
 - Reputation and the dispute bond behave as before.
+
+## Amendment 3: a ruling sets the provider's score
+
+Status: Proposed. It lets governance set a provider's score, so it is not in
+force until accepted.
+
+- Upholding a dispute records `corrected_score_bps` as the provider's score in
+  that dimension, if no newer round has closed for it.
+- If a newer round has closed, its score stays.
+- Governance reaches a score only through a dispute that someone opened, and
+  only for the round in dispute. `Rounds` keeps the committee's score, and
+  `DisputeResolved` says the score in force afterwards.
+- Rejecting a dispute, and one that nobody ruled on, behave as before.

@@ -286,7 +286,6 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
             committee.iter().for_each(register);
             start_round(1);
             members.iter().for_each(admit);
-            let unrated = score(&provider);
             let mut paid: Vec<_> = bribed.iter().map(|v| (v.clone(), 10_000)).collect();
             paid.push((honest.clone(), 2_000));
             submit(&provider, 1, &paid);
@@ -315,7 +314,7 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
 
             let lost = if honest_members == 3 {
                 execute(proposal);
-                assert_eq!(score(&provider), unrated);
+                assert_eq!(score(&provider), 2_000);
                 ValidatorSlashAmount::get()
             } else {
                 // One approval of three: nothing to execute.
