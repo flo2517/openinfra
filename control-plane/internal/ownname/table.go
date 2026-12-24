@@ -294,3 +294,89 @@ func (t *Table) Len() int {
 	defer t.mu.Unlock()
 	return len(t.names)
 }
+
+// Replace serves name for e in one step, but only when the name is held by exactly the
+// expected holder (tenant and record hash), or is free when expectTenant is empty. Limits
+// are checked first. Anything else changes nothing (DN26): the old holder is cut only
+// when the replacement is certain to be made.
+func (t *Table) Replace(name string, expectTenant, expectDecl string, e Entry) error {
+	if err := ValidateFullName(name); err != nil {
+		return err
+	}
+	if t.underSuffix(name) {
+		return ErrGatewayName
+	}
+	t.mu.Lock()
+	var cuts []string
+	err := func() error {
+		cur, isHeld := t.names[name]
+		if expectTenant == "" {
+			if isHeld {
+				return ErrNameTaken
+			}
+		} else if !isHeld || cur.tenant != expectTenant || cur.decl != expectDecl {
+			return ErrNameTaken
+		}
+		if _, marked := t.marks[name]; marked {
+			return ErrNameTaken
+		}
+		if !isHeld {
+			if len(t.names) >= t.limitAll || t.perTenant[e.Tenant] >= t.limitTen {
+				return ErrTableFull
+			}
+		} else if cur.tenant != e.Tenant && t.perTenant[e.Tenant] >= t.limitTen {
+			return ErrTableFull
+		}
+		need := t.perLease[e.Lease]
+		if isHeld && cur.leases[e.Lease] {
+			need--
+		}
+		if need >= MaxNamesPerLease {
+			return ErrLeaseFull
+		}
+		if isHeld {
+			cuts = t.removeLocked(name)
+		}
+		t.names[name] = &held{tenant: e.Tenant, decl: e.Declaration, leases: map[uint64]bool{e.Lease: true}}
+		t.perTenant[e.Tenant]++
+		t.perLease[e.Lease]++
+		return nil
+	}()
+	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	t.runCuts(cuts)
+	return nil
+}
+
+// RemoveLease takes one lease out of a name (DN33). The name is cut and closed only when no
+// lease is left in it. It reports whether the lease was in the name: a withdrawal by a lease
+// that is not in the name changes nothing.
+func (t *Table) RemoveLease(name string, lease uint64) bool {
+	t.mu.Lock()
+	cur, ok := t.names[name]
+	if !ok || !cur.leases[lease] {
+		t.mu.Unlock()
+		return false
+	}
+	delete(cur.leases, lease)
+	t.releaseLease(lease)
+	var cuts []string
+	if len(cur.leases) == 0 {
+		cuts = t.removeLocked(name)
+	} else {
+		cuts = []string{name}
+	}
+	t.mu.Unlock()
+	t.runCuts(cuts)
+	return true
+}
+
+// HoldsThrough reports whether the name is held by tenant with record decl through lease.
+func (t *Table) HoldsThrough(name, tenant, decl string, lease uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur, ok := t.names[name]
+	return ok && cur.tenant == tenant && cur.decl == decl && cur.leases[lease]
+}
