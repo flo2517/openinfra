@@ -513,3 +513,14 @@ ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS account;
 ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS chain_reads;
 COMMIT;
 ```
+
+## 000045: the record of issued provider certificates
+
+Rolling back removes every record. Afterwards a certificate that names a provider is no longer checked against one, so roll back only as a whole step, never to keep such a check off.
+
+```sql
+BEGIN;
+DROP INDEX IF EXISTS provider_certificates_provider_idx;
+DROP TABLE IF EXISTS provider_certificates;
+COMMIT;
+```

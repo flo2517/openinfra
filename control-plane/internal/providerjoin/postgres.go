@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -560,6 +561,88 @@ func nilIfEmpty(b []byte) []byte {
 		return nil
 	}
 	return b
+}
+
+// RecordCertificate stores a serial issued to providerID with the counter the issuing join proved. A serial is unique, so a
+// repeat is an error.
+func (r *PostgresRepository) RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64) error {
+	if rotations > math.MaxInt64 {
+		return errors.New("certificate counter is out of range")
+	}
+	_, err := r.pool.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations) VALUES ($1, $2, $3)`,
+		serial, providerID, int64(rotations))
+	return err
+}
+
+// CertificateRecord returns the provider and counter a serial was issued with, and whether the serial is on record.
+func (r *PostgresRepository) CertificateRecord(ctx context.Context, serial string) (string, uint64, bool, error) {
+	var providerID string
+	var rotations int64
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, rotations FROM provider_certificates WHERE serial = $1`, serial).
+		Scan(&providerID, &rotations)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return providerID, uint64(rotations), true, nil
+}
+
+// ProviderRotations returns the provider's stored counter. It applies the same key-in-force gate as ProviderIdentity, and makes no
+// chain read.
+func (r *PostgresRepository) ProviderRotations(ctx context.Context, providerID string) (uint64, error) {
+	var rotated, pending, unknown bool
+	var checkedAt *time.Time
+	var rotations int64
+	err := r.pool.QueryRow(ctx, `SELECT key_rotations,
+		(present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at
+		FROM providers WHERE provider_id = $1`, providerID).Scan(&rotations, &rotated, &pending, &unknown, &checkedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrProviderNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
+		return 0, err
+	}
+	return uint64(rotations), nil
+}
+
+// RenewCertificateRecord stores newSerial with the counter of currentSerial. In one transaction it locks the provider's row, and
+// refuses unless currentSerial is on record for this provider and its counter equals the provider's present counter: a rotation
+// that lands between the signature check and this insert is therefore never given a certificate for the new key.
+func (r *PostgresRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var present int64
+	if err := tx.QueryRow(ctx, `SELECT key_rotations FROM providers WHERE provider_id = $1 FOR UPDATE`, providerID).Scan(&present); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrProviderNotFound
+		}
+		return err
+	}
+	var recorded int64
+	err = tx.QueryRow(ctx, `SELECT rotations FROM provider_certificates WHERE serial = $1 AND provider_id = $2`,
+		currentSerial, providerID).Scan(&recorded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCertificateNotRecorded
+	}
+	if err != nil {
+		return err
+	}
+	if recorded != present {
+		return ErrCertificateStale
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations) VALUES ($1, $2, $3)`,
+		newSerial, providerID, recorded); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ChargeChainRead counts one chain read against a challenge. It counts nothing, and reports false, once max reads are used.

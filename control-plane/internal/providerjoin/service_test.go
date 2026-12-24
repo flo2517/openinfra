@@ -23,12 +23,56 @@ import (
 )
 
 type memoryRepository struct {
-	byBeginID    map[string]Challenge
-	byID         map[string]Challenge
-	completion   map[string]Completion
-	revoked      map[string]bool
-	chainReads   map[string]int
-	highestBlock uint64
+	certificates          map[string]memoryCertificate
+	providerRotations     map[string]uint64
+	failRecordCertificate bool
+	byBeginID             map[string]Challenge
+	byID                  map[string]Challenge
+	completion            map[string]Completion
+	revoked               map[string]bool
+	chainReads            map[string]int
+	highestBlock          uint64
+}
+
+// memoryCertificate is one recorded serial: its provider and the counter it carries.
+type memoryCertificate struct {
+	providerID string
+	rotations  uint64
+}
+
+func (r *memoryRepository) RecordCertificate(_ context.Context, serial, providerID string, rotations uint64) error {
+	if r.failRecordCertificate {
+		return errors.New("certificate record store is down")
+	}
+	if r.certificates == nil {
+		r.certificates = map[string]memoryCertificate{}
+	}
+	if _, exists := r.certificates[serial]; exists {
+		return errors.New("certificate serial already recorded")
+	}
+	r.certificates[serial] = memoryCertificate{providerID: providerID, rotations: rotations}
+	return nil
+}
+
+func (r *memoryRepository) CertificateRecord(_ context.Context, serial string) (string, uint64, bool, error) {
+	record, found := r.certificates[serial]
+	return record.providerID, record.rotations, found, nil
+}
+
+func (r *memoryRepository) ProviderRotations(_ context.Context, providerID string) (uint64, error) {
+	return r.providerRotations[providerID], nil
+}
+
+func (r *memoryRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string) error {
+	current, rotations, found, _ := r.CertificateRecord(ctx, currentSerial)
+	if !found || current != providerID {
+		return ErrCertificateNotRecorded
+	}
+	present, _ := r.ProviderRotations(ctx, providerID)
+	if rotations != present {
+		return ErrCertificateStale
+	}
+	return r.RecordCertificate(ctx, newSerial, providerID, rotations)
 }
 
 func (r *memoryRepository) ChargeChainRead(_ context.Context, challengeID string, max int) (bool, error) {
@@ -133,10 +177,12 @@ func (s *memoryHeartbeatStore) Accept(_ context.Context, providerID, requestID s
 
 func newMemoryRepository() *memoryRepository {
 	return &memoryRepository{
-		byBeginID:  make(map[string]Challenge),
-		byID:       make(map[string]Challenge),
-		completion: make(map[string]Completion),
-		revoked:    make(map[string]bool),
+		byBeginID:         make(map[string]Challenge),
+		byID:              make(map[string]Challenge),
+		completion:        make(map[string]Completion),
+		revoked:           make(map[string]bool),
+		certificates:      make(map[string]memoryCertificate),
+		providerRotations: make(map[string]uint64),
 	}
 }
 

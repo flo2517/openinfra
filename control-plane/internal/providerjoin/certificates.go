@@ -30,6 +30,12 @@ const maxRenewalClockSkew = maxHeartbeatClockSkew
 
 var ErrRenewalReplay = errors.New("renewal nonce is not increasing")
 
+// ErrCertificateStale: the provider's counter moved on since the certificate asking for renewal was issued.
+var ErrCertificateStale = errors.New("the key has rotated since this certificate was issued")
+
+// ErrCertificateNotRecorded: the certificate asking for renewal has no record for this provider.
+var ErrCertificateNotRecorded = errors.New("the certificate is not on record for this provider")
+
 // RenewalNonceStore enforces the nonce half of ADR-027 §3's
 // timestamp+nonce replay-protection shape: nonce must strictly increase
 // per provider, mirroring HeartbeatStore.Accept's sequence check. Unlike
@@ -102,6 +108,15 @@ func (s *Service) RenewCertificate(ctx context.Context, request *controlplanev1.
 	issued, err := s.ca.IssueLeaf(request.ProviderId, ed25519.PublicKey(request.NewTlsPublicKey), now, pki.DefaultLeafTTL)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "certificate issuance failed")
+	}
+	if err := s.repository.RenewCertificateRecord(ctx, request.ProviderId, request.CurrentCertificateSerial, issued.Serial); err != nil {
+		if errors.Is(err, ErrCertificateStale) {
+			return nil, status.Error(codes.FailedPrecondition, "the key has rotated since this certificate was issued: the Agent must join again")
+		}
+		if errors.Is(err, ErrCertificateNotRecorded) {
+			return nil, status.Error(codes.Unauthenticated, "the certificate is not on record: the Agent must join again")
+		}
+		return nil, status.Error(codes.Internal, "certificate record failed")
 	}
 	return &controlplanev1.RenewCertificateResponse{
 		CertificatePem:       issued.CertificatePEM,
