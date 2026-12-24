@@ -34,7 +34,7 @@ The chain lives in [`blockchain/`](blockchain/): a Cargo workspace containing th
 
 | | |
 |---|---|
-| Runtime | `openinfra-runtime`, `spec_version` 38, `transaction_version` 25 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
+| Runtime | `openinfra-runtime`, `spec_version` 39, `transaction_version` 26 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
 | SDK | `polkadot-sdk` 2606.0.0, solochain (not a parachain) |
 | Block production | Aura (sr25519), 3 s slots |
 | Finality | GRANDPA (ed25519), justification period 512 |
