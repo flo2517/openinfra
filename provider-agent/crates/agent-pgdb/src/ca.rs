@@ -379,3 +379,67 @@ mod mount_tests {
         let _ = std::fs::remove_dir_all(store.dir_for(&db));
     }
 }
+
+/// BR14, the restart: before a database starts, its CA is on the Agent's mount, and the database's own
+/// mount holds the current CA certificate for `ssl_ca_file`. A restart that lost the CA makes a new one,
+/// and the database's mount gets it. A database whose own mount is gone is refused: its password and
+/// server files come from the tenant's sealed envelope, which the Agent does not hold again.
+pub fn prepare_start(
+    store: &SecretStore,
+    workload: Uuid,
+    now: OffsetDateTime,
+) -> Result<(), PgError> {
+    let db = crate::database_secret_key(workload);
+    if !store.dir_for(&db).is_dir() {
+        return Err(refused(
+            "the database's secret mount is gone: nothing is started",
+        ));
+    }
+    let ca_cert = ensure_ca_on_mount(store, &database_ca_secret_key(workload), now)?;
+    let target = store.dir_for(&db).join(crate::rules::DATABASE_CA_NAME);
+    // Written over the old one: the database's mount is the only place the server reads it from.
+    std::fs::write(&target, ca_cert.as_bytes())
+        .map_err(|_| refused("the CA certificate cannot be written"))?;
+    crate::check_start_files(&store.dir_for(&db))
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_writes_the_current_ca_into_the_database_mount_and_refuses_a_lost_one() {
+        let base = std::path::PathBuf::from("/dev/shm")
+            .join(format!("pgdb-ca-restart-{}", Uuid::new_v4()));
+        let store = SecretStore::new(base);
+        let workload = Uuid::new_v4();
+        let db = crate::database_secret_key(workload);
+        let now = OffsetDateTime::now_utc();
+        // The store base is made 0700, as the Agent makes it: a 0755 base is refused by the store.
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(store.dir_for(&db))
+            .expect("db dir");
+        // The database's own mount, with the files the start needs (the tenant's envelope), before a restart.
+        for (name, body) in [
+            (crate::PASSWORD_SECRET_NAME, &b"pw"[..]),
+            (crate::HBA_FILE_NAME, b"hba"),
+            (crate::SERVER_CERT_NAME, b"cert"),
+            (crate::SERVER_KEY_NAME, b"key"),
+        ] {
+            std::fs::write(store.dir_for(&db).join(name), body).expect("file");
+        }
+        // The memory mount was lost: the CA is made again and written into the database's mount.
+        prepare_start(&store, workload, now).expect("restart");
+        let written =
+            std::fs::read_to_string(store.dir_for(&db).join(crate::rules::DATABASE_CA_NAME))
+                .expect("ca");
+        assert!(written.contains("BEGIN CERTIFICATE"));
+        // A database whose mount is gone is refused, never started with a new password.
+        let _ = std::fs::remove_dir_all(store.dir_for(&db));
+        assert!(prepare_start(&store, workload, now).is_err());
+        let _ = std::fs::remove_dir_all(store.dir_for(&database_ca_secret_key(workload)));
+    }
+}
