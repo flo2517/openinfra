@@ -1,6 +1,7 @@
 package queuestore
 
 import (
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
@@ -55,26 +56,7 @@ func (s *Store) InitCaughtUp() error {
 	if err := mkdirDurable(s.cfg.Dir); err != nil {
 		return err
 	}
-	tmp := s.caughtUpPath() + ".tmp"
-	m, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := m.WriteAt([]byte("caught-up\n"), 0); err != nil {
-		m.Close()
-		return err
-	}
-	if err := m.Sync(); err != nil {
-		m.Close()
-		return err
-	}
-	if err := m.Close(); err != nil {
-		return err
-	}
-	if err := fsys.Rename(tmp, s.caughtUpPath()); err != nil {
-		return err
-	}
-	return syncDir(s.cfg.Dir)
+	return s.writeMarker()
 }
 
 // emptyForNewReplica reports whether the directory holds no chains and no records.
@@ -113,3 +95,89 @@ func (s *Store) CheckNew() error {
 	}
 	return nil
 }
+
+// writeMarker writes the caught-up marker durably (temporary file, sync, rename, directory sync).
+func (s *Store) writeMarker() error {
+	tmp := s.caughtUpPath() + ".tmp"
+	m, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := m.WriteAt([]byte("caught-up\n"), 0); err != nil {
+		m.Close()
+		return err
+	}
+	if err := m.Sync(); err != nil {
+		m.Close()
+		return err
+	}
+	if err := m.Close(); err != nil {
+		return err
+	}
+	if err := fsys.Rename(tmp, s.caughtUpPath()); err != nil {
+		return err
+	}
+	return syncDir(s.cfg.Dir)
+}
+
+// ErrNotLost is returned by RestoreCaughtUp for a store that was not marked lost.
+var ErrNotLost = errors.New("queuestore: the store is not marked lost, so there is nothing to restore")
+
+// RestoreCaughtUp writes the caught-up marker again for a replica that lost its disk (QG89). The
+// node calls it only after it has repaired every chain to its quorum end. It refuses a store that
+// was not lost, so it cannot turn a new or never-caught-up replica into a voting one. A missing tip
+// file is created, and the store is no longer lost after the marker is written.
+func (s *Store) RestoreCaughtUp() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("queuestore: closed")
+	}
+	if !s.lost {
+		return ErrNotLost
+	}
+	if err := mkdirDurable(s.stateDir()); err != nil {
+		return err
+	}
+	f, err := fsys.OpenFile(s.tipsPath(), os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := syncDir(s.stateDir()); err != nil {
+		return err
+	}
+	// The tip file was lost with the disk: write a tip for every chain the directory holds, so a
+	// reopen sees the directory as the confirmed one.
+	for _, c := range s.chains {
+		if c.tipSeq == 0 {
+			continue
+		}
+		queueID, err := hexDecode(c.queueHex)
+		if err != nil {
+			return err
+		}
+		var producer [32]byte
+		pk, err := hexDecode(c.producerHex)
+		if err != nil || len(pk) != 32 {
+			return errors.New("queuestore: a chain's producer is not 32 bytes")
+		}
+		copy(producer[:], pk)
+		if err := s.writeChainTip(queueID, producer, c.tipSeq, c.tipHash, c.firstSeq); err != nil {
+			return err
+		}
+	}
+	if err := s.writeMarker(); err != nil {
+		return err
+	}
+	s.lost = false
+	return nil
+}
+
+func hexDecode(s string) ([]byte, error) { return hex.DecodeString(s) }

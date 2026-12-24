@@ -3,6 +3,7 @@ package queuenode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -202,4 +203,46 @@ func backoff(attempt int) time.Duration {
 		d = repairBackoffCeiling
 	}
 	return d
+}
+
+// ChainID names one producer's chain on one queue.
+type ChainID struct {
+	QueueID  []byte
+	Producer [32]byte
+}
+
+// Recover repairs each chain to its quorum end, then calls restore (QG89). A chain reaches its end
+// when a repair round is refused with ErrNotHeld: no quorum holds the next sequence. The marker is
+// restored only when every chain reached its end; a fork, a failed round or a round that makes no
+// progress returns an error and leaves the replica unable to vote.
+func (a *AutoRepair) Recover(ctx context.Context, chains []ChainID, restore func() error) error {
+	for _, c := range chains {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			tip := a.Store.Tip(c.QueueID, c.Producer)
+			from := tip
+			if from == 0 {
+				from = 1
+			}
+			r, err := a.Repairer(c.QueueID, c.Producer)
+			if err != nil {
+				return fmt.Errorf("recover: %w", err)
+			}
+			rctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout*time.Duration(RepairRoundEntries))
+			_, err = r.Repair(rctx, c.QueueID, c.Producer, from, tip+RepairRoundEntries)
+			cancel()
+			if errors.Is(err, ErrNotHeld) {
+				break // this chain is at its quorum end
+			}
+			if err != nil {
+				return fmt.Errorf("recover: chain of queue %x is not at its quorum end: %w", c.QueueID, err)
+			}
+			if a.Store.Tip(c.QueueID, c.Producer) == tip {
+				return fmt.Errorf("recover: chain of queue %x made no progress at sequence %d", c.QueueID, tip+1)
+			}
+		}
+	}
+	return restore()
 }
