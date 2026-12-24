@@ -327,6 +327,9 @@ logs matter most when the provider is gone.
 3. **Lease and expiry.** At each put the node reads the lease on the finalized chain: its provider is the
    agent, and the finalized height is below both the grant's expiry and the lease's recorded end plus
    1,200 blocks. A node that cannot read the chain refuses, and the writer retries.
+   The grant's expiry is a finalized block height, compared with the finalized height at each use by the
+   Agent and by the node; the mailbox part's `not_after` only sets how long the mailbox keeps the part and
+   which part is newest, so a part still live by its clock does not extend a grant that has expired.
 4. **Names and limits.** Names and counts are per storage key and lease, and the bytes also count against
    that key's quota on the node. A day is a fixed window of 28,800 finalized blocks, so up to twice the
    day limit can be written across a boundary. The name is on disk before the put is acknowledged, and the
@@ -342,7 +345,9 @@ logs matter most when the provider is gone.
 6. **What the reader does.** It asks every node its grant names and takes the union. The same name with
    different bytes on two nodes is a fork, and both are kept. A batch found on one node only is accepted
    if its signature verifies. The writer also stores a signed head at a fixed pace, with or without
-   activity, so that silence is a stored fact.
+   activity, so that silence is a stored fact. Before its first batch a run writes one start head, which
+   covers no batch and is written once per run (SG18). A stream that started and wrote nothing is then
+   "started, silent", not "no head at all".
 
 ### What it does not give
 
