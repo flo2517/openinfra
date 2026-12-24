@@ -1,6 +1,7 @@
 package queuenode
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -59,15 +61,19 @@ func (l *repairLimits) allow(now time.Time, caller [32]byte) bool {
 // repairCaller is the check every repair route shares: the queue must be admitted, the request's
 // replica set must be the one the admission committed to, and the caller must be one of its
 // providers. The producer's own caller identity is not checked here yet (open point).
-func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, req callerauth.Request) (*queueregistry.Admitted, error) {
-	caller := req.Account
-	// QG83: the membership check runs on the admitted record in memory, before any chain read.
+func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte, req callerauth.Request) (*queueregistry.Admitted, error) {
+	// QG83 and QG91, in this order: membership from memory, then the caller limit, then the replay record,
+	// and only then any chain read. A stranger is refused before it spends a limit or fills the replay log.
 	if n.cfg.Admissions == nil {
 		return nil, status.Error(codes.PermissionDenied, "no queue admission is configured")
 	}
 	a, ok := n.cfg.Admissions.Admitted(queueID)
 	if !ok {
 		return nil, status.Error(codes.PermissionDenied, "queue is not admitted to this node")
+	}
+	cert, err := queuereplica.ParseCertificate(certRaw)
+	if err != nil {
+		return nil, status.Error(codes.PermissionDenied, "repair needs the caller's replica certificate: "+err.Error())
 	}
 	providers := make([][32]byte, 0, len(replicaSet))
 	listed := false
@@ -78,7 +84,7 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, req callerauth.
 		var id [32]byte
 		copy(id[:], p)
 		providers = append(providers, id)
-		if id == caller {
+		if id == cert.Provider {
 			listed = true
 		}
 	}
@@ -90,14 +96,26 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, req callerauth.
 		return nil, status.Error(codes.PermissionDenied, "replica set does not match the admitted commitment")
 	}
 	if !listed {
-		return nil, status.Error(codes.PermissionDenied, "caller is not a provider of this queue's replica set")
+		return nil, status.Error(codes.PermissionDenied, "the certificate's provider is not in this queue's replica set")
 	}
-	// QG91: membership first, then the limit, then the replay record. A stranger never spends the
-	// limit or fills the replay log, so only the set's own providers can use up their window.
-	if !n.repairLimit.allow(n.cfg.Now(), caller) {
+	if req.Account != cert.NodeKey {
+		return nil, status.Error(codes.PermissionDenied, "request is not signed by the certificate's node key")
+	}
+	if !n.repairLimit.allow(n.cfg.Now(), req.Account) {
 		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
 	}
 	if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	// The chain read: the certificate must verify under the provider's present key at the finalized head.
+	if n.cfg.PresentKey == nil {
+		return nil, status.Error(codes.FailedPrecondition, "no present-key reader: repair refused")
+	}
+	key, err := n.cfg.PresentKey(context.Background(), cert.Provider)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "the provider's present key cannot be read; refusing")
+	}
+	if err := queuereplica.Verify(cert, n.cfg.Genesis, cert.Provider, key, n.cfg.Now()); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := a.Current(n.cfg.Registry); err != nil {
@@ -117,7 +135,7 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	if len(b.ProducerKey) != 32 || len(b.Challenge) != 32 || len(b.QueueId) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "producer_key and challenge must be 32 bytes, queue_id set")
 	}
-	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller); err != nil {
+	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, b.ReplicaCertificate, caller); err != nil {
 		return nil, err
 	}
 	// QG85: an expired certificate answers nothing, as it confirms nothing.
@@ -163,7 +181,7 @@ func (n *Node) doRepairRead(msg []byte, caller callerauth.Request) (proto.Messag
 	if len(b.ProducerKey) != 32 || len(b.QueueId) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "producer_key must be 32 bytes, queue_id set")
 	}
-	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller); err != nil {
+	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, b.ReplicaCertificate, caller); err != nil {
 		return nil, err
 	}
 	maxEntries := int(b.MaxEntries)

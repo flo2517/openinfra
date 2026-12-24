@@ -18,8 +18,10 @@ type RepairQuery struct {
 	Sequence   uint64
 	Challenge  [32]byte
 	ReplicaSet [][]byte // the provider accounts the admission committed to
-	MaxEntries uint32
-	MaxBytes   uint32
+	// Certificate is the caller's replica certificate (ADR-084 Amendment 2): the answering node checks it.
+	Certificate []byte
+	MaxEntries  uint32
+	MaxBytes    uint32
 }
 
 // RepairBody is one body a peer returned. The caller checks it, never trusts it.
@@ -55,6 +57,9 @@ type Repairer struct {
 	// PresentKey returns a provider's present node key at the checker's own finalized head
 	// (ADR-049 Amendment 6, QG73). An answer must be signed by that key. A failed read refuses.
 	PresentKey func(provider [32]byte) ([32]byte, error)
+	// CallerCert is this replica's own replica certificate, attached to every repair request. Its
+	// key signs the requests (the transport's business); it is never the provider's account key.
+	CallerCert []byte
 	// Producers are the producer's composite public keys from the policy. The body's signature
 	// is checked against the one whose short id is the producer.
 	Producers [][]byte
@@ -163,7 +168,7 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		}
 		set = append(set, queuestore.ReplicaRef{Key: key, Provider: prov})
 	}
-	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet}
+	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	var answers []queuestore.RepairAnswer
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer

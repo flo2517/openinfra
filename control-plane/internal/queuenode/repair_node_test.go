@@ -22,6 +22,7 @@ import (
 func repairFixture(t *testing.T) (*fixture, [][]byte, []queueentry.Entry) {
 	t.Helper()
 	f := newFixture(t)
+	f.repairKey, f.repairCert = repairCertFor(t, f, f.caller, f.account)
 	st, state := separateStore(t, f)
 	signer, err := InitReplica(st, queuereplica.NodeKeyPath(state))
 	if err != nil {
@@ -67,7 +68,7 @@ func repairFixture(t *testing.T) (*fixture, [][]byte, []queueentry.Entry) {
 
 func (f *fixture) answerReq(seq uint64, challenge [32]byte, set [][]byte) *queuev1.RepairAnswerRequest {
 	return &queuev1.RepairAnswerRequest{QueueId: f.queueID, ProducerKey: producerShort(f), Sequence: seq,
-		Challenge: challenge[:], ReplicaSet: set}
+		Challenge: challenge[:], ReplicaSet: set, ReplicaCertificate: f.repairCert}
 }
 
 func TestRepairAnswerIsSignedForTheChallengeAndHeight(t *testing.T) {
@@ -75,7 +76,7 @@ func TestRepairAnswerIsSignedForTheChallengeAndHeight(t *testing.T) {
 	var challenge [32]byte
 	rand.Read(challenge[:])
 	var resp queuev1.RepairAnswerResponse
-	if err := f.signed(t, PathRepairAnswer, f.answerReq(2, challenge, set), &resp, f.caller, 7); err != nil {
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(2, challenge, set), &resp, f.repairKey, 7); err != nil {
 		t.Fatalf("RepairAnswer: %v", err)
 	}
 	if !resp.Found {
@@ -104,7 +105,7 @@ func TestRepairAnswerNotFoundForAMissingSequence(t *testing.T) {
 	f, set, _ := repairFixture(t)
 	var challenge [32]byte
 	var resp queuev1.RepairAnswerResponse
-	if err := f.signed(t, PathRepairAnswer, f.answerReq(9, challenge, set), &resp, f.caller, 7); err != nil {
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(9, challenge, set), &resp, f.repairKey, 7); err != nil {
 		t.Fatalf("RepairAnswer: %v", err)
 	}
 	if resp.Found || len(resp.Signature) != 0 {
@@ -117,10 +118,11 @@ func TestRepairRefusesACallerOutsideTheReplicaSet(t *testing.T) {
 	_, outsider, _ := ed25519.GenerateKey(rand.Reader)
 	var acct [32]byte
 	copy(acct[:], outsider.Public().(ed25519.PublicKey))
-	f.leases[8] = acct
+	nodeKey, cert := repairCertFor(t, f, outsider, acct)
+	req := f.answerReq(1, [32]byte{}, set)
+	req.ReplicaCertificate = cert
 	var resp queuev1.RepairAnswerResponse
-	var challenge [32]byte
-	err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, outsider, 8)
+	err := f.signed(t, PathRepairAnswer, req, &resp, nodeKey, 8)
 	wantCode(t, err, codes.PermissionDenied, "caller not in the replica set")
 }
 
@@ -131,7 +133,7 @@ func TestRepairRefusesAReplicaSetThatIsNotTheAdmitted(t *testing.T) {
 	rand.Read(other[1])
 	var resp queuev1.RepairAnswerResponse
 	var challenge [32]byte
-	err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, other), &resp, f.caller, 7)
+	err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, other), &resp, f.repairKey, 7)
 	wantCode(t, err, codes.PermissionDenied, "replica set that is not the admitted one")
 }
 
@@ -141,8 +143,8 @@ func TestRepairReadReturnsTheRunWithItsLimits(t *testing.T) {
 		t.Helper()
 		var resp queuev1.RepairReadResponse
 		req := &queuev1.RepairReadRequest{QueueId: f.queueID, ProducerKey: producerShort(f),
-			FromSequence: 1, MaxEntries: max, MaxBytes: maxBytes, ReplicaSet: set}
-		if err := f.signed(t, PathRepairRead, req, &resp, f.caller, 7); err != nil {
+			FromSequence: 1, MaxEntries: max, MaxBytes: maxBytes, ReplicaSet: set, ReplicaCertificate: f.repairCert}
+		if err := f.signed(t, PathRepairRead, req, &resp, f.repairKey, 7); err != nil {
 			t.Fatalf("RepairRead: %v", err)
 		}
 		return &resp
@@ -178,14 +180,13 @@ func TestRepairAnswerStopsWhenTheCertificateEnds(t *testing.T) {
 	f, set, _ := repairFixture(t)
 	var challenge [32]byte
 	var before queuev1.RepairAnswerResponse
-	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &before, f.caller, 7); err != nil || !before.Found {
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &before, f.repairKey, 7); err != nil || !before.Found {
 		t.Fatalf("before expiry: found=%v err=%v", before.Found, err)
 	}
 	f.now = f.now.Add(2 * time.Hour)
 	var after queuev1.RepairAnswerResponse
-	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &after, f.caller, 7); err != nil {
-		t.Fatalf("after expiry: %v", err)
-	}
+	err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &after, f.repairKey, 7)
+	wantCode(t, err, codes.PermissionDenied, "after expiry")
 	if after.Found {
 		t.Fatal("an expired certificate still answered")
 	}
@@ -196,14 +197,38 @@ func TestRepairAnswerStopsWhenTheCertificateEnds(t *testing.T) {
 func TestStrangersCannotUseUpTheRepairLimit(t *testing.T) {
 	f, set, _ := repairFixture(t)
 	_, outsider, _ := ed25519.GenerateKey(rand.Reader)
+	var acct [32]byte
+	copy(acct[:], outsider.Public().(ed25519.PublicKey))
+	nodeKey, cert := repairCertFor(t, f, outsider, acct)
 	var challenge [32]byte
 	for i := 0; i < repairPerCallerPerMinute+50; i++ {
 		var resp queuev1.RepairAnswerResponse
-		err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, outsider, 8)
+		req := f.answerReq(1, challenge, set)
+		req.ReplicaCertificate = cert
+		err := f.signed(t, PathRepairAnswer, req, &resp, nodeKey, 8)
 		wantCode(t, err, codes.PermissionDenied, "stranger")
 	}
 	var resp queuev1.RepairAnswerResponse
-	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, f.caller, 7); err != nil || !resp.Found {
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, f.repairKey, 7); err != nil || !resp.Found {
 		t.Fatalf("a real replica was blocked after strangers: found=%v err=%v", resp.Found, err)
 	}
+}
+
+// repairCertFor makes a node key and a replica certificate for provider account, signed by the
+// provider's key. The node key signs repair requests; the certificate names it.
+func repairCertFor(t *testing.T, f *fixture, providerKey ed25519.PrivateKey, account [32]byte) (ed25519.PrivateKey, []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := queuereplica.Certificate{Genesis: f.genesis, Provider: account, Purpose: queuereplica.Purpose,
+		IssuedAt: uint64(f.now.Add(-time.Minute).Unix()), NotAfter: uint64(f.now.Add(time.Hour).Unix())}
+	copy(c.NodeKey[:], pub)
+	copy(c.Signature[:], ed25519.Sign(providerKey, queuereplica.Message(c)))
+	raw, err := queuereplica.MarshalCertificate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv, raw
 }

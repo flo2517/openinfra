@@ -117,6 +117,9 @@ type Config struct {
 	Certificate *queuereplica.Certificate
 	// Repair, when set, starts the repair of chains this node is behind on (QG56).
 	Repair *AutoRepair
+	// PresentKey reads a provider's present key at the finalized head (ADR-049 Amendment 6). A repair
+	// request is refused when it cannot be read.
+	PresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 }
 
 // AdmissionStore returns the admission for a queue, if the owner has handed

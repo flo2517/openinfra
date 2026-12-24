@@ -1,6 +1,7 @@
 package queuenode
 
 import (
+	"context"
 	"errors"
 
 	"crypto/ed25519"
@@ -80,6 +81,9 @@ type fixture struct {
 	leases     fakeLeases
 	admissions fakeAdmissions
 	registry   queueregistry.Chain
+	// repairKey signs repair requests; repairCert is its provider-signed replica certificate.
+	repairKey  ed25519.PrivateKey
+	repairCert []byte
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -125,6 +129,7 @@ func (f *fixture) start(t *testing.T) {
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
 		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
 		Signer: f.signer, Certificate: f.cert,
+		PresentKey: func(_ context.Context, a [32]byte) ([32]byte, error) { return a, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
