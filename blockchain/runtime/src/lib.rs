@@ -2140,7 +2140,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         // Measured with a funded escrow, closed by another account than the
         // consumer. The time is 1.5 times a local run's: the Benchmarks job
         // has read up to 40% above it.
-        measured(113_000_000, 4_214, 12, 7)
+        measured(140_000_000, 4_214, 12, 7)
     }
 }
 
@@ -2580,7 +2580,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn close_round() -> Weight {
-        measured(720_000_000, 14_978, 78, 71)
+        measured(820_000_000, 14_978, 80, 75)
     }
 
     // One read above the measured 47, for a caller that is exiting.
@@ -2588,10 +2588,10 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
         measured(525_200_000, 19_026, 49, 40)
     }
 
-    // One write per counted validator (30) above the measured 104: each may be
+    // One write per counted validator (30) above the measured 105: each may be
     // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(2_114_000_000, 27_882, 110, 135)
+        measured(2_300_000_000, 29_073, 111, 135)
     }
 
     fn expire_dispute() -> Weight {
@@ -2599,7 +2599,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn clear_round() -> Weight {
-        measured(90_000_000, 5_932, 6, 4)
+        measured(100_000_000, 5_932, 6, 5)
     }
 
     fn set_service_address() -> Weight {
