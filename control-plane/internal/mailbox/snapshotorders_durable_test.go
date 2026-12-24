@@ -116,3 +116,23 @@ func TestDurableDeleteLeaseRewritesTheFile(t *testing.T) {
 		t.Fatalf("file after deleting lease 7 = %q, want only %q", raw, want)
 	}
 }
+
+func TestDurableRewriteFailureAfterTheRenameStopsRecording(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "highest")
+	consumer, _ := durableConsumer()
+	store := openDurableStore(t, path)
+	for _, id := range []uint64{7, 8} {
+		if _, err := store.Put(id, consumer, 1, []byte("o"), 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := syncDirFor
+	syncDirFor = func(string) error { return errors.New("folder sync failed") }
+	t.Cleanup(func() { syncDirFor = saved })
+	if err := store.DeleteLease(7); err == nil {
+		t.Fatal("DeleteLease with the folder sync failing = nil, want an error")
+	}
+	if _, err := store.Put(9, consumer, 1, []byte("o"), 100); !errors.Is(err, ErrOrderHighestNotRecorded) {
+		t.Fatalf("Put after a failed rewrite = %v, want ErrOrderHighestNotRecorded: the old handle must not take sequences", err)
+	}
+}

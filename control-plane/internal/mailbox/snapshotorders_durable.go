@@ -17,7 +17,8 @@ import (
 // consumer: one line per lease, "<lease id> <consumer, hex> <highest>\n". A raised
 // sequence appends its line and syncs it before the PUT answers 200. A dropped lease
 // rewrites the whole file. Only the highest sequence survives a restart: the
-// entries do not, and the tenant sends them again.
+// entries do not. A tenant whose order is refused for a sequence at or below the
+// recorded highest signs a new order above it.
 type highestRecord struct {
 	path   string
 	file   *os.File
@@ -46,8 +47,13 @@ func (r *highestRecord) record(leaseID uint64, consumer [32]byte, sequence uint6
 	return nil
 }
 
+// syncDirFor syncs the folder that holds the record. A variable so a test can fail it.
+var syncDirFor = syncDir
+
 // rewrite replaces the file with the records of leases, written to a temporary file
 // that is synced and renamed over it, and reopens the append handle on the result.
+// Once the rename has happened the old handle points at the replaced file, so every
+// later error leaves the record broken: nothing is appended until the store is opened again.
 func (r *highestRecord) rewrite(leases map[uint64]*snapshotOrderLease) error {
 	if r == nil {
 		return nil
@@ -89,16 +95,17 @@ func (r *highestRecord) rewrite(leases map[uint64]*snapshotOrderLease) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := syncDir(filepath.Dir(r.path)); err != nil {
-		return err
-	}
-	// The old handle points at the replaced file, so the append handle is reopened.
+	// The old handle points at the replaced file: close it and mark the record broken
+	// before anything else can fail.
 	if r.file != nil {
 		_ = r.file.Close()
 	}
+	r.file, r.broken = nil, true
+	if err := syncDirFor(filepath.Dir(r.path)); err != nil {
+		return err
+	}
 	nf, err := os.OpenFile(r.path, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		r.file, r.broken = nil, true
 		return err
 	}
 	r.file, r.broken = nf, false
