@@ -357,9 +357,13 @@ pub async fn withdraw(
     };
     // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
     // A container that surely never started is not a run; when in doubt, the data is kept.
+    // DP76: a missing container id is not proof of a never-started database: the marker decides first.
     let ran = match record.container_id.clone() {
         Some(container) => !engine.never_started(&container).await.unwrap_or(false),
-        None => false,
+        None => path
+            .state
+            .container_was_created(&record.workload_id)
+            .unwrap_or(true),
     };
     if let Some(container) = record.container_id.clone() {
         engine.stop(&container).await.map_err(|error| {

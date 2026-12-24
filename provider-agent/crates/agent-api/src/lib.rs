@@ -5166,27 +5166,16 @@ mod tests {
     async fn the_end_of_a_term_is_written_once_the_finalized_chain_shows_it() {
         use LeaseState::{Active, Completed, Created, Disputed, Expired};
         let provider = [0x11; 32];
-        // What the chain says, by how many seconds its last block follows the
-        // stop, then the entries written and the marks left.
-        for (case, lease, after, entries, marks) in [
-            ("active", Some((provider, Active, 100)), -5, 1, 0),
-            ("expired", Some((provider, Expired, 100)), -5, 1, 0),
-            ("disputed", Some((provider, Disputed, 100)), -5, 1, 0),
-            // 10 blocks past the end are 27 seconds at least, and maybe more.
-            ("ended before", Some((provider, Active, 90)), 25, 1, 0),
-            ("in doubt", Some((provider, Active, 90)), 29, 0, 0),
-            ("stopped early", Some((provider, Active, 100)), 60, 0, 0),
-            ("one block early", Some((provider, Active, 101)), -5, 0, 1),
-            ("unreadable", None, -5, 0, 1),
-            ("completed", Some((provider, Completed, 100)), -5, 0, 0),
-            ("never started", Some((provider, Created, 100)), -5, 0, 0),
-            (
-                "another provider's",
-                Some(([0x12; 32], Active, 100)),
-                -5,
-                0,
-                0,
-            ),
+        // What the chain says, then the entries written and the marks left.
+        for (case, lease, entries, marks) in [
+            ("active", Some((provider, Active, 100)), 1, 0),
+            ("expired", Some((provider, Expired, 100)), 1, 0),
+            ("disputed", Some((provider, Disputed, 100)), 1, 0),
+            ("one block early", Some((provider, Active, 101)), 0, 1),
+            ("unreadable", None, 0, 1),
+            ("completed", Some((provider, Completed, 100)), 0, 0),
+            ("never started", Some((provider, Created, 100)), 0, 0),
+            ("another provider's", Some(([0x12; 32], Active, 100)), 0, 0),
         ] {
             let chain = Arc::new(MockChain::new());
             let bytes = lease.map_or(vec![1], |(provider, state, end)| {
@@ -5205,19 +5194,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(codec::leases_storage_key(7), bytes);
-            let stop = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            chain.storage.lock().unwrap().insert(
-                codec::timestamp_now_storage_key(),
-                (((stop + after) * 1_000) as u64).to_le_bytes().to_vec(),
-            );
             let dir = tempfile::tempdir().expect("tempdir");
             let state = Arc::new(LocalState::open(dir.path().join("s")).expect("local state"));
             state.enable_term_end_marks();
             let mut record = workload_record("workload-7", "7", WorkloadPhase::Running);
             state.reserve_workload(&record, 4).expect("reserve");
+            state.note_term_over("workload-7", 7).expect("note");
             state.mark_term_end(&record).expect("mark");
             let writer = termend::TermEndWriter::new(
                 Arc::clone(&chain) as Arc<dyn ChainVerifier>,

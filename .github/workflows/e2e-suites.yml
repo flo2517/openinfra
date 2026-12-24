@@ -119,6 +119,32 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "Parallel groups: $matrix"
 
+      # Every group pulls the same small images. With some 30 groups at once, a
+      # registry's anonymous limit refused them (run 51644727038), so they are
+      # pulled once here. Only a help: without them, each group pulls as before.
+      - name: Pull the shared images once
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Docker Hub images of the stack (no registry host in the name), and the Agent's probe image.
+          mapfile -t images < <(
+            grep -oE 'image: +[^ ]+@sha256:[0-9a-f]{64}' deployments/docker-compose.yml | awk '{print $2}' | grep -vE '^[^/]*\.[^/]*/'
+            grep -oE 'busybox@sha256:[0-9a-f]{64}' provider-agent/crates/agent-core/src/lib.rs | head -n 1
+          )
+          python3 tests/e2e/tools/image_store.py fetch "$RUNNER_TEMP/shared-images" "${images[@]}"
+
+      - name: Hand the shared images to the groups
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shared-images
+          path: ${{ runner.temp }}/shared-images
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
   e2e:
     name: E2E suites on one stack
     if: inputs.mode == 'single'
@@ -484,6 +510,29 @@ jobs:
             exit 1
           fi
           echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
+
+      # The images pulled once by the plan job, served to this runner's Docker as
+      # a Docker Hub mirror: `docker load` would drop the digests that Compose and
+      # the Agent ask for. Docker asks Docker Hub for what the mirror lacks.
+      - name: Use the shared images
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/shared-images"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name shared-images --dir "$store"
+          nohup python3 tests/e2e/tools/image_store.py serve "$store" 29501 > "$RUNNER_TEMP/image-store.log" 2>&1 &
+          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:29501/v2/ >/dev/null
+          config=/etc/docker/daemon.json
+          [[ -s "$config" ]] || echo '{}' | sudo tee "$config" >/dev/null
+          jq '."registry-mirrors" = ["http://127.0.0.1:29501"]' "$config" > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" "$config"
+          # Not a reload: Docker 28 then loses the address of `host-gateway`, which Compose needs.
+          sudo systemctl restart docker
+          # The suites' own Agents look for the probe image on the host first.
+          docker pull -q "$(grep -oE 'busybox@sha256:[0-9a-f]{64}' provider-agent/crates/agent-core/src/lib.rs | head -n 1)"
 
       # The group's suites, in order, and whether the on-chain flag is needed.
       # Suite 90 and suite 91 run suite 70 as a child, so they need the flag too.

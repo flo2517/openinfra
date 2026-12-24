@@ -31,7 +31,7 @@ func TestRevokedStatusIsFinal(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
 	registrar := &countingRegistrar{}
-	service := providerjoin.NewService(repo, noHeartbeats{}, registrar)
+	service := newExternalJoinService(repo, noHeartbeats{}, registrar)
 
 	_, edKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -90,7 +90,7 @@ func TestRevokedStatusIsFinal(t *testing.T) {
 func newStoredCompletion(t *testing.T, ctx context.Context, service *providerjoin.Service, repo *providerjoin.PostgresRepository, publicKey ed25519.PublicKey) providerjoin.Completion {
 	t.Helper()
 	begin, err := service.BeginJoin(ctx, &controlplanev1.BeginJoinRequest{
-		RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("begin: %v", err)
@@ -119,7 +119,7 @@ func TestRevokedStatusRefusesAStoredCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := providerjoin.NewService(repo, noHeartbeats{}, &countingRegistrar{})
+	service := newExternalJoinService(repo, noHeartbeats{}, &countingRegistrar{})
 	completion := newStoredCompletion(t, ctx, service, repo, publicKey)
 
 	retried, err := repo.CompleteJoin(ctx, completion)
