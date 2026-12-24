@@ -171,6 +171,13 @@ func replicaGroupRequestHash(call []byte) [32]byte {
 	return blake2b.Sum256(call[2+32:])
 }
 
+// ReplicaGroupRequestHash is the request hash the pallet records for a
+// schedule_replica_group call: the record stores it, so a client can tell its
+// own placement from another request that used the same group commitment.
+func ReplicaGroupRequestHash(call []byte) [32]byte {
+	return replicaGroupRequestHash(call)
+}
+
 // decodeScheduledGroup reads a ScheduledGroup value: request_hash(32) ++
 // compact(H) ++ hash(32)*H ++ compact(L) ++ lease_id(u64 LE)*L.
 func decodeScheduledGroup(value []byte) (requestHash [32]byte, hashes [][32]byte, leases []uint64, err error) {

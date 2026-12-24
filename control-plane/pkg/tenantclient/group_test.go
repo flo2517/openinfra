@@ -1,6 +1,7 @@
 package tenantclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -149,15 +150,21 @@ func TestSubmitGroupOfOneReplicaDeliversItsSpec(t *testing.T) {
 	chain.mu.Lock()
 	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
 	chain.storage[blockchainbridge.EncryptionKeysStorageKey(provider)] = providerPublic.Bytes()
-	record := make([]byte, 0, 32+1+32+1+8)
-	record = append(record, make([]byte, 32)...) // request hash (not checked here)
-	record = append(record, 0x04)                // compact(1)
-	record = append(record, specHash[:]...)
-	record = append(record, 0x04) // compact(1)
-	var lid [8]byte
-	binary.LittleEndian.PutUint64(lid[:], leaseID)
-	record = append(record, lid[:]...)
-	chain.storage[blockchainbridge.ScheduledGroupStorageKey(account, commitment)] = record
+	// The chain records the placed request: its hash is taken from the call it
+	// received, so the record names this request and no other.
+	chain.onSubmit = func(f *fakeChain) {
+		call := callOfSubmitted(f.submitted[len(f.submitted)-1])
+		requestHash := blockchainbridge.ReplicaGroupRequestHash(call)
+		record := make([]byte, 0, 32+32+1+32+1+8)
+		record = append(record, requestHash[:]...)
+		record = append(record, 0x04) // compact(1)
+		record = append(record, specHash[:]...)
+		record = append(record, 0x04) // compact(1)
+		var lid [8]byte
+		binary.LittleEndian.PutUint64(lid[:], leaseID)
+		record = append(record, lid[:]...)
+		f.storage[blockchainbridge.ScheduledGroupStorageKey(account, commitment)] = record
+	}
 	lease := make([]byte, 105)
 	copy(lease[:32], provider[:])
 	copy(lease[32:64], account[:])
@@ -264,6 +271,179 @@ func TestGroupCommitmentMatchesTheIndependentVectors(t *testing.T) {
 		if hex.EncodeToString(got[:]) != c.want {
 			t.Fatalf("%s: got %x, want %s", c.name, got, c.want)
 		}
+	}
+}
+
+// callOfSubmitted returns the call inside a signed extrinsic built by
+// BuildSignedExtrinsic: compact length, version, address, signature, then the
+// mortal era, the compact nonce and the compact tip, then the call.
+func callOfSubmitted(hexExtrinsic string) []byte {
+	raw, _ := hex.DecodeString(strings.TrimPrefix(hexExtrinsic, "0x"))
+	body := raw[compactWidth(raw):]
+	pos := 1 + 1 + 32 + 1 + 64 // version, address tag, account, signature tag, signature
+	pos += 2                   // mortal era
+	pos += compactWidth(body[pos:])
+	pos += compactWidth(body[pos:])
+	return body[pos:]
+}
+
+func compactWidth(b []byte) int {
+	switch b[0] & 3 {
+	case 0:
+		return 1
+	case 1:
+		return 2
+	case 2:
+		return 4
+	default:
+		return 1 + int(b[0]>>2) + 4
+	}
+}
+
+// A record placed with other terms under the same commitment must refuse this
+// request, not be reported as its success (the client's record check).
+func TestSubmitGroupRefusesARecordPlacedWithOtherTerms(t *testing.T) {
+	ctx := context.Background()
+	chain := newFakeChain()
+	server := httptest.NewServer(chain.handler())
+	defer server.Close()
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = 0x44
+	}
+	client, err := NewClient(server.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt := make([]byte, SaltLen)
+	spec := groupSpec("e2e00000-0000-4000-8000-0000000000a4")
+	specBytes, err := BuildSpecBytes(spec, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specHash := mustSpecHash(t, specBytes)
+	commitment := GroupCommitment([][32]byte{specHash})
+	record := make([]byte, 0, 32+1+32+1+8) // a request hash that is not this request's
+	record = append(record, make([]byte, 32)...)
+	record = append(record, 0x04)
+	record = append(record, specHash[:]...)
+	record = append(record, 0x04)
+	record = append(record, make([]byte, 8)...)
+	chain.mu.Lock()
+	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
+	chain.storage[blockchainbridge.ScheduledGroupStorageKey(client.Account(), commitment)] = record
+	chain.mu.Unlock()
+	_, err = SubmitGroup(ctx, client, GroupSubmitOptions{
+		Replicas:     []SpecInputs{spec},
+		Salts:        [][]byte{salt},
+		Params:       groupParams("https://mailbox.example:8081"),
+		WaitTimeout:  time.Second,
+		PollInterval: 5 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrGroupOtherTerms) {
+		t.Fatalf("a record with other terms must be refused: %v", err)
+	}
+}
+
+// One replica with a bad encryption key must not stop the others: every
+// replica is attempted, the failure is reported, and the good replica's
+// envelope still reaches the mailbox.
+func TestSubmitGroupDeliversToEveryReplicaWhenOneFails(t *testing.T) {
+	ctx := context.Background()
+	chain := newFakeChain()
+	server := httptest.NewServer(chain.handler())
+	defer server.Close()
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = 0x45
+	}
+	client, err := NewClient(server.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodPublic, _, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badProvider, goodProvider := [32]byte{0x91}, [32]byte{0x92}
+
+	var mu sync.Mutex
+	var hits []string
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mailbox.Close()
+
+	salts := [][]byte{make([]byte, SaltLen), make([]byte, SaltLen)}
+	salts[1][0] = 1
+	specs := []SpecInputs{
+		groupSpec("e2e00000-0000-4000-8000-0000000000b1"),
+		groupSpec("e2e00000-0000-4000-8000-0000000000b2"),
+	}
+	var specHashes [][32]byte
+	for i := range specs {
+		specBytes, err := BuildSpecBytes(specs[i], salts[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		specHashes = append(specHashes, mustSpecHash(t, specBytes))
+	}
+	commitment := GroupCommitment(specHashes)
+	account := client.Account()
+	leaseIDs := []uint64{4294967501, 4294967502}
+	providers := [][32]byte{badProvider, goodProvider}
+
+	chain.mu.Lock()
+	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
+	chain.storage[blockchainbridge.EncryptionKeysStorageKey(badProvider)] = bytes.Repeat([]byte{0xff}, 32)
+	chain.storage[blockchainbridge.EncryptionKeysStorageKey(goodProvider)] = goodPublic.Bytes()
+	for i := range specs {
+		lease := make([]byte, 105)
+		copy(lease[:32], providers[i][:])
+		copy(lease[32:64], account[:])
+		copy(lease[64:96], specHashes[i][:])
+		binary.LittleEndian.PutUint32(lease[96:100], 100)
+		binary.LittleEndian.PutUint32(lease[100:104], 5100)
+		chain.storage[blockchainbridge.LeaseStorageKey(leaseIDs[i])] = lease
+	}
+	chain.onSubmit = func(f *fakeChain) {
+		call := callOfSubmitted(f.submitted[len(f.submitted)-1])
+		requestHash := blockchainbridge.ReplicaGroupRequestHash(call)
+		record := append([]byte{}, requestHash[:]...)
+		record = append(record, 0x08) // compact(2)
+		for _, h := range specHashes {
+			record = append(record, h[:]...)
+		}
+		record = append(record, 0x08) // compact(2)
+		for _, id := range leaseIDs {
+			var lid [8]byte
+			binary.LittleEndian.PutUint64(lid[:], id)
+			record = append(record, lid[:]...)
+		}
+		f.storage[blockchainbridge.ScheduledGroupStorageKey(account, commitment)] = record
+	}
+	chain.mu.Unlock()
+
+	result, err := SubmitGroup(ctx, client, GroupSubmitOptions{
+		Replicas:     specs,
+		Salts:        salts,
+		Params:       groupParams(mailbox.URL),
+		WaitTimeout:  5 * time.Second,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if err == nil || !strings.Contains(err.Error(), "replica 0") {
+		t.Fatalf("the failing replica must be reported as replica 0: %v", err)
+	}
+	if len(result.Replicas) != 2 || result.Replicas[1].Provider != goodProvider {
+		t.Fatalf("the good replica must still be delivered: %+v", result.Replicas)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hits) != 1 || !strings.HasPrefix(hits[0], "PUT /envelopes/") {
+		t.Fatalf("exactly the good replica's envelope must reach the mailbox: %v", hits)
 	}
 }
 
