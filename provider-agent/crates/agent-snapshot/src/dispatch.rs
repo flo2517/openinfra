@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 
 use agent_chain::return_channel::{PutAnswer, ReturnChannel};
 
+/// The largest body a held-entry read accepts. The mailbox refuses a return above 1 MiB, so a
+/// longer answer cannot be the entry.
+const MAX_RETURN_ENTRY: usize = 1 << 20;
+
 /// What the driver asks of a lease's mailboxes.
 pub enum Job {
     /// The new entry must reach every mailbox of the lease. `older` are the lease's sent copies
@@ -566,12 +570,10 @@ impl MailboxPort for ChannelPort {
     }
 
     fn held(&self, lease: u64, sequence: u64) -> Result<Option<Vec<u8>>, String> {
-        self.handle.block_on(self.channel.held_at(
-            self.index,
-            lease,
-            sequence,
-            crate::return_route::MAX_RETURN_ENTRY,
-        ))
+        self.handle.block_on(
+            self.channel
+                .held_at(self.index, lease, sequence, MAX_RETURN_ENTRY),
+        )
     }
 }
 
