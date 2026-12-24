@@ -380,17 +380,48 @@ consumer_refusals() {
   counts="$(grep -c "more the key is not the lease's consumer refusals" "$gateway_log" || true)"
   echo $((lines + counts))
 }
+# Barrier 1: tenantctl's own consumer check refuses the other wallet, and sends nothing.
 other_refusals_before="$(consumer_refusals)"
 other_out="$(ingress declare --wallet "$other_seed" --chain "$chain_rpc" --mailbox "$mailbox_url" \
   --intake "$intake_url" --lease "$lease" --state "$other_state" --genesis "$genesis" \
   --gateway "$gw_account" --label shop --port 8080 --expiry "$expiry")" \
   && fail "a declaration by another wallet was accepted: $other_out"
-# The refusal must be the consumer check: the intake answers 409 and logs that reason for this lease.
-grep -q "gateway intake answered 409" <<<"$other_out" \
-  || fail "a declaration by another wallet was not refused by the intake with 409: $other_out"
+grep -qF "the wallet is not this lease's consumer: nothing is sent" <<<"$other_out" \
+  || fail "tenantctl did not refuse the other wallet on its own check: $other_out"
+log "tenantctl refused the other wallet's declaration for lease $lease before sending anything"
+
+# Barrier 2: the gateway's own consumer check. The suite's helper (a Go test in tenantctl, which
+# suite102_intake_test.go defines) signs the declaration as tenantctl does and posts it straight to
+# the intake. The control goes first: the real consumer's signed request with revision 1, which the
+# withdrawal has already passed. It must be refused for the revision, not the consumer, so a
+# well-formed request is shown to reach the revision check before the other wallet's request is judged.
+suite102_intake() { # $1 wallet, $2 revision, $3 the status the intake must answer
+  (cd "$repo_root/control-plane" && SUITE102_WALLET="$1" SUITE102_INTAKE="$intake_url" \
+    SUITE102_LEASE="$lease" SUITE102_REVISION="$2" SUITE102_EXPIRY="$expiry" \
+    SUITE102_GATEWAY="$gw_account" SUITE102_GENESIS="$genesis" SUITE102_WANT="$3" \
+    go test ./cmd/tenantctl -run '^TestSuite102Intake$' -count=1 -v)
+}
+revision_refusals() {
+  local lines counts
+  lines="$(grep -cF "intake refused a declaration for lease $lease: revision is not newer than the last recorded" "$gateway_log" || true)"
+  counts="$(grep -cF "more revision is not newer than the last recorded, or the store is broken refusals" "$gateway_log" || true)"
+  echo $((lines + counts))
+}
+control_revisions_before="$(revision_refusals)"
+control_out="$(suite102_intake "$tenant_seed" 1 409 2>&1)" \
+  || fail "the consumer's own signed control (revision 1) was not answered 409 by the intake: $control_out"
+revision_refusal_logged() { [[ "$(revision_refusals)" -gt "$control_revisions_before" ]]; }
+wait_until 90 5 "the gateway to log the revision refusal of the control for lease $lease" revision_refusal_logged \
+  || fail "the control was refused, but the gateway did not log a revision refusal for lease $lease: $control_out"
+log "control: the consumer's signed request was refused as a stale revision, so it is well formed"
+
+# The other wallet, signed and sent straight to the intake: the gateway's consumer check refuses it.
+other_refusals_before="$(consumer_refusals)"
+other_intake_out="$(suite102_intake "$other_seed" 2 409 2>&1)" \
+  || fail "the intake did not answer 409 to the other wallet's signed declaration: $other_intake_out"
 consumer_refusal_logged() { [[ "$(consumer_refusals)" -gt "$other_refusals_before" ]]; }
 wait_until 90 5 "the gateway to log the consumer refusal for lease $lease" consumer_refusal_logged \
   || fail "the gateway did not log the consumer refusal for lease $lease"
-log "a declaration by another wallet for lease $lease: refused by the consumer check (409)"
+log "a declaration by another wallet for lease $lease: refused by the gateway's consumer check (409)"
 
 log "suite 102: steps 1 to 9 passed on lease $lease"
