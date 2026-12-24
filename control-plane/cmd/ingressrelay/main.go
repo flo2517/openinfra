@@ -49,6 +49,13 @@ func main() {
 		os.Exit(1)
 	}
 	relay := ingressrelay.Attach(conn, ingressrelay.DefaultLimits())
+	// LH34: when the Agent's link ends the relay accepts nothing more, so it exits and its
+	// supervisor starts a fresh relay with a new link.
+	go func() {
+		<-relay.Lost()
+		fmt.Fprintln(os.Stderr, "ingressrelay: the Agent's link ended; exiting so the supervisor restarts the relay")
+		os.Exit(1)
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := relay.Serve(ctx, ln); err != nil {
