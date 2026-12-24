@@ -1920,9 +1920,28 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             )
             .await
             {
-                Ok(()) => heartbeat_disconnect_state.record_success(),
+                Ok(()) => {
+                    // The count restarts only when a heartbeat is accepted: a
+                    // join that stored a certificate the Control Plane then
+                    // refuses again must keep backing off.
+                    rejoin_attempts = 0;
+                    heartbeat_disconnect_state.record_success()
+                }
                 Err(error) => {
                     error!(%error, "background heartbeat failed");
+                    // ADR-028 §1: "failed" covers any error from the
+                    // heartbeat call above -- a network error, an
+                    // unreachable Control Plane, an expired mTLS
+                    // certificate, or a non-2xx gRPC status all surface as
+                    // an Err here already, so this one call site captures
+                    // every case the ADR describes.
+                    if heartbeat_disconnect_state.record_failure() {
+                        warn!(
+                            "3 consecutive heartbeat failures: declaring this Agent disconnected \
+                             from the Control Plane; refusing new Deploy commands until \
+                             reconnected"
+                        );
+                    }
                     // The Control Plane refused this Agent's certificate, not
                     // its own fault. The Agent joins again by itself, on a growing
                     // jittered wait, and stores the new leaf in the state it holds
@@ -1936,27 +1955,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         );
                         tokio::time::sleep(delay).await;
                         match join_with_state(dev, Some(heartbeat_state.as_ref())).await {
-                            Ok(()) => {
-                                info!("joined again: the new certificate is stored");
-                                rejoin_attempts = 0;
-                            }
+                            Ok(()) => info!("joined again: the new certificate is stored"),
                             Err(error) => {
                                 error!(%error, "joining again failed; the next heartbeat asks again");
                             }
                         }
-                    }
-                    // ADR-028 §1: "failed" covers any error from the
-                    // heartbeat call above -- a network error, an
-                    // unreachable Control Plane, an expired mTLS
-                    // certificate, or a non-2xx gRPC status all surface as
-                    // an Err here already, so this one call site captures
-                    // every case the ADR describes.
-                    if heartbeat_disconnect_state.record_failure() {
-                        warn!(
-                            "3 consecutive heartbeat failures: declaring this Agent disconnected \
-                             from the Control Plane; refusing new Deploy commands until \
-                             reconnected"
-                        );
                     }
                 }
             }
@@ -3346,6 +3349,10 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
         Some(_) => BondStateAccess::HeldByAgent,
         None => open_bond_state_access(&config.executor.state_path),
     };
+    // A join the daemon runs gets the certificate and nothing else. It never
+    // registers, bonds or activates the provider, and it leaves the offer to the
+    // daemon's own loop: those are the operator's steps.
+    let certificate_only = open_state.is_some();
     anyhow::ensure!(
         identity.acts_for().await?.is_none(),
         "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
@@ -3576,6 +3583,7 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
                 break;
             }
             Err(status) if is_registration_self_service_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "registration", &status)?;
                 // ADR-049 stage D (issue #337): the Control Plane no longer
                 // registers a provider on its behalf. Submit the Agent's own
                 // register_provider, then retry the join (which then verifies,
@@ -3628,6 +3636,7 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_verification_governed_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "verification", &status)?;
                 // ADR-049 Amendment 3: the validators verify the provider
                 // through a governance proposal; there is nothing for the
                 // Agent to submit. Wait on a bounded backoff and retry.
@@ -3650,6 +3659,7 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_activation_bond_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "bond", &status)?;
                 warn!(
                     attempt,
                     %status,
@@ -3736,6 +3746,7 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_activation_self_service_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "activation", &status)?;
                 // ADR-049 stage C (issue #401): the Control Plane registered,
                 // verified and saw the bond, but only the provider's OWN
                 // activate() can make it Active. Submit it with the Agent's
@@ -3870,6 +3881,8 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
         info!("chain_mode off: the join publishes no offer (ADR-044 Amendment 8)");
     } else if !agent_core::pause::takes_work(&config.executor.state_path) {
         info!("paused by the operator: the join publishes no offer");
+    } else if certificate_only {
+        info!("the automatic join leaves the offer to the daemon's own loop");
     } else if let Err(error) = probe_image::ensure(&config.executor.isolation_probe_image).await {
         warn!(
             %error,
@@ -3940,6 +3953,19 @@ fn asks_to_join_again(error: &anyhow::Error) -> bool {
             .and_then(|value| value.to_str().ok())
             == Some(JOIN_AGAIN_VALUE)
     })
+}
+
+/// Stops a join the daemon runs at an operator step: registration, bond,
+/// verification or activation. Only the operator's own join may place those;
+/// the automatic join reports the reason and submits nothing.
+fn stop_at_operator_step(certificate_only: bool, step: &str, status: &tonic::Status) -> Result<()> {
+    if certificate_only {
+        anyhow::bail!(
+            "the automatic join stops at the {step} step, which only the operator's join may run \
+             (run `openinfra-agent join` by hand): {status}"
+        );
+    }
+    Ok(())
 }
 
 const REJOIN_BASE_DELAY: Duration = Duration::from_secs(5);
@@ -7259,6 +7285,25 @@ mod join_probe_order {
         let error = result.expect_err("the second probe's clock passed, so the version is final");
         assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn an_automatic_join_stops_at_every_operator_step_and_submits_nothing() {
+        use super::stop_at_operator_step;
+        let status = tonic::Status::new(tonic::Code::FailedPrecondition, "precondition");
+        // Each operator step, asked of the automatic join, stops it with the step named.
+        for step in ["registration", "verification", "bond", "activation"] {
+            let error = stop_at_operator_step(true, step, &status)
+                .expect_err("an automatic join must not run the step");
+            assert!(error.to_string().contains(step), "{error}");
+        }
+        // The operator's own join is not stopped.
+        for step in ["registration", "verification", "bond", "activation"] {
+            assert!(
+                stop_at_operator_step(false, step, &status).is_ok(),
+                "{step}"
+            );
+        }
     }
 
     #[test]
