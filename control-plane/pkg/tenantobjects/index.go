@@ -28,6 +28,9 @@ const (
 	// An index that holds the date of an address carries the next one, so that
 	// a client that does not know of records refuses it.
 	datedIndexVersion = 3
+	// An index with an object that has a ciphertext per holder carries the next
+	// one.
+	copiesIndexVersion = 4
 )
 
 type entry struct {
@@ -38,6 +41,9 @@ type entry struct {
 	Size uint64 `json:"size"`
 	// Holders are the nodes that confirmed the blob, as <account>@<host:port>.
 	Holders []string `json:"holders"`
+	// Copies, when set, is what each holder has, in the order of Holders;
+	// BlobID is then empty (ADR-080 §1).
+	Copies []copyRef `json:"copies,omitempty"`
 	// Modified is when the object was put, in Unix seconds; 0 if unknown.
 	Modified int64 `json:"modified,omitempty"`
 	// Tag authenticates the entry under the secrets root; see entryMessage.
@@ -55,7 +61,19 @@ func entryMessage(name string, e entry) []byte {
 		message = append(message, field...)
 	}
 	message = binary.BigEndian.AppendUint64(message, e.Size)
-	return binary.BigEndian.AppendUint64(message, uint64(e.Modified)) //nolint:gosec // a bit pattern, not a value
+	message = binary.BigEndian.AppendUint64(message, uint64(e.Modified)) //nolint:gosec // a bit pattern, not a value
+	// Only an entry with copies goes on: the tags of the others do not change.
+	if len(e.Copies) == 0 {
+		return message
+	}
+	message = binary.BigEndian.AppendUint32(message, uint32(len(e.Copies))) //nolint:gosec // bounded by the index file
+	for _, c := range e.Copies {
+		for _, field := range [][]byte{c.ID, c.BlobID} {
+			message = binary.BigEndian.AppendUint32(message, uint32(len(field))) //nolint:gosec // bounded by the index file
+			message = append(message, field...)
+		}
+	}
+	return message
 }
 
 func tagEntry(root *tenantsecrets.Root, name string, e *entry) error {
@@ -232,9 +250,9 @@ func loadIndex(path string) (index, error) {
 	if err := json.Unmarshal(blob, &loaded); err != nil {
 		return loaded, fmt.Errorf("tenantobjects: the index %s is damaged: %w", path, err)
 	}
-	if loaded.Version != indexVersion && loaded.Version != publishedIndexVersion && loaded.Version != datedIndexVersion {
+	if loaded.Version < indexVersion || loaded.Version > copiesIndexVersion {
 		return loaded, fmt.Errorf("tenantobjects: the index %s has version %d, this client reads %d",
-			path, loaded.Version, datedIndexVersion)
+			path, loaded.Version, copiesIndexVersion)
 	}
 	if loaded.Objects == nil {
 		loaded.Objects = map[string]entry{}
