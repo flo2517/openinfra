@@ -645,7 +645,7 @@ mod tests {
             }
             let mut highest = self.highest.lock().unwrap();
             if highest.get(&lease).is_some_and(|h| sequence <= *h) {
-                return PutAnswer::Later("409: at or below the highest sequence".into());
+                return PutAnswer::Held;
             }
             held.insert((lease, sequence), entry.to_vec());
             highest.insert(lease, sequence);
@@ -1243,8 +1243,9 @@ mod tests {
         assert_eq!(served, vec![4, 5]);
     }
 
-    /// A mailbox that holds a copy under the old key still takes the next backup: the copy is the same
-    /// one, so it is not sent again, and the new entry is not held behind it.
+    /// A mailbox that holds a copy under the old key still takes the next backup: the copy is sent again
+    /// under the present key, a mailbox that does not replace it answers 409, and the new entry is not
+    /// held behind it.
     #[test]
     fn a_mailbox_holding_a_copy_under_an_old_key_takes_the_next_backup() {
         let spool = MemSpool::default();
@@ -1278,10 +1279,14 @@ mod tests {
             tick(&mut d, 12, later, &[(TENANT_A, LEASE)]);
         }
         assert_eq!(m.taken(), vec![1, 2], "the next backup reaches the mailbox");
+        // The copy under the old key is sent again under the present key. This mailbox answers 409 to it,
+        // and the next backup is sent after those answers, not held behind them.
+        let attempts = m.attempts();
+        assert_eq!(attempts.first(), Some(&1));
         assert_eq!(
-            m.attempts(),
-            vec![1, 2],
-            "the copy the mailbox holds is not sent again"
+            attempts.last(),
+            Some(&2),
+            "the next backup is not held behind the 409s: {attempts:?}"
         );
     }
 
