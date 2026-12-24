@@ -40,6 +40,7 @@ pub mod portal_keys;
 pub mod provider_key_statement;
 pub mod provider_snapshot;
 pub mod queue_entry;
+pub mod queue_replica_cert;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
