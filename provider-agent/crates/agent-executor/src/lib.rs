@@ -677,6 +677,8 @@ async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Remov
 
 /// IL1: where the next pass starts in the pending list, so that references which keep failing
 /// do not starve the rest. Each pass moves on by one pass's worth.
+static DISK_REFUSAL_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static DISK_UNREADABLE_WARNING: std::sync::Once = std::sync::Once::new();
 static REMOVAL_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -5593,12 +5595,12 @@ impl DockerExecutor {
         disk: Option<DiskSpace>,
     ) -> Option<(PullCancel, String)> {
         let now = tokio::time::Instant::now();
-        let last_asked = self
+        let (last_asked, pull_of) = self
             .pulls
             .lock()
             .expect("pulls lock")
             .get(workload_id)
-            .map(|pull| pull.last_asked)?;
+            .map(|pull| (pull.last_asked, pull.tenant))?;
         if background && now.duration_since(last_asked) >= UNASKED_PULL_LIMIT {
             return Some((PullCancel::Abandoned, abandoned_pull_message(workload_id)));
         }
@@ -5614,7 +5616,7 @@ impl DockerExecutor {
             Some(bytes) => {
                 samples.push((now, bytes));
                 samples.retain(|(at, _)| now.duration_since(*at) <= RATE_WINDOW + WATCH_TICK * 2);
-                if age >= RATE_FLOOR_AGE && self.has_waiters(now) {
+                if age >= RATE_FLOOR_AGE && self.has_waiters_for(now, pull_of) {
                     if let Some((since, before)) = samples
                         .iter()
                         .find(|(at, _)| now.duration_since(*at) >= RATE_WINDOW)
@@ -5644,17 +5646,22 @@ impl DockerExecutor {
         let disk_deep = disk.is_some_and(|space| {
             space.free < disk_floor_for(self.disk_floor_setting, space.total) / 2
         });
-        let waiting = self.has_waiters(now);
+        let waiting = self.has_waiters_for(now, pull_of);
         let long = self.is_long(workload_id);
+        // CP27 (wanted): a cut at or after LONG_TURN_LIMIT records the first cut too, so the deployment keeps its place.
+        let overdue = waiting && !long && age >= CONTENDED_PULL_LIMIT;
+        let contended = overdue
+            && (if age >= LONG_TURN_LIMIT {
+                self.record_first_cut(workload_id, now);
+                true
+            } else {
+                !self.take_long_turn(workload_id, now)
+            });
         let candidate = if disk_low {
             Some((PullCancel::LowDisk, low_disk_pull_message(workload_id)))
         } else if waiting && long && age >= LONG_TURN_LIMIT {
             Some((PullCancel::TooLong, too_long_pull_message(workload_id)))
-        } else if waiting
-            && !long
-            && age >= CONTENDED_PULL_LIMIT
-            && (age >= LONG_TURN_LIMIT || !self.take_long_turn(workload_id, now))
-        {
+        } else if contended {
             Some((PullCancel::Contended, contended_pull_message(workload_id)))
         } else {
             slow.map(|rate| (PullCancel::Slow, slow_pull_message(workload_id, rate)))
@@ -5791,8 +5798,9 @@ impl DockerExecutor {
     }
 
     /// CP2b: whether someone is in line for a pull place (a line entry that asked within WAIT_EXPIRY).
-    fn has_waiters(&self, now: tokio::time::Instant) -> bool {
-        // CP27 (ii): a waiter whose own share of pulls is full cannot take a place, so it does not count.
+    /// CP27 (ii), security's rule: a waiter counts for a pull when a cut of that pull could let it in. Its share of
+    /// pulls is not full, or the waiter and the pull are both gRPC (no tenant).
+    fn has_waiters_for(&self, now: tokio::time::Instant, pull_of: Option<[u8; 32]>) -> bool {
         let pulls = self.pulls.lock().expect("pulls lock");
         self.waiters
             .lock()
@@ -5800,12 +5808,27 @@ impl DockerExecutor {
             .iter()
             .any(|waiter| {
                 now.duration_since(waiter.asked) < WAIT_EXPIRY
-                    && pulls
-                        .values()
-                        .filter(|pull| pull.tenant == waiter.tenant && live(pull))
-                        .count()
-                        < MAX_PULLS_PER_TENANT
+                    && ((waiter.tenant.is_none() && pull_of.is_none())
+                        || pulls
+                            .values()
+                            .filter(|pull| pull.tenant == waiter.tenant && live(pull))
+                            .count()
+                            < MAX_PULLS_PER_TENANT)
             })
+    }
+
+    /// The first cut of a deployment, kept whenever it is cut while others wait, including at or after LONG_TURN_LIMIT.
+    fn record_first_cut(&self, workload_id: &str, now: tokio::time::Instant) {
+        let pulls = self.pulls.lock().expect("pulls lock");
+        let Some(asked) = pulls.get(workload_id).map(|pull| pull.last_asked) else {
+            return;
+        };
+        let mut turns = self.long_turns.lock().expect("long turns lock");
+        turns
+            .first_cuts
+            .entry(workload_id.to_string())
+            .or_insert(FirstCut { at: now, asked })
+            .asked = asked;
     }
 
     /// CP11: the tenants proven on this Agent, read from the stored records: one whose workload is Running on
@@ -6074,11 +6097,15 @@ impl DockerExecutor {
             if space.free
                 < disk_floor_for(self.disk_floor_setting, space.total) + self.max_pull_bytes
             {
+                if !DISK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull; the provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
+                }
                 self.set_pull_state(workload_id, PullCancel::LowDisk);
                 self.pulls.lock().expect("pulls lock").remove(workload_id);
                 return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
             }
         }
+        DISK_REFUSAL_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
         let mut tick = tokio::time::interval(WATCH_TICK);
@@ -7858,7 +7885,7 @@ mod tests {
         for gap in [5, 10, 20, 30, 30, 30] {
             tokio::time::sleep(Duration::from_secs(gap + 1)).await;
             assert!(
-                executor.has_waiters(tokio::time::Instant::now()),
+                executor.has_waiters_for(tokio::time::Instant::now(), None),
                 "the waiter left the line {gap} s after its last ask"
             );
             assert!(executor.pull_admission(Some(tenant(4).account())).is_err());
@@ -9077,7 +9104,7 @@ mod tests {
     /// Note: every gRPC deployment is the tenant None, so all of them share one account's two places. This test
     /// is not evidence for the five-account rule; it covers one account.
     #[tokio::test(start_paused = true)]
-    async fn five_hostile_accounts_at_300_kib_a_second_leave_an_honest_one_its_place_within_twelve_minutes_on_the_grpc_path(
+    async fn five_hostile_grpc_deployments_of_one_account_leave_an_honest_one_its_place_within_twelve_minutes(
     ) {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
@@ -9321,7 +9348,7 @@ mod tests {
     /// keep asking every 5 s, as the Control Plane's busy wait does. A failed attempt waits longer, doubling
     /// from 5 s. The sixth account's ordinary image is measured from its first ask.
     #[tokio::test(start_paused = true)]
-    async fn five_silent_accounts_on_the_grpc_path_with_their_real_waits_leave_a_sixth_its_place() {
+    async fn five_silent_grpc_deployments_of_one_account_leave_a_sixth_its_place() {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
@@ -16505,11 +16532,14 @@ mod tests {
         let now = tokio::time::Instant::now();
         join_line(&mut ex.waiters.lock().unwrap(), Some([1; 32]), now);
         assert!(
-            !ex.has_waiters(now),
+            !ex.has_waiters_for(now, Some([9; 32])),
             "tenant 1 has its share of pulls, so its own waiting does not count"
         );
         join_line(&mut ex.waiters.lock().unwrap(), Some([2; 32]), now);
-        assert!(ex.has_waiters(now), "tenant 2 can take a place");
+        assert!(
+            ex.has_waiters_for(now, Some([9; 32])),
+            "tenant 2 can take a place"
+        );
     }
 
     /// CP28 (a): a disk under half its floor ends the pull at once, inside a cut gap.
@@ -16529,6 +16559,54 @@ mod tests {
             .pull_gives_up("a", "img", false, started, &mut Vec::new(), disk)
             .expect("the pull ends");
         assert_eq!(state, PullCancel::LowDisk);
+    }
+    /// CP27 (ii), security's rule: a gRPC waiter counts for gRPC pulls only. Two gRPC pulls fill the None share;
+    /// a chain pull is not cut for a gRPC waiter, and one gRPC pull is.
+    #[tokio::test(start_paused = true)]
+    async fn a_grpc_waiter_counts_for_grpc_pulls_only() {
+        let d = tempfile::tempdir().unwrap();
+        let ex = executor(Arc::new(FakeEngine::default()), d.path(), 8);
+        put_pull(&ex, "g1", None, false);
+        put_pull(&ex, "g2", None, false);
+        put_pull(&ex, "chain", Some([1; 32]), false);
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(21 * 60)).await;
+        join_line(
+            &mut ex.waiters.lock().unwrap(),
+            None,
+            tokio::time::Instant::now(),
+        );
+        let chain = ex.pull_gives_up("chain", "img", false, started, &mut Vec::new(), None);
+        assert!(chain.is_none(), "a gRPC waiter does not cut a chain pull");
+        let g1 = ex.pull_gives_up("g1", "img", false, started, &mut Vec::new(), None);
+        let g2 = ex.pull_gives_up("g2", "img", false, started, &mut Vec::new(), None);
+        assert!(
+            g1.is_some() || g2.is_some(),
+            "a gRPC waiter cuts a gRPC pull"
+        );
+    }
+
+    /// Security's reproduction: a pull cut at minute 21 keeps its first cut, so it keeps its place in the order.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_cut_after_twenty_minutes_keeps_its_first_cut() {
+        let d = tempfile::tempdir().unwrap();
+        let ex = executor(Arc::new(FakeEngine::default()), d.path(), 8);
+        put_pull(&ex, "late", Some([1; 32]), false);
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(21 * 60)).await;
+        join_line(
+            &mut ex.waiters.lock().unwrap(),
+            Some([9; 32]),
+            tokio::time::Instant::now(),
+        );
+        let cut = ex.pull_gives_up("late", "img", false, started, &mut Vec::new(), None);
+        assert!(matches!(cut, Some((PullCancel::Contended, _))));
+        assert!(ex
+            .long_turns
+            .lock()
+            .unwrap()
+            .first_cuts
+            .contains_key("late"));
     }
 }
 

@@ -526,6 +526,6 @@ The rule for a pull that someone waits for:
   another provider; the place is given up". It does not wait for the cut gap.
 - A pull that nobody waits for is not ended, and a waiter that comes after 20 minutes gets a busy answer, not a count.
 
-The rule for a waiter: a waiter whose own account already has its share of pulls does not count as waiting, because it cannot take a place. A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there.
+The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
 
 The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
