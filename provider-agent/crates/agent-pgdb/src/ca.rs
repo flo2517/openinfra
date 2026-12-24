@@ -135,7 +135,7 @@ pub fn issue_job_leaf_pem(
     now: OffsetDateTime,
 ) -> Result<(String, String), PgError> {
     let ca_key =
-        rcgen::KeyPair::from_pem(&ca_key_pem).map_err(|_| refused("the key does not load"))?;
+        rcgen::KeyPair::from_pem(ca_key_pem).map_err(|_| refused("the key does not load"))?;
     // The issuer is rebuilt from the CA certificate on disk: the same name, constraints, usages and
     // validity, signed by the CA's own key. The leaf takes its issuer name from these.
     let (_, ca_pem) = x509_parser::pem::parse_x509_pem(ca_cert_pem.as_bytes())
