@@ -3914,16 +3914,22 @@ impl DockerExecutor {
     /// wiped now is skipped for this pass, so it does not block the others (DP82). Without a chain clock nothing
     /// is deleted. The operation lock is held only to choose and reserve a volume (DP79); the wipe runs outside.
     pub async fn sweep_expired_database_volumes(&self) -> Result<Vec<String>> {
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.sweep_expired_database_volumes_at(wall_now).await
+    }
+
+    /// The sweep with the host's time given by the caller. The timer passes the host's clock; a test passes
+    /// the host time it stands in for, so both clocks move through the same path the timer uses.
+    pub async fn sweep_expired_database_volumes_at(&self, wall_now: i64) -> Result<Vec<String>> {
         let Some(clock) = self.chain_clock.clone() else {
             return Ok(Vec::new());
         };
         let Some(chain_now) = clock.finalized_unix().await else {
             return Ok(Vec::new());
         };
-        let wall_now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let eligible = {
             let _guard = self.operation_lock.lock().await;
             let mut out = Vec::new();
@@ -3941,13 +3947,18 @@ impl DockerExecutor {
                     continue;
                 }
                 let ended = match self.state.workload(&id) {
-                    Ok(record) => matches!(
-                        record.phase,
-                        WorkloadPhase::Stopped
-                            | WorkloadPhase::Failed
-                            | WorkloadPhase::Lost
-                            | WorkloadPhase::Retained
-                    ),
+                    // DP86: a record of another chain, or of a chain not yet known, is kept as the other
+                    // ends are: its operator confirms it.
+                    Ok(record) => {
+                        matches!(
+                            record.phase,
+                            WorkloadPhase::Stopped
+                                | WorkloadPhase::Failed
+                                | WorkloadPhase::Lost
+                                | WorkloadPhase::Retained
+                        ) && !self.state.is_from_another_chain(&record)
+                            && !self.state.awaits_chain()
+                    }
                     Err(error) => {
                         warn!(workload_id = %id, %error, "a database volume's record is unreadable; keeping the volume");
                         false
@@ -3998,6 +4009,8 @@ impl DockerExecutor {
                 Ok(true) => {
                     self.state.release_database_groups_of(&id)?;
                     self.state.end_volume_retention(&id)?;
+                    // DP87: the volume is gone, so no entry may claim it later.
+                    self.state.forget_container_created(&id)?;
                     info!(workload_id = %id, "deleted a database volume past its retention");
                     return Ok(vec![id]);
                 }
@@ -10750,20 +10763,19 @@ mod tests {
         assert!(stopped.contains(&tenant), "the lease did not end");
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
+        let deadline = retained_until(&executor, &database).expect("deadline");
         let clock = FixedClock::at(Some(1_000));
         executor.chain_clock = Some(clock.clone());
         assert!(executor
-            .sweep_expired_database_volumes()
+            .sweep_expired_database_volumes_at(deadline)
             .await
             .expect("anchor")
             .is_empty());
 
-        // DP85: the host's deadline has passed too; the test stands in for the seven days on the host.
-        assert!(executor.state.overwrite_retained_until_for_tests(&database, 1).expect("host deadline"));
         clock.set(Some(1_000 + retention_secs() - 1));
         assert!(
             executor
-                .sweep_expired_database_volumes()
+                .sweep_expired_database_volumes_at(deadline - 1)
                 .await
                 .expect("sweep")
                 .is_empty(),
@@ -10773,7 +10785,7 @@ mod tests {
         clock.set(Some(1_000 + retention_secs()));
         assert_eq!(
             executor
-                .sweep_expired_database_volumes()
+                .sweep_expired_database_volumes_at(deadline)
                 .await
                 .expect("sweep"),
             vec![database.clone()]
@@ -10783,6 +10795,99 @@ mod tests {
             .lock()
             .expect("removed")
             .contains(&volume));
+    }
+
+    /// DP84, DP85 and the randomised check: over random sequences of lease ends, sweeps, chain readings that
+    /// jump forwards and backwards, and host times that jump, no volume that a database used is deleted
+    /// before seven days have passed on the chain since its first reading after the end, and before the host
+    /// deadline written at the end. A volume the sweep keeps is never counted as deleted.
+    #[tokio::test]
+    async fn random_sequences_never_delete_a_used_volume_before_seven_days_on_both_clocks() {
+        // A small linear congruential generator: the sequences repeat for a given seed, so a failure can be
+        // run again.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        const DAY: i64 = 86_400;
+        let mut deletions = 0usize;
+        for seed in 1..=60u64 {
+            let mut rng = Lcg(seed);
+            let directory = tempfile::tempdir().expect("directory");
+            let secrets = tempfile::tempdir().expect("secrets");
+            let engine = Arc::new(FakeEngine::default());
+            let (tenant, database, _container, mut executor) =
+                tenant_with_a_database_sharing_its_container(
+                    secrets.path(),
+                    directory.path(),
+                    engine.clone(),
+                )
+                .await;
+            let mut tenant_record = executor.state.workload(&tenant).expect("record");
+            tenant_record.lease_end = Some(now_unix() - 3_600);
+            executor
+                .state
+                .store_workload(&tenant_record)
+                .expect("store");
+            executor
+                .enforce_lease_expiry(std::time::SystemTime::now())
+                .await
+                .expect("lease pass");
+            let deadline = retained_until(&executor, &database).expect("deadline");
+            let clock = FixedClock::at(Some(1_000));
+            executor.chain_clock = Some(clock.clone());
+            let mut chain = 1_000i64;
+            let mut host = deadline - retention_secs();
+            // The chain reading at the first sweep after the end: the seven days count from here.
+            let mut anchored: Option<i64> = None;
+            let mut deleted = false;
+            for _ in 0..40 {
+                match rng.below(6) {
+                    0 => chain += rng.below(3 * DAY as u64) as i64,
+                    1 => chain -= rng.below(3 * DAY as u64) as i64,
+                    2 => chain += rng.below(20 * DAY as u64) as i64,
+                    3 => host += rng.below(4 * DAY as u64) as i64,
+                    4 => host -= rng.below(2 * DAY as u64) as i64,
+                    _ => {}
+                }
+                clock.set(Some(chain));
+                if anchored.is_none() {
+                    anchored = Some(chain);
+                }
+                let removed = executor
+                    .sweep_expired_database_volumes_at(host)
+                    .await
+                    .expect("sweep");
+                if removed.contains(&database) {
+                    deleted = true;
+                    let anchor = anchored.expect("anchored before a deletion");
+                    assert!(
+                        host >= deadline,
+                        "seed {seed}: deleted before the host deadline ({host} < {deadline})"
+                    );
+                    assert!(
+                        chain - anchor >= retention_secs(),
+                        "seed {seed}: deleted before seven days on the chain ({} s)",
+                        chain - anchor
+                    );
+                    break;
+                }
+            }
+            if deleted {
+                deletions += 1;
+            }
+        }
+        // The check must see real deletions, or it proves nothing.
+        assert!(deletions > 0, "no sequence reached a deletion; the check is empty");
     }
 
     #[tokio::test]
@@ -10895,20 +11000,19 @@ mod tests {
             .await;
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
+        let deadline = retained_until(&executor, &database).expect("deadline");
         let clock = FixedClock::at(Some(1_000));
         executor.chain_clock = Some(clock.clone());
         assert!(executor
-            .sweep_expired_database_volumes()
+            .sweep_expired_database_volumes_at(deadline)
             .await
             .expect("anchor")
             .is_empty());
 
-        // DP85: the host's deadline has passed too; the test stands in for the seven days on the host.
-        assert!(executor.state.overwrite_retained_until_for_tests(&database, 1).expect("host deadline"));
         clock.set(Some(1_000 + retention_secs() - 1));
         assert!(
             executor
-                .sweep_expired_database_volumes()
+                .sweep_expired_database_volumes_at(deadline - 1)
                 .await
                 .expect("sweep")
                 .is_empty(),
@@ -10918,7 +11022,7 @@ mod tests {
         clock.set(Some(1_000 + retention_secs()));
         assert_eq!(
             executor
-                .sweep_expired_database_volumes()
+                .sweep_expired_database_volumes_at(deadline)
                 .await
                 .expect("sweep"),
             vec![database.clone()]

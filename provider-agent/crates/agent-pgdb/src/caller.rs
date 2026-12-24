@@ -400,6 +400,10 @@ pub async fn withdraw(
         path.state
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+        // DP87: the volume is gone, so the creation marker goes with it.
+        path.state
+            .forget_container_created(&id)
+            .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
     }
     // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
     if ran {
