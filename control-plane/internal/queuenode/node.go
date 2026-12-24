@@ -388,6 +388,9 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
+		} else if path == PathRepairAnswer || path == PathRepairRead {
+			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
+			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
