@@ -969,6 +969,83 @@ fi
 log "row 3: the withheld lease is tracked (awaiting, abandon_at named in the Agent's log), nothing deployed, nothing confirmed, capacity untouched"
 echo "row 3  withheld spec fails closed: PASS within budget (awaiting tracked; no deploy; no early release). RESIDUAL (named, not mocked): the timeout -> abandon_unstarted_lease -> capacity-released half is proven by agent-chain's pull.rs integration test (\"a withheld spec is awaited and the timeout still abandons\": real chain double, real codec, real abandonment submission) + the pallet's own tests; the full 4096-block (~3.4 h) E2E wait is outside every suite/CI budget."
 
+# --- row R1: a certificate not on record joins again by itself ---------------
+# The state a certificate issued before the migration has: its record is not
+# on the Control Plane. The Control Plane refuses it with the join-again trailer,
+# the Agent joins again by itself, and its running container keeps its id and
+# start time. Without the automatic join the heartbeats never come back, so this
+# row fails on its wait.
+# Suite 71 runs this suite with a rotated key; the join still refuses a rotated
+# key (lifted in a later change), so R1 is skipped there with that reason.
+if [[ "${E2E_SUITE70_ROTATE_KEY:-}" == "1" ]]; then
+  echo "row R1  join again on a certificate not on record: SKIPPED (the join still refuses a rotated key)"
+else
+  r1_seed="$test_dir/tenant-r1.key"
+  (umask 077 && head -c 32 /dev/urandom >"$r1_seed")
+  r1_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$r1_seed")" \
+    || fail "row R1: tenantctl account failed"
+  SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$r1_account:suite70-tenant-r1" >/dev/null \
+    || fail "row R1: could not fund the tenant"
+  r1_workload="$(uuidgen)"
+  r1_out="$test_dir/tenant-r1.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$r1_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$r1_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$r1_out" 2>&1 \
+    || { cat "$r1_out" >&2; fail "row R1: the submission failed"; }
+  r1_lease="$(sed -n 's/^lease: *//p' "$r1_out" | head -1)"
+  [[ "$r1_lease" =~ ^[0-9]+$ ]] || fail "row R1: no lease id (see $r1_out)"
+  grep -qE "^provider: *$agent_chain_account\$" "$r1_out" && grep -q "delivery:.*HTTP 200" "$r1_out" \
+    || { cat "$r1_out" >&2; fail "row R1: the lease is not on this Agent, or its spec was not delivered"; }
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$r1_seed" --chain "$chain_rpc" \
+    --lease "$r1_lease" --provider "$agent_chain_account" --max-charge 600 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$r1_out.escrow" 2>&1 \
+    || { cat "$r1_out.escrow" >&2; fail "row R1: the tenant could not fund its escrow"; }
+
+  r1_container() { docker ps --filter "name=openinfra-${r1_workload}" --format '{{.ID}}'; }
+  r1_running() { [[ "$(r1_container | wc -l)" == "1" ]]; }
+  wait_until 180 3 "row R1: the Agent to run the container" r1_running \
+    || fail "row R1: no running container for lease $r1_lease"
+  r1_id_before="$(r1_container)"
+  r1_started_before="$(docker inspect --format '{{.State.StartedAt}}' "$r1_id_before")"
+
+  # The Agent's certificate is on record before the change.
+  r1_recorded() {
+    psql_exec "SELECT count(*) FROM provider_certificates WHERE provider_id='$provider_id';" | tr -d '[:space:]'
+  }
+  [[ "$(r1_recorded)" -ge 1 ]] || fail "row R1: no certificate on record for the Agent before the change"
+
+  # The state of a certificate from before the migration: its record is gone.
+  psql_exec "DELETE FROM provider_certificates WHERE provider_id='$provider_id';" >/dev/null \
+    || fail "row R1: could not remove the Agent's certificate record"
+  r1_log_mark="$(wc -l <"$agent_dir/start.log")"
+  r1_since_mark() { tail -n +"$((r1_log_mark + 1))" "$agent_dir/start.log" | sed 's/\x1b\[[0-9;]*m//g'; }
+
+  r1_refused() { r1_since_mark | grep -q "is not on record for its provider"; }
+  wait_until 120 3 "row R1: the Agent to be refused" r1_refused \
+    || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row R1: the Agent was not refused for the missing record (see $agent_dir/start.log)"; }
+
+  r1_joined() { r1_since_mark | grep -q "joined again: the new certificate is stored"; }
+  wait_until 300 5 "row R1: the Agent to join again by itself" r1_joined \
+    || { tail -n 120 "$agent_dir/start.log" >&2 || true; fail "row R1: the Agent did not join again (see $agent_dir/start.log)"; }
+
+  r1_recorded_again() { [[ "$(r1_recorded)" -ge 1 ]]; }
+  wait_until 120 3 "row R1: the new certificate on record" r1_recorded_again \
+    || fail "row R1: the new certificate was not recorded"
+  wait_until 120 3 "row R1: heartbeats accepted again" heartbeat_ttl_positive "$provider_id" \
+    || fail "row R1: heartbeats were not accepted again after the join"
+
+  r1_id_after="$(r1_container)"
+  r1_started_after="$(docker inspect --format '{{.State.StartedAt}}' "$r1_id_after" 2>/dev/null || true)"
+  [[ "$r1_id_after" == "$r1_id_before" && "$r1_started_after" == "$r1_started_before" ]] \
+    || fail "row R1: the running container changed (id $r1_id_before -> '$r1_id_after', started $r1_started_before -> '$r1_started_after')"
+  echo "row R1  certificate not on record: refused, joined again by itself, heartbeats accepted again, container unchanged (lease $r1_lease): PASS"
+fi
+
 # --- the row summary (ADR-043 §2's discipline) --------------------------------
 echo
 echo "suite 70 summary (issue #229 slice 2, ADR-045 §3-§4):"
