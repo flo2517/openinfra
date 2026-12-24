@@ -785,6 +785,34 @@ mod tests {
         assert_eq!(only["line"]["gateway"], hex::encode([8u8; 32]));
     }
 
+    /// A lease that ends takes every one of its lines and none of another lease's (the old
+    /// lease-end test, which removed each held line and released the port).
+    #[tokio::test]
+    async fn a_lease_that_ends_takes_each_of_its_lines_and_no_other() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        setup.link.set(line(9, 8)).unwrap();
+        setup.link.set(line(10, 7)).unwrap();
+        let mut relay = dial(&setup).await;
+        for _ in 0..3 {
+            frame(&mut relay).await.unwrap();
+        }
+        setup.link.remove_lease(9);
+        let mut gateways = BTreeSet::new();
+        for _ in 0..2 {
+            let f = frame(&mut relay).await.unwrap();
+            assert_eq!(f["op"], "remove");
+            assert_eq!(f["lease"], 9);
+            gateways.insert(f["gateway"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            gateways,
+            BTreeSet::from([hex::encode([7u8; 32]), hex::encode([8u8; 32])])
+        );
+        assert_eq!(setup.link.leases(), BTreeSet::from([10]));
+        assert_eq!(setup.link.endpoint(9), None);
+    }
+
     #[tokio::test]
     async fn a_second_relay_is_refused_and_another_user_too() {
         let setup = setup(me());

@@ -984,6 +984,41 @@ mod tests {
         assert_eq!(line.host_port, "[2001:db8::1]:20000");
     }
 
+    /// The old pass also refused an unreadable frame without a relay socket (AW9): the socket is
+    /// now the relay link's, so this checks the plan alone. A garbage frame plans nothing, is
+    /// refused once, and takes no port.
+    #[tokio::test]
+    async fn a_refused_frame_plans_nothing_and_takes_no_port() {
+        let dir = std::env::temp_dir().join(format!("wiring-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
+        let (_, key) = crate::hybridkem::generate_keypair().unwrap();
+        let fetch = IngressSlotFetch {
+            genesis: [1; 32],
+            consumer: [2; 32],
+            frames: [Some(vec![0u8; 100]), None, None, None],
+        };
+        let mut ports = fresh_ports();
+        let p = plan(
+            &fetch,
+            7,
+            [3; 32],
+            1_000,
+            100,
+            &key,
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &NoEntries,
+            &Fixed(None),
+        )
+        .await;
+        assert!(p.actions.is_empty(), "nothing accepted, nothing to send");
+        assert_eq!(p.refused.len(), 1);
+        assert_eq!(ports.get(7), None, "nothing accepted, so no port is taken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn empty_slots_plan_nothing() {
         let dir = std::env::temp_dir().join(format!("wiring-empty-{}", std::process::id()));
