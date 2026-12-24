@@ -23,6 +23,7 @@ type slotStore struct {
 	works    []workloadapi.Workload
 	claimed  []string
 	released []string
+	scopes   []workloadapi.ClaimScope
 	retried  []string
 	running  []string
 	stopped  chan string
@@ -31,6 +32,7 @@ type slotStore struct {
 func (s *slotStore) ClaimWork(_ context.Context, workerID string, _ time.Duration, scope workloadapi.ClaimScope) (workloadapi.Workload, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.scopes = append(s.scopes, scope)
 	queue := &s.works
 	if scope.StopsOnly {
 		queue = &s.stops

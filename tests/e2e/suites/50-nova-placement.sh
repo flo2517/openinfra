@@ -176,7 +176,29 @@ log "server $server_id reached ACTIVE via the real, unmodified orchestrator stat
 # cleanup the instant it's known (even if a later assertion fails).
 container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$server_id';" | tr -d '[:space:]')"
 [[ -n "$container_id" ]] || fail "RUNNING workload $server_id has no container_id in Postgres"
-register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+# #152: the cleanup stops the server through the tenant's Nova DELETE (the same
+# call as step 5), waits for the authoritative state, and only then removes the
+# container as a fallback. A bare `docker rm -f` left the Provider Agent's
+# capacity reserved. Cleanups run last-in first-out, so this runs before the
+# database rows are deleted.
+release_nova_server() {
+  local server_id="$1" container_id="$2" waited=0 state=""
+  curl -sS -o /dev/null -X DELETE "http://${openstack_http}/v2.1/${project_id}/servers/${server_id}" \
+    -H "X-Auth-Token: $scoped_token" >/dev/null 2>&1 || true
+  while (( waited < 30 )); do
+    state="$(workload_state "$server_id" 2>/dev/null || true)"
+    case "$state" in
+      ""|STOPPED|FAILED) break ;;
+    esac
+    sleep 3
+    waited=$((waited + 3))
+  done
+  if [[ -n "$state" && "$state" != STOPPED && "$state" != FAILED ]]; then
+    log "release_nova_server: $server_id did not reach STOPPED or FAILED within 30s (last state: $state); removing its container as a fallback"
+  fi
+  docker rm -f "$container_id" >/dev/null 2>&1 || true
+}
+register_cleanup "release_nova_server \"$server_id\" \"$container_id\""
 [[ "$(docker inspect --format='{{.State.Running}}' "$container_id")" == "true" ]] \
   || fail "server $server_id reported ACTIVE but container $container_id is not actually running"
 log "server $server_id backed by real running container $container_id"

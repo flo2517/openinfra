@@ -144,10 +144,10 @@ grep -q "^  allow_non_public_locators_dev: true$" "$agent_dir/config.yaml" \
   || fail "config.yaml: the dev locator opt-in was not written for this suite's Agent"
 # The Agent publishes its signed lease records (agent.lease_records in config.yaml and --lease-records,
 # both needed) and listens for the ingress relay on a socket in the relay's folder (AW12). The Agent
-# runs as an ordinary user (this caller) in the relay's group; the relay runs as its own user, which is
-# neither root nor the Agent's. Only the root-only commands use sudo (lib/relay-user.sh).
+# runs as an ordinary user (this caller); its folder is owned by that user with the relay's group and
+# mode 2710. The relay runs as its own user, which is neither root nor the Agent's (lib/relay-user.sh).
 relay_user=ingressrelay
-relay_user_setup "$relay_user" || fail "could not create the relay's own user or add this user to its group"
+relay_user_setup "$relay_user" || fail "could not create the relay's own user"
 relay_uid="$(id -u "$relay_user")"
 agent_uid="$(id -u)"
 relay_dir="/run/e2e-102-relay-$$"
@@ -164,13 +164,13 @@ grep -q "^  lease_records: true$" "$agent_dir/config.yaml" || fail "config.yaml:
 restart_pull_agent() {
   local pid
   pid="$(cat "$agent_dir/agent.pid" 2>/dev/null || true)"
-  [[ -n "$pid" ]] && relay_root kill "$pid" 2>/dev/null || true
+  [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
   [[ -n "$pid" ]] && wait "$pid" 2>/dev/null || true
-  relay_root rm -f "$relay_socket"
+  rm -f "$relay_socket"
   eval "$(agent_server_tls_env)"
   ( cd "$agent_dir" || exit 1
     exec >>"$stack_dir/agent-start.log" 2>&1
-    relay_run_agent "$relay_user" env \
+    exec env \
       OPENINFRA_AGENT_INGRESS_PORT_RANGE="${relay_port}-${relay_port}" \
       OPENINFRA_AGENT_INGRESS_PUBLIC_IP=127.0.0.1 \
       OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$relay_socket" \
@@ -178,13 +178,11 @@ restart_pull_agent() {
       "$E2E_BIN_DIR/agent-cli" start --lease-records
   ) &
   echo "$!" >"$agent_dir/agent.pid"
-  register_cleanup "relay_root kill $! >/dev/null 2>&1 || true"
+  register_cleanup "kill $! >/dev/null 2>&1 || true"
 }
 restart_pull_agent
-wait_until 60 1 "the Agent's relay socket" relay_root test -S "$relay_socket" \
+wait_until 60 1 "the Agent's relay socket" test -S "$relay_socket" \
   || { tail -n 40 "$agent_dir/start.log" >&2; fail "the Agent did not open its relay socket"; }
-# The Agent made the socket in the relay's group; the relay's user reads and writes it through that group.
-relay_root chmod 0660 "$relay_socket" || fail "could not set the relay socket mode"
 # The relay is a process of its own user, on the one published port of this lease (one relay, one lease).
 ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay_port}" \
     --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay.log" 2>&1 &

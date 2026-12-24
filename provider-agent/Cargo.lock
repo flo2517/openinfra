@@ -110,6 +110,7 @@ dependencies = [
  "agent-tls",
  "anyhow",
  "async-trait",
+ "bollard",
  "clap",
  "ed25519-dalek",
  "hex",
