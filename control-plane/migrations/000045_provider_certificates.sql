@@ -6,7 +6,9 @@ CREATE TABLE IF NOT EXISTS provider_certificates (
     serial TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL,
     rotations BIGINT NOT NULL CHECK (rotations >= 0),
-    issued_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    issued_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS provider_certificates_provider_idx ON provider_certificates (provider_id);
+CREATE INDEX IF NOT EXISTS provider_certificates_expiry_idx ON provider_certificates (expires_at);

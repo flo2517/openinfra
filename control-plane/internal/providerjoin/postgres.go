@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -565,12 +566,16 @@ func nilIfEmpty(b []byte) []byte {
 
 // RecordCertificate stores a serial issued to providerID with the counter the issuing join proved. A serial is unique, so a
 // repeat is an error.
-func (r *PostgresRepository) RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64) error {
+func (r *PostgresRepository) RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64, expiresAt time.Time) error {
 	if rotations > math.MaxInt64 {
 		return errors.New("certificate counter is out of range")
 	}
-	_, err := r.pool.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations) VALUES ($1, $2, $3)`,
-		serial, providerID, int64(rotations))
+	// a row whose certificate has expired can never be presented again, so it is pruned as a new one is recorded.
+	if _, err := r.pool.Exec(ctx, `DELETE FROM provider_certificates WHERE expires_at < now()`); err != nil {
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations, expires_at) VALUES ($1, $2, $3, $4)`,
+		serial, providerID, int64(rotations), expiresAt)
 	return err
 }
 
@@ -599,7 +604,8 @@ func (r *PostgresRepository) ProviderRotations(ctx context.Context, providerID s
 		(present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at
 		FROM providers WHERE provider_id = $1`, providerID).Scan(&rotations, &rotated, &pending, &unknown, &checkedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrProviderNotFound
+		// An unknown provider has no key in force to vouch for, so a certificate that names it is refused.
+		return 0, fmt.Errorf("%w: the provider is not on record", keyinforce.ErrNotInForce)
 	}
 	if err != nil {
 		return 0, err
@@ -613,7 +619,7 @@ func (r *PostgresRepository) ProviderRotations(ctx context.Context, providerID s
 // RenewCertificateRecord stores newSerial with the counter of currentSerial. In one transaction it locks the provider's row, and
 // refuses unless currentSerial is on record for this provider and its counter equals the provider's present counter: a rotation
 // that lands between the signature check and this insert is therefore never given a certificate for the new key.
-func (r *PostgresRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string) error {
+func (r *PostgresRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string, expiresAt time.Time) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -638,8 +644,11 @@ func (r *PostgresRepository) RenewCertificateRecord(ctx context.Context, provide
 	if recorded != present {
 		return ErrCertificateStale
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations) VALUES ($1, $2, $3)`,
-		newSerial, providerID, recorded); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM provider_certificates WHERE expires_at < now()`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations, expires_at) VALUES ($1, $2, $3, $4)`,
+		newSerial, providerID, recorded, expiresAt); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -3,12 +3,15 @@ package pki
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/keyinforce"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -26,7 +29,7 @@ type fakeRegistry struct {
 	stateErr error
 }
 
-func (r *fakeRegistry) RecordCertificate(_ context.Context, serial, providerID string, rotations uint64) error {
+func (r *fakeRegistry) RecordCertificate(_ context.Context, serial, providerID string, rotations uint64, _ time.Time) error {
 	if r.records == nil {
 		r.records = map[string]fakeRecord{}
 	}
@@ -116,14 +119,31 @@ func TestInterceptorRefusesAProviderCertificateWhenTheRecordIsUnavailable(t *tes
 	}
 }
 
-func TestInterceptorRefusesAProviderCertificateWithoutARegistry(t *testing.T) {
+func TestInterceptorAnswersTryLaterWithoutARegistry(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, recordedProviderID, time.Now(), DefaultLeafTTL)
 	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 
-	if status.Code(callMethod(peerContext(cert), interceptor, heartbeatMethod)) != codes.Unauthenticated {
-		t.Fatal("without a registry a provider certificate cannot be checked, so it must be refused")
+	// A missing registry is the Control Plane's own fault, not a refusal of the certificate: no join-again trailer.
+	stream := &trailerStream{}
+	err := callMethod(grpc.NewContextWithServerTransportStream(peerContext(cert), stream), interceptor, heartbeatMethod)
+	if status.Code(err) != codes.Unavailable || stream.trailer.Get(RefusalKey) != nil {
+		t.Fatalf("without a registry: code %s, trailer %v; want Unavailable and no refusal trailer", status.Code(err), stream.trailer)
 	}
+}
+
+// trailerStream records the trailer a handler sets, as the gRPC transport would send it.
+type trailerStream struct {
+	grpc.ServerTransportStream
+	trailer metadata.MD
+}
+
+func (s *trailerStream) Method() string               { return heartbeatMethod }
+func (s *trailerStream) SetHeader(metadata.MD) error  { return nil }
+func (s *trailerStream) SendHeader(metadata.MD) error { return nil }
+func (s *trailerStream) SetTrailer(md metadata.MD) error {
+	s.trailer = md
+	return nil
 }
 
 func TestInterceptorRefusesACertificateWhoseCounterIsLowerThanTheProviders(t *testing.T) {
@@ -151,15 +171,46 @@ func TestInterceptorRefusesACertificateWhoseCounterIsHigherThanTheProviders(t *t
 	}
 }
 
-func TestInterceptorRefusesWhenTheStoredKeyStateIsNotInForce(t *testing.T) {
+func TestInterceptorRefusesAProviderWhoseKeyIsNotInForceWithJoinAgain(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, recordedProviderID, time.Now(), DefaultLeafTTL)
 	registry := recordedFor(cert.SerialNumber.String(), recordedProviderID, 2, 2)
-	registry.stateErr = errors.New("key is not in force")
+	registry.stateErr = fmt.Errorf("%w: a rotation is waiting", keyinforce.ErrNotInForce)
 	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, registry)
 
-	if status.Code(callMethod(peerContext(cert), interceptor, heartbeatMethod)) != codes.Unauthenticated {
-		t.Fatal("a provider whose stored key state is not in force must be refused")
+	stream := &trailerStream{}
+	err := callMethod(grpc.NewContextWithServerTransportStream(peerContext(cert), stream), interceptor, heartbeatMethod)
+	if status.Code(err) != codes.Unauthenticated || stream.trailer.Get(RefusalKey)[0] != RefusalJoinAgain {
+		t.Fatalf("a key not in force: code %s, trailer %v; want Unauthenticated with the join-again trailer", status.Code(err), stream.trailer)
+	}
+}
+
+func TestInterceptorAnswersTryLaterWhenTheKeyStateCannotBeRead(t *testing.T) {
+	// A stale read or a database fault is the Control Plane's own. The certificate is not refused, so the Agent waits.
+	fixture := newTestCA(t)
+	cert := issueLeaf(t, fixture.ca, recordedProviderID, time.Now(), DefaultLeafTTL)
+	for _, fault := range []error{keyinforce.ErrReadStale, errors.New("database connection lost")} {
+		registry := recordedFor(cert.SerialNumber.String(), recordedProviderID, 2, 2)
+		registry.stateErr = fault
+		interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, registry)
+		stream := &trailerStream{}
+		err := callMethod(grpc.NewContextWithServerTransportStream(peerContext(cert), stream), interceptor, heartbeatMethod)
+		if status.Code(err) != codes.Unavailable || stream.trailer.Get(RefusalKey) != nil {
+			t.Fatalf("%v: code %s, trailer %v; want Unavailable and no refusal trailer", fault, status.Code(err), stream.trailer)
+		}
+	}
+}
+
+func TestAMismatchedCounterCarriesTheJoinAgainTrailer(t *testing.T) {
+	fixture := newTestCA(t)
+	cert := issueLeaf(t, fixture.ca, recordedProviderID, time.Now(), DefaultLeafTTL)
+	registry := recordedFor(cert.SerialNumber.String(), recordedProviderID, 1, 2)
+	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, registry)
+
+	stream := &trailerStream{}
+	_ = callMethod(grpc.NewContextWithServerTransportStream(peerContext(cert), stream), interceptor, heartbeatMethod)
+	if got := stream.trailer.Get(RefusalKey); len(got) != 1 || got[0] != RefusalJoinAgain {
+		t.Fatalf("trailer %v, want %s=%s", stream.trailer, RefusalKey, RefusalJoinAgain)
 	}
 }
 
