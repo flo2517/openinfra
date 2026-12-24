@@ -2,7 +2,7 @@
 
 OpenInfra Network is an MVP of a decentralized provider cloud. Independent providers offer CPU, RAM, storage and network capacity. Workloads are matched to providers and run as Docker containers. A Substrate blockchain records provider identity and stake, leases, availability, reputation, escrowed payments and Reward Points.
 
-> **Status: development MVP.** Everything here runs locally. The chain uses development keys and a `sudo` account, has no transaction fees, and must never be exposed or reused in production. The long-term goal ([ADR-043](docs/adr/043-control-plane-optional-end-state.md)) is a network where the Control Plane becomes optional. The work towards it is tracked in [issue #255](https://github.com/flo2517/openinfra/issues/255).
+> **Status: development MVP.** Everything here runs locally. The chain uses development keys and a `sudo` account, and must never be exposed or reused in production. The long-term goal ([ADR-043](docs/adr/043-control-plane-optional-end-state.md)) is a network where the Control Plane becomes optional. The work towards it is tracked in [issue #255](https://github.com/flo2517/openinfra/issues/255).
 
 ## How it works
 
@@ -38,8 +38,8 @@ The chain lives in [`blockchain/`](blockchain/): a Cargo workspace containing th
 | SDK | `polkadot-sdk` 2606.0.0, solochain (not a parachain) |
 | Block production | Aura (sr25519), 3 s slots |
 | Finality | GRANDPA (ed25519), justification period 512 |
-| Governance | `pallet-sudo` on the development chain, held by the Control Plane's bridge account (**development only**). Governance by validator quorum is `pallet-governance` (index 21). Its origins are live for the calls ADR-049 moved to it (stages A to D, part 1). |
-| Fees | none yet ([ADR-046](docs/adr/046-transaction-fees-and-anti-spam.md) is accepted but not implemented) |
+| Governance | `pallet-sudo` on the development chain, held by its own emergency key, not the Control Plane's bridge account (**development only**; the node refuses a bridge key equal to it, ADR-049 §7). The public testnet spec has no sudo key. Governance by validator quorum is `pallet-governance` (index 21). Its origins are live for the calls ADR-049 moved to it (stages A to D, part 1). |
+| Fees | charged on every signed call: a fixed part plus weight and length ([ADR-046](docs/adr/046-transaction-fees-and-anti-spam.md), `ChargeTransactionPayment`) |
 | Chain specs | `dev` / `openinfra-dev`: one authority (Alice), used by `make dev-up`. `local` / `openinfra-local`: Alice + Bob, used by the three-node testnet. Or a JSON spec file. |
 | Node subcommands | the standard Substrate CLI, plus `benchmark pallet` (built with `--features runtime-benchmarks`) |
 
@@ -70,7 +70,7 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 
 `pallet-scheduling-benchmarks` is a separate crate holding the benchmark suites for `pallet-scheduling`, `pallet-lease` and `pallet-governance`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
 
-**On-chain scheduling is off by default** (see [`docs/feature-switches.md`](docs/feature-switches.md)). `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
+**On-chain scheduling is off by default** (see [`docs/feature-switches.md`](docs/feature-switches.md)). `OnChainSchedulingEnabled` is a governance-only switch (`pallet-governance`, `EnsureGovernance`, ADR-049 §8). While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
 
 **Runtime rules.** These are binding, see [`AGENTS.md`](AGENTS.md) and [`blockchain/AGENTS.md`](blockchain/AGENTS.md):
 - no floats, no unchecked arithmetic and no unbounded storage;
@@ -184,7 +184,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 
 ## Known limits
 
-- **Development-only chain.** The genesis authorities are Alice (and Bob), the chain has a development `sudo` account, and there are no fees. None of this is production governance or consensus.
+- **Development-only chain.** The genesis authorities are Alice (and Bob), the chain has a development `sudo` account. None of this is production governance or consensus.
 - **The Control Plane is still on the critical path** for workload scheduling unless the on-chain switch is on, and for the parts of spec delivery that ADR-045 has not moved to the Agent yet. Every switch and its default is on [`docs/feature-switches.md`](docs/feature-switches.md).
 - **The scheduler** (`control-plane/internal/scheduler`) is a minimal scorer, not the reputation-vector scheduler described in [`docs/`](docs/).
 - **GPU** (ADR-054): inventory, the class list and Docker passthrough are on `main`. They have not been run on GPU hardware.
