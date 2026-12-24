@@ -347,6 +347,43 @@ mod tests {
         );
     }
 
+    /// The record built as the publisher builds it, from the configured endpoint and then the
+    /// relay's, and stepped through the publisher: what the shape rules accept of it.
+    #[test]
+    fn a_named_endpoint_has_no_record_until_the_relay_serves_the_lease() {
+        let me = [1u8; 32];
+        let endpoint =
+            agent_core::endpoint_publisher::record_endpoint("https://host.docker.internal:50131")
+                .unwrap();
+        let reads = vec![(1, view(me, LeaseViewState::Active))];
+        let folder = tempfile::tempdir().unwrap();
+        let mut publisher =
+            LeaseRecordPublisher::new(SignedAtStore::new(folder.path().join("signed_at")));
+        let mailboxes = vec![parse_mailbox_url("http://127.0.0.1:1", true).unwrap()];
+        let mut step = |served: Option<(String, u16)>| {
+            let mut specs = live_specs(&reads, me, [7; 32], [8; 32], &endpoint, 50131);
+            served_by_relay(&mut specs[0], served);
+            publisher.step(
+                1000,
+                &[1; 32],
+                Some(&specs),
+                &mailboxes,
+                Duration::from_secs(1),
+                None,
+            )
+        };
+        let refused = step(None);
+        let Err(why) = &refused[0].1 else {
+            panic!("a record that names a host by name was signed: {refused:?}");
+        };
+        assert!(
+            format!("{why:?}").contains("not a literal address:port"),
+            "{why:?}"
+        );
+        let served = step(Some(("203.0.113.9:20443".to_string(), 8080)));
+        assert!(matches!(served[0].1, Ok(Sent::Signed(_))), "{served:?}");
+    }
+
     #[test]
     fn the_port_is_the_endpoints_port() {
         assert_eq!(port_of("203.0.113.5:8443").unwrap(), 8443);

@@ -185,9 +185,11 @@ pub fn prepare_record(
     present_seed: &[u8; 32],
     now: u64,
 ) -> Result<Vec<u8>, PublishError> {
-    record
-        .check_shape()
-        .map_err(|_| PublishError::Store("the record's shape is refused".into()))?;
+    if let Some(rule) = record.shape_fault() {
+        return Err(PublishError::Store(format!(
+            "the record's shape is refused: {rule}"
+        )));
+    }
     // LP5: the load, the choice and the save happen under one lock, so no other lease
     // can read the file between them.
     let _g = store.guard();

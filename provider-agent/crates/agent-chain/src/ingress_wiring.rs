@@ -221,7 +221,15 @@ pub async fn plan(
             out.refused.push(format!("slot {slot}: {e}"));
             continue;
         }
-        let published = format!("{public_ip}:{port}");
+        let published = match public_ip.parse() {
+            Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+            Err(_) => {
+                out.refused.push(format!(
+                    "slot {slot}: the public address is not an IP; no line"
+                ));
+                continue;
+            }
+        };
         match line_for(
             &ds,
             lease,
@@ -946,6 +954,34 @@ mod tests {
         assert_eq!(removes(&plan), vec![c]);
         assert_eq!(ports.held_gateways(7), vec![a]);
         assert_eq!(ports.container_port(7), Some(80));
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_public_address_gets_its_brackets() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let mut fetch = one_frame(frame);
+        fetch.genesis = d.genesis;
+        fetch.consumer = d.account;
+        let mut floors = aw3_floors();
+        let mut ports = fresh_ports();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            &private,
+            &mut floors,
+            "2001:db8::1",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        let [RelayAction::Set(line)] = got.actions.as_slice() else {
+            panic!("no line: {:?}", got.refused);
+        };
+        assert_eq!(line.host_port, "[2001:db8::1]:20000");
     }
 
     #[tokio::test]
