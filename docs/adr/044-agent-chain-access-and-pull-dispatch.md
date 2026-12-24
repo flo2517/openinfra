@@ -597,7 +597,9 @@ been read as a promise of two new calls. This amendment says what it requires.
 3. **Stopped** has no provider-signed call. An `Active` lease ends by the tenant's
    `request_completion`, by `expire_lease` (anyone, after the term) or by `dispute_lease`. The Agent
    reads the finalized lease and stops the container when it is terminal or disputed (the pull
-   watcher's sweep, #438). A signed "stopped" would decide nothing the lease state does not already
+   watcher's sweep, #438). A terminal lease also takes the container and its volumes away. A dispute
+   does not: the container is stopped for good, and its volumes stay until the tenant's stop, the
+   ruling or the lease's end, because a dispute is what a tenant opens when a workload went wrong. A signed "stopped" would decide nothing the lease state does not already
    say.
 4. **No new extrinsic, no new storage read.** The Agent's write set stays that of §2 and
    Amendment 1.

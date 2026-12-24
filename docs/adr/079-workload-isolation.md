@@ -94,7 +94,8 @@ start, because the Agent stopped in between, are installed when it returns as on
 that fails, the workload is stopped and marked failed (ADR-035 §3 covers the reapplication of rules
 already installed). A workload that keeps failing keeps its data: on a paid lease, the Agent closes
 the escrow of a failed workload only after the lease ended, by its term or by the tenant's stop
-(ADR-029 Amendment 1). It first marks the workload closed, which no restart undoes, and removes its
+(ADR-029 Amendment 1). A dispute of the lease does not end it: a workload that ran is stopped for
+good and keeps its data in the same way (ADR-044 Amendment 6). It first marks the workload closed, which no restart undoes, and removes its
 container and data only once the closing is final on chain. If the closing fails, the data stays
 until the stop or the lease's end.
 A closing the Agent gave up on is still watched: if the escrow closes by another path, the container
