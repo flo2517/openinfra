@@ -181,7 +181,7 @@ func run(args []string) error {
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
-	imageLayers := flags.String("image-layers", "", "ordinary container from the lease's image layers (ADR-077): the layers' manifest digest sha256:<hex>; --image must be pinned to it")
+	imageLayers := flags.String("image-layers", "", "ordinary container from the lease's image layers (ADR-077): the layers' manifest digest sha256:<hex>; --image must be pinned to it. The provider must have image layers on, or the workload does not start")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
 	ramMB := flags.Uint64("ram-mb", 0, "the declared RAM requirement in MB")

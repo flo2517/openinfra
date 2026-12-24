@@ -238,6 +238,11 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if err := ValidateWorkloadID(inputs.WorkloadID); err != nil {
 		return nil, err
 	}
+	// IL47: a database block and image layers are never signed together: every Agent refuses that
+	// combination (IL31), so the client refuses it before anything is signed.
+	if inputs.Database != nil && inputs.ImageLayersDigest != "" {
+		return nil, fmt.Errorf("tenantclient: a database spec takes no image layers")
+	}
 	if inputs.Function != nil {
 		if inputs.Image != "" {
 			return nil, fmt.Errorf("tenantclient: a function spec carries its image in the function block, not in Image")

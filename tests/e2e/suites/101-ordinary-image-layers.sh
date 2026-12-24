@@ -15,8 +15,8 @@
 #   3. the container runs, and it answers a request from inside (busybox serves its page);
 #   4. the container's image is the Agent's mirror reference, never registry.example.
 #
-# Needs the Compose stack (`make dev-up`) with the native replay (see the replay recipe in
-# /mnt/project-files/e2e/native-replay), and busybox-static on the host. Not in CI.
+# Needs the Compose stack (`make dev-up`) with the native replay recipe the project keeps outside
+# the repository, and busybox-static on the host. Not in CI.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
