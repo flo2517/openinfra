@@ -223,9 +223,13 @@ struct WatcherState {
 const RESTART_FIRST_WAIT_BLOCKS: u64 = 5;
 /// The longest wait between two restart attempts.
 const RESTART_MAX_WAIT_BLOCKS: u64 = 1200;
+/// A workload seen running this long after a restart is well again (ten
+/// minutes): its next failure starts from the first wait.
+const RESTART_STEADY_BLOCKS: u64 = 200;
 
 #[derive(Debug)]
 struct RestartBackoff {
+    last_attempt: u64,
     next_block: u64,
     wait_blocks: u64,
 }
@@ -851,6 +855,17 @@ impl PullWatcher {
             })
             .collect();
         if restartable.is_empty() {
+            if records
+                .iter()
+                .any(|record| record.phase == WorkloadPhase::Running)
+            {
+                let mut state = self.lock_state();
+                if state.restarts.get(&lease_id).is_some_and(|backoff| {
+                    head_number.saturating_sub(backoff.last_attempt) >= RESTART_STEADY_BLOCKS
+                }) {
+                    state.restarts.remove(&lease_id);
+                }
+            }
             return Ok(());
         }
         if self
@@ -882,9 +897,11 @@ impl PullWatcher {
         {
             let mut state = self.lock_state();
             let backoff = state.restarts.entry(lease_id).or_insert(RestartBackoff {
+                last_attempt: head_number,
                 next_block: 0,
                 wait_blocks: RESTART_FIRST_WAIT_BLOCKS,
             });
+            backoff.last_attempt = head_number;
             backoff.next_block = head_number.saturating_add(backoff.wait_blocks);
             backoff.wait_blocks = backoff
                 .wait_blocks
@@ -1525,6 +1542,36 @@ mod tests {
         }
         assert_eq!(actions.restarted.lock().unwrap()[0].1, lease.consumer);
         assert_eq!(fx.abandon.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_ran_well_starts_again_from_the_first_wait() {
+        for (steady, next_wait) in [(RESTART_STEADY_BLOCKS - 1, 40), (RESTART_STEADY_BLOCKS, 5)] {
+            let fx = fixture(0x51);
+            let lease = active_lease(fx.account);
+            fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+            let (fx, actions) = failed_workload(fx, lease.consumer, Some(lease.resource_hash));
+            let attempts = || actions.restarted.lock().unwrap().len();
+            let set_phase = |phase| {
+                let mut record = fx.watcher.local_state.workloads().unwrap().remove(0);
+                record.phase = phase;
+                fx.watcher.local_state.store_workload(&record).unwrap();
+            };
+            for head in [100, 105, 115] {
+                scan_at(&fx, head).await;
+            }
+            assert_eq!(attempts(), 3);
+
+            set_phase(WorkloadPhase::Running);
+            scan_at(&fx, 115 + steady).await;
+            set_phase(WorkloadPhase::Failed);
+            scan_at(&fx, 400).await;
+            assert_eq!(attempts(), 4);
+            scan_at(&fx, 400 + next_wait - 1).await;
+            assert_eq!(attempts(), 4, "after {steady} blocks");
+            scan_at(&fx, 400 + next_wait).await;
+            assert_eq!(attempts(), 5, "after {steady} blocks");
+        }
     }
 
     #[tokio::test]
