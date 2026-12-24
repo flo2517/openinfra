@@ -285,7 +285,7 @@ is accepted, and the signing context below keeps a version-2 declaration from be
 11. composite signature over fields 1 to 10 (ADR-050)
 
 The signed bytes are fields 1 to 10 concatenated in this order, with no separator and no length in front of
-field 1: the 30 bytes of the signing context come first, then each field in its encoding. Every reader builds
+field 1: the 24 bytes of the signing context come first, then each field in its encoding. Every reader builds
 the same bytes this way, and nothing else is signed under this context.
 
 The revision counter of field 9 is kept per pair of lease and full name, not per lease. A second name on a
