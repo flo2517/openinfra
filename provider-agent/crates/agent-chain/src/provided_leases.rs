@@ -1,18 +1,22 @@
 //! Lease discovery for the snapshot loop (ADR-057 Amendment 4): the leases this provider holds
-//! that are `Active` at the finalized head, with the consumer and the end block of each.
+//! that are `Active` at the finalized head and not yet ended, with the consumer and the end
+//! block of each.
 //!
-//! Read-only and finalized only. The walk over the leases map is bounded in pages, and a walk
-//! that does not end within the bound is reported, so a short list is never taken for a complete
-//! one. Nothing calls this yet: the snapshot loop reads it only when its switch is on.
+//! The caller names the leases to read: the Agent's own, from its local records. The leases map
+//! is not walked, so a lease this Agent does not run is never read. Each named lease is read
+//! once, at the finalized head, and is listed only if it is this provider's, `Active`, and its
+//! end block is after the finalized head. Nothing calls this yet: the snapshot loop reads it
+//! only when its switch is on.
 
-use crate::codec::{self, LeaseState};
+use std::collections::BTreeSet;
+
+use crate::codec::LeaseState;
 use crate::verifier::ChainVerifier;
 
-/// Keys read per chain page, and pages read at most (16384 leases at most per listing).
-pub const PAGE_COUNT: u32 = 256;
-pub const MAX_PAGES: usize = 64;
+/// The most leases one listing reads. An Agent that runs more than this reports the rest.
+pub const MAX_LEASES: usize = 4096;
 
-/// A lease this provider holds that is `Active`.
+/// A lease this provider holds that is `Active` and not yet ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvidedLease {
     pub lease_id: u64,
@@ -21,78 +25,42 @@ pub struct ProvidedLease {
     pub end: u32,
 }
 
-/// The provider's active leases, and what was wrong reading the leases map.
+/// The provider's active leases among those named, and what was wrong reading them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProvidedLeases {
-    /// In the order the leases map lists them.
+    /// In lease-id order.
     pub leases: Vec<ProvidedLease>,
     pub problems: Vec<String>,
 }
 
-/// The leases `provider` holds that are `Active` at the finalized head.
+/// The leases among `lease_ids` that `provider` holds, is `Active` on, and has not ended by the
+/// finalized head.
 pub async fn active_provided_leases(
     verifier: &dyn ChainVerifier,
     provider: &[u8; 32],
+    lease_ids: &[u64],
 ) -> Result<ProvidedLeases, String> {
-    active_provided_leases_bounded(verifier, provider, PAGE_COUNT, MAX_PAGES).await
-}
-
-/// `active_provided_leases` with its page size and page count given.
-async fn active_provided_leases_bounded(
-    verifier: &dyn ChainVerifier,
-    provider: &[u8; 32],
-    page_count: u32,
-    max_pages: usize,
-) -> Result<ProvidedLeases, String> {
-    let prefix = codec::leases_map_prefix();
-    let mut ids = Vec::new();
-    let mut odd_keys = 0usize;
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut finished = false;
-    for _ in 0..max_pages {
-        let page = verifier
-            .read_storage_keys_paged(&prefix, page_count, cursor.as_deref())
-            .await
-            .map_err(|error| format!("the lease list could not be read: {error}"))?;
-        let full = page.len() >= page_count as usize;
-        let Some(last) = page.last().cloned() else {
-            finished = true;
-            break;
-        };
-        for key in page {
-            // Sources differ on whether the start key is included.
-            if cursor.as_ref().is_some_and(|before| key <= *before) {
-                continue;
-            }
-            match codec::lease_id_from_map_key(&key) {
-                Ok(lease_id) => ids.push(lease_id),
-                Err(_) => odd_keys += 1,
-            }
-        }
-        cursor = Some(last);
-        if !full {
-            finished = true;
-            break;
-        }
-    }
+    let head = verifier
+        .finalized_head()
+        .await
+        .map_err(|error| format!("the finalized head could not be read: {error}"))?
+        .number;
+    let named: BTreeSet<u64> = lease_ids.iter().copied().collect();
     let mut out = ProvidedLeases::default();
-    if !finished {
+    if named.len() > MAX_LEASES {
         out.problems.push(format!(
-            "the lease list was cut short after {max_pages} pages; some provided leases may be missing"
+            "only the first {MAX_LEASES} of {} leases were read",
+            named.len()
         ));
     }
-    if odd_keys > 0 {
-        out.problems.push(format!(
-            "{odd_keys} lease key(s) of another shape were skipped"
-        ));
-    }
-    for lease_id in ids {
+    for lease_id in named.into_iter().take(MAX_LEASES) {
         let lease = verifier
             .read_lease(lease_id)
             .await
             .map_err(|error| format!("lease {lease_id} could not be read: {error}"))?;
         let Some(lease) = lease else { continue };
-        if lease.provider == *provider && lease.state == LeaseState::Active {
+        let not_ended = u64::from(lease.end) > head;
+        if lease.provider == *provider && lease.state == LeaseState::Active && not_ended {
             out.leases.push(ProvidedLease {
                 lease_id,
                 consumer: lease.consumer,
@@ -106,7 +74,7 @@ async fn active_provided_leases_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::Lease;
+    use crate::codec::{self, Lease};
     use crate::verifier::{ChainError, FinalizedHead, LagStatus, RuntimeVersionInfo};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -211,48 +179,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_providers_active_leases_are_listed() {
+    async fn only_the_providers_active_unended_leases_among_those_named_are_listed() {
         let leases = Leases::new();
-        leases.put(1, PROVIDER, LeaseState::Active, 100);
-        leases.put(2, PROVIDER, LeaseState::Completed, 90);
-        leases.put(3, OTHER, LeaseState::Active, 120);
+        leases.put(1, PROVIDER, LeaseState::Active, 150);
+        leases.put(2, PROVIDER, LeaseState::Completed, 150);
+        leases.put(3, OTHER, LeaseState::Active, 150);
         leases.put(4, PROVIDER, LeaseState::Active, 200);
-        // A key under the leases map that is not a lease key is skipped and reported.
-        let mut odd = codec::leases_map_prefix().to_vec();
-        odd.extend_from_slice(&[1, 2, 3]);
-        leases.storage.lock().unwrap().insert(odd, vec![0]);
+        leases.put(5, PROVIDER, LeaseState::Active, 100);
 
-        let found = active_provided_leases(&leases, &PROVIDER).await.unwrap();
-        let mut ids: Vec<u64> = found.leases.iter().map(|l| l.lease_id).collect();
-        ids.sort_unstable();
+        let found = active_provided_leases(&leases, &PROVIDER, &[1, 2, 3, 4, 5])
+            .await
+            .unwrap();
+        let ids: Vec<u64> = found.leases.iter().map(|l| l.lease_id).collect();
         assert_eq!(ids, vec![1, 4]);
-        let first = found.leases.iter().find(|l| l.lease_id == 1).unwrap();
-        assert_eq!(first.consumer, [1u8; 32]);
-        assert_eq!(first.end, 100);
-        assert!(found
-            .problems
-            .iter()
-            .any(|p| p == "1 lease key(s) of another shape were skipped"));
+        assert_eq!(found.leases[0].consumer, [1u8; 32]);
+        assert_eq!(found.leases[0].end, 150);
+        assert!(found.problems.is_empty());
     }
 
     #[tokio::test]
-    async fn a_walk_cut_short_is_reported() {
+    async fn a_lease_that_is_not_named_is_never_read() {
         let leases = Leases::new();
-        for id in 1..=3u64 {
-            leases.put(id, PROVIDER, LeaseState::Active, 100);
-        }
-        let short = active_provided_leases_bounded(&leases, &PROVIDER, 2, 1)
+        leases.put(1, PROVIDER, LeaseState::Active, 150);
+        leases.put(6, PROVIDER, LeaseState::Active, 150);
+        let found = active_provided_leases(&leases, &PROVIDER, &[1])
             .await
             .unwrap();
-        assert_eq!(short.leases.len(), 2, "the first page's leases are read");
-        assert!(short
+        let ids: Vec<u64> = found.leases.iter().map(|l| l.lease_id).collect();
+        assert_eq!(ids, vec![1], "lease 6 is not named, so it is not listed");
+    }
+
+    #[tokio::test]
+    async fn a_lease_ends_at_its_end_block_not_after() {
+        // The finalized head in the fake is block 100.
+        let leases = Leases::new();
+        leases.put(7, PROVIDER, LeaseState::Active, 100);
+        leases.put(8, PROVIDER, LeaseState::Active, 101);
+        let found = active_provided_leases(&leases, &PROVIDER, &[7, 8])
+            .await
+            .unwrap();
+        let ids: Vec<u64> = found.leases.iter().map(|l| l.lease_id).collect();
+        assert_eq!(ids, vec![8], "a lease whose end is the head has ended");
+    }
+
+    #[tokio::test]
+    async fn more_leases_than_the_bound_are_reported() {
+        let leases = Leases::new();
+        let ids: Vec<u64> = (1..=(MAX_LEASES as u64 + 1)).collect();
+        let found = active_provided_leases(&leases, &PROVIDER, &ids)
+            .await
+            .unwrap();
+        assert!(found
             .problems
             .iter()
-            .any(|p| p.contains("cut short after 1 pages")));
-        let whole = active_provided_leases_bounded(&leases, &PROVIDER, 2, 4)
-            .await
-            .unwrap();
-        assert_eq!(whole.leases.len(), 3);
-        assert!(whole.problems.is_empty());
+            .any(|p| p == "only the first 4096 of 4097 leases were read"));
     }
 }
