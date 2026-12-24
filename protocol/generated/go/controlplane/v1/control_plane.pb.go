@@ -509,8 +509,14 @@ type BeginJoinRequest struct {
 	// Empty means a legacy Ed25519-only Agent, which stays accepted until
 	// ADR-050 stage 4.
 	CompositePublicKey []byte `protobuf:"bytes,6,opt,name=composite_public_key,json=compositePublicKey,proto3" json:"composite_public_key,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// A3 (ADR-045 Amendment 9): the chain account the Agent joins as (32 bytes). The provider id is sha256(account).
+	Account []byte `protobuf:"bytes,7,opt,name=account,proto3" json:"account,omitempty"`
+	// A3: the rotation counter the Agent holds for its key (the chain sets it; the Agent reads it at the finalized head).
+	Rotations uint64 `protobuf:"varint,8,opt,name=rotations,proto3" json:"rotations,omitempty"`
+	// A3: the join message version. Version 2 is the only one accepted.
+	JoinVersion   uint32 `protobuf:"varint,9,opt,name=join_version,json=joinVersion,proto3" json:"join_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BeginJoinRequest) Reset() {
@@ -583,6 +589,27 @@ func (x *BeginJoinRequest) GetCompositePublicKey() []byte {
 		return x.CompositePublicKey
 	}
 	return nil
+}
+
+func (x *BeginJoinRequest) GetAccount() []byte {
+	if x != nil {
+		return x.Account
+	}
+	return nil
+}
+
+func (x *BeginJoinRequest) GetRotations() uint64 {
+	if x != nil {
+		return x.Rotations
+	}
+	return 0
+}
+
+func (x *BeginJoinRequest) GetJoinVersion() uint32 {
+	if x != nil {
+		return x.JoinVersion
+	}
+	return 0
 }
 
 type BeginJoinResponse struct {
@@ -1868,7 +1895,7 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"subject_id\x18\x02 \x01(\fR\tsubjectId\x12%\n" +
 	"\x0esince_sequence\x18\x03 \x01(\x04R\rsinceSequence\"S\n" +
 	"\x17SubscribeEventsResponse\x128\n" +
-	"\x05event\x18\x01 \x01(\v2\".openinfra.shared.v1.EventEnvelopeR\x05event\"\xf9\x01\n" +
+	"\x05event\x18\x01 \x01(\v2\".openinfra.shared.v1.EventEnvelopeR\x05event\"\xd4\x02\n" +
 	"\x10BeginJoinRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1d\n" +
@@ -1877,7 +1904,10 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\x10protocol_version\x18\x03 \x01(\tR\x0fprotocolVersion\x12#\n" +
 	"\ragent_version\x18\x04 \x01(\tR\fagentVersion\x12%\n" +
 	"\x0eagent_endpoint\x18\x05 \x01(\tR\ragentEndpoint\x120\n" +
-	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\"\xdd\x01\n" +
+	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\x12\x18\n" +
+	"\aaccount\x18\a \x01(\fR\aaccount\x12\x1c\n" +
+	"\trotations\x18\b \x01(\x04R\trotations\x12!\n" +
+	"\fjoin_version\x18\t \x01(\rR\vjoinVersion\"\xdd\x01\n" +
 	"\x11BeginJoinResponse\x12!\n" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12'\n" +
 	"\x0fchallenge_nonce\x18\x02 \x01(\fR\x0echallengeNonce\x129\n" +
