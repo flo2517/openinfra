@@ -555,25 +555,31 @@ impl PullProgress {
     }
 }
 
-/// CP16: the Agent's stall and time-limit texts name the workload and say the place is given up, so the Control
-/// Plane counts them as given up. The engine's own texts name the image; this one names the deployment.
+/// CP16: a stall or a time limit of an image pull is named for its deployment, so the Control Plane counts it
+/// as given up. The engine's own errors name the image; this one names the deployment. Decided by the error's
+/// kind, never by its text.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
-    if let ExecutorError::Engine(text) = &error {
-        if let Some(named) = stall_named(workload_id, text) {
-            return ExecutorError::Engine(named);
+    match error {
+        ExecutorError::PullStalled { silence, .. } => {
+            ExecutorError::GaveUp(stalled_pull_message(workload_id, &silence))
         }
+        ExecutorError::PullTimedOut { limit, .. } => {
+            ExecutorError::GaveUp(timed_out_pull_message(workload_id, &limit))
+        }
+        other => other,
     }
-    error
 }
 
-fn stall_named(workload_id: &str, text: &str) -> Option<String> {
-    if let Some(rest) = text.strip_prefix("no progress for ") {
-        let silence = rest.split(' ').next()?;
-        return Some(stalled_pull_message(workload_id, silence));
+/// CP28 (c): whether a refused deployment's pull is a counted end, decided by the pull's state and the error's
+/// kind. Busy ends (evicted, contended, low disk) and a stop are never counted.
+fn counted_end(state: &PullCancel, error: &ExecutorError) -> bool {
+    match state {
+        PullCancel::Abandoned | PullCancel::Slow | PullCancel::TooLong => true,
+        PullCancel::Running => matches!(error, ExecutorError::GaveUp(_)),
+        PullCancel::Stopped | PullCancel::Evicted | PullCancel::Contended | PullCancel::LowDisk => {
+            false
+        }
     }
-    let rest = text.strip_prefix("timed out after ")?;
-    let limit = rest.split(' ').next()?;
-    Some(timed_out_pull_message(workload_id, limit))
 }
 
 fn stalled_pull_message(workload_id: &str, silence: &str) -> String {
@@ -629,9 +635,10 @@ where
     );
     match tokio::time::timeout(IMAGE_PULL_TIMEOUT_NO_DISK, pull).await {
         Ok(result) => result,
-        Err(_) => Err(ExecutorError::Engine(format!(
-            "timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"
-        ))),
+        Err(_) => Err(ExecutorError::PullTimedOut {
+            limit: format!("{IMAGE_PULL_TIMEOUT_NO_DISK:?}"),
+            text: format!("timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"),
+        }),
     }
 }
 
@@ -1152,10 +1159,13 @@ impl BollardEngine {
                             last_status = %progress.last_status,
                             "image pull made no progress; failing it"
                         );
-                        return Err(ExecutorError::Engine(format!(
-                            "no progress for {silence:?} pulling image {image} (last status: {})",
-                            progress.last_status
-                        )));
+                        return Err(ExecutorError::PullStalled {
+                            silence: format!("{silence:?}"),
+                            text: format!(
+                                "no progress for {silence:?} pulling image {image} (last status: {})",
+                                progress.last_status
+                            ),
+                        });
                     }
                     Ok(None) => return Ok(()),
                     Ok(Some(event)) => {
@@ -2719,6 +2729,15 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// CP16: an image pull made no progress for `silence`. Named for its deployment as a counted end (GaveUp).
+    #[error("{text}")]
+    PullStalled { silence: String, text: String },
+    /// CP16: an image pull ran past its time limit. Named for its deployment as a counted end (GaveUp).
+    #[error("{text}")]
+    PullTimedOut { limit: String, text: String },
+    /// CP28 (c): a counted end on this provider, named for its deployment: the place is given up here.
+    #[error("{0}")]
+    GaveUp(String),
     /// The engine has no container or VM for this handle.
     #[error("no such container or VM: {0}")]
     NotFound(String),
@@ -5552,7 +5571,9 @@ impl DockerExecutor {
                     } else {
                         self.fail_unstarted(&workload_id)?;
                     }
-                    return Err(ExecutorError::Engine(abandoned_pull_message(&workload_id)).into());
+                    return Err(
+                        agent_api::GaveUpRefusal(abandoned_pull_message(&workload_id)).into(),
+                    );
                 }
                 // PQ3c/PQ9, CP13, CP14: busy, not failed. A record this deployment created for itself is taken back,
                 // so it holds no slot.
@@ -5576,6 +5597,9 @@ impl DockerExecutor {
                 }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
+                if counted_end(&state.borrow(), &error) {
+                    return Err(agent_api::GaveUpRefusal(error.to_string()).into());
+                }
                 return Err(error.into());
             }
         }
@@ -8771,29 +8795,57 @@ mod tests {
     /// is left as it is.
     #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
-        let stall = ExecutorError::Engine(
-            "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)"
-                .to_string(),
-        );
+        let stall = ExecutorError::PullStalled {
+            silence: "30s".to_string(),
+            text: "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)".to_string(),
+        };
         match named_give_up("w1", stall) {
-            ExecutorError::Engine(text) => {
-                assert_eq!(text, stalled_pull_message("w1", "30s"));
-                assert!(text.contains("given up"), "{text}");
-            }
-            other => panic!("a stall stays an engine error: {other:?}"),
+            ExecutorError::GaveUp(text) => assert_eq!(text, stalled_pull_message("w1", "30s")),
+            other => panic!("a stall is a counted end: {other:?}"),
         }
-        let limit = ExecutorError::Engine(
-            "timed out after 180s pulling image registry.example/app:1".to_string(),
-        );
+        let limit = ExecutorError::PullTimedOut {
+            limit: "180s".to_string(),
+            text: "timed out after 180s pulling image registry.example/app:1".to_string(),
+        };
         match named_give_up("w1", limit) {
-            ExecutorError::Engine(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
-            other => panic!("a time limit stays an engine error: {other:?}"),
+            ExecutorError::GaveUp(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
+            other => panic!("a time limit is a counted end: {other:?}"),
         }
         let other = ExecutorError::Engine("pulling image x: connection reset".to_string());
         match named_give_up("w1", other) {
             ExecutorError::Engine(text) => assert_eq!(text, "pulling image x: connection reset"),
             other => panic!("unchanged: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_counted_end_is_decided_by_its_state_and_never_by_its_text() {
+        for state in [PullCancel::Abandoned, PullCancel::Slow, PullCancel::TooLong] {
+            assert!(counted_end(
+                &state,
+                &ExecutorError::Engine("anything".to_string())
+            ));
+        }
+        for state in [
+            PullCancel::Evicted,
+            PullCancel::Contended,
+            PullCancel::LowDisk,
+            PullCancel::Stopped,
+        ] {
+            assert!(!counted_end(
+                &state,
+                &ExecutorError::GaveUp("x".to_string())
+            ));
+        }
+        // A text that says "given up" is not a counted end by itself.
+        assert!(!counted_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("the place is given up".to_string())
+        ));
+        assert!(counted_end(
+            &PullCancel::Running,
+            &ExecutorError::GaveUp("x".to_string())
+        ));
     }
 
     /// CP14 (4): the Docker measurements, run only on a real Docker in CI (.github/workflows/agent-pull-measure.yml).
@@ -8980,7 +9032,7 @@ mod tests {
         };
         let cut = bounded_pull(false, "image", slow()).await;
         match cut {
-            Err(ExecutorError::Engine(text)) => {
+            Err(ExecutorError::PullTimedOut { text, .. }) => {
                 assert!(text.contains("timed out after 180s"), "{text}")
             }
             other => panic!("a pull of 200 s is cut at 180 s without the disk: {other:?}"),
