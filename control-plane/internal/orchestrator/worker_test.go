@@ -684,6 +684,8 @@ type recordingStore struct {
 	onChain             onChainAssignment
 	busySince           time.Time
 	busyWaiting         bool
+	firstRefusal        time.Time
+	refused             bool
 }
 
 type onChainAssignment struct {
@@ -728,6 +730,9 @@ func (s *recordingStore) RetryBusy(_ context.Context, item workloadapi.Workload,
 }
 func (s *recordingStore) BusyWaitSince(_ context.Context, _ string) (time.Time, bool, error) {
 	return s.busySince, s.busyWaiting, nil
+}
+func (s *recordingStore) FirstRefusalSince(_ context.Context, _ string) (time.Time, bool, error) {
+	return s.firstRefusal, s.refused, nil
 }
 func (s *recordingStore) MarkFailed(_ context.Context, item workloadapi.Workload, _, _ string) error {
 	s.record("mark-failed", item)
@@ -834,5 +839,29 @@ func TestBusyRefusalIsRescheduledWithoutCountingAnAttempt(t *testing.T) {
 	}
 	if store.action != "mark-failed" {
 		t.Fatalf("a wait past its limit recorded %q, want mark-failed", store.action)
+	}
+}
+
+// CP22: the second clock starts at the first refusal and is not restarted by a download. A deployment
+// that was refused 91 minutes ago fails, even while it downloads (no busy clock), and one refused 10
+// minutes ago keeps waiting.
+func TestAWaitPastItsWaitLimitFailsEvenWhileDownloading(t *testing.T) {
+	busy := fmt.Errorf("pull: %w", ErrAgentPulling)
+	item := workloadapi.Workload{WorkloadID: "w-2", AttemptCount: 0}
+
+	store := &recordingStore{firstRefusal: time.Now().Add(-91 * time.Minute), refused: true}
+	worker := &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour, WaitLimit: 90 * time.Minute}.withDefaults()}
+	if err := worker.retry(context.Background(), item, "AGENT_PULLING", busy); err == nil {
+		t.Fatal("a deployment past its wait limit returned nil")
+	}
+	if store.action != "mark-failed" {
+		t.Fatalf("past the wait limit recorded %q, want mark-failed", store.action)
+	}
+
+	store = &recordingStore{firstRefusal: time.Now().Add(-10 * time.Minute), refused: true}
+	worker = &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour, WaitLimit: 90 * time.Minute}.withDefaults()}
+	_ = worker.retry(context.Background(), item, "AGENT_PULLING", busy)
+	if store.action != "retry-busy" {
+		t.Fatalf("within the wait limit recorded %q, want retry-busy", store.action)
 	}
 }

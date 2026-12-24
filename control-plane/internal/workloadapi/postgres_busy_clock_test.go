@@ -49,6 +49,10 @@ func TestAPullSentBackStartsItsWaitNowAndGoesBehindTheWaiters(t *testing.T) {
 	if err := repository.RetryBusy(ctx, item, "AGENT_PULLING", "the image pull for this deployment is in progress", time.Second); err != nil {
 		t.Fatal(err)
 	}
+	// The download took 80 minutes: the second clock started at its first refusal and must keep that time.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET first_refusal_at = now() - interval '80 minutes' WHERE workload_id=$1`, sentBack); err != nil {
+		t.Fatal(err)
+	}
 	// The Agent sends it back after its download, and a waiter that asked earlier is already in line.
 	waiter := placeWorkload(t, ctx, pool, other, provider, "LEASED", "")
 	setBusy(t, ctx, pool, waiter, time.Now().Add(-5*time.Minute))
@@ -69,6 +73,10 @@ func TestAPullSentBackStartsItsWaitNowAndGoesBehindTheWaiters(t *testing.T) {
 	}
 	if since.Before(before.Add(-10 * time.Second)) {
 		t.Fatalf("the wait starts when it is sent back, not at its download's start: %v (sent back at %v)", since, before)
+	}
+	first, refused, err := repository.FirstRefusalSince(ctx, sentBack)
+	if err != nil || !refused || first.After(before.Add(-79*time.Minute)) {
+		t.Fatalf("the first refusal is kept, download included: %v (%v, refused %v)", first, err, refused)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE provider_id=$1`, provider); err != nil {
 		t.Fatal(err)

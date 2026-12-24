@@ -61,6 +61,8 @@ type PersistentStore interface {
 	RetryBusy(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// BusyWaitSince reports when the workload's current registrar wait began.
 	BusyWaitSince(context.Context, string) (time.Time, bool, error)
+	// FirstRefusalSince reports the first refusal of the workload's waits, which a download does not restart (CP22).
+	FirstRefusalSince(context.Context, string) (time.Time, bool, error)
 	// MarkFailed is retry's terminal counterpart, used once RetryPolicy's
 	// MaxAttempts is reached: see PostgresRepository.MarkFailed's doc
 	// comment (issue #138).
@@ -228,6 +230,8 @@ type RetryPolicy struct {
 	// BusyLimit bounds one wait for the provider account's submission line, from its
 	// first busy refusal. Past it the workload fails instead of waiting forever.
 	BusyLimit time.Duration
+	// WaitLimit bounds all the waits of one deployment, from its first refusal, the downloads included (CP22).
+	WaitLimit time.Duration
 }
 
 // DefaultRetryPolicy matches providerjoin.DefaultReconcilerConfig's retry
@@ -236,7 +240,7 @@ type RetryPolicy struct {
 // ~30 minutes of doubling backoff (5s, 10s, ..., capped at 10m) across 10
 // attempts before a workload is declared FAILED.
 func DefaultRetryPolicy() RetryPolicy {
-	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute}
+	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute, WaitLimit: 90 * time.Minute}
 }
 
 func (p RetryPolicy) withDefaults() RetryPolicy {
@@ -249,6 +253,9 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 	}
 	if p.BusyLimit <= 0 {
 		p.BusyLimit = defaults.BusyLimit
+	}
+	if p.WaitLimit <= 0 {
+		p.WaitLimit = defaults.WaitLimit
 	}
 	if p.MaxBackoff <= 0 {
 		p.MaxBackoff = defaults.MaxBackoff
@@ -685,6 +692,17 @@ func (w *Worker) waitBusy(ctx context.Context, item workloadapi.Workload, cause 
 	// outcome is recorded (errOutcomeNotRecorded and recordedOutcome, as in retry).
 	recordCtx, cancelRecord := recordContext(ctx)
 	defer cancelRecord()
+	first, refused, err := w.store.FirstRefusalSince(recordCtx, item.WorkloadID)
+	if err != nil {
+		return err
+	}
+	if refused && time.Since(first) >= w.retryPolicy.WaitLimit {
+		terminal := fmt.Errorf("giving up %s after its first refusal for %s (%s), the download included: %w", w.retryPolicy.WaitLimit, what, code, cause)
+		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
+			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
+		}
+		return recordedOutcome{terminal}
+	}
 	if waiting && time.Since(since) >= w.retryPolicy.BusyLimit {
 		terminal := fmt.Errorf("giving up after waiting %s for %s (%s): %w", w.retryPolicy.BusyLimit, what, code, cause)
 		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
