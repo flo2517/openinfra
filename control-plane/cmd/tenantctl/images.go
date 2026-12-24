@@ -132,6 +132,9 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 	pushed := layers
 	if configLayer != nil {
+		if err := checkConfigDiffIDs(configPath, len(layers)); err != nil {
+			return err
+		}
 		pushed = append([]imagelayers.Layer{*configLayer}, layers...)
 	}
 	manifest, err := imagelayers.PushLayers(ctx, objectStoreAdapter{store: store}, pushed, nodes)
@@ -143,8 +146,16 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		manifest.Layers = manifest.Layers[1:]
+		// The config blob stays in the list: the Agent reads it with the layers, from the
+		// same part, so publish-part must name it too (the spec carries only the manifest digest).
 		// PL1: the digest of the exact bytes written, which is the digest the Agent checks.
+		// The bytes are stored on the same nodes before the list is written, so a failed upload
+		// leaves no list and no part can be published from it (ADR-077, section 1).
+		entry, err := imagelayers.PushManifest(ctx, objectStoreAdapter{store: store}, manifestPath, digest, nodes)
+		if err != nil {
+			return err
+		}
+		manifest.CanonicalManifest = &entry
 		if _, err := fmt.Fprintf(stdout, "canonical manifest %s digest %s\n", manifestPath, digest); err != nil {
 			return err
 		}
@@ -243,4 +254,26 @@ func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDige
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// checkConfigDiffIDs refuses an image config whose rootfs.diff_ids does not name one id per
+// layer. Docker refuses such an image only on the provider, late, so the tenant is told here.
+func checkConfigDiffIDs(configPath string, layerCount int) error {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("--config: %w", err)
+	}
+	var config struct {
+		RootFS struct {
+			DiffIDs []string `json:"diff_ids"`
+		} `json:"rootfs"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		return fmt.Errorf("--config is not an image config: %w", err)
+	}
+	if len(config.RootFS.DiffIDs) != layerCount {
+		return fmt.Errorf("--config names %d rootfs.diff_ids for %d layers; Docker would refuse the image on the provider",
+			len(config.RootFS.DiffIDs), layerCount)
+	}
+	return nil
 }

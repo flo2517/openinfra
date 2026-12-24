@@ -437,3 +437,21 @@ ALTER TABLE api_keys DROP COLUMN IF EXISTS subject_scope;
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_close_deferred;
 ```
+
+## 000039_pulling_marker_index.sql
+```sql
+DROP INDEX IF EXISTS workloads_pulling_owner_provider;
+```
+
+## 000040_busy_wait_order.sql
+
+```sql
+DROP INDEX IF EXISTS workloads_busy_provider;
+ALTER TABLE workloads DROP COLUMN IF EXISTS pull_given_up;
+```
+
+## 000041_first_refusal.sql
+
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS first_refusal_at;
+```

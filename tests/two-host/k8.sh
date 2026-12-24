@@ -205,6 +205,17 @@ check() {
   log "both machines are ready"
 }
 
+# The development chain's block producer is //Alice, a public key: for as long
+# as the run lasts, the node's and the mailbox's ports answer host B only.
+# A table of this script's own, so that `down` can take it away whole.
+close_ports() {
+  local ports="tcp dport { $node_p2p, $mailbox_port }"
+  asroot 0 nft add table inet openinfra_two_host
+  asroot 0 nft 'add chain inet openinfra_two_host input { type filter hook input priority -10 ; }'
+  asroot 0 nft "add rule inet openinfra_two_host input iifname != lo meta nfproto ipv4 ip saddr != ${address[1]} $ports drop"
+  asroot 0 nft "add rule inet openinfra_two_host input iifname != lo meta nfproto ipv6 $ports drop"
+}
+
 # --- down ------------------------------------------------------------------------
 save_logs() {
   local dir="$1" m name
@@ -239,6 +250,8 @@ down() {
   done
   stop 0 mailbox
   stop 0 node
+  # After the two processes it keeps others away from.
+  asroot 0 nft delete table inet openinfra_two_host 2>/dev/null || true
   for m in 0 1; do
     if remembered "network-made $m"; then
       on "$m" docker network rm openinfra-isolated >/dev/null 2>&1 || true
@@ -317,10 +330,9 @@ rpc_call() { # method
 mkdir -p "$W/node/chains/openinfra-dev/network"
 "$W/bin/openinfra-node" key generate-node-key --file "$W/node/chains/openinfra-dev/network/secret_ed25519" \
   >"$W/certs.log" 2>&1 || { cat "$W/certs.log" >&2; fail "no node key"; }
-# The development chain's block producer is //Alice: a public key, so port
-# $node_p2p is to be open to host B only (the runbook says how).
 "$W/bin/openinfra-node" key insert --base-path "$W/node" --chain openinfra-dev --scheme sr25519 --suri //Alice --key-type aura
 "$W/bin/openinfra-node" key insert --base-path "$W/node" --chain openinfra-dev --scheme ed25519 --suri //Alice --key-type gran
+close_ports
 start 0 node 0 "$W/bin/openinfra-node" --chain openinfra-dev --alice --force-authoring \
   --base-path "$W/node" --listen-addr "/ip4/0.0.0.0/tcp/$node_p2p" --rpc-port "$node_rpc" --no-prometheus
 node_up() { rpc_call system_health >/dev/null 2>&1; }
