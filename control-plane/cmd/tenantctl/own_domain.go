@@ -2,14 +2,17 @@ package main
 
 // The tenant's own-domain names (ADR-082 Amendment 1): declare, resign, withdraw and status.
 //
-// The declaration is signed with the wallet's composite key, the same way every other composite
-// signature of this tool is made (loadWalletComposite): no new secret is kept. The account is the
-// Ed25519 half of that key (DN30). The tool keeps one state file per chain and account, mode 0600,
-// written atomically. It holds nothing secret; a customer who loses it can still withdraw a name
-// when the name and the lease are given, because the revision is the larger of the current time
-// and the last stored one plus one.
+// A declaration is signed with the wallet's composite key (loadWalletComposite), so no new secret
+// is kept. The account is the lease's consumer on the finalized chain, not the wallet's key: after
+// a rotation the account stays and its present key changes (ADR-049 Amendment 6). A write is made
+// only with the account's present key, read from the chain at the same head as the lease.
+//
+// The state file holds one account's names on one chain, mode 0600, written atomically. It holds
+// nothing secret. Revision = max(current unix time, last stored revision + 1), so a withdrawal from
+// another computer works when the name and the lease are given.
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,7 +21,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,29 +29,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/ownname"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
-// ownTXTPrefix is the string a record holds in the TXT set of _openinfra.<name> (ADR-082 Amendment 1).
+// ownTXTPrefix starts the string published in the TXT set of _openinfra.<name>.
 const ownTXTPrefix = "v=oi4 h="
 
-// ownHeadWindow is the longest a declaration may run past the head (ADR-082 Amendment 1).
+// ownHeadWindow is the longest a declaration may run past the finalized head.
 const ownHeadWindow = 28800
 
-// ownEntry is one lease's declaration for a name, as last accepted or sent.
+// ownEntry is one lease's declaration for a name, as last accepted by the gateway.
 type ownEntry struct {
 	Lease    uint64 `json:"lease"`
 	Port     uint16 `json:"port"`
 	Gateway  string `json:"gateway"`
 	Genesis  string `json:"genesis"`
-	Key      string `json:"key"` // the Ed25519 half the declaration was signed with
-	Revision uint64 `json:"revision"`
+	Key      string `json:"key"`      // the Ed25519 half the declaration was signed with, hex
+	Revision uint64 `json:"revision"` // the last revision the gateway accepted
 	Expiry   uint64 `json:"expiry"`
 	H        string `json:"h"` // the record hash, hex
 }
 
-// ownName is one name: its salt and its lease entries.
+// ownName is one name of the account: its salt and its lease entries.
 type ownName struct {
 	Salt   string               `json:"salt"`
 	Leases map[string]*ownEntry `json:"leases"`
@@ -62,7 +66,78 @@ type ownState struct {
 	Names   map[string]*ownName `json:"names"`
 }
 
-// ownStatePath is where the state of one chain and account is kept.
+// ownChain is the finalized read the tool needs. *blockchainbridge.Registrar satisfies it.
+type ownChain interface {
+	ReadHead(ctx context.Context) (string, error)
+	HeaderNumberAt(ctx context.Context, head string) (uint64, error)
+	FinalizedLeaseFactsAt(ctx context.Context, head string, lease uint64) (blockchainbridge.LeaseFacts, bool, error)
+	PresentKeyAt(ctx context.Context, head string, account [32]byte) ([32]byte, error)
+}
+
+// ownChainOpen connects to the chain's JSON-RPC endpoint. Tests replace it.
+var ownChainOpen = func(chainURL string, trust bool) (ownChain, error) {
+	endpoints, err := tenantclient.ParseEndpoints(chainURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkChainTrust(endpoints, trust, os.Stderr); err != nil {
+		return nil, err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	return blockchainbridge.NewReadOnlyRegistrar(rpc)
+}
+
+// ownSigner loads the wallet's composite key. Tests replace it.
+var ownSigner = func(walletPath string) (*compositesig.PrivateKey, error) {
+	return loadWalletComposite(walletPath)
+}
+
+// ownLeaseState is what the finalized chain says about one lease.
+type ownLeaseState struct {
+	Account [32]byte // the lease's consumer: the account
+	Present [32]byte // the account's present key (Ed25519 half)
+	Number  uint64   // the finalized head's number
+}
+
+// readOwnLease reads a lease at the finalized head. The lease must be live: Active and before its end.
+func readOwnLease(ctx context.Context, ch ownChain, lease uint64) (ownLeaseState, error) {
+	var out ownLeaseState
+	head, err := ch.ReadHead(ctx)
+	if err != nil {
+		return out, fmt.Errorf("read the finalized head: %w", err)
+	}
+	if out.Number, err = ch.HeaderNumberAt(ctx, head); err != nil {
+		return out, fmt.Errorf("read the head's number: %w", err)
+	}
+	facts, found, err := ch.FinalizedLeaseFactsAt(ctx, head, lease)
+	if err != nil {
+		return out, fmt.Errorf("read lease %d: %w", lease, err)
+	}
+	if !found {
+		return out, fmt.Errorf("lease %d is not on chain", lease)
+	}
+	if !facts.Active || out.Number >= uint64(facts.End) {
+		return out, fmt.Errorf("lease %d is not live at the finalized head", lease)
+	}
+	out.Account = facts.Consumer
+	if out.Present, err = ch.PresentKeyAt(ctx, head, facts.Consumer); err != nil {
+		return out, fmt.Errorf("read the account's present key: %w", err)
+	}
+	return out, nil
+}
+
+// requirePresent refuses to sign with a key that is not the account's present key: the gateway
+// would refuse it too (DN30), and a clear message beats a 409.
+func requirePresent(ck *compositesig.PrivateKey, ls ownLeaseState) error {
+	if !bytes.Equal(ck.PublicKey()[:32], ls.Present[:]) {
+		return errors.New("the wallet's key is not the account's present key on chain: sign with the wallet that holds the present key")
+	}
+	return nil
+}
+
 func ownStatePath(dir, genesis, account string) string {
 	return filepath.Join(dir, genesis+"-"+account+".json")
 }
@@ -85,7 +160,7 @@ func loadOwnState(path, genesis, account string) (*ownState, error) {
 	return st, nil
 }
 
-// saveOwnState writes the state atomically, mode 0600: a temporary file, then a rename.
+// saveOwnState writes the state atomically with mode 0600: a temporary file, then a rename.
 func saveOwnState(path string, st *ownState) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -125,40 +200,39 @@ func nextRevision(last uint64, now time.Time) uint64 {
 // txtOf is the exact string to publish for a record hash.
 func txtOf(h [32]byte) string { return ownTXTPrefix + hex.EncodeToString(h[:]) }
 
-// ownDeclaration builds and signs one declaration for this key.
+// ownDeclaration builds and signs one declaration with this key and returns it sealed.
 func ownDeclaration(ck *compositesig.PrivateKey, name string, salt [32]byte, lease uint64, port uint16,
-	gateway, genesis [32]byte, revision, expiry uint64) (ownname.Declaration, []byte, [32]byte, error) {
+	gateway, genesis [32]byte, revision, expiry uint64) ([]byte, [32]byte, error) {
 	d := ownname.Declaration{
 		FullName: name, Salt: salt, Lease: lease, Port: port, Genesis: genesis,
 		Key: ck.PublicKey(), Gateway: gateway, Revision: revision, Expiry: expiry,
 	}
 	msg, err := d.SignedBytes()
 	if err != nil {
-		return d, nil, [32]byte{}, err
+		return nil, [32]byte{}, err
 	}
-	d.Signature, err = ck.Sign(ownname.DeclarationContext, msg)
-	if err != nil {
-		return d, nil, [32]byte{}, err
+	if d.Signature, err = ck.Sign(ownname.DeclarationContext, msg); err != nil {
+		return nil, [32]byte{}, err
 	}
 	if err := d.Verify(); err != nil {
-		return d, nil, [32]byte{}, fmt.Errorf("the signed declaration does not verify: %w", err)
+		return nil, [32]byte{}, fmt.Errorf("the signed declaration does not verify: %w", err)
 	}
 	sealed, err := d.Encode()
 	if err != nil {
-		return d, nil, [32]byte{}, err
+		return nil, [32]byte{}, err
 	}
 	h, err := d.RecordHashOf(genesis)
 	if err != nil {
-		return d, nil, [32]byte{}, err
+		return nil, [32]byte{}, err
 	}
-	return d, sealed, h, nil
+	return sealed, h, nil
 }
 
-// postOwnDeclaration sends a sealed declaration to the gateway's own-domain intake.
+// postOwnDeclaration sends a sealed declaration to the gateway's own-domain intake (POST /v2/ingress).
 func postOwnDeclaration(base string, sealed []byte) (int, string, error) {
 	url := strings.TrimRight(base, "/") + "/v2/ingress"
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Post(url, "application/octet-stream", strings.NewReader(string(sealed)))
+	resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(sealed))
 	if err != nil {
 		return 0, "", err
 	}
@@ -194,11 +268,6 @@ func ownDir(flagValue string) (string, error) {
 	return filepath.Join(base, "openinfra", "own-domain"), nil
 }
 
-// ownSigner loads the wallet's composite key. It is a variable so tests can use a key of their own.
-var ownSigner = func(walletPath string) (*compositesig.PrivateKey, error) {
-	return loadWalletComposite(walletPath)
-}
-
 // runOwnDomain is `tenantctl own-domain <declare|resign|withdraw|status>`.
 func runOwnDomain(args []string) error {
 	if len(args) == 0 {
@@ -228,35 +297,75 @@ type ownFlags struct {
 	expiry   *uint64
 	lease    *uint64
 	port     *int
+	account  *string
+	chain    *string
+	trust    *bool
 	dryRun   *bool
+	dns      *string
+	caURI    *string
+	caDomain *string
+	allowCAA *bool
 }
 
 func newOwnFlags(cmd string) *ownFlags {
 	fs := flag.NewFlagSet("own-domain "+cmd, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
 	return &ownFlags{
 		fs:       fs,
-		wallet:   fs.String("wallet", "", "the owner's wallet: its composite key signs the declaration"),
+		wallet:   fs.String("wallet", "", "the wallet whose composite key signs the declaration"),
 		name:     fs.String("name", "", "the full name, canonical (lowercase, at least two labels)"),
 		genesis:  fs.String("genesis", "", "the chain's genesis hash, 32 bytes of hex"),
 		gateway:  fs.String("gateway", "", "the gateway's account, 32 bytes of hex"),
 		intake:   fs.String("intake", "", "the gateway's own-domain intake, as a base URL"),
 		stateDir: fs.String("state-dir", "", "the state directory (default: the user's config directory)"),
-		expiry:   fs.Uint64("expiry", 0, "the block the declaration runs to (at most 28800 past the head)"),
+		expiry:   fs.Uint64("expiry", 0, "the block the declaration runs to (at most 28800 past the finalized head)"),
 		lease:    fs.Uint64("lease", 0, "the lease the name is served through"),
 		port:     fs.Int("port", 0, "the container port the lease's record declares (1 to 65535)"),
-		dryRun:   fs.Bool("dry-run", false, "sign and print, but do not send"),
+		account:  fs.String("account", "", "the account, 32 bytes of hex (withdraw without a lease)"),
+		chain:    fs.String("chain", "", "the chain's JSON-RPC endpoint, to read the lease and the present key"),
+		trust:    fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers"),
+		dryRun:   fs.Bool("dry-run", false, "sign and print, but do not send and do not save"),
+		dns:      fs.String("dns", "", "the DNS resolver for the TXT and CAA lookups, host:port (default: the first nameserver in /etc/resolv.conf)"),
+		caURI:    fs.String("ca-account-uri", "", "the customer's account URI at the certificate authority (CAA accounturi)"),
+		caDomain: fs.String("ca-domain", "<ca-domain>", "the certificate authority's domain, shown in the CAA advice"),
+		allowCAA: fs.Bool("allow-unrestricted-caa", false, "go on although the name's CAA records do not restrict issuance to the customer's account"),
 	}
 }
 
-// runOwnDeclare signs a declaration for a name through one lease, sends it, and prints the TXT
-// string to publish and the older strings of this name to remove.
+// ownAttach opens the chain, reads the lease and checks that the wallet holds its present key.
+func ownAttach(ctx context.Context, f *ownFlags, ck *compositesig.PrivateKey, lease uint64) (ownChain, ownLeaseState, error) {
+	ch, err := ownChainOpen(*f.chain, *f.trust)
+	if err != nil {
+		return nil, ownLeaseState{}, err
+	}
+	ls, err := readOwnLease(ctx, ch, lease)
+	if err != nil {
+		return nil, ownLeaseState{}, err
+	}
+	if err := requirePresent(ck, ls); err != nil {
+		return nil, ownLeaseState{}, err
+	}
+	return ch, ls, nil
+}
+
+// checkOwnExpiry keeps the declaration inside the head window the gateway accepts.
+func checkOwnExpiry(expiry, number uint64) error {
+	if expiry <= number || expiry > number+ownHeadWindow {
+		return fmt.Errorf("--expiry must be after the finalized head (%d) and at most %d blocks past it", number, ownHeadWindow)
+	}
+	return nil
+}
+
+// runOwnDeclare signs a declaration for a name through one lease, sends it and prints the TXT
+// string to publish and the older strings to remove.
 func runOwnDeclare(args []string, out io.Writer) error {
 	f := newOwnFlags("declare")
 	if err := f.fs.Parse(args); err != nil {
 		return err
 	}
-	if *f.wallet == "" || *f.name == "" || *f.lease == 0 || *f.port < 1 || *f.port > 65535 || *f.expiry == 0 {
-		return errors.New("declare needs --wallet, --name, --lease, --port (1 to 65535), --expiry and --genesis and --gateway")
+	if *f.wallet == "" || *f.name == "" || *f.lease == 0 || *f.port < 1 || *f.port > 65535 ||
+		*f.expiry == 0 || *f.genesis == "" || *f.gateway == "" || *f.chain == "" {
+		return errors.New("declare needs --wallet, --name, --lease, --port (1 to 65535), --expiry, --genesis, --gateway and --chain")
 	}
 	if err := ownname.ValidateFullName(*f.name); err != nil {
 		return err
@@ -274,7 +383,16 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		return err
 	}
 	defer ck.Wipe()
-	account := hex.EncodeToString(ck.PublicKey()[:32])
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ch, ls, err := ownAttach(ctx, f, ck, *f.lease)
+	if err != nil {
+		return err
+	}
+	if err := checkOwnExpiry(*f.expiry, ls.Number); err != nil {
+		return err
+	}
+	account := hex.EncodeToString(ls.Account[:])
 	dir, err := ownDir(*f.stateDir)
 	if err != nil {
 		return err
@@ -301,19 +419,21 @@ func runOwnDeclare(args []string, out io.Writer) error {
 	if e := nm.Leases[strconv.FormatUint(*f.lease, 10)]; e != nil {
 		last = e.Revision
 	}
+	if err := ownCAAGate(ctx, f, *f.name, out); err != nil {
+		return err
+	}
 	rev := nextRevision(last, time.Now())
-	d, sealed, h, err := ownDeclaration(ck, *f.name, saltB, *f.lease, uint16(*f.port), gateway, genesis, rev, *f.expiry)
+	sealed, h, err := ownDeclaration(ck, *f.name, saltB, *f.lease, uint16(*f.port), gateway, genesis, rev, *f.expiry)
 	if err != nil {
 		return err
 	}
-	_ = d
 	fmt.Fprintf(out, "publish this TXT string at _openinfra.%s:\n  %s\n", *f.name, txtOf(h))
 	for lk, e := range nm.Leases {
 		if e.H != hex.EncodeToString(h[:]) {
 			fmt.Fprintf(out, "after the gateway accepts it, remove the older string of lease %s: %s\n", lk, ownTXTPrefix+e.H)
 		}
 	}
-	fmt.Fprintln(out, "CAA: this tool does not check the CAA record yet; check it before the name is relied on.")
+	_ = ch
 	if *f.dryRun || *f.intake == "" {
 		fmt.Fprintln(out, "not sent (--dry-run or no --intake)")
 		return nil
@@ -328,27 +448,36 @@ func runOwnDeclare(args []string, out io.Writer) error {
 	}
 	nm.Leases[strconv.FormatUint(*f.lease, 10)] = &ownEntry{
 		Lease: *f.lease, Port: uint16(*f.port), Gateway: *f.gateway, Genesis: *f.genesis,
-		Key: account, Revision: rev, Expiry: *f.expiry, H: hex.EncodeToString(h[:]),
+		Key: hex.EncodeToString(ck.PublicKey()[:32]), Revision: rev, Expiry: *f.expiry, H: hex.EncodeToString(h[:]),
 	}
 	return saveOwnState(path, st)
 }
 
-// runOwnResign re-declares every name whose stored declaration was signed with an older key, with
-// the wallet's present key: the same salt, lease and port, a new revision, and the new string.
+// runOwnResign re-declares every stored name of the lease that was signed with an older key, with
+// the wallet's present key: the same salt, port and gateway, a new revision and the new string.
 func runOwnResign(args []string, out io.Writer) error {
 	f := newOwnFlags("resign")
 	if err := f.fs.Parse(args); err != nil {
 		return err
 	}
-	if *f.wallet == "" || *f.genesis == "" || *f.expiry == 0 {
-		return errors.New("resign needs --wallet, --genesis and --expiry")
+	if *f.wallet == "" || *f.lease == 0 || *f.genesis == "" || *f.expiry == 0 || *f.chain == "" {
+		return errors.New("resign needs --wallet, --lease, --genesis, --expiry and --chain")
 	}
 	ck, err := ownSigner(*f.wallet)
 	if err != nil {
 		return err
 	}
 	defer ck.Wipe()
-	account := hex.EncodeToString(ck.PublicKey()[:32])
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, ls, err := ownAttach(ctx, f, ck, *f.lease)
+	if err != nil {
+		return err
+	}
+	if err := checkOwnExpiry(*f.expiry, ls.Number); err != nil {
+		return err
+	}
+	account := hex.EncodeToString(ls.Account[:])
 	dir, err := ownDir(*f.stateDir)
 	if err != nil {
 		return err
@@ -358,169 +487,212 @@ func runOwnResign(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	signing := hex.EncodeToString(ck.PublicKey()[:32])
+	lk := strconv.FormatUint(*f.lease, 10)
+	names := make([]string, 0, len(st.Names))
+	for n := range st.Names {
+		if *f.name == "" || n == *f.name {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
 	pending := 0
-	for name, nm := range st.Names {
-		if *f.name != "" && name != *f.name {
+	for _, name := range names {
+		nm := st.Names[name]
+		e := nm.Leases[lk]
+		if e == nil || e.Key == signing {
 			continue
 		}
+		pending++
 		saltB, err := parseHex32Flag("the stored salt", nm.Salt)
 		if err != nil {
 			return err
 		}
-		for lk, e := range nm.Leases {
-			if e.Key == hex.EncodeToString(ck.PublicKey()[:32]) {
-				continue
-			}
-			pending++
-			gateway, err := parseHex32Flag("the stored gateway", e.Gateway)
-			if err != nil {
-				return err
-			}
-			genesis, err := parseHex32Flag("the stored genesis", e.Genesis)
-			if err != nil {
-				return err
-			}
-			rev := nextRevision(e.Revision, time.Now())
-			_, sealed, h, err := ownDeclaration(ck, name, saltB, e.Lease, e.Port, gateway, genesis, rev, *f.expiry)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "%s (lease %s): publish %s, then remove %s\n", name, lk, txtOf(h), ownTXTPrefix+e.H)
-			if *f.dryRun || *f.intake == "" {
-				continue
-			}
-			status, reply, err := postOwnDeclaration(*f.intake, sealed)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "  gateway answered %d: %s\n", status, reply)
-			if !ownAnswerOK(status) {
-				return fmt.Errorf("%s: the gateway did not accept the declaration (%d)", name, status)
-			}
-			e.Key = account
-			e.Revision = rev
-			e.Expiry = *f.expiry
-			e.H = hex.EncodeToString(h[:])
-			if err := saveOwnState(path, st); err != nil {
-				return err
-			}
-		}
-	}
-	if pending == 0 {
-		fmt.Fprintln(out, "every stored name is signed with the present key: nothing to resign")
-	}
-	return nil
-}
-
-// runOwnWithdraw withdraws a name through one lease, or every lease the state knows for the name.
-// Each withdrawal is one declaration per lease, signed with the present key and expired at once.
-func runOwnWithdraw(args []string, out io.Writer) error {
-	f := newOwnFlags("withdraw")
-	if err := f.fs.Parse(args); err != nil {
-		return err
-	}
-	if *f.wallet == "" || *f.name == "" || *f.genesis == "" {
-		return errors.New("withdraw needs --wallet, --name and --genesis")
-	}
-	if err := ownname.ValidateFullName(*f.name); err != nil {
-		return err
-	}
-	genesis, err := parseHex32Flag("--genesis", *f.genesis)
-	if err != nil {
-		return err
-	}
-	ck, err := ownSigner(*f.wallet)
-	if err != nil {
-		return err
-	}
-	defer ck.Wipe()
-	account := hex.EncodeToString(ck.PublicKey()[:32])
-	dir, err := ownDir(*f.stateDir)
-	if err != nil {
-		return err
-	}
-	path := ownStatePath(dir, *f.genesis, account)
-	st, err := loadOwnState(path, *f.genesis, account)
-	if err != nil {
-		return err
-	}
-	nm := st.Names[*f.name]
-	type target struct {
-		lease    uint64
-		port     uint16
-		gateway  [32]byte
-		revision uint64
-	}
-	var targets []target
-	if *f.lease != 0 {
-		t := target{lease: *f.lease, port: uint16(*f.port)}
-		if e := nm; e != nil {
-			if le := e.Leases[strconv.FormatUint(*f.lease, 10)]; le != nil {
-				t.port = le.Port
-				t.revision = le.Revision
-				if t.gateway, err = parseHex32Flag("the stored gateway", le.Gateway); err != nil {
-					return err
-				}
-			}
-		}
-		if t.gateway == ([32]byte{}) {
-			if t.gateway, err = parseHex32Flag("--gateway", *f.gateway); err != nil {
-				return errors.New("withdraw needs --gateway for a lease the state does not hold")
-			}
-		}
-		targets = append(targets, t)
-	} else if nm != nil {
-		for _, le := range nm.Leases {
-			g, err := parseHex32Flag("the stored gateway", le.Gateway)
-			if err != nil {
-				return err
-			}
-			targets = append(targets, target{lease: le.Lease, port: le.Port, gateway: g, revision: le.Revision})
-		}
-		sort.Slice(targets, func(i, j int) bool { return targets[i].lease < targets[j].lease })
-	}
-	if len(targets) == 0 {
-		return errors.New("nothing to withdraw: no --lease, and the state holds no lease for this name")
-	}
-	saltB := [32]byte{}
-	if nm != nil {
-		if saltB, err = parseHex32Flag("the stored salt", nm.Salt); err != nil {
-			return err
-		}
-	}
-	for _, t := range targets {
-		rev := nextRevision(t.revision, time.Now())
-		_, sealed, _, err := ownDeclaration(ck, *f.name, saltB, t.lease, t.port, t.gateway, genesis, rev, 1)
+		gateway, err := parseHex32Flag("the stored gateway", e.Gateway)
 		if err != nil {
 			return err
 		}
+		genesis, err := parseHex32Flag("the stored genesis", e.Genesis)
+		if err != nil {
+			return err
+		}
+		if err := ownCAAGate(ctx, f, name, out); err != nil {
+			return err
+		}
+		rev := nextRevision(e.Revision, time.Now())
+		sealed, h, err := ownDeclaration(ck, name, saltB, e.Lease, e.Port, gateway, genesis, rev, *f.expiry)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "%s (lease %s): publish %s, then remove %s\n", name, lk, txtOf(h), ownTXTPrefix+e.H)
 		if *f.dryRun || *f.intake == "" {
-			fmt.Fprintf(out, "lease %d: withdrawal signed, not sent\n", t.lease)
 			continue
 		}
 		status, reply, err := postOwnDeclaration(*f.intake, sealed)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "lease %d: gateway answered %d: %s\n", t.lease, status, reply)
+		fmt.Fprintf(out, "  gateway answered %d: %s\n", status, reply)
 		if !ownAnswerOK(status) {
-			return fmt.Errorf("lease %d: the gateway did not accept the withdrawal (%d)", t.lease, status)
+			return fmt.Errorf("%s: the gateway did not accept the declaration (%d)", name, status)
 		}
-		if nm != nil {
-			delete(nm.Leases, strconv.FormatUint(t.lease, 10))
+		e.Key = signing
+		e.Revision = rev
+		e.Expiry = *f.expiry
+		e.H = hex.EncodeToString(h[:])
+		if err := saveOwnState(path, st); err != nil {
+			return err
 		}
 	}
-	if nm != nil && len(nm.Leases) == 0 {
-		delete(st.Names, *f.name)
+	if pending == 0 {
+		fmt.Fprintln(out, "every stored name of this lease is signed with the present key: nothing to resign")
+	}
+	return nil
+}
+
+// runOwnWithdraw withdraws a name through one lease, or through every lease the state holds for it
+// when only --account is given. Each withdrawal is one declaration per lease, signed with the
+// present key and expired at once; the gateway then closes the route.
+func runOwnWithdraw(args []string, out io.Writer) error {
+	f := newOwnFlags("withdraw")
+	if err := f.fs.Parse(args); err != nil {
+		return err
+	}
+	if *f.wallet == "" || *f.name == "" || *f.genesis == "" || *f.chain == "" {
+		return errors.New("withdraw needs --wallet, --name, --genesis and --chain, and --lease or --account")
+	}
+	if err := ownname.ValidateFullName(*f.name); err != nil {
+		return err
+	}
+	if *f.lease == 0 && *f.account == "" {
+		return errors.New("withdraw needs --lease, or --account to withdraw every lease of the name")
+	}
+	ck, err := ownSigner(*f.wallet)
+	if err != nil {
+		return err
+	}
+	defer ck.Wipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dir, err := ownDir(*f.stateDir)
+	if err != nil {
+		return err
+	}
+	genesisHex := *f.genesis
+	genesis, err := parseHex32Flag("--genesis", genesisHex)
+	if err != nil {
+		return err
+	}
+	var ch ownChain
+	var account string
+	var leases []uint64
+	if *f.lease != 0 {
+		var ls ownLeaseState
+		ch, ls, err = ownAttach(ctx, f, ck, *f.lease)
+		if err != nil {
+			return err
+		}
+		account = hex.EncodeToString(ls.Account[:])
+		leases = []uint64{*f.lease}
+	} else {
+		acc, err := parseHex32Flag("--account", *f.account)
+		if err != nil {
+			return err
+		}
+		account = hex.EncodeToString(acc[:])
+	}
+	path := ownStatePath(dir, genesisHex, account)
+	st, err := loadOwnState(path, genesisHex, account)
+	if err != nil {
+		return err
+	}
+	nm := st.Names[*f.name]
+	if *f.lease == 0 {
+		if nm == nil {
+			return errors.New("nothing to withdraw: the state holds no lease for this name")
+		}
+		for lk := range nm.Leases {
+			n, err := strconv.ParseUint(lk, 10, 64)
+			if err != nil {
+				return err
+			}
+			leases = append(leases, n)
+		}
+		sort.Slice(leases, func(i, j int) bool { return leases[i] < leases[j] })
+		if ch == nil {
+			if ch, err = ownChainOpen(*f.chain, *f.trust); err != nil {
+				return err
+			}
+		}
+	}
+	if len(leases) == 0 {
+		return errors.New("nothing to withdraw: the state holds no lease for this name")
+	}
+	var saltB [32]byte
+	if nm != nil {
+		if saltB, err = parseHex32Flag("the stored salt", nm.Salt); err != nil {
+			return err
+		}
+	}
+	for _, lease := range leases {
+		if *f.lease == 0 {
+			ls, err := readOwnLease(ctx, ch, lease)
+			if err != nil {
+				return err
+			}
+			if err := requirePresent(ck, ls); err != nil {
+				return err
+			}
+		}
+		lk := strconv.FormatUint(lease, 10)
+		e := (*ownEntry)(nil)
+		if nm != nil {
+			e = nm.Leases[lk]
+		}
+		port := uint16(*f.port)
+		gatewayB, err := parseHex32Flag("--gateway", *f.gateway)
+		var last uint64
+		if e != nil {
+			port = e.Port
+			last = e.Revision
+			if gatewayB, err = parseHex32Flag("the stored gateway", e.Gateway); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return fmt.Errorf("lease %s is not in the state: --gateway and --port are needed", lk)
+		}
+		rev := nextRevision(last, time.Now())
+		sealed, _, err := ownDeclaration(ck, *f.name, saltB, lease, port, gatewayB, genesis, rev, 1)
+		if err != nil {
+			return err
+		}
+		if *f.dryRun || *f.intake == "" {
+			fmt.Fprintf(out, "lease %d: withdrawal signed, not sent\n", lease)
+			continue
+		}
+		status, reply, err := postOwnDeclaration(*f.intake, sealed)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "lease %d: gateway answered %d: %s\n", lease, status, reply)
+		if !ownAnswerOK(status) {
+			return fmt.Errorf("lease %d: the gateway did not accept the withdrawal (%d)", lease, status)
+		}
+		if nm != nil {
+			delete(nm.Leases, lk)
+		}
 	}
 	if *f.dryRun || *f.intake == "" {
 		return nil
 	}
+	if nm != nil && len(nm.Leases) == 0 {
+		delete(st.Names, *f.name)
+	}
 	return saveOwnState(path, st)
 }
 
-// runOwnStatus shows what is stored and what the public DNS says. The gateway has no status read yet,
-// so its answer is not shown.
+// runOwnStatus shows the stored names of the chain, the lease's state on chain when --lease is given,
+// and the TXT strings that DNS shows. The gateway has no status read yet, so its answer is not shown.
 func runOwnStatus(args []string, out io.Writer) error {
 	f := newOwnFlags("status")
 	if err := f.fs.Parse(args); err != nil {
@@ -534,31 +706,38 @@ func runOwnStatus(args []string, out io.Writer) error {
 		return err
 	}
 	var paths []string
-	account := ""
-	var present string
-	if *f.wallet != "" {
-		ck, err := ownSigner(*f.wallet)
+	if *f.account != "" {
+		acc, err := parseHex32Flag("--account", *f.account)
 		if err != nil {
 			return err
 		}
-		defer ck.Wipe()
-		account = hex.EncodeToString(ck.PublicKey()[:32])
-		present = hex.EncodeToString(ck.PublicKey()[:32])
-		paths = []string{ownStatePath(dir, *f.genesis, account)}
+		paths = []string{ownStatePath(dir, *f.genesis, hex.EncodeToString(acc[:]))}
 	} else {
-		matches, _ := filepath.Glob(filepath.Join(dir, *f.genesis+"-*.json"))
-		paths = matches
+		paths, _ = filepath.Glob(filepath.Join(dir, *f.genesis+"-*.json"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if *f.lease != 0 && *f.chain != "" {
+		ch, err := ownChainOpen(*f.chain, *f.trust)
+		if err != nil {
+			return err
+		}
+		ls, err := readOwnLease(ctx, ch, *f.lease)
+		if err != nil {
+			fmt.Fprintf(out, "chain: %v\n", err)
+		} else {
+			fmt.Fprintf(out, "chain: lease %d is live for account %s, present key %s\n", *f.lease,
+				hex.EncodeToString(ls.Account[:]), hex.EncodeToString(ls.Present[:]))
+		}
 	}
 	if len(paths) == 0 {
 		fmt.Fprintln(out, "no own-domain state for this chain: nothing is declared from this tool")
 	}
 	for _, p := range paths {
+		account := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), *f.genesis+"-"), ".json")
 		st, err := loadOwnState(p, *f.genesis, account)
 		if err != nil {
 			return err
-		}
-		if account == "" {
-			st.Account = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), *f.genesis+"-"), ".json")
 		}
 		names := make([]string, 0, len(st.Names))
 		for n := range st.Names {
@@ -568,20 +747,24 @@ func runOwnStatus(args []string, out io.Writer) error {
 		}
 		sort.Strings(names)
 		for _, n := range names {
-			fmt.Fprintf(out, "%s (account %s)\n", n, st.Account)
-			for lk, e := range st.Names[n].Leases {
-				stale := present != "" && e.Key != present
-				note := ""
-				if stale {
-					note = " (signed with an older key: resign)"
-				}
-				fmt.Fprintf(out, "  lease %s: port %d, revision %d, expiry %d, string %s%s\n", lk, e.Port, e.Revision, e.Expiry, ownTXTPrefix+e.H, note)
+			fmt.Fprintf(out, "%s (account %s)\n", n, account)
+			lks := make([]string, 0, len(st.Names[n].Leases))
+			for lk := range st.Names[n].Leases {
+				lks = append(lks, lk)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			txts, err := net.DefaultResolver.LookupTXT(ctx, "_openinfra."+n)
-			cancel()
+			sort.Strings(lks)
+			for _, lk := range lks {
+				e := st.Names[n].Leases[lk]
+				fmt.Fprintf(out, "  lease %s: port %d, revision %d, expiry %d, string %s\n", lk, e.Port, e.Revision, e.Expiry, ownTXTPrefix+e.H)
+			}
+			server, err := ownDNSServer(*f.dns)
 			if err != nil {
-				fmt.Fprintf(out, "  DNS: no TXT answer for _openinfra.%s (%v)\n", n, err)
+				fmt.Fprintf(out, "  DNS: %v\n", err)
+				continue
+			}
+			txts, err := ownTXTLookup(ctx, server, n)
+			if err != nil {
+				fmt.Fprintf(out, "  DNS: no answer for _openinfra.%s (%v)\n", n, err)
 				continue
 			}
 			for _, s := range txts {

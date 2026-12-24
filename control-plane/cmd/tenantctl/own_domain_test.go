@@ -1,12 +1,33 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/gateway"
+	"github.com/openinfra/network/internal/ownname"
+	"golang.org/x/net/dns/dnsmessage"
 )
+
+var errBoom = errors.New("resolver unreachable")
+
+// caaAnswer is one CAA answer as the resolver sends it: flags, tag length, tag, value.
+func caaAnswer(r caaRecord) dnsmessage.Resource {
+	data := append([]byte{0, byte(len(r.Tag))}, []byte(r.Tag+r.Value)...)
+	return dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Type: typeCAA}, Body: &dnsmessage.UnknownResource{Type: typeCAA, Data: data}}
+}
 
 func TestNextRevisionIsTheLargerOfNowAndLastPlusOne(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
@@ -54,6 +75,16 @@ func TestOwnStateRoundTripIsMode0600AndAtomic(t *testing.T) {
 	}
 }
 
+func TestLoadOwnStateRefusesAnUnreadableFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.json")
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOwnState(path, "aa", "bb"); err == nil {
+		t.Fatal("an unreadable state file must be an error, not an empty state")
+	}
+}
+
 func TestTXTStringIsTheExactAdrFormat(t *testing.T) {
 	var h [32]byte
 	h[0] = 0xab
@@ -66,12 +97,293 @@ func TestTXTStringIsTheExactAdrFormat(t *testing.T) {
 	}
 }
 
-func TestLoadOwnStateRefusesAnUnreadableFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "x.json")
-	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+func caa(tag, value string) caaRecord { return caaRecord{Tag: tag, Value: value} }
+
+func TestCAARuleNeedsTheCustomersAccountAndDNS01(t *testing.T) {
+	const acct = "https://ca.example/acct/1"
+	ok := []caaRecord{caa("issue", "ca.example; accounturi="+acct+"; validationmethods=dns-01")}
+	if err := checkOwnCAA(ok, acct); err != nil {
+		t.Fatalf("a set naming the customer's account for dns-01 must pass: %v", err)
+	}
+	for name, set := range map[string][]caaRecord{
+		"no records":      nil,
+		"other account":   {caa("issue", "ca.example; accounturi=https://ca.example/acct/2; validationmethods=dns-01")},
+		"http-01 allowed": {caa("issue", "ca.example; accounturi="+acct+"; validationmethods=http-01")},
+		"no account":      {caa("issue", "ca.example")},
+		"iodef only":      {caa("iodef", "mailto:x@example.org")},
+	} {
+		if err := checkOwnCAA(set, acct); err == nil {
+			t.Fatalf("%s: the rule must refuse", name)
+		}
+	}
+	if err := checkOwnCAA(ok, ""); err == nil {
+		t.Fatal("no account URI given: the rule must refuse")
+	}
+}
+
+func TestCAAClimbsToTheFirstSetAndFailsClosedOnAnError(t *testing.T) {
+	const acct = "https://ca.example/acct/1"
+	want := caa("issue", "ca.example; accounturi="+acct+"; validationmethods=dns-01")
+	asked := []string{}
+	query := func(_ context.Context, _ string, name string, qtype dnsmessage.Type) ([]dnsmessage.Resource, error) {
+		if qtype != typeCAA {
+			t.Fatalf("the climb asks for CAA, got type %d", qtype)
+		}
+		asked = append(asked, name)
+		if name == "example.org" {
+			return []dnsmessage.Resource{caaAnswer(want)}, nil
+		}
+		return nil, nil
+	}
+	set, err := effectiveCAA(context.Background(), "x:53", "a.b.example.org", query)
+	if err != nil || len(set) != 1 {
+		t.Fatalf("climb: set %v err %v", set, err)
+	}
+	if strings.Join(asked, ",") != "a.b.example.org,b.example.org,example.org" {
+		t.Fatalf("climb order = %v", asked)
+	}
+	failing := func(context.Context, string, string, dnsmessage.Type) ([]dnsmessage.Resource, error) {
+		return nil, errBoom
+	}
+	if _, err := effectiveCAA(context.Background(), "x:53", "a.example.org", failing); err == nil {
+		t.Fatal("a failed lookup must be an error, not an empty set")
+	}
+}
+
+// fakeOwnChain is the finalized view the tool reads: one lease per account, one present key.
+type fakeOwnChain struct {
+	number  uint64
+	account [32]byte
+	present [32]byte
+	leases  map[uint64]bool
+}
+
+func (c *fakeOwnChain) ReadHead(context.Context) (string, error) { return "0xhead", nil }
+func (c *fakeOwnChain) HeaderNumberAt(context.Context, string) (uint64, error) {
+	return c.number, nil
+}
+func (c *fakeOwnChain) FinalizedLeaseFactsAt(_ context.Context, _ string, lease uint64) (blockchainbridge.LeaseFacts, bool, error) {
+	if !c.leases[lease] {
+		return blockchainbridge.LeaseFacts{}, false, nil
+	}
+	return blockchainbridge.LeaseFacts{Active: true, Consumer: c.account, End: 1_000_000}, true, nil
+}
+func (c *fakeOwnChain) PresentKeyAt(context.Context, string, [32]byte) ([32]byte, error) {
+	return c.present, nil
+}
+
+// leaseReader serves the same finalized view to the intake.
+type leaseReader struct{ c *fakeOwnChain }
+
+func (l leaseReader) LeaseFacts(_ context.Context, lease uint64) (gateway.LeaseFacts, bool, error) {
+	if !l.c.leases[lease] {
+		return gateway.LeaseFacts{}, false, nil
+	}
+	return gateway.LeaseFacts{Active: true, Consumer: l.c.account}, true, nil
+}
+
+// ownTestRig runs the real own-domain intake behind httptest and points the tool at it.
+type ownTestRig struct {
+	chain    *fakeOwnChain
+	intake   *httptest.Server
+	requests atomic.Int64
+	gateway  [32]byte
+	genesis  [32]byte
+	stateDir string
+	wallet   *compositesig.PrivateKey
+	rotated  *compositesig.PrivateKey
+}
+
+func newOwnTestRig(t *testing.T) *ownTestRig {
+	t.Helper()
+	ps := compositesig.Composite65
+	key1, err := compositesig.GenerateKey(ps)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadOwnState(path, "aa", "bb"); err == nil {
-		t.Fatal("an unreadable state file must be an error, not an empty state")
+	key2, err := compositesig.GenerateKey(ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ownTestRig{wallet: key1, rotated: key2, stateDir: t.TempDir()}
+	r.gateway[0], r.genesis[0] = 0x77, 0x11
+	r.chain = &fakeOwnChain{number: 100, leases: map[uint64]bool{7: true, 8: true}}
+	copy(r.chain.account[:], key1.PublicKey()[:32])
+	copy(r.chain.present[:], key1.PublicKey()[:32])
+	var live = func(uint64) bool { return true }
+	table := ownname.NewTable(100, 100, 100, "gateway.test", live, func(string) {})
+	in, err := gateway.NewOwnIntake(gateway.OwnIntakeConfig{
+		Enabled:    true,
+		Gateway:    r.gateway,
+		OwnGenesis: r.genesis,
+		Leases:     leaseReader{r.chain},
+		Head:       func(context.Context) (string, uint64, error) { return "0xhead", r.chain.number, nil },
+		PresentKey: func(context.Context, [32]byte) ([32]byte, error) { return r.chain.present, nil },
+		CNAMECheck: func(context.Context, string) (bool, bool) { return false, true },
+		Table:      table,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := in.Handler()
+	r.intake = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.requests.Add(1)
+		h.ServeHTTP(w, req)
+	}))
+	t.Cleanup(r.intake.Close)
+
+	oldChain, oldSigner, oldCAA := ownChainOpen, ownSigner, ownCAAFor
+	t.Cleanup(func() { ownChainOpen, ownSigner, ownCAAFor = oldChain, oldSigner, oldCAA })
+	ownChainOpen = func(string, bool) (ownChain, error) { return r.chain, nil }
+	// Each call loads its own copy, as the wallet file does, because the tool wipes its key.
+	ownSigner = func(path string) (*compositesig.PrivateKey, error) {
+		k := r.wallet
+		if path == "rotated" {
+			k = r.rotated
+		}
+		return compositesig.NewPrivateKey(compositesig.Composite65, k.Seed())
+	}
+	ownCAAFor = func(context.Context, string, string) ([]caaRecord, error) {
+		return []caaRecord{caa("issue", "ca.example; accounturi=https://ca.example/acct/1; validationmethods=dns-01")}, nil
+	}
+	return r
+}
+
+// args builds the flags the tool needs for the rig.
+func (r *ownTestRig) args(wallet string, extra ...string) []string {
+	base := []string{
+		"--wallet", wallet,
+		"--genesis", hex.EncodeToString(r.genesis[:]),
+		"--gateway", hex.EncodeToString(r.gateway[:]),
+		"--chain", "http://127.0.0.1:9944",
+		"--intake", r.intake.URL,
+		"--state-dir", r.stateDir,
+		"--dns", "127.0.0.1:53",
+		"--ca-account-uri", "https://ca.example/acct/1",
+		"--expiry", "1100",
+	}
+	return append(base, extra...)
+}
+
+func (r *ownTestRig) state(t *testing.T) *ownState {
+	t.Helper()
+	acct := hex.EncodeToString(r.chain.account[:])
+	st, err := loadOwnState(ownStatePath(r.stateDir, hex.EncodeToString(r.genesis[:]), acct), hex.EncodeToString(r.genesis[:]), acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// TestDeclareResignWithdrawRoundTripsThroughTheRealIntake sends what the tool signs to the intake
+// of the gateway, through declare, a key rotation, resign and withdraw. The account stays the same
+// and its present key changes (ADR-049 Amendment 6).
+func TestDeclareResignWithdrawRoundTripsThroughTheRealIntake(t *testing.T) {
+	r := newOwnTestRig(t)
+	var out bytes.Buffer
+
+	if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
+		t.Fatalf("declare: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "gateway answered 202") {
+		t.Fatalf("declare was not accepted:\n%s", out.String())
+	}
+	first := r.state(t).Names["tenant.example.org"].Leases["7"]
+	if first == nil || first.Revision == 0 {
+		t.Fatal("declare did not store the accepted declaration")
+	}
+
+	// Rotate the account's present key. The old wallet must be refused before anything is sent.
+	copy(r.chain.present[:], r.rotated.PublicKey()[:32])
+	before := r.requests.Load()
+	out.Reset()
+	err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out)
+	if err == nil || !strings.Contains(err.Error(), "not the account's present key") {
+		t.Fatalf("declare with the retired key must be refused locally, got %v", err)
+	}
+	if r.requests.Load() != before {
+		t.Fatal("a refused declaration reached the intake")
+	}
+
+	// The retired key is refused by the intake too, when someone sends it directly.
+	sealed, _, err := ownDeclaration(r.wallet, "tenant.example.org", [32]byte{}, 7, 8080, r.gateway, r.genesis, 1, 1100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _, err := postOwnDeclaration(r.intake.URL, sealed); err != nil || code == http.StatusNoContent || code == http.StatusAccepted {
+		t.Fatalf("the intake must refuse the retired key, got %d %v", code, err)
+	}
+
+	// Resign with the present key: a new revision for the same name, lease and salt.
+	out.Reset()
+	if err := runOwnResign(r.args("rotated", "--lease", "7"), &out); err != nil {
+		t.Fatalf("resign: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "gateway answered 202") {
+		t.Fatalf("resign was not accepted:\n%s", out.String())
+	}
+	resigned := r.state(t).Names["tenant.example.org"].Leases["7"]
+	if resigned.Revision <= first.Revision || resigned.Key != hex.EncodeToString(r.rotated.PublicKey()[:32]) {
+		t.Fatalf("resign must raise the revision and sign with the present key: %+v", resigned)
+	}
+
+	// Withdraw the name through its lease from the present key: the entry goes.
+	out.Reset()
+	if err := runOwnWithdraw(r.args("rotated", "--name", "tenant.example.org", "--lease", "7"), &out); err != nil {
+		t.Fatalf("withdraw: %v\n%s", err, out.String())
+	}
+	if _, ok := r.state(t).Names["tenant.example.org"]; ok {
+		t.Fatal("withdraw must remove the name from the state")
+	}
+}
+
+// TestWithdrawWholeNameWorksFromAnotherComputer withdraws every lease of a name with only the
+// account and the name, as a customer on another computer would.
+func TestWithdrawWholeNameWorksFromAnotherComputer(t *testing.T) {
+	r := newOwnTestRig(t)
+	var out bytes.Buffer
+	for _, lease := range []string{"7", "8"} {
+		if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", lease, "--port", "8080"), &out); err != nil {
+			t.Fatalf("declare lease %s: %v\n%s", lease, err, out.String())
+		}
+	}
+	// Another computer has no state for this name: it must say so, and send nothing.
+	acct := hex.EncodeToString(r.chain.account[:])
+	copy(r.chain.present[:], r.rotated.PublicKey()[:32])
+	before := r.requests.Load()
+	other := t.TempDir()
+	out.Reset()
+	err := runOwnWithdraw(r.args("rotated", "--name", "tenant.example.org", "--account", acct, "--state-dir", other), &out)
+	if err == nil || r.requests.Load() != before {
+		t.Fatalf("without state the withdrawal must stop and send nothing: %v", err)
+	}
+	// On the computer that holds the state, the whole name goes.
+	out.Reset()
+	if err := runOwnWithdraw(r.args("rotated", "--name", "tenant.example.org", "--account", acct), &out); err != nil {
+		t.Fatalf("withdraw whole name: %v\n%s", err, out.String())
+	}
+	if strings.Count(out.String(), "gateway answered 202") != 2 {
+		t.Fatalf("one withdrawal per lease expected:\n%s", out.String())
+	}
+	if _, ok := r.state(t).Names["tenant.example.org"]; ok {
+		t.Fatal("the name must leave the state")
+	}
+}
+
+// TestDeclareRefusesWithoutCAARule keeps the default: no CAA restriction, no declaration sent.
+func TestDeclareRefusesWithoutCAARule(t *testing.T) {
+	r := newOwnTestRig(t)
+	ownCAAFor = func(context.Context, string, string) ([]caaRecord, error) { return nil, nil }
+	var out bytes.Buffer
+	err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out)
+	if err == nil || r.requests.Load() != 0 {
+		t.Fatalf("without the CAA rule the declaration must not be sent: %v", err)
+	}
+	if !strings.Contains(out.String(), "CAA 0 issue") {
+		t.Fatalf("the advice must show the record to add:\n%s", out.String())
+	}
+	out.Reset()
+	if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080", "--allow-unrestricted-caa"), &out); err != nil {
+		t.Fatalf("with the explicit flag the tool goes on: %v\n%s", err, out.String())
 	}
 }
