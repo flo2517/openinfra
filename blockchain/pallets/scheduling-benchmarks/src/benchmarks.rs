@@ -838,7 +838,7 @@ mod provider_registry {
 #[benchmarks]
 mod governance {
     use crate::{Config, GovernanceBench as Pallet};
-    use alloc::{vec, vec::Vec};
+    use alloc::vec::Vec;
     use frame_support::{pallet_prelude::Encode, traits::Get, BoundedVec};
     use frame_system::RawOrigin;
     use pallet_governance::{Call, Proposal, ProposalStatus};
@@ -1016,6 +1016,7 @@ mod governance {
             },
             votes,
         );
+        pallet_governance::EndedProposalCount::<T>::insert(true, 1);
         let caller: T::AccountId = account("caller", 0, 0);
 
         #[extrinsic_call]
@@ -1027,6 +1028,7 @@ mod governance {
 
         assert!(pallet_governance::Proposals::<T>::get(id).is_none());
         assert_eq!(pallet_governance::ActiveProposals::<T>::get(&set[0]), 0);
+        assert_eq!(pallet_governance::EndedProposalCount::<T>::get(true), 2);
     }
 
     #[benchmark]
@@ -1035,8 +1037,9 @@ mod governance {
         let id = store_proposal::<T>(
             &set[0],
             ProposalStatus::Voting,
-            vec![(set[1].clone(), true)],
+            near_threshold_votes::<T>(&set),
         );
+        pallet_governance::EndedProposalCount::<T>::insert(false, 1);
         frame_system::Pallet::<T>::set_block_number(
             frame_system::Pallet::<T>::block_number()
                 + <T as pallet_governance::Config>::VotingPeriod::get(),
@@ -1047,6 +1050,7 @@ mod governance {
         _(RawOrigin::Signed(caller), id);
 
         assert!(pallet_governance::Proposals::<T>::get(id).is_none());
+        assert_eq!(pallet_governance::EndedProposalCount::<T>::get(false), 2);
     }
 }
 

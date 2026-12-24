@@ -517,7 +517,8 @@ const (
 	// spec_version 38 -> 39, transaction_version 25 -> 26: clear_round (ADR-047 Amendment 4) and the
 	// gateway's update (ADR-069 Amendment 4). The bridge signs neither.
 	// 39 -> 40: the signed bytes of a metering statement (ADR-029 Amendment 3), which the bridge never signs.
-	supportedSpecVersion        = 40
+	// 40 -> 41: storage for ended governance proposals (ADR-049 Amendment 7). No call changes.
+	supportedSpecVersion        = 41
 	supportedTransactionVersion = 26
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

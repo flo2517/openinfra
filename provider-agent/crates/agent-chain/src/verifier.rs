@@ -217,8 +217,9 @@ impl FinalityTracker {
 /// (ADR-069).
 /// 38/25 -> 39/26: the validators' clear_round and the gateway's update. No call
 /// this Agent signs changes. 39 -> 40: a metering statement names its chain
-/// (ADR-029 Amendment 3).
-pub const EXPECTED_SPEC_VERSION: u32 = 40;
+/// (ADR-029 Amendment 3). 40 -> 41: storage for ended governance proposals
+/// (ADR-049 Amendment 7).
+pub const EXPECTED_SPEC_VERSION: u32 = 41;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 26;
 
 /// The runtime version pair an Agent build was compiled for (see
