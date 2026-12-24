@@ -1502,6 +1502,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     identity_manager.clone(),
                     account,
                     inventory_offer(&config, &inventory),
+                    Arc::clone(&local_state),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -4361,17 +4362,24 @@ fn spawn_secret_sync(
                 .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
                 // The versions of an adopted lease come along first: without them an
                 // older secret would be taken again.
-                .filter(|(lease, _)| match local_state.lease_was_adopted(*lease) {
-                    Ok(false) => true,
-                    Ok(true) if versions.adopt_lease(*lease).is_ok() => true,
-                    _ => {
-                        warn!(
-                            lease_id = *lease,
-                            "secret-sync: the lease's versions could not be read: skipped"
-                        );
-                        false
-                    }
-                })
+                .filter(
+                    |(lease, binding)| match local_state.lease_was_adopted(*lease) {
+                        Ok(adopted)
+                            if versions
+                                .on_lease(*lease, binding.commitment, adopted)
+                                .is_ok() =>
+                        {
+                            true
+                        }
+                        _ => {
+                            warn!(
+                                lease_id = *lease,
+                                "secret-sync: the lease's versions could not be read: skipped"
+                            );
+                            false
+                        }
+                    },
+                )
                 .collect();
             // Each lease's locators are resolved on their own task, at most SYNC_THREADS at
             // once and each under a deadline, so one slow lookup does not hold up the others.
