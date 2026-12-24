@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/dialtarget"
 	"net/url"
 	"os"
 	"time"
@@ -24,7 +25,13 @@ import (
 type Client struct {
 	tlsConfig   *tls.Config
 	dialTimeout time.Duration
+	// allowInternal lets a provider's Agent endpoint resolve to a private or loopback address. Only
+	// the dev stack sets it (OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS).
+	allowInternal bool
 }
+
+// SetAllowInternal sets whether provider Agent endpoints may resolve to internal addresses.
+func (c *Client) SetAllowInternal(allowed bool) { c.allowInternal = allowed }
 
 // GetRunningWorkload reconciles an ambiguous Deploy result against the
 // authoritative Agent before the idempotent Deploy request is replayed.
@@ -80,7 +87,13 @@ func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvide
 	configuration.ServerName = endpoint.Hostname()
 	dialCtx, cancel := context.WithTimeout(ctx, c.dialTimeout)
 	defer cancel()
-	connection, err := grpc.DialContext(dialCtx, endpoint.Host, grpc.WithTransportCredentials(credentials.NewTLS(configuration)), grpc.WithBlock())
+	// The address is checked now, at dial time, and the connection goes to exactly that address.
+	// The name stays as the TLS server name, so the certificate is still checked for the name.
+	target, err := dialtarget.Resolve(dialCtx, endpoint.Host, c.allowInternal)
+	if err != nil {
+		return nil, nil, fmt.Errorf("provider Agent endpoint: %w", err)
+	}
+	connection, err := grpc.DialContext(dialCtx, target, grpc.WithTransportCredentials(credentials.NewTLS(configuration)), grpc.WithBlock())
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect provider Agent: %w", err)
 	}
