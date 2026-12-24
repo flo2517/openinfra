@@ -158,7 +158,37 @@ grep -q '"available":true' <<<"$onchain_output" || fail "provider onchain earnin
 grep -q '"reward_points"' <<<"$onchain_output" || fail "provider onchain response missing reward_points"
 log "Reward Points observable via $onchain_url: $onchain_output"
 
+# --- a stop is not delayed by another tenant's failing deployment -------
+# A second tenant submits a workload whose image cannot be pulled, so its
+# deployment keeps failing and retrying. The stop below must finish within
+# 30 s (half of one 60 s deployment attempt) while those retries happen, and
+# at least one of them must fall inside the stop's window in the Control
+# Plane's log, or this check proves nothing.
+noisy_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path-noisy")"
+noisy_user_id="$(sed -n 's/^user_id: //p' <<<"$noisy_output")"
+noisy_api_key="$(sed -n 's/^api_key: //p' <<<"$noisy_output" | awk '{print $1}')"
+[[ "$noisy_user_id" =~ ^[0-9a-f-]{36}$ ]] || fail "create-user did not return a user_id for the second tenant"
+register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$noisy_user_id'; DELETE FROM users WHERE user_id='$noisy_user_id';\" >/dev/null 2>&1 || true"
+noisy_image="example.invalid/e2e@sha256:$(printf 'a%.0s' $(seq 1 64))"
+noisy_submit="$(OPENINFRA_API_KEY="$noisy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$noisy_image" 0.1 64 0 300)"
+noisy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$noisy_submit")"
+[[ "$noisy_workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id for the second tenant"
+register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$noisy_workload_id';\" >/dev/null 2>&1 || true"
+register_cleanup "release_workload \"$noisy_api_key\" \"$noisy_workload_id\""
+cp_container="$(service_container_id control-plane)"
+noisy_retry_seen=""
+for _ in $(seq 1 60); do
+  if docker logs "$cp_container" 2>&1 | grep "will retry" | grep -q "workload_id=$noisy_workload_id"; then
+    noisy_retry_seen=1
+    break
+  fi
+  sleep 2
+done
+[[ -n "$noisy_retry_seen" ]] || fail "the second tenant's workload $noisy_workload_id never failed and retried"
+
 # --- stop: explicit StopWorkload -> STOPPED, not just cleanup ----------
+stop_since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+stop_started="$(date +%s)"
 OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" stop "$deploy_workload_id" >/dev/null
 stop_state=""
 for _ in $(seq 1 20); do
@@ -167,6 +197,12 @@ for _ in $(seq 1 20); do
   sleep 3
 done
 [[ "$stop_state" == "WORKLOAD_STATE_STOPPED" ]] || fail "workload $deploy_workload_id never reached STOPPED (last state: $stop_state)"
+stop_until="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+stop_elapsed=$(( $(date +%s) - stop_started ))
+(( stop_elapsed <= 30 )) || fail "stop took ${stop_elapsed}s while another tenant's deployment was failing (limit 30s)"
+noisy_overlaps="$(docker logs --since "$stop_since" --until "$stop_until" "$cp_container" 2>&1 | grep "will retry" | grep -c "workload_id=$noisy_workload_id" || true)"
+[[ "$noisy_overlaps" -ge 1 ]] || fail "no failed attempt of the second tenant's workload fell in the stop window ($stop_since to $stop_until), so the check proves nothing"
+log "Stop of $deploy_workload_id took ${stop_elapsed}s with $noisy_overlaps failed attempt(s) of another tenant in its window"
 # 90s: registry.k8s.io/pause has no SIGTERM handler (its entire job is to
 # sit idle), so bollard's stop_container grace period (agent-executor's
 # StopContainerOptions{t: 10}) routinely runs its full 10s before Docker
