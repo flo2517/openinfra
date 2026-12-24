@@ -267,6 +267,15 @@ func TestFunderSignerWiringMatchesTheDevStack(t *testing.T) {
 		t.Error("generate-dev-certs.sh no longer generates the funder keypair (funder-key.pem) or copies its public half into the chain dir -- the dev stack would have no funder key to sign with (issue #312); re-verify")
 	}
 
+	// A new funder per chain is what gives each dev chain its own genesis hash.
+	makefile, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	if !strings.Contains(string(makefile), "\trm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex\n") {
+		t.Error("make dev-clean keeps the funder key: the next chain would have the same genesis hash as the one it wiped")
+	}
+
 	// Both funding scripts sign every fund-account submission with the
 	// funder key -- never the bridge key. Every SUBSTRATE_SIGNER_KEY_FILE
 	// occurrence in each script must reference $funder_key: that is the
