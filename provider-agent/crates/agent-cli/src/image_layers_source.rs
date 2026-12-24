@@ -1,0 +1,403 @@
+//! ADR-077 storage source for the image layers: one source factory per Agent, asked once per
+//! deployment. For each lease it reads the lease's image-layers part from the mailbox (LY1,
+//! LY9, LY10 are checked by the delivery component), checks each node's address and takes its
+//! key from the finalized provider registry, and opens the holders' reads under the part's
+//! grant. Nothing is kept between leases: the sources are built per fetch and dropped with it.
+
+use std::sync::Arc;
+
+use agent_chain::delivery::LayersLookup;
+use agent_chain::delivery::SpecDelivery;
+use agent_core::layer_fetch::{LayerSourceFactory, SourceError, SourceRef};
+use agent_core::TenantAccount;
+use agent_storage::client::NodeTarget;
+use agent_storage::reader::{
+    decode_read_grant, ed25519_client_identity, lease_image_sources, Locator, ReadTimeouts,
+    IMAGE_READ_BUDGET,
+};
+
+/// The storage source for one Agent. Built once at start-up when the storage switch is on.
+pub struct StorageLayerFactory {
+    /// `None` when this Agent has no delivery component (no encryption key): every deployment
+    /// is then refused, with that reason.
+    delivery: Option<Arc<SpecDelivery>>,
+    verifier: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    /// The Agent's account; `None` when there is no chain, so every deployment is refused.
+    provider: Option<[u8; 32]>,
+    seed: [u8; 32],
+    runtime: tokio::runtime::Handle,
+}
+
+impl StorageLayerFactory {
+    pub fn new(
+        delivery: Option<Arc<SpecDelivery>>,
+        verifier: Option<Arc<dyn agent_chain::ChainVerifier>>,
+        provider: Option<[u8; 32]>,
+        seed: [u8; 32],
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            delivery,
+            verifier,
+            provider,
+            seed,
+            runtime,
+        }
+    }
+
+    /// LY11a: only a part that was read and then turned out wrong could end the deployment, and a
+    /// mailbox's answer never does. Every lookup that yields no usable part is a retry, so the start
+    /// limit (LY11) is the only end. The reason of an invalid part is kept for the log.
+    pub(crate) fn part_from_lookup(
+        lookup: Result<LayersLookup, String>,
+    ) -> Result<agent_chain::image_layers_part::LayersPart, SourceError> {
+        match lookup {
+            Ok(LayersLookup::Found(part)) => Ok(part),
+            Ok(LayersLookup::Absent) => Err(SourceError::Retry(
+                "no image-layers part for this lease yet".to_string(),
+            )),
+            Ok(LayersLookup::Invalid(reason)) => Err(SourceError::Retry(format!(
+                "the image-layers part is not usable yet: {reason}"
+            ))),
+            Err(error) => Err(SourceError::Retry(format!(
+                "the image-layers part could not be read yet: {error}"
+            ))),
+        }
+    }
+
+    /// One deployment's sources. A mailbox that does not answer, or a part not published yet, is
+    /// `Retry` (LY11). An invalid or refused part is `Refuse`, and the reason names the rule.
+    async fn sources(&self, lease: u64) -> Result<Vec<SourceRef>, SourceError> {
+        let retry = |reason: &str| SourceError::Retry(reason.to_string());
+        let refuse = |reason: &str| SourceError::Refuse(reason.to_string());
+        let delivery = self.delivery.as_ref().ok_or_else(|| {
+            refuse("this Agent has no delivery component, so no image-layers part can be read")
+        })?;
+        let verifier = self.verifier.as_ref().ok_or_else(|| {
+            refuse("this Agent has no chain, so no image-layers part can be read")
+        })?;
+        let provider = self.provider.ok_or_else(|| {
+            refuse("this Agent has no chain account, so no image-layers part can be read")
+        })?;
+        let lookup = delivery
+            .fetch_layers_part(lease, provider)
+            .await
+            .map_err(|error| error.to_string());
+        let part = Self::part_from_lookup(lookup)?;
+        if part.nodes.is_empty() {
+            return Err(refuse(
+                "the lease's image-layers part names no storage node",
+            ));
+        }
+        let grant = decode_read_grant(&part.grant).map_err(SourceError::Refuse)?;
+        let mut nodes = Vec::with_capacity(part.nodes.len());
+        for node in &part.nodes {
+            let address = agent_chain::storage_node_key::check_node_address(&node.address)
+                .map_err(SourceError::Refuse)?;
+            let public_key = match agent_chain::storage_node_key::storage_node_key(
+                verifier.as_ref(),
+                &node.account,
+            )
+            .await
+            {
+                Ok(key) => key,
+                Err(agent_chain::storage_node_key::NodeKeyError::Chain) => {
+                    return Err(retry("the storage node's key could not be read yet"))
+                }
+                Err(_) => {
+                    return Err(refuse(
+                        "a storage node in the part is not in the finalized registry",
+                    ))
+                }
+            };
+            nodes.push(NodeTarget {
+                address: address.to_string(),
+                public_key,
+            });
+        }
+        let locators = part
+            .layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.digest.clone(),
+                    Locator {
+                        blob: layer.blob,
+                        key: layer.key.clone(),
+                        object_id: layer.object_id,
+                        size: layer.size,
+                    },
+                )
+            })
+            .collect();
+        let identity = ed25519_client_identity(&self.seed).map_err(SourceError::Refuse)?;
+        Ok(lease_image_sources(
+            nodes,
+            &identity,
+            grant,
+            &locators,
+            IMAGE_READ_BUDGET,
+            ReadTimeouts::default(),
+            self.runtime.clone(),
+        ))
+    }
+}
+
+impl LayerSourceFactory for StorageLayerFactory {
+    fn sources_for(
+        &self,
+        _tenant: TenantAccount,
+        lease: u64,
+    ) -> Result<Vec<SourceRef>, SourceError> {
+        // The fetch runs on a blocking thread, and the part is read on the runtime. The scoped
+        // thread is outside the runtime, so block_on there cannot nest.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| self.runtime.block_on(self.sources(lease)))
+                .join()
+                .map_err(|_| {
+                    SourceError::Retry("the image-layers part lookup stopped".to_string())
+                })?
+        })
+    }
+}
+
+/// A source factory that asks the factory set later (the delivery component is built after the
+/// spec handler that needs the layers). Until it is set, a deployment waits (`Retry`).
+pub struct SlotFactory {
+    pub slot: Arc<std::sync::OnceLock<Arc<dyn LayerSourceFactory>>>,
+}
+
+impl LayerSourceFactory for SlotFactory {
+    fn sources_for(
+        &self,
+        tenant: TenantAccount,
+        lease: u64,
+    ) -> Result<Vec<SourceRef>, SourceError> {
+        match self.slot.get() {
+            Some(factory) => factory.sources_for(tenant, lease),
+            None => Err(SourceError::Retry(
+                "the image layers source is not ready yet".to_string(),
+            )),
+        }
+    }
+}
+
+/// IL6 to IL12: an ordinary deploy's layers are fetched aside, through the same background
+/// slots as the functions (`LeaseLayers::fetches`: 4 overall, 1 per tenant, a fair line). A fetch
+/// that is not finished says try later at once, so the pull watcher is never held. A refusal for
+/// good is kept per lease. A daemon that fails to pull is counted, as the functions count theirs.
+pub struct OrdinaryImagePrepare {
+    fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch>,
+    pull: Arc<agent_executor::function_target::DockerFunctionPull>,
+    records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    mirror: String,
+    blob_dir: std::path::PathBuf,
+    /// Failed pulls per lease (IL12): the same limit the functions use.
+    failed_pulls: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
+}
+
+impl OrdinaryImagePrepare {
+    pub fn new(
+        fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch>,
+        pull: agent_executor::function_target::DockerFunctionPull,
+        records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+        mirror: String,
+        blob_dir: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            fetch,
+            pull: Arc::new(pull),
+            records,
+            mirror,
+            blob_dir,
+            failed_pulls: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        }
+    }
+
+    /// Gives a lease's layers back: its references go pending, and blobs no live lease needs are
+    /// deleted (the same as the executor's lease end, without a Docker call).
+    fn end_layers(&self, lease_id: u64) {
+        let ended = match self.records.write() {
+            Ok(mut guard) => guard.end_lease_number(lease_id, &self.mirror),
+            Err(_) => return,
+        };
+        let in_use = match self.records.read() {
+            Ok(guard) => guard.digests_in_use(),
+            Err(_) => return,
+        };
+        agent_core::layer_fetch::remove_unused_blobs(&self.blob_dir, &ended.blobs, &in_use);
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
+    async fn prepare(
+        &self,
+        tenant: TenantAccount,
+        lease_id: u64,
+        manifest_digest: &str,
+    ) -> Result<String, String> {
+        use agent_core::lease_layers::{FetchAnswer, LeaseKey};
+        let key = LeaseKey {
+            tenant,
+            lease: lease_id,
+        };
+        let answer = {
+            let mut guard = self
+                .records
+                .write()
+                .map_err(|_| "the image layers records are unavailable".to_string())?;
+            guard.fetches().ask(key, std::time::Instant::now())
+        };
+        match answer {
+            FetchAnswer::Ready(reference) => Ok(reference),
+            FetchAnswer::Refused(reason) => Err(format!("the image layers are refused: {reason}")),
+            FetchAnswer::Retry => Err("the image layers are not here yet, tried again".to_string()),
+            FetchAnswer::Start(flag) => {
+                // IL6: the fetch and the pull run on their own task; this call returns at once.
+                let fetch = Arc::clone(&self.fetch);
+                let pull = Arc::clone(&self.pull);
+                let records = Arc::clone(&self.records);
+                let failed_pulls = Arc::clone(&self.failed_pulls);
+                let digest = manifest_digest.to_string();
+                let blob_dir = self.blob_dir.clone();
+                let mirror = self.mirror.clone();
+                tokio::spawn(async move {
+                    let fetched = {
+                        let flag = Arc::clone(&flag);
+                        let digest = digest.clone();
+                        tokio::task::spawn_blocking(move || {
+                            fetch.fetch_for_function_cancellable(tenant, lease_id, &digest, &flag)
+                        })
+                        .await
+                    };
+                    let result = match fetched {
+                        Ok(Ok(())) => match pull.pull_reference(tenant, lease_id, &digest).await {
+                            Ok(reference) => {
+                                failed_pulls.lock().map(|mut m| m.remove(&lease_id)).ok();
+                                Ok(reference)
+                            }
+                            // The daemon holds another image under this name: final.
+                            Err(agent_api::functionsweep::PullError::Mismatch(reason)) => Err(
+                                agent_core::function_tie::FunctionFetchError::Refused(reason),
+                            ),
+                            // The daemon or the mirror could not be reached: a try later, not counted.
+                            Err(agent_api::functionsweep::PullError::Unavailable(reason)) => {
+                                Err(agent_core::function_tie::FunctionFetchError::NotYet(reason))
+                            }
+                            // The pull failed or timed out: counted, as the functions count theirs.
+                            Err(agent_api::functionsweep::PullError::Failed(reason)) => {
+                                let tries = failed_pulls
+                                    .lock()
+                                    .map(|mut m| {
+                                        let entry = m.entry(lease_id).or_insert(0);
+                                        *entry += 1;
+                                        *entry
+                                    })
+                                    .unwrap_or(1);
+                                if tries >= agent_api::functionsweep::MAX_FAILED_PULLS {
+                                    Err(agent_core::function_tie::FunctionFetchError::Refused(
+                                        format!(
+                                            "the image pull kept failing ({tries} tries): {reason}"
+                                        ),
+                                    ))
+                                } else {
+                                    Err(agent_core::function_tie::FunctionFetchError::NotYet(
+                                        reason,
+                                    ))
+                                }
+                            }
+                        },
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(agent_core::function_tie::FunctionFetchError::NotYet(
+                            "the image layers fetch stopped".to_string(),
+                        )),
+                    };
+                    let refused = matches!(
+                        result,
+                        Err(agent_core::function_tie::FunctionFetchError::Refused(_))
+                    );
+                    if let Ok(mut guard) = records.write() {
+                        guard.fetches().finish(key, &flag, result);
+                    }
+                    if refused {
+                        // A refused fetch leaves nothing behind to keep (IL7).
+                        if let Ok(mut guard) = records.write() {
+                            let ended = guard.end_lease_number(lease_id, &mirror);
+                            let in_use = guard.digests_in_use();
+                            drop(guard);
+                            agent_core::layer_fetch::remove_unused_blobs(
+                                &blob_dir,
+                                &ended.blobs,
+                                &in_use,
+                            );
+                        }
+                    }
+                });
+                Err("the image layers are being fetched, tried again".to_string())
+            }
+        }
+    }
+
+    async fn deploy_refused(
+        &self,
+        tenant: TenantAccount,
+        lease_id: u64,
+        final_reason: Option<String>,
+    ) {
+        // IL11: a try later keeps the prepared layers; only a refusal for good gives them back.
+        let Some(reason) = final_reason else {
+            return;
+        };
+        if let Ok(mut guard) = self.records.write() {
+            guard.fetches().refuse(
+                agent_core::lease_layers::LeaseKey {
+                    tenant,
+                    lease: lease_id,
+                },
+                reason.clone(),
+            );
+        }
+        // The refusal stays in the slots; only the layers are given back here.
+        tracing::warn!(lease_id, %reason, "image layers: the deploy is refused for good");
+        self.end_layers(lease_id);
+    }
+
+    async fn abandoned(&self, lease_id: u64) {
+        self.abandoned_with(lease_id, None).await;
+    }
+}
+
+impl OrdinaryImagePrepare {
+    async fn abandoned_with(&self, lease_id: u64, refusal: Option<String>) {
+        if let Ok(mut guard) = self.records.write() {
+            guard.fetches().cancel_lease(lease_id);
+        }
+        if let Some(reason) = refusal {
+            tracing::warn!(lease_id, %reason, "image layers: the deploy is refused for good");
+        }
+        self.end_layers(lease_id);
+    }
+}
+
+#[cfg(test)]
+mod ly11a_tests {
+    use super::*;
+
+    #[test]
+    fn a_mailbox_answer_that_is_not_a_usable_part_is_always_a_retry() {
+        for lookup in [
+            Ok(LayersLookup::Absent),
+            Ok(LayersLookup::Invalid(
+                "the layer part does not open for this lease".into(),
+            )),
+            Err("the mailbox did not answer".to_string()),
+        ] {
+            match StorageLayerFactory::part_from_lookup(lookup) {
+                Err(SourceError::Retry(_)) => {}
+                other => panic!("expected a retry, got {:?}", other.err()),
+            }
+        }
+    }
+}

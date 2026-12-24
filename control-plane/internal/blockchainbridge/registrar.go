@@ -514,8 +514,12 @@ const (
 	// spec_version 37 -> 38, transaction_version 24 -> 25: offers declare GPUs and both schedule
 	// calls carry gpu_count (ADR-054); pallet-storage (ADR-074), pallet-queue-registry (ADR-073),
 	// pallet-epoch (ADR-076) and pallet-gateway (ADR-069), of which the bridge signs no call.
-	supportedSpecVersion        = 38
-	supportedTransactionVersion = 25
+	// spec_version 38 -> 39, transaction_version 25 -> 26: clear_round (ADR-047 Amendment 4) and the
+	// gateway's update (ADR-069 Amendment 4). The bridge signs neither.
+	// 39 -> 40: the signed bytes of a metering statement (ADR-029 Amendment 3), which the bridge never signs.
+	// 40 -> 41: storage for ended governance proposals (ADR-049 Amendment 7). No call changes.
+	supportedSpecVersion        = 41
+	supportedTransactionVersion = 26
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

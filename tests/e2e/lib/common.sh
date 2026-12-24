@@ -77,7 +77,43 @@ register_cleanup() {
   echo "$1" >>"$_cleanup_log"
 }
 
+# --- failure diagnostics -------------------------------------------------
+# Saved before any cleanup step deletes state, and before the group runner's
+# restore step recreates containers: a recreate wipes a container's docker
+# logs. Found in run 51457314532 (suite 00): the Control Plane and Agent logs
+# of the failing stop were already gone when CI read them, and the workload
+# row was deleted by cleanup. Written to $E2E_LOG_DIR (the CI workflow sets it
+# and uploads it), in a directory named for the suite.
+_diag_work_logs="$(mktemp)"
+
+remember_work_log() {
+  echo "$1" >>"$_diag_work_logs"
+}
+
+save_failure_diagnostics() {
+  local rc="$1"
+  local dir="${E2E_LOG_DIR:-${RUNNER_TEMP:-/tmp}/e2e-logs}/${suite_name:-suite}-failure"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  log "failure diagnostics (exit $rc) saved to $dir"
+  local c f
+  while read -r c; do
+    [[ -n "$c" ]] || continue
+    docker logs --timestamps "$c" >"$dir/container-$c.log" 2>&1 || true
+  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null \
+    | grep -E 'control-plane|provider-agent|networkvalidator|blockchain-node' || true)
+  while read -r f; do
+    [[ -n "$f" && -f "$f" ]] && cp "$f" "$dir/process-$(basename "$(dirname "$f")")-$(basename "$f")" 2>/dev/null || true
+  done <"$_diag_work_logs"
+  psql_exec "SELECT workload_id, state, provider_id, lease_id, attempt_count, error_code, last_error, next_attempt_at, updated_at FROM workloads ORDER BY updated_at DESC LIMIT 20" \
+    >"$dir/workloads.log" 2>&1 || true
+}
+
 run_cleanups() {
+  # First line on purpose: the EXIT trap sees the suite's exit status here.
+  local rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    save_failure_diagnostics "$rc" || true
+  fi
   local cmd
   # mapfile slurps every line up front, not `while read ... done < <(tac
   # ...)`: a cleanup command that itself reads stdin (docker compose exec
@@ -415,7 +451,7 @@ eval "$(agent_client_tls_env)"
 # (and every lease, offer-announce, and Network Validator evidence
 # submission -- all real, ongoing background traffic once more than one
 # provider/validator exists in the stack, PR #135) signs with the same
-# bridge/sudo account (SUBSTRATE_SIGNER_KEY_FILE), so extrinsics queue
+# bridge account (SUBSTRATE_SIGNER_KEY_FILE), so extrinsics queue
 # behind each other on a strictly sequential nonce; *any* join, including
 # the first in a run, can see its own finality wait pushed past 30s by
 # that queue even though the RPC call itself is healthy -- confirmed live
@@ -651,6 +687,7 @@ start_provider_agent() {
   ) &
   local agent_pid=$!
   echo "$agent_pid" >"$work_dir/agent.pid"
+  remember_work_log "$work_dir/start.log"
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
@@ -695,6 +732,10 @@ start_extra_controlplane_worker() {
     export SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/bridge-key.pem"
     export CONTROL_PLANE_GRPC_ADDR="127.0.0.1:${grpc_port}"
     export CONTROL_PLANE_HTTP_ADDR="127.0.0.1:${http_port}"
+    # The OpenStack API defaults to 127.0.0.1:8087, which the main stack's
+    # Control Plane already holds (its Compose port). Give each extra worker
+    # its own port, derived from its dashboard port so it stays unique per i.
+    export OPENSTACK_API_HTTP_ADDR="127.0.0.1:$((http_port + 100))"
     export TLS_CERT_FILE="$repo_root/deployments/local/certs/server.crt"
     export TLS_KEY_FILE="$repo_root/deployments/local/certs/server.key"
     export TLS_CLIENT_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
@@ -704,6 +745,7 @@ start_extra_controlplane_worker() {
     exec "$E2E_BIN_DIR/controlplane" >"$work_dir/controlplane.log" 2>&1
   ) &
   local worker_pid=$!
+  remember_work_log "$work_dir/controlplane.log"
   register_cleanup "kill $worker_pid >/dev/null 2>&1 || true; wait $worker_pid 2>/dev/null || true"
 
   wait_until 30 1 "extra control-plane worker in $work_dir ready" \
@@ -902,10 +944,13 @@ launch_agent() {
     # A suite that gives an Agent a Docker engine of its own (suite 99) says so
     # here, so that the suite's own docker calls stay on the host's engine.
     [[ -z "${E2E_AGENT_DOCKER_HOST:-}" ]] || export DOCKER_HOST="$E2E_AGENT_DOCKER_HOST"
-    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+    # Optional, empty by default: suite 82 edits the config and adds --lease-records.
+    if [[ -n "${E2E_AGENT_CONFIG_EDIT:-}" ]]; then eval "$E2E_AGENT_CONFIG_EDIT" || exit 1; fi
+    exec "$E2E_BIN_DIR/agent-cli" start ${E2E_AGENT_START_FLAGS:-} >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
   echo "$agent_pid" >"$pid_file"
+  remember_work_log "$work_dir/start.log"
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
   # The genesis gate runs once the Agent has logged its spec's genesis, before
   # its join can time out for 15 minutes with no peer.

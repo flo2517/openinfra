@@ -486,10 +486,10 @@ Not verified: a crash between steps 2 and 3 on a real server; anything on Postgr
 The provider runs the database process, so the provider can read the data of a running database. The design does not prevent this. It protects the tenant's key material at rest and in transit, and the epoch fence (ADR-076) stops a stale writer. Confidentiality against the running provider is outside Stage 1.
 
 ### 7. Backup and restore
-1. Method: a consistent base backup with `pg_basebackup -X stream` against the running server, over TLS with channel binding required. A clean stop is not used for a current writer.
+1. Method: a consistent base backup with `pg_basebackup -Ft -X fetch` to stdout against the running server, over TLS, verified against the database's own CA (amendment 4, items 3 and 8; `-X stream` cannot write a tar to stdout). A clean stop is not used for a current writer.
 2. Fence: the backup checks the epoch fence first and is refused if the writer is not current. There is no clean-stop fallback. The fence is checked again when the stream ends; if the writer or epoch changed, no trailer is written.
 3. Where it runs: a backup container on the tenant network (section 8), pinned by digest, with resource limits, no published port, and no route outside the tenant network.
-4. Role: a dedicated role with the replication attribute only, its own credential (password file, never the environment), created for the job and removed when the job ends. `pg_hba` has one line, for that role only.
+4. Role: the backup role `openinfra_backup` is made at init with the replication attribute and no password, and is accepted only by one `pg_hba` line with a short-lived client certificate (amendment 4, items 1 to 5). It is not created per job.
 5. No tenant key enters the backup container or the Agent. The stream is sealed on the tenant side (tenantobjects: 3 copies, quorum 2, trailer with epoch, length and SHA-256).
 6. Transport to the tenant side: reuse the ADR-057 archiver if it fits. If the transport needs the tenant port of ADR-067 amendment 2, the build stops at that interface.
 7. Restore: fetch into an empty data directory with mode 0700, start PostgreSQL on it, and read a row back. Suite 93 runs this on PostgreSQL 18.
@@ -505,4 +505,37 @@ The provider runs the database process, so the provider can read the data of a r
 ### 9. Conditions and open items
 - A database is not offered to tenants before suite 93 has passed, quota included.
 - Not yet proven: the enforced disk quota on the real image; a crash between rotation steps 2 and 3 on a real server; backup and restore on PostgreSQL 18 beyond suite 93.
-- Decided here: option A for the server key; immediate session end on rotation; a dedicated backup role with one `pg_hba` line.
+- Decided here: option A for the server key; immediate session end on rotation; a backup role with one `pg_hba` line (amendment 4 replaces the per-job role).
+
+## Amendment 4: the backup role (sections 7.1 and 7.4)
+
+Status: Proposed. Security read the first text (verdict: right direction; no code before the MUST items below are in the text, labels BR1 to BR6). Sections 7.1 and 7.4 are changed by this amendment and point here.
+
+Problem (review DP24). Section 7.4 created a role per job. The admin role is NOLOGIN after init, so the Agent cannot create a role later. A password would need a secret per backup. The job did not check the server's certificate, and `-X stream` cannot write a tar to stdout. A certificate login has no channel binding, so the channel-binding requirement of 7.1 is replaced by verification against the database's own CA.
+
+Decision.
+1. Names (BR1). At init the role `openinfra_backup` is created: `LOGIN REPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, with no password. Both name checks refuse any tenant role or database whose name starts with `openinfra_`, and the words `all`, `replication`, `sameuser`, `samerole` and `samegroup` as names. Names are written quoted; the unquoted form in init is removed.
+2. Access file (BR2). One line, placed after the tenant's line and before the rejects: `hostssl replication openinfra_backup samenet cert clientcert=verify-full`. Not `0.0.0.0/0`. Its database column is `replication`, so no normal connection by this role matches a line.
+3. Two certificate purposes (BR3, BR8). One CA per database, with path length 0, signs two kinds of leaf and nothing else:
+   - the server's certificate, with extended key usage serverAuth only and a SAN naming the host the job dials. It is issued for the public key the tenant made (section 4, option A: the tenant keeps the server key, the Agent never holds it). Clients pin that key and see no change; the job verifies the certificate through the CA. The server key is ECDSA P-256 as section 4 says;
+   - the job's leaf, with extended key usage clientAuth only, CN `openinfra_backup`, valid ten minutes.
+   The server trusts the CA for clients (`ssl_ca_file`). The job trusts the CA as its root with verify-full. Tests: the server's certificate is refused as a client, and the job's leaf is refused as a server.
+4. Sessions (BR4, replaced). A certificate is checked at login only, so a session opened inside the ten minutes must not run unseen. Measured on PostgreSQL 16 and 18.7: `CONNECTION LIMIT` does not apply to replication sessions, and `wal_sender_timeout` does not end a session whose client is alive. So:
+   - `max_wal_senders = 1` in the server's configuration. A second session is refused while the job's session runs, and a foreign session makes the next backup fail, which is seen.
+   - `max_replication_slots = 0` (a slot holds WAL and fills the disk).
+   - A hard maximum time for the job (the container's own timeout). The Agent then stops and removes the job's container.
+   - At the end of each job, and before the next one, the Agent reads the process list of the database's container through the container engine. A walsender titled `walsender openinfra_backup ...` that is still there is a foreign session: the Agent restarts the database. No login is needed, and the Agent never logs in as admin.
+   Tested (tests/e2e/checks/backup-role-cert-check.sh, PostgreSQL 16 and 18.7): with a session open, a second session with a valid leaf is refused, and the walsender's title names the role. Not tested yet: a foreign session from another container, and the restart.
+5. Keys (BR5, BR8). The server's certificate is renewed by the Agent for the same key (ninety days), so the key never leaves the tenant. The job's leaf key is generated by the Agent for that job and placed in a tmpfs secrets mount, mode 0600, owned by the job's user, removed with the job. It is never on the Agent's disk. The CA key is a file of its own, created without overwriting (O_EXCL), mode 0600, excluded from logs, backups and snapshots, and destroyed with the database volume. The CA lasts two years; the Agent renews the server's certificate (ninety days) fourteen days before it expires and an expired server certificate stops backups and tenant connections, so the renewal is tested. A stolen CA key is replaced by a new CA: the Agent writes it, reloads the server's `ssl_ca_file`, reissues the server's certificate, and every leaf under the old CA is refused.
+6. Algorithms (BR6, BR8). The server's key is ECDSA P-256 (section 4). The CA and the job's leaf are Ed25519. The key exchange is X25519 with TLS 1.3. The check must run with these on the pinned image.
+7. Databases created before this amendment (no data exists yet): a database without the role is recreated, not migrated. The maintenance step for an existing database is not designed, and the feature is not opened to real tenants until it is.
+8. -X fetch (section 7.1): if the server recycles a WAL file during the backup, the backup fails and no backup is recorded. `wal_keep_size` is set with a bound on disk.
+9. A base backup holds the password verifiers of every role. The stream leaves the job over the tenant network and is sealed on the tenant side before it is stored anywhere (BR7). No tenant key enters the job's container.
+
+Rejected alternative. Keep the admin's login window open for each job so the job creates its own role. This reopens the admin login that init closed for every backup, and a crash in that window leaves a login-capable admin.
+
+Accepted limit. Whoever takes the leaf within its life can copy the whole database. Unchanged from section 6.
+
+Tested (PostgreSQL 16.x and 18.7, tests/e2e/checks/backup-role-cert-check.sh, which starts its own server, makes its own authorities and runs each case): a valid certificate takes a base backup with -X fetch; no certificate, an expired one, another authority's, the scram requirement, the server certificate as root, -X stream, and a normal tenant connection are refused.
+
+Not yet tested, and required before code merges (BR6): the algorithms of item 6; the ten-minute validity (accepted, then refused after); the two purpose cases of item 3; a tenant role named openinfra_backup refused by both checks; a session still open after the job ends; a replication connection by the tenant's role refused.
