@@ -9,8 +9,10 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -428,6 +430,10 @@ func TestAFullListenerIsNotTheNodesFailure(t *testing.T) {
 		t.Fatal("a connection past the bound was left to wait")
 	}
 	f.clock.advance(connectWithin + time.Second)
+	// Refusals that go on past the node's time do not lose the abstention.
+	if other := f.silent(t, "127.0.0.3"); !closed(other, time.Second) {
+		t.Fatal("a connection past the bound was left to wait")
+	}
 	out := f.settled(t)
 	if len(out) != 1 || !out[0].Abstain || out[0].Reason != "the listener was full" {
 		t.Fatalf("outcomes: %+v", out)
@@ -485,4 +491,39 @@ func TestANodeHasOneConnectionAndTheNewestReplacesTheOlder(t *testing.T) {
 		t.Fatal(err)
 	}
 	one(t, f.settled(t), 10_000, "answered")
+}
+
+func TestAWiderPrefixIsBoundedToo(t *testing.T) {
+	g := &gate{perSource: 4, sources: map[netip.Prefix]int{}}
+	take := func(ip string) bool {
+		sources := sourcesOf(&net.TCPAddr{IP: net.ParseIP(ip), Port: 1})
+		if !g.roomFor(sources) {
+			return false
+		}
+		for _, source := range sources {
+			g.sources[source]++
+		}
+		return true
+	}
+	// Four of each /64, until the /56 holds sixteen.
+	for i := range 16 {
+		if !take(fmt.Sprintf("2001:db8:0:%x::1", i/4)) {
+			t.Fatalf("connection %d was refused", i)
+		}
+	}
+	if take("2001:db8:0:ff::1") {
+		t.Fatal("a /56 past its bound was let in")
+	}
+	// Three other /56 of the same /48 fill it at sixty-four.
+	for i := range 48 {
+		if !take(fmt.Sprintf("2001:db8:0:%x%02x::1", 1+i/16, i/4)) {
+			t.Fatalf("connection %d was refused", i)
+		}
+	}
+	if take("2001:db8:0:400::1") {
+		t.Fatal("a /48 past its bound was let in")
+	}
+	if !take("2001:db8:1::1") || !take("192.0.2.1") {
+		t.Fatal("another /48 or an IPv4 address was refused")
+	}
 }
