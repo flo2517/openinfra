@@ -39,7 +39,7 @@ var (
 	errNeverStarted = errors.New("never started")
 )
 
-// verdictError is nil only for the verdict of a workload that ran.
+// verdictError is nil only for VerdictVerified.
 func verdictError(verdict string) error {
 	switch verdict {
 	case attestobserve.VerdictVerified:

@@ -22,10 +22,10 @@ const TenantCallsSource = "read by the exporter, not checked here"
 
 // Verdicts. A result is verified only when every check passes; any other
 // result lists its reasons. VerdictNeverStarted is its own word: every check
-// passes, and nothing ran.
+// passes, and the lease never became active.
 const (
 	VerdictVerified     = "verified"
-	VerdictNeverStarted = "never started: the abandonment is verified, no workload ran"
+	VerdictNeverStarted = "never started: the abandonment is verified, the lease never became active"
 	VerdictNotVerified  = "not verified"
 )
 
@@ -35,6 +35,7 @@ var Limits = []string{
 	"RUNNING anchors are not checked against the chain",
 	"the time of the stop is not proved: only that the lease was completed, or its term over, at the anchor",
 	"the tenant calls are read by the exporter, not checked here",
+	"only the log of the subject given was read: the lease's provider can have signed entries for it under another subject",
 	"the detailed log cannot be read elsewhere while the Control Plane that holds it is down",
 }
 
@@ -289,7 +290,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	neverRan := neverStarted(payloads, export, opt.Subject)
 	switch {
 	case neverRan:
-		// Nothing was deployed under this lease, so no RUNNING entry is missing.
+		// The lease never became active, so this log misses no RUNNING entry.
 	case lastRunning < 0:
 		reasons = append(reasons, "the log has no RUNNING entry: the deploy is not attested")
 	case payloads[lastRunning].CommitmentStatus != "verified":
@@ -581,9 +582,14 @@ func whoScheduled(export blockchainbridge.TenantExport) string {
 
 // whoAsked says who asked for the stop, as the export reads the tenant's call.
 // It is a separate result from the stop reason. Only a consumer-signed request
-// on a lease completed at the anchor reads as consumer-signed.
+// on a lease completed at the anchor reads as consumer-signed. The request is
+// found by its signature, and it can have failed: when the chain recorded why
+// the lease ended, only tenant-stopped names the consumer.
 func whoAsked(export blockchainbridge.TenantExport) string {
+	recorded := export.EndReason != blockchainbridge.EndReasonNone && export.EndReason != blockchainbridge.EndReasonNotRecorded
 	switch {
+	case export.Answer == "holds" && recorded && export.EndReason != tenantcall.EndTenantStopped.String():
+		return "completed-by-other"
 	case export.Answer == "completed-by-other":
 		return "completed-by-other"
 	case export.Answer == "holds" && export.State == "completed" && export.Scope == "consumer-signed":

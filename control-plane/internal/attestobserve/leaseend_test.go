@@ -141,3 +141,30 @@ func TestAClaimedRunOfALeaseThatNeverStartedIsNotVerified(t *testing.T) {
 		}
 	}
 }
+
+// The consumer's request can sit in the block that ended the lease and have
+// failed there. The reason the chain recorded decides who asked.
+func TestWhoAskedFollowsTheRecordedReason(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	for reason, want := range map[string][2]string{
+		"tenant-stopped":    {"consumer-signed", VerdictVerified},
+		"not-recorded":      {"consumer-signed", VerdictVerified},
+		"provider-closed":   {"completed-by-other", VerdictNotVerified},
+		"governance-ruling": {"completed-by-other", VerdictNotVerified},
+	} {
+		export := goodExport(p.PublicKey())
+		block := "50"
+		if reason == "not-recorded" {
+			block = "none"
+		}
+		ended(&export, "completed", reason, block)
+		got, err := Observe(entries, export, opts(p.PublicKey()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.WhoAsked != want[0] || got.Verdict != want[1] {
+			t.Fatalf("%s: want %v, got %q, %q", reason, want, got.WhoAsked, got.Verdict)
+		}
+	}
+}

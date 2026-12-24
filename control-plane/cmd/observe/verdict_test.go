@@ -6,7 +6,7 @@ import (
 	"github.com/openinfra/network/internal/attestobserve"
 )
 
-// Only a workload that ran and passes every check exits with 0.
+// Only "verified" exits with 0.
 func TestEachVerdictHasItsOwnExit(t *testing.T) {
 	for verdict, want := range map[string]error{
 		attestobserve.VerdictVerified:     nil,
