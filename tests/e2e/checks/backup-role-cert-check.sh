@@ -38,7 +38,7 @@ ssl_key_file = '$W/data/server.key'
 ssl_ca_file = '$W/data/client-ca.crt'
 hba_file = '$W/hba.conf'
 unix_socket_directories = '$W'
-max_wal_senders = 4
+max_wal_senders = 1
 wal_level = replica
 CONF
 chown postgres "$W/data/postgresql.conf"
@@ -55,6 +55,15 @@ C="host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=ve
 fails=0
 expect(){ want=$1; name=$2; shift 2; "$@" >"$W/out.tar" 2>"$W/err"; rc=$?
   if { [ "$want" = ok ] && [ $rc -eq 0 ] && [ -s "$W/out.tar" ]; } || { [ "$want" = refused ] && [ $rc -ne 0 ]; }; then echo "PASS $name"; else echo "FAIL $name (rc=$rc): $(tail -1 "$W/err")"; fails=$((fails+1)); fi; }
+# BR4 (replaced text): a session opened with a valid leaf keeps running. max_wal_senders = 1 refuses any
+# second session, and the walsender's process title names the role, so the Agent can see a foreign session.
+mkdir -p "$W/wal"; chown postgres "$W/wal"
+"$BIN/pg_receivewal" -d "$C sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D "$W/wal" >"$W/receivewal.log" 2>&1 &
+RW=$!
+sleep 3
+expect refused "second session while one is open (max_wal_senders = 1)" "$BIN/pg_basebackup" -d "$C sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -w
+if ps -eo args | grep -q "^[^ ]*postgres: walsender openinfra_backup"; then echo "PASS walsender title names the role"; else echo "FAIL walsender title names the role"; fails=$((fails+1)); fi
+kill "$RW" 2>/dev/null; wait "$RW" 2>/dev/null
 expect ok "valid certificate takes a base backup with -X fetch" "$BIN/pg_basebackup" -d "$C sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -c fast -w
 expect refused "no client certificate" "$BIN/pg_basebackup" -d "$C require_auth=none" -D - -Ft -X fetch -w
 expect refused "expired certificate" "$BIN/pg_basebackup" -d "$C sslcert=$W/expired.crt sslkey=$W/expired.key require_auth=none" -D - -Ft -X fetch -w
