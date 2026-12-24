@@ -183,6 +183,7 @@ type Service struct {
 	// It is per process, so each Control Plane counts its own callers.
 	sourceMu           sync.Mutex
 	openBySource       map[string][]time.Time
+	lastSourceSweep    time.Time
 	repository         Repository
 	heartbeats         HeartbeatStore
 	registrar          ProviderRegistrar
@@ -284,10 +285,7 @@ func (s *Service) SetAllowInternalAgentEndpoints(allowed bool) { s.allowInternal
 
 // Caps on the join challenges that are still open. A legitimate join needs one
 // challenge at a time, so these are far above normal use.
-const (
-	maxPendingChallenges       = 1024
-	maxPendingChallengesPerKey = 3
-)
+const maxPendingChallenges = 1024
 
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
 	if err := validateBeginJoin(request, s.allowInternalEndpoints); err != nil {
@@ -313,14 +311,15 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		if err := s.repository.PruneExpiredChallenges(ctx, now); err != nil {
 			return nil, repositoryError(err)
 		}
-		total, forKey, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
+		total, _, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
 		if err != nil {
 			return nil, repositoryError(err)
 		}
-		if forKey >= maxPendingChallengesPerKey || total >= maxPendingChallenges {
+		if total >= maxPendingChallenges {
 			return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges, retry after they expire")
 		}
-		if !s.sourceHasRoom(source, now) {
+		// JN3: reserve the source's slot now, under one lock, so parallel requests cannot all pass.
+		if !s.reserveSource(source, now) {
 			return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges from this address, retry after they expire")
 		}
 	}
@@ -339,10 +338,16 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 	}
 	stored, err := s.repository.CreateOrGetChallenge(ctx, challenge)
 	if err != nil {
+		if !replay {
+			s.releaseSource(source, challenge.ExpiresAt)
+		}
 		return nil, repositoryError(err)
 	}
-	if stored.ChallengeID == challenge.ChallengeID {
-		s.noteOpenChallenge(source, stored.ExpiresAt)
+	if replay || stored.ChallengeID != challenge.ChallengeID {
+		// The stored challenge is not new: give back the slot reserved for it.
+		if !replay {
+			s.releaseSource(source, challenge.ExpiresAt)
+		}
 	}
 	return &controlplanev1.BeginJoinResponse{
 		ChallengeId:    stored.ChallengeID,
@@ -369,14 +374,55 @@ func (s *Service) sourceKey(ctx context.Context) string {
 	return s.trustedProxies.KeyFor(ip)
 }
 
-// sourceHasRoom reports whether source may open another challenge at now, and drops the expired
-// entries it looks at. An empty source is not limited.
-func (s *Service) sourceHasRoom(source string, now time.Time) bool {
+// reserveSource takes one open-challenge slot for source at now, if it has room. An empty
+// source is not limited. Expired entries are dropped first, and every source is swept at most once
+// a minute, so a source that never comes back does not stay in memory.
+func (s *Service) reserveSource(source string, now time.Time) bool {
 	if source == "" {
 		return true
 	}
 	s.sourceMu.Lock()
 	defer s.sourceMu.Unlock()
+	if s.openBySource == nil {
+		s.openBySource = make(map[string][]time.Time)
+	}
+	if now.Sub(s.lastSourceSweep) >= time.Minute {
+		for key := range s.openBySource {
+			s.pruneSourceLocked(key, now)
+		}
+		s.lastSourceSweep = now
+	}
+	open := s.pruneSourceLocked(source, now)
+	if len(open) >= maxPendingChallengesPerSource {
+		return false
+	}
+	s.openBySource[source] = append(open, now.Add(s.challengeTTL))
+	return true
+}
+
+// releaseSource gives back a slot reserved for a challenge that was not stored as new.
+func (s *Service) releaseSource(source string, expiry time.Time) {
+	if source == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	open := s.openBySource[source]
+	for i, e := range open {
+		if e.Equal(expiry) {
+			open = append(open[:i], open[i+1:]...)
+			break
+		}
+	}
+	if len(open) == 0 {
+		delete(s.openBySource, source)
+	} else {
+		s.openBySource[source] = open
+	}
+}
+
+// pruneSourceLocked drops the expired entries of source; the caller holds sourceMu.
+func (s *Service) pruneSourceLocked(source string, now time.Time) []time.Time {
 	open := s.openBySource[source][:0]
 	for _, expiry := range s.openBySource[source] {
 		if expiry.After(now) {
@@ -385,23 +431,10 @@ func (s *Service) sourceHasRoom(source string, now time.Time) bool {
 	}
 	if len(open) == 0 {
 		delete(s.openBySource, source)
-	} else {
-		s.openBySource[source] = open
+		return nil
 	}
-	return len(open) < maxPendingChallengesPerSource
-}
-
-// noteOpenChallenge records a new challenge for source until it expires.
-func (s *Service) noteOpenChallenge(source string, expiry time.Time) {
-	if source == "" {
-		return
-	}
-	s.sourceMu.Lock()
-	defer s.sourceMu.Unlock()
-	if s.openBySource == nil {
-		s.openBySource = make(map[string][]time.Time)
-	}
-	s.openBySource[source] = append(s.openBySource[source], expiry)
+	s.openBySource[source] = open
+	return open
 }
 
 // hasChannelBinding reports whether the connection ctx arrived on can supply an

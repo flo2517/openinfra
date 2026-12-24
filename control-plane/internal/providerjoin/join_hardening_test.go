@@ -66,7 +66,8 @@ func TestAgentEndpointRefusesInternalAddressLiterals(t *testing.T) {
 	}
 }
 
-// open challenges are capped per key and in total, and expired ones are cleared.
+// Open challenges expire: after the TTL, the same caller may begin again and the expired ones are
+// deleted. The key itself is not limited (JN1): many callers may ask for one key.
 func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	repository := newMemoryRepository()
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
@@ -74,27 +75,18 @@ func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	service.now = func() time.Time { return clock }
 
 	key := newFreshKey(t)
-	for i := 0; i < maxPendingChallengesPerKey; i++ {
-		if err := joinBegin(t, service, key, ""); err != nil {
-			t.Fatalf("begin %d within the per-key cap: %v", i+1, err)
+	for i := 0; i < 3; i++ {
+		if _, err := joinFrom(t, service, fmt.Sprintf("203.0.113.%d:4000", 40+i), nil, key, uuid.NewString()); err != nil {
+			t.Fatalf("begin %d for one key from another address: %v", i+1, err)
 		}
 	}
-	if err := joinBegin(t, service, key, ""); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("one more for the same key: want ResourceExhausted, got %v", err)
-	}
-	// Another key is not limited by this one's count.
-	if err := joinBegin(t, service, newFreshKey(t), ""); err != nil {
-		t.Fatalf("a different key must still join: %v", err)
-	}
-
-	// After the challenges expire they stop counting, and the pruning removes them.
 	clock = clock.Add(defaultChallengeTTL + time.Second)
-	if err := joinBegin(t, service, key, ""); err != nil {
+	if _, err := joinFrom(t, service, "203.0.113.40:4000", nil, key, uuid.NewString()); err != nil {
 		t.Fatalf("after the open challenges expired: %v", err)
 	}
-	total, forKey, err := repository.CountPendingChallenges(context.Background(), key, clock)
-	if err != nil || total != 1 || forKey != 1 {
-		t.Fatalf("after pruning, want 1 open challenge for the key, got total=%d forKey=%d err=%v", total, forKey, err)
+	total, _, err := repository.CountPendingChallenges(context.Background(), key, clock)
+	if err != nil || total != 1 {
+		t.Fatalf("after pruning, want 1 open challenge, got total=%d err=%v", total, err)
 	}
 	if got := len(repository.byID); got != 1 {
 		t.Fatalf("expired challenges must be deleted, %d remain", got)
@@ -193,23 +185,24 @@ func TestBeginJoinReadsTheSourceThroughTheTrustedProxyRule(t *testing.T) {
 // A repeat of a request that already has a challenge returns it even when the caps are full.
 var replayRequestID = uuid.NewString()
 
+// A repeat of a request that already has a challenge returns it even when the source's cap is full.
 func TestBeginJoinReplayReturnsTheFirstAnswerWhenFull(t *testing.T) {
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
-	key := newFreshKey(t)
-	first, err := joinFrom(t, service, "203.0.113.30:4000", nil, key, replayRequestID)
+	firstKey := newFreshKey(t)
+	first, err := joinFrom(t, service, "203.0.113.30:4000", nil, firstKey, replayRequestID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 1; i < maxPendingChallengesPerKey; i++ {
-		if _, err := joinFrom(t, service, "203.0.113.31:4000", nil, key, uuid.NewString()); err != nil {
-			t.Fatalf("filling the key's cap: %v", err)
+	for i := 1; i < maxPendingChallengesPerSource; i++ {
+		if _, err := joinFrom(t, service, "203.0.113.30:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
+			t.Fatalf("filling the source's cap: %v", err)
 		}
 	}
-	if _, err := joinFrom(t, service, "203.0.113.32:4000", nil, key, uuid.NewString()); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("the key is full: want ResourceExhausted, got %v", err)
+	if _, err := joinFrom(t, service, "203.0.113.30:4000", nil, newFreshKey(t), uuid.NewString()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("the source is full: want ResourceExhausted, got %v", err)
 	}
-	again, err := joinFrom(t, service, "203.0.113.30:4000", nil, key, replayRequestID)
+	again, err := joinFrom(t, service, "203.0.113.30:4000", nil, firstKey, replayRequestID)
 	if err != nil {
 		t.Fatalf("a repeat of an earlier request must not be refused: %v", err)
 	}
@@ -227,5 +220,21 @@ func TestInternalAgentEndpointIsAllowedOnlyWhenEnabled(t *testing.T) {
 	service.SetAllowInternalAgentEndpoints(true)
 	if err := joinBegin(t, service, newFreshKey(t), "https://10.0.0.5:443"); err != nil {
 		t.Fatalf("enabled: a private endpoint must be accepted: %v", err)
+	}
+}
+
+// A third party that knows a provider's public key cannot use up the provider's joins: its
+// requests from another address do not count against the owner (JN1).
+func TestThirdPartyBeginsDoNotBlockTheKeyOwner(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	owner := newFreshKey(t)
+	for i := 0; i < 5; i++ {
+		if _, err := joinFrom(t, service, "203.0.113.9:4000", nil, owner, uuid.NewString()); err != nil && status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("third-party begin %d: %v", i+1, err)
+		}
+	}
+	if _, err := joinFrom(t, service, "198.51.100.7:4000", nil, owner, uuid.NewString()); err != nil {
+		t.Fatalf("the owner must still be able to join from its own address: %v", err)
 	}
 }
