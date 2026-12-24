@@ -88,6 +88,23 @@ fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
     }
 }
 
+/// On a timeout, the guest's own boot output, so a failure says what the guest did.
+fn serial_tail(sockets: &Path, id: &str) -> String {
+    let log = sockets.join(key_of(id)).join("api.serial.log");
+    match std::fs::read_to_string(&log) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(120);
+            format!(
+                "serial log ({} lines), last 120:\n{}",
+                lines.len(),
+                lines[from..].join("\n")
+            )
+        }
+        Err(error) => format!("no serial log at {}: {error}", log.display()),
+    }
+}
+
 /// The slot the executor recorded for `name` (its uid is START+slot).
 fn slot_of(sockets: &Path, name: &str) -> u32 {
     std::fs::read_to_string(sockets.join(format!("{}.slot", key_of(name))))
@@ -190,9 +207,17 @@ async fn deploy_serve_stop_restart_and_isolation() {
         .expect("deploy");
     let first_slot = slot_of(&sockets, first);
     let first_guest = SocketAddr::from((guest_address(&subnet, first_slot), GUEST_PORT));
-    wait_until("the guest's HTTP answer", BOOT_TIMEOUT, || {
-        http_get(first_guest).is_some_and(|body| body.contains(SERVED))
-    });
+    let answered = || http_get(first_guest).is_some_and(|body| body.contains(SERVED));
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    while !answered() {
+        if Instant::now() >= deadline {
+            panic!(
+                "the guest at {first_guest} never answered HTTP; {}",
+                serial_tail(&sockets, first)
+            );
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
     eprintln!("proof: {first} served on slot {first_slot} at {first_guest}");
 
     // 2. Stop. Nothing is left behind.
