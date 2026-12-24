@@ -374,7 +374,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, first_refusal_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -424,7 +424,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, first_refusal_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -502,7 +502,7 @@ func (r *PostgresRepository) MarkDeploying(ctx context.Context, item Workload, l
 	return tx.Commit(ctx)
 }
 
-const markRunningSQL = `UPDATE workloads SET state='RUNNING',container_id=$2,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='DEPLOYING' AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+const markRunningSQL = `UPDATE workloads SET state='RUNNING',container_id=$2,version=version+1,updated_at=now(),next_attempt_at=NULL,first_refusal_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='DEPLOYING' AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, containerID string) error {
 	if containerID == "" {

@@ -49,6 +49,10 @@ func TestAPullSentBackStartsItsWaitNowAndGoesBehindTheWaiters(t *testing.T) {
 	if err := repository.RetryBusy(ctx, item, "AGENT_PULLING", "the image pull for this deployment is in progress", time.Second); err != nil {
 		t.Fatal(err)
 	}
+	// The Agent's wait clock ten minutes back before the answer: the answer starts it again.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET busy_since = now() - interval '10 minutes' WHERE workload_id=$1`, sentBack); err != nil {
+		t.Fatal(err)
+	}
 	// The download took 80 minutes: the second clock started at its first refusal and must keep that time.
 	if _, err := pool.Exec(ctx, `UPDATE workloads SET first_refusal_at = now() - interval '80 minutes' WHERE workload_id=$1`, sentBack); err != nil {
 		t.Fatal(err)
@@ -84,5 +88,37 @@ func TestAPullSentBackStartsItsWaitNowAndGoesBehindTheWaiters(t *testing.T) {
 	claimed := claimAll(t, ctx, repository)
 	if !slices.Contains(claimed, waiter) || slices.Contains(claimed, sentBack) {
 		t.Fatalf("the sent-back deployment goes behind the waiter, got %v (waiter %s, sent back %s)", claimed, waiter, sentBack)
+	}
+}
+
+// CP23: the second clock is cleared when the deployment starts running, so the 90 minutes of its waits do not
+// reach its normal stop.
+func TestTheSecondClockIsClearedWhenTheDeploymentStarts(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+	owner := insertOwner(t, ctx, pool)
+	id := placeWorkload(t, ctx, pool, owner, provider, "DEPLOYING", "")
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != id {
+		t.Fatalf("the deployment must be claimable, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.RetryBusy(ctx, item, "AGENT_PULLING", "the image pull for this deployment is in progress", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET first_refusal_at = now() - interval '2 hours', next_attempt_at=NULL WHERE workload_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	item, err = repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != id {
+		t.Fatalf("the deployment is asked again, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.MarkRunning(ctx, item, "container-cp23"); err != nil {
+		t.Fatal(err)
+	}
+	if _, refused, err := repository.FirstRefusalSince(ctx, id); err != nil || refused {
+		t.Fatalf("a running deployment has no second clock, got refused %v (%v)", refused, err)
 	}
 }
