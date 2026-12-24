@@ -37,6 +37,7 @@ Rules used on this page:
 | `[tenant_callers] enabled` | Agent configuration | off | The Agent accepts tenant calls through the K9 tenant-call reader. | **Needs a security review before use.** | Suite 70 covers the K9 reader. |
 | Lease mirror listener (`enabled` in `ListenerConfig`, `lease_mirror.rs`) | Agent configuration | off. `serve` refuses to start while it is off | The Agent serves its finalized lease records to readers. The key name in the configuration file is not confirmed here. | **Needs a security review before use.** | No suite on main. |
 | `[storage] enabled` and `[storage] write_grants` | Agent configuration | off | The storage node runs on its own port with its own TLS policy (ADR-068). `write_grants` lets it accept write grants. | **Needs a security review before use.** | No suite on main. |
+| `[storage] challenges` and `[storage] commitment_min_bytes` | Agent configuration | off; the minimum size has no default and the Agent does not start without it | The storage node accepts its tenants' commitments on chain and answers validators' challenges on them (ADR-080). Needs `chain_mode` `verify` or `pull`. | Test networks only: nothing is paid for it. Validators need `VALIDATOR_STORAGE_LISTEN` set (`deployments/network-validator.md`). | Suite 105 (`tests/e2e/suites/105-storage-commitments.sh`), on a `fast-challenges` chain. |
 | `[functions] enabled` | Agent configuration | off | The Agent runs serverless function workloads (ADR-061). | **Needs a security review before use.** | Suite 98 (`tests/e2e/suites/98-serverless-functions.sh`). No passing run cited on this page. |
 | `OPENINFRA_SECRET_SYNC_ENABLED` and `OPENINFRA_SECRET_SYNC_INTERVAL_SECS` (and `[secret_sync] enabled`) | Agent environment | off. The interval is floored by the Agent. | The Agent runs the secret-sync pass that pulls and applies secret updates (ADR-051 §4). | **Needs a security review before use.** | Suite 76 (`tests/e2e/suites/76-secret-rotation.sh`). No passing run cited on this page. |
 | `OPENINFRA_AGENT_SNAPSHOTS_ENABLED` | Agent environment | off (only `1` or `true` turn it on) | The Agent takes snapshots under a pause (ADR-057). | **Needs a security review before use.** | The real-daemon pause tests run as a CI step on main. The snapshot switch itself has no suite on main. |
@@ -52,6 +53,7 @@ Rules used on this page:
 
 | Switch | Set in | Default | What it turns on | Must be true first | Proof |
 |---|---|---|---|---|---|
+| `VALIDATOR_STORAGE_LISTEN` and `VALIDATOR_STORAGE_SERVICE_ADDRESS` | Validator environment | unset; with one alone the validator does not start | The validator challenges stored objects: it listens for storage nodes and records its public address on chain (ADR-080). | Opening that port is the operator's decision. Test networks only. | Suite 105. |
 | `VALIDATOR_DASHBOARD_FALLBACK` | Validator environment | `on` | `on` uses the dashboard address for a provider with no signed record. `off` never dials a provider without a signed record. | `off` needs mailboxes (`VALIDATOR_CHAIN_SPEC_FILE` or `VALIDATOR_ENDPOINT_MAILBOXES`). | Unit tests in `control-plane/cmd/networkvalidator`. |
 | `VALIDATOR_ENDPOINT_MAILBOXES` | Validator environment | empty | The mailboxes the validator reads provider records from. | A chain spec or this list. | Unit tests in `control-plane/cmd/networkvalidator`. |
 | `VALIDATOR_SINGLE_MAILBOX_VERDICTS` | Validator environment | off (only `true` turns it on) | One mailbox can give a "no record" or refused verdict. | Test setting only. | Test setting only. |
@@ -80,6 +82,7 @@ The gateway is a separate binary. It starts only with its flags, and listens on 
 |---|---|---|---|
 | `SKIP_OPENINFRA_RUNTIME_WASM_BUILD` | Build environment (set to `1` in CI test jobs) | not set, so the runtime WASM is built | When set, the build skips rebuilding the runtime WASM. |
 | Cargo feature `runtime-benchmarks` | `cargo build` | off | Builds the benchmark subcommand for `pallet-scheduling`, `pallet-lease` and `pallet-governance`. |
+| Cargo features `fast-governance` and `fast-challenges` | `cargo build`, or the node image's `NODE_FEATURES` | off | Shorten the chain's clocks for test stacks. Never for a release or a public network. |
 
 ## Not listed
 

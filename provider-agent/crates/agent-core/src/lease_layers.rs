@@ -1060,6 +1060,17 @@ impl LeaseLayers {
             .collect()
     }
 
+    /// IL30: how many kept sets hold each digest, over all leases.
+    pub fn kept_holders(&self) -> BTreeMap<Digest, usize> {
+        let mut holders: BTreeMap<Digest, usize> = BTreeMap::new();
+        for set in self.kept.values() {
+            for digest in set {
+                *holders.entry(digest.clone()).or_insert(0) += 1;
+            }
+        }
+        holders
+    }
+
     /// IL29: the blobs kept by any lease not in `except`.
     pub fn kept_digests_except(&self, except: &[LeaseKey]) -> BTreeSet<Digest> {
         self.kept

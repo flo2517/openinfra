@@ -535,3 +535,14 @@ DROP INDEX IF EXISTS provider_certificates_provider_idx;
 DROP TABLE IF EXISTS provider_certificates;
 COMMIT;
 ```
+
+## 000046_provider_certificate_expiry.sql
+
+Rolling back drops the expiry of every record. The Control Plane then cannot prune a record whose certificate has run out, so roll back only with 000045's own rollback, never to keep the table.
+
+```sql
+BEGIN;
+DROP INDEX IF EXISTS provider_certificates_expiry_idx;
+ALTER TABLE provider_certificates DROP COLUMN IF EXISTS expires_at;
+COMMIT;
+```

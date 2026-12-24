@@ -130,6 +130,9 @@ struct Drops {
     frozen: AtomicBool,
     refusals: AtomicU64,
     diverged: AtomicBool,
+    /// An unknown-count gap was refused while the stream was frozen or stopped (SG61). The next hole
+    /// covers its numbers, so that hole is declared with an unknown count too.
+    unknown_refused: AtomicBool,
 }
 
 /// A stream's health: whether a batch is frozen waiting for the store, and how many
@@ -435,7 +438,15 @@ impl Worker {
             0 => None,
             next => Some(next - 1),
         };
-        if let Err(error) = write_marker(&self.marker, "closed", offered, None) {
+        // A refused unknown gap is still open: the end is not exact, so the next start declares the
+        // offered range with an unknown count (SG61).
+        let result = if self.drops.unknown_refused.load(Ordering::SeqCst) {
+            let bound = self.offered.load(Ordering::SeqCst);
+            write_marker(&self.marker, "open", offered, Some(bound))
+        } else {
+            write_marker(&self.marker, "closed", offered, None)
+        };
+        if let Err(error) = result {
             warn!(%error, "observation marker not written at shutdown");
         }
         writer
@@ -494,7 +505,8 @@ impl Worker {
             return;
         }
         if record.sequence > *expected {
-            // The hole is exactly the records the queue dropped for this stream.
+            // The hole is exactly the records the queue dropped for this stream, unless a gap of
+            // unknown count was refused in it: then the whole hole has an unknown count (SG61).
             let dropped_records = record.sequence - *expected;
             let dropped_bytes = self.drops.bytes.swap(0, Ordering::Relaxed);
             let _ = self
@@ -504,13 +516,21 @@ impl Worker {
                     Some(n.saturating_sub(dropped_records))
                 });
             pending.first.get_or_insert(*expected);
-            pending.gaps.push(GapRecord {
-                stream: self.stream,
-                first_sequence: *expected,
-                last_sequence: record.sequence - 1,
-                dropped_records,
-                dropped_bytes,
-            });
+            if self.drops.unknown_refused.swap(false, Ordering::SeqCst) {
+                pending.gaps.push(GapRecord::unknown(
+                    self.stream,
+                    *expected,
+                    record.sequence - 1,
+                ));
+            } else {
+                pending.gaps.push(GapRecord {
+                    stream: self.stream,
+                    first_sequence: *expected,
+                    last_sequence: record.sequence - 1,
+                    dropped_records,
+                    dropped_bytes,
+                });
+            }
         }
         pending.first.get_or_insert(record.sequence);
         pending.last = record.sequence;
@@ -528,11 +548,13 @@ impl Worker {
             return;
         }
         if pending.frozen || self.drops.diverged.load(Ordering::SeqCst) {
-            // Cannot be declared now; the session sees the refused numbers and stops the container.
+            // Cannot be declared now. Its numbers stay open: the next hole covers them, and declares
+            // them with an unknown count, so the loss is never shown as a smaller known count (SG61).
             warn!(
                 first,
                 last, "unknown-count gap refused: the stream is frozen or stopped"
             );
+            self.drops.unknown_refused.store(true, Ordering::SeqCst);
             return;
         }
         let first = first.max(*expected);
@@ -982,6 +1004,50 @@ mod tests {
         assert_eq!(gaps.len(), 1, "one gap, and no exact hole beside it");
         assert!(gaps[0].is_unknown());
         assert_eq!((gaps[0].first_sequence, gaps[0].last_sequence), (2, 2));
+    }
+
+    /// A refused unknown gap while the stream is frozen is not understated (SG61). The next hole has
+    /// an unknown count, and the end is not exact, so the next start declares the whole offered range
+    /// with an unknown count.
+    #[test]
+    fn a_refused_unknown_gap_while_frozen_is_not_understated() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        // A flush interval of an hour: the frozen batch is not retried while the test runs.
+        let slow = PipelineConfig {
+            queue_capacity: 64,
+            batch_records: 2,
+            flush_interval: Duration::from_secs(3600),
+        };
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            slow,
+            &slots(),
+        )
+        .unwrap();
+        store.fail_next_put();
+        for sequence in [0, 1] {
+            assert_eq!(running.sender.offer(record(sequence)), Offer::Queued);
+        }
+        // The batch of 0 and 1 is refused and frozen; the unknown gap is refused with it.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(running.sender.offer_unknown_gap(2, 2), Offer::Queued);
+        assert_eq!(running.sender.offer(record(3)), Offer::Queued);
+        let _writer = running.finish();
+
+        let read = read_marker(&marker(&f));
+        assert!(!read.exact, "a refused unknown gap makes the end inexact");
+        assert_eq!(read.reserved_to, Some(4), "the offered range is kept");
+        let resume = resume_from(read, Stream::Stdout, 0);
+        let gap = resume.gap.expect("the offered range is declared");
+        assert!(
+            gap.is_unknown(),
+            "declared with an unknown count, never a small known one"
+        );
+        assert_eq!((gap.first_sequence, gap.last_sequence), (0, 3));
     }
 
     #[test]

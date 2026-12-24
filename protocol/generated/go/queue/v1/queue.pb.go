@@ -26,6 +26,426 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// QG56: a behind replica asks one healthy replica about one sequence. The challenge is the
+// behind replica's own random value, used once (ADR-084 Amendment 2).
+type RepairAnswerRequest struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	QueueId     []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"` // 32 bytes
+	Sequence    uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Challenge   []byte                 `protobuf:"bytes,4,opt,name=challenge,proto3" json:"challenge,omitempty"` // 32 bytes
+	// The five provider accounts of the replica set. The node recomputes the admitted commitment
+	// from them, and the caller must be one of them.
+	ReplicaSet [][]byte `protobuf:"bytes,5,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`
+	// The caller's replica certificate (ADR-084 Amendment 2): provider-signed, naming the node key that signs the request.
+	ReplicaCertificate []byte `protobuf:"bytes,6,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *RepairAnswerRequest) Reset() {
+	*x = RepairAnswerRequest{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairAnswerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairAnswerRequest) ProtoMessage() {}
+
+func (x *RepairAnswerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairAnswerRequest.ProtoReflect.Descriptor instead.
+func (*RepairAnswerRequest) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *RepairAnswerRequest) GetQueueId() []byte {
+	if x != nil {
+		return x.QueueId
+	}
+	return nil
+}
+
+func (x *RepairAnswerRequest) GetProducerKey() []byte {
+	if x != nil {
+		return x.ProducerKey
+	}
+	return nil
+}
+
+func (x *RepairAnswerRequest) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *RepairAnswerRequest) GetChallenge() []byte {
+	if x != nil {
+		return x.Challenge
+	}
+	return nil
+}
+
+func (x *RepairAnswerRequest) GetReplicaSet() [][]byte {
+	if x != nil {
+		return x.ReplicaSet
+	}
+	return nil
+}
+
+func (x *RepairAnswerRequest) GetReplicaCertificate() []byte {
+	if x != nil {
+		return x.ReplicaCertificate
+	}
+	return nil
+}
+
+// found is false when this replica does not hold the sequence; then nothing else is set.
+type RepairAnswerResponse struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Found              bool                   `protobuf:"varint,1,opt,name=found,proto3" json:"found,omitempty"`
+	EntryHash          []byte                 `protobuf:"bytes,2,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"`                            // 32 bytes
+	Height             uint64                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                                  // finalized height the answer was read at
+	ReplicaKey         []byte                 `protobuf:"bytes,4,opt,name=replica_key,json=replicaKey,proto3" json:"replica_key,omitempty"`                         // 32 bytes, the node key that signs
+	Provider           []byte                 `protobuf:"bytes,5,opt,name=provider,proto3" json:"provider,omitempty"`                                               // 32 bytes, the provider account the node key is listed under
+	Signature          []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`                                             // 64 bytes over RepairAnswerMessage
+	ReplicaCertificate []byte                 `protobuf:"bytes,7,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"` // the node's certificate, signed by the provider's present key (QG99); empty when refused
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *RepairAnswerResponse) Reset() {
+	*x = RepairAnswerResponse{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairAnswerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairAnswerResponse) ProtoMessage() {}
+
+func (x *RepairAnswerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairAnswerResponse.ProtoReflect.Descriptor instead.
+func (*RepairAnswerResponse) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *RepairAnswerResponse) GetFound() bool {
+	if x != nil {
+		return x.Found
+	}
+	return false
+}
+
+func (x *RepairAnswerResponse) GetEntryHash() []byte {
+	if x != nil {
+		return x.EntryHash
+	}
+	return nil
+}
+
+func (x *RepairAnswerResponse) GetHeight() uint64 {
+	if x != nil {
+		return x.Height
+	}
+	return 0
+}
+
+func (x *RepairAnswerResponse) GetReplicaKey() []byte {
+	if x != nil {
+		return x.ReplicaKey
+	}
+	return nil
+}
+
+func (x *RepairAnswerResponse) GetProvider() []byte {
+	if x != nil {
+		return x.Provider
+	}
+	return nil
+}
+
+func (x *RepairAnswerResponse) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *RepairAnswerResponse) GetReplicaCertificate() []byte {
+	if x != nil {
+		return x.ReplicaCertificate
+	}
+	return nil
+}
+
+type RepairReadRequest struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	QueueId            []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey        []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
+	FromSequence       uint64                 `protobuf:"varint,3,opt,name=from_sequence,json=fromSequence,proto3" json:"from_sequence,omitempty"`
+	MaxEntries         uint32                 `protobuf:"varint,4,opt,name=max_entries,json=maxEntries,proto3" json:"max_entries,omitempty"`                        // the node caps this too
+	MaxBytes           uint32                 `protobuf:"varint,5,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`                              // the node caps this too; a body larger than the cap ends the run
+	ReplicaSet         [][]byte               `protobuf:"bytes,6,rep,name=replica_set,json=replicaSet,proto3" json:"replica_set,omitempty"`                         // as in RepairAnswerRequest
+	ReplicaCertificate []byte                 `protobuf:"bytes,7,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"` // as in RepairAnswerRequest
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *RepairReadRequest) Reset() {
+	*x = RepairReadRequest{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairReadRequest) ProtoMessage() {}
+
+func (x *RepairReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairReadRequest.ProtoReflect.Descriptor instead.
+func (*RepairReadRequest) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *RepairReadRequest) GetQueueId() []byte {
+	if x != nil {
+		return x.QueueId
+	}
+	return nil
+}
+
+func (x *RepairReadRequest) GetProducerKey() []byte {
+	if x != nil {
+		return x.ProducerKey
+	}
+	return nil
+}
+
+func (x *RepairReadRequest) GetFromSequence() uint64 {
+	if x != nil {
+		return x.FromSequence
+	}
+	return 0
+}
+
+func (x *RepairReadRequest) GetMaxEntries() uint32 {
+	if x != nil {
+		return x.MaxEntries
+	}
+	return 0
+}
+
+func (x *RepairReadRequest) GetMaxBytes() uint32 {
+	if x != nil {
+		return x.MaxBytes
+	}
+	return 0
+}
+
+func (x *RepairReadRequest) GetReplicaSet() [][]byte {
+	if x != nil {
+		return x.ReplicaSet
+	}
+	return nil
+}
+
+func (x *RepairReadRequest) GetReplicaCertificate() []byte {
+	if x != nil {
+		return x.ReplicaCertificate
+	}
+	return nil
+}
+
+// The entries from from_sequence on, in order, with no hole. A body is only as trusted as
+// its producer signature and entry hash, which the behind replica checks itself.
+type RepairReadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Bodies        []*RepairBody          `protobuf:"bytes,1,rep,name=bodies,proto3" json:"bodies,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RepairReadResponse) Reset() {
+	*x = RepairReadResponse{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairReadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairReadResponse) ProtoMessage() {}
+
+func (x *RepairReadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairReadResponse.ProtoReflect.Descriptor instead.
+func (*RepairReadResponse) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *RepairReadResponse) GetBodies() []*RepairBody {
+	if x != nil {
+		return x.Bodies
+	}
+	return nil
+}
+
+type RepairBody struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Sequence          uint64                 `protobuf:"varint,1,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	PrevEntryHash     []byte                 `protobuf:"bytes,2,opt,name=prev_entry_hash,json=prevEntryHash,proto3" json:"prev_entry_hash,omitempty"`
+	Group             []byte                 `protobuf:"bytes,3,opt,name=group,proto3" json:"group,omitempty"`
+	PayloadHash       []byte                 `protobuf:"bytes,4,opt,name=payload_hash,json=payloadHash,proto3" json:"payload_hash,omitempty"`
+	CiphertextHash    []byte                 `protobuf:"bytes,5,opt,name=ciphertext_hash,json=ciphertextHash,proto3" json:"ciphertext_hash,omitempty"`
+	Deadline          uint64                 `protobuf:"varint,6,opt,name=deadline,proto3" json:"deadline,omitempty"`
+	ProducerSignature []byte                 `protobuf:"bytes,7,opt,name=producer_signature,json=producerSignature,proto3" json:"producer_signature,omitempty"`
+	Ciphertext        []byte                 `protobuf:"bytes,8,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *RepairBody) Reset() {
+	*x = RepairBody{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairBody) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairBody) ProtoMessage() {}
+
+func (x *RepairBody) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairBody.ProtoReflect.Descriptor instead.
+func (*RepairBody) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *RepairBody) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *RepairBody) GetPrevEntryHash() []byte {
+	if x != nil {
+		return x.PrevEntryHash
+	}
+	return nil
+}
+
+func (x *RepairBody) GetGroup() []byte {
+	if x != nil {
+		return x.Group
+	}
+	return nil
+}
+
+func (x *RepairBody) GetPayloadHash() []byte {
+	if x != nil {
+		return x.PayloadHash
+	}
+	return nil
+}
+
+func (x *RepairBody) GetCiphertextHash() []byte {
+	if x != nil {
+		return x.CiphertextHash
+	}
+	return nil
+}
+
+func (x *RepairBody) GetDeadline() uint64 {
+	if x != nil {
+		return x.Deadline
+	}
+	return 0
+}
+
+func (x *RepairBody) GetProducerSignature() []byte {
+	if x != nil {
+		return x.ProducerSignature
+	}
+	return nil
+}
+
+func (x *RepairBody) GetCiphertext() []byte {
+	if x != nil {
+		return x.Ciphertext
+	}
+	return nil
+}
+
 type AppendRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	QueueId            []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
@@ -39,13 +459,17 @@ type AppendRequest struct {
 	CompositePublicKey []byte                 `protobuf:"bytes,9,opt,name=composite_public_key,json=compositePublicKey,proto3" json:"composite_public_key,omitempty"`
 	ProducerSignature  []byte                 `protobuf:"bytes,10,opt,name=producer_signature,json=producerSignature,proto3" json:"producer_signature,omitempty"`
 	Ciphertext         []byte                 `protobuf:"bytes,11,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// QG56: set only on a repair. The challenge is one the behind replica issued and has not used.
+	RepairChallenge  []byte         `protobuf:"bytes,12,opt,name=repair_challenge,json=repairChallenge,proto3" json:"repair_challenge,omitempty"`      // 32 bytes
+	Repair           []*RepairEntry `protobuf:"bytes,13,rep,name=repair,proto3" json:"repair,omitempty"`                                               // the quorum proof for this entry (one entry per request)
+	RepairReplicaSet [][]byte       `protobuf:"bytes,14,rep,name=repair_replica_set,json=repairReplicaSet,proto3" json:"repair_replica_set,omitempty"` // the five provider accounts; recomputes the admitted commitment
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *AppendRequest) Reset() {
 	*x = AppendRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[0]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57,7 +481,7 @@ func (x *AppendRequest) String() string {
 func (*AppendRequest) ProtoMessage() {}
 
 func (x *AppendRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[0]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -70,7 +494,7 @@ func (x *AppendRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendRequest.ProtoReflect.Descriptor instead.
 func (*AppendRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{0}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *AppendRequest) GetQueueId() []byte {
@@ -150,6 +574,160 @@ func (x *AppendRequest) GetCiphertext() []byte {
 	return nil
 }
 
+func (x *AppendRequest) GetRepairChallenge() []byte {
+	if x != nil {
+		return x.RepairChallenge
+	}
+	return nil
+}
+
+func (x *AppendRequest) GetRepair() []*RepairEntry {
+	if x != nil {
+		return x.Repair
+	}
+	return nil
+}
+
+func (x *AppendRequest) GetRepairReplicaSet() [][]byte {
+	if x != nil {
+		return x.RepairReplicaSet
+	}
+	return nil
+}
+
+// QG56: proof that an entry is held by a quorum, for a replica that is behind. Only a repair
+// Append carries it. Each confirmation is the healthy replica's signature over the repair
+// message (queuereplica-style domain, see ADR-084 Amendment 2), which names the challenge,
+// the sequence, the entry hash and a recent finalized height.
+type RepairConfirmation struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Provider      []byte                 `protobuf:"bytes,1,opt,name=provider,proto3" json:"provider,omitempty"`                       // 32-byte provider account
+	ReplicaKey    []byte                 `protobuf:"bytes,2,opt,name=replica_key,json=replicaKey,proto3" json:"replica_key,omitempty"` // 32-byte node key that signed
+	Height        uint64                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                          // finalized height the answer was made at
+	Signature     []byte                 `protobuf:"bytes,4,opt,name=signature,proto3" json:"signature,omitempty"`                     // 64 bytes over the repair message
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RepairConfirmation) Reset() {
+	*x = RepairConfirmation{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairConfirmation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairConfirmation) ProtoMessage() {}
+
+func (x *RepairConfirmation) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairConfirmation.ProtoReflect.Descriptor instead.
+func (*RepairConfirmation) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *RepairConfirmation) GetProvider() []byte {
+	if x != nil {
+		return x.Provider
+	}
+	return nil
+}
+
+func (x *RepairConfirmation) GetReplicaKey() []byte {
+	if x != nil {
+		return x.ReplicaKey
+	}
+	return nil
+}
+
+func (x *RepairConfirmation) GetHeight() uint64 {
+	if x != nil {
+		return x.Height
+	}
+	return 0
+}
+
+func (x *RepairConfirmation) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+// One entry of a repair batch: the replayed entry with its quorum confirmations.
+type RepairEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Sequence      uint64                 `protobuf:"varint,1,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	EntryHash     []byte                 `protobuf:"bytes,2,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"` // 32 bytes; must equal the hash of the entry below
+	Confirmations []*RepairConfirmation  `protobuf:"bytes,3,rep,name=confirmations,proto3" json:"confirmations,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RepairEntry) Reset() {
+	*x = RepairEntry{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepairEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepairEntry) ProtoMessage() {}
+
+func (x *RepairEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepairEntry.ProtoReflect.Descriptor instead.
+func (*RepairEntry) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *RepairEntry) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *RepairEntry) GetEntryHash() []byte {
+	if x != nil {
+		return x.EntryHash
+	}
+	return nil
+}
+
+func (x *RepairEntry) GetConfirmations() []*RepairConfirmation {
+	if x != nil {
+		return x.Confirmations
+	}
+	return nil
+}
+
 type AppendResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Result string                 `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"` // "stored" or "already_stored"
@@ -165,7 +743,7 @@ type AppendResponse struct {
 
 func (x *AppendResponse) Reset() {
 	*x = AppendResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[1]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -177,7 +755,7 @@ func (x *AppendResponse) String() string {
 func (*AppendResponse) ProtoMessage() {}
 
 func (x *AppendResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[1]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -190,7 +768,7 @@ func (x *AppendResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendResponse.ProtoReflect.Descriptor instead.
 func (*AppendResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{1}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *AppendResponse) GetResult() string {
@@ -233,7 +811,7 @@ type ReceiveRequest struct {
 
 func (x *ReceiveRequest) Reset() {
 	*x = ReceiveRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[2]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -245,7 +823,7 @@ func (x *ReceiveRequest) String() string {
 func (*ReceiveRequest) ProtoMessage() {}
 
 func (x *ReceiveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[2]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -258,7 +836,7 @@ func (x *ReceiveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReceiveRequest.ProtoReflect.Descriptor instead.
 func (*ReceiveRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{2}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ReceiveRequest) GetQueueId() []byte {
@@ -308,7 +886,7 @@ type ReceiveResponse struct {
 
 func (x *ReceiveResponse) Reset() {
 	*x = ReceiveResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[3]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -320,7 +898,7 @@ func (x *ReceiveResponse) String() string {
 func (*ReceiveResponse) ProtoMessage() {}
 
 func (x *ReceiveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[3]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -333,7 +911,7 @@ func (x *ReceiveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReceiveResponse.ProtoReflect.Descriptor instead.
 func (*ReceiveResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{3}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ReceiveResponse) GetSequence() uint64 {
@@ -409,7 +987,7 @@ type AckRequest struct {
 
 func (x *AckRequest) Reset() {
 	*x = AckRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[4]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -421,7 +999,7 @@ func (x *AckRequest) String() string {
 func (*AckRequest) ProtoMessage() {}
 
 func (x *AckRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[4]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -434,7 +1012,7 @@ func (x *AckRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckRequest.ProtoReflect.Descriptor instead.
 func (*AckRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{4}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *AckRequest) GetQueueId() []byte {
@@ -481,7 +1059,7 @@ type AckResponse struct {
 
 func (x *AckResponse) Reset() {
 	*x = AckResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[5]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -493,7 +1071,7 @@ func (x *AckResponse) String() string {
 func (*AckResponse) ProtoMessage() {}
 
 func (x *AckResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[5]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -506,7 +1084,7 @@ func (x *AckResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckResponse.ProtoReflect.Descriptor instead.
 func (*AckResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{5}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *AckResponse) GetResult() string {
@@ -526,7 +1104,7 @@ type DeadLettersRequest struct {
 
 func (x *DeadLettersRequest) Reset() {
 	*x = DeadLettersRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[6]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -538,7 +1116,7 @@ func (x *DeadLettersRequest) String() string {
 func (*DeadLettersRequest) ProtoMessage() {}
 
 func (x *DeadLettersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[6]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -551,7 +1129,7 @@ func (x *DeadLettersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLettersRequest.ProtoReflect.Descriptor instead.
 func (*DeadLettersRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{6}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DeadLettersRequest) GetQueueId() []byte {
@@ -577,7 +1155,7 @@ type DeadLettersResponse struct {
 
 func (x *DeadLettersResponse) Reset() {
 	*x = DeadLettersResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[7]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -589,7 +1167,7 @@ func (x *DeadLettersResponse) String() string {
 func (*DeadLettersResponse) ProtoMessage() {}
 
 func (x *DeadLettersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[7]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -602,7 +1180,7 @@ func (x *DeadLettersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLettersResponse.ProtoReflect.Descriptor instead.
 func (*DeadLettersResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{7}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DeadLettersResponse) GetSequences() []uint64 {
@@ -624,7 +1202,7 @@ type DeadLetterReadRequest struct {
 
 func (x *DeadLetterReadRequest) Reset() {
 	*x = DeadLetterReadRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[8]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -636,7 +1214,7 @@ func (x *DeadLetterReadRequest) String() string {
 func (*DeadLetterReadRequest) ProtoMessage() {}
 
 func (x *DeadLetterReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[8]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -649,7 +1227,7 @@ func (x *DeadLetterReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLetterReadRequest.ProtoReflect.Descriptor instead.
 func (*DeadLetterReadRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{8}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DeadLetterReadRequest) GetQueueId() []byte {
@@ -688,7 +1266,7 @@ type DeadLetterReadResponse struct {
 
 func (x *DeadLetterReadResponse) Reset() {
 	*x = DeadLetterReadResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[9]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -700,7 +1278,7 @@ func (x *DeadLetterReadResponse) String() string {
 func (*DeadLetterReadResponse) ProtoMessage() {}
 
 func (x *DeadLetterReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[9]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -713,7 +1291,7 @@ func (x *DeadLetterReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLetterReadResponse.ProtoReflect.Descriptor instead.
 func (*DeadLetterReadResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{9}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *DeadLetterReadResponse) GetEntries() []*ReceiveResponse {
@@ -756,7 +1334,7 @@ type HeldEntryRequest struct {
 
 func (x *HeldEntryRequest) Reset() {
 	*x = HeldEntryRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[10]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -768,7 +1346,7 @@ func (x *HeldEntryRequest) String() string {
 func (*HeldEntryRequest) ProtoMessage() {}
 
 func (x *HeldEntryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[10]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -781,7 +1359,7 @@ func (x *HeldEntryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeldEntryRequest.ProtoReflect.Descriptor instead.
 func (*HeldEntryRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{10}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HeldEntryRequest) GetQueueId() []byte {
@@ -853,7 +1431,7 @@ type HeldEntryResponse struct {
 
 func (x *HeldEntryResponse) Reset() {
 	*x = HeldEntryResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[11]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -865,7 +1443,7 @@ func (x *HeldEntryResponse) String() string {
 func (*HeldEntryResponse) ProtoMessage() {}
 
 func (x *HeldEntryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[11]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -878,7 +1456,7 @@ func (x *HeldEntryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeldEntryResponse.ProtoReflect.Descriptor instead.
 func (*HeldEntryResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{11}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *HeldEntryResponse) GetHeld() bool {
@@ -910,7 +1488,7 @@ type ReplicaCertificateRequest struct {
 
 func (x *ReplicaCertificateRequest) Reset() {
 	*x = ReplicaCertificateRequest{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[12]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -922,7 +1500,7 @@ func (x *ReplicaCertificateRequest) String() string {
 func (*ReplicaCertificateRequest) ProtoMessage() {}
 
 func (x *ReplicaCertificateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[12]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -935,7 +1513,7 @@ func (x *ReplicaCertificateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicaCertificateRequest.ProtoReflect.Descriptor instead.
 func (*ReplicaCertificateRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{12}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{19}
 }
 
 // The provider's certificate for this node's key (ADR-084 amendment 1). The producer
@@ -955,7 +1533,7 @@ type ReplicaCertificateResponse struct {
 
 func (x *ReplicaCertificateResponse) Reset() {
 	*x = ReplicaCertificateResponse{}
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[13]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -967,7 +1545,7 @@ func (x *ReplicaCertificateResponse) String() string {
 func (*ReplicaCertificateResponse) ProtoMessage() {}
 
 func (x *ReplicaCertificateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[13]
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -980,7 +1558,7 @@ func (x *ReplicaCertificateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicaCertificateResponse.ProtoReflect.Descriptor instead.
 func (*ReplicaCertificateResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{13}
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ReplicaCertificateResponse) GetGenesis() []byte {
@@ -1036,7 +1614,49 @@ var File_openinfra_queue_v1_queue_proto protoreflect.FileDescriptor
 
 const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\n" +
-	"\x1eopeninfra/queue/v1/queue.proto\x12\x12openinfra.queue.v1\"\x90\x03\n" +
+	"\x1eopeninfra/queue/v1/queue.proto\x12\x12openinfra.queue.v1\"\xdf\x01\n" +
+	"\x13RepairAnswerRequest\x12\x19\n" +
+	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
+	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +
+	"\bsequence\x18\x03 \x01(\x04R\bsequence\x12\x1c\n" +
+	"\tchallenge\x18\x04 \x01(\fR\tchallenge\x12\x1f\n" +
+	"\vreplica_set\x18\x05 \x03(\fR\n" +
+	"replicaSet\x12/\n" +
+	"\x13replica_certificate\x18\x06 \x01(\fR\x12replicaCertificate\"\xef\x01\n" +
+	"\x14RepairAnswerResponse\x12\x14\n" +
+	"\x05found\x18\x01 \x01(\bR\x05found\x12\x1d\n" +
+	"\n" +
+	"entry_hash\x18\x02 \x01(\fR\tentryHash\x12\x16\n" +
+	"\x06height\x18\x03 \x01(\x04R\x06height\x12\x1f\n" +
+	"\vreplica_key\x18\x04 \x01(\fR\n" +
+	"replicaKey\x12\x1a\n" +
+	"\bprovider\x18\x05 \x01(\fR\bprovider\x12\x1c\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\x12/\n" +
+	"\x13replica_certificate\x18\a \x01(\fR\x12replicaCertificate\"\x86\x02\n" +
+	"\x11RepairReadRequest\x12\x19\n" +
+	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
+	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12#\n" +
+	"\rfrom_sequence\x18\x03 \x01(\x04R\ffromSequence\x12\x1f\n" +
+	"\vmax_entries\x18\x04 \x01(\rR\n" +
+	"maxEntries\x12\x1b\n" +
+	"\tmax_bytes\x18\x05 \x01(\rR\bmaxBytes\x12\x1f\n" +
+	"\vreplica_set\x18\x06 \x03(\fR\n" +
+	"replicaSet\x12/\n" +
+	"\x13replica_certificate\x18\a \x01(\fR\x12replicaCertificate\"L\n" +
+	"\x12RepairReadResponse\x126\n" +
+	"\x06bodies\x18\x01 \x03(\v2\x1e.openinfra.queue.v1.RepairBodyR\x06bodies\"\x9d\x02\n" +
+	"\n" +
+	"RepairBody\x12\x1a\n" +
+	"\bsequence\x18\x01 \x01(\x04R\bsequence\x12&\n" +
+	"\x0fprev_entry_hash\x18\x02 \x01(\fR\rprevEntryHash\x12\x14\n" +
+	"\x05group\x18\x03 \x01(\fR\x05group\x12!\n" +
+	"\fpayload_hash\x18\x04 \x01(\fR\vpayloadHash\x12'\n" +
+	"\x0fciphertext_hash\x18\x05 \x01(\fR\x0eciphertextHash\x12\x1a\n" +
+	"\bdeadline\x18\x06 \x01(\x04R\bdeadline\x12-\n" +
+	"\x12producer_signature\x18\a \x01(\fR\x11producerSignature\x12\x1e\n" +
+	"\n" +
+	"ciphertext\x18\b \x01(\fR\n" +
+	"ciphertext\"\xa2\x04\n" +
 	"\rAppendRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +
@@ -1051,7 +1671,21 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	" \x01(\fR\x11producerSignature\x12\x1e\n" +
 	"\n" +
 	"ciphertext\x18\v \x01(\fR\n" +
-	"ciphertext\"\x7f\n" +
+	"ciphertext\x12)\n" +
+	"\x10repair_challenge\x18\f \x01(\fR\x0frepairChallenge\x127\n" +
+	"\x06repair\x18\r \x03(\v2\x1f.openinfra.queue.v1.RepairEntryR\x06repair\x12,\n" +
+	"\x12repair_replica_set\x18\x0e \x03(\fR\x10repairReplicaSet\"\x87\x01\n" +
+	"\x12RepairConfirmation\x12\x1a\n" +
+	"\bprovider\x18\x01 \x01(\fR\bprovider\x12\x1f\n" +
+	"\vreplica_key\x18\x02 \x01(\fR\n" +
+	"replicaKey\x12\x16\n" +
+	"\x06height\x18\x03 \x01(\x04R\x06height\x12\x1c\n" +
+	"\tsignature\x18\x04 \x01(\fR\tsignature\"\x96\x01\n" +
+	"\vRepairEntry\x12\x1a\n" +
+	"\bsequence\x18\x01 \x01(\x04R\bsequence\x12\x1d\n" +
+	"\n" +
+	"entry_hash\x18\x02 \x01(\fR\tentryHash\x12L\n" +
+	"\rconfirmations\x18\x03 \x03(\v2&.openinfra.queue.v1.RepairConfirmationR\rconfirmations\"\x7f\n" +
 	"\x0eAppendResponse\x12\x16\n" +
 	"\x06result\x18\x01 \x01(\tR\x06result\x12\x1f\n" +
 	"\vreplica_key\x18\x02 \x01(\fR\n" +
@@ -1121,7 +1755,7 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\apurpose\x18\x04 \x01(\tR\apurpose\x12\x1b\n" +
 	"\tissued_at\x18\x05 \x01(\x04R\bissuedAt\x12\x1b\n" +
 	"\tnot_after\x18\x06 \x01(\x04R\bnotAfter\x12\x1c\n" +
-	"\tsignature\x18\a \x01(\fR\tsignature2\x93\x05\n" +
+	"\tsignature\x18\a \x01(\fR\tsignature2\xd3\x06\n" +
 	"\fQueueService\x12O\n" +
 	"\x06Append\x12!.openinfra.queue.v1.AppendRequest\x1a\".openinfra.queue.v1.AppendResponse\x12R\n" +
 	"\aReceive\x12\".openinfra.queue.v1.ReceiveRequest\x1a#.openinfra.queue.v1.ReceiveResponse\x12F\n" +
@@ -1129,7 +1763,10 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\vDeadLetters\x12&.openinfra.queue.v1.DeadLettersRequest\x1a'.openinfra.queue.v1.DeadLettersResponse\x12g\n" +
 	"\x0eDeadLetterRead\x12).openinfra.queue.v1.DeadLetterReadRequest\x1a*.openinfra.queue.v1.DeadLetterReadResponse\x12X\n" +
 	"\tHeldEntry\x12$.openinfra.queue.v1.HeldEntryRequest\x1a%.openinfra.queue.v1.HeldEntryResponse\x12s\n" +
-	"\x12ReplicaCertificate\x12-.openinfra.queue.v1.ReplicaCertificateRequest\x1a..openinfra.queue.v1.ReplicaCertificateResponseBEZCgithub.com/openinfra/network/protocol/generated/go/queue/v1;queuev1b\x06proto3"
+	"\x12ReplicaCertificate\x12-.openinfra.queue.v1.ReplicaCertificateRequest\x1a..openinfra.queue.v1.ReplicaCertificateResponse\x12a\n" +
+	"\fRepairAnswer\x12'.openinfra.queue.v1.RepairAnswerRequest\x1a(.openinfra.queue.v1.RepairAnswerResponse\x12[\n" +
+	"\n" +
+	"RepairRead\x12%.openinfra.queue.v1.RepairReadRequest\x1a&.openinfra.queue.v1.RepairReadResponseBEZCgithub.com/openinfra/network/protocol/generated/go/queue/v1;queuev1b\x06proto3"
 
 var (
 	file_openinfra_queue_v1_queue_proto_rawDescOnce sync.Once
@@ -1143,44 +1780,58 @@ func file_openinfra_queue_v1_queue_proto_rawDescGZIP() []byte {
 	return file_openinfra_queue_v1_queue_proto_rawDescData
 }
 
-var file_openinfra_queue_v1_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_openinfra_queue_v1_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_openinfra_queue_v1_queue_proto_goTypes = []any{
-	(*AppendRequest)(nil),              // 0: openinfra.queue.v1.AppendRequest
-	(*AppendResponse)(nil),             // 1: openinfra.queue.v1.AppendResponse
-	(*ReceiveRequest)(nil),             // 2: openinfra.queue.v1.ReceiveRequest
-	(*ReceiveResponse)(nil),            // 3: openinfra.queue.v1.ReceiveResponse
-	(*AckRequest)(nil),                 // 4: openinfra.queue.v1.AckRequest
-	(*AckResponse)(nil),                // 5: openinfra.queue.v1.AckResponse
-	(*DeadLettersRequest)(nil),         // 6: openinfra.queue.v1.DeadLettersRequest
-	(*DeadLettersResponse)(nil),        // 7: openinfra.queue.v1.DeadLettersResponse
-	(*DeadLetterReadRequest)(nil),      // 8: openinfra.queue.v1.DeadLetterReadRequest
-	(*DeadLetterReadResponse)(nil),     // 9: openinfra.queue.v1.DeadLetterReadResponse
-	(*HeldEntryRequest)(nil),           // 10: openinfra.queue.v1.HeldEntryRequest
-	(*HeldEntryResponse)(nil),          // 11: openinfra.queue.v1.HeldEntryResponse
-	(*ReplicaCertificateRequest)(nil),  // 12: openinfra.queue.v1.ReplicaCertificateRequest
-	(*ReplicaCertificateResponse)(nil), // 13: openinfra.queue.v1.ReplicaCertificateResponse
+	(*RepairAnswerRequest)(nil),        // 0: openinfra.queue.v1.RepairAnswerRequest
+	(*RepairAnswerResponse)(nil),       // 1: openinfra.queue.v1.RepairAnswerResponse
+	(*RepairReadRequest)(nil),          // 2: openinfra.queue.v1.RepairReadRequest
+	(*RepairReadResponse)(nil),         // 3: openinfra.queue.v1.RepairReadResponse
+	(*RepairBody)(nil),                 // 4: openinfra.queue.v1.RepairBody
+	(*AppendRequest)(nil),              // 5: openinfra.queue.v1.AppendRequest
+	(*RepairConfirmation)(nil),         // 6: openinfra.queue.v1.RepairConfirmation
+	(*RepairEntry)(nil),                // 7: openinfra.queue.v1.RepairEntry
+	(*AppendResponse)(nil),             // 8: openinfra.queue.v1.AppendResponse
+	(*ReceiveRequest)(nil),             // 9: openinfra.queue.v1.ReceiveRequest
+	(*ReceiveResponse)(nil),            // 10: openinfra.queue.v1.ReceiveResponse
+	(*AckRequest)(nil),                 // 11: openinfra.queue.v1.AckRequest
+	(*AckResponse)(nil),                // 12: openinfra.queue.v1.AckResponse
+	(*DeadLettersRequest)(nil),         // 13: openinfra.queue.v1.DeadLettersRequest
+	(*DeadLettersResponse)(nil),        // 14: openinfra.queue.v1.DeadLettersResponse
+	(*DeadLetterReadRequest)(nil),      // 15: openinfra.queue.v1.DeadLetterReadRequest
+	(*DeadLetterReadResponse)(nil),     // 16: openinfra.queue.v1.DeadLetterReadResponse
+	(*HeldEntryRequest)(nil),           // 17: openinfra.queue.v1.HeldEntryRequest
+	(*HeldEntryResponse)(nil),          // 18: openinfra.queue.v1.HeldEntryResponse
+	(*ReplicaCertificateRequest)(nil),  // 19: openinfra.queue.v1.ReplicaCertificateRequest
+	(*ReplicaCertificateResponse)(nil), // 20: openinfra.queue.v1.ReplicaCertificateResponse
 }
 var file_openinfra_queue_v1_queue_proto_depIdxs = []int32{
-	3,  // 0: openinfra.queue.v1.DeadLetterReadResponse.entries:type_name -> openinfra.queue.v1.ReceiveResponse
-	0,  // 1: openinfra.queue.v1.QueueService.Append:input_type -> openinfra.queue.v1.AppendRequest
-	2,  // 2: openinfra.queue.v1.QueueService.Receive:input_type -> openinfra.queue.v1.ReceiveRequest
-	4,  // 3: openinfra.queue.v1.QueueService.Ack:input_type -> openinfra.queue.v1.AckRequest
-	6,  // 4: openinfra.queue.v1.QueueService.DeadLetters:input_type -> openinfra.queue.v1.DeadLettersRequest
-	8,  // 5: openinfra.queue.v1.QueueService.DeadLetterRead:input_type -> openinfra.queue.v1.DeadLetterReadRequest
-	10, // 6: openinfra.queue.v1.QueueService.HeldEntry:input_type -> openinfra.queue.v1.HeldEntryRequest
-	12, // 7: openinfra.queue.v1.QueueService.ReplicaCertificate:input_type -> openinfra.queue.v1.ReplicaCertificateRequest
-	1,  // 8: openinfra.queue.v1.QueueService.Append:output_type -> openinfra.queue.v1.AppendResponse
-	3,  // 9: openinfra.queue.v1.QueueService.Receive:output_type -> openinfra.queue.v1.ReceiveResponse
-	5,  // 10: openinfra.queue.v1.QueueService.Ack:output_type -> openinfra.queue.v1.AckResponse
-	7,  // 11: openinfra.queue.v1.QueueService.DeadLetters:output_type -> openinfra.queue.v1.DeadLettersResponse
-	9,  // 12: openinfra.queue.v1.QueueService.DeadLetterRead:output_type -> openinfra.queue.v1.DeadLetterReadResponse
-	11, // 13: openinfra.queue.v1.QueueService.HeldEntry:output_type -> openinfra.queue.v1.HeldEntryResponse
-	13, // 14: openinfra.queue.v1.QueueService.ReplicaCertificate:output_type -> openinfra.queue.v1.ReplicaCertificateResponse
-	8,  // [8:15] is the sub-list for method output_type
-	1,  // [1:8] is the sub-list for method input_type
-	1,  // [1:1] is the sub-list for extension type_name
-	1,  // [1:1] is the sub-list for extension extendee
-	0,  // [0:1] is the sub-list for field type_name
+	4,  // 0: openinfra.queue.v1.RepairReadResponse.bodies:type_name -> openinfra.queue.v1.RepairBody
+	7,  // 1: openinfra.queue.v1.AppendRequest.repair:type_name -> openinfra.queue.v1.RepairEntry
+	6,  // 2: openinfra.queue.v1.RepairEntry.confirmations:type_name -> openinfra.queue.v1.RepairConfirmation
+	10, // 3: openinfra.queue.v1.DeadLetterReadResponse.entries:type_name -> openinfra.queue.v1.ReceiveResponse
+	5,  // 4: openinfra.queue.v1.QueueService.Append:input_type -> openinfra.queue.v1.AppendRequest
+	9,  // 5: openinfra.queue.v1.QueueService.Receive:input_type -> openinfra.queue.v1.ReceiveRequest
+	11, // 6: openinfra.queue.v1.QueueService.Ack:input_type -> openinfra.queue.v1.AckRequest
+	13, // 7: openinfra.queue.v1.QueueService.DeadLetters:input_type -> openinfra.queue.v1.DeadLettersRequest
+	15, // 8: openinfra.queue.v1.QueueService.DeadLetterRead:input_type -> openinfra.queue.v1.DeadLetterReadRequest
+	17, // 9: openinfra.queue.v1.QueueService.HeldEntry:input_type -> openinfra.queue.v1.HeldEntryRequest
+	19, // 10: openinfra.queue.v1.QueueService.ReplicaCertificate:input_type -> openinfra.queue.v1.ReplicaCertificateRequest
+	0,  // 11: openinfra.queue.v1.QueueService.RepairAnswer:input_type -> openinfra.queue.v1.RepairAnswerRequest
+	2,  // 12: openinfra.queue.v1.QueueService.RepairRead:input_type -> openinfra.queue.v1.RepairReadRequest
+	8,  // 13: openinfra.queue.v1.QueueService.Append:output_type -> openinfra.queue.v1.AppendResponse
+	10, // 14: openinfra.queue.v1.QueueService.Receive:output_type -> openinfra.queue.v1.ReceiveResponse
+	12, // 15: openinfra.queue.v1.QueueService.Ack:output_type -> openinfra.queue.v1.AckResponse
+	14, // 16: openinfra.queue.v1.QueueService.DeadLetters:output_type -> openinfra.queue.v1.DeadLettersResponse
+	16, // 17: openinfra.queue.v1.QueueService.DeadLetterRead:output_type -> openinfra.queue.v1.DeadLetterReadResponse
+	18, // 18: openinfra.queue.v1.QueueService.HeldEntry:output_type -> openinfra.queue.v1.HeldEntryResponse
+	20, // 19: openinfra.queue.v1.QueueService.ReplicaCertificate:output_type -> openinfra.queue.v1.ReplicaCertificateResponse
+	1,  // 20: openinfra.queue.v1.QueueService.RepairAnswer:output_type -> openinfra.queue.v1.RepairAnswerResponse
+	3,  // 21: openinfra.queue.v1.QueueService.RepairRead:output_type -> openinfra.queue.v1.RepairReadResponse
+	13, // [13:22] is the sub-list for method output_type
+	4,  // [4:13] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_queue_v1_queue_proto_init() }
@@ -1194,7 +1845,7 @@ func file_openinfra_queue_v1_queue_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_queue_v1_queue_proto_rawDesc), len(file_openinfra_queue_v1_queue_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

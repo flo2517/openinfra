@@ -434,6 +434,9 @@ pub struct BatchWriter<S: BatchStore> {
     /// Where each container's lines were last sealed (SG52). A container with no entry is unknown,
     /// and the restart declares a gap for it. Kept in step with the recorded state.
     positions: Positions,
+    /// Whether the positions file was read for the recorded state (SG60). Unknown positions are not
+    /// the same as none: a container absent from known positions never sealed a line.
+    positions_known: bool,
     /// The segment this run writes in (OW1b), opened by the first batch of the run. Its
     /// predecessor is named by that first batch only: cleared once a batch of the segment is
     /// sealed into the pending file.
@@ -518,6 +521,7 @@ impl<S: BatchStore> BatchWriter<S> {
             signer,
             state,
             positions: Positions::new(),
+            positions_known: false,
             run_segment: None,
             last_head_height: None,
             start_head_written: false,
@@ -542,6 +546,11 @@ impl<S: BatchStore> BatchWriter<S> {
         self.state.started.then_some(self.state.last_sequence)
     }
 
+    /// Whether the positions of the recorded state were read (SG60).
+    pub fn positions_known(&self) -> bool {
+        self.positions_known
+    }
+
     /// The positions of the recorded state (SG52). Empty when unknown: then each container is
     /// unknown and its restart declares a gap.
     pub fn positions(&self) -> &Positions {
@@ -550,7 +559,16 @@ impl<S: BatchStore> BatchWriter<S> {
 
     /// Takes the positions from the file that matches the recorded state. Unknown is empty.
     fn reload_positions(&mut self) {
-        self.positions = load_positions_file(&self.dir, self.recorded_last()).unwrap_or_default();
+        match load_positions_file(&self.dir, self.recorded_last()) {
+            Some(positions) => {
+                self.positions = positions;
+                self.positions_known = true;
+            }
+            None => {
+                self.positions = Positions::new();
+                self.positions_known = false;
+            }
+        }
     }
 
     /// Test only: the next segment this writer opens takes this id, so a test can name the

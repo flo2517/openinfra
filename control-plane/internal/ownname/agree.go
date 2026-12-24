@@ -31,6 +31,8 @@ const (
 func Agree(replies [Resolvers]Reply, want [32]byte) Outcome {
 	present, absent := 0, 0
 	for _, r := range replies {
+		// DN52: AD is not needed for a vote, or only signed domains could be used. The start check
+		// proves each resolver validates; a vote is an answer that is not SERVFAIL.
 		if !r.Answered || r.Servfail {
 			continue
 		}

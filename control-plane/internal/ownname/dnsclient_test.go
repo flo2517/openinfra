@@ -102,12 +102,12 @@ func (s *stub) serve() {
 		isCNAME := s.cname[qname]
 		s.mu.Unlock()
 
-		resp := []byte{q[0], q[1], 0x84, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}
+		resp := []byte{q[0], q[1], 0x84, 0x20, 0, 1, 0, 0, 0, 0, 0, 0} // AD: a validating resolver
 		var answers []byte
 		count := 0
 		switch {
 		case servfail:
-			resp[3] = 0x02 // SERVFAIL
+			resp[3] = 0x22 // SERVFAIL, AD kept
 		case qtype == typeCNAME && isCNAME:
 			answers = append(answers, 0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60)
 			target := encodeName("target.example.net")
@@ -124,7 +124,7 @@ func (s *stub) serve() {
 			}
 		case qtype == typeTXT || qtype == typeCNAME:
 			if !hasTXT && !isCNAME {
-				resp[3] = 0x03 // NXDOMAIN
+				resp[3] = 0x23 // NXDOMAIN, AD kept
 			}
 		}
 		resp[7] = byte(count)
