@@ -88,7 +88,7 @@ func issueTestLeaf(t *testing.T, ca *pki.CA, providerID string, now time.Time, t
 // recordTestLeaf records a leaf the way a join does: the serial, the provider, and the counter the provider holds now.
 func recordTestLeaf(t *testing.T, repository *memoryRepository, providerID string, issued pki.IssuedCertificate) {
 	t.Helper()
-	if err := repository.RecordCertificate(context.Background(), issued.Serial, providerID, repository.providerRotations[providerID]); err != nil {
+	if err := repository.RecordCertificate(context.Background(), issued.Serial, providerID, repository.providerRotations[providerID], issued.ExpiresAt); err != nil {
 		t.Fatalf("record leaf: %v", err)
 	}
 }
@@ -464,5 +464,40 @@ func TestCompleteJoinSendsNoCertificateWhenTheRecordFails(t *testing.T) {
 	}
 	if completed != nil {
 		t.Fatal("no certificate may be returned when its serial is not recorded")
+	}
+}
+
+// RA82: a join from a static identity (chain-verified, its name not a provider id) gets no leaf, and none is recorded.
+func TestCompleteJoinIssuesNoLeafToAStaticIdentity(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	ca := newFixtureCA(t)
+	staticCert, _ := issueTestLeaf(t, ca, "dev-agent-static", time.Now().UTC(), pki.DefaultLeafTTL)
+	repository := newMemoryRepository()
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.SetCertificateAuthority(ca)
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
+	completed, err := service.CompleteJoin(leafPeerContext(staticCert), &controlplanev1.CompleteJoinRequest{
+		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
+		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+		TlsPublicKey: tlsPub,
+	})
+	if err != nil {
+		t.Fatalf("complete join: %v", err)
+	}
+	if completed.GetCertificatePem() != "" {
+		t.Fatal("a static identity must get no certificate")
+	}
+	if len(repository.certificates) != 0 {
+		t.Fatalf("a static identity's join recorded %d certificate(s), want none", len(repository.certificates))
 	}
 }
