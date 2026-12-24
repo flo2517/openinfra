@@ -16864,8 +16864,17 @@ mod disk_floor_setting_tests {
     /// The floor setting replaces the default, and no setting goes under the hard minimum.
     #[test]
     fn a_disk_floor_setting_replaces_the_default_and_never_goes_under_two_gib() {
-        assert_eq!(disk_floor_for(None, 40 * 1024 * 1024 * 1024), 10 * 1024 * 1024 * 1024);
-        assert_eq!(disk_floor_for(Some(4 * 1024 * 1024 * 1024), 40 * 1024 * 1024 * 1024), 4 * 1024 * 1024 * 1024);
-        assert_eq!(disk_floor_for(Some(1024), 40 * 1024 * 1024 * 1024), DISK_FLOOR_HARD_MIN);
+        assert_eq!(
+            disk_floor_for(None, 40 * 1024 * 1024 * 1024),
+            10 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            disk_floor_for(Some(4 * 1024 * 1024 * 1024), 40 * 1024 * 1024 * 1024),
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            disk_floor_for(Some(1024), 40 * 1024 * 1024 * 1024),
+            DISK_FLOOR_HARD_MIN
+        );
     }
 }
