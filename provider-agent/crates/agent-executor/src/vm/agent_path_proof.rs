@@ -610,8 +610,12 @@ async fn agent_process_for_the_proof() {
         identity_dir.path().join("identity.key"),
     )
     .expect("identity");
+    // ADR-044 Amendment 8: an Agent in chain_mode off takes no new workload, so the proof child
+    // runs in verify, which takes work and needs no chain for a deploy.
+    let mut config = AgentConfig::default();
+    config.chain.chain_mode = agent_core::ChainMode::Verify;
     let server = AgentGrpcServer {
-        config: AgentConfig::default(),
+        config,
         event_bus,
         identity_manager: Arc::new(identity),
         inventory_manager: Arc::new(agent_inventory::InventoryManager::new()),
