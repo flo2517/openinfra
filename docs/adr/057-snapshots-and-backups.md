@@ -933,3 +933,39 @@ This list replaces the list under Amendment 8's "What the tenant checks before i
 
 - The mailbox route. The return record's container and the blob path of Amendment 8 rule 2 apply unchanged to a summary too large for an entry.
 - The retention of the summary after the tenant has committed the signed manifest. Amendment 8's seven days apply until it is decided.
+## Amendment 7 (Proposed): the order sequence floor, the tenant's read of it, and the restart limit
+
+Status: **Proposed**, for the security read before any code. An addition to Amendment 4 (which stays Accepted). It changes no signed bytes: the order and the PUT digest are the same. It fixes how a sequence is chosen and what a tenant does when it has lost its state.
+
+## Why
+
+Amendment 4 says a sequence is used once and only goes up. It does not say how a tenant learns the number to go above. A tenant that numbers its orders as "highest written + 1" can be refused for good when its own state is lost, and nothing tells it why. The same is true when an order was refused and the tenant does not know the highest sequence the mailbox has accepted.
+
+## The rule
+
+1. **Only the consumer writes.** An order is written by the lease's consumer, with its own key, under the existing PUT digest. No other key may write or replace an entry.
+2. **The floor.** The mailbox accepts a sequence only above the highest sequence it has ever accepted for the lease, and no more than the gap above it (Amendment 4 and the mailbox limits). A sequence is never reused, even after its entry has been dropped.
+3. **A refusal names the number, signed by the tenant.** A PUT refused for its sequence is answered with the tenant's own signed PUT of the highest sequence the mailbox has accepted for the lease. The mailbox keeps that signed PUT in the lease's record and sends it only after it has verified the signature of the refused PUT: an unsigned or forged PUT gets no number. The tenant rebuilds the PUT digest with its own chain genesis and this lease's id, then verifies the signature on the answer before it uses the number, and takes the sequence only from a signature that verifies under its own key. Because the digest carries the lease id, a mailbox cannot show a PUT of another lease with a higher number. The mailbox keeps the signed PUT in its durable record (the file of #1099), so a restart does not lose it; that file's format grows to hold the signed PUT in the code PR of this amendment. A mailbox cannot name a higher number on its own, because it has no signature that would verify for one. The tenant then signs its next order above the verified number.
+4. **The floor read.** The consumer reads the floor of its own lease with a signed request, under its own key and a context of its own, over the chain genesis and the lease id. The answer carries two numbers: the highest sequence the mailbox has accepted for the lease, given as the tenant's own signed PUT as in rule 3, and the highest sequence the Agent has reported as done for it. The tenant verifies the signature on the first number before it uses it. The read needs no ledger and no order.
+5. **Choosing a sequence.** A tenant that has lost its state reads the floor, then signs at the larger of the two verified numbers plus one. A tenant that keeps its state uses its own last sequence plus one, and checks it against the floor when a PUT is refused. A number the tenant has not verified is never used.
+6. **A replayed answer is harmless only when it is too low.** A replayed answer is an older signed PUT, so it names a lower number; the next refusal names the right one, and the tenant spends one more refusal. A replay cannot name a higher number, because the tenant verifies every answer under its own key.
+
+## The Agent's hint
+
+8. **Reaching a sequence far above the ledger.** The Agent keeps the sequences it has run for each lease. An order whose sequence is far above the ledger is reached through the lowest sequence the mailbox holds for the lease, which the Agent uses as a starting hint for its scan. The hint is the mailbox's lowest held sequence, not the Agent's ledger. The scan moves onto a sequence only after the order at that sequence verifies (the consumer's signature and the lease facts). The hint alone is never taken as a sequence. The gap limits of Amendment 4 still apply, so the scan does not jump more than the mailbox allows.
+9. **If the mailbox lost its file.** Its floor is gone and the Agent cannot rebuild it. Until a decision is made, only the tenant's own state helps: its signed PUTs and its own last sequence, as in rule 5. The floor is not restored from the Agent's ledger, because the ledger holds what the Agent ran, not what the mailbox accepted.
+
+## The restart limit
+
+7. After an Agent restart, the interval between passes and the volume locks are not kept, so one extra pass may run right after the restart. The ledger and its marker are kept. The extra pass takes its order under the ledger's replay rule (check 7 of Amendment 4), so it cannot replay a used sequence; the cost is one extra read of the volume. This is accepted and documented; no state file is added for it.
+
+## Not decided here
+
+- The Agent's report of the highest sequence done. The floor's second number needs a provider-signed write from the Agent to the mailbox: its route, its bytes and its checks. Until that is decided and built, the second number reads as 0, and the tenant uses the first alone.
+- A floor read that carries a freshness bound. Not needed while a replayed answer is harmless (rule 6).
+
+## Consequences
+
+- A tenant that loses its state does not stay stuck: one read and one refusal at most.
+- The mailbox gains one signed read and a richer refusal. Neither changes the stored bytes or the replay rule.
+- The Agent's report of the highest sequence done, when it is decided, is the only part that adds a write path. It is a separate amendment.
