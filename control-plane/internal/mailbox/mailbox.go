@@ -436,6 +436,9 @@ type Server struct {
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
+	// returns is nil unless EnableSnapshotReturns was called (ADR-057 Amendment 8): with the route
+	// off the return path answers 404 and stores nothing.
+	returns *snapshotReturnRoute
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
 	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
@@ -487,6 +490,9 @@ func (s *Server) Handler() http.Handler {
 	})
 	if s.orders != nil {
 		mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
+	}
+	if s.returns != nil {
+		mux.HandleFunc(snapshotReturnsPathBase, s.snapshotReturnsHandler)
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
