@@ -13,24 +13,28 @@ import (
 
 // Concurrency of the worker.
 //
-// The worker used to take one workload at a time. One slow deployment (an
-// Agent that hangs pulling a bad image, for example) then delayed every other
-// tenant's stop. Now:
-//   - stops have their own reserved slots, and are claimed before any other
-//     step, so a stop does not wait behind a deployment;
-//   - the other steps share the remaining slots, and one owner may hold at
-//     most perOwner of them, so one tenant cannot fill every slot;
+// The worker used to take one workload at a time, so one slow deployment (an
+// Agent that hangs on a bad image or a lease that never activates) delayed
+// every other tenant's stop. Now:
+//   - stops have their own slots, claimed before any other step, so a stop does
+//     not wait behind a deployment. One stop per owner and per provider at a time;
+//   - the other steps share the remaining slots. One owner holds at most
+//     perOwner of them and one provider at most perProvider, so neither one
+//     tenant nor one provider can fill every slot;
 //   - each claim is a database claim (see ClaimWork), so across replicas one
-//     workload is worked on by one replica at a time; a claim is released when
-//     its step ends, including at shutdown, so nothing stays claimed.
+//     workload is worked on by one replica at a time. A step longer than one
+//     claim renews it (see keepClaim). A claim is released when its step ends,
+//     including at shutdown, unless the step's outcome could not be recorded,
+//     in which case the claim expires on its own.
 //
 // A store without ClaimWork (only test doubles implement that) keeps the old
 // behaviour: one step per tick, taken synchronously.
 
 const (
-	defaultStopSlots     = 2
-	defaultWorkSlots     = 8
-	defaultPerOwnerSlots = 4
+	defaultStopSlots        = 2
+	defaultWorkSlots        = 8
+	defaultPerOwnerSlots    = 4
+	defaultPerProviderSlots = 2
 )
 
 // workClaimer is the claim with a scope; PostgresRepository implements it.
@@ -43,61 +47,107 @@ type claimReleaser interface {
 	ReleaseClaim(ctx context.Context, item workloadapi.Workload) error
 }
 
-type workerSlots struct {
-	stops    chan struct{}
-	work     chan struct{}
-	perOwner int
-
-	mu     sync.Mutex
-	owners map[string]int
+// claimRenewer extends a claim while its step is still running.
+type claimRenewer interface {
+	RenewClaim(ctx context.Context, item workloadapi.Workload, lease time.Duration) error
 }
 
-func newWorkerSlots(stops, work, perOwner int) *workerSlots {
-	return &workerSlots{
-		stops:    make(chan struct{}, stops),
-		work:     make(chan struct{}, work),
-		perOwner: perOwner,
-		owners:   make(map[string]int),
+// slotPool is one set of slots with its per-owner and per-provider shares.
+type slotPool struct {
+	slots       chan struct{}
+	ownerCap    int
+	providerCap int
+
+	mu        sync.Mutex
+	owners    map[string]int
+	providers map[string]int
+}
+
+func newSlotPool(slots, ownerCap, providerCap int) *slotPool {
+	return &slotPool{
+		slots:       make(chan struct{}, slots),
+		ownerCap:    ownerCap,
+		providerCap: providerCap,
+		owners:      make(map[string]int),
+		providers:   make(map[string]int),
 	}
 }
 
-// SetConcurrency sets the number of reserved stop slots, the number of other
-// slots, and the most slots one owner may hold. It must be called before Run.
-func (w *Worker) SetConcurrency(stopSlots, workSlots, perOwner int) error {
-	if stopSlots < 1 || workSlots < 1 || perOwner < 1 || perOwner > workSlots {
-		return fmt.Errorf("concurrency needs stop slots >= 1, work slots >= 1 and 1 <= per-owner <= work slots, got %d, %d, %d", stopSlots, workSlots, perOwner)
+func (p *slotPool) start(owner, provider string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.owners[owner]++
+	if provider != "" {
+		p.providers[provider]++
 	}
-	w.slots = newWorkerSlots(stopSlots, workSlots, perOwner)
-	return nil
 }
 
-func (s *workerSlots) start(owner string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.owners[owner]++
-}
-
-func (s *workerSlots) finish(owner string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.owners[owner] <= 1 {
-		delete(s.owners, owner)
+func (p *slotPool) finish(owner, provider string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.owners[owner] <= 1 {
+		delete(p.owners, owner)
+	} else {
+		p.owners[owner]--
+	}
+	if provider == "" {
 		return
 	}
-	s.owners[owner]--
+	if p.providers[provider] <= 1 {
+		delete(p.providers, provider)
+	} else {
+		p.providers[provider]--
+	}
 }
 
-// capped lists the owners that already hold their full share of work slots.
-func (s *workerSlots) capped() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// cappedOwners lists the owners that already hold their full share.
+func (p *slotPool) cappedOwners() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var owners []string
-	for owner, held := range s.owners {
-		if held >= s.perOwner {
+	for owner, held := range p.owners {
+		if held >= p.ownerCap {
 			owners = append(owners, owner)
 		}
 	}
 	return owners
+}
+
+// cappedProviders lists the providers that already hold their full share.
+func (p *slotPool) cappedProviders() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var providers []string
+	for provider, held := range p.providers {
+		if held >= p.providerCap {
+			providers = append(providers, provider)
+		}
+	}
+	return providers
+}
+
+type workerSlots struct {
+	stops *slotPool
+	work  *slotPool
+}
+
+// newWorkerSlots gives the stops one slot per owner and per provider, and the
+// other steps the shares given here.
+func newWorkerSlots(stops, work, perOwner, perProvider int) *workerSlots {
+	return &workerSlots{
+		stops: newSlotPool(stops, 1, 1),
+		work:  newSlotPool(work, perOwner, perProvider),
+	}
+}
+
+// SetConcurrency sets the stop slots, the other slots, the most slots one owner
+// may hold and the most one provider may hold. It must be called before Run.
+func (w *Worker) SetConcurrency(stopSlots, workSlots, perOwner, perProvider int) error {
+	if stopSlots < 1 || workSlots < 1 || perOwner < 1 || perOwner > workSlots || perProvider < 1 || perProvider > workSlots {
+		return fmt.Errorf("concurrency needs stop slots >= 1, work slots >= 1 and 1 <= per-owner and per-provider <= work slots, got %d, %d, %d, %d", stopSlots, workSlots, perOwner, perProvider)
+	}
+	w.slots = newWorkerSlots(stopSlots, workSlots, perOwner, perProvider)
+	return nil
 }
 
 // Run claims and works workloads until ctx ends. It returns only after every
@@ -125,45 +175,60 @@ func (w *Worker) dispatch(ctx context.Context, inFlight *sync.WaitGroup) {
 		}
 		return
 	}
-	// Stops first: each takes a reserved slot, so none waits behind a deployment.
-	for w.startOne(ctx, inFlight, w.slots.stops, claimer, workloadapi.ClaimScope{StopsOnly: true}) {
+	// Stops first: each takes a stop slot, so none waits behind a deployment.
+	for w.startOne(ctx, inFlight, w.slots.stops, claimer, true) {
 	}
-	for w.startOne(ctx, inFlight, w.slots.work, claimer, workloadapi.ClaimScope{ExcludeOwners: w.slots.capped()}) {
+	for w.startOne(ctx, inFlight, w.slots.work, claimer, false) {
 	}
 }
 
-// startOne claims one workload into a free slot and runs its step in its own
-// goroutine. It reports false when no slot is free or nothing is due.
-func (w *Worker) startOne(ctx context.Context, inFlight *sync.WaitGroup, slot chan struct{}, claimer workClaimer, scope workloadapi.ClaimScope) bool {
+// startOne claims one workload into a free slot of pool and runs its step in
+// its own goroutine. It reports false when no slot is free or nothing is due.
+func (w *Worker) startOne(ctx context.Context, inFlight *sync.WaitGroup, pool *slotPool, claimer workClaimer, stopsOnly bool) bool {
 	select {
-	case slot <- struct{}{}:
+	case pool.slots <- struct{}{}:
 	default:
 		return false
 	}
+	scope := workloadapi.ClaimScope{StopsOnly: stopsOnly, ExcludeOwners: pool.cappedOwners(), ExcludeProviders: pool.cappedProviders()}
 	item, err := claimer.ClaimWork(ctx, w.workerID, w.claimDuration, scope)
 	if err != nil {
-		<-slot
+		<-pool.slots
 		if !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
 			slog.Error("workload claim failed", "error", err)
 		}
 		return false
 	}
-	w.slots.start(item.OwnerID)
+	pool.start(item.OwnerID, item.ProviderID)
 	inFlight.Add(1)
 	go func() {
 		defer inFlight.Done()
-		defer func() { <-slot }()
-		defer w.slots.finish(item.OwnerID)
+		defer func() { <-pool.slots }()
+		defer pool.finish(item.OwnerID, item.ProviderID)
 		w.runClaimed(ctx, item)
 	}()
 	return true
 }
 
-// runClaimed runs one step and then releases the claim. The release uses its
-// own context, so it still happens when ctx has ended for shutdown.
+// runClaimed runs one step while keeping its claim, then releases the claim
+// unless the step's outcome could not be recorded. The release uses its own
+// context, so it still happens when ctx has ended for shutdown.
 func (w *Worker) runClaimed(ctx context.Context, item workloadapi.Workload) {
-	if err := w.processItem(ctx, item); err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
-		slog.Error("workload orchestration step failed", "error", err)
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	renewed := make(chan struct{})
+	go func() {
+		defer close(renewed)
+		w.keepClaim(stepCtx, item, cancelStep)
+	}()
+	err := w.processItem(stepCtx, item)
+	cancelStep()
+	<-renewed
+	if err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
+		slog.Error("workload orchestration step failed", "workload_id", item.WorkloadID, "error", logText(err.Error()))
+	}
+	if errors.Is(err, errOutcomeNotRecorded) && ctx.Err() == nil {
+		slog.Error("workload step outcome not recorded; its claim is left to expire", "workload_id", item.WorkloadID)
+		return
 	}
 	releaser, ok := w.store.(claimReleaser)
 	if !ok {
@@ -173,5 +238,31 @@ func (w *Worker) runClaimed(ctx context.Context, item workloadapi.Workload) {
 	defer cancel()
 	if err := releaser.ReleaseClaim(releaseCtx, item); err != nil {
 		slog.Error("workload claim release failed", "workload_id", item.WorkloadID, "error", err)
+	}
+}
+
+// keepClaim renews the claim a third of its duration while its step runs, so
+// a step longer than one claim does not lose its workload to another replica.
+// If the claim is lost, the step is cancelled: its own records would not apply.
+func (w *Worker) keepClaim(ctx context.Context, item workloadapi.Workload, cancelStep context.CancelFunc) {
+	renewer, ok := w.store.(claimRenewer)
+	if !ok || w.claimDuration <= 0 {
+		return
+	}
+	ticker := time.NewTicker(w.claimDuration / 3)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := renewer.RenewClaim(ctx, item, w.claimDuration); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("workload claim lost; its step is stopped", "workload_id", item.WorkloadID, "error", err)
+				cancelStep()
+			}
+			return
+		}
 	}
 }

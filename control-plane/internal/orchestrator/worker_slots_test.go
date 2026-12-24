@@ -24,6 +24,7 @@ type slotStore struct {
 	claimed  []string
 	released []string
 	retried  []string
+	running  []string
 	stopped  chan string
 }
 
@@ -35,7 +36,7 @@ func (s *slotStore) ClaimWork(_ context.Context, workerID string, _ time.Duratio
 		queue = &s.stops
 	}
 	for i, item := range *queue {
-		if slices.Contains(scope.ExcludeOwners, item.OwnerID) {
+		if slices.Contains(scope.ExcludeOwners, item.OwnerID) || (item.ProviderID != "" && slices.Contains(scope.ExcludeProviders, item.ProviderID)) {
 			continue
 		}
 		*queue = append((*queue)[:i:i], (*queue)[i+1:]...)
@@ -44,6 +45,14 @@ func (s *slotStore) ClaimWork(_ context.Context, workerID string, _ time.Duratio
 		return item, nil
 	}
 	return workloadapi.Workload{}, workloadapi.ErrNotFound
+}
+
+// MarkRunning is overridden for the same reason as RetryLater.
+func (s *slotStore) MarkRunning(_ context.Context, item workloadapi.Workload, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running = append(s.running, item.WorkloadID)
+	return nil
 }
 
 // RetryLater is overridden because hanging deployments end with a retry on
@@ -104,7 +113,7 @@ func deployingWorkload(id, owner string, definition []byte) workloadapi.Workload
 func startSlotWorker(t *testing.T, store *slotStore, dispatcher hangingDispatcher, provider agentmanager.SchedulableProvider, stops, work, perOwner int) (context.CancelFunc, chan struct{}) {
 	t.Helper()
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
-	if err := worker.SetConcurrency(stops, work, perOwner); err != nil {
+	if err := worker.SetConcurrency(stops, work, perOwner, work); err != nil {
 		t.Fatal(err)
 	}
 	worker.interval = 5 * time.Millisecond

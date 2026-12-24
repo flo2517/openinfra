@@ -13,6 +13,10 @@ import (
 type ClaimScope struct {
 	StopsOnly     bool
 	ExcludeOwners []string
+	// ExcludeProviders skips the workloads of providers that already hold
+	// their share of a worker's slots, so one provider cannot fill them all.
+	// Workloads with no provider yet are never excluded by it.
+	ExcludeProviders []string
 }
 
 // ClaimWork is ClaimNext with a scope. The claim is the same database claim
@@ -31,12 +35,17 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 	if excluded == nil {
 		excluded = []string{}
 	}
+	excludedProviders := scope.ExcludeProviders
+	if excludedProviders == nil {
+		excludedProviders = []string{}
+	}
 	query := `WITH candidate AS (
 		SELECT workload_id FROM workloads
 		WHERE state IN (` + states + `)
 		  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
 		  AND (worker_lease_until IS NULL OR worker_lease_until <= now())
 		  AND (owner_id IS NULL OR owner_id::text <> ALL($3::text[]))
+		  AND (provider_id IS NULL OR provider_id = '' OR provider_id <> ALL($4::text[]))
 		ORDER BY created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
@@ -46,10 +55,13 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 	FROM candidate
 	WHERE w.workload_id=candidate.workload_id
 	RETURNING ` + returningWorkload
-	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String(), excluded))
+	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String(), excluded, excludedProviders))
 }
 
-const releaseClaimSQL = `UPDATE workloads SET worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND worker_id=$2`
+// releaseClaimSQL matches the claim's version too. Two steps of one worker id
+// can hold the same workload in turn (a stop takes it over from a deployment
+// that is still running), and the old step must not clear the new claim.
+const releaseClaimSQL = `UPDATE workloads SET worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND worker_id=$2 AND version=$3`
 
 // ReleaseClaim gives a claim back once the worker has finished its step, so the
 // workload is not left claimed until the claim lease runs out. It only clears a
@@ -59,6 +71,22 @@ func (r *PostgresRepository) ReleaseClaim(ctx context.Context, item Workload) er
 	if item.WorkerID == "" {
 		return nil
 	}
-	_, err := r.pool.Exec(ctx, releaseClaimSQL, item.WorkloadID, item.WorkerID)
+	_, err := r.pool.Exec(ctx, releaseClaimSQL, item.WorkloadID, item.WorkerID, item.Version)
 	return err
+}
+
+const renewClaimSQL = `UPDATE workloads SET worker_lease_until=now()+$2::interval WHERE workload_id=$1 AND worker_id=$3 AND version=$4 AND worker_lease_until>now()`
+
+// RenewClaim extends a claim the worker still holds, so a step that runs
+// longer than one claim keeps its workload. It fails with ErrConflict once the
+// claim is gone or the workload has moved on; the step must then stop.
+func (r *PostgresRepository) RenewClaim(ctx context.Context, item Workload, lease time.Duration) error {
+	command, err := r.pool.Exec(ctx, renewClaimSQL, item.WorkloadID, lease.String(), item.WorkerID, item.Version)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	return nil
 }

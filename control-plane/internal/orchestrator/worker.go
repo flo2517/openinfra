@@ -71,10 +71,12 @@ type ProviderDirectory interface {
 	ListSchedulableProviders(context.Context) ([]agentmanager.SchedulableProvider, error)
 }
 
-// leaseActiveTimeout bounds how long the DEPLOYING step waits, after the
-// Agent confirmed its deploy, for the provider's activate_lease to reach
-// finalized storage before the step is retried (ADR-045 Amendment 2).
-const leaseActiveTimeout = 90 * time.Second
+// defaultActivationBudget bounds one look, by the DEPLOYING step after the
+// Agent confirmed its deploy, for the provider's activate_lease in finalized
+// storage (ADR-045 Amendment 2). The step does not wait longer than this: a
+// lease that is not active yet is retried on a later pass, so the worker slot
+// goes back to the other workloads in the meantime.
+const defaultActivationBudget = 5 * time.Second
 
 type LeaseRegistrar interface {
 	// EnsureLeaseCreated creates the lease (signed by the bridge account,
@@ -180,6 +182,7 @@ type Worker struct {
 	interval, blockTime time.Duration
 	workerID            string
 	claimDuration       time.Duration
+	activationBudget    time.Duration
 	retryPolicy         RetryPolicy
 	// onChain is the optional on-chain scheduling path (ADR-038 §7/§8): nil
 	// means the Control-Plane-side flag is off and SCHEDULING always ranks
@@ -238,7 +241,7 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 // rank providers at all" the way there is for "we have no live reputation
 // signal" or "no WireGuard overlay in this environment".
 func NewWorker(store PersistentStore, directory ProviderDirectory, leases LeaseRegistrar, dispatcher AgentDispatcher, ranker *scheduler.Ranker) *Worker {
-	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, slots: newWorkerSlots(defaultStopSlots, defaultWorkSlots, defaultPerOwnerSlots), interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, retryPolicy: DefaultRetryPolicy()}
+	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, slots: newWorkerSlots(defaultStopSlots, defaultWorkSlots, defaultPerOwnerSlots, defaultPerProviderSlots), interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, activationBudget: defaultActivationBudget, retryPolicy: DefaultRetryPolicy()}
 }
 
 // SetRetryPolicy overrides the default RetryPolicy. A setter, like
@@ -484,7 +487,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// that is visible as Active in FINALIZED storage. Anything else is a
 		// retry (the whole DEPLOYING step is idempotent: the Agent replays the
 		// deployment from its persisted mapping), never a RUNNING report.
-		activeCtx, activeCancel := context.WithTimeout(ctx, leaseActiveTimeout)
+		activeCtx, activeCancel := context.WithTimeout(ctx, w.activationBudget)
 		defer activeCancel()
 		if len(provider.PublicKey) != 32 {
 			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider public key is invalid"))
@@ -497,6 +500,8 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		leaseBlocks := uint32((time.Duration(definition.DurationSeconds)*time.Second + w.blockTime - 1) / w.blockTime)
 		if _, err := w.leases.WaitLeaseActive(activeCtx, activeLeaseID, providerKey, item.ResourceHash, leaseBlocks); err != nil {
+			// Not active within this look: a retry, so the next pass looks
+			// again and the slot is free meanwhile.
 			return w.retry(ctx, item, "LEASE_NOT_ACTIVE", err)
 		}
 		if w.overlay != nil {
@@ -581,16 +586,16 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	if attempt >= w.retryPolicy.MaxAttempts {
 		terminal := fmt.Errorf("giving up after %d attempts (%s): %w", attempt, code, cause)
 		if err := w.store.MarkFailed(ctx, item, code, terminal.Error()); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 		}
 		return terminal
 	}
 	delay := w.backoffFor(attempt)
 	// Logged here, not only by the caller: a stop or deploy that keeps failing
 	// must show its code and its next try, without any secret in the message.
-	slog.Warn("workload step will retry", "workload_id", item.WorkloadID, "state", item.State, "error_code", code, "attempt", attempt, "retry_in", delay.String(), "error", cause)
+	slog.Warn("workload step will retry", "workload_id", item.WorkloadID, "state", item.State, "error_code", code, "attempt", attempt, "retry_in", delay.String(), "error", logText(cause.Error()))
 	if err := w.store.RetryLater(ctx, item, code, cause.Error(), delay); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 	}
 	return cause
 }
@@ -916,3 +921,20 @@ func canonicalResourceHash(definition []byte, image string) [32]byte {
 	copy(result[:], hash.Sum(nil))
 	return result
 }
+
+// errOutcomeNotRecorded means a step ended but neither its result nor its
+// retry could be written. The worker then keeps the claim until it expires,
+// rather than running the same step again at the next tick.
+var errOutcomeNotRecorded = errors.New("workload outcome not recorded")
+
+// logText cuts an error text for a log line. An Agent chooses its text, so its
+// length is not trusted.
+func logText(message string) string {
+	if runes := []rune(message); len(runes) > logTextLimit {
+		return string(runes[:logTextLimit])
+	}
+	return message
+}
+
+// logTextLimit is the most characters of an error text one log line carries.
+const logTextLimit = 512

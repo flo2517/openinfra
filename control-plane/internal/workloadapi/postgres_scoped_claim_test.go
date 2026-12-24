@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -115,5 +116,73 @@ func TestReleaseClaimMakesWorkloadClaimableAgain(t *testing.T) {
 	}
 	if again.WorkloadID != workloadID {
 		t.Fatalf("claimed %s, want %s", again.WorkloadID, workloadID)
+	}
+}
+
+// A release by a step that lost its claim does not clear the claim that
+// replaced it, even when the new claim is held under the same worker id.
+func TestAnEarlierStepsReleaseCannotClearALaterClaim(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	workloadID := insertClaimableWorkload(t, ctx, pool, "REQUESTED")
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	first, err := repository.ClaimWork(ctx, "worker-1", time.Minute, workloadapi.ClaimScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stop takes the workload over: its claim is cleared and the version moves on.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET worker_id=NULL, worker_lease_until=NULL, version=version+1 WHERE workload_id=$1`, workloadID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ClaimWork(ctx, "worker-1", time.Minute, workloadapi.ClaimScope{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ReleaseClaim(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ClaimWork(ctx, "worker-2", time.Minute, workloadapi.ClaimScope{}); !errors.Is(err, workloadapi.ErrNotFound) {
+		t.Fatalf("an earlier step's release cleared the later claim: %v", err)
+	}
+}
+
+// An error text from an Agent is stored even when it holds a NUL byte, invalid
+// UTF-8, or more characters than the row keeps.
+func TestStoredErrorTextIsAcceptedWhenItHasNULInvalidUTF8OrIsLong(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	workloadID := insertClaimableWorkload(t, ctx, pool, "REQUESTED")
+	repository := workloadapi.NewPostgresRepository(pool)
+	item, err := repository.ClaimWork(ctx, "worker-1", time.Minute, workloadapi.ClaimScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := "a\x00b\xff" + strings.Repeat("\u00e9", 600)
+	if err := repository.RetryLater(ctx, item, "AGENT_DEPLOY_FAILED", message, time.Second); err != nil {
+		t.Fatalf("the retry was refused: %v", err)
+	}
+	var length int
+	if err := pool.QueryRow(ctx, `SELECT char_length(last_error) FROM workloads WHERE workload_id=$1`, workloadID).Scan(&length); err != nil {
+		t.Fatal(err)
+	}
+	if length != 512 {
+		t.Fatalf("stored %d characters, want 512", length)
+	}
+}
+
+// Only the holder of a claim can renew it.
+func TestOnlyTheHolderCanRenewAClaim(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	insertClaimableWorkload(t, ctx, pool, "REQUESTED")
+	repository := workloadapi.NewPostgresRepository(pool)
+	item, err := repository.ClaimWork(ctx, "worker-1", time.Minute, workloadapi.ClaimScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RenewClaim(ctx, item, time.Minute); err != nil {
+		t.Fatalf("the holder could not renew: %v", err)
+	}
+	other := item
+	other.WorkerID = "worker-2"
+	if err := repository.RenewClaim(ctx, other, time.Minute); !errors.Is(err, workloadapi.ErrConflict) {
+		t.Fatalf("another worker renewed the claim: %v", err)
 	}
 }
