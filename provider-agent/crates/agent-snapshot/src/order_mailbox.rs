@@ -20,7 +20,9 @@
 //!
 //! A skipped order can still run later, if no sequence above it has run: an order can run at
 //! any time up to the expiry the tenant signed. The expiry cap is enforced by the tenant's
-//! client when it signs, not here.
+//! client when it signs. The Agent also refuses an order whose expiry is more than the cap past
+//! the finalized head at the time of the check. Such an order is skipped, and it can run once
+//! its expiry is within the cap, as long as no higher sequence has run.
 //!
 //! A hostile mailbox costs at most a timeout and a body cap per fetch, and at most
 //! [`MAX_FETCHES_PER_ROUND`] fetches per round.
