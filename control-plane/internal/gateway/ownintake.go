@@ -98,7 +98,13 @@ type OwnIntake struct {
 	cfg     OwnIntakeConfig
 	handler http.Handler
 
-	mu        sync.Mutex
+	mu sync.Mutex
+	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
+	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
+	decideMu sync.Mutex
+	// saveOff is set when the state file could not be read: a later save would overwrite the
+	// good file, so saves stop until the next start (DN34).
+	saveOff   bool
 	revisions map[string]ownRev  // highest revision applied per (lease, full name)
 	decls     map[string]ownDecl // the recorded declaration per full name
 	highest   uint64             // highest finalized block number decided at
@@ -108,10 +114,14 @@ type OwnIntake struct {
 // declaration it was taken with. The same revision with other content is refused (DN28).
 type ownRev struct {
 	Revision uint64 `json:"revision"`
-	Digest   string `json:"digest"` // the digest of the declaration the revision was taken with
-	Lease    uint64 `json:"lease"`  // the lease the pair belongs to (DN32: cleared when it ends)
-	Record   string `json:"record"` // the record hash h, kept across a restart (DN32)
+	Digest   string `json:"digest"`  // the digest of the declaration the revision was taken with
+	Lease    uint64 `json:"lease"`   // the lease the pair belongs to (DN32: cleared when it ends)
+	Record   string `json:"record"`  // the record hash h, kept across a restart (DN32)
+	Account  string `json:"account"` // the account the pair belongs to (the per-account bound)
 }
+
+// maxOwnPairsPerAccount bounds the pairs one account may hold in the floor.
+const maxOwnPairsPerAccount = 64
 
 // maxOwnPairsPerLease bounds the (lease, name) pairs one lease may hold in the floor (DN32).
 const maxOwnPairsPerLease = 10
@@ -237,7 +247,7 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	if code := in.revisionCheck(d, digest); code != 0 {
+	if code := in.revisionCheck(d, digest, hex.EncodeToString(account[:])); code != 0 {
 		w.WriteHeader(code)
 		return
 	}
@@ -290,6 +300,22 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if otherHolder && outs[1] != ownname.AgreedAbsent {
 		w.WriteHeader(http.StatusConflict) // the old record still agrees: the name is not free
+		return
+	}
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
+	// The holder may have moved while the lookups ran: the check above is then void, and the
+	// request is retried rather than decided on stale state (DN26, DN35).
+	if t2, d2, h2 := in.cfg.Table.Holder(d.FullName); h2 != held || t2 != tenant || d2 != decl {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if code := in.revisionCheck(d, digest, accountHex); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
+	if code := in.boundsCheck(d, account); code != 0 {
+		w.WriteHeader(code)
 		return
 	}
 	entry := ownname.Entry{Tenant: accountHex, Lease: d.Lease, Declaration: hex.EncodeToString(h[:])}
@@ -358,20 +384,25 @@ func revKey(lease uint64, name string) string {
 
 // revisionCheck refuses a revision below the floor, and an equal revision with other
 // content (DN28). A new pair past the bound is refused (DN31).
-func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest string) int {
+func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string) int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	cur, ok := in.revisions[revKey(d.Lease, d.FullName)]
-	perLease := 0
+	perLease, perAccount := 0, 0
 	for _, r := range in.revisions {
 		if r.Lease == d.Lease {
 			perLease++
+		}
+		if r.Account == account {
+			perAccount++
 		}
 	}
 	switch {
 	case !ok && len(in.revisions) >= maxOwnRevisions:
 		return http.StatusServiceUnavailable
 	case !ok && perLease >= maxOwnPairsPerLease:
+		return http.StatusServiceUnavailable
+	case !ok && perAccount >= maxOwnPairsPerAccount:
 		return http.StatusServiceUnavailable
 	case ok && d.Revision < cur.Revision:
 		return http.StatusConflict
@@ -418,7 +449,9 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 	if !knownSame && !in.cfg.Table.HoldsThrough(d.FullName, acc, rec, d.Lease) {
 		return
 	}
-	if in.revisionCheck(d, digest) != 0 {
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
+	if in.revisionCheck(d, digest, acc) != 0 {
 		return
 	}
 	in.cfg.Table.RemoveLease(d.FullName, d.Lease)
@@ -427,7 +460,7 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 		delete(in.decls, d.FullName)
 	}
 	in.mu.Unlock()
-	in.recordFloor(d, digest, rec)
+	in.recordFloor(d, digest, rec, acc)
 }
 
 // record keeps the revision floor and the declaration, and saves both. The name was just
@@ -435,7 +468,7 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte, digest string, now time.Time) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:])}
+	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:])}
 	next := ownname.DecideName(ownname.NameState{}, now, []ownname.Decl{{ID: hex.EncodeToString(h[:]), Outcome: ownname.AgreedPresent}})
 	in.decls[d.FullName] = ownDecl{
 		Name:    d.FullName,
@@ -451,14 +484,14 @@ func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte,
 
 // recordFloor raises the floor for a pair and saves it. It never lowers it (DN34): the
 // highest revision stays under the lock, whatever order two requests arrive in.
-func (in *OwnIntake) recordFloor(d ownname.Declaration, digest, record string) {
+func (in *OwnIntake) recordFloor(d ownname.Declaration, digest, record, account string) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	k := revKey(d.Lease, d.FullName)
 	if cur, ok := in.revisions[k]; ok && cur.Revision > d.Revision {
 		return
 	}
-	in.revisions[k] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: record}
+	in.revisions[k] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: record, Account: account}
 	in.saveLocked()
 }
 
@@ -531,6 +564,8 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 	if len(outs) != 1 {
 		return
 	}
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
 	next := ownname.DecideName(d.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
 	switch next.Routed {
 	case "":
@@ -575,7 +610,7 @@ func (in *OwnIntake) advance(number uint64) bool {
 // saveLocked writes the state atomically. Callers hold in.mu. A failed write is not fatal:
 // the state is then only in memory until the next write.
 func (in *OwnIntake) saveLocked() {
-	if in.cfg.StatePath == "" {
+	if in.cfg.StatePath == "" || in.saveOff {
 		return
 	}
 	b, err := json.Marshal(ownStateFile{Revisions: in.revisions, Decls: in.decls})
@@ -624,8 +659,10 @@ func (in *OwnIntake) load() {
 		return
 	}
 	if err != nil {
-		// A read error (EMFILE, EIO) is not a malformed file: nothing is set aside.
-		log.Printf("gateway: own-domain state not read: %v", err)
+		// A read error (EMFILE, EIO) is not a malformed file: nothing is set aside, and saves
+		// stop, so the next save cannot overwrite the file that was not read (DN34).
+		log.Printf("gateway: own-domain state not read, saves are off until the next start: %v", err)
+		in.saveOff = true
 		return
 	}
 	var st ownStateFile

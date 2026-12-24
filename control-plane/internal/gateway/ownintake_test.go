@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -645,5 +647,66 @@ func TestOwnIntakeJudgesTheOldHolderInOneLookup(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("the hand-over made %d lookups, want one", calls)
+	}
+}
+
+// DN35: requests at the same time cannot pass the per-lease bound.
+func TestOwnIntakeConcurrentRequestsKeepThePairBound(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	var wg sync.WaitGroup
+	for i := 0; i < 3*maxOwnPairsPerLease; i++ {
+		name := "n" + strconv.Itoa(i) + ".example.com"
+		body := f.declaration(t, name, 7, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = ownPost(t, in.Handler(), body)
+		}()
+	}
+	wg.Wait()
+	in.mu.Lock()
+	n := 0
+	for _, r := range in.revisions {
+		if r.Lease == 7 {
+			n++
+		}
+	}
+	in.mu.Unlock()
+	if n > maxOwnPairsPerLease {
+		t.Fatalf("%d pairs for one lease, the bound is %d", n, maxOwnPairsPerLease)
+	}
+}
+
+// DN31: the per-account bound refuses a new pair for an account at its bound.
+func TestOwnIntakePerAccountBound(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	acc := hex.EncodeToString(f.priv.PublicKey()[:32])
+	in.mu.Lock()
+	for i := 0; i < maxOwnPairsPerAccount; i++ {
+		in.revisions[revKey(uint64(1000+i), "x.example.com")] = ownRev{Revision: 1, Lease: uint64(1000 + i), Account: acc}
+	}
+	in.mu.Unlock()
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusServiceUnavailable {
+		t.Fatalf("an account at its pair bound answered %d", code)
+	}
+}
+
+// DN34: a state file that cannot be read turns saves off, so a later save cannot overwrite it.
+func TestOwnIntakeAReadErrorTurnsSavesOff(t *testing.T) {
+	f := newOwnFixture(t)
+	dir := t.TempDir()
+	cfg := f.intake(t, true).cfg
+	cfg.StatePath = dir // a directory: reading it fails, and it is not a malformed file
+	in, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.saveOff {
+		t.Fatal("a state file that could not be read left saves on")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal("the unreadable state was touched")
 	}
 }
