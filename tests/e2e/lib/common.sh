@@ -1002,13 +1002,33 @@ export_dev_chain_spec() {
 }
 
 # probe_from_public_registry <config.yaml> -- points the Agent's isolation probe (ADR-079) at the
-# busybox 1.37.0 digest on public.ecr.aws. The probe asks the registry only when the image is not on
-# the host yet (create first, pull on 404), and the default is on Docker Hub, whose anonymous pull
-# limit a shared runner reaches (run 51621686390). The same digest is served by public.ecr.aws.
+# busybox 1.37.0 digest, from a registry that serves it now. The probe runs before every start and
+# asks the registry only when the image is not on the host yet. Every anonymous registry has a pull
+# limit that a shared runner reaches: Docker Hub in run 51621686390, public.ecr.aws in run 51644727038
+# (suite 60: six refused pulls, so no container and no confirmation). So the image is brought to the
+# host here, from the first of three registries that gives it. The digest is the same in all three.
 probe_from_public_registry() {
-  local config="$1" image="public.ecr.aws/docker/library/busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+  local config="$1" digest="sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+  local repository image="" output
+  for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+    if docker image inspect "$repository@$digest" >/dev/null 2>&1; then image="$repository@$digest"; break; fi
+  done
+  if [[ -z "$image" ]]; then
+    for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+      if output="$(docker pull -q "$repository@$digest" 2>&1)"; then image="$repository@$digest"; break; fi
+      echo "isolation probe image: $repository refused the pull: $(tail -n 1 <<<"$output")" >&2
+    done
+  fi
+  [[ -n "$image" ]] || { echo "isolation probe image: no registry gave it (not a product fault)" >&2; return 1; }
   sed -i "s#^  isolation_probe_image: .*#  isolation_probe_image: ${image}#" "$config"
   grep -q "^  isolation_probe_image: ${image}\$" "$config" || { echo "config.yaml: isolation_probe_image was not set" >&2; return 1; }
+}
+
+# registry_refusal <workload_id> -- the Control Plane's last line that says a registry's pull limit
+# refused this workload's deployment. Empty when there is none.
+registry_refusal() {
+  "${compose[@]}" logs --no-color --tail 2000 control-plane 2>/dev/null \
+    | grep -F "toomanyrequests" | grep -F "$1" | tail -n 1 || true
 }
 
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
