@@ -277,6 +277,45 @@ impl Default for SystemVmmProcessSpawner {
     }
 }
 
+/// The oldest cloud-hypervisor this Agent will run. Older releases ignore some of the disk
+/// fields this Agent sets (image type, backing files), so an old binary would boot a disk
+/// without the checks that the fields ask for.
+pub const MINIMUM_CLOUD_HYPERVISOR: (u32, u32) = (55, 0);
+
+/// Reads the version from `cloud-hypervisor --version` output, e.g. "cloud-hypervisor v55.0".
+pub fn parse_cloud_hypervisor_version(text: &str) -> Option<(u32, u32)> {
+    let version = text
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('v'))?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Refuses a binary older than `MINIMUM_CLOUD_HYPERVISOR`, or one whose version cannot be read.
+pub async fn check_cloud_hypervisor_version(binary: &Path) -> Result<(), ExecutorError> {
+    let output = tokio::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("running {} --version: {error}", binary.display()))
+        })?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    match parse_cloud_hypervisor_version(&text) {
+        Some(version) if version >= MINIMUM_CLOUD_HYPERVISOR => Ok(()),
+        Some((major, minor)) => Err(ExecutorError::Engine(format!(
+            "cloud-hypervisor v{major}.{minor} is older than v{}.{}: refused",
+            MINIMUM_CLOUD_HYPERVISOR.0, MINIMUM_CLOUD_HYPERVISOR.1
+        ))),
+        None => Err(ExecutorError::Engine(format!(
+            "cloud-hypervisor's version cannot be read from {:?}: refused",
+            text.trim()
+        ))),
+    }
+}
+
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -1326,6 +1365,20 @@ mod tests {
     // FakeTapBackend/FakeCommandRunner doubles above -- see this module's
     // and vm::tap's top doc comments for exactly what this does and does
     // not prove (no real CAP_NET_ADMIN/kernel netlink socket here).
+
+    #[test]
+    fn the_version_is_read_and_an_old_one_is_refused() {
+        assert_eq!(
+            super::parse_cloud_hypervisor_version("cloud-hypervisor v55.0\n"),
+            Some((55, 0))
+        );
+        assert_eq!(
+            super::parse_cloud_hypervisor_version("cloud-hypervisor v54.9"),
+            Some((54, 9))
+        );
+        assert!((54, 9) < super::MINIMUM_CLOUD_HYPERVISOR);
+        assert_eq!(super::parse_cloud_hypervisor_version("garbage"), None);
+    }
 
     #[tokio::test]
     async fn create_attaches_the_tap_device_before_calling_vm_create() {

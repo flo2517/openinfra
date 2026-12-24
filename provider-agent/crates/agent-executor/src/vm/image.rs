@@ -82,7 +82,11 @@ impl HttpsImageFetcher {
             .first()
             .copied()
             .ok_or_else(|| ExecutorError::Engine(format!("resolving {host}: no address")))?;
-        if !self.allow_internal && addresses.iter().any(|address| is_internal(address.ip())) {
+        if !self.allow_internal
+            && addresses
+                .iter()
+                .any(|address| !agent_core::lease_endpoint_record::is_public(&address.to_string()))
+        {
             return Err(ExecutorError::InvalidRequest(format!(
                 "vm_image_url {host} resolves to an address inside the host's own networks"
             )));
@@ -91,6 +95,8 @@ impl HttpsImageFetcher {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(IMAGE_FETCH_TIMEOUT)
+            // A proxy from the environment would resolve the name again, outside this check.
+            .no_proxy()
             .resolve(&host, chosen)
             .build()
             .map_err(|error| ExecutorError::Engine(format!("building the image client: {error}")))

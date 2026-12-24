@@ -151,6 +151,7 @@ impl VmExecutor {
                 seccomp: true,
             },
         ));
+        cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary).await?;
         let executor = Self::with_parts(
             engine,
             state,
