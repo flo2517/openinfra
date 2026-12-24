@@ -111,10 +111,10 @@ func orderLayersByDiffIDs(layers []imagelayers.Layer, diffIDs []string) ([]image
 	return ordered, nil
 }
 
-// unpackedWarnBytes is the unpacked size of one image at which publish warns. An Agent accepts
-// 1 GiB of unpacked layers per image by default (layer_fetch DEFAULT_UNPACKED_CAP_BYTES), so an image
-// above it can be refused on the provider. A warning here reaches the customer at publish.
-const unpackedWarnBytes int64 = 1 << 30
+// unpackedWarnBytes is the unpacked size of one image at which publish warns: the Agent's default
+// unpacked cap per image (layer_fetch DEFAULT_UNPACKED_CAP_BYTES, 10 GiB). An image above it can be
+// refused on a provider that keeps the default. A warning here reaches the customer at publish.
+const unpackedWarnBytes int64 = 10 << 30
 
 // unpackedTotal is the bytes the layers unpack to, one count per position the config names, since
 // the Agent counts a repeated layer at each position.
@@ -135,7 +135,7 @@ func unpackedWarning(total int64) string {
 	if total <= unpackedWarnBytes {
 		return ""
 	}
-	return fmt.Sprintf("warning: the image unpacks to %d bytes (%.2f GiB). An Agent accepts 1 GiB of unpacked layers per image by default, so a provider may refuse this image. A provider can raise its limit.", total, float64(total)/float64(1<<30))
+	return fmt.Sprintf("warning: the image unpacks to %d bytes (%.2f GiB). An Agent accepts 10 GiB of unpacked layers per image by default, so a provider may refuse this image. A provider can raise its limit.", total, float64(total)/float64(1<<30))
 }
 
 // leftOutLayers names the layer files the config does not name: they are not pushed.
