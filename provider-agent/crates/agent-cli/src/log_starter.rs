@@ -21,6 +21,7 @@ use agent_chain::log_session::{
 };
 use agent_chain::observation_chain::{create_stream, BatchWriter};
 use agent_chain::observation_pipeline::{PipelineConfig, PipelineSlots};
+use agent_chain::observation_positions::{Restart, RestartFilter};
 use agent_core::composite::CompositeKeyPair;
 use agent_core::observation::{DockerTime, LineStamp, Stream};
 use agent_executor::observation_logs::{
@@ -327,6 +328,15 @@ impl LogSink for PumpedSession {
     }
 }
 
+/// The slot of a log stream in the restart filters; metrics are refused elsewhere.
+fn stream_slot(stream: Stream) -> Option<usize> {
+    match stream {
+        Stream::Stdout => Some(0),
+        Stream::Stderr => Some(1),
+        Stream::Metrics => None,
+    }
+}
+
 /// Runs one container's log pump on its own runtime until the container's logs end or a stop comes.
 fn run_pump(
     docker: Docker,
@@ -345,10 +355,41 @@ fn run_pump(
         }
     };
     runtime.block_on(async {
-        let frames = container_log_frames(&docker, &container);
+        // Where each stream of this container resumes (SG52): from its own last sealed line, from the
+        // start when the stream never sealed, or as a declared gap when no position is known.
+        let now = session.restart_now();
+        let restarts = [
+            (Stream::Stdout, session.restart_for(Stream::Stdout, &container)),
+            (Stream::Stderr, session.restart_for(Stream::Stderr, &container)),
+        ];
+        let since = restarts
+            .iter()
+            .map(|(_, restart)| RestartFilter::since(restart, now))
+            .min()
+            .unwrap_or(0);
+        let mut filters = [
+            RestartFilter::new(&restarts[0].1, 0, now),
+            RestartFilter::new(&restarts[1].1, 1, now),
+        ];
+        for (stream, restart) in &restarts {
+            if *restart == Restart::Gap && !session.declare_gap(*stream) {
+                tracing::warn!(container_id = container.as_str(), "tenant logs: the restart gap was not queued; this container's logs do not resume");
+                return;
+            }
+        }
+        let frames = container_log_frames(&docker, &container, since);
         // The session numbers the lines, across containers (SG52). Metrics are not logs and are refused.
         let name: Arc<str> = Arc::from(container.as_str());
         let push = |stream: Stream, received_at: u64, stamp: Option<DockerTime>, payload: Vec<u8>| {
+            if let (Some(index), Some(time)) = (stream_slot(stream), stamp) {
+                let verdict = filters[index].decide(time, &payload);
+                if verdict.gap_before && !session.declare_gap(stream) {
+                    return Err(agent_core::observation::ObservationError::Terminated);
+                }
+                if !verdict.offer {
+                    return Ok(0);
+                }
+            }
             let stamp = stamp.map(|time| LineStamp {
                 container: Arc::clone(&name),
                 time,
@@ -357,7 +398,14 @@ fn run_pump(
                 .offer_line(stream, received_at, stamp, payload)
                 .ok_or(agent_core::observation::ObservationError::Terminated)
         };
-        if let Err(error) = pump_lines(frames, push, stop).await {
+        let result = pump_lines(frames, push, stop).await;
+        // A position that was never reached at the end of the logs is declared as a gap (SG52).
+        for (stream, filter) in [Stream::Stdout, Stream::Stderr].into_iter().zip(filters.iter_mut()) {
+            if filter.finish() {
+                session.declare_gap(stream);
+            }
+        }
+        if let Err(error) = result {
             tracing::warn!(container_id = container.as_str(), %error, "tenant logs: the pump ended with an error");
         }
     });

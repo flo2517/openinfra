@@ -18,6 +18,17 @@ use crate::observation_chain::{write_atomic, ChainError};
 /// The file beside the stream's chain state.
 pub const POSITIONS_FILE: &str = "positions.json";
 
+/// The time now, in the form Docker stamps lines with.
+pub fn docker_time_now() -> DockerTime {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    DockerTime {
+        seconds: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+        nanos: since.subsec_nanos(),
+    }
+}
+
 /// One container's position in a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinePos {
@@ -193,6 +204,136 @@ pub fn save_before_seal(
     )
 }
 
+/// How one container's stream resumes after a restart (SG52).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restart {
+    /// The stream has no sealed history, so every line is new.
+    Fresh,
+    /// The container's last sealed line: lines up to and including it are not offered again.
+    From(LinePos),
+    /// No valid position: a gap of unknown size is declared, and only lines after `now` are offered.
+    Gap,
+}
+
+/// What to do with one re-read line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    /// Whether the line is offered.
+    pub offer: bool,
+    /// Whether an unknown-count gap must be declared before this line (a mismatch was found).
+    pub gap_before: bool,
+}
+
+/// Decides, line by line, which re-read lines were already sealed (SG52). Lines are read in
+/// Docker's order, which is the order they were written in.
+#[derive(Debug, Clone)]
+pub struct RestartFilter {
+    stream_index: u8,
+    mode: Mode,
+}
+
+#[derive(Debug, Clone)]
+enum Mode {
+    Fresh,
+    Replay {
+        at: LinePos,
+        seen: u64,
+        now: DockerTime,
+    },
+    Now {
+        now: DockerTime,
+    },
+    Done,
+}
+
+impl RestartFilter {
+    /// The filter for one stream of one container. `now` is the restart's time.
+    pub fn new(restart: &Restart, stream_index: u8, now: DockerTime) -> Self {
+        let mode = match restart {
+            Restart::Fresh => Mode::Fresh,
+            Restart::From(at) => Mode::Replay {
+                at: at.clone(),
+                seen: 0,
+                now,
+            },
+            Restart::Gap => Mode::Now { now },
+        };
+        Self { stream_index, mode }
+    }
+
+    /// The Docker time to ask the logs from, with a second of overlap (SG52).
+    pub fn since(restart: &Restart, now: DockerTime) -> i64 {
+        match restart {
+            Restart::Fresh => 0,
+            Restart::From(at) => at.time.seconds.saturating_sub(1).max(0),
+            Restart::Gap => now.seconds.max(0),
+        }
+    }
+
+    /// Decides one line. `payload` is the line as Docker gave it, without the timestamp.
+    pub fn decide(&mut self, time: DockerTime, payload: &[u8]) -> Verdict {
+        let offered = Verdict {
+            offer: true,
+            gap_before: false,
+        };
+        let skipped = Verdict {
+            offer: false,
+            gap_before: false,
+        };
+        match &mut self.mode {
+            Mode::Fresh | Mode::Done => offered,
+            Mode::Now { now } => {
+                if time <= *now {
+                    skipped
+                } else {
+                    self.mode = Mode::Done;
+                    offered
+                }
+            }
+            Mode::Replay { at, seen, now } => {
+                let now = *now;
+                if time < at.time {
+                    return skipped;
+                }
+                if time == at.time {
+                    *seen += 1;
+                    if *seen < at.count {
+                        return skipped;
+                    }
+                    if *seen == at.count {
+                        let hash = line_hash(time, self.stream_index, payload);
+                        if hash == at.hash {
+                            self.mode = Mode::Done;
+                            return skipped;
+                        }
+                    }
+                }
+                // The line at the position does not match, or the logs hold fewer lines at that
+                // time than were sealed: the position is wrong. Declared as a gap, and the rest
+                // resumes at the restart's time, never from old lines.
+                self.mode = Mode::Now { now };
+                let Verdict { offer, .. } = self.decide(time, payload);
+                Verdict {
+                    offer,
+                    gap_before: true,
+                }
+            }
+        }
+    }
+
+    /// Ends the stream. A position that was never reached is a mismatch: returns whether a gap
+    /// must be declared now.
+    pub fn finish(&mut self) -> bool {
+        match self.mode {
+            Mode::Replay { .. } => {
+                self.mode = Mode::Done;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +417,72 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
         assert_eq!(load(dir.path(), Some(0)), None);
+    }
+
+    fn at(seconds: i64) -> DockerTime {
+        DockerTime { seconds, nanos: 0 }
+    }
+
+    fn pos_of(seconds: i64, count: u64, payload: &[u8]) -> LinePos {
+        LinePos {
+            time: at(seconds),
+            count,
+            hash: line_hash(at(seconds), 0, payload),
+        }
+    }
+
+    #[test]
+    fn a_replay_skips_what_was_sealed_and_offers_what_came_after() {
+        let restart = Restart::From(pos_of(10, 2, b"second"));
+        let mut filter = RestartFilter::new(&restart, 0, at(100));
+        assert!(!filter.decide(at(9), b"old").offer);
+        assert!(!filter.decide(at(10), b"first").offer);
+        assert!(
+            !filter.decide(at(10), b"second").offer,
+            "the sealed line is not offered again"
+        );
+        let after = filter.decide(at(11), b"new");
+        assert!(after.offer);
+        assert!(!after.gap_before);
+        assert!(!filter.finish());
+    }
+
+    #[test]
+    fn a_position_whose_line_does_not_match_is_a_gap_and_resumes_at_now() {
+        let restart = Restart::From(pos_of(10, 1, b"sealed"));
+        let mut filter = RestartFilter::new(&restart, 0, at(50));
+        let mismatch = filter.decide(at(10), b"changed");
+        assert!(mismatch.gap_before, "the mismatch is declared");
+        assert!(!mismatch.offer, "a line at or before now is old");
+        let later = filter.decide(at(60), b"new");
+        assert!(later.offer);
+        assert!(!later.gap_before, "one gap per mismatch");
+    }
+
+    #[test]
+    fn a_position_never_reached_is_declared_at_the_end() {
+        let restart = Restart::From(pos_of(10, 3, b"x"));
+        let mut filter = RestartFilter::new(&restart, 0, at(50));
+        assert!(!filter.decide(at(9), b"old").offer);
+        assert!(
+            filter.finish(),
+            "fewer lines than sealed: the gap is declared"
+        );
+    }
+
+    #[test]
+    fn a_missing_position_offers_only_what_came_after_now() {
+        let mut filter = RestartFilter::new(&Restart::Gap, 0, at(50));
+        assert!(!filter.decide(at(49), b"old").offer);
+        assert!(!filter.decide(at(50), b"at now").offer);
+        assert!(filter.decide(at(51), b"new").offer);
+        assert_eq!(RestartFilter::since(&Restart::Gap, at(50)), 50);
+    }
+
+    #[test]
+    fn a_fresh_stream_offers_everything() {
+        let mut filter = RestartFilter::new(&Restart::Fresh, 0, at(50));
+        assert!(filter.decide(at(1), b"a").offer);
+        assert_eq!(RestartFilter::since(&Restart::Fresh, at(50)), 0);
     }
 }

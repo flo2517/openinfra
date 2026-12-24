@@ -260,16 +260,19 @@ where
 }
 
 /// Follows a container's stdout and stderr through bollard's logs API, with Docker's timestamp on
-/// each line (SG52). Only the two output streams are mapped; stdin and console frames are dropped.
+/// each line (SG52). `since` is a Unix time in seconds (0 for all of the log). Only the two output
+/// streams are mapped; stdin and console frames are dropped.
 pub fn container_log_frames<'a>(
     docker: &'a Docker,
     container_id: &'a str,
+    since: i64,
 ) -> BoxStream<'a, Result<LogFrame, LogCaptureError>> {
     let options = LogsOptions::<String> {
         follow: true,
         stdout: true,
         stderr: true,
         timestamps: true,
+        since,
         ..Default::default()
     };
     docker
