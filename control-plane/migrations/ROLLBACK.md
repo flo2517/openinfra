@@ -489,3 +489,38 @@ are kept, and the rollback changes nothing. Run it with `psql -f` with or withou
 transaction, and `COMMIT` then rolls the whole script back. Roll back only while
 no provider's key in force differs from its account and no counter is above zero.
 A rotated provider cannot get its account's composite key back without re-joining.
+
+## 000043_key_in_force_state.sql
+
+```sql
+ALTER TABLE providers DROP COLUMN IF EXISTS key_in_force_unknown;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_checked_at;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_rotations;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_block;
+```
+Rolling this back loses the read times and the unknown marks. A provider whose key in force is
+unknown would then be accepted again under the key it had. Roll back only while no provider is marked unknown.
+
+## 000044: join challenges record account, rotations and join version
+
+Roll back only with no join challenge open. Challenges are short-lived, so this is safe once they have expired.
+
+```sql
+BEGIN;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS join_version;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS rotations;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS account;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS chain_reads;
+COMMIT;
+```
+
+## 000045: the record of issued provider certificates
+
+Rolling back removes every record. Afterwards a certificate that names a provider is no longer checked against one, so roll back only as a whole step, never to keep such a check off.
+
+```sql
+BEGIN;
+DROP INDEX IF EXISTS provider_certificates_provider_idx;
+DROP TABLE IF EXISTS provider_certificates;
+COMMIT;
+```

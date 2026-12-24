@@ -53,8 +53,6 @@ node from nothing and compares blocks and state around each upgrade.
 2. In `js/life.mjs`, a `43(api)` entry: use what is new, use an old record of whatever changed, and expire the
    proposal version 42 left open.
 3. A new kind of deposit goes into `money` in `js/check.mjs`: a hold nobody checks is an error.
-4. If the version changes a call's arguments, add the call to `CHANGED` in `js/upgrade.mjs`: the upgrade is then refused
-   while a governance proposal carries it.
 
 `FROM=38 ./run.sh upgrade 42` skips the versions in between, and their entries in `js/life.mjs`.
 
