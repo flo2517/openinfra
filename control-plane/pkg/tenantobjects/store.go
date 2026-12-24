@@ -292,10 +292,22 @@ func (s *Store) replicate(ctx context.Context, loaded *index, blob *sealed,
 }
 
 // Put encrypts source and stores it under name on Replicas of the given nodes,
-// trying others when one fails. It succeeds with WriteQuorum copies; with
-// fewer it deletes what it wrote and fails. An existing name is refused unless
+// each with a ciphertext of its own, trying others when one fails. It succeeds
+// with WriteQuorum copies; with fewer it deletes what it wrote and fails. An existing name is refused unless
 // replace is set.
 func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []NodeAddress, replace bool) (PutResult, error) {
+	return s.put(ctx, name, source, nodes, replace, false)
+}
+
+// PutShared is Put with one ciphertext on every holder, for a reader that can
+// be told only one blob and one key, as the image layers part is (ADR-080
+// Amendment 1). The audit cannot tell three disks from one for such an object.
+func (s *Store) PutShared(ctx context.Context, name string, source io.Reader, nodes []NodeAddress, replace bool) (PutResult, error) {
+	return s.put(ctx, name, source, nodes, replace, true)
+}
+
+func (s *Store) put(ctx context.Context, name string, source io.Reader, nodes []NodeAddress,
+	replace, shared bool) (PutResult, error) {
 	var result PutResult
 	if s.root == nil || s.dialer == nil {
 		return result, errors.New("tenantobjects: put needs the secrets root and the storage key")
@@ -354,39 +366,27 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 	}
 	blob.id, blob.size = id, blobSize(size)
 
-	holders, failed, err := s.replicate(ctx, &loaded, blob, nodes)
-	result.Failures = failed
+	stored := entry{ObjectID: objectID[:], WrappedKey: wrapped, Size: size}
+	if shared {
+		stored.BlobID = blob.id[:]
+		stored.Holders, result.Failures, err = s.replicate(ctx, &loaded, blob, nodes)
+	} else {
+		// The file just written is under the data key and goes to no node:
+		// each holder gets a copy of its own made from it (ADR-080 §1).
+		stored.Holders, stored.Copies, result.Failures, err = s.replicateCopies(ctx, &loaded, blob, size, objectID, key, nodes)
+	}
 	if err != nil {
 		return result, err
 	}
-	result.Holders = holders
-
-	stored := entry{
-		ObjectID: objectID[:], BlobID: id[:], WrappedKey: wrapped, Size: size, Holders: result.Holders,
-		Modified: time.Now().Unix(),
+	result.Holders = stored.Holders
+	stored.Modified = time.Now().Unix()
+	var replaced *entry
+	if exists {
+		replaced = &previous
 	}
-	if err := tagEntry(s.root, name, &stored); err != nil {
-		s.deleteBlob(ctx, result.Holders, id)
+	result.Stale, err = s.replace(ctx, &loaded, name, stored, replaced)
+	if err != nil {
 		return PutResult{Failures: result.Failures}, err
-	}
-	loaded.Objects[name] = stored
-	loaded.setLeftover(id[:], nil)
-	replaced := exists && previous.wellFormed()
-	// A published manifest may name the replaced blob, so it stays until the
-	// next publication.
-	keep := replaced && loaded.Bucket != nil
-	switch {
-	case keep:
-		loaded.supersede(name, previous)
-	case replaced:
-		loaded.release(previous)
-	}
-	if err := s.save(&loaded); err != nil {
-		s.deleteBlob(ctx, result.Holders, id)
-		return PutResult{Failures: result.Failures}, err
-	}
-	if replaced && !keep {
-		result.Stale = s.erase(ctx, &loaded, previous)
 	}
 	return result, nil
 }
@@ -1059,6 +1059,18 @@ func (s *Store) repair(ctx context.Context, name string, candidates []NodeAddres
 			if err != nil || holdsAccount(current.Holders, address.Account) {
 				continue
 			}
+			// A prune that ran while the copy was on its way asked the node to
+			// delete it and dropped the note. The entry does not name it, and
+			// it is noted again, since it may have arrived after the request.
+			if !loaded.hasLeftover(w.blob) {
+				loaded.setLeftover(w.blob, []string{w.holder})
+				delete(good, address.Account)
+				isIt := func(holder string) bool { return holder == w.holder }
+				result.Good = slices.DeleteFunc(result.Good, isIt)
+				result.Written = slices.DeleteFunc(result.Written, isIt)
+				result.Failures = append(result.Failures, NodeFailure{Node: w.holder, Err: errPruned})
+				continue
+			}
 			current.Holders = append(slices.Clone(current.Holders), w.holder)
 			current.Copies = append(slices.Clone(current.Copies), *w.copy)
 			loaded.setLeftover(w.blob, nil)
@@ -1080,6 +1092,8 @@ func (s *Store) repair(ctx context.Context, name string, candidates []NodeAddres
 	}
 	return result, nil
 }
+
+var errPruned = errors.New("tenantobjects: a prune ran while the copy was sent: repair again")
 
 // holdsAccount reports whether one of holders is a node of account.
 func holdsAccount(holders []string, account [32]byte) bool {

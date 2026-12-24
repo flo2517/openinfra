@@ -12,6 +12,7 @@ package main
 //	tenantctl object audit  --name N
 //	tenantctl object repair --name N --nodes ...
 //	tenantctl object repair --all --nodes ... [--every 1h [--grace 24h]] [--bucket N --wallet F]
+//	tenantctl object repair --reencrypt (--name N | --all) --nodes ...
 //	                                                check every object and restore lost copies, once or until stopped
 //	tenantctl object prune                          ask again for unconfirmed deletions
 //	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
@@ -61,6 +62,7 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name> [--root <file>]
    or: tenantctl object repair --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
    or: tenantctl object repair --all --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... [--every <duration> [--grace <duration>]] [--bucket <name> --wallet <file>]
+   or: tenantctl object repair --reencrypt (--name <name> | --all) --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ...
    or: tenantctl object nodes  --key <file> --chain <json-rpc> (--mailboxes <url[,url]> [--mailbox-ca <file[,file]>] | --chain-spec <file>)
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
@@ -85,6 +87,7 @@ type objectFlags struct {
 	ttl                                             time.Duration
 	ttlSet                                          bool
 	all                                             bool
+	reencrypt                                       bool
 	every, grace                                    time.Duration
 
 	mailboxes, mailboxCA, chainSpec string
@@ -165,6 +168,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.prefix, "prefix", "", "`names`: observation/<lease>/, optionally with more of the name")
 	flags.StringVar(&f.startAfter, "start-after", "", "`names`: only names after this one")
 	flags.BoolVar(&f.all, "all", false, "`repair`: every object of the index")
+	flags.BoolVar(&f.reencrypt, "reencrypt", false, "`repair`: give each holder of an older object a ciphertext of its own")
 	flags.DurationVar(&f.every, "every", 0, "`repair --all`: run again after this long, until stopped")
 	flags.DurationVar(&f.grace, "grace", defaultRepairGrace, "`repair --all --every`: how long an object that still has two copies may stay short before it is copied again")
 	f.directoryFlags(flags)
@@ -441,6 +445,9 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	case "nodes":
 		return findNodes(ctx, store, directory, f.allowPrivate, stdout, stderr)
 	case "repair":
+		if f.reencrypt {
+			return reencrypt(ctx, store, nodes, f, stdout, stderr)
+		}
 		if f.all {
 			return repairAll(ctx, store, chain, nodes, f, stdout, stderr)
 		}
@@ -467,7 +474,13 @@ func confirmSeal(stdout io.Writer) func(tenantobjects.SealReport) bool {
 	return func(report tenantobjects.SealReport) bool {
 		fmt.Fprintf(stdout, "This index is not authenticated. It names %d object(s):\n", len(report.Objects))
 		for _, object := range report.Objects {
-			fmt.Fprintf(stdout, "  %q  %d bytes  blob %x\n", object.Name, object.Size, object.BlobID)
+			fmt.Fprintf(stdout, "  %q  %d bytes\n", object.Name, object.Size)
+			if object.BlobID != nil {
+				fmt.Fprintf(stdout, "      blob %x\n", object.BlobID)
+			}
+			for _, blob := range object.Copies {
+				fmt.Fprintf(stdout, "      blob %x\n", blob)
+			}
 			for _, holder := range object.Holders {
 				fmt.Fprintf(stdout, "      on %q\n", holder)
 			}

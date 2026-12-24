@@ -339,3 +339,15 @@ For the repository owner, because each changes what is held or paid:
 - **One on-chain record per object.** It publishes the number and size of objects and costs a transaction
   each.
 - **Answering on chain.** A megabyte per challenge does not fit in a block budget.
+
+## Amendment 1 (2026-12-24, Proposed): image layers, and keys given to a reader
+
+- **Image layers keep one ciphertext on their three holders** (`tenantctl images push`). The layer part of
+  ADR-077 has one blob and one key a layer, whichever node serves it. For these objects neither the audit
+  nor the challenges prove three separate copies. They move to a ciphertext per holder once the part can
+  name a blob and a key for each holder.
+- **A reader gets the key of every copy of the objects it is granted**, and can rebuild every copy from
+  one. A provider that runs the lease and also stores the object can therefore keep one copy of it. A
+  ciphertext per holder does not hold against that operator for the objects delegated to it.
+- **Migration changes the object's id and data key** (`object repair --reencrypt`), so a key given out
+  before opens none of the new copies.
