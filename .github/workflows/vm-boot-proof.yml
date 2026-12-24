@@ -27,6 +27,16 @@ jobs:
           echo "4a0a1e977368f6b15d2198a216bdedf9a350bf5e5ae07e29e695373ec16ad958  hypervisor-fw" | sha256sum -c -
           chmod +x cloud-hypervisor
           ./cloud-hypervisor --version
+      - name: Compare the pinned checksums with the GitHub asset digests
+        run: |
+          check() { # repo tag asset pinned-sha
+            curl -fsSL "https://api.github.com/repos/$1/releases/tags/$2" -o rel.json
+            d=$(python3 -c "import json,sys;d=json.load(open('rel.json'));print([a.get('digest') for a in d['assets'] if a['name']=='$3'][0])")
+            echo "$3 github digest: $d"
+            test "$d" = "sha256:$4"
+          }
+          check cloud-hypervisor/cloud-hypervisor v55.0 cloud-hypervisor-static ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
+          check cloud-hypervisor/rust-hypervisor-firmware 0.5.0 hypervisor-fw 4a0a1e977368f6b15d2198a216bdedf9a350bf5e5ae07e29e695373ec16ad958
       - name: Fetch the Ubuntu minimal cloud image and check it against its SHA256SUMS
         run: |
           cd "$RUNNER_TEMP/vm"
