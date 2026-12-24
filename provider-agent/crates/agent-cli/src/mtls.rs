@@ -634,6 +634,84 @@ fn client_key_of(tls: &TlsStream<TcpStream>) -> Option<[u8; 32]> {
     extract_ed25519_raw_public_key(leaf.as_ref())
 }
 
+/// Unfinished handshakes one source may hold at once. A source is an IPv4
+/// address, or an IPv6 /64: the hosts behind one prefix share one limit.
+pub const MAX_PENDING_PER_SOURCE: usize = 8;
+
+/// Who a connection comes from, for the per-source limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceKey {
+    V4(std::net::Ipv4Addr),
+    /// The upper 64 bits of an IPv6 address: its /64.
+    V6Prefix(u64),
+}
+
+impl SourceKey {
+    pub fn of(ip: std::net::IpAddr) -> Self {
+        match ip {
+            std::net::IpAddr::V4(address) => Self::V4(address),
+            std::net::IpAddr::V6(address) => match address.to_ipv4_mapped() {
+                Some(v4) => Self::V4(v4),
+                None => Self::V6Prefix((u128::from(address) >> 64) as u64),
+            },
+        }
+    }
+}
+
+/// Counts unfinished handshakes per source. A slot is held from accept until
+/// the handshake ends, and a source at its limit is turned away at once.
+#[derive(Clone)]
+pub struct PendingBySource {
+    counts: Arc<Mutex<HashMap<SourceKey, usize>>>,
+    max_per_source: usize,
+}
+
+/// One unfinished handshake's place in its source's count.
+pub struct PendingSource {
+    counts: Arc<Mutex<HashMap<SourceKey, usize>>>,
+    source: SourceKey,
+}
+
+impl PendingBySource {
+    pub fn new(max_per_source: usize) -> Self {
+        Self {
+            counts: Arc::new(Mutex::new(HashMap::new())),
+            max_per_source,
+        }
+    }
+
+    pub fn admit(&self, source: SourceKey) -> Option<PendingSource> {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = guard.entry(source).or_insert(0);
+        if *held >= self.max_per_source {
+            return None;
+        }
+        *held += 1;
+        Some(PendingSource {
+            counts: Arc::clone(&self.counts),
+            source,
+        })
+    }
+}
+
+impl Drop for PendingSource {
+    fn drop(&mut self) {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = guard.get_mut(&self.source) {
+            *held -= 1;
+            if *held == 0 {
+                guard.remove(&self.source);
+            }
+        }
+    }
+}
+
 /// Binds `addr` and returns a stream of TLS-terminated connections ready
 /// for `tonic::transport::Server::serve_with_incoming`, with the default
 /// handshake and connection limits.
@@ -672,12 +750,21 @@ pub fn incoming_with_limits(
 ) -> ReceiverStream<Result<AdmittedConnection, std::io::Error>> {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let pending = Arc::new(tokio::sync::Semaphore::new(max_pending));
+    let by_source = PendingBySource::new(MAX_PENDING_PER_SOURCE);
     tokio::spawn(async move {
         loop {
-            let (stream, _peer) = match listener.accept().await {
+            let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(error) => {
                     warn!(%error, "mTLS listener accept failed");
+                    continue;
+                }
+            };
+            let source_slot = match by_source.admit(SourceKey::of(peer.ip())) {
+                Some(slot) => slot,
+                None => {
+                    warn!("mTLS listener: too many pending handshakes from this source, connection closed");
+                    drop(stream);
                     continue;
                 }
             };
@@ -703,6 +790,7 @@ pub fn incoming_with_limits(
                 let handshake =
                     tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await;
                 drop(permit);
+                drop(source_slot);
                 let tls = match handshake {
                     Ok(Ok(tls)) => tls,
                     Ok(Err(error)) => {
@@ -987,6 +1075,56 @@ mod tests {
             .connect("agent.local".try_into().unwrap(), tcp)
             .await
             .unwrap()
+    }
+
+    /// One source cannot hold every pending handshake: its own limit is
+    /// reached first, and another source still gets in.
+    #[test]
+    fn one_source_cannot_hold_all_the_pending_handshakes() {
+        let by_source = PendingBySource::new(2);
+        let source = SourceKey::of("192.0.2.1".parse().unwrap());
+        let first = by_source.admit(source);
+        let second = by_source.admit(source);
+        assert!(first.is_some() && second.is_some());
+        assert!(
+            by_source.admit(source).is_none(),
+            "the third from one source is refused"
+        );
+        assert!(
+            by_source
+                .admit(SourceKey::of("192.0.2.2".parse().unwrap()))
+                .is_some(),
+            "another source still gets in"
+        );
+        drop(first);
+        assert!(
+            by_source.admit(source).is_some(),
+            "a finished handshake frees its place"
+        );
+    }
+
+    /// The hosts behind one IPv6 /64 share one limit; another /64 does not.
+    #[test]
+    fn ipv6_hosts_share_their_prefix_limit() {
+        let by_source = PendingBySource::new(1);
+        let host = |text: &str| SourceKey::of(text.parse().unwrap());
+        let first = by_source.admit(host("2001:db8:0:1::1"));
+        assert!(first.is_some());
+        assert!(
+            by_source.admit(host("2001:db8:0:1:ffff::2")).is_none(),
+            "a second host in the same /64 is refused"
+        );
+        let other = by_source.admit(host("2001:db8:0:2::1"));
+        assert!(other.is_some(), "another /64 gets its own limit");
+    }
+
+    /// An IPv4 address seen through an IPv6 socket counts as that IPv4 address.
+    #[test]
+    fn an_ipv4_mapped_address_counts_as_ipv4() {
+        assert_eq!(
+            SourceKey::of("::ffff:192.0.2.9".parse().unwrap()),
+            SourceKey::of("192.0.2.9".parse().unwrap())
+        );
     }
 
     /// A call that never answers. Its only job is to keep one request open.
