@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 	"google.golang.org/grpc"
@@ -20,7 +21,7 @@ import (
 // fakeQueueClient answers Append as a queue node would.
 type fakeQueueClient struct {
 	queuev1.QueueServiceClient
-	priv     ed25519.PrivateKey
+	priv     ed25519.PrivateKey // the node key
 	genesis  [32]byte
 	mode     string // "sign", "unsigned", "error", "sign-other-provider", "forked", "hang"
 	provider [32]byte
@@ -61,36 +62,58 @@ func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest,
 		Signature: ed25519.Sign(f.priv, msg)}, nil
 }
 
+// fakeKeys is the finalized key reader: an account signs for itself unless a present key is set.
+type fakeKeys struct {
+	present map[[32]byte][32]byte
+	fail    map[[32]byte]bool
+}
+
+func (k *fakeKeys) PresentKey(_ context.Context, account [32]byte) ([32]byte, error) {
+	if k.fail[account] {
+		return [32]byte{}, errors.New("finalized read failed")
+	}
+	if v, ok := k.present[account]; ok {
+		return v, nil
+	}
+	return account, nil
+}
+
 type signedFixture struct {
 	genesis  [32]byte
 	entry    queueentry.Entry
 	sig, ct  []byte
 	replicas []SignedReplica
 	clients  []*fakeQueueClient
+	accounts []ed25519.PrivateKey
+	keys     *fakeKeys
 	pins     *Pins
-	dir      string
 }
 
 func newSignedFixture(t *testing.T) *signedFixture {
 	t.Helper()
-	f := &signedFixture{genesis: [32]byte{1}, dir: t.TempDir(), ct: []byte("sealed payload")}
+	f := &signedFixture{genesis: [32]byte{1}, ct: []byte("sealed payload"), keys: &fakeKeys{present: map[[32]byte][32]byte{}, fail: map[[32]byte]bool{}}}
 	f.entry = queueentry.Entry{QueueID: []byte("q"), ProducerKey: [32]byte{7}, Sequence: 1,
 		Group: []byte("g"), PayloadHash: [32]byte{9}, CiphertextHash: sha256.Sum256(f.ct), Deadline: 500}
 	f.sig = []byte("producer signature")
 	for i := 0; i < SignedReplicas; i++ {
-		pub, priv, err := ed25519.GenerateKey(nil)
+		acctPub, acctPriv, err := ed25519.GenerateKey(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var key, provider [32]byte
-		copy(key[:], pub)
-		provider[0] = byte(10 + i)
-		c := &fakeQueueClient{priv: priv, genesis: f.genesis, mode: "sign", provider: provider, hang: make(chan struct{})}
+		nodePub, nodePriv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var provider, nodeKey [32]byte
+		copy(provider[:], acctPub)
+		copy(nodeKey[:], nodePub)
+		c := &fakeQueueClient{priv: nodePriv, genesis: f.genesis, mode: "sign", provider: provider, hang: make(chan struct{})}
 		f.clients = append(f.clients, c)
-		f.replicas = append(f.replicas, SignedReplica{Name: string(rune('a' + i)), Client: c, Key: key, Provider: provider,
-			NotAfter: uint64(time.Now().Add(24 * time.Hour).Unix())})
+		f.accounts = append(f.accounts, acctPriv)
+		f.replicas = append(f.replicas, SignedReplica{Name: string(rune('a' + i)), Client: c, Key: nodeKey, Provider: provider,
+			Cert: f.issue(acctPriv, provider, nodeKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))})
 	}
-	pins, err := OpenPins(f.dir, false)
+	pins, err := OpenPins(t.TempDir(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,9 +126,17 @@ func newSignedFixture(t *testing.T) *signedFixture {
 	return f
 }
 
+// issue signs a certificate for nodeKey under the provider's account key (the present key).
+func (f *signedFixture) issue(acct ed25519.PrivateKey, provider, nodeKey [32]byte, from, until time.Time) queuereplica.Certificate {
+	c := queuereplica.Certificate{Genesis: f.genesis, Provider: provider, NodeKey: nodeKey,
+		Purpose: queuereplica.Purpose, IssuedAt: uint64(from.Unix()), NotAfter: uint64(until.Unix())}
+	copy(c.Signature[:], ed25519.Sign(acct, queuereplica.Message(c)))
+	return c
+}
+
 func (f *signedFixture) producer(t *testing.T, enabled bool) (*SignedProducer, error) {
 	t.Helper()
-	return NewSignedProducer(enabled, f.genesis, 1, f.replicas, SignedW, f.pins)
+	return NewSignedProducer(enabled, f.genesis, 1, f.replicas, SignedW, f.pins, f.keys)
 }
 
 func TestSignedAppendConfirmsWithWSignedReplies(t *testing.T) {
@@ -187,40 +218,66 @@ func TestSignedAppendRefusesMismatchedCiphertextBeforeSending(t *testing.T) {
 	}
 }
 
-func TestSignedProducerIsOffByDefaultAndNeedsItsPins(t *testing.T) {
+func TestSignedProducerIsOffByDefaultAndNeedsItsPinsAndKeys(t *testing.T) {
 	f := newSignedFixture(t)
 	if _, err := f.producer(t, false); !errors.Is(err, ErrSignedDisabled) {
 		t.Fatalf("the signed fan-out must be off unless enabled: %v", err)
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, SignedW, nil); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, SignedW, nil, f.keys); err == nil {
 		t.Fatal("enabled without pins must be refused (QG37)")
+	}
+	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, SignedW, f.pins, nil); err == nil {
+		t.Fatal("enabled without a finalized key reader must be refused (QG27)")
 	}
 }
 
 func TestSignedProducerRefusesOtherProfilesAndThinSets(t *testing.T) {
 	f := newSignedFixture(t)
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas[:3], 3, f.pins); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas[:3], 3, f.pins, f.keys); err == nil {
 		t.Fatal("R=3 is not the ADR-084 profile (QG53)")
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, 1, f.pins); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, 1, f.replicas, 1, f.pins, f.keys); err == nil {
 		t.Fatal("W=1 is not the ADR-084 profile (QG53)")
 	}
 	same := append([]SignedReplica(nil), f.replicas...)
 	for i := range same {
 		same[i].Provider = [32]byte{1}
+		same[i].Cert.Provider = [32]byte{1}
 	}
-	if _, err := NewSignedProducer(true, f.genesis, 1, same, SignedW, f.pins); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, 1, same, SignedW, f.pins, f.keys); err == nil {
 		t.Fatal("a set with one provider can never confirm W=3 (QG54)")
 	}
 }
 
-func TestSignedReplicaPastItsCertificateEndDoesNotVote(t *testing.T) {
+func TestSignedReplicaWhoseCertificateEndedDoesNotVote(t *testing.T) {
 	f := newSignedFixture(t)
 	for i := 0; i < 3; i++ {
-		f.replicas[i].NotAfter = uint64(time.Now().Add(-time.Hour).Unix())
+		f.replicas[i].Cert = f.issue(f.accounts[i], f.replicas[i].Provider, f.replicas[i].Key,
+			time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
 	}
 	p, _ := f.producer(t, true)
 	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); !errors.Is(err, queuestore.ErrNoQuorum) {
 		t.Fatalf("three replicas past their certificate end cannot confirm W=3: %v", err)
+	}
+}
+
+func TestPresentKeyRotationStopsTheOldCertificateVoting(t *testing.T) {
+	f := newSignedFixture(t)
+	// Provider 0 rotated its present key on chain; its certificate was signed by the old one.
+	var rotated [32]byte
+	rotated[0] = 77
+	f.keys.present[f.replicas[0].Provider] = rotated
+	// Provider 1 is unreadable at the finalized head.
+	f.keys.fail[f.replicas[1].Provider] = true
+	p, _ := f.producer(t, true)
+	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("the three remaining honest replicas must still confirm W=3: %v (%+v)", err, res)
+	}
+	if _, ok := res.Failed["a"]; !ok {
+		t.Fatal("a certificate under the old key must not vote after rotation (QG27)")
+	}
+	if _, ok := res.Failed["b"]; !ok {
+		t.Fatal("a failed finalized read must not vote (QG27)")
 	}
 }

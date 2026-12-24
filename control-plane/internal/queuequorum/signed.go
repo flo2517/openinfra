@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 	"google.golang.org/grpc/codes"
@@ -35,11 +36,17 @@ type SignedReplica struct {
 	Name   string
 	Client queuev1.QueueServiceClient
 	// Key is the node key the replica set lists; Provider the account whose certificate
-	// names it. NotAfter is the unix second that certificate ends (QG53): from then on the
-	// replica does not vote until the producer is rebuilt with a fresh set.
+	// names it. Cert is the provider's certificate for Key (QG27, QG45): it is verified
+	// on every append under the provider's present key, read at the finalized head.
 	Key      [32]byte
 	Provider [32]byte
-	NotAfter uint64
+	Cert     queuereplica.Certificate
+}
+
+// KeyReader returns the key that signs for an account at the finalized head (ADR-049
+// Amendment 6). A read error means the replica does not vote for that append.
+type KeyReader interface {
+	PresentKey(ctx context.Context, account [32]byte) ([32]byte, error)
 }
 
 // SignedProducer writes to R signed replicas with write quorum W, pinned per provider.
@@ -49,6 +56,7 @@ type SignedProducer struct {
 	Replicas []SignedReplica
 	W        int
 	Pins     *Pins
+	Keys     KeyReader
 	Timeout  time.Duration
 	now      func() time.Time
 }
@@ -64,36 +72,39 @@ type SignedResult struct {
 // opened (QG37): enabled=true alone is not enough. It refuses any set that is not the
 // W=3 of R=5 profile, a node key listed twice, a replica without a certificate end, and a
 // set with fewer distinct providers than W, which could never confirm (QG53, QG54).
-func NewSignedProducer(enabled bool, genesis [32]byte, version uint32, replicas []SignedReplica, w int, pins *Pins) (*SignedProducer, error) {
+func NewSignedProducer(enabled bool, genesis [32]byte, version uint32, replicas []SignedReplica, w int, pins *Pins, keys KeyReader) (*SignedProducer, error) {
 	if !enabled {
 		return nil, ErrSignedDisabled
 	}
 	if pins == nil {
 		return nil, errors.New("signed producer needs its pin file open (QG37)")
 	}
+	if keys == nil {
+		return nil, errors.New("signed producer needs a finalized key reader (QG27)")
+	}
 	if len(replicas) != SignedReplicas || w != SignedW {
 		return nil, fmt.Errorf("the signed profile is W=%d of R=%d (ADR-084 rule 6), got W=%d of R=%d", SignedW, SignedReplicas, w, len(replicas))
 	}
-	keys := map[[32]byte]bool{}
+	nodeKeys := map[[32]byte]bool{}
 	providers := map[[32]byte]bool{}
 	for _, r := range replicas {
 		if r.Client == nil {
 			return nil, fmt.Errorf("replica %s has no client", r.Name)
 		}
-		if r.NotAfter == 0 {
-			return nil, fmt.Errorf("replica %s has no certificate end (QG53)", r.Name)
+		if r.Cert.NodeKey != r.Key || r.Cert.Provider != r.Provider || r.Cert.Genesis != genesis {
+			return nil, fmt.Errorf("replica %s: its certificate names another key, provider or chain (QG27)", r.Name)
 		}
-		if keys[r.Key] {
+		if nodeKeys[r.Key] {
 			return nil, fmt.Errorf("replica %s: its node key is listed twice", r.Name)
 		}
-		keys[r.Key] = true
+		nodeKeys[r.Key] = true
 		providers[r.Provider] = true
 	}
 	if len(providers) < w {
 		return nil, fmt.Errorf("the set has %d distinct providers, fewer than W=%d: it could never confirm (QG54)", len(providers), w)
 	}
 	timeout := DefaultReplicaTimeout
-	return &SignedProducer{Genesis: genesis, Version: version, Replicas: replicas, W: w, Pins: pins, Timeout: timeout, now: time.Now}, nil
+	return &SignedProducer{Genesis: genesis, Version: version, Replicas: replicas, W: w, Pins: pins, Keys: keys, Timeout: timeout, now: time.Now}, nil
 }
 
 // Append sends the entry to the replicas and returns as soon as ConfirmAppend finds W
@@ -112,11 +123,18 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, signatu
 	if err != nil {
 		return res, err
 	}
-	now := uint64(p.now().Unix())
+	now := p.now()
 	var voting []SignedReplica
 	for _, r := range p.Replicas {
-		if now >= r.NotAfter {
-			res.Failed[r.Name] = errors.New("certificate has ended: no vote until the producer is rebuilt (QG53)")
+		// QG27: the provider's present key is read at the finalized head on every append. A
+		// read failure, or a certificate that does not verify under that key, is no vote.
+		present, err := p.Keys.PresentKey(ctx, r.Provider)
+		if err != nil {
+			res.Failed[r.Name] = fmt.Errorf("present key not readable at the finalized head: %w", err)
+			continue
+		}
+		if err := queuereplica.Verify(r.Cert, p.Genesis, r.Provider, present, now); err != nil {
+			res.Failed[r.Name] = err
 			continue
 		}
 		pinned, ok := p.Pins.Lookup(p.Version, r.Provider)
