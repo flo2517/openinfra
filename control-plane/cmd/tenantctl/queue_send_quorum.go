@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -339,4 +340,27 @@ func readBundleFile(path string) (*queueregistry.Bundle, error) {
 		return nil, fmt.Errorf("read --bundle-file: %w", err)
 	}
 	return queueregistry.ParseBundle(raw)
+}
+
+// runQueueCheckReplicas implements `tenantctl queue check-replicas --replicas-file <file>`: it reads
+// the replica list and checks each line (provider, url, lease, certificate) without the chain or
+// the network. A bad line is named with the reason, as the send names it.
+func runQueueCheckReplicas(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue check-replicas", flag.ContinueOnError)
+	replicasPath := fs.String("replicas-file", "", "the queue's replica list (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *replicasPath == "" {
+		return errors.New("usage: tenantctl queue check-replicas --replicas-file <file>")
+	}
+	routes, err := loadReplicasFile(*replicasPath)
+	if err != nil {
+		return err
+	}
+	for i, r := range routes {
+		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease)
+	}
+	fmt.Fprintf(out, "replicas: %d ok\n", len(routes))
+	return nil
 }
