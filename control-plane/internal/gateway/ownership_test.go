@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/challengeframe"
 	"net"
 	"os"
 	"testing"
@@ -143,16 +144,15 @@ func TestProbeReadsTheAnswerOnTheSameConnection(t *testing.T) {
 	c := testChallenge(t, addr, 9)
 	go func() {
 		defer server.Close()
-		l := make([]byte, 2)
-		_, _ = readFull(server, l)
-		msg := make([]byte, binary.BigEndian.Uint16(l))
-		_, _ = readFull(server, msg)
-		sig, _ := k.Sign(ProofContext, msg)
+		var kind [1]byte
+		_, _ = readFull(server, kind[:])
+		f, _ := challengeframe.ReadAfterKind(server)
+		sig, _ := k.Sign(ProofContext, f.Message)
 		out := make([]byte, 2, 2+len(sig))
 		binary.BigEndian.PutUint16(out, uint16(len(sig)))
 		_, _ = server.Write(append(out, sig...))
 	}()
-	if err := Probe(context.Background(), client, k.PublicKey(), c, 2*time.Second); err != nil {
+	if err := Probe(context.Background(), client, k.PublicKey(), c, testTransport(t), 2*time.Second); err != nil {
 		t.Fatalf("an honest responder on the connection must pass: %v", err)
 	}
 }
@@ -163,13 +163,12 @@ func TestProbeRefusesASilentResponder(t *testing.T) {
 	c := testChallenge(t, addr, 9)
 	go func() {
 		defer server.Close()
-		l := make([]byte, 2)
-		_, _ = readFull(server, l)
-		msg := make([]byte, binary.BigEndian.Uint16(l))
-		_, _ = readFull(server, msg)
+		var kind [1]byte
+		_, _ = readFull(server, kind[:])
+		_, _ = challengeframe.ReadAfterKind(server)
 		time.Sleep(500 * time.Millisecond) // read the challenge, then say nothing
 	}()
-	if err := Probe(context.Background(), client, k.PublicKey(), c, 200*time.Millisecond); !errors.Is(err, ErrProofRefused) {
+	if err := Probe(context.Background(), client, k.PublicKey(), c, testTransport(t), 200*time.Millisecond); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("no answer must be refused, got %v", err)
 	}
 }
@@ -180,7 +179,7 @@ func TestProbeRefusesAChallengeRelayedToAnotherHost(t *testing.T) {
 	k := testKey(t)
 	client, _, _ := tcpPair(t)
 	c := testChallenge(t, "127.0.0.1:1", 9) // names some other host
-	if err := Probe(context.Background(), client, k.PublicKey(), c, time.Second); !errors.Is(err, ErrProofRefused) {
+	if err := Probe(context.Background(), client, k.PublicKey(), c, testTransport(t), time.Second); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a challenge for another host must be refused on this connection, got %v", err)
 	}
 }
@@ -200,6 +199,7 @@ func TestProberRefusesAChallengeForAnotherEndpointWithoutDialing(t *testing.T) {
 		}
 	}()
 	p := NewProber(time.Now, true, OwnSet{})
+	p.SetTransport(testTransport(t))
 	c := testChallenge(t, "127.0.0.1:1", 9)
 	err = p.Probe(context.Background(), ln.Addr().String(), testKey(t).PublicKey(), c)
 	if !errors.Is(err, ErrProofRefused) {
@@ -379,6 +379,7 @@ func challengeFromVector(t *testing.T, v proofVector) Challenge {
 
 func TestProberRefusesABadPolicyTargetWithoutDialing(t *testing.T) {
 	p := NewProber(time.Now, false, OwnSet{})
+	p.SetTransport(testTransport(t))
 	err := p.Probe(context.Background(), "169.254.169.254:80", nil, Challenge{Address: "169.254.169.254:80"})
 	if !errors.Is(err, ErrEndpointRefused) {
 		t.Fatalf("a metadata address must be refused before any dial, got %v", err)
@@ -403,6 +404,7 @@ func TestProberBacksOffAfterAFailure(t *testing.T) {
 		}
 	}()
 	p := NewProber(now, true, OwnSet{})
+	p.SetTransport(testTransport(t))
 	ep := silent.Addr().String()
 	c := testChallenge(t, ep, 9)
 	k := testKey(t)

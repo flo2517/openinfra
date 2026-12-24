@@ -14,6 +14,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/openinfra/network/internal/challengeframe"
 	"github.com/openinfra/network/internal/compositesig"
 )
 
@@ -115,23 +117,39 @@ func Answer(key *compositesig.PrivateKey, published map[uint64]string, ownGenesi
 	return key.Sign(ProofContext, c.Message())
 }
 
-// Probe sends the challenge over conn and reads the answer on the same
-// connection. Frames are a 2-byte big-endian length and the bytes. The read
-// and write are bounded by timeout; an answer is valid only here, so nothing
-// is cached.
+// Transport is the gateway's identity for its challenges: the account the registry names and the
+// transport key that signs each challenge (ADR-069 Amendment 1 framing; GP3b).
+type Transport struct {
+	Account [32]byte
+	Key     ed25519.PrivateKey
+}
+
+// Probe sends the challenge over conn, signed by the gateway's transport key, and reads the
+// answer on the same connection. The frame is challengeframe's: the kind byte, the account, an
+// expiry, the message and the signature. The read and write are bounded by timeout; an answer is
+// valid only here, so nothing is cached.
 //
-// GP1: the probe refuses unless the connection is to the address the challenge
-// names, so a challenge cannot be relayed to a different host.
-func Probe(ctx context.Context, conn net.Conn, finalizedKey []byte, c Challenge, timeout time.Duration) error {
+// GP1: the probe refuses unless the connection is to the address the challenge names, so a
+// challenge cannot be relayed to a different host.
+func Probe(ctx context.Context, conn net.Conn, finalizedKey []byte, c Challenge, t Transport, timeout time.Duration) error {
+	if len(t.Key) != ed25519.PrivateKeySize {
+		return fmt.Errorf("%w: the probe has no transport key, so its challenge could not be authenticated", ErrProofRefused)
+	}
 	if conn.RemoteAddr() == nil || conn.RemoteAddr().String() != c.Address {
 		return fmt.Errorf("%w: connection is to %v, the challenge names %q", ErrProofRefused, conn.RemoteAddr(), c.Address)
 	}
+	expires := uint64(time.Now().Add(challengeframe.MaxLifetime).Unix())
+	raw, err := challengeframe.Encode(challengeframe.Frame{
+		GatewayAccount: t.Account,
+		Expires:        expires,
+		Message:        c.Message(),
+		Signature:      SignChallenge(t.Key, t.Account, expires, c),
+	})
+	if err != nil {
+		return fmt.Errorf("gateway: frame the challenge: %w", err)
+	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	msg := c.Message()
-	frame := make([]byte, 2, 2+len(msg))
-	binary.BigEndian.PutUint16(frame, uint16(len(msg)))
-	frame = append(frame, msg...)
-	if _, err := conn.Write(frame); err != nil {
+	if _, err := conn.Write(raw); err != nil {
 		return fmt.Errorf("gateway: send challenge: %w", err)
 	}
 	var l [2]byte

@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"github.com/openinfra/network/internal/challengeframe"
 )
 
 // Domain is the signed message's domain tag (Amendment 5, section 3): 30 bytes with the NUL.
@@ -17,9 +18,9 @@ const Domain = "openinfra/ingress-preamble/v1\x00"
 // OpeningKind is the first byte of a gateway's opening (Amendment 5, section 3).
 const OpeningKind = 0x02
 
-// ProofKind is the first byte of an endpoint proof (Amendment 1). The relay does not answer
-// proofs yet: it closes them.
-const ProofKind = 0x01
+// ProofKind is the first byte of an endpoint-ownership challenge (ADR-069 Amendment 1). The relay
+// answers it through the Agent; see challengeframe for the frame.
+const ProofKind = challengeframe.Kind
 
 // OpeningSize is the opening's fixed length: kind, lease, gateway account id, declaration digest.
 const OpeningSize = 1 + 8 + 32 + 32
