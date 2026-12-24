@@ -1912,9 +1912,7 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn disk_space(&self) -> Option<DiskSpace> {
-        let Some(root) = self.docker_root().await else {
-            return None;
-        };
+        let root = self.docker_root().await?;
         let space = disk_space_at(&root);
         if space.is_none() {
             DISK_UNREADABLE_WARNING.call_once(|| warn!(root = %root.display(), "this Agent cannot read the free space of Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
