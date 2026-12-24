@@ -2,7 +2,7 @@
 """Pulls the E2E runs' small shared images once, and serves them to Docker as a Docker Hub mirror.
 
   image_store.py fetch <dir> <name@sha256:...>...   for linux/amd64, from the first registry that answers
-  image_store.py serve <dir> [port]                 on 127.0.0.1
+  image_store.py serve <dir> [port] [address]       on 127.0.0.1 unless another address is given
 
 Some 30 jobs of a run each pulled the same images, until a registry's anonymous limit refused them
 (runs 51621686390 and 51644727038). A registry mirror is used rather than `docker load`, which drops
@@ -126,10 +126,11 @@ class Mirror(http.server.BaseHTTPRequestHandler):
 def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "fetch":
         fetch(pathlib.Path(sys.argv[2]), sys.argv[3:])
-    elif len(sys.argv) in (3, 4) and sys.argv[1] == "serve":
+    elif len(sys.argv) in (3, 4, 5) and sys.argv[1] == "serve":
         Mirror.store = pathlib.Path(sys.argv[2])
-        port = int(sys.argv[3]) if len(sys.argv) == 4 else 5001
-        http.server.ThreadingHTTPServer(("127.0.0.1", port), Mirror).serve_forever()
+        port = int(sys.argv[3]) if len(sys.argv) > 3 else 5001
+        address = sys.argv[4] if len(sys.argv) > 4 else "127.0.0.1"
+        http.server.ThreadingHTTPServer((address, port), Mirror).serve_forever()
     else:
         raise SystemExit(__doc__)
 
