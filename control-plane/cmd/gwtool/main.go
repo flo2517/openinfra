@@ -32,6 +32,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/gateway"
+	"github.com/openinfra/network/internal/pki"
 )
 
 func main() {
@@ -227,7 +228,7 @@ func read(a []string) error {
 	}
 	client := gateway.LeaseRecordClient{
 		HTTP: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}},
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()}}},
 		Key:       key,
 		Account:   account,
 		Genesis:   genesis,
@@ -334,7 +335,7 @@ func probe(a []string) error {
 	req.Header.Set("X-Openinfra-Block", strconv.FormatUint(block, 10))
 	req.Header.Set("X-Openinfra-Signature", hex.EncodeToString(sig))
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Printf("status: none (%v)\n", err)
