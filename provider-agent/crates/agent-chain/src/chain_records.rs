@@ -75,12 +75,40 @@ fn settle(
     }
     state.settle_workload_chain(&record.workload_id, chain)?;
     if matches!(chain, RecordChain::NotOn(_)) {
-        warn!(
+        say_set_aside(record);
+    }
+    Ok(())
+}
+
+fn say_set_aside(record: &WorkloadRecord) {
+    warn!(
+        workload_id = %record.workload_id,
+        lease_id = %record.lease_id,
+        "a stored workload is not the one of its lease number on this chain: it is from another \
+         chain, or from this one before it started over. Its record is kept and no longer holds \
+         the lease number"
+    );
+}
+
+/// What the finalized lease of the record's number says of it.
+fn settle_with_lease(
+    state: &LocalState,
+    record: &WorkloadRecord,
+    lease: &Lease,
+    account: &[u8; 32],
+    genesis: [u8; 32],
+) -> Result<(), LocalStateError> {
+    let commitment = state.lease_commitment(record)?;
+    if let Some(chain) = chain_of(record, commitment, lease, account, genesis) {
+        return settle(state, record, chain);
+    }
+    // An old Agent's record, with no commitment. Its lease was missing only for
+    // a while if the same tenant holds it.
+    if record.tenant == Some(lease.consumer) && state.take_back(&record.workload_id)? {
+        info!(
             workload_id = %record.workload_id,
             lease_id = %record.lease_id,
-            "a stored workload is not the one of its lease number on this chain: it is from \
-             another chain, or from this one before it started over. Its record is kept and no \
-             longer holds the lease number"
+            "the lease of a stored workload was found after all: the record holds its number again"
         );
     }
     Ok(())
@@ -98,10 +126,7 @@ pub fn compare_with_lease(
         return Ok(());
     };
     for record in state.workloads_for_lease(&lease_id.to_string())? {
-        let commitment = state.lease_commitment(&record)?;
-        if let Some(chain) = chain_of(&record, commitment, lease, account, genesis) {
-            settle(state, &record, chain)?;
-        }
+        settle_with_lease(state, &record, lease, account, genesis)?;
     }
     Ok(())
 }
@@ -129,14 +154,13 @@ async fn compare(
         if let Entry::Vacant(slot) = leases.entry(lease_id) {
             slot.insert(verifier.read_lease(lease_id).await?);
         }
-        let commitment = state.lease_commitment(&record)?;
-        let chain = match leases.get(&lease_id) {
-            Some(Some(lease)) => chain_of(&record, commitment, lease, account, genesis),
-            _ if up_to_date => Some(RecordChain::NotOn(genesis)),
-            _ => None,
-        };
-        if let Some(chain) = chain {
-            settle(state, &record, chain)?;
+        match leases.get(&lease_id) {
+            Some(Some(lease)) => settle_with_lease(state, &record, lease, account, genesis)?,
+            _ if up_to_date && record.chain != Some(RecordChain::NotOn(genesis)) => {
+                state.set_aside_missing(&record.workload_id, genesis)?;
+                say_set_aside(&record);
+            }
+            _ => {}
         }
     }
     Ok(up_to_date)
@@ -642,6 +666,56 @@ mod tests {
             tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
             assert!(state.check_new_work().is_err(), "asked once it is");
             assert!(state.workloads_for_lease("1").expect("scan").is_empty());
+        }
+    }
+
+    /// A pushed or secret-bearing workload of an older Agent has no commitment.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_was_missing_for_a_while_takes_its_workload_back() {
+        for (consumer, comes_back) in [([0x22; 32], true), ([0x44; 32], false)] {
+            for before in [None, Some(RecordChain::Genesis(GENESIS))] {
+                let mut own = record("runs", 1, None);
+                own.tenant = Some([0x22; 32]);
+                own.chain = before;
+                let (state, dir) = old_state(&[own]);
+                let chain = Arc::new(TestChain::new());
+                let verifier: Arc<dyn ChainVerifier> = chain.clone();
+                start(verifier, ACCOUNT, Arc::clone(&state), operator(&dir)).await;
+                tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+                assert!(state.check_new_work().is_err());
+
+                let mut lease = chain.lease(ACCOUNT, LeaseState::Active);
+                lease.consumer = consumer;
+                chain.with_lease(1, &lease);
+                tokio::time::sleep(LOOK_AGAIN_EVERY * 2).await;
+                assert_eq!(state.check_new_work().is_ok(), comes_back);
+                if comes_back {
+                    assert_eq!(chain_of_record(&state, "runs"), before);
+                }
+            }
+        }
+    }
+
+    /// The operator's answer and the end of a workload are not undone.
+    #[tokio::test]
+    async fn a_stopped_workload_is_not_taken_back() {
+        let mut own = record("runs", 1, None);
+        own.tenant = Some([0x22; 32]);
+        let mut over = record("over", 2, None);
+        over.tenant = own.tenant;
+        let (state, _dir) = old_state(&[own, over]);
+        let chain = TestChain::new();
+        bind(&chain, &ACCOUNT, &state).await.expect("bind");
+        state.confirm_chain(GENESIS).expect("confirm");
+        let mut over = state.workload("over").expect("record");
+        over.phase = WorkloadPhase::Stopped;
+        state.store_workload(&over).expect("store");
+
+        for lease_id in [1, 2] {
+            let lease = chain.lease(ACCOUNT, LeaseState::Active);
+            compare_with_lease(&state, &ACCOUNT, lease_id, &lease).expect("compare");
+            let holds = state.workloads_for_lease(&lease_id.to_string());
+            assert!(holds.expect("scan").is_empty());
         }
     }
 }

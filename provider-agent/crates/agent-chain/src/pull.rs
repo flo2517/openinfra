@@ -188,8 +188,6 @@ struct WatcherState {
     announced_awaiting: HashSet<u64>,
     /// Off-chain leases logged once as awaiting spec.
     announced_offchain: HashSet<u64>,
-    /// Leases whose local record was compared with the finalized lease.
-    compared: HashSet<u64>,
     /// Leases logged once as converged (already deployed locally).
     converged: HashSet<u64>,
     /// Leases logged once as confirmed-without-local-record (check 4's
@@ -645,10 +643,9 @@ impl PullWatcher {
         //
         // The record may be of another chain that numbered its leases alike.
         let mut local = self.local_record_state(lease_id);
-        if local == LocalRecordState::Present && !self.lock_state().compared.contains(&lease_id) {
+        if local == LocalRecordState::Present {
             if let Some(lease) = self.verifier.read_lease(lease_id).await? {
                 self.compare_with_lease(lease_id, &lease);
-                self.lock_state().compared.insert(lease_id);
                 local = self.local_record_state(lease_id);
             }
         }

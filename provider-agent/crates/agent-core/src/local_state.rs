@@ -66,8 +66,11 @@ const KEPT_TREE: &str = "kept-workloads-v1";
 /// Key = workload id; value = the genesis the Agent was on.
 const CONFIRMED_TREE: &str = "stop-confirmed-v1";
 /// What each verified workload's lease committed to, kept after the workload
-/// has stopped. Key = workload id.
+/// has stopped. Key = workload id, `/`, lease id.
 const COMMITMENT_TREE: &str = "lease-commitments-v1";
+/// Records set aside only because the chain had no lease of their number.
+/// Key = workload id; value = the chain the record named before.
+const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
@@ -687,11 +690,16 @@ pub struct LocalState {
     kept: sled::Tree,
     confirmed: sled::Tree,
     commitments: sled::Tree,
+    lease_missing: sled::Tree,
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
+}
+
+fn commitment_key(record: &WorkloadRecord) -> String {
+    format!("{}/{}", record.workload_id, record.lease_id)
 }
 
 impl LocalState {
@@ -714,6 +722,7 @@ impl LocalState {
         let kept = database.open_tree(KEPT_TREE)?;
         let confirmed = database.open_tree(CONFIRMED_TREE)?;
         let commitments = database.open_tree(COMMITMENT_TREE)?;
+        let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
@@ -736,6 +745,7 @@ impl LocalState {
             kept,
             confirmed,
             commitments,
+            lease_missing,
             chain: RwLock::new(ChainScope::Off),
             retention,
             gate_stops,
@@ -778,7 +788,7 @@ impl LocalState {
         for record in self.workloads()? {
             if let Some(deploy) = &record.verified_deploy {
                 self.commitments
-                    .insert(record.workload_id.as_bytes(), &deploy.commitment)?;
+                    .insert(commitment_key(&record), &deploy.commitment)?;
             }
             let entry = (record.workload_id.clone(), record.lease_id.clone());
             if self.is_from_another_chain(&record) {
@@ -850,9 +860,18 @@ impl LocalState {
         if let Some(deploy) = &record.verified_deploy {
             return Ok(Some(deploy.commitment));
         }
+        self.kept_commitment(&record.workload_id, &record.lease_id)
+    }
+
+    /// See [`Self::expect_workload`].
+    pub fn kept_commitment(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+    ) -> Result<Option<[u8; 32]>, LocalStateError> {
         Ok(self
             .commitments
-            .get(record.workload_id.as_bytes())?
+            .get(format!("{workload_id}/{lease_id}"))?
             .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_ref()).ok()))
     }
 
@@ -934,6 +953,65 @@ impl LocalState {
         Ok(records)
     }
 
+    /// Keeps what a verified lease commits to, before its workload is deployed.
+    /// A record that exists already is left as it is: it may be of another lease.
+    pub fn expect_workload(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        commitment: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        match self.workload(workload_id) {
+            Ok(record) if record.lease_id == lease_id => return Ok(()),
+            Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        self.commitments
+            .insert(format!("{workload_id}/{lease_id}"), &commitment)?;
+        self.commitments.flush()?;
+        Ok(())
+    }
+
+    /// Sets a record aside because the chain has no lease of its number.
+    /// [`Self::take_back`] undoes it.
+    pub fn set_aside_missing(
+        &self,
+        workload_id: &str,
+        genesis: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        let named = self.workload(workload_id)?.chain;
+        if named == Some(RecordChain::NotOn(genesis)) {
+            return Ok(());
+        }
+        self.settle_workload_chain(workload_id, RecordChain::NotOn(genesis))?;
+        self.lease_missing
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&named)?)?;
+        self.lease_missing.flush()?;
+        Ok(())
+    }
+
+    /// Undoes [`Self::set_aside_missing`]. Returns whether there was anything to
+    /// undo: not for a workload that is over or that the operator agreed to stop.
+    pub fn take_back(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut record = self.workload(workload_id)?;
+        if record.phase.is_over() || self.stop_is_confirmed(&record)? {
+            return Ok(false);
+        }
+        let Some(named) = self.lease_missing.get(workload_id.as_bytes())? else {
+            return Ok(false);
+        };
+        record.chain = serde_json::from_slice(&named)?;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.lease_missing.remove(workload_id.as_bytes())?;
+        self.database.flush()?;
+        Ok(true)
+    }
+
     /// Names the chain of a record, once compared with the lease of its number.
     /// The name of another chain is not changed. `Genesis` takes the rotation
     /// binding of its lease along, since that was written by the same deploy.
@@ -946,6 +1024,7 @@ impl LocalState {
             .workload_lock
             .lock()
             .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.lease_missing.remove(workload_id.as_bytes())?;
         let mut record = self.workload(workload_id)?;
         let (RecordChain::Genesis(compared) | RecordChain::NotOn(compared)) = chain;
         if record.chain == Some(chain)
@@ -2002,7 +2081,7 @@ impl LocalState {
         }
         record.verified_deploy = Some(deploy);
         self.commitments
-            .insert(workload_id.as_bytes(), &deploy.commitment)?;
+            .insert(commitment_key(&record), &deploy.commitment)?;
         self.workloads
             .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;

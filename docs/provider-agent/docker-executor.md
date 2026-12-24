@@ -64,10 +64,11 @@ A workload whose own lease term ends is removed as usual, on any chain.
 
 A record is the lease's own when the lease carries the same commitment, which covers a random salt. It is
 set aside when the provider, tenant or commitment differs, or when no such lease exists on an up-to-date
-node. While the node is still syncing, a missing lease means nothing. On another chain the record is
-compared again. An older Agent's record that nothing decides keeps its lease number, runs until its own
-lease's end, and the log names it with `nothing on this one proves which it is from`. Functions stored by
-an older Agent cannot be compared and are set aside.
+node. While the node is still syncing, a missing lease means nothing, and a workload set aside for a missing
+lease is taken back if that lease is found. On another chain the record is compared again. An older Agent's
+record that nothing decides keeps its lease number, runs until its own lease's end, and the log names it
+with `nothing on this one proves which it is from`. Functions stored by an older Agent cannot be compared
+and are set aside.
 
 No lease is handled before the chain has given its genesis. With `chain_mode: off` there is no chain to
 compare with and nothing changes.
