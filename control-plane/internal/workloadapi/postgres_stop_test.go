@@ -90,4 +90,7 @@ func TestMarkStoppedWithoutLeaseRefusesStaleClaimsAndLeasedRows(t *testing.T) {
 	if err := repository.MarkStopped(ctx, leased, leaseID); err != nil {
 		t.Fatalf("MarkStopped: %v", err)
 	}
+	if open, err := repository.ListOpenLeases(ctx, 10); err != nil || len(open) != 0 {
+		t.Fatalf("open leases = %v, %v: the worker ended this one", open, err)
+	}
 }
