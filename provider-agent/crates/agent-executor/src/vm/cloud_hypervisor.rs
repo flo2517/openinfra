@@ -2206,6 +2206,21 @@ mod tests {
         assert_eq!(detached, vec![tap_name.clone(), tap_name]);
     }
 
+    // VH-hung: kill stops the VMM and keeps the folder, the disk copy and the tap for the data that stays.
+    #[tokio::test]
+    async fn kill_stops_the_vmm_and_keeps_the_folder_the_copy_and_the_tap() {
+        let (engine, _transport, tap_backend, _runner) = engine_with_networking_fakes();
+        let handle = engine.create(&spec()).await.expect("create");
+        let socket = engine.socket_path(&spec().name);
+        assert!(socket.parent().expect("folder").exists());
+
+        engine.kill(&handle).await.expect("kill");
+
+        assert!(socket.parent().expect("folder").exists());
+        assert!(disk_copy_path(&socket).exists());
+        assert!(tap_backend.detached.lock().expect("lock").is_empty());
+    }
+
     #[tokio::test]
     async fn bandwidth_reads_the_attached_taps_counters() {
         let directory = tempfile::tempdir().expect("dir");

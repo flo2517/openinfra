@@ -1605,6 +1605,52 @@ mod tests {
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
     // the name its key holds, so the VMM does not run past its lease, and closes the record.
+    // A VM whose data stays, whose shutdown fails: its VMM is killed, and nothing it left (folder,
+    // slot, tap) is removed. The error is not returned while the VMM still runs.
+    #[tokio::test]
+    async fn stop_keeping_data_kills_a_vmm_that_does_not_answer_and_keeps_its_data() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let handle = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record")
+            .vm_handle
+            .expect("handle");
+        engine.removed.lock().expect("removed").clear();
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let stops = vm_executor
+            .stop_keeping_data(&request.workload_id, 0)
+            .await
+            .expect("the kept stop does not fail while the VMM is killed");
+
+        assert!(stops);
+        assert_eq!(*engine.killed.lock().expect("killed"), vec![handle]);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed
+        );
+    }
+
     #[tokio::test]
     async fn recover_removes_an_orphan_vmm_by_its_name() {
         let directory = tempfile::tempdir().expect("directory");
