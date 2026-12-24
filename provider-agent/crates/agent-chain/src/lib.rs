@@ -60,6 +60,7 @@ pub mod metering;
 pub mod observation_chain;
 pub mod observation_head;
 pub mod observation_pipeline;
+pub mod observation_positions;
 pub mod observation_seal;
 pub mod offer;
 pub mod order_channel;
