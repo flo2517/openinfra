@@ -2240,14 +2240,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 Ok(None) => {}
                 Ok(Some(cfg)) => match (delivery.clone(), sync_key.clone()) {
                     (Some(ingress_delivery), Some(key)) => {
-                        // ADR-069 Amendment 6: the challenge answer needs the Agent's composite key,
-                        // its chain's genesis and the head the gate starts from.
-                        let challenge = ingress_glue::ChallengeSetup {
-                            composite: identity_manager.composite_identity()?,
-                            genesis: verifier.signing_genesis_hash().await?,
-                            account,
-                            startup_head: verifier.finalized_head().await?.number,
-                        };
+                        // ADR-069 Amendment 6: the challenge answer needs the Agent's composite key.
+                        // Its chain reads are retried in the background, so they never end the Agent.
                         ingress_glue::spawn(
                             cfg,
                             Arc::clone(verifier),
@@ -2255,7 +2249,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             Arc::clone(&local_state),
                             key,
                             account,
-                            Some(challenge),
+                            ingress_glue::ChallengeSetup {
+                                composite: identity_manager.composite_identity()?,
+                                account,
+                            },
                         )?
                     }
                     _ => warn!(

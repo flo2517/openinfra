@@ -22,7 +22,7 @@ use agent_chain::ingress_slots::SlotFloors;
 use agent_chain::ingress_wiring::{pass, GatewayEntries, PassInput, RunningContainers};
 use agent_chain::published_ports::{PortRange, PublishedPorts};
 use agent_chain::relay_link::RelayLink;
-use agent_chain::verifier::{ChainVerifier, LagStatus};
+use agent_chain::verifier::{ChainError, ChainVerifier, LagStatus};
 use agent_core::challenge_gate::GatewayEntry;
 use agent_core::local_state::LocalState;
 use agent_executor::LeaseContainers;
@@ -264,13 +264,11 @@ fn leases_to_visit(local: Vec<u64>, ports: &PublishedPorts, relay: &RelayLink) -
 }
 
 /// What the Agent answers endpoint-ownership challenges with (ADR-069 Amendment 6): its composite
-/// key, its chain's signing genesis, its account, and the finalized head the challenge gate starts
-/// from. The ingress pass does not start without all four.
+/// key and its account. The chain's genesis and the head the gate starts from are read from the
+/// chain by `install_challenges`, which keeps trying until the chain answers.
 pub struct ChallengeSetup {
     pub composite: agent_core::composite::CompositeKeyPair,
-    pub genesis: [u8; 32],
     pub account: [u8; 32],
-    pub startup_head: u64,
 }
 
 /// The gate's budgets: the relay allows 60 challenges a minute per gateway and 600 in total, and the
@@ -279,29 +277,56 @@ const CHALLENGES_PER_GATEWAY: u32 = 60;
 const CHALLENGES_TOTAL: u32 = 600;
 const CHALLENGE_WINDOW: Duration = Duration::from_secs(60);
 
-/// Gives the relay its answerer: the gate for this Agent, with the finalized chain as the source of
-/// the gateway's registry entry and the head. Called from the ingress start, before any line is set.
-pub fn attach_challenges(relay: &RelayLink, setup: ChallengeSetup, chain: Arc<dyn ChainVerifier>) {
-    let gate = agent_core::challenge_gate::ChallengeGate::new(
-        agent_core::challenge_gate::AgentIdentity {
-            genesis: setup.genesis,
-            account: setup.account,
-            address: String::new(),
-            leases: std::collections::HashSet::new(),
-        },
-        setup.startup_head,
-        CHALLENGES_PER_GATEWAY,
-        CHALLENGES_TOTAL,
-        agent_core::challenge_gate::DEFAULT_MAX_AGE_BLOCKS,
-        CHALLENGE_WINDOW,
-    );
-    relay.set_answerer(Arc::new(GatewayChallenges::new(
-        gate,
-        setup.composite,
-        setup.genesis,
-        setup.account,
-        Some(chain),
-    )));
+/// How long the answerer waits between tries of the chain reads it needs (CG1).
+const CHALLENGE_SETUP_RETRY: Duration = Duration::from_secs(5);
+
+/// Reads what the gate starts from: the chain's signing genesis and its finalized head.
+async fn read_challenge_start(chain: &dyn ChainVerifier) -> Result<([u8; 32], u64), ChainError> {
+    let genesis = chain.signing_genesis_hash().await?;
+    let head = chain.finalized_head().await?.number;
+    Ok((genesis, head))
+}
+
+/// Gives the relay its answerer once the chain has answered (CG1). Until then the relay gets no
+/// answerer, so every challenge is refused (ok: false), and the Agent's other work carries on. A
+/// failed read is logged and tried again every `retry`; nothing ends the Agent.
+pub async fn install_challenges(
+    relay: RelayLink,
+    setup: ChallengeSetup,
+    chain: Arc<dyn ChainVerifier>,
+    retry: Duration,
+) {
+    loop {
+        match read_challenge_start(chain.as_ref()).await {
+            Ok((genesis, startup_head)) => {
+                let gate = agent_core::challenge_gate::ChallengeGate::new(
+                    agent_core::challenge_gate::AgentIdentity {
+                        genesis,
+                        account: setup.account,
+                        address: String::new(),
+                        leases: std::collections::HashSet::new(),
+                    },
+                    startup_head,
+                    CHALLENGES_PER_GATEWAY,
+                    CHALLENGES_TOTAL,
+                    agent_core::challenge_gate::DEFAULT_MAX_AGE_BLOCKS,
+                    CHALLENGE_WINDOW,
+                );
+                relay.set_answerer(Arc::new(GatewayChallenges::new(
+                    gate,
+                    setup.composite,
+                    genesis,
+                    setup.account,
+                    Some(chain),
+                )));
+                return;
+            }
+            Err(e) => {
+                warn!("ingress: the challenge answer waits for the chain ({e}); challenges are refused until it answers");
+                tokio::time::sleep(retry).await;
+            }
+        }
+    }
 }
 
 /// Starts the ingress pass for this Agent's leases, every 30 seconds. Called only when the switch
@@ -313,14 +338,8 @@ pub fn spawn(
     local: Arc<LocalState>,
     key: PrivateKey,
     account: [u8; 32],
-    challenge: Option<ChallengeSetup>,
+    challenge: ChallengeSetup,
 ) -> anyhow::Result<()> {
-    // ADR-069 Amendment 6: the ingress pass never runs without an answerer for the relay's challenges.
-    let challenge = challenge.ok_or_else(|| {
-        anyhow::anyhow!(
-            "ingress: the challenge key, genesis or head is missing; the ingress pass does not start"
-        )
-    })?;
     let own = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?);
     relay_user(config.relay_uid, own).map_err(|e| anyhow::anyhow!("ingress: {e}"))?;
     let mut floors = SlotFloors::open(&config.floors_path)
@@ -338,7 +357,12 @@ pub fn spawn(
         Arc::clone(&containers),
     )
     .map_err(|e| anyhow::anyhow!("ingress: the relay socket cannot be opened: {e}"))?;
-    attach_challenges(&relay, challenge, Arc::clone(&verifier));
+    tokio::spawn(install_challenges(
+        relay.clone(),
+        challenge,
+        Arc::clone(&verifier),
+        CHALLENGE_SETUP_RETRY,
+    ));
     let published = relay.clone();
     // The live link is the only source: after a restart nothing is served until the relay is back
     // and holds a line, and the records name the Agent's own endpoint until then.
@@ -651,6 +675,12 @@ mod relay_tests {
         genesis: [u8; 32],
         /// The finalized head: the block the Go vector's challenge names, so it is fresh.
         head: u64,
+        /// How many genesis reads fail before one answers (CG1).
+        fail_genesis: std::sync::atomic::AtomicUsize,
+        /// Every chain read the answer makes (CG4).
+        reads: std::sync::atomic::AtomicUsize,
+        /// Set by the first head read, which is the startup head: it is behind the challenge.
+        started: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -659,7 +689,15 @@ mod relay_tests {
             "fake-challenge"
         }
         async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
-            Ok(head(self.head))
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The Agent starts 50 blocks behind the challenge; by the time a challenge is answered the
+            // head has caught up to 10 blocks behind it, inside the skew the gate allows.
+            let first = !self.started.swap(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(head(if first {
+                self.head - 50
+            } else {
+                self.head - 10
+            }))
         }
         async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
             unimplemented!("the challenge reads the registry and the head")
@@ -668,6 +706,7 @@ mod relay_tests {
             unimplemented!("the challenge reads the registry and the head")
         }
         async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Some(self.record.clone()))
         }
         async fn read_storage_keys_paged(
@@ -679,6 +718,12 @@ mod relay_tests {
             unimplemented!("the challenge reads the registry and the head")
         }
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            let left = self.fail_genesis.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                self.fail_genesis
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err(ChainError::Rpc("the node is not answering yet".into()));
+            }
             Ok(self.genesis)
         }
         async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
@@ -712,6 +757,24 @@ mod relay_tests {
         let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
         s.read_exact(&mut body).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn answer_request(
+        s: &mut tokio::net::UnixStream,
+        lease: u64,
+        gateway: [u8; 32],
+        expires: u64,
+        msg: &[u8],
+        sig: [u8; 64],
+    ) -> serde_json::Value {
+        let request = serde_json::json!({
+            "op": "answer", "id": 1, "lease": lease,
+            "gateway": hex::encode(gateway), "expires": expires,
+            "msg": hex::encode(msg), "sig": hex::encode(sig),
+        })
+        .to_string();
+        write_frame(s, request.as_bytes()).await;
+        read_frame(s).await
     }
 
     /// A signed challenge that the relay forwards arrives on the socket through the glue's wiring, and
@@ -777,33 +840,57 @@ mod relay_tests {
                 expires: i64::MAX,
             })
             .unwrap();
-        let chain = ChallengeChain {
+        let chain = Arc::new(ChallengeChain {
             record,
             genesis: h32("genesis_hex"),
             head: challenge.finalized_block,
-        };
-        // The glue's own wiring: the answerer the ingress start attaches.
-        attach_challenges(
-            &relay,
-            ChallengeSetup {
-                composite,
-                genesis: h32("genesis_hex"),
-                account: h32("account_hex"),
-                startup_head: 0,
-            },
-            Arc::new(chain),
-        );
-
+            fail_genesis: std::sync::atomic::AtomicUsize::new(2),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            started: std::sync::atomic::AtomicBool::new(false),
+        });
+        // Before the chain answers, the relay has no answerer and refuses (CG1).
         let mut relay_side = tokio::net::UnixStream::connect(&path).await.unwrap();
         let _table = read_frame(&mut relay_side).await;
-        let request = serde_json::json!({
-            "op": "answer", "id": 1, "lease": lease,
-            "gateway": hex::encode(gateway), "expires": expires,
-            "msg": hex::encode(&msg), "sig": hex::encode(sig),
-        })
-        .to_string();
-        write_frame(&mut relay_side, request.as_bytes()).await;
-        let answered = read_frame(&mut relay_side).await;
+        let refused = answer_request(&mut relay_side, lease, gateway, expires, &msg, sig).await;
+        assert_eq!(
+            refused["ok"].as_bool(),
+            Some(false),
+            "a challenge before the chain answers"
+        );
+
+        // The glue's own wiring: the answerer the ingress start installs once the chain answers.
+        // The chain fails twice before it answers: the answerer keeps trying, and then it is installed (CG1).
+        install_challenges(
+            relay.clone(),
+            ChallengeSetup {
+                composite,
+                account: h32("account_hex"),
+            },
+            chain.clone(),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(
+            chain.fail_genesis.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let reads_before_refusals = chain.reads.load(std::sync::atomic::Ordering::SeqCst);
+        // CG4: a frame whose address is another lease's costs no chain read.
+        let bad = Challenge {
+            address: "198.51.100.1:4443".into(),
+            ..Challenge::from_message(&msg).unwrap()
+        }
+        .message()
+        .unwrap();
+        let bad_answer = answer_request(&mut relay_side, lease, gateway, expires, &bad, sig).await;
+        assert_eq!(bad_answer["ok"].as_bool(), Some(false));
+        assert_eq!(
+            chain.reads.load(std::sync::atomic::Ordering::SeqCst),
+            reads_before_refusals,
+            "a frame that cannot pass read the chain"
+        );
+
+        let answered = answer_request(&mut relay_side, lease, gateway, expires, &msg, sig).await;
         assert_eq!(
             (
                 answered["op"].as_str(),

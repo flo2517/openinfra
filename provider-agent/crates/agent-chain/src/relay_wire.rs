@@ -233,19 +233,37 @@ struct AnsweredMessage {
 
 /// The frame that answers a challenge: `ok` with the answer in hex, or `ok: false` with no answer.
 pub fn answered_frame(id: u64, answer: Option<&[u8]>) -> Vec<u8> {
-    let message = AnsweredMessage {
-        op: "answered",
-        id,
-        ok: answer.is_some(),
-        answer: answer.map(hex::encode),
+    let encoded = |answer: Option<&[u8]>| {
+        let message = AnsweredMessage {
+            op: "answered",
+            id,
+            ok: answer.is_some(),
+            answer: answer.map(hex::encode),
+        };
+        frame(&serde_json::to_vec(&message).expect("an answer always serialises"))
     };
-    frame(&serde_json::to_vec(&message).expect("an answer always serialises"))
-        .expect("an answer is far under the frame limit")
+    // CG3: an answer too large for one frame is refused with ok: false, and the link stays open.
+    match encoded(answer) {
+        Ok(bytes) => bytes,
+        Err(_) => encoded(None).expect("a refusal is far under the frame limit"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CG3: an answer over the frame limit is refused with ok: false, not a panic.
+    #[test]
+    fn an_answer_too_large_for_a_frame_is_refused_not_panicked() {
+        let big = vec![7u8; 4691];
+        let v = body(&answered_frame(3, Some(&big)));
+        assert_eq!(
+            (v["op"].as_str(), v["id"].as_u64(), v["ok"].as_bool()),
+            (Some("answered"), Some(3), Some(false))
+        );
+        assert!(v.get("answer").is_none());
+    }
 
     fn line() -> RelayLine {
         RelayLine {
