@@ -38,8 +38,11 @@ refuses to deploy until the policy is loaded on the Docker host.
   manager. `--allow CIDR` (repeatable) opens a range; `network-policy print` shows the rules.
 - **Check:** `openinfra-agent doctor` prints `Network isolation: OK`.
 
-The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
-first use. A host without registry access needs it loaded beforehand.
+The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`). It pulls it at
+start when it is not on the host yet, and publishes no new offer until it has it: without the probe,
+no workload can start. A refused pull is logged and tried again, after 10 seconds at first and at
+most 10 minutes. An offer that already stands and running workloads are left as they are. A host
+without registry access needs the image loaded beforehand.
 
 ## Networks between one tenant's workloads
 
