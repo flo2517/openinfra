@@ -46,12 +46,44 @@ pub enum LogCaptureError {
     InvalidLineLimit,
 }
 
+/// The time Docker stamped on a log line (RFC 3339 with nanoseconds, as the logs API writes it when
+/// timestamps are asked for). Kept as whole seconds and nanoseconds, so lines compare in time order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DockerTime {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+impl DockerTime {
+    /// Reads one RFC 3339 timestamp; `None` when the text is not one.
+    pub fn parse(text: &str) -> Option<Self> {
+        let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+        Some(Self {
+            seconds: parsed.timestamp(),
+            nanos: parsed.timestamp_subsec_nanos(),
+        })
+    }
+}
+
+/// The longest text read as a possible timestamp before the line is taken as message text.
+const HEADER_MAX: usize = 64;
+
+/// One complete line and the Docker time it was stamped with, when it had one.
+type SplitLine = (Option<DockerTime>, Vec<u8>);
+
 /// Splits one stream's byte chunks into lines. A line longer than
 /// `max_line_bytes` is cut there, so a single line can never exceed the cap.
+///
+/// With timestamps on, each line starts with `<RFC 3339 time> `. That prefix is read into the
+/// line's [`DockerTime`] and is not part of the line. Text that is not a timestamp is kept as it was.
 #[derive(Debug)]
 struct LineSplitter {
     partial: Vec<u8>,
     max_line_bytes: usize,
+    /// True at the start of a line, while its timestamp may still be read.
+    header_mode: bool,
+    header: Vec<u8>,
+    stamp: Option<DockerTime>,
 }
 
 impl LineSplitter {
@@ -59,28 +91,70 @@ impl LineSplitter {
         Self {
             partial: Vec::new(),
             max_line_bytes,
+            header_mode: true,
+            header: Vec::new(),
+            stamp: None,
         }
     }
 
-    fn feed(&mut self, chunk: &[u8], out: &mut Vec<Vec<u8>>) {
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<SplitLine>) {
         for &byte in chunk {
-            if byte == b'\n' {
-                if self.partial.last() == Some(&b'\r') {
-                    self.partial.pop();
+            self.byte(byte, out);
+        }
+    }
+
+    fn byte(&mut self, byte: u8, out: &mut Vec<SplitLine>) {
+        if self.header_mode {
+            if byte == b' ' {
+                let text = String::from_utf8_lossy(&self.header).into_owned();
+                if let Some(time) = DockerTime::parse(&text) {
+                    self.stamp = Some(time);
+                    self.header.clear();
+                    self.header_mode = false;
+                    return;
                 }
-                out.push(std::mem::take(&mut self.partial));
+                self.release_header(out);
+            } else if byte == b'\n' || self.header.len() >= HEADER_MAX {
+                self.release_header(out);
             } else {
-                self.partial.push(byte);
-                if self.partial.len() >= self.max_line_bytes {
-                    out.push(std::mem::take(&mut self.partial));
-                }
+                self.header.push(byte);
+                return;
+            }
+        }
+        self.plain(byte, out);
+    }
+
+    /// Text read as a possible timestamp that was not one is message text after all.
+    fn release_header(&mut self, out: &mut Vec<SplitLine>) {
+        self.header_mode = false;
+        let header = std::mem::take(&mut self.header);
+        for byte in header {
+            self.plain(byte, out);
+        }
+    }
+
+    fn plain(&mut self, byte: u8, out: &mut Vec<SplitLine>) {
+        if byte == b'\n' {
+            if self.partial.last() == Some(&b'\r') {
+                self.partial.pop();
+            }
+            out.push((self.stamp.take(), std::mem::take(&mut self.partial)));
+            self.header_mode = true;
+        } else {
+            self.partial.push(byte);
+            if self.partial.len() >= self.max_line_bytes {
+                out.push((self.stamp.take(), std::mem::take(&mut self.partial)));
+                self.header_mode = false;
             }
         }
     }
 
-    fn finish(&mut self, out: &mut Vec<Vec<u8>>) {
+    fn finish(&mut self, out: &mut Vec<SplitLine>) {
+        if self.header_mode && !self.header.is_empty() {
+            self.release_header(out);
+        }
         if !self.partial.is_empty() {
-            out.push(std::mem::take(&mut self.partial));
+            out.push((self.stamp.take(), std::mem::take(&mut self.partial)));
         }
     }
 }
@@ -113,7 +187,7 @@ where
 {
     let byte_cap = buffer.byte_cap();
     pump_container_logs_into(
-        |stream, at, line| buffer.push(stream, at, line),
+        |stream, at, _stamp, line| buffer.push(stream, at, line),
         byte_cap,
         frames,
         max_line_bytes,
@@ -125,6 +199,7 @@ where
 /// The same pump, pushing each line through `push` instead of a buffer it owns, so a caller can
 /// drain the records while the pump runs (the live log session locks a shared buffer per line).
 /// `byte_cap` is the buffer's cap, checked against the line limit as the buffer version does.
+/// `push` also gets the line's Docker time, when the frames carried one.
 pub async fn pump_container_logs_into<S, F, P>(
     mut push: P,
     byte_cap: usize,
@@ -135,7 +210,7 @@ pub async fn pump_container_logs_into<S, F, P>(
 where
     S: futures_util::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
     F: Fn() -> u64,
-    P: FnMut(Stream, u64, Vec<u8>) -> Result<u64, ObservationError>,
+    P: FnMut(Stream, u64, Option<DockerTime>, Vec<u8>) -> Result<u64, ObservationError>,
 {
     if max_line_bytes == 0 || max_line_bytes > byte_cap {
         return Err(LogCaptureError::InvalidLineLimit);
@@ -170,15 +245,15 @@ where
 fn push_lines<F: Fn() -> u64, P>(
     push: &mut P,
     stream: Stream,
-    lines: Vec<Vec<u8>>,
+    lines: Vec<SplitLine>,
     now_ms: &F,
     summary: &mut PumpSummary,
 ) -> Result<bool, LogCaptureError>
 where
-    P: FnMut(Stream, u64, Vec<u8>) -> Result<u64, ObservationError>,
+    P: FnMut(Stream, u64, Option<DockerTime>, Vec<u8>) -> Result<u64, ObservationError>,
 {
-    for line in lines {
-        match push(stream, now_ms(), line) {
+    for (stamp, line) in lines {
+        match push(stream, now_ms(), stamp, line) {
             Ok(_) => summary.lines_pushed += 1,
             Err(ObservationError::RecordTooLarge { .. }) => summary.lines_refused += 1,
             Err(ObservationError::Terminated) => {
@@ -191,8 +266,8 @@ where
     Ok(false)
 }
 
-/// Follows a container's stdout and stderr through bollard's logs API.
-/// Only the two output streams are mapped; stdin and console frames are dropped.
+/// Follows a container's stdout and stderr through bollard's logs API, with Docker's timestamp on
+/// each line (SG52). Only the two output streams are mapped; stdin and console frames are dropped.
 pub fn container_log_frames<'a>(
     docker: &'a Docker,
     container_id: &'a str,
@@ -201,6 +276,7 @@ pub fn container_log_frames<'a>(
         follow: true,
         stdout: true,
         stderr: true,
+        timestamps: true,
         ..Default::default()
     };
     docker
@@ -273,6 +349,104 @@ mod tests {
                 (Stream::Stderr, "err".to_string()),
             ]
         );
+    }
+
+    /// Runs the pump with `push` recording each line's Docker time, in order.
+    async fn stamped_lines(
+        frames: Vec<Result<LogFrame, LogCaptureError>>,
+        max_line_bytes: usize,
+    ) -> Vec<(Option<DockerTime>, String)> {
+        let mut out = Vec::new();
+        pump_container_logs_into(
+            |_stream, _at, stamp, line| {
+                out.push((stamp, String::from_utf8(line).unwrap()));
+                Ok(0)
+            },
+            1_000,
+            stream::iter(frames),
+            max_line_bytes,
+            || 0,
+        )
+        .await
+        .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn docker_timestamps_are_read_off_each_line() {
+        let lines = stamped_lines(
+            vec![frame(
+                Stream::Stdout,
+                b"2026-12-24T14:00:00.5Z first\n2026-12-24T14:00:01Z second\r\n",
+            )],
+            100,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    Some(DockerTime {
+                        seconds: 1_798_120_800,
+                        nanos: 500_000_000,
+                    }),
+                    "first".to_string()
+                ),
+                (
+                    Some(DockerTime {
+                        seconds: 1_798_120_801,
+                        nanos: 0,
+                    }),
+                    "second".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timestamp_split_across_frames_is_read_whole() {
+        let lines = stamped_lines(
+            vec![
+                frame(Stream::Stdout, b"2026-12-24T14:00:0"),
+                frame(Stream::Stdout, b"0Z hel"),
+                frame(Stream::Stdout, b"lo\n"),
+            ],
+            100,
+        )
+        .await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, "hello");
+        assert!(lines[0].0.is_some());
+    }
+
+    #[tokio::test]
+    async fn text_that_is_not_a_timestamp_is_kept_as_it_was() {
+        let lines = stamped_lines(
+            vec![frame(Stream::Stdout, b"hello world\n2026 x\nno-newline")],
+            100,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            vec![
+                (None, "hello world".to_string()),
+                (None, "2026 x".to_string()),
+                (None, "no-newline".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_line_keeps_its_time_on_the_first_piece_only() {
+        let lines = stamped_lines(
+            vec![frame(Stream::Stdout, b"2026-12-24T14:00:00Z abcdef\n")],
+            4,
+        )
+        .await;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].1, "abcd");
+        assert!(lines[0].0.is_some());
+        assert_eq!(lines[1], (None, "ef".to_string()));
     }
 
     #[tokio::test]
