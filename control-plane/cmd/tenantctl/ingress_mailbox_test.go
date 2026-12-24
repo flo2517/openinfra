@@ -530,3 +530,38 @@ func TestDeclareAndWithdrawAreTheMailboxCommands(t *testing.T) {
 		t.Fatalf("show without --file did not route to the slots: %v", err)
 	}
 }
+
+// TP6: a withdrawal whose PUT did not finish is pending. The slot stays occupied until it is
+// settled, and it can be withdrawn again; a settled withdrawal frees the slot.
+func TestAPendingWithdrawalKeepsTheSlotOccupied(t *testing.T) {
+	now := uint64(1798000000)
+	empty := make([]ingressSlotView, ingressSlotCount)
+	pending := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: "aa", Revision: 5, NotAfter: now + 60, Withdrawn: true, Pending: true},
+	}}
+	if !occupiedIngressSlot(0, pending, empty, now) {
+		t.Fatal("a pending withdrawal freed its slot before it was settled")
+	}
+	settled := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: "aa", Revision: 5, NotAfter: now + 60, Withdrawn: true},
+	}}
+	if occupiedIngressSlot(0, settled, empty, now) {
+		t.Fatal("a settled withdrawal still holds its slot")
+	}
+}
+
+// TP7 (occupancy side): a pending record of any kind is never handed to another gateway.
+func TestAPendingSlotIsNotChosenForAnotherGateway(t *testing.T) {
+	now := uint64(1798000000)
+	empty := make([]ingressSlotView, ingressSlotCount)
+	state := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: "aa", Revision: 5, NotAfter: now - 1, Pending: true},
+	}}
+	n, err := chooseIngressSlot(ingressSend{slot: -1}, state, empty, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("a pending slot was chosen for a new declaration")
+	}
+}

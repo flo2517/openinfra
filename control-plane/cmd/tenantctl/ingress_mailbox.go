@@ -513,7 +513,9 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 		if !hadRecord {
 			return fmt.Errorf("slot %d holds no declaration this tool wrote: nothing to withdraw", slot)
 		}
-		if record.Withdrawn {
+		// A withdrawal whose PUT did not finish is still pending: the mailbox may hold it, so
+		// it can be sent again. Only a settled withdrawal answers "already withdrawn".
+		if record.Withdrawn && !record.Pending {
 			return fmt.Errorf("slot %d is already withdrawn", slot)
 		}
 		prev, err := declarationFromFile(record.Declaration)
@@ -559,6 +561,11 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	if err != nil {
 		return fmt.Errorf("slot %d: the PUT did not finish (%v). The slot stays marked pending in the state file, because the mailbox may have stored the frame. Settle it with `tenantctl ingress withdraw --slot %d` or declare again", slot, err, slot)
 	}
+	if status >= 500 {
+		// A server error, including one from a proxy in front of the mailbox, does not say that
+		// nothing was stored. The record stays pending, as after a PUT that timed out.
+		return fmt.Errorf("slot %d: the mailbox answered HTTP %d (%q), so it may have stored the frame. The slot stays marked pending in the state file. Settle it with `tenantctl ingress withdraw --slot %d`", slot, status, reply, slot)
+	}
 	if status < 200 || status >= 300 {
 		// The mailbox said no, so nothing is stored: the previous record comes back.
 		if hadPrevRecord {
@@ -601,7 +608,8 @@ func occupiedIngressSlot(n int, state ingressState, views []ingressSlotView, now
 		return true
 	}
 	r, ok := state.Slots[strconv.Itoa(n)]
-	return ok && !r.Withdrawn && r.NotAfter > nowUnix
+	// A pending record counts as occupied: its frame may be in the mailbox until it is settled.
+	return ok && (r.Pending || (!r.Withdrawn && r.NotAfter > nowUnix))
 }
 
 // chooseIngressSlot picks the slot for a publish or withdrawal.
@@ -616,7 +624,7 @@ func chooseIngressSlot(s ingressSend, state ingressState, views []ingressSlotVie
 		if s.gateway != ([32]byte{}) {
 			gw := hex.EncodeToString(s.gateway[:])
 			for n := 0; n < ingressSlotCount; n++ {
-				if r, ok := state.Slots[strconv.Itoa(n)]; ok && r.Gateway == gw && !r.Withdrawn {
+				if r, ok := state.Slots[strconv.Itoa(n)]; ok && r.Gateway == gw && (!r.Withdrawn || r.Pending) {
 					return n, nil
 				}
 			}
