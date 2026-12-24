@@ -832,68 +832,82 @@ mailbox, and only the pull path opens it.
 - Test 6 reads: "superseded by Amendment 5; the pull-path tests above cover the property".
 - Rollback (ADR-012 §7) is unchanged: the push path keeps its v1 behaviour until it is removed.
 
-## Amendment 9 — rotating the Agent's keys: the Control Plane, the TLS and composite keys, and the order (Proposed, 2026-12-24)
+## Amendment 9 — rotating the Agent's keys: the key the Control Plane follows, and the end rule (Proposed, 2026-12-24)
 
-Status: Proposed. It changes no code and no existing entry. It is for security review before any slice is
-built. The sections below answer four questions: how a Control Plane learns a new key; who pins each key and
-how the new one is announced; the order of the steps; and what stays impossible.
+Status: Proposed, for security review before any slice is built. It replaces the earlier draft of this amendment
+of the same date: the TLS pinning, the overlap windows and the four-slice plan are removed. It changes no
+existing entry.
 
-**Context.** An Agent holds four keys that can change: the Ed25519 identity key that signs its account on
-chain (ADR-049 Amendment 6, `agent-cli rotate-key`), the X25519 / X-Wing encryption key that tenants seal
-specs to (§3, `replace_key_pair`), the ML-DSA-65 seed of the composite signature (ADR-050), and the TLS
-leaf certificate of the Agent's mTLS connection (ADR-027). Today `rotate-key` rotates the first two on a
-standalone Agent. It refuses an Agent that has a Control Plane, because that Control Plane would not know
-the new identity key. It does not replace the ML-DSA seed or the TLS key.
+**Context.** An Agent holds three keys that a rotation can change: the Ed25519 identity key that signs its
+account on chain (ADR-049 Amendment 6, `agent-cli rotate-key`), the X25519 / X-Wing encryption key that tenants
+seal specs to (§3), and the ML-DSA-65 seed of the composite signature (ADR-050). `rotate-key` rotates the first
+two on a standalone Agent. It refuses an Agent that has a Control Plane. This amendment does not change the TLS
+key of the Agent's connection (ADR-027).
 
-**1. With a Control Plane: how it learns the new key.** The chain is the source of truth, not the Agent's
-word. The Control Plane reads the Agent's published keys from finalized state on each scan, as the
-scheduling pallet already reads `EncryptionKeys`. A rotation is therefore visible to the Control Plane only
-when it is finalized on chain. The Agent sends no "I rotated" message that the Control Plane must trust.
-- A deployment in progress keeps the keys it started with. A spec sealed to the old encryption key still
-  opens while the replaced seed is kept (§3).
-- An Agent whose Control Plane is down keeps working on its current keys. It publishes the new encryption
-  key when the chain accepts it, and it does not need the Control Plane to do so.
+**1. The key the Control Plane follows.** The provider's account and the key that signs for it in force are two
+values. The account identifies the provider (its id is derived from the account). The key in force is what the
+chain shows as the account's present key, and it is read from finalized state, at one finalized block.
+- The Control Plane follows the key in force and never goes back to an older one. A key it has seen in force is
+  the newest it accepts. A read that shows an older key is refused, and the read is repeated at a later head.
+- Only the key in force signs. Every signature of this provider that the Control Plane checks is checked
+  against the key in force: heartbeats, lease renewal, metering statements, event-log entries, the direct
+  connection of a lease, and the join. A signature made by an older key is refused in each of these places.
+  There is no overlap window.
+- A Control Plane that is down keeps no key of its own. It learns a rotation only from the chain.
 
-**2. ML-DSA seed and TLS key: who pins them, and how they change.**
-- The TLS key: each pinning party (the gateway, the mailboxes, the validators, the join path) accepts
-  several keys at once, up to 32, as ADR-027 already defines. Both the old and the new certificate are valid
-  during the overlap, and the Agent renews at half its lifetime.
-- The ML-DSA seed: a composite public key is the Ed25519 and ML-DSA halves together, pinned as one value
-  (ADR-050). Both the old and the new composite public key are accepted during the overlap.
-- Announcement: the new composite and TLS public keys are announced in a record that the old identity signs,
-  published through the same provider-signed path as the encryption key, so the old key vouches for the new
-  one. A pinning party adds the new key, then the Agent switches to it, then the old key is removed (the
-  order ADR-027 gives).
-- How long both are accepted: until every pinning party has the new key and the Agent has switched, and at
-  least one full certificate lifetime after the announcement. The old key is then removed from the pins.
-- When the old one is erased: after its removal from every pin, and only then. The erasure follows §6 and
-  §3 (the replaced seed is kept until it is deleted, then the running Agent is signalled).
+**2. ML-DSA seed.** A rotation replaces the Ed25519 identity key and the ML-DSA seed in the same command. The new
+composite public key is the new Ed25519 half and the new ML-DSA half together (ADR-050). It is announced by the
+existing provider statement, the one that already carries the encryption key, signed by the key in force after
+the rotation. The TLS key is not part of this amendment.
 
-**3. The order of the steps, so that a crash at any point leaves a working Agent.** Each step leaves the
-previous keys valid, so a crash only ever leaves an Agent that still works on at least one set of keys:
-1. Write every new key to disk, unused. Nothing is signed or published with them yet.
-2. Publish the rotation on chain, signed by the old identity key (`rotate_once`, as today). A crash before
-   this leaves the old identity in force.
-3. Wait for finality. The Agent adopts the new identity key only once the chain shows it (as `rotate-key`
-   already does). A crash between 2 and 3 is resumed by the Agent's next start.
-4. Announce the new TLS and composite public keys under the old identity's signature. Pinning parties add
-   the new keys.
-5. The Agent switches its TLS and composite keys to the new ones.
-6. Remove the old TLS and composite keys from the pins, then erase the replaced seeds (§6).
+**3. The order of the steps.** A crash at any step leaves an Agent that starts on one set of keys, and finishes
+the rotation at its next start:
+1. The new keys are written to disk, unused. A marker file is written before the Agent adopts the new identity key.
+2. The rotation is submitted on chain, signed by the key then in force (`rotate_once`).
+3. The Agent adopts the new identity key only when the finalized chain shows it. If the chain does not show it,
+   the next start waits for it until the call's deadline, then starts on the key in force and keeps the files.
+   `rotate-key` then makes a new key. A chain that shows neither key refuses the start.
+4. The encryption key is replaced, and the marker is removed last. A stop between 3 and 4 is finished by the next
+   start, or by the next `rotate-key`, which finishes it and ends there, without a second rotation.
+5. A running Agent keeps reading the keys it held for its running leases (§5).
 
-**4. What stays impossible.**
-- A key that is already stolen cannot be made safe by a later rotation. A rotation removes the old key's
-  future use only once the old key is removed from the pins and erased. Until then, a copy of the old key can
-  still be used wherever it is pinned.
-- A planned rotation cannot strand a running lease. Leases sealed to the old encryption key stay readable
-  while the replaced seed is kept, and become unreadable only once it is erased. That is the erasure
-  mechanism of ADR-012 §4 and ADR-045 §6, and it is intended.
-- Rotation does not extend the Control Plane's trust. It reads the chain, so a Control Plane that is down
-  cannot be tricked into adopting a key the chain does not show, and it cannot adopt a key without the chain.
+**Mode.** `rotate-key` is accepted for an Agent with a Control Plane only when its chain mode is `pull` or
+`verify`. An Agent in `off` does not write to the chain, so it cannot land a rotation: `rotate-key` says so and
+refuses.
 
-**Slices, simplest first.** Each is a separate PR, and each has its own tests.
-- A. The Control Plane reads a rotated encryption key from finalized state. No Agent change.
-- B. `rotate-key` accepted for an Agent with a Control Plane, with steps 1 to 3 only. Tests for a crash at each step.
-- C. The composite (ML-DSA) and TLS key announcement and pins, behind a flag, with the old key still in force.
-- D. The switch, the removal of the old pins, and the erasure, with the order above tested end to end.
+**4. Event log and readers after a rotation.** The Agent keeps the public keys it held before its current one, so
+that the heads of its event log signed by them are continued, when the signature verifies under that key. An
+entry that was accepted but whose answer was lost is not sent again. An entry that was not accepted is signed
+again with the key in force, under a fresh chain anchor (not for a snapshot). A head signed by a replaced key is
+continued only when it is the Agent's own local head or its own outbox entry.
 
+**5. Erasure: the end rule for the old keys.**
+- The replaced identity seed and the replaced ML-DSA seed are erased as soon as the new ones are adopted. Nothing
+  needs them. Only their public keys stay, in the history of §4.
+- The replaced encryption key stays while leases sealed to it can still run. It is erased when both hold: (1) the
+  new encryption key is finalized on chain, and (2) every lease of this provider created at or before that block
+  has ended in finalized state. The Agent erases it by itself on a check it already runs. No operator action is
+  needed, and no pin or tenant has to confirm anything.
+- The same rule applies after a theft. The old identity and ML-DSA seeds go at once in that case too, because
+  nothing needs them.
+
+**6. What stays impossible.**
+- A rotation does not undo what a stolen key already signed. Its signatures in the event log stay as they are.
+- A planned rotation does not strand a running lease. Leases sealed to the old encryption key stay readable until
+  the rule of §5 erases it, and that erasure is intended.
+- The Control Plane does not adopt a key that the chain does not show, and a rotation does not extend its trust.
+
+**Slices.** Each is its own PR with its own tests:
+- A. The Control Plane reads the key in force at one finalized block, follows it, refuses an older one, and refuses
+  an old-key signature in each place of §1.
+- B. The Agent: marker, finish at start, the previous keys for the ingress and mesh readers, the history of §4, and
+  `rotate-key` behind a Control Plane in `pull` or `verify` only.
+- C. The erasure of §5, and the composite key of §2 in the same command.
+
+**Tests.**
+- An old-key signature is refused at every place of §1, after the read of the key in force.
+- A join with the old key is refused, and a join with the new key is accepted.
+- A Control Plane read at an older head does not take the key back.
+- A kill after each step of §3: the next start finishes, or starts on the key in force past the deadline.
+- A running lease with a secret update, a route, a mesh and an event log, across the rotation.
+- The encryption key is erased by the rule of §5 and not before, and ADR-045 test 9 passes after the erasure.
