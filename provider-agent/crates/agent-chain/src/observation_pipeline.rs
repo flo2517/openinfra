@@ -359,14 +359,14 @@ impl Worker {
         // The next sequence the chain expects: after the last recorded batch, or 0.
         let mut expected = writer.recorded().map_or(0, |(last, _)| last + 1);
         let previous = read_marker(&self.marker);
-        if let Err(error) = write_marker(&self.marker, "open", previous) {
+        if let Err(error) = write_marker(&self.marker, "open", None, previous.reserved_to) {
             warn!(%error, "observation marker not written");
         }
         let mut pending = Pending::default();
-        if let Some(last) = previous {
-            if last >= expected {
-                // The last run offered up to `last`, and none of it is recorded. Whatever was
-                // still queued at its shutdown was lost with the queue: declare it now.
+        if previous.exact {
+            if let Some(last) = previous.last_offered.filter(|last| *last >= expected) {
+                // The last run ended on purpose and offered up to `last`, none of it recorded. What
+                // was still queued at its end was lost with the queue: declared with its exact count.
                 pending.first = Some(expected);
                 pending.last = last;
                 pending.gaps.push(GapRecord {
@@ -378,6 +378,15 @@ impl Worker {
                 });
                 expected = last + 1;
             }
+        } else if let Some(bound) = previous.reserved_to.filter(|bound| *bound > expected) {
+            // The last run was killed, or never wrote its end (SG52): it may have issued any number
+            // below `bound`, and how many lines that was is not known. Declared as unknown.
+            pending.first = Some(expected);
+            pending.last = bound - 1;
+            pending
+                .gaps
+                .push(GapRecord::unknown(self.stream, expected, bound - 1));
+            expected = bound;
         }
 
         let mut stopping = false;
@@ -421,7 +430,7 @@ impl Worker {
             0 => None,
             next => Some(next - 1),
         };
-        if let Err(error) = write_marker(&self.marker, "closed", offered.max(previous)) {
+        if let Err(error) = write_marker(&self.marker, "closed", offered, None) {
             warn!(%error, "observation marker not written at shutdown");
         }
         writer
@@ -569,15 +578,46 @@ impl Worker {
     }
 }
 
-/// The last sequence the previous run offered, if its marker says so.
-fn read_marker(path: &Path) -> Option<u64> {
-    let bytes = fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("last_offered")?.as_u64()
+/// What a stream's marker says about its last run (SG52).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Marker {
+    /// True when the run ended on purpose (a clean stop, or the drain bound), so `last_offered` is
+    /// exact. A run that was killed never wrote that.
+    pub exact: bool,
+    /// The last sequence the run offered, when it wrote one.
+    pub last_offered: Option<u64>,
+    /// One past the highest sequence the run may have issued. None means none was reserved.
+    pub reserved_to: Option<u64>,
 }
 
-fn write_marker(path: &Path, state: &str, last: Option<u64>) -> Result<(), ChainError> {
-    let value = serde_json::json!({ "state": state, "last_offered": last });
+/// Reads a stream's marker. A missing or unreadable marker says nothing: nothing is declared.
+pub(crate) fn read_marker(path: &Path) -> Marker {
+    let Ok(bytes) = fs::read(path) else {
+        return Marker::default();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Marker::default();
+    };
+    Marker {
+        exact: matches!(value["state"].as_str(), Some("closed" | "bound")),
+        last_offered: value["last_offered"].as_u64(),
+        reserved_to: value["reserved_to"].as_u64(),
+    }
+}
+
+/// Writes a stream's marker atomically. `state` is "open" while the run lives, "closed" after a
+/// clean stop and "bound" when the drain bound cut it (SG40).
+pub(crate) fn write_marker(
+    path: &Path,
+    state: &str,
+    last_offered: Option<u64>,
+    reserved_to: Option<u64>,
+) -> Result<(), ChainError> {
+    let value = serde_json::json!({
+        "state": state,
+        "last_offered": last_offered,
+        "reserved_to": reserved_to,
+    });
     write_atomic(path, value.to_string().as_bytes())
 }
 
@@ -1392,5 +1432,50 @@ mod tests {
             Err(ChainError::Conflict(_))
         ));
         assert_eq!(store.get(STATEMENT_OBJECT).unwrap().unwrap(), b"statement");
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    fn temp_marker(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marker-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("marker")
+    }
+
+    #[test]
+    fn a_clean_end_is_exact_and_an_open_run_is_not() {
+        let path = temp_marker("exact");
+        write_marker(&path, "open", None, Some(40)).unwrap();
+        let open = read_marker(&path);
+        assert!(!open.exact);
+        assert_eq!(open.last_offered, None);
+        assert_eq!(
+            open.reserved_to,
+            Some(40),
+            "an open run keeps its reservation"
+        );
+
+        write_marker(&path, "closed", Some(37), None).unwrap();
+        let closed = read_marker(&path);
+        assert!(closed.exact);
+        assert_eq!(closed.last_offered, Some(37));
+    }
+
+    #[test]
+    fn the_drain_bound_writes_an_exact_end_too() {
+        let path = temp_marker("bound");
+        write_marker(&path, "bound", Some(12), None).unwrap();
+        assert!(read_marker(&path).exact);
+        assert_eq!(read_marker(&path).last_offered, Some(12));
+    }
+
+    #[test]
+    fn a_missing_marker_says_nothing() {
+        let path = temp_marker("missing");
+        let _ = fs::remove_file(&path);
+        assert_eq!(read_marker(&path), Marker::default());
     }
 }
