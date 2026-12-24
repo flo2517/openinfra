@@ -120,6 +120,9 @@ fn host_diagnostics(sockets: &Path, id: &str) -> String {
         run("ip", &["neigh", "show", "dev", &tap]),
         run("nft", &["list", "table", "inet", &guard_table]),
         run("nft", &["list", "table", "inet", "openinfra_isolation"]),
+    ) + &format!(
+        "\ncloud-hypervisor processes and their tun descriptors:\n{}",
+        run("sh", &["-c", "for p in $(pgrep -x cloud-hypervisor); do echo pid $p; ls -l /proc/$p/fd 2>/dev/null | grep -i tun || echo no tun fd; done; pgrep -x cloud-hypervisor >/dev/null || echo no cloud-hypervisor process"]),
     )
 }
 

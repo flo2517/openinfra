@@ -172,6 +172,9 @@ jobs:
           root=$(sudo lsblk -lno NAME,FSTYPE /dev/nbd0 | awk '$2 ~ /ext4/ {print "/dev/"$1; exit}')
           sudo mount "$root" /mnt/guest
           test -x /mnt/guest/usr/bin/python3 || { echo "the image has no python3"; exit 1; }
+          # The boot marker step disabled cloud-init in the base image this copy came from.
+          # Without cloud-init the seed's network config is never applied and the guest has no address.
+          sudo rm -f /mnt/guest/etc/cloud/cloud-init.disabled
           G="$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/guest"
           sudo install -m 0644 "$G/openinfra-serve.service" /mnt/guest/etc/systemd/system/openinfra-serve.service
           sudo install -m 0644 "$G/openinfra-isolation.service" /mnt/guest/etc/systemd/system/openinfra-isolation.service
