@@ -542,6 +542,21 @@ register_and_verify_agent_provider() {
   verify_provider_by_governance "$agent_account"
 }
 
+# withdraw_agent_offer <work_dir> -- a cleanup step: `agent-cli pause` takes a
+# suite Agent's offer off the chain. The pallet has no offer expiry, so an offer
+# left behind would keep drawing the next suites' leases to a dead Agent.
+# Registered before the Agent is launched, so it runs once the Agent is stopped.
+# A failure is said, and never fails the suite.
+withdraw_agent_offer() {
+  local work_dir="$1" output
+  [[ -f "$work_dir/config.yaml" ]] || return 0
+  if output="$(cd "$work_dir" && timeout 180 "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
+    log "the offer of the agent in $work_dir is off the chain"
+  else
+    log "WARNING: the agent in $work_dir may still have an offer on chain; a later suite's lease can go to it: $(tail -n 3 <<<"$output")"
+  fi
+}
+
 # prepare_agent_for_bonded_join <work_dir> <label> -- points an `agent-cli
 # init`'d work dir's chain source at the dev node (operator_node, loopback) and
 # funds the Agent's account via the explicit dev script, so the join flow can
@@ -579,6 +594,7 @@ prepare_agent_for_bonded_join() {
     return 1
   }
   log "$label agent funded ($agent_account) for a bonded join"
+  register_cleanup "withdraw_agent_offer \"$work_dir\""
   # ADR-049 Amendment 3: the Control Plane no longer verifies (or activates) a
   # provider -- register with the Agent's own key, then have the validators
   # verify it through a governance proposal, before the join.
@@ -1098,6 +1114,7 @@ start_chain_mode_agent() {
     return 1
   }
   log "${mode} agent funded ($agent_account) via fund-dev-providers.sh"
+  register_cleanup "withdraw_agent_offer \"$work_dir\""
   # ADR-049 Amendment 3: own registration, then the validators' governance
   # verification, before the join (the Control Plane verifies nothing).
   register_and_verify_agent_provider "$work_dir" "$agent_account" || return 1

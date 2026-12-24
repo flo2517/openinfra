@@ -5,8 +5,8 @@
 //! root-gated delegations (`AnnounceOrigin`) and are retired. The provider
 //! signs its own `announce_offer` (call_index 0) and `declare_offer_attributes`
 //! (call_index 4) with the same key and submitter as its bond, activation and
-//! confirmations. Withdrawing an offer (`remove_offer`, call_index 1) stays an
-//! operator decision, like releasing a bond: it is not in the Agent's write set.
+//! confirmations. It signs `remove_offer` (call_index 1) only while its operator
+//! has paused it ([`agent_core::pause`], ADR-044 Amendment 7).
 //!
 //! **Decision as a pure function.** [`decide_offer`] compares the finalized
 //! `Offers[self]` with what this Agent would publish (its total CPU, RAM and
@@ -14,12 +14,14 @@
 //! announce when the offer is absent or its capacity differs, then declare the
 //! attributes when the zone or VM capability differ. The pallet requires an
 //! Active provider (`ProviderNotActive`), so nothing is submitted before that.
+//! While paused, the one step is to withdraw the offer if there is one.
 //!
 //! [`offer_once`] submits one step and waits (bounded, [`SubmitTiming`]) for the
 //! finalized offer to move off that step; [`spawn_offer_loop`] repeats on a
 //! bounded cadence for the life of the daemon, keeping the offer in sync with
 //! the Agent's inventory (the Control Plane's old reconciler did this for it).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +41,8 @@ pub const RESOURCE_MARKET_PALLET_INDEX: u8 = 11;
 pub const RESOURCE_MARKET_PALLET_NAME: &str = "ResourceMarket";
 /// `announce_offer`'s `call_index`.
 pub const ANNOUNCE_OFFER_CALL_INDEX: u8 = 0;
+/// `remove_offer`'s `call_index`.
+pub const REMOVE_OFFER_CALL_INDEX: u8 = 1;
 /// `declare_offer_attributes`' `call_index`.
 pub const DECLARE_OFFER_ATTRIBUTES_CALL_INDEX: u8 = 4;
 /// `declare_offer_gpu`'s `call_index` (ADR-054 §3.4).
@@ -219,7 +223,9 @@ pub enum OfferPlan {
     DeclareAttributes,
     /// Submit `declare_offer_gpu`: the declared GPUs differ.
     DeclareGpu,
-    /// The finalized offer already matches.
+    /// Submit `remove_offer`: paused, and an offer stands.
+    Withdraw,
+    /// The finalized offer already matches (paused: there is none).
     InSync,
 }
 
@@ -267,6 +273,12 @@ pub fn declare_offer_gpu_call(offer: &DesiredOffer) -> Vec<u8> {
     call
 }
 
+/// `remove_offer()`: the pallet takes the signer's own offer away. Leases
+/// already placed keep their committed capacity and run on.
+pub fn remove_offer_call() -> Vec<u8> {
+    vec![RESOURCE_MARKET_PALLET_INDEX, REMOVE_OFFER_CALL_INDEX]
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OfferError {
     #[error("the configured zone is {len} bytes; the runtime bounds it at {MAX_ZONE_LEN}")]
@@ -292,11 +304,22 @@ pub enum OfferOutcome {
     Published(OfferPlan),
 }
 
+/// `desired` is `None` while paused. The pallet removes an offer whatever the
+/// provider's status, and whatever the offer holds, so neither is read then.
 async fn read_plan(
     verifier: &dyn ChainVerifier,
     account: &[u8; 32],
-    desired: &DesiredOffer,
+    desired: Option<&DesiredOffer>,
 ) -> Result<OfferPlan, OfferError> {
+    let Some(desired) = desired else {
+        let current = verifier
+            .read_storage_finalized(&offers_storage_key(account))
+            .await?;
+        return Ok(match current {
+            Some(_) => OfferPlan::Withdraw,
+            None => OfferPlan::InSync,
+        });
+    };
     let status = verifier
         .read_storage_finalized(&providers_storage_key(account))
         .await?
@@ -320,11 +343,33 @@ pub async fn offer_once(
     desired: &DesiredOffer,
     timing: &SubmitTiming,
 ) -> Result<OfferOutcome, OfferError> {
+    one_step(verifier, identity, account, Some(desired), timing).await
+}
+
+/// Withdraws this provider's offer, if the finalized chain has one, with the
+/// same bounded wait as [`offer_once`]. Leases already placed are untouched.
+pub async fn withdraw_once(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+) -> Result<OfferOutcome, OfferError> {
+    one_step(verifier, identity, account, None, timing).await
+}
+
+async fn one_step(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    desired: Option<&DesiredOffer>,
+    timing: &SubmitTiming,
+) -> Result<OfferOutcome, OfferError> {
     let plan = read_plan(verifier, account, desired).await?;
-    let call = match plan {
-        OfferPlan::NotActive => return Ok(OfferOutcome::NotActive),
-        OfferPlan::InSync => return Ok(OfferOutcome::InSync),
-        OfferPlan::Announce => {
+    let call = match (plan, desired) {
+        (OfferPlan::NotActive, _) => return Ok(OfferOutcome::NotActive),
+        (OfferPlan::InSync, _) => return Ok(OfferOutcome::InSync),
+        (_, None) | (OfferPlan::Withdraw, _) => remove_offer_call(),
+        (OfferPlan::Announce, Some(desired)) => {
             if desired.cpu_millicores == 0 || desired.ram_mb == 0 || desired.storage_gb == 0 {
                 return Err(OfferError::EmptyInventory {
                     cpu_millicores: desired.cpu_millicores,
@@ -334,8 +379,8 @@ pub async fn offer_once(
             }
             announce_offer_call(desired)
         }
-        OfferPlan::DeclareAttributes => declare_offer_attributes_call(desired)?,
-        OfferPlan::DeclareGpu => declare_offer_gpu_call(desired),
+        (OfferPlan::DeclareAttributes, Some(desired)) => declare_offer_attributes_call(desired)?,
+        (OfferPlan::DeclareGpu, Some(desired)) => declare_offer_gpu_call(desired),
     };
     sign_and_submit(verifier, identity, account, &call).await?;
     info!(
@@ -373,19 +418,23 @@ pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// every tick. Must be constructed from within a Tokio runtime context.
 ///
 /// Nothing is published while the operator has a change of chain to confirm: a
-/// lease the offer attracts would not be started.
+/// lease the offer attracts would not be started. While the operator has paused
+/// the Agent ([`agent_core::pause`], looked up at `state_path` on every turn),
+/// the offer is withdrawn instead, on any chain.
 pub fn spawn_offer_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
     account: [u8; 32],
     desired: DesiredOffer,
     local_state: Arc<LocalState>,
+    state_path: PathBuf,
 ) {
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
         let mut last_quiet: Option<&'static str> = None;
         loop {
-            if local_state.awaits_chain() || local_state.check_new_work().is_err() {
+            let paused = agent_core::pause::is_paused(&state_path);
+            if !paused && (local_state.awaits_chain() || local_state.check_new_work().is_err()) {
                 if last_quiet != Some("no_new_work") {
                     info!("the offer is not published while this Agent takes no new work");
                     last_quiet = Some("no_new_work");
@@ -396,7 +445,16 @@ pub fn spawn_offer_loop(
             // The next sleep: 1 s after a published step (announce is followed
             // at once by declare_offer_attributes), the short retry interval
             // while the offer is not yet published, the steady one when in sync.
-            let next = match offer_once(&*verifier, &*identity, &account, &desired, &timing).await {
+            let wanted = (!paused).then_some(&desired);
+            let next = match one_step(&*verifier, &*identity, &account, wanted, &timing).await {
+                // The short cadence, so that `resume` is seen within seconds.
+                Ok(OfferOutcome::InSync) if paused => {
+                    if last_quiet != Some("paused") {
+                        info!("paused by the operator: no offer stands on the finalized chain; `agent-cli resume` offers again");
+                        last_quiet = Some("paused");
+                    }
+                    OFFER_RETRY_INTERVAL
+                }
                 Ok(OfferOutcome::NotActive) => {
                     if last_quiet != Some("not_active") {
                         info!("the provider is not Active yet; the offer is published once it is");
@@ -698,6 +756,80 @@ mod tests {
         assert_eq!(chain.submission_count(), 0);
     }
 
+    /// Takes the offer away once `count` extrinsics were submitted.
+    fn lands_the_removal(chain: &Arc<TestChain>, account: [u8; 32], count: usize) {
+        let chain = Arc::clone(chain);
+        tokio::spawn(async move {
+            while chain.submission_count() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .remove(&offers_storage_key(&account));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_removes_a_standing_offer_and_nothing_else() {
+        let (identity, account, _dir) = test_identity();
+        let chain = Arc::new(TestChain::new());
+        // Suspended: the pallet still lets the provider take its offer away.
+        set_status(&chain, &account, 3);
+        chain.storage.lock().unwrap().insert(
+            offers_storage_key(&account),
+            offer_bytes(&desired(), "eu", true),
+        );
+        lands_the_removal(&chain, account, 1);
+        let timing = fast_timing();
+        let withdraw = || withdraw_once(&*chain, &*identity, &account, &timing);
+        assert_eq!(
+            withdraw().await.unwrap(),
+            OfferOutcome::Published(OfferPlan::Withdraw)
+        );
+        assert!(chain.submitted_extrinsics()[0].ends_with(&[0x0b, 0x01]));
+        assert_eq!(withdraw().await.unwrap(), OfferOutcome::InSync);
+        assert_eq!(chain.submission_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_starts_paused_withdraws_and_offers_again_only_once_resumed() {
+        let (identity, account, dir) = test_identity();
+        let state_path = dir.path().join("state");
+        let state = Arc::new(LocalState::open(&state_path).unwrap());
+        agent_core::pause::pause(&state_path).unwrap();
+        let chain = Arc::new(TestChain::new());
+        set_status(&chain, &account, 2);
+        chain.storage.lock().unwrap().insert(
+            offers_storage_key(&account),
+            offer_bytes(&desired(), "eu", true),
+        );
+        lands_the_removal(&chain, account, 1);
+        spawn_offer_loop(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            desired(),
+            state,
+            state_path.clone(),
+        );
+        tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert_eq!(
+            sent.len(),
+            1,
+            "the offer is withdrawn once, never announced"
+        );
+        assert!(sent[0].ends_with(&remove_offer_call()));
+
+        agent_core::pause::resume(&state_path).unwrap();
+        tokio::time::sleep(2 * OFFER_RETRY_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert!(sent.len() > 1, "resumed, the Agent offers again");
+        assert!(sent[1].ends_with(&announce_offer_call(&desired())));
+    }
+
     fn pallet_source() -> String {
         std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -726,6 +858,10 @@ mod tests {
         assert_eq!(
             declared_index(&source, "announce_offer"),
             Some(ANNOUNCE_OFFER_CALL_INDEX)
+        );
+        assert_eq!(
+            declared_index(&source, "remove_offer"),
+            Some(REMOVE_OFFER_CALL_INDEX)
         );
         assert_eq!(
             declared_index(&source, "declare_offer_attributes"),
@@ -810,7 +946,14 @@ mod tests {
             .expect("settle");
         state.expect_chain();
         let verifier: Arc<dyn ChainVerifier> = chain.clone();
-        spawn_offer_loop(verifier, identity, account, desired(), Arc::clone(&state));
+        spawn_offer_loop(
+            verifier,
+            identity,
+            account,
+            desired(),
+            Arc::clone(&state),
+            dir.path().to_path_buf(),
+        );
 
         tokio::time::sleep(OFFER_CHECK_INTERVAL).await;
         assert!(chain.submitted_extrinsics().is_empty(), "chain not known");
