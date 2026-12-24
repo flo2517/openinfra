@@ -844,39 +844,28 @@ After the Agent uploads a snapshot's chunks (§4.1 step 4), the tenant needs the
 ## Consequences
 
 - The tenant receives a manifest it can open only with its own key, from a record it can tie to its order and to the lease's provider.
-- The mailbox operator learns the lease, the snapshot identity, the sequence and the size of the record, but not the volume's size.
+- The mailbox operator learns the lease, the snapshot identity, the order sequence and the size bucket of the record. The exact size stays sealed.
 - The Agent gains one signed write per snapshot, to the lease's mailboxes. It is a separate write path, with its own route and its own checks, and it is not part of the restore.
 
-### The volume id (Amendment 8, rule 9)
+### The volume id (Amendment 8, rules 9 and 10)
 
-9. **The id is computed by the tenant.** The order's `volume_id` (§4.1) is `SHA-256(domain ‖ lease_id ‖ volume_uuid)`, where:
-   - `domain` is the ASCII string `openinfra-snapshot-volume-v1` followed by one zero byte;
-   - `lease_id` is the lease id as an unsigned 64-bit integer, eight bytes, big-endian;
-   - `volume_uuid` is the Cinder volume's UUID, sixteen bytes, its canonical text form with the dashes removed and hex-decoded.
+9. **One volume id, the one already in use.** The order's `volume_id` is the one ADR-057 Amendment 4 defines: `SHA-256("openinfra-volume-id-v1\0" ‖ volume UUID text)`. The Rust function is `volume_id_of` in `agent-snapshot/src/caller.rs`, the Go function is `VolumeID` in `control-plane/pkg/tenantsnapshot/volume_id.go`, and the shared vectors are in `sdk/vectors/snapshot-volume-id.json`. This amendment adds no second formula.
 
-   The tenant knows the UUID before the first order: the Control Plane generates it when the tenant creates the volume (`uuid.NewString` in `internal/openstackapi/cinder`), and the tenant reads it back with `GetVolume` in its own project. So the fallback form is not used in v1.
+   The tenant can compute it before its first order. The Control Plane generates the Cinder UUID when the tenant creates the volume, and the tenant reads it back in its own project. The lease id is not part of this id: the order signs it on its own.
 
-10. **The Agent computes the same id** from its lease record: `lease_id` is the lease record's decimal text, accepted only as an unsigned 64-bit integer in its one canonical spelling (no sign, no space, no leading zero, otherwise the lease is skipped and a log line says so), and `volume_uuid` is the workload's volume UUID. A mismatch with the order's `volume_id` refuses the order.
+10. **The lease id is one canonical spelling.** The Agent accepts a lease id only as an unsigned 64-bit decimal with no sign, no space and no leading zero. Any other spelling is skipped, with a log line that says so.
 
-**One shared test vector** (Go and Rust must both produce it, and both test suites carry it):
-
-| Input | Value |
-|---|---|
-| `lease_id` | `42` (eight bytes: `00 00 00 00 00 00 00 2a`) |
-| `volume_uuid` | `0f1e2d3c-4b5a-4968-8778-6988a7b6c5d4` |
-| `volume_id` | `f9bfbd2142ead6ff9ed850a23cc91fe58c9ed91ab855a45a33cba17e6197f86e` |
-
-### Changes after the first security read (MN1 to MN5)
+### Changes to the return record
 
 These extend rules 1 to 10. Where they differ from the text above, these govern.
 
-**MN2. The mailbox checks the signature before it stores.** The return record is signed with the provider's composite key under the context `SHA-256("openinfra-snapshot-manifest-return-v1\0" ‖ chain_genesis ‖ lease_id ‖ snapshot_id ‖ order_sequence ‖ sealed_manifest_hash ‖ bucket ‖ blob id ‖ blob size ‖ provider key id)`. The signature covers every field, including the blob id and its size, which are empty when the sealed manifest is inline. The mailbox verifies it under the lease's provider key, read from the finalized chain, before it touches the slot. A record that fails is refused and the slot is not changed, so nobody can take a slot with a high sequence.
+**Signature checked before storing.** The return record is signed with the provider's composite key under the context `SHA-256("openinfra-snapshot-manifest-return-v1\0" ‖ chain_genesis ‖ lease_id ‖ snapshot_id ‖ order_sequence ‖ sealed_manifest_hash ‖ bucket ‖ blob id ‖ blob size ‖ provider key id)`. The signature covers every field, including the blob id and its size, which are empty when the sealed manifest is inline. The mailbox verifies it under the lease's provider key, read from the finalized chain, before it touches the slot. A record that fails the check is refused, and the held record is left unchanged.
 
-**MN3. Padding.** The sealed plaintext is padded to the smallest bucket of `{4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB, 64 MiB}` that holds it. A bucket above the mailbox's entry limit is stored as a blob, padded to its bucket too. **What stays visible to a mailbox:** the lease id, the snapshot id, the order sequence, the provider key id, the hashes, the blob id, and the bucket, which is a volume-size class of four-fold steps. **What stays hidden:** the stream length, the chunk count, and every chunk length, which all sit inside the sealed manifest.
+**Padding.** The sealed plaintext is padded to the smallest bucket of `{4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB, 64 MiB}` that holds it. A bucket above the mailbox's entry limit is stored as a blob, padded to its bucket too. **What stays visible to a mailbox:** the lease id, the snapshot id, the order sequence, the provider key id, the hashes, the blob id, and the bucket, which is a volume-size class of four-fold steps. **What stays hidden:** the stream length, the chunk count, and every chunk length, which all sit inside the sealed manifest.
 
-**MN4. Retention in the mailbox.** The mailbox keeps the last three records per lease and volume, by order sequence. A record whose sequence is not above the newest one held is refused. For seven days after the lease's end, that is 201,600 finalized blocks at 3 s, the mailbox keeps the records, then drops them. Within these bounds, the mailbox's own byte limit per lease still applies: a record that would exceed it is refused, and the snapshot has no manifest (rule 8).
+**Retention in the mailbox.** The mailbox keeps the last three records per lease and volume, by order sequence. A record whose sequence is not above the newest one held is refused. For seven days after the lease's end, that is 201,600 finalized blocks at 3 s, the mailbox keeps the records, then drops them. Within these bounds, the mailbox's own byte limit per lease still applies: a record that would exceed it is refused, and the snapshot has no manifest (rule 8).
 
-**MN5. What the tenant checks before it signs.** After it opens the record and the manifest:
+**What the tenant checks before it signs.** After it opens the record and the manifest:
 - the record's composite signature verifies under the lease's provider key read from the finalized chain;
 - the record's `chain_genesis`, `lease_id`, `snapshot_id`, `order_sequence` and provider key id match the tenant's own order;
 - `format_version` is `1`; `chain_genesis` and `snapshot_id` match the order; `tenant_key_id` and `tenant_tsi_public_key` are the tenant's own TSI key; `serialization` is `ARCHIVE_V1`; `block_size` is 4096; `consistency` is the order's; `parent_snapshot_id` is empty; `created_at_block` is not above the finalized head it can read;
