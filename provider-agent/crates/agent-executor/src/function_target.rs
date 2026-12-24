@@ -318,7 +318,9 @@ impl DockerFunctionPull {
         let mut stream = self.docker.create_image(Some(options), None, None);
         let pulled = tokio::time::timeout(FUNCTION_PULL_TIMEOUT, async {
             while let Some(event) = stream.next().await {
-                event.map_err(|error| format!("pulling {reference}: {error}"))?;
+                event.map_err(|error| {
+                    format!("pulling {reference}: {}", pull_error_detail(&error))
+                })?;
             }
             Ok::<(), String>(())
         })
@@ -806,5 +808,32 @@ mod live_tests {
             &held,
             &format!("e2e-function@sha256:{other}")
         ));
+    }
+}
+
+/// The text of a pull error. A stream error from the daemon carries its message in the error
+/// value, but its own Display drops it: "Docker stream error" alone hid the cause for runs, so the
+/// message is kept.
+pub fn pull_error_detail(error: &bollard::errors::Error) -> String {
+    match error {
+        bollard::errors::Error::DockerStreamError { error } => {
+            format!("Docker stream error: {error}")
+        }
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod pull_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_error_keeps_the_daemon_message() {
+        let error = bollard::errors::Error::DockerStreamError {
+            error: "unsupported media type".to_string(),
+        };
+        let text = pull_error_detail(&error);
+        assert!(text.contains("Docker stream error"), "{text}");
+        assert!(text.contains("unsupported media type"), "{text}");
     }
 }

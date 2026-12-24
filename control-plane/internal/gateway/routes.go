@@ -28,6 +28,9 @@ type Target struct {
 	Account [32]byte
 	Genesis [32]byte
 	Key     []byte
+	// Fingerprint is the key_fingerprint of the signed lease record (ADR-069 Amendment 3): the
+	// composite key a statement must hash to .
+	Fingerprint [32]byte
 }
 
 // TargetOf takes the address of a verified record: the endpoint the gateway dials (host_port),
@@ -37,12 +40,46 @@ func TargetOf(r LeaseRecord) Target {
 	return Target{Endpoint: r.HostPort, Port: r.Port, ContainerPort: r.ContainerPort, Account: r.Provider, Genesis: r.Genesis}
 }
 
+// TargetProber is a prober that takes the whole target, so the fingerprint reaches the proof.
+type TargetProber interface {
+	ProbeTarget(ctx context.Context, t Target, c Challenge) error
+}
+
+// ErrStaleHead is returned when the finalized head has not advanced for StaleHeadBound.
+var ErrStaleHead = errors.New("gateway: the finalized head has not advanced for 60 s; the routes are closed until it does")
+
+// ErrStaleView is returned when the view's chain time is too old, or dated after the gateway's clock by more
+// than ChainClockAllowance. The gateway's clock being wrong by more than the allowance refuses routes (fail
+// closed): a clock behind the chain is refused as a dated-after view, a clock ahead as an old one.
+var ErrStaleView = errors.New("gateway: the view is too old by the chain's clock; the routes are closed")
+
+// ViewMaxAge is 20 blocks of 3 s (the ADR's lag rule) plus ChainClockAllowance for clocks and finality.
+// ChainClockAllowance bounds the disagreement between the gateway's clock and the chain's.
+const (
+	ViewMaxAge          = StaleHeadBound + ChainClockAllowance
+	ChainClockAllowance = 30 * time.Second
+)
+
+// StaleHeadBound is how long the routes may stand without a new finalized head or a successful chain read
+// (ADR-069: the head has not advanced for 60 s). RefreshLimit bounds one refresh.
+const (
+	StaleHeadBound = 60 * time.Second
+	RefreshLimit   = 20 * time.Second
+)
+
+// pinReplacer is a prober that reports a replaced pin, so the route builder closes that provider's leases.
+type pinReplacer interface {
+	SetOnReplace(fn func(account [32]byte))
+}
+
 // FinalizedView is what the chain says about one group at one finalized block.
 // Only Active leases whose tenant declared public ingress appear in Targets.
 type FinalizedView struct {
 	Number  uint64
 	Hash    [32]byte
 	Targets map[uint64]Target
+	// ChainTime is the chain's clock at this head (Timestamp.Now). Zero when the source does not read it.
+	ChainTime time.Time
 }
 
 // RouteSource reads a group's view at the finalized head. The chain reader
@@ -76,16 +113,24 @@ var ErrNoFinalizedView = errors.New("no finalized view of this group")
 // lease that fails its proof. A failed read clears the whole group, so the
 // gateway never keeps routing on a view it cannot confirm (fail closed).
 type RouteBuilder struct {
-	head      *SharedHead
-	gw        *Gateway
-	src       RouteSource
-	prober    EndpointProber
-	now       func() time.Time
-	ttl       time.Duration
-	group     Group
-	routed    map[uint64]bool
-	endpoints map[uint64]string
-	targets   map[uint64]Target
+	head   *SharedHead
+	gw     *Gateway
+	src    RouteSource
+	prober EndpointProber
+	now    func() time.Time
+	ttl    time.Duration
+	group  Group
+	routed map[uint64]bool
+	// headNumber is the finalized block the last read advanced to, and headAt when it did. The
+	// routes close when neither a read nor a new head has come for StaleHeadBound.
+	headNumber uint64
+	headAt     time.Time
+	headSeen   bool
+	// replaced holds the provider accounts whose pinned key was replaced during a probe .
+	replacedMu sync.Mutex
+	replaced   map[[32]byte]bool
+	endpoints  map[uint64]string
+	targets    map[uint64]Target
 }
 
 // NewRouteBuilder returns a builder for one group. The observation ttl is the
@@ -98,11 +143,26 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 	if ttl <= 0 {
 		return nil, errors.New("route builder needs a positive ttl")
 	}
-	return &RouteBuilder{gw: gw, src: src, prober: prober, now: now, ttl: ttl, group: group, routed: map[uint64]bool{}, endpoints: map[uint64]string{}, targets: map[uint64]Target{}}, nil
+	b := &RouteBuilder{gw: gw, src: src, prober: prober, now: now, ttl: ttl, group: group, routed: map[uint64]bool{}, endpoints: map[uint64]string{}, targets: map[uint64]Target{}, replaced: map[[32]byte]bool{}}
+	if pr, ok := prober.(pinReplacer); ok {
+		// The hook runs inside a probe goroutine, so it only records the account; Refresh drops its leases.
+		pr.SetOnReplace(func(account [32]byte) {
+			b.replacedMu.Lock()
+			b.replaced[account] = true
+			b.replacedMu.Unlock()
+		})
+	}
+	return b, nil
 }
 
 // Refresh rebuilds the group's routes from one finalized view.
 func (b *RouteBuilder) Refresh(ctx context.Context) error {
+	// The finalized head has not advanced for StaleHeadBound (the ADR's 60 s rule), or the chain could
+	// not be read for that long: the group's routes close, and open connections with them.
+	if b.headSeen && b.now().Sub(b.headAt) > StaleHeadBound {
+		log.Printf("gateway: routes closed: no finalized head for %v (limit %v)", b.now().Sub(b.headAt), StaleHeadBound)
+		b.clear()
+	}
 	// GC10b: the chain reads of a refresh run at a pinned finalized head, from the same
 	// source as the intake (GC12). A refused head leaves the routes as they are.
 	if b.head != nil {
@@ -118,6 +178,31 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		// at ttl, which is the revocation bound, so a revoked tenant cannot
 		// outlive it even if the chain stays unreadable.
 		return fmt.Errorf("%w: %v", ErrNoFinalizedView, err)
+	}
+	if found && (!b.headSeen || view.Number > b.headNumber) {
+		b.headNumber, b.headAt, b.headSeen = view.Number, b.now(), true
+	}
+	// The view is measured by the chain's own clock. A view older than ViewMaxAge (20 blocks of 3 s, plus
+	// the clock and finality allowance), or one dated after the gateway's clock by more than the allowance,
+	// closes the routes and is not probed: a node that lags while still advancing is caught here.
+	if found && !view.ChainTime.IsZero() {
+		age := b.now().Sub(view.ChainTime)
+		if age > ViewMaxAge {
+			log.Printf("gateway: routes closed by the view-age rule: block %d is %v old by the gateway's clock (limit %v)", view.Number, age, ViewMaxAge)
+			b.clear()
+			return ErrStaleView
+		}
+		if age < -ChainClockAllowance {
+			log.Printf("gateway: routes closed by the clock rule: block %d is dated %v after the gateway's clock (allowance %v); check the gateway's clock", view.Number, -age, ChainClockAllowance)
+			b.clear()
+			return ErrStaleView
+		}
+	}
+	// A head that stands still is stale too: its routes are not probed again until it moves.
+	if found && b.headSeen && b.now().Sub(b.headAt) > StaleHeadBound {
+		log.Printf("gateway: routes closed by the head-stall rule: block %d has not advanced for %v (limit %v)", view.Number, b.now().Sub(b.headAt), StaleHeadBound)
+		b.clear()
+		return ErrStaleHead
 	}
 	if !found {
 		// A definitive answer: the group is gone. Routes end now.
@@ -151,6 +236,11 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 			log.Printf("gateway: lease %d skipped, endpoint refused by policy: %v", lease, err)
 			b.drop(lease)
 			continue
+		}
+		// A routed lease whose record names another address stops routing at once. Its old observation
+		// must not carry traffic to an address that has not been proved yet.
+		if b.routed[lease] && b.endpoints[lease] != t.Endpoint {
+			b.drop(lease)
 		}
 		candidates = append(candidates, lease)
 		eps[lease] = t.Endpoint
@@ -186,6 +276,10 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		wg.Add(1)
 		go func(lease uint64, t Target, c Challenge) {
 			defer wg.Done()
+			if tp, ok := b.prober.(TargetProber); ok {
+				results <- outcome{lease: lease, err: tp.ProbeTarget(pctx, t, c)}
+				return
+			}
 			results <- outcome{lease: lease, err: b.prober.Probe(pctx, t.Endpoint, t.Key, c)}
 		}(lease, t, c)
 	}
@@ -202,8 +296,21 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 			Healthy: true, Deadline: b.now().Add(b.ttl),
 		})
 		b.routed[r.lease] = true
+		rt := view.Targets[r.lease]
+		log.Printf("gateway: lease %d routed to provider %x, fingerprint %x", r.lease, rt.Account[:4], rt.Fingerprint[:])
 		b.endpoints[r.lease] = view.Targets[r.lease].Endpoint
 		b.targets[r.lease] = view.Targets[r.lease]
+	}
+	// A replaced pin closes every lease of that provider. They are routed again only
+	// by their next proof, which runs against the new pin.
+	b.replacedMu.Lock()
+	replaced := b.replaced
+	b.replaced = map[[32]byte]bool{}
+	b.replacedMu.Unlock()
+	for lease := range b.routed {
+		if t, ok := view.Targets[lease]; ok && replaced[t.Account] {
+			b.drop(lease)
+		}
 	}
 	return b.publish()
 }
@@ -241,7 +348,11 @@ func Jittered(base time.Duration, r float64) time.Duration {
 // refresh is logged and the loop continues: routes still end at ttl.
 func (b *RouteBuilder) Run(ctx context.Context, interval time.Duration, rnd func() float64) error {
 	for {
-		if err := b.Refresh(ctx); err != nil {
+		// A refresh has a time limit of its own, so a hung chain read cannot hold the staleness check.
+		rctx, cancel := context.WithTimeout(ctx, RefreshLimit)
+		err := b.Refresh(rctx)
+		cancel()
+		if err != nil {
 			log.Printf("gateway: refresh failed: %v", err)
 		}
 		t := time.NewTimer(Jittered(interval, rnd()))

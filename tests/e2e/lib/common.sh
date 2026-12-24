@@ -351,6 +351,15 @@ workload_state_is_not() {
 
 # --- shared binaries -------------------------------------------------------
 
+# agent_disk_settings -- an Agent started here keeps a small disk floor and a small largest pull, so a CI runner
+# or a small disk does not refuse every pull. The values are the defaults of this suite matrix; a caller can set
+# them first. Prints one df line, so the log shows the disk just before the Agent starts.
+agent_disk_settings() {
+  export OPENINFRA_AGENT_DISK_FLOOR="${OPENINFRA_AGENT_DISK_FLOOR:-4294967296}"
+  export OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES="${OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES:-5368709120}"
+  log "disk before the Agent starts (floor ${OPENINFRA_AGENT_DISK_FLOOR} B, largest pull ${OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES} B): $(df -h / | tail -n 1)"
+}
+
 build_shared_binaries() {
   local bin_dir="$1"
   log "building agent-cli, workloadctl, controlplane-admin, controlplane into $bin_dir"
@@ -635,6 +644,7 @@ append_section() {
 }
 
 start_provider_agent() {
+  agent_disk_settings
   local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""

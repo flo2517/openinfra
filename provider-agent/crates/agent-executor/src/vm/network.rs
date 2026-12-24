@@ -85,6 +85,14 @@ impl VmSubnet {
         })
     }
 
+    /// VH12: true for one of the Agent's own VM taps (the name a VM key gives) whose network lies
+    /// inside this subnet, which is the only place such a tap can be.
+    fn holds_own_tap(&self, name: &str, network: Ipv4Addr, prefix: u8) -> bool {
+        super::cloud_hypervisor::is_vm_key(name)
+            && prefix >= self.prefix
+            && (u32::from(network) & mask(self.prefix)) == u32::from(self.network)
+    }
+
     /// Refuses a subnet that overlaps a network the host already has (its interfaces,
     /// its containers' bridges included).
     pub fn check_no_overlap(&self, host_networks: &[(Ipv4Addr, u8)]) -> Result<(), ExecutorError> {
@@ -162,6 +170,26 @@ pub fn lowest_free_slot(folder: &Path, capacity: u64) -> Result<u32, ExecutorErr
 
 /// The IPv4 networks of this host's interfaces, read with getifaddrs.
 pub fn host_ipv4_networks() -> Result<Vec<(Ipv4Addr, u8)>, ExecutorError> {
+    Ok(host_ipv4_entries()?
+        .into_iter()
+        .map(|(_, network, prefix)| (network, prefix))
+        .collect())
+}
+
+/// VH12: the host's networks, except the Agent's own VM taps inside `subnet`. A tap outlives the
+/// Agent that made it, so a restarted Agent finds its own taps in the subnet they were cut from.
+pub fn host_ipv4_networks_outside_own_taps(
+    subnet: &VmSubnet,
+) -> Result<Vec<(Ipv4Addr, u8)>, ExecutorError> {
+    Ok(host_ipv4_entries()?
+        .into_iter()
+        .filter(|(name, network, prefix)| !subnet.holds_own_tap(name, *network, *prefix))
+        .map(|(_, network, prefix)| (network, prefix))
+        .collect())
+}
+
+/// Every IPv4 network on the host, with the name of the interface it is on.
+fn host_ipv4_entries() -> Result<Vec<(String, Ipv4Addr, u8)>, ExecutorError> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a list we free below with freeifaddrs.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -190,7 +218,14 @@ pub fn host_ipv4_networks() -> Result<Vec<(Ipv4Addr, u8)>, ExecutorError> {
                 };
                 let address = Ipv4Addr::from(u32::from_be(address));
                 let prefix = u32::from_be(netmask).count_ones() as u8;
-                networks.push((Ipv4Addr::from(u32::from(address) & mask(prefix)), prefix));
+                let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+                    .to_string_lossy()
+                    .to_string();
+                networks.push((
+                    name,
+                    Ipv4Addr::from(u32::from(address) & mask(prefix)),
+                    prefix,
+                ));
             }
         }
         entry = ifa.ifa_next;
@@ -282,5 +317,23 @@ mod tests {
         assert!(networks
             .iter()
             .any(|(address, prefix)| *address == Ipv4Addr::new(127, 0, 0, 0) && *prefix == 8));
+    }
+}
+
+#[cfg(test)]
+mod own_tap_tests {
+    use super::*;
+
+    #[test]
+    fn a_restarted_agent_does_not_refuse_its_own_taps_inside_the_subnet() {
+        let subnet = VmSubnet::parse("10.200.0.0/24", 4).expect("parses");
+        // The Agent's own tap for a slot, inside the subnet.
+        assert!(subnet.holds_own_tap("oinfra1a2b3c4d", Ipv4Addr::new(10, 200, 0, 0), 30));
+        // Any other interface in the subnet still counts as an overlap.
+        assert!(!subnet.holds_own_tap("eth0", Ipv4Addr::new(10, 200, 0, 0), 30));
+        assert!(!subnet.holds_own_tap("oinfra1a2b3c4d", Ipv4Addr::new(10, 0, 0, 0), 8));
+        assert!(!subnet.holds_own_tap("oinfra1a2b3c4d", Ipv4Addr::new(172, 20, 0, 0), 16));
+        // A tap outside the subnet is not ours to skip.
+        assert!(!subnet.holds_own_tap("oinfra1a2b3c4d", Ipv4Addr::new(10, 201, 0, 0), 30));
     }
 }

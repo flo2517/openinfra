@@ -52,6 +52,8 @@ const METERING_TOTALS_TREE: &str = "metering-totals-v1";
 const CLOSING_TREE: &str = "closing-statements-v1";
 /// Workloads that must never run again: their lease is being closed.
 const RETIRED_TREE: &str = "retired-workloads-v1";
+/// CP11: when each workload that is Running began its Running phase (Unix seconds), kept beside its record.
+const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
@@ -449,6 +451,9 @@ impl WorkloadRecord {
     pub fn holds_slot(&self) -> bool {
         self.phase.consumes_capacity()
             || (self.phase == WorkloadPhase::Failed && self.container_id.is_some())
+            // VH34: a Lost VM still has a handle until its lease ends; its VMM may run and its
+            // disk is still on the host, so it keeps its slot and its disk reservation.
+            || (self.phase == WorkloadPhase::Lost && self.vm_handle.is_some())
     }
 }
 
@@ -692,6 +697,7 @@ pub struct LocalState {
     metering_totals: sled::Tree,
     closing: sled::Tree,
     retired: sled::Tree,
+    running_since: sled::Tree,
     given_up: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
@@ -732,6 +738,7 @@ impl LocalState {
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
+        let running_since = database.open_tree(RUNNING_SINCE_TREE)?;
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
@@ -756,6 +763,7 @@ impl LocalState {
             metering_totals,
             closing,
             retired,
+            running_since,
             given_up,
             payouts,
             adopted,
@@ -1022,6 +1030,7 @@ impl LocalState {
             return Ok(false);
         };
         record.chain = serde_json::from_slice(&named)?;
+        self.note_running(&record)?;
         self.workloads
             .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.lease_missing.remove(workload_id.as_bytes())?;
@@ -1068,6 +1077,7 @@ impl LocalState {
             self.adopted.insert(new, &[])?;
         }
         // Last: until it is written the whole step is done again.
+        self.note_running(&record)?;
         self.workloads
             .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.database.flush()?;
@@ -1477,8 +1487,8 @@ impl LocalState {
     /// [`Self::reserve_workload`], whatever its phase. Persisted before the
     /// caller removes anything or sends the lease's closing call.
     /// Takes back the record a deployment created for itself, when that deployment gave up its image
-    /// pull before any container or VM existed (PQ9), so the record holds no slot. A record with a
-    /// container or a VM is never removed here. Returns whether a record was removed.
+    /// pull before any container or VM existed (PQ9), so the record holds no slot. Only a record still
+    /// Provisioning, with no container or VM, is removed (PQ17). Returns whether a record was removed.
     pub fn withdraw_unstarted(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         let _guard = self
             .workload_lock
@@ -1488,7 +1498,12 @@ impl LocalState {
             return Ok(false);
         };
         let record: WorkloadRecord = serde_json::from_slice(&encoded)?;
-        if record.container_id.is_some() || record.vm_handle.is_some() {
+        // PQ17: only a record still being provisioned is taken back. A Stop that wrote Stopping or
+        // Stopped is a recorded decision and stays.
+        if record.phase != WorkloadPhase::Provisioning
+            || record.container_id.is_some()
+            || record.vm_handle.is_some()
+        {
             return Ok(false);
         }
         self.workloads.remove(workload_id.as_bytes())?;
@@ -1748,6 +1763,40 @@ impl LocalState {
     /// (`ExecutorSettings::max_workloads` for `Container`,
     /// `max_vm_workloads` for `Vm`), and only records already stored with
     /// the *same* runtime count against it.
+    /// CP11: keeps when a workload began its Running phase, and clears it when the record is not Running.
+    /// Called before each write of a record, so a restart keeps the time too.
+    fn note_running(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
+        if record.phase == WorkloadPhase::Running {
+            if self
+                .running_since
+                .get(record.workload_id.as_bytes())?
+                .is_none()
+            {
+                self.running_since
+                    .insert(record.workload_id.as_bytes(), &unix_now().to_be_bytes())?;
+            }
+        } else {
+            self.running_since.remove(record.workload_id.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// CP11: the Unix time (seconds) at which a workload began its current Running phase, if it is Running.
+    pub fn running_since(&self, workload_id: &str) -> Result<Option<u64>, LocalStateError> {
+        Ok(self
+            .running_since
+            .get(workload_id.as_bytes())?
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok())
+            .map(u64::from_be_bytes))
+    }
+
+    /// CP11: sets the Running time of a workload that is Running, as it was (a restart of the Agent keeps it).
+    pub fn set_running_since(&self, workload_id: &str, unix: u64) -> Result<(), LocalStateError> {
+        self.running_since
+            .insert(workload_id.as_bytes(), &unix.to_be_bytes())?;
+        Ok(())
+    }
+
     pub fn reserve_workload(
         &self,
         candidate: &WorkloadRecord,
@@ -1783,6 +1832,7 @@ impl LocalState {
                 // Nothing was ever created for it, so the retry starts
                 // from the new request and takes the slot now.
                 if existing.container_id.is_none() && existing.vm_handle.is_none() {
+                    self.note_running(candidate)?;
                     self.workloads.insert(
                         candidate.workload_id.as_bytes(),
                         serde_json::to_vec(&self.on_this_chain(candidate))?,
@@ -1794,6 +1844,7 @@ impl LocalState {
         }
         self.check_new_work()?;
         self.check_capacity(candidate.runtime, max_active)?;
+        self.note_running(candidate)?;
         self.workloads.insert(
             candidate.workload_id.as_bytes(),
             serde_json::to_vec(&self.on_this_chain(candidate))?,
@@ -2110,6 +2161,7 @@ impl LocalState {
         // The caller's copy may be older than the moment the chain was named.
         let mut record = record.clone();
         record.chain = serde_json::from_slice::<WorkloadRecord>(&stored)?.chain;
+        self.note_running(&record)?;
         self.workloads
             .insert(record.workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
@@ -2141,6 +2193,7 @@ impl LocalState {
         record.verified_deploy = Some(deploy);
         self.commitments
             .insert(commitment_key(&record), &deploy.commitment)?;
+        self.note_running(&record)?;
         self.workloads
             .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
@@ -2864,6 +2917,56 @@ mod tests {
         assert_eq!(
             state.workload("w1").expect("w1").phase,
             WorkloadPhase::Provisioning
+        );
+    }
+
+    #[test]
+    fn a_lost_vm_with_a_handle_keeps_its_capacity_slot() {
+        // VH34: a Lost VM whose handle is still recorded may still run, so it holds the VM
+        // ceiling. A Lost VM with no handle holds nothing.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let vm = |id: &str, handle: Option<&str>| WorkloadRecord {
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: "lease".to_string(),
+            image: "https://example.com/image.qcow2".to_string(),
+            spec_hash: [2; 32],
+            container_id: None,
+            vm_handle: handle.map(str::to_string),
+            runtime: WorkloadRuntime::Vm,
+            phase: WorkloadPhase::Lost,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        };
+        assert_eq!(
+            state
+                .reserve_workload(&vm("lost-with-handle", Some("oinfra00000001")), 1)
+                .expect("reserve"),
+            Reservation::New
+        );
+        assert!(matches!(
+            state.reserve_workload(&vm("new", None), 1),
+            Err(LocalStateError::WorkloadCapacity(1))
+        ));
+        state
+            .store_workload(&vm("lost-with-handle", None))
+            .expect("store");
+        assert_eq!(
+            state
+                .reserve_workload(&vm("new", None), 1)
+                .expect("reserve"),
+            Reservation::New
         );
     }
 
@@ -3631,4 +3734,12 @@ pub fn database_ca_folder(workload_uuid: &str) -> String {
 
 pub fn is_database_record_id(workload_id: &str) -> bool {
     workload_id.starts_with(DATABASE_RECORD_PREFIX)
+}
+
+/// CP11: the current time in Unix seconds (0 before the epoch).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }

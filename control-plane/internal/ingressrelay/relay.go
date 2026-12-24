@@ -54,6 +54,11 @@ type Limits struct {
 	ChallengePerGateway    int
 	ChallengeTotal         int
 	ChallengeWindow        time.Duration
+	// Statements (ADR-069, statement-wire.md): the key statement is larger than an answer, so its
+	// budgets are stricter. The window is ChallengeWindow.
+	StatementPerSource  int
+	StatementPerGateway int
+	StatementTotal      int
 }
 
 // DefaultLimits are the values of the amendment.
@@ -65,6 +70,7 @@ func DefaultLimits() Limits {
 		CheckTimeout: time.Second, DialTimeout: 5 * time.Second,
 		ChallengeTimeout: 2 * time.Second, ChallengeAnswerTimeout: 3 * time.Second,
 		ChallengePerSource: 60, ChallengePerGateway: 60, ChallengeTotal: 600, ChallengeWindow: time.Minute,
+		StatementPerSource: 10, StatementPerGateway: 10, StatementTotal: 60,
 	}
 }
 
@@ -79,6 +85,7 @@ type Relay struct {
 	lim        Limits
 	checker    Checker
 	challenges *challengeLimiter
+	statements *challengeLimiter
 	// lost is set when the Agent's link ends: the relay then accepts nothing until a new
 	// relay is started (LH25).
 	lost   bool
@@ -126,7 +133,10 @@ func (c *conn) close() {
 
 // New makes a relay with the given limits and container checker.
 func New(lim Limits, checker Checker) *Relay {
-	return &Relay{lim: lim, checker: checker, challenges: newChallengeLimiter(lim),
+	statementLim := lim
+	statementLim.ChallengePerSource, statementLim.ChallengePerGateway, statementLim.ChallengeTotal =
+		lim.StatementPerSource, lim.StatementPerGateway, lim.StatementTotal
+	return &Relay{lim: lim, checker: checker, challenges: newChallengeLimiter(lim), statements: newChallengeLimiter(statementLim),
 		entries: map[lineKey]*entry{}, prefixes: map[string]int{}, lostCh: make(chan struct{})}
 }
 
@@ -282,6 +292,10 @@ func (r *Relay) Handle(c net.Conn) {
 	case challengeframe.Kind:
 		// A challenge is answered here, and no byte of it reaches the container.
 		r.answerChallenge(c, prefix)
+		return
+	case challengeframe.StatementKind:
+		// A key statement is served here too, to a verified gateway only; no byte reaches the container.
+		r.answerStatement(c, prefix)
 		return
 	case OpeningKind:
 	default:

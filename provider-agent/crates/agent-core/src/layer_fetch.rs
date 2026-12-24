@@ -178,6 +178,21 @@ fn fetch_layer_bounded(
         .filter(|hex| is_lower_hex_64(hex))
         .ok_or(LayerFetchError::NotPinned)?;
     let final_path = dest_dir.join(hex_part);
+    // IL21: a blob an earlier try of this lease brought and verified is kept, and is not read
+    // from any source again. IL23: only the lease's own kept set counts; a file another tenant or
+    // lease left in the folder is never reused, and a call with no lease never reuses one.
+    let kept_here = owner.is_some_and(|(registry, key)| {
+        registry.read().is_ok_and(|guard| {
+            ImageDigest::parse(digest).is_ok_and(|parsed| guard.holds_kept(key, &parsed))
+        })
+    });
+    if kept_here {
+        if let Ok(existing) = hash_file(&final_path) {
+            if existing == digest {
+                return Ok(final_path);
+            }
+        }
+    }
     // One partial file per fetch (IW3): two fetches of one digest never share a file.
     let partial_path = dest_dir.join(format!(
         ".{hex_part}.{:016x}.partial",
@@ -435,6 +450,11 @@ struct Reservation {
     brought: Vec<ImageDigest>,
     accepted: std::cell::Cell<bool>,
     held_bytes: u64,
+    /// The lease the fetch is for (IL21): a fetch that is not accepted keeps the blobs it brought
+    /// for that lease, so the next try does not download them again.
+    owner: Option<LeaseKey>,
+    /// Set for a retry, so the blobs are kept (IL21). A refusal keeps none.
+    keep: bool,
 }
 
 impl Reservation {
@@ -445,11 +465,24 @@ impl Reservation {
         Self {
             registry,
             dir,
-            brought: digests.clone(),
+            brought: Vec::new(),
             digests,
             accepted: std::cell::Cell::new(false),
             held_bytes: 0,
+            owner: None,
+            keep: false,
         }
+    }
+
+    /// Whether a fetch that is not accepted keeps its blobs (see `keep`).
+    fn keep_on_drop(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+
+    /// The fetch is for this lease (see `owner`).
+    fn for_lease(mut self, owner: Option<LeaseKey>) -> Self {
+        self.owner = owner;
+        self
     }
 
     /// Registers more digests (the blobs, once the manifest names them).
@@ -458,6 +491,11 @@ impl Reservation {
             guard.register_fetch(digests);
         }
         self.digests.extend_from_slice(digests);
+    }
+
+    /// Notes blobs this fetch has downloaded and checked (IL26): only these may be kept or removed
+    /// by it, never a digest the manifest merely names.
+    fn verified(&mut self, digests: &[ImageDigest]) {
         self.brought.extend_from_slice(digests);
     }
 
@@ -469,6 +507,51 @@ impl Reservation {
     fn hold_download(&mut self, bytes: u64) {
         self.held_bytes = bytes;
     }
+}
+
+/// IL29: the kept sets to give back so that a download of `needed` bytes fits, oldest first: the
+/// shortest prefix after which it fits, or none when no prefix makes it fit (then nothing is given
+/// back). The bytes counted are the files of the blobs no live lease or fetch and no other kept set
+/// needs.
+fn eviction_plan(
+    guard: &LeaseLayers,
+    owner: Option<LeaseKey>,
+    dir: &Path,
+    needed: u64,
+    stored: u64,
+    limit: u64,
+) -> Vec<LeaseKey> {
+    let idle = guard.idle_kept(owner);
+    if idle.is_empty() {
+        return Vec::new();
+    }
+    let uncounted = guard.digests_in_use_uncounted();
+    let mut chosen: Vec<LeaseKey> = Vec::new();
+    let mut chosen_digests: std::collections::BTreeSet<ImageDigest> = Default::default();
+    for (key, digests) in idle {
+        chosen.push(key);
+        chosen_digests.extend(digests);
+        let still_kept = guard.kept_digests_except(&chosen);
+        let freed: u64 = chosen_digests
+            .iter()
+            .filter(|d| !uncounted.contains(d) && !still_kept.contains(d))
+            .map(|d| {
+                let hex = d.as_str().trim_start_matches("sha256:");
+                fs::metadata(dir.join(hex))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        let after = stored.saturating_sub(freed);
+        let fits = after
+            .checked_add(guard.downloading_bytes())
+            .and_then(|sum| sum.checked_add(needed))
+            .is_some_and(|total| total <= limit);
+        if fits {
+            return chosen;
+        }
+    }
+    Vec::new()
 }
 
 /// The bytes the layer folder holds (regular files, partial downloads included). Unreadable
@@ -496,9 +579,23 @@ impl Drop for Reservation {
             guard.release_download(self.held_bytes);
         }
         guard.release_fetch(&self.digests);
-        if !self.accepted.get() {
-            let in_use = guard.digests_in_use();
-            remove_unused_blobs(&self.dir, &self.brought, &in_use);
+        match (self.accepted.get(), self.owner) {
+            // Accepted: the lease covers the blobs now.
+            (true, Some(key)) => guard.forget_kept(key),
+            (true, None) => {}
+            // Not accepted, for a lease: the verified blobs are kept until the lease ends or is
+            // refused (IL21).
+            // IL27: a lease that has ended keeps nothing; its blobs go below with the rest.
+            (false, Some(key)) if self.keep && !guard.ended_since(key.lease, 0) => {
+                // IL25: the set this one replaces goes with it, unless another lease needs it.
+                let replaced = guard.keep_verified(key, &self.brought);
+                let in_use = guard.digests_in_use();
+                remove_unused_blobs(&self.dir, &replaced, &in_use);
+            }
+            (false, _) => {
+                let in_use = guard.digests_in_use();
+                remove_unused_blobs(&self.dir, &self.brought, &in_use);
+            }
         }
     }
 }
@@ -575,14 +672,72 @@ pub fn fetch_image_blobs_owned(
     cancel: &AtomicBool,
     owner: Option<LeaseKey>,
 ) -> Result<FetchedImage, LeaseImageError> {
+    let digest = ImageDigest::parse(manifest_digest_of(manifest_digest))
+        .map_err(|_| LeaseImageError::Manifest(LayerFetchError::NotPinned))?;
+    let mut reservation =
+        Reservation::new(registry.clone(), dest_dir.to_path_buf(), vec![digest]).for_lease(owner);
+    match fetch_image_blobs_into(
+        manifest_digest,
+        sources,
+        dest_dir,
+        limits,
+        registry,
+        cancel,
+        owner,
+        &mut reservation,
+    ) {
+        Ok((manifest, manifest_bytes, blobs)) => Ok(FetchedImage {
+            manifest,
+            manifest_bytes,
+            blobs,
+            reservation,
+        }),
+        Err(error) => {
+            // IL21: a try that can be retried keeps the blobs it verified for the next try; a
+            // refusal keeps none.
+            reservation.keep_on_drop(is_retry(&error));
+            Err(error)
+        }
+    }
+}
+
+/// Whether a failed download is a retry (a node, a source or the disk may come back), not a
+/// refusal (IL21).
+fn is_retry(error: &LeaseImageError) -> bool {
+    matches!(
+        error,
+        LeaseImageError::Manifest(
+            LayerFetchError::TimedOut
+                | LayerFetchError::Stalled
+                | LayerFetchError::Io(_)
+                | LayerFetchError::NotFound
+        ) | LeaseImageError::Blob {
+            error: LayerFetchError::TimedOut
+                | LayerFetchError::Stalled
+                | LayerFetchError::Io(_)
+                | LayerFetchError::NotFound,
+            ..
+        } | LeaseImageError::Read(_)
+            | LeaseImageError::DiskFull(_)
+    )
+}
+
+/// The download of one image into `reservation`: the manifest and every blob, checked. Returns the
+/// manifest digest, its bytes and the blobs it names.
+#[allow(clippy::too_many_arguments)]
+fn fetch_image_blobs_into(
+    manifest_digest: &str,
+    sources: &[SourceRef],
+    dest_dir: &Path,
+    limits: ImageLimits,
+    registry: &Arc<RwLock<LeaseLayers>>,
+    cancel: &AtomicBool,
+    owner: Option<LeaseKey>,
+    reservation: &mut Reservation,
+) -> Result<(ImageDigest, Vec<u8>, Vec<ImageDigest>), LeaseImageError> {
     let deadline = Some(Instant::now() + limits.deadline);
     let digest = ImageDigest::parse(manifest_digest_of(manifest_digest))
         .map_err(|_| LeaseImageError::Manifest(LayerFetchError::NotPinned))?;
-    let mut reservation = Reservation::new(
-        registry.clone(),
-        dest_dir.to_path_buf(),
-        vec![digest.clone()],
-    );
     let manifest_path = fetch_layer_bounded(
         manifest_digest,
         sources,
@@ -600,6 +755,8 @@ pub fn fetch_image_blobs_owned(
     let bytes =
         fs::read(&manifest_path).map_err(|error| LeaseImageError::Read(error.to_string()))?;
     let manifest = parse_manifest(&digest, &bytes).map_err(LeaseImageError::Accept)?;
+    // IL26: the manifest is verified (its bytes hash to the digest), so it is noted as brought.
+    reservation.verified(std::slice::from_ref(&digest));
     if manifest.blobs.len() > limits.max_blobs {
         return Err(LeaseImageError::Limit("too many blobs"));
     }
@@ -620,19 +777,48 @@ pub fn fetch_image_blobs_owned(
     // ID2: the declared total is reserved before the first byte is downloaded, against what the
     // folder holds and what other downloads hold. Given back when this fetch ends.
     let total = total.unwrap_or(0);
-    let stored = stored_bytes(dest_dir);
-    registry
+    // IL24: only the blobs this lease does not keep yet are reserved: the kept ones are already in
+    // the folder, and `stored` counts them.
+    let needed: u64 = manifest
+        .blobs
+        .iter()
+        .zip(&manifest.sizes)
+        .filter(|(blob, _)| {
+            !owner.is_some_and(|key| {
+                registry
+                    .read()
+                    .is_ok_and(|guard| guard.holds_kept(key, blob))
+            })
+        })
+        .map(|(_, size)| *size)
+        .sum();
+    // IL28: the eviction plan, the give-back and the deletion of what no lease needs happen under
+    // the one write lock that reads the in-use set (the rule of IW5 and IW7).
+    let limit = limits.disk_bytes;
+    let mut guard = registry
         .write()
-        .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?
-        .reserve_download(total, stored, limits.disk_bytes)
-        .map_err(|reason| {
-            if total > limits.disk_bytes {
-                LeaseImageError::DiskLimit(reason)
-            } else {
-                LeaseImageError::DiskFull(reason)
-            }
-        })?;
-    reservation.hold_download(total);
+        .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
+    let stored = stored_bytes(dest_dir);
+    let mut attempt = guard.reserve_download(needed, stored, limit);
+    if attempt.is_err() {
+        // IL29: give back the oldest idle kept sets only when the download fits after them.
+        let plan = eviction_plan(&guard, owner, dest_dir, needed, stored, limit);
+        if !plan.is_empty() {
+            let given = guard.take_kept(&plan);
+            let in_use = guard.digests_in_use();
+            remove_unused_blobs(dest_dir, &given, &in_use);
+            attempt = guard.reserve_download(needed, stored_bytes(dest_dir), limit);
+        }
+    }
+    drop(guard);
+    attempt.map_err(|reason| {
+        if total > limits.disk_bytes {
+            LeaseImageError::DiskLimit(reason)
+        } else {
+            LeaseImageError::DiskFull(reason)
+        }
+    })?;
+    reservation.hold_download(needed);
     let mut every = manifest.blobs.clone();
     every.push(digest.clone());
     reservation.add(&every);
@@ -654,6 +840,8 @@ pub fn fetch_image_blobs_owned(
             digest: blob.as_str().to_owned(),
             error,
         })?;
+        // IL26: a blob is noted as brought only once it is downloaded and checked.
+        reservation.verified(std::slice::from_ref(blob));
     }
     // FN13: the layers' unpacked size is bounded, not only their stored size. The config is the
     // first blob and is not a layer. A refusal drops the reservation, so the blobs go with it.
@@ -680,12 +868,7 @@ pub fn fetch_image_blobs_owned(
             }
         }
     }
-    Ok(FetchedImage {
-        manifest: digest,
-        manifest_bytes: bytes,
-        blobs: manifest.blobs,
-        reservation,
-    })
+    Ok((digest, bytes, manifest.blobs))
 }
 
 /// Tar entries one layer may hold. A header is 512 bytes, so 200,000 of them are about 100 MiB of
@@ -1234,6 +1417,15 @@ pub enum FunctionFetch {
     LeaseEnded,
     /// Refused for good, with the rule that refused it.
     Refused(String),
+    /// An object the fetch needs is on no holder. A retry, counted: after `MAX_MISSING_TRIES`
+    /// tries it is refused, naming the object.
+    Missing(String),
+    /// A node could not be reached. A retry until the bound of time passes (a node may come back),
+    /// then a refusal naming the node.
+    Unreachable(String),
+    /// IL18: a node answered and then stalled, timed out or failed. Counted as an unreachable node
+    /// (the same wait and the same outage clock), but it does not end an outage.
+    Stalled(String),
 }
 
 /// The digest part of a declared image: a function declares `name@sha256:<hex>`, and the layer
@@ -1306,6 +1498,19 @@ pub fn fetch_for_function_cancellable(
     {
         return Ok(());
     }
+    // IL19: the lease is read before the first byte too. An unknown read downloads nothing, so
+    // the try costs no download; a lease that ended costs none either.
+    match read_live() {
+        LiveRead::Live => {}
+        LiveRead::Ended => return Err(FunctionFetch::LeaseEnded),
+        LiveRead::Unknown => {
+            tracing::info!(
+                lease = key.lease,
+                "image layers: the lease read before the download is unknown; trying again"
+            );
+            return Err(FunctionFetch::NotYet);
+        }
+    }
     let fetched = fetch_image_blobs_owned(
         manifest_digest,
         sources,
@@ -1315,44 +1520,98 @@ pub fn fetch_for_function_cancellable(
         cancel,
         Some(key),
     )
-    .map_err(|error| match error {
-        LeaseImageError::Manifest(LayerFetchError::NotFound)
-        | LeaseImageError::Manifest(LayerFetchError::TimedOut)
-        | LeaseImageError::Manifest(LayerFetchError::Stalled)
-        | LeaseImageError::Manifest(LayerFetchError::Io(_)) => FunctionFetch::NotYet,
-        LeaseImageError::Blob {
-            error:
+    .map_err(|error| {
+        // A retry is not a refusal, but its cause must not be lost: log it here, where the
+        // error still has its detail (the outcome carries no reason).
+        let retry = matches!(
+            &error,
+            LeaseImageError::Manifest(
                 LayerFetchError::NotFound
-                | LayerFetchError::TimedOut
-                | LayerFetchError::Io(_)
-                | LayerFetchError::Stalled,
-            ..
-        } => FunctionFetch::NotYet,
-        LeaseImageError::Blob {
-            error: LayerFetchError::Cancelled,
-            ..
-        } => FunctionFetch::LeaseEnded,
-        LeaseImageError::Manifest(error) => {
-            FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Stalled
+                    | LayerFetchError::Io(_)
+            ) | LeaseImageError::Blob {
+                error: LayerFetchError::NotFound
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Io(_)
+                    | LayerFetchError::Stalled,
+                ..
+            } | LeaseImageError::Read(_)
+                | LeaseImageError::DiskFull(_)
+        );
+        if retry {
+            tracing::info!(
+                lease = key.lease,
+                cause = ?error,
+                "image layers: a fetch try failed; trying again"
+            );
         }
-        LeaseImageError::Blob { digest, error } => {
-            FunctionFetch::Refused(format!("layer {digest} was refused: {error:?}"))
+        match error {
+            LeaseImageError::Manifest(LayerFetchError::NotFound) => FunctionFetch::Missing(
+                format!("the image manifest {manifest_digest} is on no storage node"),
+            ),
+            LeaseImageError::Blob {
+                digest,
+                error: LayerFetchError::NotFound,
+            } => FunctionFetch::Missing(format!("layer {digest} is on no storage node")),
+            LeaseImageError::Manifest(LayerFetchError::Io(reason))
+                if reason.contains("could not be reached") =>
+            {
+                FunctionFetch::Unreachable(format!(
+                    "the image manifest {manifest_digest}: {reason}"
+                ))
+            }
+            LeaseImageError::Manifest(
+                error @ (LayerFetchError::TimedOut
+                | LayerFetchError::Stalled
+                | LayerFetchError::Io(_)),
+            ) => FunctionFetch::Stalled(format!("the image manifest {manifest_digest}: {error:?}")),
+            LeaseImageError::Blob {
+                digest,
+                error: LayerFetchError::Io(reason),
+            } if reason.contains("could not be reached") => {
+                FunctionFetch::Unreachable(format!("layer {digest}: {reason}"))
+            }
+            LeaseImageError::Blob { digest, error }
+                if matches!(
+                    error,
+                    LayerFetchError::TimedOut | LayerFetchError::Io(_) | LayerFetchError::Stalled
+                ) =>
+            {
+                FunctionFetch::Stalled(format!("layer {digest}: {error:?}"))
+            }
+            LeaseImageError::Blob {
+                error: LayerFetchError::Cancelled,
+                ..
+            } => FunctionFetch::LeaseEnded,
+            LeaseImageError::Manifest(error) => {
+                FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+            }
+            LeaseImageError::Blob { digest, error } => {
+                FunctionFetch::Refused(format!("layer {digest} was refused: {error:?}"))
+            }
+            LeaseImageError::Accept(error) => {
+                FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+            }
+            LeaseImageError::Read(_) => FunctionFetch::NotYet,
+            LeaseImageError::Limit(rule) => FunctionFetch::Refused(rule.to_string()),
+            LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
+            LeaseImageError::DiskFull(_) => FunctionFetch::NotYet,
+            LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
         }
-        LeaseImageError::Accept(error) => {
-            FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
-        }
-        LeaseImageError::Read(_) => FunctionFetch::NotYet,
-        LeaseImageError::Limit(rule) => FunctionFetch::Refused(rule.to_string()),
-        LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
-        LeaseImageError::DiskFull(_) => FunctionFetch::NotYet,
-        LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
     })?;
     // IW6: the finalized read happens just before the lock, with no lock held. Under the
     // lock only local state is checked: did this lease end since `since`?
     match read_live() {
         LiveRead::Live => {}
         LiveRead::Ended => return Err(FunctionFetch::LeaseEnded),
-        LiveRead::Unknown => return Err(FunctionFetch::NotYet),
+        LiveRead::Unknown => {
+            tracing::info!(
+                lease = key.lease,
+                "image layers: the finalized lease read is unknown; trying again"
+            );
+            return Err(FunctionFetch::NotYet);
+        }
     }
     let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
     if guard.ended_since(key.lease, since) {
@@ -1612,11 +1871,11 @@ mod lease_image_tests {
         }
     }
 
-    fn src(store: HashMap<String, Vec<u8>>) -> SourceRef {
+    pub(super) fn src(store: HashMap<String, Vec<u8>>) -> SourceRef {
         Arc::new(Store(store))
     }
 
-    fn limits() -> ImageLimits {
+    pub(super) fn limits() -> ImageLimits {
         ImageLimits {
             blob_bytes: 1024,
             image_bytes: 4096,
@@ -1624,7 +1883,7 @@ mod lease_image_tests {
         }
     }
 
-    fn key() -> LeaseKey {
+    pub(super) fn key() -> LeaseKey {
         LeaseKey {
             tenant: crate::TenantAccount::from_committed_lease([9u8; 32]),
             lease: 7,
@@ -1633,7 +1892,7 @@ mod lease_image_tests {
 
     // A manifest whose config and layer are real bytes, plus the store holding all of it.
     /// An image whose manifest names every layer given, in order.
-    fn image_with_layers(layers: &[Vec<u8>]) -> (String, HashMap<String, Vec<u8>>) {
+    pub(super) fn image_with_layers(layers: &[Vec<u8>]) -> (String, HashMap<String, Vec<u8>>) {
         let config_bytes = b"config".to_vec();
         let config = format!("sha256:{}", sha256_hex(&config_bytes));
         let digests: Vec<String> = layers
@@ -1789,7 +2048,7 @@ mod lease_image_tests {
         (manifest_digest, store, layer)
     }
 
-    fn sha256_hex(bytes: &[u8]) -> String {
+    pub(super) fn sha256_hex(bytes: &[u8]) -> String {
         crate::oci_mirror::sha256_digest(bytes)
             .trim_start_matches("sha256:")
             .to_string()
@@ -2533,13 +2792,245 @@ mod lease_image_tests {
         assert!(registry.read().unwrap().serves_manifest(key(), &digest));
     }
 
+    /// A factory whose part had a node left out, over one source.
+    struct PartialFactory {
+        source: SourceRef,
+    }
+
+    impl LayerSourceFactory for PartialFactory {
+        fn sources_for(
+            &self,
+            _tenant: crate::TenantAccount,
+            _lease: u64,
+        ) -> Result<Vec<SourceRef>, SourceError> {
+            Ok(vec![self.source.clone()])
+        }
+
+        fn left_out(&self, _tenant: crate::TenantAccount, _lease: u64) -> bool {
+            true
+        }
+    }
+
+    /// IL22: a missing object of a lease with a node left out gets the clock of an unreachable
+    /// node: no refusal after six tries. Without the fix the sixth try refuses for good.
     #[test]
-    fn fetch_for_function_says_not_yet_when_a_blob_is_missing() {
+    fn a_missing_object_with_a_node_left_out_waits_like_an_unreachable_node() {
+        use crate::function_tie::FunctionImageFetch;
+        let (manifest_digest, mut store, layer) = image();
+        store.remove(&layer);
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = LayerFunctionFetch {
+            sources: Arc::new(PartialFactory { source: src(store) }),
+            dest_dir: dir.path().to_path_buf(),
+            limits: limits(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let k = key();
+        for _ in 0..(crate::lease_layers::MAX_MISSING_TRIES + 4) {
+            let result = fetch.fetch_for_function_cancellable(
+                k.tenant,
+                k.lease,
+                &manifest_digest,
+                &AtomicBool::new(false),
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::function_tie::FunctionFetchError::NotYet(_))
+                ),
+                "a node left out must not refuse a missing object: {result:?}"
+            );
+        }
+    }
+
+    /// IL17: the function sweep's fetch is unbounded: a blob that is only late is not yet, and
+    /// the sweep's own rule decides the end. Without the fix the sixth try refuses for good.
+    #[test]
+    fn a_function_is_not_refused_for_a_blob_that_is_only_late() {
+        let (manifest_digest, mut store, layer) = image();
+        store.remove(&layer);
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = LayerFunctionFetch {
+            sources: fixed_sources(vec![src(store)]),
+            dest_dir: dir.path().to_path_buf(),
+            limits: limits(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let k = key();
+        for _ in 0..(crate::lease_layers::MAX_MISSING_TRIES + 2) {
+            let result = crate::function_tie::FunctionImageFetch::fetch_for_function(
+                &fetch,
+                k.tenant,
+                k.lease,
+                &manifest_digest,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::function_tie::FunctionFetchError::NotYet(_))
+                ),
+                "a late blob must not be refused by the function sweep's fetch: {result:?}"
+            );
+        }
+    }
+
+    /// IL18: a node that answers and then stalls counts its tries with the unreachable ones, and
+    /// does not end an outage. Without the fix a stall counts nothing.
+    #[test]
+    fn a_stalled_node_is_counted_and_does_not_end_an_outage() {
+        let fetch = LayerFunctionFetch {
+            sources: fixed_sources(Vec::new()),
+            dest_dir: std::env::temp_dir(),
+            limits: limits(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let k = key();
+        let _ = fetch.answer(
+            k,
+            k.lease,
+            FunctionFetch::Unreachable("down".into()),
+            true,
+            false,
+        );
+        for _ in 0..3 {
+            let answer = fetch.answer(
+                k,
+                k.lease,
+                FunctionFetch::Stalled("slow".into()),
+                true,
+                false,
+            );
+            assert!(matches!(
+                answer,
+                crate::function_tie::FunctionFetchError::NotYet(_)
+            ));
+        }
+        let mut registry = fetch.registry.write().unwrap();
+        assert_eq!(
+            registry.fetches().unreachable_tries_of(k),
+            4,
+            "the stalls are counted"
+        );
+        assert!(
+            registry.fetches().outage_started(k),
+            "a stall does not end the outage"
+        );
+    }
+
+    /// A source over a store that counts the reads it serves.
+    struct CountingSource {
+        store: HashMap<String, Vec<u8>>,
+        reads: std::sync::atomic::AtomicUsize,
+        /// The digest of every read, in order (IL21: which objects a try asks again).
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl LayerSource for CountingSource {
+        fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.asked.lock().unwrap().push(digest.to_string());
+            Ok(self
+                .store
+                .get(digest)
+                .map(|bytes| Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>))
+        }
+    }
+
+    /// IL19: the lease is read before the first byte. An unknown read reads nothing from the
+    /// sources, so a try costs no download; before the fix the whole image was read and then
+    /// deleted, and each try repeated it.
+    /// IL21: a try that fails keeps the blobs it verified, so the next try reads from no source the
+    /// ones it has: only the missing layer is read again. Without the fix the manifest and the
+    /// present layer are read again, and the lease's end gives back what was kept.
+    #[test]
+    fn a_failed_try_keeps_its_verified_blobs_for_the_next_try() {
+        let (manifest_digest, mut store, layer) = image();
+        store.remove(&layer);
+        let source = Arc::new(CountingSource {
+            store,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let cancel = AtomicBool::new(false);
+        let source_ref: SourceRef = source.clone();
+        let run = || {
+            fetch_for_function_cancellable(
+                key(),
+                &manifest_digest,
+                std::slice::from_ref(&source_ref),
+                dir.path(),
+                limits(),
+                &registry,
+                &|| LiveRead::Live,
+                &cancel,
+            )
+        };
+        let _ = run();
+        let first_len = source.asked.lock().unwrap().len();
+        let _ = run();
+        let later: Vec<String> = source.asked.lock().unwrap()[first_len..].to_vec();
+        assert!(
+            !later.is_empty() && later.iter().all(|asked| asked == &layer),
+            "the second try asked for {later:?}; only the missing layer {layer} may be asked again"
+        );
+        assert_eq!(
+            registry.read().unwrap().kept_leases(),
+            1,
+            "the verified blobs are kept"
+        );
+        registry
+            .write()
+            .unwrap()
+            .end_lease_number(key().lease, "mirror");
+        assert_eq!(
+            registry.read().unwrap().kept_leases(),
+            0,
+            "the lease's end gives the kept blobs back"
+        );
+    }
+
+    #[test]
+    fn an_unknown_lease_read_before_the_download_reads_no_source() {
+        let (manifest_digest, store, _layer) = image();
+        let source = Arc::new(CountingSource {
+            store,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let cancel = AtomicBool::new(false);
+        let source_ref: SourceRef = source.clone();
+        let result = fetch_for_function_cancellable(
+            key(),
+            &manifest_digest,
+            &[source_ref],
+            dir.path(),
+            limits(),
+            &registry,
+            &|| LiveRead::Unknown,
+            &cancel,
+        );
+        assert!(matches!(result, Err(FunctionFetch::NotYet)), "{result:?}");
+        assert_eq!(
+            source.reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a try with an unknown lease read read the sources"
+        );
+    }
+
+    #[test]
+    fn fetch_for_function_says_missing_when_a_blob_is_on_no_holder() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, mut store, layer) = image();
         store.remove(&layer);
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
-        assert_eq!(
+        assert!(matches!(
             fetch_for_function(
                 key(),
                 &manifest_digest,
@@ -2549,8 +3040,8 @@ mod lease_image_tests {
                 &registry,
                 &|| LiveRead::Live
             ),
-            Err(FunctionFetch::NotYet)
-        );
+            Err(FunctionFetch::Missing(_))
+        ));
     }
 
     #[test]
@@ -2814,6 +3305,12 @@ pub trait LayerSourceFactory: Send + Sync {
         tenant: crate::TenantAccount,
         lease: u64,
     ) -> Result<Vec<SourceRef>, SourceError>;
+
+    /// Whether a storage node of this lease's part was left out (IL22): an object missing from
+    /// the rest may be on that node, so it waits the clock of an unreachable node. Default: no.
+    fn left_out(&self, _tenant: crate::TenantAccount, _lease: u64) -> bool {
+        false
+    }
 }
 
 /// A fixed list of sources, the same for every deployment (the dev folder source).
@@ -2835,13 +3332,27 @@ pub fn fixed_sources(sources: Vec<SourceRef>) -> Arc<dyn LayerSourceFactory> {
 }
 
 impl LayerFunctionFetch {
-    /// The fetch of one function's image for its lease, with a cancel flag (ID4).
+    /// The fetch of one function's image for its lease, with a cancel flag (ID4), on the ordinary
+    /// image path: missing and unreachable objects are counted and refused at their bounds.
     pub fn fetch_cancellable(
         &self,
         tenant: crate::TenantAccount,
         lease: u64,
         manifest_digest: &str,
         cancel: &AtomicBool,
+    ) -> Result<(), crate::function_tie::FunctionFetchError> {
+        self.fetch_bounded(tenant, lease, manifest_digest, cancel, true)
+    }
+
+    /// The fetch, with its bounds applied (`bounded`), or only reported (`!bounded`). The function
+    /// sweep asks unbounded (IL17): a late object is not yet, and the sweep's own rule decides.
+    fn fetch_bounded(
+        &self,
+        tenant: crate::TenantAccount,
+        lease: u64,
+        manifest_digest: &str,
+        cancel: &AtomicBool,
+        bounded: bool,
     ) -> Result<(), crate::function_tie::FunctionFetchError> {
         use crate::function_tie::FunctionFetchError as E;
         // ID5: the declaration names the image as `name@sha256:<hex>`; the fetch takes the
@@ -2854,10 +3365,14 @@ impl LayerFunctionFetch {
             .sources
             .sources_for(tenant, lease)
             .map_err(|error| match error {
-                SourceError::Retry(reason) => E::NotYet(reason),
+                    SourceError::Retry(reason) => {
+                    tracing::info!(lease, %reason, "image layers: the sources are not ready; trying again");
+                    E::NotYet(reason)
+                }
                 SourceError::Refuse(reason) => E::Refused(reason),
             })?;
         let live = || (self.live)(tenant, lease);
+        let partial = self.sources.left_out(tenant, lease);
         fetch_for_function_cancellable(
             key,
             manifest_digest,
@@ -2868,24 +3383,118 @@ impl LayerFunctionFetch {
             &live,
             cancel,
         )
-        .map_err(|outcome| match outcome {
-            FunctionFetch::NotYet => E::NotYet("the layer copy is not there yet".to_string()),
+        .map_err(|outcome| self.answer(key, lease, outcome, bounded, partial))
+    }
+
+    /// The answer to one fetch's outcome (IL11, IL16, IL17, IL18).
+    fn answer(
+        &self,
+        key: LeaseKey,
+        lease: u64,
+        outcome: FunctionFetch,
+        bounded: bool,
+        partial: bool,
+    ) -> crate::function_tie::FunctionFetchError {
+        use crate::function_tie::FunctionFetchError as E;
+        if !bounded {
+            // IL17: nothing is counted or refused here; a late object is not yet.
+            return match outcome {
+                FunctionFetch::NotYet => E::NotYet("the layer copy is not there yet".to_string()),
+                FunctionFetch::LeaseEnded => E::LeaseEnded,
+                FunctionFetch::Refused(reason) => E::Refused(reason),
+                FunctionFetch::Missing(reason)
+                | FunctionFetch::Unreachable(reason)
+                | FunctionFetch::Stalled(reason) => E::NotYet(reason),
+            };
+        }
+        // IL22: with a node of the part left out, a missing object may be on that node: it gets
+        // the clock of an unreachable node, and so the bound of time.
+        let outcome = match outcome {
+            FunctionFetch::Missing(reason) if partial => FunctionFetch::Unreachable(format!(
+                "a storage node of the part was left out: {reason}"
+            )),
+            other => other,
+        };
+        if !matches!(
+            outcome,
+            FunctionFetch::Unreachable(_) | FunctionFetch::Stalled(_)
+        ) {
+            // IL16: a try that is not unreachable ends the outage. IL18: a stall does not.
+            if let Ok(mut guard) = self.registry.write() {
+                guard.fetches().note_reachable(key);
+            }
+        }
+        match outcome {
+            FunctionFetch::NotYet => {
+                tracing::info!(
+                    lease,
+                    "image layers: the layer copy is not there yet; trying again"
+                );
+                E::NotYet("the layer copy is not there yet".to_string())
+            }
+            FunctionFetch::Unreachable(reason) | FunctionFetch::Stalled(reason) => {
+                let since = self
+                    .registry
+                    .write()
+                    .map(|mut guard| {
+                        guard.fetches().note_unreachable_try(key);
+                        guard
+                            .fetches()
+                            .note_unreachable(key, std::time::Instant::now())
+                    })
+                    .unwrap_or_else(|_| std::time::Instant::now());
+                match crate::lease_layers::unreachable_outcome(since.elapsed(), reason.clone()) {
+                    E::Refused(text) => E::Refused(text),
+                    _ => {
+                        tracing::info!(
+                            lease,
+                            elapsed_secs = since.elapsed().as_secs(),
+                            %reason,
+                            "image layers: a node did not answer or could not be reached; trying again"
+                        );
+                        E::NotYet(reason)
+                    }
+                }
+            }
+            FunctionFetch::Missing(reason) => {
+                let tries = self
+                    .registry
+                    .write()
+                    .map(|mut guard| guard.fetches().note_missing(key))
+                    .unwrap_or(1);
+                if tries >= crate::lease_layers::MAX_MISSING_TRIES {
+                    E::Refused(format!(
+                        "{reason}: the holders were asked {tries} times and none has it"
+                    ))
+                } else {
+                    tracing::info!(lease, tries, %reason, "image layers: an object is on no holder yet; trying again");
+                    E::NotYet(reason)
+                }
+            }
             FunctionFetch::LeaseEnded => E::LeaseEnded,
             FunctionFetch::Refused(reason) => E::Refused(reason),
-        })
+        }
     }
 }
 
 impl crate::function_tie::FunctionImageFetch for LayerFunctionFetch {
+    /// The function sweep's fetch: unbounded (IL17).
     fn fetch_for_function(
         &self,
         tenant: crate::TenantAccount,
         lease: u64,
         manifest_digest: &str,
     ) -> Result<(), crate::function_tie::FunctionFetchError> {
-        self.fetch_cancellable(tenant, lease, manifest_digest, &AtomicBool::new(false))
+        self.fetch_bounded(
+            tenant,
+            lease,
+            manifest_digest,
+            &AtomicBool::new(false),
+            false,
+        )
     }
 
+    /// The ordinary image's fetch: bounded.
     fn fetch_for_function_cancellable(
         &self,
         tenant: crate::TenantAccount,
@@ -2893,7 +3502,7 @@ impl crate::function_tie::FunctionImageFetch for LayerFunctionFetch {
         manifest_digest: &str,
         cancel: &AtomicBool,
     ) -> Result<(), crate::function_tie::FunctionFetchError> {
-        self.fetch_cancellable(tenant, lease, manifest_digest, cancel)
+        self.fetch_bounded(tenant, lease, manifest_digest, cancel, true)
     }
 }
 
@@ -3568,5 +4177,316 @@ mod layer_deploy_tests {
             count_layer(&missing, MIB),
             Err(CountError::Read(_))
         ));
+    }
+}
+
+/// IL23-IL26: the probes of the review, as tests. Each one fails without its fix.
+#[cfg(test)]
+mod il23_26_tests {
+    use super::layer_deploy_tests::{archive, gzip, tar_file};
+    use super::lease_image_tests::{image_with_layers, sha256_hex, src};
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lim(disk: u64) -> ImageLimits {
+        ImageLimits {
+            blob_bytes: 1 << 20,
+            image_bytes: 4 << 20,
+            disk_bytes: disk,
+            ..ImageLimits::default()
+        }
+    }
+
+    fn k(tenant: u8, lease: u64) -> LeaseKey {
+        LeaseKey {
+            tenant: crate::TenantAccount::from_committed_lease([tenant; 32]),
+            lease,
+        }
+    }
+
+    fn noise(seed: u8, n: usize) -> Vec<u8> {
+        let mut x = seed as u64 + 1;
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) as u8
+            })
+            .collect()
+    }
+
+    fn layer(seed: u8, n: usize) -> Vec<u8> {
+        gzip(&archive(&[tar_file(b"a", &noise(seed, n))]))
+    }
+
+    fn go(
+        key: LeaseKey,
+        digest: &str,
+        store: HashMap<String, Vec<u8>>,
+        dir: &Path,
+        limits: ImageLimits,
+        registry: &Arc<RwLock<LeaseLayers>>,
+    ) -> Result<(), FunctionFetch> {
+        fetch_for_function_cancellable(
+            key,
+            digest,
+            &[src(store)],
+            dir,
+            limits,
+            registry,
+            &|| LiveRead::Live,
+            &AtomicBool::new(false),
+        )
+        .map(|_| ())
+    }
+
+    /// IL23: a digest is not enough to read another tenant's (or another lease's) layer from the
+    /// folder. Without the fix the other tenant's copy is found on disk and served.
+    #[test]
+    fn il23_a_layer_left_in_the_folder_by_another_lease_is_not_read_for_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let secret = layer(1, 3000);
+        let (digest, store) = image_with_layers(std::slice::from_ref(&secret));
+        go(
+            k(1, 1),
+            &digest,
+            store,
+            dir.path(),
+            lim(u64::MAX),
+            &registry,
+        )
+        .expect("the owner fetches its layer");
+        let mine = layer(2, 100);
+        let (other, mut other_store) = image_with_layers(&[secret.clone(), mine]);
+        other_store.remove(&format!("sha256:{}", sha256_hex(&secret)));
+        assert!(
+            go(
+                k(2, 2),
+                &other,
+                other_store.clone(),
+                dir.path(),
+                lim(u64::MAX),
+                &registry
+            )
+            .is_err(),
+            "another tenant read the layer from the folder"
+        );
+        assert!(
+            go(
+                k(1, 3),
+                &other,
+                other_store,
+                dir.path(),
+                lim(u64::MAX),
+                &registry
+            )
+            .is_err(),
+            "another lease of the same tenant read the layer from the folder"
+        );
+    }
+
+    /// IL24: a retry reserves only what it does not keep yet. Without the fix the kept blobs are
+    /// reserved again, and an image larger than the free half never starts.
+    #[test]
+    fn il24_a_retry_reserves_only_what_it_does_not_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let (digest, store) = image_with_layers(&[layer(1, 60_000), layer(2, 1000)]);
+        let mut part = store.clone();
+        part.remove(&format!("sha256:{}", sha256_hex(&layer(2, 1000))));
+        assert!(go(k(1, 1), &digest, part, dir.path(), lim(100_000), &registry).is_err());
+        go(k(1, 1), &digest, store, dir.path(), lim(100_000), &registry)
+            .expect("the retry starts with the layer it kept");
+    }
+
+    /// IL25: failing leases of one tenant keep one set at most, so an honest tenant is not refused
+    /// by the folder they fill. Without the fix five kept sets fill the folder.
+    #[test]
+    fn il25_failing_leases_cannot_fill_the_folder_for_an_honest_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        for lease in 0..5u64 {
+            let small = layer(100 + lease as u8, 10);
+            let (digest, mut store) =
+                image_with_layers(&[layer(10 + lease as u8, 20_000), small.clone()]);
+            store.remove(&format!("sha256:{}", sha256_hex(&small)));
+            assert!(go(
+                k(1, lease + 1),
+                &digest,
+                store,
+                dir.path(),
+                lim(100_000),
+                &registry
+            )
+            .is_err());
+        }
+        let (digest, store) = image_with_layers(&[layer(50, 20_000)]);
+        go(
+            k(2, 99),
+            &digest,
+            store,
+            dir.path(),
+            lim(100_000),
+            &registry,
+        )
+        .expect("an honest tenant is not refused by the kept blobs of another tenant");
+    }
+
+    /// IL26: a digest a manifest names, which this try never got, is not kept for the lease, so a
+    /// lease that ended does not leave another tenant's layer on disk.
+    #[test]
+    fn il26_a_name_in_a_manifest_is_not_kept_for_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let big = layer(1, 50_000);
+        let (digest, store) = image_with_layers(std::slice::from_ref(&big));
+        go(
+            k(1, 1),
+            &digest,
+            store,
+            dir.path(),
+            lim(u64::MAX),
+            &registry,
+        )
+        .expect("A fetches its layer");
+        let gone = layer(3, 10);
+        let (other, mut other_store) = image_with_layers(&[gone.clone(), big.clone()]);
+        other_store.remove(&format!("sha256:{}", sha256_hex(&gone)));
+        other_store.remove(&format!("sha256:{}", sha256_hex(&big)));
+        assert!(go(
+            k(2, 2),
+            &other,
+            other_store,
+            dir.path(),
+            lim(u64::MAX),
+            &registry
+        )
+        .is_err());
+        let ended = registry.write().unwrap().end_lease_number(1, "mirror");
+        let in_use = registry.read().unwrap().digests_in_use();
+        remove_unused_blobs(dir.path(), &ended.blobs, &in_use);
+        assert!(
+            !dir.path().join(sha256_hex(&big)).exists(),
+            "a name in another lease's manifest kept the layer on disk after its lease ended"
+        );
+    }
+
+    /// IL27: a lease that ends while a try runs keeps nothing: the blobs the try brought are not
+    /// left on disk, in no set, after the lease has ended. Without the fix they stay until restart.
+    #[test]
+    fn il27_a_lease_that_ends_during_a_try_leaves_nothing_on_disk() {
+        struct EndsOnRead {
+            inner: HashMap<String, Vec<u8>>,
+            gone: String,
+            registry: Arc<RwLock<LeaseLayers>>,
+        }
+        impl LayerSource for EndsOnRead {
+            fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+                if digest == self.gone {
+                    self.registry.write().unwrap().end_lease_number(1, "mirror");
+                    return Ok(None);
+                }
+                Ok(self.inner.get(digest).map(|bytes| {
+                    Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>
+                }))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let small = layer(9, 10);
+        let (digest, store) = image_with_layers(&[layer(1, 50_000), small.clone()]);
+        let source: SourceRef = Arc::new(EndsOnRead {
+            inner: store,
+            gone: format!("sha256:{}", sha256_hex(&small)),
+            registry: Arc::clone(&registry),
+        });
+        let result = fetch_for_function_cancellable(
+            k(1, 1),
+            &digest,
+            &[source],
+            dir.path(),
+            lim(u64::MAX),
+            &registry,
+            &|| LiveRead::Live,
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "a lease that ended left files on disk"
+        );
+        assert_eq!(registry.read().unwrap().downloading_bytes(), 0);
+    }
+
+    /// IL29: an image that cannot fit gives no kept set back: nothing is freed that the download
+    /// would not use. Without the fix the kept set of another lease is emptied on every try.
+    #[test]
+    fn il29_an_image_that_cannot_fit_gives_no_kept_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let go = |key: LeaseKey, digest: &str, store: HashMap<String, Vec<u8>>, disk: u64| {
+            fetch_for_function_cancellable(
+                key,
+                digest,
+                &[src(store)],
+                dir.path(),
+                lim(disk),
+                &registry,
+                &|| LiveRead::Live,
+                &AtomicBool::new(false),
+            )
+            .map(|_| ())
+        };
+        let small = layer(9, 10);
+        let (first, mut first_store) = image_with_layers(&[layer(1, 30_000), small.clone()]);
+        first_store.remove(&format!("sha256:{}", sha256_hex(&small)));
+        assert!(go(k(1, 1), &first, first_store, 100_000).is_err());
+        let kept_before = registry.read().unwrap().kept_leases();
+        assert_eq!(kept_before, 1, "the first try keeps its blobs");
+        let (huge, huge_store) = image_with_layers(&[layer(2, 120_000)]);
+        assert!(go(k(2, 2), &huge, huge_store, 100_000).is_err());
+        assert_eq!(
+            registry.read().unwrap().kept_leases(),
+            kept_before,
+            "an image that cannot fit emptied another lease's kept set"
+        );
+    }
+
+    /// IL29: the oldest idle kept set is given back when that is enough for a download to fit, and
+    /// an honest tenant is then admitted.
+    #[test]
+    fn il29_the_oldest_kept_set_goes_first_and_only_as_far_as_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let go = |key: LeaseKey, digest: &str, store: HashMap<String, Vec<u8>>| {
+            fetch_for_function_cancellable(
+                key,
+                digest,
+                &[src(store)],
+                dir.path(),
+                lim(100_000),
+                &registry,
+                &|| LiveRead::Live,
+                &AtomicBool::new(false),
+            )
+            .map(|_| ())
+        };
+        for tenant in 1..=4u8 {
+            let small = layer(90 + tenant, 10);
+            let (digest, mut store) = image_with_layers(&[layer(tenant, 22_000), small.clone()]);
+            store.remove(&format!("sha256:{}", sha256_hex(&small)));
+            assert!(go(k(tenant, tenant as u64), &digest, store).is_err());
+        }
+        let (digest, store) = image_with_layers(&[layer(50, 30_000)]);
+        go(k(9, 99), &digest, store)
+            .expect("an honest tenant is admitted after the oldest kept set goes");
+        assert_eq!(
+            registry.read().unwrap().kept_leases(),
+            3,
+            "only the oldest kept set was given back"
+        );
     }
 }

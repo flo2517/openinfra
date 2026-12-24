@@ -9,6 +9,7 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+use super::ids::IdRange;
 use crate::isolation::TABLE_NAME;
 use crate::rate_limit::CommandRunner;
 use crate::ExecutorError;
@@ -46,9 +47,13 @@ pub fn guard_teardown(slot: u32) -> String {
     format!("delete table inet {filter}\ndelete table ip {nat}\n")
 }
 
-/// Whether the shared isolation table is loaded on this host. The VM backend refuses to
-/// start without it, since its guards are only half of the policy.
-pub fn check_isolation_loaded(runner: &dyn CommandRunner) -> Result<(), ExecutorError> {
+/// Whether the shared isolation table is loaded on this host, with the VMMs' uid rule for this
+/// Agent's own id range (VH23). The VM backend refuses to start without either: the table is loaded
+/// by another process from its own environment, and without the rule the VMMs are not refused by uid.
+pub fn check_isolation_loaded(
+    runner: &dyn CommandRunner,
+    vm_ids: IdRange,
+) -> Result<(), ExecutorError> {
     let output = runner
         .run(
             "nft",
@@ -64,6 +69,13 @@ pub fn check_isolation_loaded(runner: &dyn CommandRunner) -> Result<(), Executor
         return Err(ExecutorError::Engine(format!(
             "the VM backend is refused: the isolation table {TABLE_NAME} is not loaded \
              (run openinfra-agent network-policy apply first)"
+        )));
+    }
+    let rule = format!("meta skuid {}-{}", vm_ids.start, vm_ids.end);
+    if !String::from_utf8_lossy(&output.stdout).contains(&rule) {
+        return Err(ExecutorError::Engine(format!(
+            "the VM backend is refused: the isolation table {TABLE_NAME} has no `{rule}` rule \
+             (run network-policy apply with OPENINFRA_AGENT_VM_ID_RANGE set to this Agent's range)"
         )));
     }
     Ok(())
@@ -144,5 +156,36 @@ mod tests {
         let name = crate::vm::tap::tap_device_name("openinfra-x");
         assert!(name.starts_with(crate::isolation::BRIDGE_PREFIX));
         assert!(name.len() < 16);
+    }
+
+    // VH23: the Agent refuses to start unless the loaded table carries this Agent's uid rule.
+    struct Listing(Vec<u8>, bool);
+
+    impl CommandRunner for Listing {
+        fn run(&self, _program: &str, _args: &[String]) -> std::io::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(if self.1 { 0 } else { 1 << 8 }),
+                stdout: self.0.clone(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_agent_refuses_to_start_without_its_own_uid_rule() {
+        let ids = IdRange::parse("1500000000-1500000063").expect("range");
+        let with = Listing(
+            b"table inet openinfra_isolation { chain output { meta skuid 1500000000-1500000063 reject } }".to_vec(),
+            true,
+        );
+        assert!(check_isolation_loaded(&with, ids).is_ok());
+        let other = Listing(
+            b"table inet openinfra_isolation { chain output { meta skuid 1600000000-1600000063 reject } }".to_vec(),
+            true,
+        );
+        assert!(check_isolation_loaded(&other, ids).is_err());
+        let missing = Listing(Vec::new(), false);
+        assert!(check_isolation_loaded(&missing, ids).is_err());
     }
 }

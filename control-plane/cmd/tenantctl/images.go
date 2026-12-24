@@ -131,20 +131,54 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	pushed := layers
+	var order []string // the layer digests in the config's order, a digest repeated where the config repeats it
 	if configLayer != nil {
-		pushed = append([]imagelayers.Layer{*configLayer}, layers...)
+		if err := checkConfigDiffIDs(configPath); err != nil {
+			return err
+		}
+		diffIDs, err := configDiffIDs(configPath)
+		if err != nil {
+			return err
+		}
+		// The layers are checked by value and put in the image's order before anything is pushed.
+		ordered, err := orderLayersByDiffIDs(layers, diffIDs)
+		if err != nil {
+			return err
+		}
+		for _, layer := range ordered {
+			order = append(order, layer.Digest)
+		}
+		for _, layer := range leftOutLayers(layers, ordered) {
+			fmt.Fprintf(stderr, "left out: %s is not named by --config, so it is not part of the image\n", layer.Digest)
+		}
+		total, err := unpackedTotal(ordered)
+		if err != nil {
+			return err
+		}
+		if warning := unpackedWarning(total); warning != "" {
+			fmt.Fprintln(stderr, warning)
+		}
+		pushed = append([]imagelayers.Layer{*configLayer}, uniqueLayers(ordered)...)
 	}
 	manifest, err := imagelayers.PushLayers(ctx, objectStoreAdapter{store: store}, pushed, nodes)
 	if err != nil {
 		return err
 	}
 	if configLayer != nil {
-		digest, err := writeCanonicalManifest(manifestPath, manifest, configLayer.Digest)
+		digest, err := writeCanonicalManifestOrdered(manifestPath, manifest, configLayer.Digest, order)
 		if err != nil {
 			return err
 		}
-		manifest.Layers = manifest.Layers[1:]
+		// The config blob stays in the list: the Agent reads it with the layers, from the
+		// same part, so publish-part must name it too (the spec carries only the manifest digest).
 		// PL1: the digest of the exact bytes written, which is the digest the Agent checks.
+		// The bytes are stored on the same nodes before the list is written, so a failed upload
+		// leaves no list and no part can be published from it (ADR-077, section 1).
+		entry, err := imagelayers.PushManifest(ctx, objectStoreAdapter{store: store}, manifestPath, digest, nodes)
+		if err != nil {
+			return err
+		}
+		manifest.CanonicalManifest = &entry
 		if _, err := fmt.Fprintf(stdout, "canonical manifest %s digest %s\n", manifestPath, digest); err != nil {
 			return err
 		}
@@ -223,6 +257,16 @@ func fileSHA256(path string) (string, error) {
 // Agent accepts only this byte form (ADR-077 K1). The bytes end without a newline
 // (PL1): the Agent's canonical form has none, so any other byte form is refused.
 func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDigest string) (string, error) {
+	var order []string
+	for _, entry := range pushed.Layers[1:] {
+		order = append(order, entry.Digest)
+	}
+	return writeCanonicalManifestOrdered(path, pushed, configDigest, order)
+}
+
+// writeCanonicalManifestOrdered writes the canonical manifest with its layers in order: each
+// digest of order is one position, so a layer the image repeats is listed at each of them.
+func writeCanonicalManifestOrdered(path string, pushed imagelayers.Manifest, configDigest string, order []string) (string, error) {
 	var configSize int64
 	for _, entry := range pushed.Layers {
 		if entry.Digest == configDigest {
@@ -230,8 +274,16 @@ func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDige
 		}
 	}
 	config := imagelayers.Descriptor{MediaType: "application/vnd.docker.container.image.v1+json", Size: configSize, Digest: configDigest}
+	entries := make(map[string]imagelayers.LayerEntry, len(pushed.Layers))
+	for _, entry := range pushed.Layers {
+		entries[entry.Digest] = entry
+	}
 	var layers []imagelayers.Descriptor
-	for _, entry := range pushed.Layers[1:] {
+	for _, digest := range order {
+		entry, ok := entries[digest]
+		if !ok {
+			return "", fmt.Errorf("imagelayers: layer %s is not in the pushed manifest", digest)
+		}
 		layers = append(layers, imagelayers.Descriptor{MediaType: "application/vnd.docker.image.rootfs.diff.tar.gzip", Size: entry.Size, Digest: entry.Digest})
 	}
 	bytes, err := imagelayers.CanonicalManifest("application/vnd.docker.distribution.manifest.v2+json", config, layers)
@@ -243,4 +295,17 @@ func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDige
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// checkConfigDiffIDs refuses an image config that names no rootfs.diff_ids. Each id is matched
+// to a layer by value, in order, by orderLayersByDiffIDs before anything is pushed.
+func checkConfigDiffIDs(configPath string) error {
+	diffIDs, err := configDiffIDs(configPath)
+	if err != nil {
+		return err
+	}
+	if len(diffIDs) == 0 {
+		return errors.New("--config names no rootfs.diff_ids; Docker would refuse the image on the provider")
+	}
+	return nil
 }

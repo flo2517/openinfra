@@ -46,10 +46,24 @@ fn allowed(flags: Vec<Cidr>, env: Option<String>) -> Result<Vec<Cidr>> {
     Ok(all)
 }
 
-fn script(allow: &[Cidr]) -> String {
+fn script(allow: &[Cidr]) -> Result<String> {
     // A host without a readable resolv.conf gets no DNS opening.
     let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    isolation::ruleset(allow, &isolation::resolvers(&resolv_conf))
+    // VH16: the VMs' uid range, the same setting the Agent reads, so its VMMs are refused by uid.
+    let vm_uids = match std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
+        // Compose passes the variable empty when no VM backend is set up: that is no range.
+        Ok(text) if !text.trim().is_empty() => {
+            let range = agent_executor::vm::ids::IdRange::parse(&text)
+                .with_context(|| format!("OPENINFRA_AGENT_VM_ID_RANGE: {text}"))?;
+            Some((range.start, range.end))
+        }
+        _ => None,
+    };
+    Ok(isolation::ruleset_for_vms(
+        allow,
+        &isolation::resolvers(&resolv_conf),
+        vm_uids,
+    ))
 }
 
 fn load(allow: &[Cidr]) -> Result<()> {
@@ -63,7 +77,7 @@ fn load(allow: &[Cidr]) -> Result<()> {
         .stdin
         .take()
         .context("open nft's input")?
-        .write_all(script(allow).as_bytes())?;
+        .write_all(script(allow)?.as_bytes())?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
@@ -79,7 +93,7 @@ pub async fn run(command: NetworkPolicyCommand) -> Result<()> {
     let env = std::env::var(ALLOW_ENV).ok();
     match command {
         NetworkPolicyCommand::Print { allow } => {
-            print!("{}", script(&allowed(allow, env)?));
+            print!("{}", script(&allowed(allow, env)?)?);
         }
         NetworkPolicyCommand::Apply { allow, watch } => {
             let allow = allowed(allow, env)?;

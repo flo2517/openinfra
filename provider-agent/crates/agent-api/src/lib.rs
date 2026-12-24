@@ -5384,10 +5384,13 @@ mod image_layers_field_tests {
         bytes
     }
 
-    // F17-1: this build refuses a spec carrying field 17, with the real supported list
-    // and the generated type. Turning the mirror on means editing this test.
+    // F17-1: the spec check admits field 17 (ADR-077) with the real supported list and the
+    // generated type. What still refuses it is the layers source, which is off by default: the
+    // handler refuses it with "source is off" (specdelivery's
+    // an_ordinary_spec_with_layers_is_refused_while_the_source_is_off), and the push path refuses
+    // field 17 outright.
     #[test]
-    fn a_spec_carrying_field_17_is_refused_by_this_build() {
+    fn a_spec_carrying_field_17_passes_the_spec_check_and_is_left_to_the_layers_source() {
         let request = DeployRequest {
             image_layers: Some(ImageLayers {
                 manifest_digest: format!("sha256:{}", "a".repeat(64)),
@@ -5395,14 +5398,11 @@ mod image_layers_field_tests {
             ..Default::default()
         };
         let spec = with_salt(&request);
-        let refused = agent_chain::codec::admit_spec_fields(
+        let admitted = agent_chain::codec::admit_spec_fields(
             &spec,
             agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS,
         );
-        assert!(
-            matches!(refused, Err(ref e) if e.contains("17")),
-            "{refused:?}"
-        );
+        assert!(admitted.is_ok(), "{admitted:?}");
     }
 
     #[test]
