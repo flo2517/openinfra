@@ -919,7 +919,10 @@ impl VmExecutor {
                 }
                 Err(error) => {
                     warn!(workload_id = %record.workload_id, %error, "persisted VM is unavailable");
-                    record.phase = WorkloadPhase::Lost;
+                    // As for containers: a record already Failed keeps that phase.
+                    if record.phase != WorkloadPhase::Failed {
+                        record.phase = WorkloadPhase::Lost;
+                    }
                 }
             }
             self.state.store_workload(&record)?;
@@ -2223,6 +2226,27 @@ mod tests {
             .workload(workload_id)
             .expect("record")
             .phase
+    }
+
+    // A failed record whose VM cannot be inspected stays Failed, as it does for containers.
+    #[tokio::test]
+    async fn recover_keeps_a_failed_record_failed_when_its_vm_cannot_be_inspected() {
+        let (_d, _c, _engine, vm_executor, handle, request) = running_vm().await;
+        let _ = handle;
+        set_phase(&vm_executor, &request.workload_id, WorkloadPhase::Failed);
+        // The engine has no observation for the record's handle now, so inspect fails.
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.vm_handle = Some(handle_for_workload("no-such-workload"));
+        vm_executor.state.store_workload(&record).expect("store");
+
+        vm_executor.recover().await.expect("recover");
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
