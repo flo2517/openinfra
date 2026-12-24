@@ -858,8 +858,8 @@ when it is finalized on chain. The Agent sends no "I rotated" message that the C
 - The TLS key: each pinning party (the gateway, the mailboxes, the validators, the join path) accepts
   several keys at once, up to 32, as ADR-027 already defines. Both the old and the new certificate are valid
   during the overlap, and the Agent renews at half its lifetime.
-- The ML-DSA seed: the composite signature (ADR-050) accepts the Ed25519 and ML-DSA halves as pinned pairs,
-  and both the old and the new public key are accepted during the overlap.
+- The ML-DSA seed: a composite public key is the Ed25519 and ML-DSA halves together, pinned as one value
+  (ADR-050). Both the old and the new composite public key are accepted during the overlap.
 - Announcement: the new composite and TLS public keys are announced in a record that the old identity signs,
   published through the same provider-signed path as the encryption key, so the old key vouches for the new
   one. A pinning party adds the new key, then the Agent switches to it, then the old key is removed (the
