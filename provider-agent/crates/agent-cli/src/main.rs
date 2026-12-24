@@ -1360,6 +1360,29 @@ fn image_layer_factory(
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
+/// DP96: a build with the short retention may keep a database only on a state folder that is empty or that
+/// it marked itself. Any other folder, which may hold real tenant data, is refused.
+fn refuse_foreign_state_folder(path: &std::path::Path) -> anyhow::Result<()> {
+    const MARK: &str = ".test-short-retention";
+    if path.join(MARK).exists() {
+        return Ok(());
+    }
+    let empty = match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
+    if !empty {
+        anyhow::bail!(
+            "this build has test-short-retention (60-second database retention): it refuses the state folder {} because it holds data it did not create. Use an empty folder.",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(path)?;
+    std::fs::write(path.join(MARK), b"test build\n")?;
+    Ok(())
+}
+
 async fn start_image_layers_mirror(
     blob_dir: PathBuf,
     pull_mode: bool,
@@ -1539,6 +1562,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         config.security.key_path.clone(),
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
+    // DP96: a test build with the short retention runs only on an empty state folder, or one it marked itself.
+    if agent_core::local_state::SHORT_RETENTION_BUILD {
+        refuse_foreign_state_folder(&config.executor.state_path)?;
+    }
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
     // VH38: with the VM option off, nothing would stop a VM that may still run (no VM executor,
     // no lease pass). The Agent refuses to start until those VMs are stopped under the option on.

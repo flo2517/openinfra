@@ -542,23 +542,24 @@ Not yet tested, and required before code merges (BR6): the algorithms of item 6;
 
 ## Amendment 5: the private network connection (Proposed)
 
-Status: Proposed. Decided by the coordinator under the owner's delegation only as far as the design goes; it changes no reachability rule, and the access from outside a provider's network stays with the owner.
+Status: Proposed. Accepting it is the coordinator's under the owner's delegation, except anything about access from outside a provider's network, which stays with the owner.
 
 What ADRs 058, 065 and 075 already say, which this amendment keeps:
 - Section 3 (Reachability): reachable only from the tenant's own workloads, on a network that belongs to that tenant alone; no port published to the host; the Agent reports the database as "private, same provider network only".
 - ADR-065 section 1: a network is a set of leases the tenant signs in with `join_network`; a lease in no network has no tunnel; a lease gets a slot when it joins; a terminal lease leaves through the existing hook.
-- Section 4 (server key) and section 5 (failover, fencing): unchanged. The server key stays the same across failover, so client trust does not change.
+- Section 4 (server key): unchanged. The server key is the database's identity for the tenant's clients.
 - ADR-058 "Out of scope": endpoint naming and DNS stay with ADR-012 section 5 and ADR-020.
 
 Decision:
-1. The first way in is the tenant's private network. The database lease joins a tenant network with `join_network`, as any other lease does, and the customer's own containers in that network connect to it there. The TLS and the credentials are made on the tenant's side, as section 4 and the tenant tooling already do. No published port, no public address, no new opening.
-2. `tenantctl` prints the connection string from the helper `tenantdbkeys.ConnectionString`, with the database's private address on the network. The helper exists and has no caller today; this decision gives it one.
-3. Access from outside the network, such as a customer's laptop, is not decided here. It needs the owner's decision, and no path to it is built.
-4. Failover. A client does not get a new address from DNS. The group's writer is named by the finalized epoch record (section 5). The tenant's client reads that record and connects to the mesh address of the writer's lease, and it must check that the server certificate still matches the pinned server key (section 4). A client that cannot read a finalized record refuses to connect, rather than guessing a primary.
+1. The first way in is the tenant's private network. The database lease joins a tenant network with `join_network`, as any other lease does, and the customer's own containers in that network connect to it there. The TLS and the credentials are made on the tenant's side, as section 4 and the tenant tooling already do. No published port and no public address.
+2. `tenantctl` prints the connection string from the helper `tenantdbkeys.ConnectionString`. The string gives the name written in the server's certificate and the private address separately. A client connects to the address and checks the certificate against that name. The address alone would fail the check, and a check weakened to pass it is not allowed.
+3. The first version has one server only. There is no failover in this amendment, so no client finds a new primary. The old and the new server would hold the same key, and the certificate cannot tell them apart, and the chain record holds no address. Failover needs its own amendment.
+4. Access from outside the network, such as a customer's laptop, is not decided here. It needs the owner's decision, and no path to it is built.
 
 Security notes, for the reviewer:
-- Membership is the tenant's signature only. The provider cannot join a lease to a network for the tenant.
-- The address is taken from the finalized record, never from a provider's claim.
+- Membership is the tenant's signature only. A provider cannot join a lease to a network for the tenant.
+- A provider of another lease in the same network can reach the database too. ADR-065 puts every lease of the network on one overlay, so the database becomes reachable from one provider to another. The Agent limits which addresses may reach it, and the backup role stays on the local network (ADR-058 section 7.4 and Amendment 4).
+- Opening a port on a real machine is the owner's decision (Florian). This amendment opens none.
 - A lease that leaves its network loses its tunnel and its key (ADR-065 section 2); a database that is retained with its volume is not reachable after its lease leaves.
 
-Not built: the join call for the database lease, the connection string output, the failover read. Each needs its own PR after this amendment is accepted.
+Not built: the join call for the database lease, the connection string output, and the address limit. Each needs its own PR after this amendment is accepted.
