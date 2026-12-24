@@ -124,6 +124,16 @@ pub use pallet::*;
 /// disable closing entirely.
 pub const ROUND_CLOSE_WINDOW_ROUNDS: u64 = 3;
 
+/// Rounds a [`RoundSeed`] outlives the closing window of its own round. The
+/// seed of a storage challenge window's first round decides who is challenged
+/// in it, and is read until the window's third round can no longer close
+/// (ADR-080 §3).
+pub const SEED_EXTRA_ROUNDS: u64 = 2;
+
+/// Longest service address a validator may record, in bytes: a host name and
+/// port.
+pub const MAX_SERVICE_ADDRESS: u32 = 128;
+
 /// A component of a provider's reputation vector that validators score
 /// independently. Mapped by the runtime onto `pallet-reputation`'s own
 /// dimension enum, so neither pallet depends on the other's types.
@@ -209,6 +219,26 @@ impl<AccountId> ValidatorDeparture<AccountId> for () {
     }
 }
 
+/// Told what `Storage` rounds come to, so that a node's challenge rounds can be
+/// counted per day (ADR-080 §4). `pallet-storage` decides which rounds those
+/// are.
+pub trait StorageRounds<AccountId> {
+    fn closed(provider: &AccountId, round: u64, score_bps: u16, submissions: u32);
+
+    /// A dispute was opened on a closed round.
+    fn disputed(provider: &AccountId, round: u64);
+
+    /// The dispute is over, by a ruling or for lack of one. `overturned`: it
+    /// was upheld.
+    fn settled(provider: &AccountId, round: u64, overturned: bool);
+}
+
+impl<AccountId> StorageRounds<AccountId> for () {
+    fn closed(_: &AccountId, _: u64, _: u16, _: u32) {}
+    fn disputed(_: &AccountId, _: u64) {}
+    fn settled(_: &AccountId, _: u64, _: bool) {}
+}
+
 /// Narrow interface for pallets that only need to know whether an account is
 /// currently an active, bonded Network Validator (e.g. an origin check on
 /// availability/reputation submission calls).
@@ -255,6 +285,7 @@ pub trait WeightInfo {
     fn resolve_dispute() -> Weight;
     fn expire_dispute() -> Weight;
     fn clear_round() -> Weight;
+    fn set_service_address() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -289,6 +320,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn clear_round() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn set_service_address() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -333,6 +367,7 @@ pub mod pallet {
         /// `pallet-provider-registry::Pallet::has_open_bond`.
         type ProviderBondInspector: pallet_provider_registry::ProviderBondInspector<Self::AccountId>;
         type ProviderInspector: ProviderInspector<Self::AccountId>;
+        type StorageRounds: StorageRounds<Self::AccountId>;
         #[pallet::constant]
         type MinStake: Get<BalanceOf<Self>>;
         #[pallet::constant]
@@ -572,11 +607,12 @@ pub mod pallet {
     /// **Lifetime (the bound).** A seed for round `r` is needed while
     /// round `r` can still take evidence (rounds `r` and `r + 1`, the
     /// one-round grace) or still be closed (rounds `r + 1` through
-    /// `r + ROUND_CLOSE_WINDOW_ROUNDS`). The hook prunes it at the first
-    /// block of round `r + ROUND_CLOSE_WINDOW_ROUNDS + 1` -- once the
-    /// closing window has passed -- so the map holds exactly
-    /// `ROUND_CLOSE_WINDOW_ROUNDS + 1` entries in steady state: one
-    /// insert and one removal per round, no unbounded growth.
+    /// `r + ROUND_CLOSE_WINDOW_ROUNDS`), and, when `r` is the first of a
+    /// storage challenge window, while the window's later rounds can: up to
+    /// [`SEED_EXTRA_ROUNDS`] more. The hook prunes it at the first block
+    /// after that, so the map holds exactly `ROUND_CLOSE_WINDOW_ROUNDS +
+    /// SEED_EXTRA_ROUNDS + 1` entries in steady state: one insert and one
+    /// removal per round, no unbounded growth.
     ///
     /// **Absent = the pre-§2 draw.** [`Pallet::committee`] falls back to
     /// the original `blake2_256((provider, round, nth))` selection for a
@@ -593,9 +629,10 @@ pub mod pallet {
         StorageMap<_, Twox64Concat, u64, <T as frame_system::Config>::Hash, OptionQuery>;
 
     /// The active set as it stood at each round's first block: the list
-    /// [`Pallet::committee`] draws from. Written and pruned together with
-    /// [`RoundSeed`], so it holds at most `ROUND_CLOSE_WINDOW_ROUNDS + 1`
-    /// entries, each bounded by `MaxValidators`. A round with no entry
+    /// [`Pallet::committee`] draws from. Written together with [`RoundSeed`]
+    /// and pruned once the round's closing window has passed, so it holds at
+    /// most `ROUND_CLOSE_WINDOW_ROUNDS + 1` entries, each bounded by
+    /// `MaxValidators`. A round with no entry
     /// (round 0, whose first block is genesis) draws from the live set.
     #[pallet::storage]
     pub type RoundValidators<T: Config> =
@@ -695,6 +732,18 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Where storage nodes reach a validator to be challenged: the host name
+    /// and port of a public service, as the validator typed it (ADR-080 §5).
+    /// Readers must refuse an address that is not public.
+    #[pallet::storage]
+    pub type ServiceAddresses<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<u8, ConstU32<MAX_SERVICE_ADDRESS>>,
+        OptionQuery,
+    >;
+
     /// ADR-047 §2 (issue #231): the per-round seed writer.
     ///
     /// At the first block of each round (`block_number % RoundLength ==
@@ -729,16 +778,19 @@ pub mod pallet {
             // Taken before any extrinsic of this block runs: the round's
             // candidates are fixed from here on.
             RoundValidators::<T>::insert(round, ActiveValidatorSet::<T>::get());
-            // Prune the seed whose closing window has passed: round
+            // Prune the set whose closing window has passed: round
             // `round` is starting, so round `round - (k + 1)` can no
             // longer be closed (close_round admits at most k =
             // ROUND_CLOSE_WINDOW_ROUNDS rounds past a round's end) and
-            // its seed is dead weight. checked_sub: rounds 0..=k have
-            // nothing to prune yet. One removal per round pairs with
-            // the one insert above, keeping the map bounded.
+            // its set is dead weight. A seed goes SEED_EXTRA_ROUNDS later.
+            // checked_sub: the first rounds have nothing to prune yet. One
+            // removal per round pairs with each insert above, keeping both
+            // maps bounded.
             if let Some(expired) = round.checked_sub(ROUND_CLOSE_WINDOW_ROUNDS + 1) {
-                RoundSeed::<T>::remove(expired);
                 RoundValidators::<T>::remove(expired);
+                if let Some(expired) = expired.checked_sub(SEED_EXTRA_ROUNDS) {
+                    RoundSeed::<T>::remove(expired);
+                }
             }
             // Weight (owner review, 2026-12-10): the boundary work is
             // charged, not free. TWO reads (ParentHash and the active set)
@@ -823,6 +875,10 @@ pub mod pallet {
             provider: T::AccountId,
             round: u64,
             dimension: ScoreDimension,
+        },
+        /// Where storage nodes reach the validator changed, or was removed.
+        ServiceAddressSet {
+            validator: T::AccountId,
         },
         /// What a round no longer needed was removed from storage.
         RoundCleared {
@@ -1017,6 +1073,7 @@ pub mod pallet {
             )?;
             // An exiting validator takes no new committee assignments.
             Self::leave_active_set(&who);
+            ServiceAddresses::<T>::remove(&who);
             T::Departure::on_exit(&who);
             Self::deposit_event(Event::ValidatorExitRequested {
                 validator: who,
@@ -1283,6 +1340,9 @@ pub mod pallet {
                         .collect::<alloc::vec::Vec<_>>(),
                 ),
             );
+            if dimension == ScoreDimension::Storage {
+                T::StorageRounds::closed(&provider, round, score_bps, count);
+            }
             // Raw submissions are no longer needed once the aggregate is
             // committed; the off-chain evidence remains addressable by
             // each submission's payload_hash in the emitted events.
@@ -1396,6 +1456,9 @@ pub mod pallet {
                     result.previous_score_bps,
                 )?;
             }
+            if dimension == ScoreDimension::Storage {
+                T::StorageRounds::disputed(&provider, round);
+            }
             result.status = RoundStatus::Disputed;
             Rounds::<T>::insert((&provider, round, dimension), result);
 
@@ -1489,6 +1552,31 @@ pub mod pallet {
                 round,
                 dimension,
             });
+            Ok(())
+        }
+
+        /// Records where storage nodes reach the calling validator, replacing
+        /// what was there. An empty address removes it, and so does
+        /// [`Pallet::request_exit`]. It must be a public service, never a
+        /// person's or a home address: what is written here stays readable.
+        #[pallet::call_index(11)]
+        #[pallet::weight(T::WeightInfo::set_service_address())]
+        pub fn set_service_address(
+            origin: OriginFor<T>,
+            address: BoundedVec<u8, ConstU32<MAX_SERVICE_ADDRESS>>,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let record = Validators::<T>::get(&who).ok_or(Error::<T>::NotRegistered)?;
+            ensure!(
+                !matches!(record.status, ValidatorStatus::Exiting { .. }),
+                Error::<T>::AlreadyExiting
+            );
+            if address.is_empty() {
+                ServiceAddresses::<T>::remove(&who);
+            } else {
+                ServiceAddresses::<T>::insert(&who, address);
+            }
+            Self::deposit_event(Event::ServiceAddressSet { validator: who });
             Ok(())
         }
     }
@@ -1749,6 +1837,10 @@ pub mod pallet {
                         result.score_bps,
                     )?;
                 }
+            }
+
+            if dimension == ScoreDimension::Storage {
+                T::StorageRounds::settled(&provider, round, uphold);
             }
 
             if let Some(dispute) = dispute {

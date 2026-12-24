@@ -212,6 +212,35 @@ parameter_types! {
     pub const MaxOpenDisputesPerAccount: u32 = 3;
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Told {
+    Closed(u64, u64, u16, u32),
+    Disputed(u64, u64),
+    Settled(u64, u64, bool),
+}
+
+thread_local! {
+    static STORAGE_ROUNDS: std::cell::RefCell<Vec<Told>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn tell(what: Told) {
+    STORAGE_ROUNDS.with(|calls| calls.borrow_mut().push(what));
+}
+
+pub struct RecordingStorageRounds;
+impl crate::StorageRounds<u64> for RecordingStorageRounds {
+    fn closed(provider: &u64, round: u64, score_bps: u16, submissions: u32) {
+        tell(Told::Closed(*provider, round, score_bps, submissions));
+    }
+    fn disputed(provider: &u64, round: u64) {
+        tell(Told::Disputed(*provider, round));
+    }
+    fn settled(provider: &u64, round: u64, overturned: bool) {
+        tell(Told::Settled(*provider, round, overturned));
+    }
+}
+
 impl crate::Config for Test {
     type Currency = Balances;
     type SuspensionOrigin = frame_system::EnsureRoot<u64>;
@@ -220,6 +249,7 @@ impl crate::Config for Test {
     type EscrowInspector = TestEscrowInspector;
     type ProviderBondInspector = TestProviderBondInspector;
     type ProviderInspector = TestProviderInspector;
+    type StorageRounds = RecordingStorageRounds;
     type MinStake = MinStake;
     type UnbondingPeriod = UnbondingPeriod;
     type MaxSubmissionsPerRound = MaxSubmissionsPerRound;
@@ -1925,13 +1955,12 @@ fn round_seed_pruning_is_bounded_one_seed_per_round() {
     new_test_ext().execute_with(|| {
         // Drive 15 consecutive round boundaries. After the hook runs
         // for round r, the map holds exactly the seeds of rounds
-        // max(1, r - ROUND_CLOSE_WINDOW_ROUNDS)..=r: the seed of round
-        // r - ROUND_CLOSE_WINDOW_ROUNDS - 1 is pruned once its closing
-        // window has passed. One insert and one removal per round --
-        // no unbounded growth.
+        // max(1, r - ROUND_CLOSE_WINDOW_ROUNDS - SEED_EXTRA_ROUNDS)..=r.
+        // One insert and one removal per round -- no unbounded growth.
+        let kept = crate::ROUND_CLOSE_WINDOW_ROUNDS + crate::SEED_EXTRA_ROUNDS;
         for round in 1..=15u64 {
             run_on_initialize(round * RoundLength::get(), [round as u8; 32]);
-            let oldest_survivor = round.saturating_sub(crate::ROUND_CLOSE_WINDOW_ROUNDS);
+            let oldest_survivor = round.saturating_sub(kept);
             for probe in 0..=round {
                 let present = pallet_network_validator::RoundSeed::<Test>::get(probe).is_some();
                 if probe >= oldest_survivor && probe >= 1 {
@@ -1944,10 +1973,13 @@ fn round_seed_pruning_is_bounded_one_seed_per_round() {
                 }
             }
         }
-        // The bound itself: exactly ROUND_CLOSE_WINDOW_ROUNDS + 1
-        // entries in steady state.
+        // The bounds themselves, in steady state.
         assert_eq!(
             pallet_network_validator::RoundSeed::<Test>::iter().count(),
+            (kept + 1) as usize
+        );
+        assert_eq!(
+            pallet_network_validator::RoundValidators::<Test>::iter().count(),
             (crate::ROUND_CLOSE_WINDOW_ROUNDS + 1) as usize
         );
     });
@@ -2687,6 +2719,7 @@ mod zero_round_length {
         type EscrowInspector = super::TestEscrowInspector;
         type ProviderBondInspector = super::TestProviderBondInspector;
         type ProviderInspector = super::TestProviderInspector;
+        type StorageRounds = ();
         type MinStake = MinStake;
         type UnbondingPeriod = UnbondingPeriod;
         type MaxSubmissionsPerRound = super::MaxSubmissionsPerRound;
@@ -2931,4 +2964,125 @@ fn the_score_is_the_median_submission() {
             );
         });
     }
+}
+
+// ---------------------------------------------------------------------
+// Storage challenges (ADR-080).
+// ---------------------------------------------------------------------
+
+/// What was told since the last call.
+fn storage_rounds() -> Vec<Told> {
+    STORAGE_ROUNDS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+}
+
+#[test]
+fn storage_rounds_are_reported_from_closing_to_settlement() {
+    // Upheld, rejected, and not ruled in time.
+    for ruling in [Some(true), Some(false), None] {
+        new_test_ext().execute_with(|| {
+            register_validators(6);
+            storage_rounds();
+            close_round_at(ScoreDimension::Storage, 4_000);
+            assert_eq!(storage_rounds(), [Told::Closed(PROVIDER, ROUND, 4_000, 3)]);
+            assert_ok!(NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(PROVIDER),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Storage
+            ));
+            assert_eq!(storage_rounds(), [Told::Disputed(PROVIDER, ROUND)]);
+            assert_ok!(match ruling {
+                Some(uphold) => NetworkValidator::resolve_dispute(
+                    RuntimeOrigin::root(),
+                    PROVIDER,
+                    ROUND,
+                    ScoreDimension::Storage,
+                    uphold
+                ),
+                None => {
+                    System::set_block_number(
+                        System::block_number() + DisputeResolutionPeriod::get(),
+                    );
+                    NetworkValidator::expire_dispute(
+                        RuntimeOrigin::signed(77),
+                        PROVIDER,
+                        ROUND,
+                        ScoreDimension::Storage,
+                    )
+                }
+            });
+            assert_eq!(
+                storage_rounds(),
+                [Told::Settled(PROVIDER, ROUND, ruling == Some(true))]
+            );
+        });
+    }
+}
+
+#[test]
+fn rounds_of_other_dimensions_are_not_reported_as_storage() {
+    new_test_ext().execute_with(|| {
+        register_validators(6);
+        storage_rounds();
+        close_round_at(ScoreDimension::Compute, 4_000);
+        assert_ok!(NetworkValidator::dispute_round(
+            RuntimeOrigin::signed(PROVIDER),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute
+        ));
+        assert_ok!(NetworkValidator::resolve_dispute(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute,
+            true
+        ));
+        assert_eq!(storage_rounds(), []);
+    });
+}
+
+fn set_address(who: u64, address: &[u8]) -> sp_runtime::DispatchResult {
+    NetworkValidator::set_service_address(
+        RuntimeOrigin::signed(who),
+        address.to_vec().try_into().expect("within the bound"),
+    )
+}
+
+#[test]
+fn a_validators_service_address_is_its_own_and_goes_when_it_leaves() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let [one, two] = register_validators(2)[..] else {
+            panic!("two validators");
+        };
+        let address = |who: u64| crate::ServiceAddresses::<Test>::get(who).map(Vec::from);
+        let first = b"validator.example.org:9443".to_vec();
+
+        assert_ok!(set_address(one, &first));
+        assert_ok!(set_address(
+            two,
+            &[b'a'; crate::MAX_SERVICE_ADDRESS as usize]
+        ));
+        assert_eq!(address(one), Some(first));
+        System::assert_last_event(crate::Event::ServiceAddressSet { validator: two }.into());
+
+        assert_ok!(set_address(two, b""));
+        assert_eq!(address(two), None);
+
+        // A suspended validator keeps it; one that leaves does not.
+        assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), one));
+        assert!(address(one).is_some());
+        assert_ok!(NetworkValidator::reinstate(RuntimeOrigin::root(), one));
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(one)));
+        assert_eq!(address(one), None);
+        assert_noop!(
+            set_address(one, b"v:1"),
+            crate::Error::<Test>::AlreadyExiting
+        );
+        assert_noop!(
+            set_address(PROVIDER, b"v:1"),
+            crate::Error::<Test>::NotRegistered
+        );
+    });
 }

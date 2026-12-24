@@ -103,6 +103,10 @@ pub struct RoundView<BlockNumber> {
     pub submissions: u32,
     pub committee_target: u32,
     pub closed_at: BlockNumber,
+    /// Whether the round may be part of a breach at all. A round that
+    /// challenged the provider on stored data costs the day's pay and no part
+    /// of the bond, and so does one too old to tell (ADR-080 §6).
+    pub counts_toward_breach: bool,
 }
 
 /// Narrow, read-only interface into `pallet-network-validator`'s closed
@@ -324,7 +328,8 @@ pub mod pallet {
         /// One of the `BreachRounds` consecutive rounds does not satisfy
         /// ADR-036 §2's eligibility conditions (not closed, still within
         /// its own dispute window, disputed/upheld, above the breach
-        /// score threshold, or below the confidence threshold).
+        /// score threshold, or below the confidence threshold), or does not
+        /// count toward a breach (ADR-080 §6).
         RoundNotEligible,
         /// A candidate round has already been consumed by a previously
         /// executed or resolved breach streak.
@@ -395,6 +400,7 @@ pub mod pallet {
                     now >= view.closed_at.saturating_add(dispute_window),
                     Error::<T>::RoundNotEligible
                 );
+                ensure!(view.counts_toward_breach, Error::<T>::RoundNotEligible);
                 ensure!(
                     view.score_bps < T::AvailabilityBreachThresholdBps::get(),
                     Error::<T>::RoundNotEligible
