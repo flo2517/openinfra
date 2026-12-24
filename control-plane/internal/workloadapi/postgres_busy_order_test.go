@@ -285,3 +285,78 @@ func TestAGivenUpPullInALongBackoffDoesNotHoldAFreePlace(t *testing.T) {
 		t.Fatalf("the due deployment takes the free place while the earlier one waits ten minutes, got %v (due %s, long %s)", claimed, due, long)
 	}
 }
+
+// CP19: a stop never waits in the line. A given-up deployment being stopped is STOPPING, so it is claimed
+// even while a customer waits for the provider.
+func TestAStopOfAGivenUpDeploymentDoesNotWaitInTheLine(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+	owner := insertOwner(t, ctx, pool)
+	customerOwner := insertOwner(t, ctx, pool)
+	given := placeWorkload(t, ctx, pool, owner, provider, "LEASED", "")
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != given {
+		t.Fatalf("the deployment must be claimable, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.RetryLater(ctx, item, "AGENT_DEPLOY_FAILED", fmt.Sprintf("the image pull of workload %s made no progress for 30s; the place is given up", given), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET state='STOPPING', error_code=NULL, next_attempt_at=NULL WHERE workload_id=$1`, given); err != nil {
+		t.Fatal(err)
+	}
+	customer := placeWorkload(t, ctx, pool, customerOwner, provider, "LEASED", "")
+	setBusy(t, ctx, pool, customer, time.Now().Add(-time.Minute))
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL WHERE workload_id=$1`, customer); err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimAll(t, ctx, repository)
+	if !slices.Contains(claimed, given) {
+		t.Fatalf("the stop of a given-up deployment is claimed while a customer waits, got %v (stop %s)", claimed, given)
+	}
+}
+
+// CP20: a given-up deployment whose next try is downloading its image again is not in the line: it is asked
+// while someone waits, and its try is not lost.
+func TestAGivenUpDeploymentDownloadingAgainIsStillAsked(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+	owner := insertOwner(t, ctx, pool)
+	customerOwner := insertOwner(t, ctx, pool)
+	given := placeWorkload(t, ctx, pool, owner, provider, "LEASED", "")
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != given {
+		t.Fatalf("the deployment must be claimable, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.RetryLater(ctx, item, "AGENT_DEPLOY_FAILED", fmt.Sprintf("the image pull of workload %s made no progress for 30s; the place is given up", given), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL WHERE workload_id=$1`, given); err != nil {
+		t.Fatal(err)
+	}
+	// Its next try: the Agent is downloading the image again.
+	next, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || next.WorkloadID != given {
+		t.Fatalf("the given-up deployment is asked on its next try, got %v (%v)", next.WorkloadID, err)
+	}
+	if err := repository.RetryBusy(ctx, next, "AGENT_PULLING", "the image pull for this deployment is in progress", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1`, given); err != nil {
+		t.Fatal(err)
+	}
+	customer := placeWorkload(t, ctx, pool, customerOwner, provider, "LEASED", "")
+	setBusy(t, ctx, pool, customer, time.Now().Add(-time.Minute))
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL WHERE workload_id=$1`, customer); err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimAll(t, ctx, repository)
+	if !slices.Contains(claimed, given) {
+		t.Fatalf("a given-up deployment that is downloading again is asked while a customer waits, got %v (given %s)", claimed, given)
+	}
+}
