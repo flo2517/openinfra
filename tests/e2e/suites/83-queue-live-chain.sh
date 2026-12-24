@@ -50,6 +50,7 @@ ensure_chainverify_tool
 log "building tenantctl and queuenode"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
 queuenode="$E2E_BIN_DIR/queuenode"
 
@@ -109,6 +110,22 @@ else
     >"$work/mailbox.log" 2>&1 &
   mailbox_pid=$!
   register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+  # Readiness, as suite 70 does: the mailbox answers 404 for an unknown lease. Without this
+  # wait the first submit can race the listener and get "connection refused".
+  mailbox_ready=0
+  for _ in $(seq 1 15); do
+    if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+      mailbox_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$mailbox_ready" != 1 ]]; then
+    echo "mailbox state: $(kill -0 "$mailbox_pid" 2>/dev/null && echo alive || echo exited); its log:" >&2
+    tail -n 20 "$work/mailbox.log" >&2 || true
+    ss -ltnp 2>/dev/null | grep ":${mailbox_port}" >&2 || true
+    fail "the mailbox did not answer on 127.0.0.1:${mailbox_port}"
+  fi
 
   agent_dir="$(mktemp -d)"
   agent_port=50194
@@ -172,8 +189,11 @@ log "the queue is registered and admitted by all three nodes"
 if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
   # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
   workload_id="$(uuidgen)"
+  # tenantctl takes an image pinned by digest only (suite 70 does the same)
+  docker pull -q docker.io/library/busybox:1.36 >/dev/null
+  busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
   "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
-    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "docker.io/library/busybox:1.36" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" --image "$busybox_ref" \
     --workload-id "$workload_id" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
     --duration-blocks 20000 --wait-secs 120 >"$work/submit.out" 2>&1 \
     || fail "tenantctl submit failed: $(cat "$work/submit.out")"
