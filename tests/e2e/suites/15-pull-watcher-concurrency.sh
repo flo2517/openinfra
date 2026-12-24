@@ -5,7 +5,8 @@
 #   PQ13  Two tenants each submit two images served by a registry that accepts the connection and
 #         never answers: four pulls hang and hold the Agent's four pull slots. A third tenant's
 #         image is already on the host, so its deployment needs no pull. It must reach RUNNING while
-#         the four hanging leases are still deploying. Four tasks would leave it waiting for a task.
+#         all four hanging pulls are still deploying. Then each hung pull must give up with the
+#         30 s no-progress error about 30 s after its first attempt (the Control Plane log shows it).
 #   PQ4   The same proof, in its serial form: the old watcher held every later lease behind a hang.
 #   PQ15  A hanging lease gives up after 30 s without progress, its record is Failed, and the lease
 #         is tried again (the registry sees a new connection), not left tracked forever.
@@ -99,23 +100,49 @@ fast_id="$(sed -n 's/^workload_id: //p' <<<"$fast_out")"
 [[ "$fast_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit of the fast image returned no workload_id"
 register_cleanup "release_workload \"$fast_key\" \"$fast_id\""
 
-# PQ13/PQ4: the third tenant's lease must reach RUNNING while the four hanging leases still deploy.
+# PQ13/PQ4: the third tenant's lease must reach RUNNING while all four hanging pulls are still
+# deploying. A hung pull is given up after 30 s without a status (the first-event limit, ADR-052),
+# so its failure is the expected end, and it must not come before the third tenant is RUNNING.
+slow_key_for() { if (( $1 < 2 )); then printf '%s' "$slow_key_1"; else printf '%s' "$slow_key_2"; fi; }
 fast_state=""
 for _ in $(seq 1 60); do
   fast_state="$(state_of "$fast_key" "$fast_id")"
   if [[ "$fast_state" == "RUNNING" ]]; then
     break
   fi
-  for wid in "${slow_ids[@]}"; do
-    case "$(state_of "$slow_key_1" "$wid")$(state_of "$slow_key_2" "$wid")" in
-      *FAILED*|*STOPPED*)
-        fail "a hanging lease ended before the third tenant's reached RUNNING (third tenant: $fast_state): the second lease waited for the first" ;;
+  for i in "${!slow_ids[@]}"; do
+    slow_state="$(state_of "$(slow_key_for "$i")" "${slow_ids[$i]}")"
+    case "$slow_state" in
+      FAILED|STOPPED)
+        fail "a hung pull gave up before the third tenant reached RUNNING (third tenant: ${fast_state:-none}, hung pull $i: $slow_state); the third tenant was not shown to run while the pulls hang" ;;
     esac
   done
   sleep 2
 done
 [[ "$fast_state" == "RUNNING" ]] || fail "the third tenant's workload never reached RUNNING while four pulls hung (state: $fast_state)"
-log "PQ13/PQ4 proof: the third tenant's workload is RUNNING while the four hanging pulls still deploy"
+log "PQ13/PQ4 proof: the third tenant's workload is RUNNING while all four hanging pulls still deploy"
+
+# The hung pulls now end on their own. Each must fail with the first-event error, about 30 s after
+# its first attempt, and not by a cancel from this suite (the cleanup runs after these checks).
+slow_gave_up() { [[ "$(state_of "$(slow_key_for "$1")" "${slow_ids[$1]}")" == FAILED ]]; }
+cp_container="$(service_container_id control-plane)"
+for i in "${!slow_ids[@]}"; do
+  wid="${slow_ids[$i]}"
+  wait_until 120 2 "hung pull $i to give up" slow_gave_up "$i" \
+    || fail "hung pull $i did not give up within 120 s (it is not failed, so the 30 s limit is not shown)"
+  logs="$(docker logs --timestamps "$cp_container" 2>&1 || true)"
+  started="$(grep -F "workload deployment attempt started workload_id=$wid attempt=1" <<<"$logs" | head -1 || true)"
+  given_up="$(grep -F "workload step will retry workload_id=$wid " <<<"$logs" | grep -F "attempt=1 " | head -1 || true)"
+  [[ -n "$started" && -n "$given_up" ]] || fail "hung pull $i: the Control Plane log has no first attempt and failure for $wid"
+  grep -qF "no progress for 30s pulling image" <<<"$given_up" \
+    || fail "hung pull $i failed, but not with the 30 s no-progress error: $given_up"
+  started_s="$(date -d "${started%% *}" +%s.%N)"
+  given_up_s="$(date -d "${given_up%% *}" +%s.%N)"
+  gap="$(awk -v a="$given_up_s" -v b="$started_s" 'BEGIN { printf "%.1f", a - b }')"
+  awk -v g="$gap" 'BEGIN { exit !(g >= 25 && g <= 45) }' \
+    || fail "hung pull $i gave up $gap s after its first attempt; the 30 s limit should show about 30 s"
+  log "PQ13 proof: hung pull $i gave up $gap s after its first attempt with the 30 s no-progress error"
+done
 
 # PQ15: a pull that gives up leaves its record Failed without a container; the lease is tried again,
 # so the registry sees a new connection after the first ones end.
