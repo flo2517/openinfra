@@ -1135,8 +1135,16 @@ mod tests {
 
     #[async_trait]
     impl ImageFetcher for FakeImageFetcher {
-        async fn fetch(&self, _url: &str) -> Result<Vec<u8>, ExecutorError> {
-            Ok(self.bytes.clone())
+        async fn fetch_to_file(
+            &self,
+            _url: &str,
+            dest: &std::path::Path,
+        ) -> Result<String, ExecutorError> {
+            std::fs::write(dest, &self.bytes)
+                .map_err(|error| ExecutorError::Engine(format!("fake write: {error}")))?;
+            Ok(hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(
+                &self.bytes,
+            ))))
         }
     }
 
