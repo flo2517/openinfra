@@ -378,6 +378,8 @@ pub struct FetchSlots {
     missing: BTreeMap<LeaseKey, u32>,
     /// When each lease's node was first unreachable, cleared on success (see [`UNREACHABLE_BOUND`]).
     unreachable_since: BTreeMap<LeaseKey, Instant>,
+    /// Tries per lease whose node was unreachable: they wait as [`missing_wait`] does (IL16).
+    unreachable_tries: BTreeMap<LeaseKey, u32>,
     /// RD3c: the reads abandoned for a lease, each with its helper's "finished" flag. While one
     /// is unfinished, its account starts no fetch, and the overall cap counts it.
     stuck: Vec<(LeaseKey, Arc<AtomicBool>)>,
@@ -470,16 +472,18 @@ impl FetchSlots {
         match result {
             Ok(reference) => {
                 self.missing.remove(&key);
-                self.unreachable_since.remove(&key);
+                self.note_reachable(key);
                 self.ready.insert(key, reference);
             }
             Err(FunctionFetchError::Refused(reason)) => {
                 self.refused.insert(key, reason);
             }
             Err(FunctionFetchError::NotYet(_)) => {
+                // IL16: an unreachable node and a missing object both wait the growing way.
                 let wait = self
-                    .missing
+                    .unreachable_tries
                     .get(&key)
+                    .or_else(|| self.missing.get(&key))
                     .map_or(FETCH_BACKOFF, |tries| missing_wait(*tries));
                 self.not_before.insert(key, Instant::now() + wait);
             }
@@ -492,6 +496,20 @@ impl FetchSlots {
     /// When `key`'s node was first found unreachable (`now` the first time).
     pub fn note_unreachable(&mut self, key: LeaseKey, now: Instant) -> Instant {
         *self.unreachable_since.entry(key).or_insert(now)
+    }
+
+    /// Counts one more try of `key` whose node was unreachable; returns the tries so far (IL16).
+    pub fn note_unreachable_try(&mut self, key: LeaseKey) -> u32 {
+        let tries = self.unreachable_tries.entry(key).or_insert(0);
+        *tries += 1;
+        *tries
+    }
+
+    /// A try of `key` ended with a node that answered, or with a result other than unreachable:
+    /// the outage is over, so a later outage starts its own clock (IL16).
+    pub fn note_reachable(&mut self, key: LeaseKey) {
+        self.unreachable_since.remove(&key);
+        self.unreachable_tries.remove(&key);
     }
 
     /// Counts one more try of `key` whose object was on no holder; returns the tries so far.
@@ -522,6 +540,10 @@ impl FetchSlots {
         self.ready.retain(|key, _| key.lease != lease);
         self.refused.retain(|key, _| key.lease != lease);
         self.not_before.retain(|key, _| key.lease != lease);
+        // IL16: a lease number on another chain starts with no counts of its own.
+        self.missing.retain(|key, _| key.lease != lease);
+        self.unreachable_since.retain(|key, _| key.lease != lease);
+        self.unreachable_tries.retain(|key, _| key.lease != lease);
     }
 
     /// Every lease the slots hold anything for (RD2: a lease with a fetch running and no record
@@ -1688,6 +1710,58 @@ mod missing_object_tests {
 #[cfg(test)]
 mod unreachable_tests {
     use super::*;
+
+    fn key_of(lease: u64) -> LeaseKey {
+        LeaseKey {
+            tenant: TenantAccount::from_committed_lease([7; 32]),
+            lease,
+        }
+    }
+
+    #[test]
+    fn unreachable_tries_wait_the_growing_way_not_the_flat_backoff() {
+        let mut slots = FetchSlots::default();
+        let key = key_of(1);
+        let token = Arc::new(AtomicBool::new(false));
+        for _ in 0..3 {
+            slots.note_unreachable_try(key);
+        }
+        slots
+            .running
+            .insert(key, (Arc::clone(&token), Instant::now()));
+        slots.finish(key, &token, Err(FunctionFetchError::NotYet("down".into())));
+        let hold = slots.not_before[&key].duration_since(Instant::now());
+        assert!(
+            hold >= missing_wait(3) - Duration::from_secs(1),
+            "held {hold:?}, expected the growing wait {:?}",
+            missing_wait(3)
+        );
+    }
+
+    #[test]
+    fn a_try_that_is_not_unreachable_starts_a_new_outage_clock() {
+        let mut slots = FetchSlots::default();
+        let key = key_of(2);
+        let first = Instant::now();
+        slots.note_unreachable(key, first);
+        slots.note_reachable(key);
+        let later = first + Duration::from_secs(1800);
+        assert_eq!(slots.note_unreachable(key, later), later);
+    }
+
+    #[test]
+    fn cancel_lease_forgets_the_counts_of_that_lease() {
+        let mut slots = FetchSlots::default();
+        let key = key_of(3);
+        slots.note_unreachable(key, Instant::now());
+        slots.note_unreachable_try(key);
+        slots.note_missing(key);
+        slots.cancel_lease(3);
+        assert!(slots.unreachable_since.is_empty());
+        assert!(slots.unreachable_tries.is_empty());
+        assert!(slots.missing.is_empty());
+    }
+
     use crate::function_tie::FunctionFetchError as E;
 
     #[test]
