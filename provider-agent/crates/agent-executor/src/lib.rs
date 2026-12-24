@@ -3856,7 +3856,9 @@ impl DockerExecutor {
                 .never_started(container_id)
                 .await
                 .unwrap_or(false),
-            None => false,
+            // Only a container that the engine shows never started proves no run. Without one, a
+            // record may be from an Agent that did not write the creation marker: keep it (DP84).
+            None => true,
         }
     }
 
@@ -3918,6 +3920,10 @@ impl DockerExecutor {
         let Some(chain_now) = clock.finalized_unix().await else {
             return Ok(Vec::new());
         };
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let eligible = {
             let _guard = self.operation_lock.lock().await;
             let mut out = Vec::new();
@@ -3961,7 +3967,12 @@ impl DockerExecutor {
                         continue;
                     }
                 };
-                if chain_until <= chain_now {
+                // DP85: both clocks must agree. The chain's reading alone can jump, so the host's time must
+                // also have passed the deadline written when the database ended.
+                let wall_passed = entry
+                    .retained_until
+                    .is_some_and(|until| until <= wall_now);
+                if chain_until <= chain_now && wall_passed {
                     out.push((id, entry.volume_name));
                 }
             }
@@ -10747,6 +10758,8 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
+        // DP85: the host's deadline has passed too; the test stands in for the seven days on the host.
+        assert!(executor.state.overwrite_retained_until_for_tests(&database, 1).expect("host deadline"));
         clock.set(Some(1_000 + retention_secs() - 1));
         assert!(
             executor
@@ -10890,6 +10903,8 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
+        // DP85: the host's deadline has passed too; the test stands in for the seven days on the host.
+        assert!(executor.state.overwrite_retained_until_for_tests(&database, 1).expect("host deadline"));
         clock.set(Some(1_000 + retention_secs() - 1));
         assert!(
             executor
@@ -10959,37 +10974,6 @@ mod tests {
 
         assert!(removed.is_empty(), "a paused database's volume was deleted");
     }
-    /// DP13: a database whose container was never created has its volume's deadline set now.
-    #[tokio::test]
-    async fn dp13_a_database_that_never_started_gets_a_deadline_now() {
-        let directory = tempfile::tempdir().expect("directory");
-        let secrets = tempfile::tempdir().expect("secrets");
-        let engine = Arc::new(FakeEngine::default());
-        let (_tenant, database, _container, executor) =
-            tenant_with_a_database_sharing_its_container(
-                secrets.path(),
-                directory.path(),
-                engine.clone(),
-            )
-            .await;
-        let mut db = executor.state.workload(&database).expect("db");
-        db.container_id = None;
-        db.phase = WorkloadPhase::Starting;
-        executor.state.store_workload(&db).expect("store");
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        executor.stop(&database).await.expect("stop");
-
-        let until = retained_until(&executor, &database).expect("deadline");
-        assert!(
-            until <= now + 5,
-            "a database that never started has a deadline in the future: {until} > {now}"
-        );
-    }
-
     /// DP13: a database that ran and then failed keeps its volume for the retention period, not for ever.
     #[tokio::test]
     async fn dp13_a_failed_database_gets_the_retention_period() {

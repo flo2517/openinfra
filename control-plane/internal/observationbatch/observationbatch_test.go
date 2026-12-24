@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"testing"
 
@@ -529,5 +530,19 @@ func TestChainRefusesABatchThatDoesNotFollow(t *testing.T) {
 	}
 	if after, _, _ := chain.Verified(); after != before {
 		t.Fatal("a refused batch moved the verified point")
+	}
+}
+
+// The unknown-count marker is the Agent's UNKNOWN_DROPPED (SG52): u64::MAX, and the largest count
+// is one below it. The Rust side checks the same two values in agent-core.
+func TestUnknownDroppedIsTheSharedMarker(t *testing.T) {
+	if UnknownDropped != math.MaxUint64 {
+		t.Fatalf("UnknownDropped = %d, want u64::MAX", UnknownDropped)
+	}
+	if MaxKnownDropped != UnknownDropped-1 {
+		t.Fatalf("MaxKnownDropped = %d, want one below the marker", MaxKnownDropped)
+	}
+	if !(Gap{DroppedRecords: UnknownDropped}).Unknown() || (Gap{DroppedRecords: MaxKnownDropped}).Unknown() {
+		t.Fatal("Unknown must hold for the marker only")
 	}
 }

@@ -101,6 +101,9 @@ type SignedResult struct {
 	Acked  []string // only replicas whose own signature verified
 	Forked []string // a replica answered AlreadyExists: a second entry at this sequence
 	Failed map[string]error
+	// Pending names the replicas whose call was still running when Append returned at its quorum
+	// (QG75). They are neither confirmed nor failed here; they may still confirm later.
+	Pending []string
 }
 
 // NewSignedProducer builds the signed producer only when enabled, and only with pins bound to
@@ -236,6 +239,7 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 	results := make(chan asked, len(p.Replicas))
 	callCtx := context.WithoutCancel(ctx) // a caller's cancel does not stop a node from storing
 	started := 0
+	var startedNames []string
 	for _, r := range p.Replicas {
 		if r.Unavailable != nil {
 			res.Failed[r.Name] = r.Unavailable
@@ -246,6 +250,7 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 			continue
 		}
 		started++
+		startedNames = append(startedNames, r.Name)
 		p.inflight.Add(1)
 		go func(r SignedReplica) {
 			defer p.inflight.Done()
@@ -254,9 +259,11 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 	}
 
 	var replies []queuestore.ReplicaReply
+	answered := map[string]bool{}
 	for n := 0; n < started; n++ {
 		select {
 		case a := <-results:
+			answered[a.name] = true
 			replies = append(replies, a.reply)
 			switch {
 			case a.reply.Err != nil && status.Code(a.reply.Err) == codes.AlreadyExists:
@@ -270,17 +277,31 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 				res.Acked = append(res.Acked, a.name)
 			}
 			if queuestore.ConfirmAppend(p.W, p.Genesis, refs, entryHash, e.Sequence, replies) == nil {
+				res.Pending = pendingNames(startedNames, answered)
 				sortResult(&res)
 				return res, nil
 			}
 		case <-ctx.Done():
+			res.Pending = pendingNames(startedNames, answered)
 			sortResult(&res)
 			return res, fmt.Errorf("%w: caller stopped after %d of %d replies: %v", queuestore.ErrNoQuorum, len(replies), started, ctx.Err())
 		}
 	}
+	res.Pending = pendingNames(startedNames, answered)
 	sortResult(&res)
 	return res, fmt.Errorf("%w: %d valid signed confirmations, need %d; failed %s; forked %v",
 		queuestore.ErrNoQuorum, len(res.Acked), p.W, failedNames(res.Failed), res.Forked)
+}
+
+// pendingNames lists the started replicas that had not answered yet.
+func pendingNames(started []string, answered map[string]bool) []string {
+	var out []string
+	for _, n := range started {
+		if !answered[n] {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // Drain waits up to wait for the replica calls Append left running after it reached its quorum

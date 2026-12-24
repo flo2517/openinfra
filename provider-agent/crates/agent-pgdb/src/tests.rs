@@ -1273,6 +1273,46 @@ mod caller_tests {
             .any(|(key, entry)| key == &id && entry.volume_name == instance.volume_name));
     }
 
+    /// DP13 and DP84 on the real path: a database placed and withdrawn before any start ever succeeded is
+    /// proven never started, so its volume goes at the withdraw. A database that started keeps its volume.
+    #[tokio::test]
+    async fn a_database_placed_but_never_started_loses_its_volume_at_the_withdraw() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-never");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([8u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let mut b = block();
+        b.group_id = vec![9u8; 32];
+        let (instance, _) = place(
+            &*engine,
+            &st,
+            &p,
+            Some(&b),
+            "lease-never",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-never")
+            .await
+            .expect("withdraw"));
+        assert!(
+            engine
+                .removed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|volume| volume == &instance.volume_name),
+            "a database that never started kept its volume"
+        );
+    }
+
     /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
     /// the chain's clock, and when the volume goes, its group claim goes with it.
     #[tokio::test]

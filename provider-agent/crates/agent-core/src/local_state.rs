@@ -2050,6 +2050,29 @@ impl LocalState {
         Ok(Some(entry))
     }
 
+    /// Test hook: sets the host deadline of a retained volume whatever it was, so a test can stand in for
+    /// the time that has passed on the host.
+    #[doc(hidden)]
+    pub fn overwrite_retained_until_for_tests(
+        &self,
+        workload_id: &str,
+        until_unix: i64,
+    ) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
+            return Ok(false);
+        };
+        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
+        entry.retained_until = Some(until_unix);
+        self.retention
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+        self.retention.flush()?;
+        Ok(true)
+    }
+
     /// DP77: sets how long the volume is kept once the chain reads it as ended. A deadline already set stays.
     pub fn set_volume_chain_period(
         &self,

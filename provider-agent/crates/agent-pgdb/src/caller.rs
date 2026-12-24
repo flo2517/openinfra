@@ -378,6 +378,10 @@ pub async fn withdraw(
         engine.stop(&container).await.map_err(|error| {
             PgError::Refused(format!("the database could not be stopped: {error}"))
         })?;
+        // DP21: a stopped container still holds its volume; it goes now, or the volume is never removable.
+        engine.remove(&container).await.map_err(|error| {
+            PgError::Refused(format!("the database container could not be removed: {error}"))
+        })?;
     }
     let volume = path
         .state

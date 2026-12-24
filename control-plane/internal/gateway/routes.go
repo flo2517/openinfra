@@ -131,7 +131,14 @@ type RouteBuilder struct {
 	replaced   map[[32]byte]bool
 	endpoints  map[uint64]string
 	targets    map[uint64]Target
+	// onLeaseEnd is told each lease whose route is dropped, so the own-domain name table
+	// closes that lease's names in the same step (ADR-082 Amendment 1). Every way a
+	// route leaves goes through drop.
+	onLeaseEnd func(lease uint64)
 }
+
+// WithLeaseEnd sets the hook that runs when a lease's route is dropped.
+func (b *RouteBuilder) WithLeaseEnd(fn func(lease uint64)) { b.onLeaseEnd = fn }
 
 // NewRouteBuilder returns a builder for one group. The observation ttl is the
 // longest a route may live without a refresh, so it should be at least the
@@ -379,6 +386,9 @@ func (b *RouteBuilder) drop(lease uint64) {
 	delete(b.routed, lease)
 	delete(b.endpoints, lease)
 	delete(b.targets, lease)
+	if b.onLeaseEnd != nil {
+		b.onLeaseEnd(lease)
+	}
 }
 
 func (b *RouteBuilder) clear() {
