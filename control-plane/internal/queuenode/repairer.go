@@ -119,14 +119,21 @@ func (r *Repairer) Repair(ctx context.Context, queueID []byte, producer [32]byte
 				continue
 			}
 			// Keep both: Append records the proof of the conflict and refuses with ErrFork.
-			_ = r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext)
+			// A write error here is not a fork: it is reported as such, and the fork proof may be missing.
+			if err := r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext); err != nil && !errors.Is(err, queuestore.ErrFork) {
+				return rep, fmt.Errorf("repair: keep the quorum entry at sequence %d: %w", seq, err)
+			}
 			return rep, ErrRepairFork{Sequence: seq, LocalHash: localHash, QuorumHash: accepted.EntryHash,
 				LocalSignature: local.Signature, QuorumSignature: accepted.Signature}
 		}
-		if err := r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext); err != nil {
+		// A normal send may have stored the same entry meanwhile (QG90): that is the same entry, not an error.
+		err = r.Store.Append(accepted.Entry, accepted.Signature, accepted.Ciphertext)
+		if err != nil && !errors.Is(err, queuestore.ErrAlreadyStored) {
 			return rep, fmt.Errorf("repair: store sequence %d: %w", seq, err)
 		}
-		rep.Stored++
+		if err == nil {
+			rep.Stored++
+		}
 		rep.Last = seq
 	}
 	return rep, nil

@@ -114,9 +114,13 @@ func (a *AutoRepair) Step(ctx context.Context) {
 
 func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	k := chainRef{queue: string(b.queueID), producer: b.producer}
+	// QG97: the target is read under the lock, since Note may raise it at any moment.
+	a.mu.Lock()
+	want := b.target
+	a.mu.Unlock()
 	tip := a.Store.Tip(b.queueID, b.producer)
-	if tip >= b.target {
-		a.finish(k)
+	if tip >= want {
+		a.finish(k, b, want)
 		return
 	}
 	// The round starts at the tip itself, so a conflict on the last entry held is seen as a fork.
@@ -126,8 +130,8 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 		from = 1
 	}
 	to := tip + RepairRoundEntries
-	if to > b.target {
-		to = b.target
+	if to > want {
+		to = want
 	}
 	r, err := a.Repairer(b.queueID, b.producer)
 	if err == nil {
@@ -139,8 +143,8 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	switch {
 	case err == nil:
 		a.logf("queue repair: %d to %d checked", from, to)
-		if a.Store.Tip(b.queueID, b.producer) >= b.target {
-			a.finish(k)
+		if a.Store.Tip(b.queueID, b.producer) >= want {
+			a.finish(k, b, want)
 			return
 		}
 		a.mu.Lock()
@@ -170,9 +174,15 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	}
 }
 
-func (a *AutoRepair) finish(k chainRef) {
+// finish ends a round that reached want. If Note raised the target meanwhile, the chain stays
+// queued: a behind signal that arrived during the round is never dropped (QG97).
+func (a *AutoRepair) finish(k chainRef, b *behindChain, want uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if b.target > want {
+		b.next = a.now()
+		return
+	}
 	delete(a.behind, k)
 }
 

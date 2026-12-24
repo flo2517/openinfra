@@ -119,3 +119,28 @@ func TestAutoRepairWaitsBeforeItsNextAttempt(t *testing.T) {
 }
 
 func sha256Of(b []byte) [32]byte { return sha256.Sum256(b) }
+
+// QG97: signals and rounds run at the same moment; run under -race. A signal raised during a round
+// must still be repaired after it.
+func TestAutoRepairKeepsASignalRaisedDuringARound(t *testing.T) {
+	w, a, _ := autoFixture(t, 4)
+	a.Note(w.queueID, w.producerKey(), 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			a.Note(w.queueID, w.producerKey(), uint64(2+i%3))
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		a.Step(context.Background())
+	}
+	<-done
+	a.Note(w.queueID, w.producerKey(), 4)
+	for i := 0; i < 10 && a.Pending() > 0; i++ {
+		a.Step(context.Background())
+	}
+	if a.Store.Tip(w.queueID, w.producerKey()) < 4 {
+		t.Fatalf("tip %d: a signal for 4 was dropped", a.Store.Tip(w.queueID, w.producerKey()))
+	}
+}
