@@ -19,20 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
-/// Why the mailbox did not take a return entry. `Refused` is for good: sending the same bytes again
-/// will not help. `Later` is a wait: a full store, a rate limit, or a mailbox that cannot be reached.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PutError {
-    Refused(String),
-    Later(String),
-}
-
-/// One synchronous return route: a put, and a read of what the mailbox holds.
-pub trait ReturnRoute: Sync {
-    fn put(&self, lease_id: u64, entry: &[u8]) -> Result<(), PutError>;
-    fn held(&self, lease_id: u64, sequence: u64) -> Result<Option<Vec<u8>>, String>;
-}
-
 /// Keeps sent return entries until their mailbox window closes. The entry carries the signed record
 /// and the sealed manifest, never the DEK, so it may be kept on disk. A copy is stored before it is
 /// sent, so a restart sends it again instead of losing it.
