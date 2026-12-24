@@ -47,6 +47,9 @@ type CommitmentState struct {
 	Accepted *CommitmentTerms
 	// Ending says the accepted commitment has been ended.
 	Ending bool
+	// EndsAt is the first window an ended commitment is no longer in force
+	// in: from then on it can be cleared.
+	EndsAt uint64
 	// Proposed are the terms waiting for the node.
 	Proposed *CommitmentTerms
 }
@@ -126,17 +129,23 @@ func decodeTerms(value []byte) *CommitmentTerms {
 }
 
 // decodeAccepted reads the start of a Commitment: current, previous, ending.
-func decodeAccepted(value []byte) (*CommitmentTerms, bool, error) {
+func decodeAccepted(value []byte) (*CommitmentTerms, uint64, bool, error) {
 	bad := fmt.Errorf("tenantclient: a commitment record of %d bytes does not decode", len(value))
 	if len(value) < acceptedTermsBytes+1 || value[acceptedTermsBytes] > 1 {
-		return nil, false, bad
+		return nil, 0, false, bad
 	}
 	current := decodeTerms(value)
 	ending := acceptedTermsBytes + 1 + int(value[acceptedTermsBytes])*acceptedTermsBytes
 	if len(value) <= ending || value[ending] > 1 {
-		return nil, false, bad
+		return nil, 0, false, bad
 	}
-	return current, value[ending] == 1, nil
+	if value[ending] == 0 {
+		return current, 0, false, nil
+	}
+	if len(value) < ending+9 {
+		return nil, 0, false, bad
+	}
+	return current, binary.LittleEndian.Uint64(value[ending+1:]), true, nil
 }
 
 // CommitmentState reads, at the finalized head, what stands between this
@@ -155,7 +164,7 @@ func (c *Client) CommitmentState(ctx context.Context, node [32]byte) (Commitment
 		return state, err
 	}
 	if found {
-		if state.Accepted, state.Ending, err = decodeAccepted(value); err != nil {
+		if state.Accepted, state.EndsAt, state.Ending, err = decodeAccepted(value); err != nil {
 			return state, err
 		}
 	}
