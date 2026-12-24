@@ -19,18 +19,18 @@ func TestEndStoppedLease(t *testing.T) {
 		want      LeaseEnd
 		submitted int
 	}{
-		"active":                   {state: leaseStateActive, want: LeaseEnded, submitted: 1},
-		"failed, term running":     {state: leaseStateActive, keep: true, head: 119, want: LeaseKept},
-		"failed, term over":        {state: leaseStateActive, keep: true, head: 120, want: LeaseEnded, submitted: 1},
-		"failed, ended by another": {state: leaseStateCompleted, keep: true, want: LeaseNothingToEnd},
-		"active with an escrow":    {state: leaseStateActive, escrow: true, want: LeaseHasEscrow},
-		"another consumer's":       {state: leaseStateActive, foreign: true, want: LeaseNothingToEnd},
-		"never started":            {state: leaseStateCreated, want: LeaseNothingToEnd},
-		"disputed":                 {state: leaseStateDisputed, want: LeaseNothingToEnd},
-		"completed":                {state: leaseStateCompleted, want: LeaseNothingToEnd},
-		"expired":                  {state: leaseStateExpired, want: LeaseNothingToEnd},
-		"unknown to this chain":    {missing: true, want: LeaseNothingToEnd},
-		"completed with an escrow": {state: leaseStateCompleted, escrow: true, want: LeaseNothingToEnd},
+		"active":                        {state: leaseStateActive, want: LeaseEnded, submitted: 1},
+		"failed, term running":          {state: leaseStateActive, keep: true, head: 119, want: LeaseKept},
+		"failed, term over":             {state: leaseStateActive, keep: true, head: 120, want: LeaseEnded, submitted: 1},
+		"failed, ended by another":      {state: leaseStateCompleted, keep: true, want: LeaseNothingToEnd},
+		"active with an escrow":         {state: leaseStateActive, escrow: true, want: LeaseHasEscrow},
+		"another consumer's":            {state: leaseStateActive, foreign: true, want: LeaseNothingToEnd},
+		"never started, before its end": {state: leaseStateCreated, want: LeaseWaitsForEnd},
+		"disputed":                      {state: leaseStateDisputed, want: LeaseNothingToEnd},
+		"completed":                     {state: leaseStateCompleted, want: LeaseNothingToEnd},
+		"expired":                       {state: leaseStateExpired, want: LeaseNothingToEnd},
+		"unknown to this chain":         {missing: true, want: LeaseNothingToEnd},
+		"completed with an escrow":      {state: leaseStateCompleted, escrow: true, want: LeaseNothingToEnd},
 	} {
 		t.Run(name, func(t *testing.T) {
 			chain := &fakeScheduleChain{storage: map[string][]byte{}, head: tc.head}

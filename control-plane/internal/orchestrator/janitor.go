@@ -150,6 +150,11 @@ func (j *LeaseJanitor) close(ctx context.Context, lease workloadapi.OpenLease) (
 	}
 	endCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
 	defer cancel()
-	end, err := j.releaser.EndStoppedLease(endCtx, lease.LeaseID, lease.KeepToTerm)
-	return end.String(), err == nil && end != blockchainbridge.LeaseKept, err
+	end, endErr := j.releaser.EndStoppedLease(endCtx, lease.LeaseID, lease.KeepToTerm)
+	if endErr != nil {
+		return "", false, endErr
+	}
+	// A lease kept to its term, or one that can still be activated, stays open.
+	done = end != blockchainbridge.LeaseKept && end != blockchainbridge.LeaseWaitsForEnd
+	return end.String(), done, nil
 }

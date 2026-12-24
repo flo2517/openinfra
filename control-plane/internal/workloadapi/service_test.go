@@ -2,6 +2,7 @@ package workloadapi
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -118,7 +119,7 @@ func validRequest() *controlplanev1.SubmitWorkloadRequest {
 }
 
 func TestSubmitIsDurableAndIdempotent(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	service.now = func() time.Time { return time.Unix(1700000000, 0) }
 	request := validRequest()
 	first, err := service.SubmitWorkload(ownerCtx(), request)
@@ -143,7 +144,7 @@ func TestSubmitIsDurableAndIdempotent(t *testing.T) {
 }
 
 func TestSubmitRejectsUnpinnedImageAndInvalidResources(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	request := validRequest()
 	request.Image = "redis:latest"
 	_, err := service.SubmitWorkload(ownerCtx(), request)
@@ -163,7 +164,7 @@ func TestSubmitRejectsUnpinnedImageAndInvalidResources(t *testing.T) {
 // validateSubmission must accept exactly that shape and reject the
 // ordinary OCI-digest one once requires_vm is set.
 func TestSubmitAcceptsAVmWorkloadWithAnHttpsImageAndDigest(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	service.SetVMImageAllowlist([]string{"https://example.com/images/"})
 	request := validRequest()
 	request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiresVm: true}
@@ -180,7 +181,7 @@ func TestSubmitAcceptsAVmWorkloadWithAnHttpsImageAndDigest(t *testing.T) {
 }
 
 func TestSubmitRejectsAVmWorkloadWithoutAnHttpsUrl(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	service.SetVMImageAllowlist([]string{"https://example.com/images/"})
 	request := validRequest()
 	request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiresVm: true}
@@ -195,7 +196,7 @@ func TestSubmitRejectsAVmWorkloadWithoutAnHttpsUrl(t *testing.T) {
 }
 
 func TestSubmitRejectsAVmWorkloadWithAMalformedDigest(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	service.SetVMImageAllowlist([]string{"https://example.com/images/"})
 	request := validRequest()
 	request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiresVm: true}
@@ -213,7 +214,7 @@ func TestSubmitRejectsAVmWorkloadWithAMalformedDigest(t *testing.T) {
 // ones) rather than failing open.
 
 func TestSubmitRejectsAVmImageNotCoveredByTheAllowlist(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	service.SetVMImageAllowlist([]string{"https://cloud-images.ubuntu.com/"})
 	request := validRequest()
 	request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiresVm: true}
@@ -232,7 +233,7 @@ func TestSubmitRejectsAVmImageNotCoveredByTheAllowlist(t *testing.T) {
 func TestSubmitRejectsEveryVmImageWhenTheAllowlistIsUnconfigured(t *testing.T) {
 	// No SetVMImageAllowlist call at all -- the zero value must fail
 	// closed (reject every VM workload), never fail open.
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	request := validRequest()
 	request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiresVm: true}
 	request.Image = "https://cloud-images.ubuntu.com/ubuntu-22.04.qcow2"
@@ -248,7 +249,7 @@ func TestSubmitRejectsEveryVmImageWhenTheAllowlistIsExplicitlyEmpty(t *testing.T
 	// An explicitly-set-but-empty allowlist (e.g. VM_IMAGE_ALLOWLIST=""
 	// or a misconfigured deploy) must behave identically to never having
 	// called SetVMImageAllowlist at all.
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	service.SetVMImageAllowlist([]string{})
 	request := validRequest()
 	request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiresVm: true}
@@ -268,7 +269,7 @@ func TestSubmitRejectsEveryVmImageWhenTheAllowlistIsExplicitlyEmpty(t *testing.T
 // validateSubmission.
 func TestVmImageAllowlistDoesNotAffectContainerWorkloadSubmission(t *testing.T) {
 	for _, allowlist := range [][]string{nil, {}, {"https://cloud-images.ubuntu.com/"}} {
-		service := NewService(newMemoryRepository())
+		service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 		service.SetVMImageAllowlist(allowlist)
 		request := validRequest()
 
@@ -308,7 +309,7 @@ func TestImageMatchesAllowlist(t *testing.T) {
 }
 
 func TestSubmitRejectsAContainerWorkloadThatSetsVmImageSha256(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	request := validRequest()
 	request.VmImageSha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	_, err := service.SubmitWorkload(ownerCtx(), request)
@@ -318,7 +319,7 @@ func TestSubmitRejectsAContainerWorkloadThatSetsVmImageSha256(t *testing.T) {
 }
 
 func TestSubmitWorkloadDeniesCrossTenantRequestIDReuse(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	request := validRequest()
 	if _, err := service.SubmitWorkload(ownerCtx(), request); err != nil {
 		t.Fatal(err)
@@ -333,7 +334,7 @@ func TestSubmitWorkloadDeniesCrossTenantRequestIDReuse(t *testing.T) {
 }
 
 func TestSubmitRejectsAnUnauthenticatedCaller(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	_, err := service.SubmitWorkload(context.Background(), validRequest())
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("code=%s, want Unauthenticated", status.Code(err))
@@ -341,7 +342,7 @@ func TestSubmitRejectsAnUnauthenticatedCaller(t *testing.T) {
 }
 
 func TestGetDoesNotInventRuntimeState(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	request := validRequest()
 	_, err := service.SubmitWorkload(ownerCtx(), request)
 	if err != nil {
@@ -357,7 +358,7 @@ func TestGetDoesNotInventRuntimeState(t *testing.T) {
 }
 
 func TestGetWorkloadDeniesACrossTenantRead(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	request := validRequest()
 	if _, err := service.SubmitWorkload(ownerCtx(), request); err != nil {
 		t.Fatal(err)
@@ -369,7 +370,7 @@ func TestGetWorkloadDeniesACrossTenantRead(t *testing.T) {
 }
 
 func TestGetWorkloadRejectsAnUnauthenticatedCaller(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	_, err := service.GetWorkload(context.Background(), &controlplanev1.GetWorkloadRequest{WorkloadId: uuid.NewString()})
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("code=%s, want Unauthenticated", status.Code(err))
@@ -378,7 +379,7 @@ func TestGetWorkloadRejectsAnUnauthenticatedCaller(t *testing.T) {
 
 func TestStopWorkloadIsPersistentAndIdempotent(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	stopTime := time.Unix(1700000300, 0).UTC()
 	service.now = func() time.Time { return stopTime }
 	submit := validRequest()
@@ -425,9 +426,13 @@ func seedWorkload(t *testing.T, repository *memoryRepository, workloadID, provid
 // believed DEPLOYING, the Agent's heartbeat confirms RUNNING.
 func TestReconcileWorkloadStatusAdvancesDeployingToRunning(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "DEPLOYING")
+	// A DEPLOYING workload always holds its lease; RUNNING needs that lease Active.
+	seeded := repository.byID[workloadID]
+	seeded.LeaseID = "42"
+	repository.byID[workloadID] = seeded
 
 	err := service.ReconcileWorkloadStatus(context.Background(), "provider-1", []*controlplanev1.WorkloadStatusSummary{
 		{WorkloadId: workloadID, Phase: controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_RUNNING, ContainerId: "container-1"},
@@ -476,7 +481,7 @@ func TestReconcileLeavesRunningToTheOrchestratorWithAnOverlay(t *testing.T) {
 // be corrected to FAILED, with an explicit error_code recording why.
 func TestReconcileWorkloadStatusConflictHandling(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "RUNNING")
 
@@ -504,7 +509,7 @@ func TestReconcileWorkloadStatusConflictHandling(t *testing.T) {
 // RUNNING forever.
 func TestReconcileWorkloadStatusExpiredLease(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "RUNNING")
 
@@ -528,9 +533,13 @@ func TestReconcileWorkloadStatusExpiredLease(t *testing.T) {
 // documented no-op.
 func TestReconcileWorkloadStatusDuplicateReportIsANoOp(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "DEPLOYING")
+	// A DEPLOYING workload always holds its lease; RUNNING needs that lease Active.
+	seeded := repository.byID[workloadID]
+	seeded.LeaseID = "42"
+	repository.byID[workloadID] = seeded
 	entry := []*controlplanev1.WorkloadStatusSummary{
 		{WorkloadId: workloadID, Phase: controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_RUNNING, ContainerId: "container-1"},
 	}
@@ -554,7 +563,7 @@ func TestReconcileWorkloadStatusDuplicateReportIsANoOp(t *testing.T) {
 // workload_id.
 func TestReconcileWorkloadStatusIgnoresAnotherProvidersWorkload(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "DEPLOYING")
 
@@ -575,7 +584,7 @@ func TestReconcileWorkloadStatusIgnoresAnotherProvidersWorkload(t *testing.T) {
 // leave the Control Plane's own state untouched.
 func TestReconcileWorkloadStatusIgnoresPhasesWithNoControlPlaneAction(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	workloadID := uuid.NewString()
 	seedWorkload(t, repository, workloadID, "provider-1", "DEPLOYING")
 
@@ -592,7 +601,7 @@ func TestReconcileWorkloadStatusIgnoresPhasesWithNoControlPlaneAction(t *testing
 
 func TestStopWorkloadDeniesACrossTenantStop(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	submit := validRequest()
 	if _, err := service.SubmitWorkload(ownerCtx(), submit); err != nil {
 		t.Fatal(err)
@@ -610,7 +619,7 @@ func TestStopWorkloadDeniesACrossTenantStop(t *testing.T) {
 }
 
 func TestStopWorkloadRejectsAnUnauthenticatedCaller(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	_, err := service.StopWorkload(context.Background(), &controlplanev1.StopWorkloadRequest{RequestId: uuid.NewString(), WorkloadId: uuid.NewString()})
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("code=%s, want Unauthenticated", status.Code(err))
@@ -619,7 +628,7 @@ func TestStopWorkloadRejectsAnUnauthenticatedCaller(t *testing.T) {
 
 func TestStopWorkloadValidatesInputAndPreservesTerminalState(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository)
+	service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
 	_, err := service.StopWorkload(ownerCtx(), nil)
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("nil request code=%s", status.Code(err))
@@ -650,7 +659,7 @@ func TestStopWorkloadValidatesInputAndPreservesTerminalState(t *testing.T) {
 }
 
 func TestSubmitRefusesTheWorkloadThatWouldExceedTheDefaultPerOwnerQuota(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	for i := 0; i < DefaultMaxActiveWorkloadsPerOwner; i++ {
 		if _, err := service.SubmitWorkload(ownerCtx(), validRequest()); err != nil {
 			t.Fatalf("submission %d within the quota: %v", i+1, err)
@@ -663,7 +672,7 @@ func TestSubmitRefusesTheWorkloadThatWouldExceedTheDefaultPerOwnerQuota(t *testi
 }
 
 func TestSubmitQuotaIsConfigurableAndCountedPerOwner(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	if err := service.SetMaxActiveWorkloads(2); err != nil {
 		t.Fatal(err)
 	}
@@ -682,7 +691,7 @@ func TestSubmitQuotaIsConfigurableAndCountedPerOwner(t *testing.T) {
 }
 
 func TestSubmitReplayAtTheQuotaLimitIsNotRefused(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	if err := service.SetMaxActiveWorkloads(1); err != nil {
 		t.Fatal(err)
 	}
@@ -703,7 +712,7 @@ func TestSubmitReplayAtTheQuotaLimitIsNotRefused(t *testing.T) {
 }
 
 func TestSetMaxActiveWorkloadsRejectsZeroAndNegativeValues(t *testing.T) {
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	for _, n := range []int{0, -1} {
 		if err := service.SetMaxActiveWorkloads(n); err == nil {
 			t.Fatalf("SetMaxActiveWorkloads(%d) accepted; a non-positive limit must fail closed, not mean unlimited", n)
@@ -715,7 +724,7 @@ func TestSetMaxActiveWorkloadsRejectsZeroAndNegativeValues(t *testing.T) {
 func TestSubmitGPUWorkloadNeedsOnChainScheduling(t *testing.T) {
 	request := validRequest()
 	request.Definition.Requirements.GpuCount = 1
-	service := NewService(newMemoryRepository())
+	service := NewService(newMemoryRepository()).WithLeaseActiveChecker(alwaysActive{})
 	if _, err := service.SubmitWorkload(ownerCtx(), request); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("code=%s", status.Code(err))
 	}
@@ -736,3 +745,22 @@ func TestSubmitGPUWorkloadNeedsOnChainScheduling(t *testing.T) {
 		}
 	}
 }
+
+// DeployingLease mirrors the Postgres lookup for the in-memory repository.
+func (r *memoryRepository) DeployingLease(_ context.Context, workloadID, providerID string) (uint64, bool, error) {
+	w, ok := r.byID[workloadID]
+	if !ok || w.ProviderID != providerID || w.State != "DEPLOYING" || w.LeaseID == "" {
+		return 0, false, nil
+	}
+	leaseID, err := strconv.ParseUint(w.LeaseID, 10, 64)
+	if err != nil {
+		return 0, false, err
+	}
+	return leaseID, true, nil
+}
+
+// alwaysActive is a chain check that reports every lease Active, for the tests
+// that are not about the lease check itself.
+type alwaysActive struct{}
+
+func (alwaysActive) LeaseIsActive(context.Context, uint64) (bool, error) { return true, nil }
