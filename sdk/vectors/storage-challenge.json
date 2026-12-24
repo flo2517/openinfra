@@ -1,5 +1,5 @@
 {
-  "leaf_bytes": 65536,
+  "leaf_bytes": 4096,
   "commitments": [
     {
       "blobs": [
@@ -44,17 +44,17 @@
         {
           "id": "6301000000000000000000000000000000000000000000000000000000000000",
           "first": 1,
-          "size": 131077,
-          "challenge_root": "3629465f533c89bf1a6d8beab94003b95176a26309dbc903db2c930b0da990e4"
+          "size": 8197,
+          "challenge_root": "23bc139dd8c51450a2623aa77be8e79a240042c1980df2bfd9f3441f208356e2"
         },
         {
           "id": "6400000000000000000000000000000000000000000000000000000000000000",
           "first": 0,
-          "size": 65536,
-          "challenge_root": "75d3913244a9f7c765bea2770eb800c391c49cc1b62f7ce0ee9c192d1f1b9864"
+          "size": 4096,
+          "challenge_root": "c46b7e9f32bd7ac69139854bf809012fd58ea09765b26f84425175557b080a31"
         }
       ],
-      "root": "005deb2da9b0a86714680ba24d4d73c49d3097d24a87ce31dba2548c301730bb",
+      "root": "6517c77ccdd150f859b5076147853ef889b2939bfaa0f9989ae8bb38f16c48a8",
       "leaves": 5,
       "answers": [
         {
@@ -63,12 +63,12 @@
           "blob_leaves": 1,
           "path": [
             {
-              "hash": "59346313980d36bec39b8899222955919d68fcc0bdef8789160f6fb9a05798d5",
+              "hash": "9a49b164a6241133f159a951ac120218fa853fc2d1eb8432c4583e2e66d17fa0",
               "leaves": 3,
               "left": false
             },
             {
-              "hash": "d7db6e3290e4e23289e5c1f5049fa3170e8329702549530d380372e119abe13a",
+              "hash": "224c03a04e110e3b1cbc9b1d8230e1e7ae3b6f5d1c4ab3374df2c4236aeaddf6",
               "leaves": 1,
               "left": false
             }
@@ -77,8 +77,8 @@
         {
           "index": 2,
           "blob_path": [
-            "237356e18b503616912abb8ffaed3a72591e397d4ac294c4637917d48a3f529d",
-            "55dbd394c3bdabd0dccd3dcac6943d00e1f8cf7484c71641b330e148b3a69e29"
+            "a16560d668b843fb3be99ace41dbd18471f342bd3255a1d21204b35e43f74436",
+            "4c08d57b1609fa47792a52396073a02af86b775b8d99ecccf2734703087f9b2e"
           ],
           "blob_leaves": 3,
           "path": [
@@ -88,7 +88,7 @@
               "left": true
             },
             {
-              "hash": "d7db6e3290e4e23289e5c1f5049fa3170e8329702549530d380372e119abe13a",
+              "hash": "224c03a04e110e3b1cbc9b1d8230e1e7ae3b6f5d1c4ab3374df2c4236aeaddf6",
               "leaves": 1,
               "left": false
             }
@@ -100,7 +100,7 @@
           "blob_leaves": 1,
           "path": [
             {
-              "hash": "06cc428a31c62614a774667dca9b3669215c8410c0b045a3f1217da6e4d7bab7",
+              "hash": "d4446a87bd70ba5f4615991d0d9582814ceee9db75d12e6dd3e12e631318c2c7",
               "leaves": 4,
               "left": true
             }
@@ -113,8 +113,8 @@
         {
           "id": "6004000000000000000000000000000000000000000000000000000000000000",
           "first": 4,
-          "size": 327680,
-          "challenge_root": "bae7c148a2a9bbea772e0b28b462b2c5213c5a7967b4445ad23b5a14c3e96a43"
+          "size": 20480,
+          "challenge_root": "e7cce2e22da1118d79dfeab3610e26c61323f4934c4b2b593e74ed48639a653c"
         },
         {
           "id": "6103000000000000000000000000000000000000000000000000000000000000",
@@ -125,8 +125,8 @@
         {
           "id": "6202000000000000000000000000000000000000000000000000000000000000",
           "first": 2,
-          "size": 65537,
-          "challenge_root": "b7ede05653138d07311624f06cc86f4895b78eaf64f74e50e1adaa939e292783"
+          "size": 4097,
+          "challenge_root": "d0808f2e7136e851168778135bbc426e62d00608455658c423ec44120137321c"
         },
         {
           "id": "6301000000000000000000000000000000000000000000000000000000000000",
@@ -137,19 +137,19 @@
         {
           "id": "6400000000000000000000000000000000000000000000000000000000000000",
           "first": 0,
-          "size": 196609,
-          "challenge_root": "c724f3dc2e3e657bb63922b40a9b96fcb485cf0be9bf8c54b9e51c6202bd0f73"
+          "size": 12289,
+          "challenge_root": "936e03679cee9fd55b940d6c12ea1ce93b8412e97c58dd64e9d5c5807d91bc77"
         }
       ],
-      "root": "016445e4a87b0ed6378f674fc0e41d54ff947e8b820d2ab21b29c50c4e216534",
+      "root": "a1516e03065d3aebd83c99dd7b50584d899e7e6e0eb22596956537eaa9e33206",
       "leaves": 13,
       "answers": [
         {
           "index": 0,
           "blob_path": [
-            "55244662bf9e10e911951f47073cf81eeec5d5b9ec1a95e785e21a9c047ab290",
-            "3206ac7b8bbf54a8be82972ce588ae466586b0c851e03f63d50097f16ea1698f",
-            "f8a3a130a8df2af06467730c095e25b7d925bcbca55660ad94b2397edb36fee1"
+            "6ae8c3d4e182bdc569cbc9acab239b60d6cd60fb265bc7e18ceb54ec111963d2",
+            "6e00cfef17d04e2c694f231a9a55f344b30ed077b61334cc0b68648ec1fa6715",
+            "393f25050ab580fb9e55ebfb6f4a97cb76e27c8b62ae29cff5ec9a43477856a5"
           ],
           "blob_leaves": 5,
           "path": [
@@ -159,12 +159,12 @@
               "left": false
             },
             {
-              "hash": "fc82ac724803d59ac0c6c7a1661b5578ba09ad56d87ec5cc7da3dc16d142cea0",
+              "hash": "772b6ecab4fe31d0b5503c9e9a75e090e796358623a7a61bb00216d36d56345b",
               "leaves": 3,
               "left": false
             },
             {
-              "hash": "3ce9225668b39654e3ddd08878e97162006f97ed4eab924511eace63c61c9b62",
+              "hash": "a00091a63df52fe99e1bde3c67faf6ad6a7891b6e1a2f958060d24e106850308",
               "leaves": 4,
               "left": false
             }
@@ -173,7 +173,7 @@
         {
           "index": 6,
           "blob_path": [
-            "b894c5014be1934ed94625d131254ba84e97a2115ac9a697b680fe256f50e5cc"
+            "20d8479229ae2132eded30fff7493c8e438ab05dd2ff722c59fdf7ea2a00ec3b"
           ],
           "blob_leaves": 2,
           "path": [
@@ -183,12 +183,12 @@
               "left": false
             },
             {
-              "hash": "c46d3468f400213899a132a88dbbf74247e9ac5a8af14df24c5ab0666e2f3035",
+              "hash": "35228951a9f3b33cb83e3a9f166af3ebf357df01342894430f0ddded4300a072",
               "leaves": 6,
               "left": true
             },
             {
-              "hash": "3ce9225668b39654e3ddd08878e97162006f97ed4eab924511eace63c61c9b62",
+              "hash": "a00091a63df52fe99e1bde3c67faf6ad6a7891b6e1a2f958060d24e106850308",
               "leaves": 4,
               "left": false
             }
@@ -197,13 +197,13 @@
         {
           "index": 12,
           "blob_path": [
-            "a403e323935e69d1b2d49d5c9f0bdc65fc0b5dddfe2f38e5e11d5ecac1f90408",
-            "077c0f7ec2d00419ed03530c19e7b3f9a1ffb2b293e0de325681dc48fb5c7ef8"
+            "2fcb46684c58139843eb3a8b0ac2ed8c3ec0e808ede6e506bedab5708c239573",
+            "4199f3315bb6cef8ee8ff505ca35574761bab4cf7750c701ee452985e0bcc4c8"
           ],
           "blob_leaves": 4,
           "path": [
             {
-              "hash": "94fa6b01d64660337581eef2926a33e316443ae61e548f1de4d6ec8e7ce023d8",
+              "hash": "c320c74b207036f474ae32f2418e695a410211a53d6fbefc4fdeb63206390315",
               "leaves": 9,
               "left": true
             }
@@ -282,6 +282,742 @@
       {
         "commitment": 0,
         "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 5
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 5
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 11
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 4
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 11
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 5
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
       }
     ]
   }
