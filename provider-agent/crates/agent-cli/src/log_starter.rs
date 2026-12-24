@@ -355,13 +355,80 @@ fn run_pump(
         }
     };
     runtime.block_on(async {
-        // Where each stream of this container resumes (SG52): from its own last sealed line, from the
-        // start when the stream never sealed, or as a declared gap when no position is known.
+        let docker = &docker;
+        let id = container.as_str();
+        let open = move |since: i64| container_log_frames(docker, id, since);
+        pump_container(open, &container, &session, stop).await;
+    });
+}
+
+/// How many times a failed stream is reopened before the container is given up (SG59).
+const MAX_REOPENS: u32 = 20;
+/// The first wait before a reopen; it doubles up to `REOPEN_MAX_WAIT` (SG59).
+const REOPEN_FIRST_WAIT: Duration = Duration::from_millis(500);
+const REOPEN_MAX_WAIT: Duration = Duration::from_secs(30);
+/// Tries of a seal before the streams are declared as a gap (SG59).
+const SEAL_TRIES: u32 = 3;
+const SEAL_RETRY_WAIT: Duration = Duration::from_millis(200);
+
+/// Seals both streams of the session now (SG59). False when either could not be sealed.
+fn seal_both(session: &LeaseLogSession) -> bool {
+    let stdout = session.seal_stream(Stream::Stdout);
+    let stderr = session.seal_stream(Stream::Stderr);
+    stdout && stderr
+}
+
+/// Resolves when the stop has come, and then clears it, so it is never polled again.
+async fn wait_for_stop(stop: &mut Option<oneshot::Receiver<()>>) {
+    match stop {
+        Some(receiver) => {
+            let _ = receiver.await;
+            *stop = None;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Pumps one container's logs, and reopens the stream when it fails (SG59). Each reopen seals what
+/// was offered first and resumes after the sealed lines, so no line is written twice. When the seal
+/// keeps failing, the reopen starts from now and declares a gap of unknown size on each stream, so
+/// the loss is visible and the pump goes on. The pump gives up after `MAX_REOPENS` reopens.
+async fn pump_container<F, S>(
+    mut open: F,
+    container: &str,
+    session: &LeaseLogSession,
+    stop: oneshot::Receiver<()>,
+) where
+    F: FnMut(i64) -> S,
+    S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
+{
+    let mut stop = Some(stop);
+    let mut reopens = 0u32;
+    let mut wait = REOPEN_FIRST_WAIT;
+    let mut from_now = false;
+    loop {
+        // Where each stream of this container resumes (SG52): from its own last sealed line, from
+        // the start when the stream never sealed, or as a declared gap when no position is known.
         let now = session.restart_now();
         let restarts = [
-            (Stream::Stdout, session.restart_for(Stream::Stdout, &container)),
-            (Stream::Stderr, session.restart_for(Stream::Stderr, &container)),
+            (
+                Stream::Stdout,
+                if from_now {
+                    Restart::Gap
+                } else {
+                    session.restart_for(Stream::Stdout, container)
+                },
+            ),
+            (
+                Stream::Stderr,
+                if from_now {
+                    Restart::Gap
+                } else {
+                    session.restart_for(Stream::Stderr, container)
+                },
+            ),
         ];
+        from_now = false;
         let since = restarts
             .iter()
             .map(|(_, restart)| RestartFilter::since(restart, now))
@@ -373,42 +440,78 @@ fn run_pump(
         ];
         for (stream, restart) in &restarts {
             if *restart == Restart::Gap && !session.declare_gap(*stream) {
-                tracing::warn!(container_id = container.as_str(), "tenant logs: the restart gap was not queued; this container's logs do not resume");
+                tracing::warn!(container_id = container, "tenant logs: the restart gap was not queued; this container's logs do not resume");
                 return;
             }
         }
-        let frames = container_log_frames(&docker, &container, since);
+        let frames = open(since);
         // The session numbers the lines, across containers (SG52). Metrics are not logs and are refused.
-        let name: Arc<str> = Arc::from(container.as_str());
-        let push = |stream: Stream, received_at: u64, stamp: Option<DockerTime>, payload: Vec<u8>| {
-            if let (Some(index), Some(time)) = (stream_slot(stream), stamp) {
-                let verdict = filters[index].decide(time, &payload);
-                if verdict.gap_before && !session.declare_gap(stream) {
-                    return Err(agent_core::observation::ObservationError::Terminated);
+        let name: Arc<str> = Arc::from(container);
+        let push =
+            |stream: Stream, received_at: u64, stamp: Option<DockerTime>, payload: Vec<u8>| {
+                if let (Some(index), Some(time)) = (stream_slot(stream), stamp) {
+                    let verdict = filters[index].decide(time, &payload);
+                    if verdict.gap_before && !session.declare_gap(stream) {
+                        return Err(agent_core::observation::ObservationError::Terminated);
+                    }
+                    if !verdict.offer {
+                        return Ok(0);
+                    }
                 }
-                if !verdict.offer {
-                    return Ok(0);
-                }
-            }
-            let stamp = stamp.map(|time| LineStamp {
-                container: Arc::clone(&name),
-                time,
-            });
-            session
-                .offer_line(stream, received_at, stamp, payload)
-                .ok_or(agent_core::observation::ObservationError::Terminated)
-        };
-        let result = pump_lines(frames, push, stop).await;
+                let stamp = stamp.map(|time| LineStamp {
+                    container: Arc::clone(&name),
+                    time,
+                });
+                session
+                    .offer_line(stream, received_at, stamp, payload)
+                    .ok_or(agent_core::observation::ObservationError::Terminated)
+            };
+        let result = pump_lines(frames, push, &mut stop).await;
         // A position that was never reached at the end of the logs is declared as a gap (SG52).
-        for (stream, filter) in [Stream::Stdout, Stream::Stderr].into_iter().zip(filters.iter_mut()) {
+        for (stream, filter) in [Stream::Stdout, Stream::Stderr]
+            .into_iter()
+            .zip(filters.iter_mut())
+        {
             if filter.finish() {
                 session.declare_gap(stream);
             }
         }
-        if let Err(error) = result {
-            tracing::warn!(container_id = container.as_str(), %error, "tenant logs: the pump ended with an error");
+        let error = match result {
+            Ok(()) => return,
+            Err(error) => error,
+        };
+        reopens += 1;
+        if reopens > MAX_REOPENS {
+            tracing::warn!(container_id = container, %error, "tenant logs: the stream failed too often; this container's logs stop");
+            return;
         }
-    });
+        tracing::warn!(container_id = container, %error, reopens, "tenant logs: the stream failed; sealing, then reopening");
+        let mut sealed = false;
+        for attempt in 0..SEAL_TRIES {
+            if seal_both(session) {
+                sealed = true;
+                break;
+            }
+            if attempt + 1 < SEAL_TRIES {
+                tokio::time::sleep(SEAL_RETRY_WAIT).await;
+            }
+        }
+        if !sealed {
+            tracing::warn!(
+                container_id = container,
+                "tenant logs: the seal failed; the reopen declares a gap"
+            );
+            from_now = true;
+        }
+        let stopped = tokio::select! {
+            _ = tokio::time::sleep(wait) => false,
+            _ = wait_for_stop(&mut stop) => true,
+        };
+        if stopped {
+            return;
+        }
+        wait = (wait * 2).min(REOPEN_MAX_WAIT);
+    }
 }
 
 /// How long a stop waits for the lines Docker still holds (SG54). A container that has exited ends its
@@ -420,7 +523,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 async fn pump_lines<S, F>(
     frames: S,
     push: F,
-    stop: oneshot::Receiver<()>,
+    stop: &mut Option<oneshot::Receiver<()>>,
 ) -> Result<(), LogCaptureError>
 where
     S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
@@ -435,7 +538,7 @@ where
     tokio::pin!(pump);
     tokio::select! {
         result = &mut pump => result.map(|_| ()),
-        _ = stop => match tokio::time::timeout(STOP_GRACE, &mut pump).await {
+        _ = wait_for_stop(stop) => match tokio::time::timeout(STOP_GRACE, &mut pump).await {
             Ok(result) => result.map(|_| ()),
             Err(_) => {
                 tracing::warn!("tenant logs: the stop cut a log stream that was still running");
@@ -645,7 +748,7 @@ mod tests {
                 .await;
             // Dropping tx ends the stream, as a container that has exited does.
         });
-        let _ = pump_lines(frames, push, stop_rx).await;
+        let _ = pump_lines(frames, push, &mut Some(stop_rx)).await;
         writer.await.expect("writer");
         let lines = offered.lock().unwrap_or_else(|p| p.into_inner()).clone();
         assert!(lines.iter().any(|t| t.contains("first")), "{lines:?}");
@@ -685,5 +788,240 @@ mod tests {
             starter.start(LEASE, "c1"),
             Err(StartError::Refused(_))
         ));
+    }
+
+    /// A real session with a store that accepts every object, for the pump's reopen tests (SG59).
+    struct Accepts;
+
+    #[async_trait::async_trait]
+    impl agent_chain::granted_store::Putter for Accepts {
+        async fn put_object(
+            &self,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), agent_storage::client::GrantedRefusal> {
+            Ok(())
+        }
+    }
+
+    const PUMP_GENESIS: [u8; 32] = [0x33; 32];
+
+    /// A store that refuses every object, so a batch freezes and its seal cannot succeed.
+    struct Refuses;
+
+    #[async_trait::async_trait]
+    impl agent_chain::granted_store::Putter for Refuses {
+        async fn put_object(
+            &self,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), agent_storage::client::GrantedRefusal> {
+            Err(agent_storage::client::GrantedRefusal {
+                code: tonic::Code::Unavailable,
+                message: "refused by the test store".into(),
+            })
+        }
+    }
+
+    fn pump_session(dir: &std::path::Path) -> LeaseLogSession {
+        pump_session_with(dir, Accepts)
+    }
+
+    fn pump_session_with<P: agent_chain::granted_store::Putter + 'static>(
+        dir: &std::path::Path,
+        putter: P,
+    ) -> LeaseLogSession {
+        use agent_chain::granted_store::{Backoff, Expiry};
+        use agent_chain::log_session::{start_session, SessionSpec, StreamWriter};
+        use agent_chain::observation_chain::BatchWriter;
+        use agent_chain::observation_pipeline::PipelineSlots;
+        let (recipient, _secret) = agent_chain::hybridkem::generate_keypair().unwrap();
+        let signer = Arc::new(
+            CompositeKeyPair::generate(agent_core::composite::ParamSet::Composite65).unwrap(),
+        );
+        let slots = PipelineSlots::new(4);
+        for (stream, name) in [(Stream::Stdout, "stdout"), (Stream::Stderr, "stderr")] {
+            agent_chain::observation_chain::create_stream(&dir.join(name), 42, stream).unwrap();
+        }
+        let spec = SessionSpec {
+            lease_id: 42,
+            enabled: true,
+            has_grant: true,
+            node_count: 3,
+            max_bytes: 1 << 20,
+            expiry: Expiry {
+                height: 1_000,
+                finalized: Arc::new(|| Some(10)),
+            },
+            putter,
+            backoff: Backoff {
+                min: Duration::from_millis(1),
+                max: Duration::from_millis(5),
+            },
+            config: PipelineConfig {
+                queue_capacity: 64,
+                batch_records: 2,
+                flush_interval: Duration::from_millis(5),
+            },
+            height: Arc::new(|| None),
+        };
+        start_session(spec, &slots, |store| {
+            let mut writers = Vec::new();
+            for (stream, name) in [(Stream::Stdout, "stdout"), (Stream::Stderr, "stderr")] {
+                let folder = dir.join(name);
+                let writer = BatchWriter::open(
+                    store.clone(),
+                    folder.clone(),
+                    true,
+                    recipient.clone(),
+                    PUMP_GENESIS,
+                    Arc::clone(&signer),
+                )?;
+                writers.push(StreamWriter {
+                    stream,
+                    writer,
+                    marker: folder.join("marker"),
+                });
+            }
+            Ok(writers)
+        })
+        .unwrap()
+        .expect("a session")
+    }
+
+    /// The Docker time of `second` of 2030, in epoch seconds, as `since` is given.
+    fn at(second: i64) -> i64 {
+        1_893_456_000 + second
+    }
+
+    /// One stamped line of container c1, at `second` of 2030.
+    fn line(second: i64) -> Result<LogFrame, LogCaptureError> {
+        Ok(LogFrame {
+            stream: Stream::Stdout,
+            bytes: format!("2030-01-01T00:00:{second:02}.000000000Z line {second}\n").into_bytes(),
+        })
+    }
+
+    /// A cut stream, then the rest from `since` on, as Docker serves them (SG59).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_stream_loses_no_line_and_repeats_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let all: Vec<i64> = (1..=6).collect();
+        let mut attempts = 0;
+        let open = |since: i64| {
+            attempts += 1;
+            let frames: Vec<Result<LogFrame, LogCaptureError>> = if attempts == 1 {
+                let mut cut: Vec<_> = all[..3].iter().map(|s| line(*s)).collect();
+                cut.push(Err(LogCaptureError::Source(
+                    "the connection was cut".into(),
+                )));
+                cut
+            } else {
+                all.iter()
+                    .filter(|s| at(**s) >= since)
+                    .map(|s| line(*s))
+                    .collect()
+            };
+            tokio_stream::iter(frames)
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(open, "c1", &session, stop).await;
+        assert_eq!(
+            session.issued(Stream::Stdout),
+            6,
+            "each of the six lines takes one number, none twice"
+        );
+    }
+
+    /// A seal that keeps failing gives a declared gap, and the pump goes on (SG59).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seal_that_keeps_failing_declares_a_gap_and_the_pump_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session_with(dir.path(), Refuses);
+        let mut attempts = 0;
+        let open = |_since: i64| {
+            attempts += 1;
+            let frames: Vec<Result<LogFrame, LogCaptureError>> = if attempts == 1 {
+                let mut cut: Vec<_> = (1..=3).map(|s| line_at(2020, s)).collect();
+                cut.push(Err(LogCaptureError::Source(
+                    "the connection was cut".into(),
+                )));
+                cut
+            } else {
+                // Docker serves nothing older than the reopen's time, so nothing is read again.
+                Vec::new()
+            };
+            tokio_stream::iter(frames)
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(open, "c1", &session, stop).await;
+        assert_eq!(attempts, 2, "the pump reopened after the failed seal");
+        assert_eq!(
+            session.issued(Stream::Stdout),
+            4,
+            "three lines and one declared gap; the lines were not written again"
+        );
+    }
+
+    /// One stamped line at `second` of `year`, of container c1.
+    fn line_at(year: i64, second: i64) -> Result<LogFrame, LogCaptureError> {
+        Ok(LogFrame {
+            stream: Stream::Stdout,
+            bytes: format!("{year}-01-01T00:00:{second:02}.000000000Z line {second}\n")
+                .into_bytes(),
+        })
+    }
+
+    /// A seal that fails once and then works loses nothing and declares no gap (SG59).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seal_that_fails_once_loses_nothing() {
+        struct RefusesOnce(std::sync::atomic::AtomicBool);
+
+        #[async_trait::async_trait]
+        impl agent_chain::granted_store::Putter for RefusesOnce {
+            async fn put_object(
+                &self,
+                _: &str,
+                _: &[u8],
+            ) -> Result<(), agent_storage::client::GrantedRefusal> {
+                if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(agent_storage::client::GrantedRefusal {
+                        code: tonic::Code::Unavailable,
+                        message: "refused once".into(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session_with(
+            dir.path(),
+            RefusesOnce(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let mut attempts = 0;
+        let open = |since: i64| {
+            attempts += 1;
+            let frames: Vec<Result<LogFrame, LogCaptureError>> = if attempts == 1 {
+                let mut cut: Vec<_> = (1..=3).map(line).collect();
+                cut.push(Err(LogCaptureError::Source(
+                    "the connection was cut".into(),
+                )));
+                cut
+            } else {
+                // Docker serves from `since`, which overlaps the last sealed line.
+                (1..=3).filter(|s| at(*s) >= since).map(line).collect()
+            };
+            tokio_stream::iter(frames)
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(open, "c1", &session, stop).await;
+        assert_eq!(attempts, 2, "the pump reopened after the cut");
+        assert_eq!(
+            session.issued(Stream::Stdout),
+            3,
+            "the three lines, and no declared gap: the seal worked on a retry"
+        );
     }
 }

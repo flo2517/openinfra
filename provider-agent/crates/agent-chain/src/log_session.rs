@@ -286,6 +286,11 @@ impl LeaseLogSession {
         true
     }
 
+    /// How many numbers a stream has issued so far, gaps included (SG59).
+    pub fn issued(&self, stream: Stream) -> u64 {
+        stream_index(stream).map_or(0, |index| self.numbers[index].load(Ordering::SeqCst))
+    }
+
     /// The restart's time (SG52).
     pub fn restart_now(&self) -> DockerTime {
         self.restart_now
