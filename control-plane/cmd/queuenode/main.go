@@ -13,15 +13,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
-	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
-	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 )
 
@@ -78,6 +75,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")
+	stateDir := fs.String("state-dir", "", "the node's state directory, apart from --store-dir (required when signing)")
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
 	providerHex := fs.String("provider-hex", "", "this node's provider account, 32 bytes hex (required)")
@@ -132,55 +130,15 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return errors.New("no owner bundle: the node admits nothing without one (pass --bundle)")
 	}
 
-	last := height
-	store, err := queuestore.Open(queuestore.Config{
-		Enabled: true, Dir: filepath.Clean(*storeDir), Now: time.Now,
-		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
-		Consumers: func(queueID []byte) [][32]byte {
-			a, ok := admissions.Admitted(queueID)
-			if !ok {
-				return nil
-			}
-			return a.Policy.Consumers
-		},
-		BlockHeight: func() uint64 {
-			if h, err := reader.FinalizedHeight(); err == nil {
-				last = h
-			}
-			return last
-		},
+	node, store, err := openNode(nodeSetup{
+		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
+		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
+		Registry: reader, Leases: leases, Admissions: admissions, Out: out,
 	})
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	var signer *queuereplica.NodeSigner
-	var cert *queuereplica.Certificate
-	if *nodeKeyFile != "" {
-		signer, err = queuereplica.LoadNodeKey(*nodeKeyFile)
-		if err != nil {
-			return fmt.Errorf("--node-key-file: %w", err)
-		}
-		raw, err := os.ReadFile(*certFile)
-		if err != nil {
-			return fmt.Errorf("--certificate-file: %w", err)
-		}
-		c, err := queuereplica.ParseCertificate(raw)
-		if err != nil {
-			return fmt.Errorf("--certificate-file: %w", err)
-		}
-		cert = &c
-	} else {
-		fmt.Fprintln(out, "queue node does not sign its confirmations: no --node-key-file and --certificate-file, so its replies never vote")
-	}
-	node, err := queuenode.New(queuenode.Config{
-		Enabled: true, ListenAddr: *listen, Store: store, Leases: leases,
-		Genesis: genesis, Provider: provider, ReplayDir: filepath.Clean(*replayDir),
-		Admissions: admissions, Registry: reader, Signer: signer, Certificate: cert,
-	})
-	if err != nil {
-		return err
-	}
 	if err := node.Start(); err != nil {
 		return err
 	}
@@ -227,6 +185,13 @@ func hex32(s string) ([32]byte, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "init-replica" {
+		if err := initReplica(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "queuenode:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	stop := make(chan struct{})
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
