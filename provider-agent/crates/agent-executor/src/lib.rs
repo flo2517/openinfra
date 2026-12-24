@@ -2369,30 +2369,38 @@ fn state_settles(running: Option<bool>, status: Option<&ContainerStateStatusEnum
         )
 }
 
-/// Reads of "created" that must agree before a start that failed in transport settles.
-/// Docker may still be starting the container after the connection dropped, so one
-/// "created" read is not enough: six reads in a row, one second apart.
-const CREATED_CONFIRM_READS: u64 = 6;
+/// Reads of a stopped state (created, exited or dead) that must agree before a start
+/// that failed in transport settles. Docker may still be starting the container after
+/// the connection dropped, so one such read proves nothing: six reads in a row, one
+/// second apart.
+const STOPPED_CONFIRM_READS: u64 = 6;
 
 /// Reads the container's state until it settles. A container that no longer exists
 /// is settled. There is no deadline: a container that may still run must not have
 /// its volumes read, so the volumes stay held until Docker answers. After a transport
-/// failure, "created" settles only once it has been read `CREATED_CONFIRM_READS` times
-/// in a row.
+/// failure, a stopped state settles only once it has been read `STOPPED_CONFIRM_READS`
+/// times in a row.
 async fn settle_state(docker: &Docker, container_id: &str, transport_failure: bool) {
     let mut reads: u64 = 0;
-    let mut created_reads: u64 = 0;
+    let mut stopped_reads: u64 = 0;
     loop {
         match docker.inspect_container(container_id, None).await {
             Ok(response) => {
                 let state = response.state.unwrap_or_default();
-                if matches!(state.status, Some(ContainerStateStatusEnum::CREATED)) {
-                    created_reads += 1;
-                    if !transport_failure || created_reads >= CREATED_CONFIRM_READS {
+                if matches!(
+                    state.status,
+                    Some(
+                        ContainerStateStatusEnum::CREATED
+                            | ContainerStateStatusEnum::EXITED
+                            | ContainerStateStatusEnum::DEAD
+                    )
+                ) {
+                    stopped_reads += 1;
+                    if !transport_failure || stopped_reads >= STOPPED_CONFIRM_READS {
                         return;
                     }
                 } else {
-                    created_reads = 0;
+                    stopped_reads = 0;
                     if state_settles(state.running, state.status.as_ref()) {
                         return;
                     }
@@ -2401,7 +2409,7 @@ async fn settle_state(docker: &Docker, container_id: &str, transport_failure: bo
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => return,
-            Err(_) => created_reads = 0,
+            Err(_) => stopped_reads = 0,
         }
         reads += 1;
         if reads.is_multiple_of(60) {
@@ -11557,6 +11565,27 @@ mod tests {
             engine.gate.hold_volume("data").is_ok(),
             "a refused start reading created is settled at once"
         );
+    }
+
+    /// After a dropped connection, a stopped read proves nothing: Docker reads the
+    /// container as "created" and then as "exited", and the volumes stay held until the
+    /// stopped state has been read for about five seconds.
+    #[tokio::test]
+    async fn a_start_whose_connection_drops_holds_its_volumes_while_exited_is_unconfirmed() {
+        let engine =
+            docker_start_server_answering(StartAnswer::Dropped, Duration::ZERO, vec!["exited"])
+                .await;
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        assert!(
+            engine.start("c1", mounts).await.is_err(),
+            "the connection dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "still held at 2 s: exited after a dropped connection is not yet confirmed"
+        );
+        wait_until_released(&engine, "data").await;
     }
 
     /// A start whose connection drops has an unknown outcome: Docker may still be
