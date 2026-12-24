@@ -10,15 +10,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
+use std::hash::Hash;
 use std::io::{self, Read};
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
@@ -300,6 +302,74 @@ async fn within<T>(
         .unwrap_or_else(|_| Err("the chain source is too slow".into()))
 }
 
+/// The answers of one pass, by what was asked.
+type Asked<K, V> = Mutex<HashMap<K, Arc<OnceCell<Result<V, String>>>>>;
+
+async fn once<K: Eq + Hash, V: Clone>(
+    asked: &Asked<K, V>,
+    key: K,
+    read: impl Future<Output = Result<V, String>>,
+) -> Result<V, String> {
+    let cell = asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key)
+        .or_default()
+        .clone();
+    cell.get_or_init(|| read).await.clone()
+}
+
+/// One pass's reads of the chain: each value is asked for once, however many
+/// leases want it. A provider with several leases in a full network would
+/// otherwise read the whole network for each, and not finish within
+/// [`READ_LIMIT`].
+struct PassReads<C> {
+    chain: Arc<C>,
+    memberships: Asked<u64, Option<Membership>>,
+    leases: Asked<u64, Option<LeaseState>>,
+    slots: Asked<(AccountId, NetworkTag), Vec<Option<u64>>>,
+}
+
+impl<C> PassReads<C> {
+    fn new(chain: Arc<C>) -> Self {
+        Self {
+            chain,
+            memberships: Asked::default(),
+            leases: Asked::default(),
+            slots: Asked::default(),
+        }
+    }
+}
+
+impl<C: MeshChain> MeshChain for PassReads<C> {
+    /// Never kept: it is looked at again after the reads.
+    async fn head(&self) -> Result<Head, String> {
+        self.chain.head().await
+    }
+
+    async fn membership(&self, at: BlockHash, id: u64) -> Result<Option<Membership>, String> {
+        once(&self.memberships, id, self.chain.membership(at, id)).await
+    }
+
+    async fn slots(
+        &self,
+        at: BlockHash,
+        consumer: AccountId,
+        network_tag: NetworkTag,
+    ) -> Result<Vec<Option<u64>>, String> {
+        let read = self.chain.slots(at, consumer, network_tag);
+        once(&self.slots, (consumer, network_tag), read).await
+    }
+
+    async fn lease(&self, at: BlockHash, id: u64) -> Result<Option<LeaseState>, String> {
+        once(&self.leases, id, self.chain.lease(at, id)).await
+    }
+
+    async fn publish_mesh_key(&self, lease_id: u64, public_key: Key) -> Result<(), String> {
+        self.chain.publish_mesh_key(lease_id, public_key).await
+    }
+}
+
 /// Reads what a lease's pass needs. Each read is at the source's head of the
 /// moment: that is looked at again, so that a source that went back gives no
 /// view. What a part view rules out needs no such look: it only takes away.
@@ -567,15 +637,16 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
         // Every lease is read at once, and each is applied as soon as it is
         // read: a slow read holds up no other lease's removals. A lease with
         // no tenant is not read.
+        let reads = Arc::new(PassReads::new(Arc::clone(&self.chain)));
         let mut views = JoinSet::new();
         for (index, lease) in leases.iter().enumerate() {
             let view = match (lease.tenant, &head) {
                 (None, _) => None,
                 (Some(_), Ok(head)) => {
-                    let (chain, head) = (Arc::clone(&self.chain), *head);
+                    let (reads, head) = (Arc::clone(&reads), *head);
                     let lease_id = lease.lease_id;
                     views.spawn(async move {
-                        (index, view(chain.as_ref(), head, lease_id, deadline).await)
+                        (index, view(reads.as_ref(), head, lease_id, deadline).await)
                     });
                     continue;
                 }
