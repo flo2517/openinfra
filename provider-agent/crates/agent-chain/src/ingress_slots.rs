@@ -755,7 +755,10 @@ pub(crate) mod tests {
         assert_eq!(got.declaration.lease, lease);
         assert_eq!(got.declaration.revision, revision);
         assert_eq!(got.declaration.port, 8080);
-        assert_eq!(floors.gateway_floor(lease, &got.declaration.gateway), revision);
+        assert_eq!(
+            floors.gateway_floor(lease, &got.declaration.gateway),
+            revision
+        );
         // The same copy read again (a restart) is still current: it is the gateway's newest.
         let again = read_slot(
             &frame,
