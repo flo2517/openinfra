@@ -43,11 +43,14 @@ func (r *PostgresRepository) PruneExpiredChallenges(ctx context.Context, now tim
 }
 
 // DeleteChallenge removes one unconsumed challenge.
-func (r *PostgresRepository) DeleteChallenge(ctx context.Context, challengeID string) error {
-	_, err := r.pool.Exec(ctx, `
+func (r *PostgresRepository) DeleteChallenge(ctx context.Context, challengeID string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
 		DELETE FROM provider_join_challenges
 		WHERE challenge_id = $1 AND consumed_at IS NULL`, challengeID)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // EvictOldestChallenges deletes the n oldest unconsumed, unexpired challenges.

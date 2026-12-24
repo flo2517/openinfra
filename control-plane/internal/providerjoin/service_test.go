@@ -122,12 +122,13 @@ func (r *memoryRepository) PruneExpiredChallenges(_ context.Context, now time.Ti
 	return nil
 }
 
-func (r *memoryRepository) DeleteChallenge(_ context.Context, challengeID string) error {
-	if challenge, ok := r.byID[challengeID]; ok {
+func (r *memoryRepository) DeleteChallenge(_ context.Context, challengeID string) (bool, error) {
+	challenge, ok := r.byID[challengeID]
+	if ok {
 		delete(r.byID, challengeID)
 		delete(r.byBeginID, challenge.BeginRequestID)
 	}
-	return nil
+	return ok, nil
 }
 
 func (r *memoryRepository) EvictOldestChallenges(_ context.Context, now time.Time, n int) error {

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -279,5 +280,79 @@ func TestThirdPartyBeginsDoNotBlockTheKeyOwner(t *testing.T) {
 	}
 	if _, err := joinFrom(t, service, "198.51.100.7:4000", nil, owner, uuid.NewString()); err != nil {
 		t.Fatalf("the owner must still be able to join from its own address: %v", err)
+	}
+}
+
+// slowCountRepository widens the window between the caller's room check and the stored challenge:
+// the count is slow, and the fake repository is not safe for concurrent use, so calls are serialized.
+type slowCountRepository struct {
+	*memoryRepository
+	mu sync.Mutex
+}
+
+func (r *slowCountRepository) CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (int, int, error) {
+	time.Sleep(5 * time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.CountPendingChallenges(ctx, publicKey, now)
+}
+
+func (r *slowCountRepository) CreateOrGetChallenge(ctx context.Context, candidate Challenge) (Challenge, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.CreateOrGetChallenge(ctx, candidate)
+}
+
+func (r *slowCountRepository) PruneExpiredChallenges(ctx context.Context, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.PruneExpiredChallenges(ctx, now)
+}
+
+func (r *slowCountRepository) ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.ChallengeByBeginRequest(ctx, requestID)
+}
+
+func (r *slowCountRepository) DeleteChallenge(ctx context.Context, challengeID string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.DeleteChallenge(ctx, challengeID)
+}
+
+func (r *slowCountRepository) EvictOldestChallenges(ctx context.Context, now time.Time, n int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.EvictOldestChallenges(ctx, now, n)
+}
+
+// Parallel begins from one address must not pass the per-source cap together: the slot is taken
+// under the lock that checks the room, not after a slow count.
+func TestParallelBeginsFromOneAddressRespectTheSourceCap(t *testing.T) {
+	repo := &slowCountRepository{memoryRepository: newMemoryRepository()}
+	service := NewService(repo, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	const attempts = 80
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	accepted := 0
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := joinFrom(t, service, "203.0.113.9:4000", nil, newFreshKey(t), uuid.NewString())
+			if err == nil {
+				mu.Lock()
+				accepted++
+				mu.Unlock()
+			} else if status.Code(err) != codes.ResourceExhausted {
+				t.Errorf("begin %d: want success or ResourceExhausted, got %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if accepted != maxPendingChallengesPerSource {
+		t.Fatalf("accepted %d parallel begins from one address, want exactly %d", accepted, maxPendingChallengesPerSource)
 	}
 }
