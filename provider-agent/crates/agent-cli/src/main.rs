@@ -1908,6 +1908,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let heartbeat_allowlist = validator_allowlist.clone();
     let heartbeat_disconnect_state = disconnect_state.clone();
     tokio::spawn(async move {
+        // Consecutive joins again that did not end in a stored certificate.
+        let mut rejoin_attempts: u32 = 0;
         loop {
             match report_heartbeat_with_state(
                 &heartbeat_config,
@@ -1920,6 +1922,28 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 Ok(()) => heartbeat_disconnect_state.record_success(),
                 Err(error) => {
                     error!(%error, "background heartbeat failed");
+                    // The Control Plane refused this Agent's certificate, not
+                    // its own fault. The Agent joins again by itself, on a growing
+                    // jittered wait, and stores the new leaf in the state it holds
+                    // open. Containers that run are not touched by a join.
+                    if asks_to_join_again(&error) {
+                        let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                        rejoin_attempts = rejoin_attempts.saturating_add(1);
+                        warn!(
+                            wait_secs = delay.as_secs(),
+                            "the Control Plane refused this Agent's certificate: joining again"
+                        );
+                        tokio::time::sleep(delay).await;
+                        match join_with_state(dev, Some(heartbeat_state.as_ref())).await {
+                            Ok(()) => {
+                                info!("joined again: the new certificate is stored");
+                                rejoin_attempts = 0;
+                            }
+                            Err(error) => {
+                                error!(%error, "joining again failed; the next heartbeat asks again");
+                            }
+                        }
+                    }
                     // ADR-028 §1: "failed" covers any error from the
                     // heartbeat call above -- a network error, an
                     // unreachable Control Plane, an expired mTLS
@@ -3242,13 +3266,23 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
+    join_with_state(dev, None).await
+}
+
+/// The join. A daemon that already holds the state open passes its handle in
+///: a second open is refused while that lock is held, and the issued
+/// leaf then goes into the daemon's own state, where the heartbeat reads it.
+async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<()> {
     let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
     // (issue #283 class: never two handles in one process). A running Agent
     // holding the directory does not stop the join from placing the bond.
-    let bond_access = open_bond_state_access(&config.executor.state_path);
+    let bond_access = match open_state {
+        Some(_) => BondStateAccess::HeldByAgent,
+        None => open_bond_state_access(&config.executor.state_path),
+    };
     anyhow::ensure!(
         identity.acts_for().await?.is_none(),
         "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
@@ -3744,9 +3778,17 @@ async fn handle_join(dev: bool) -> Result<()> {
         let serial = pki::leaf_certificate_serial(&joined.certificate_pem)?;
         // The leaf certificate is the join's own write: it reuses the bond step's
         // handle when there is one, and otherwise opens the state as before.
-        let state = match bond_access {
-            BondStateAccess::Writer(state) => *state,
-            _ => LocalState::open_bounded(&config.executor.state_path)?,
+        let owned_state;
+        let state: &LocalState = match (open_state, bond_access) {
+            (Some(state), _) => state,
+            (None, BondStateAccess::Writer(state)) => {
+                owned_state = *state;
+                &owned_state
+            }
+            (None, _) => {
+                owned_state = LocalState::open_bounded(&config.executor.state_path)?;
+                &owned_state
+            }
         };
         state.store_leaf_certificate(&LeafCertificate {
             private_key_pem: keypair.private_key_pem.clone(),
@@ -3813,7 +3855,49 @@ fn is_passing_join_fault(status: &tonic::Status) -> bool {
             | tonic::Code::ResourceExhausted
             | tonic::Code::DeadlineExceeded
             | tonic::Code::Aborted
+            // tonic reports the Agent's own call timeout as Cancelled, and a
+            // reply it cannot classify as Unknown; both are transport-side
+            // faults, not the Control Plane's answer.
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown
     )
+}
+
+/// The trailer the Control Plane sends with a refusal the Agent acts on by itself
+///: the certificate is not on record, or was issued before a key rotation.
+const JOIN_AGAIN_TRAILER: &str = "openinfra-refusal";
+const JOIN_AGAIN_VALUE: &str = "join-again";
+
+/// Whether a failed heartbeat asks this Agent to join again by itself.
+fn asks_to_join_again(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        status
+            .metadata()
+            .get(JOIN_AGAIN_TRAILER)
+            .and_then(|value| value.to_str().ok())
+            == Some(JOIN_AGAIN_VALUE)
+    })
+}
+
+const REJOIN_BASE_DELAY: Duration = Duration::from_secs(5);
+const REJOIN_MAX_DELAY: Duration = Duration::from_secs(600);
+
+/// The wait before the Agent's n-th join again (n counts from 0). It doubles
+/// from 5 s up to 10 min; `jitter` in [0, 1] takes between half of that wait and
+/// all of it, so Agents refused together do not all join at the same moment.
+fn rejoin_delay(attempt: u32, jitter: f64) -> Duration {
+    let ceiling = REJOIN_BASE_DELAY
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(REJOIN_MAX_DELAY);
+    ceiling.mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+}
+
+/// A uniform value in [0, 1] from a fresh random UUID.
+fn jitter_fraction() -> f64 {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(head) as f64 / u64::MAX as f64
 }
 
 fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
@@ -7115,12 +7199,53 @@ mod join_probe_order {
     }
 
     #[test]
+    fn a_join_again_refusal_is_recognised_only_by_its_trailer() {
+        use super::{asks_to_join_again, JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
+        let mut refused = tonic::Status::new(tonic::Code::Unauthenticated, "must join again");
+        refused
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE.parse().unwrap());
+        assert!(asks_to_join_again(&anyhow::Error::new(refused)));
+
+        // The same code without the trailer is a refusal the Agent does not act on.
+        let plain = tonic::Status::new(tonic::Code::Unauthenticated, "must join again");
+        assert!(!asks_to_join_again(&anyhow::Error::new(plain)));
+
+        // Another trailer value, and a non-gRPC error, are not a join-again request.
+        let mut other = tonic::Status::new(tonic::Code::Unauthenticated, "x");
+        other
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
+        assert!(!asks_to_join_again(&anyhow::Error::new(other)));
+        assert!(!asks_to_join_again(&anyhow::anyhow!("connection reset")));
+    }
+
+    #[test]
+    fn the_rejoin_wait_doubles_with_jitter_and_stops_at_ten_minutes() {
+        use super::rejoin_delay;
+        use std::time::Duration;
+        // The whole wait is at the ceiling; jitter 0 takes half of it.
+        assert_eq!(rejoin_delay(0, 1.0), Duration::from_secs(5));
+        assert_eq!(rejoin_delay(0, 0.0), Duration::from_millis(2_500));
+        assert_eq!(rejoin_delay(1, 1.0), Duration::from_secs(10));
+        assert_eq!(rejoin_delay(3, 1.0), Duration::from_secs(40));
+        // The ceiling never exceeds ten minutes, however many joins failed.
+        assert_eq!(rejoin_delay(7, 1.0), Duration::from_secs(600));
+        assert_eq!(rejoin_delay(u32::MAX, 1.0), Duration::from_secs(600));
+        // Out-of-range jitter is clamped, so the wait stays in its band.
+        assert_eq!(rejoin_delay(2, 5.0), Duration::from_secs(20));
+        assert_eq!(rejoin_delay(2, -1.0), Duration::from_secs(10));
+    }
+
+    #[test]
     fn only_the_control_planes_try_again_answers_are_retried() {
         for code in [
             tonic::Code::Unavailable,
             tonic::Code::ResourceExhausted,
             tonic::Code::DeadlineExceeded,
             tonic::Code::Aborted,
+            tonic::Code::Cancelled,
+            tonic::Code::Unknown,
         ] {
             assert!(
                 is_passing_join_fault(&tonic::Status::new(code, "try again")),
