@@ -8678,11 +8678,12 @@ mod tests {
         );
     }
 
-    /// A pull cut after some layers finished, then pulled again: the finished layers must be kept, so the second
-    /// pull reports them as already there and moves no bytes for them.
+    /// Measured on the CI runner (run 51586973088): a pull cut after some layers finished does not keep them. The
+    /// next try downloads and extracts them again, so the test asserts what Docker does. It turns red if Docker
+    /// starts to keep finished layers, which would change the rule in ADR-052.
     #[tokio::test]
     #[ignore = "needs a real Docker and a small data root: see .github/workflows/agent-pull-measure.yml"]
-    async fn measure_a_second_try_keeps_the_finished_layers() {
+    async fn measure_a_cut_pull_does_not_keep_its_finished_layers() {
         let (image, _root, cut) = measure_settings();
         let engine = BollardEngine::connect().expect("docker");
         let first = cut_pull_counted(&engine, &image, cut).await;
@@ -8697,9 +8698,12 @@ mod tests {
             second.completed
         );
         assert!(
-            second.kept >= first.completed,
-            "the finished layers of a cut pull are kept: the first try completed {}, the second kept {}",
-            first.completed,
+            first.completed >= 1,
+            "the first try finished no layer, so the measurement says nothing: {first:?}"
+        );
+        assert_eq!(
+            second.kept, 0,
+            "Docker keeps no finished layer of a cut pull; the second try kept {} layers",
             second.kept
         );
     }
