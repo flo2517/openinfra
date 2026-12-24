@@ -395,6 +395,7 @@ PY
   log "rotation: the Agent runs with its new key"
   wait_until 180 3 "the Agent to deploy the lease from before the rotation" deployed_from_spec "$before_workload" \
     || { grep -E "$before_lease|refused" "$agent_dir/start.log" | tail -20 >&2 || true
+         echo "rotation: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
          fail "rotation: the Agent did not open the spec of lease $before_lease, sealed to its replaced key (see $agent_dir/start.log)"; }
   before_container() { [[ "$(docker ps --filter "name=openinfra-${before_workload}" --format '{{.ID}}' | wc -l)" == "1" ]]; }
   before_container || fail "rotation: no running container for lease $before_lease"
@@ -457,7 +458,8 @@ PY
     || fail "row E3: the mailbox refused the consumer-signed envelope ($put_out)"
   wait_until 180 3 "the Agent to refuse the spec sealed to the erased key" \
     grep -qE "spec envelope failed to open.*lease_id=$erased_lease|lease_id=$erased_lease.*spec envelope failed to open" "$agent_dir/start.log" \
-    || fail "row E3: the Agent did not refuse the spec sealed to the erased key (see $agent_dir/start.log)"
+    || { echo "row E3: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
+         fail "row E3: the Agent did not refuse the spec sealed to the erased key (see $agent_dir/start.log)"; }
   if docker ps --filter "name=openinfra-${erased_workload}" --format '{{.ID}}' | grep -q .; then
     fail "row E3: a container started from the spec sealed to the erased key"
   fi
