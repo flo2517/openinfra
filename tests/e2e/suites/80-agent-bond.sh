@@ -59,7 +59,7 @@ export E2E_REPO_ROOT="$repo_root"
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane provider-agent
 
-substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 
 # --- row 1: the funding script refuses a foreign chain spec (test 7) -------
 # A fake JSON-RPC chain that answers system_health (so the script's health

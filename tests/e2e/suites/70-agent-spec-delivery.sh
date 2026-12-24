@@ -119,7 +119,7 @@ ensure_shared_binaries
 # when run alone -- exactly how #281's fresh-stack re-run runs it.
 ensure_chainverify_tool
 
-chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 
 # --- prerequisite 1: the delivery runtime is deployed -----------------------
 # tenantctl encodes schedule_workload WITH the delivery argument (ADR-045
@@ -177,12 +177,12 @@ fi
 # --- the chain spec (suite 60's pattern: the dev stack's own chain) ----------
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id (see the helper's message)"
 chain_spec_path="$test_dir/chain-spec-dev.json"
-export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
   || fail "chain spec export for openinfra-dev failed (needs the running node image + the dev sudo key from make dev-up)"
 log "chain spec exported (openinfra-dev, boot peer $peer_id)"
 
 # --- the mailbox: the suite's delivery channel (ADR-045 §4) ------------------
-mailbox_port=28081
+mailbox_port=$((28081 + ${OPENINFRA_PORT_OFFSET:-0}))
 mailbox_log="$test_dir/mailbox.log"
 ( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
   >"$mailbox_log" 2>&1 &
@@ -203,7 +203,7 @@ log "mailbox listening on 127.0.0.1:${mailbox_port}"
 
 # --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
 agent_dir="$(mktemp -d)"
-agent_port=50130
+agent_port=$((50130 + ${OPENINFRA_PORT_OFFSET:-0}))
 # Placement zone (suite 60's approach): the chain picks any Active candidate
 # with capacity, and stopped Compose providers stay on chain. Without a zone the
 # tenant's lease can land on another provider, and this pull Agent only discovers

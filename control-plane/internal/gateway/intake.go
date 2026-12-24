@@ -58,6 +58,8 @@ type HeadReader func(context.Context) (hash string, number uint64, err error)
 
 // Intake serves POST /v1/ingress for one gateway.
 type Intake struct {
+	// refusals limits the refusal lines: one per reason and minute, then a count (CF23).
+	refusals *refusalLog
 	caller   *IngressCaller
 	declared *Declared
 	head     HeadReader
@@ -75,7 +77,7 @@ func NewIntake(caller *IngressCaller, declared *Declared, head HeadReader) (*Int
 	if caller == nil || declared == nil || head == nil {
 		return nil, errors.New("intake needs a caller, a join and a head reader")
 	}
-	in := &Intake{caller: caller, declared: declared, head: head, slots: make(chan struct{}, maxIntakeInFlight)}
+	in := &Intake{caller: caller, declared: declared, head: head, slots: make(chan struct{}, maxIntakeInFlight), refusals: newRefusalLog(nil)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/ingress", in.serve)
 	in.handler = mux
@@ -161,6 +163,7 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 		// GI4: a chain read that failed is not a refusal of the declaration.
 		w.WriteHeader(http.StatusServiceUnavailable)
 	case err != nil:
+		in.refusals.Logf(dec.Reason, "gateway: intake refused a declaration for lease %d: %s", d.Lease, dec.Reason)
 		w.WriteHeader(http.StatusConflict)
 	case dec.Open:
 		w.WriteHeader(http.StatusNoContent)
