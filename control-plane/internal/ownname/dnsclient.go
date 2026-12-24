@@ -58,7 +58,7 @@ func (r NetResolver) exchange(ctx context.Context, name string, qtype uint16) (r
 		if err != nil {
 			return response{}, err
 		}
-		resp, err := parseResponse(buf[:n], id)
+		resp, err := parseAnswer(buf[:n], id, name, qtype)
 		if err != nil {
 			continue // a stray or malformed datagram is not the answer
 		}
@@ -69,7 +69,17 @@ func (r NetResolver) exchange(ctx context.Context, name string, qtype uint16) (r
 // Query returns the TXT records and the CNAME flag of name at this resolver.
 // Silence (timeout, error) gives Answered false.
 func (r NetResolver) Query(ctx context.Context, name string) Reply {
-	cname, cerr := r.exchange(ctx, name, typeCNAME)
+	return replyFor(ctx, r.exchange, name)
+}
+
+// exchanger sends one question for name and type and returns the checked answer, or an error
+// for silence. NetResolver and the encrypted resolvers (secure.go) are exchangers.
+type exchanger func(ctx context.Context, name string, qtype uint16) (response, error)
+
+// replyFor builds one resolver's reply for the record name: the CNAME question first, then the
+// TXT question. A SERVFAIL is an answer that does not count; silence is not an answer.
+func replyFor(ctx context.Context, ex exchanger, name string) Reply {
+	cname, cerr := ex(ctx, name, typeCNAME)
 	if cerr != nil {
 		return Reply{}
 	}
@@ -81,7 +91,7 @@ func (r NetResolver) Query(ctx context.Context, name string) Reply {
 			return Reply{Answered: true, CNAME: true, AD: cname.ad}
 		}
 	}
-	txt, err := r.exchange(ctx, name, typeTXT)
+	txt, err := ex(ctx, name, typeTXT)
 	if err != nil {
 		return Reply{}
 	}
