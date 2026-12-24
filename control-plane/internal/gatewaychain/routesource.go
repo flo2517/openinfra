@@ -11,6 +11,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/gateway"
+	"sort"
 )
 
 // RouteChain is the finalized read the route source needs: the group's leases, each
@@ -202,4 +203,59 @@ func (s *RouteSource) forget(lease uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.keep, lease)
+}
+
+// maxOwnLeasesPerRefresh bounds the own-domain leases read in one refresh (their own budget, so a
+// customer's leases cannot use up the group's record budget).
+const maxOwnLeasesPerRefresh = 64
+
+// OwnTargets implements gateway.OwnLeaseSource. For each lease in want, at the pinned head of ctx:
+// the lease must be Active, before its end, and belong to the declaring account (its consumer). Its
+// present key is read and its signed record must verify under it. A lease that fails a check, or
+// whose read errors, is left out; the others still count.
+func (s *RouteSource) OwnTargets(ctx context.Context, want map[uint64][32]byte) (map[uint64]gateway.Target, error) {
+	out := map[uint64]gateway.Target{}
+	if len(want) == 0 {
+		return out, nil
+	}
+	head, err := headFor(ctx)
+	if err != nil {
+		return out, err
+	}
+	number, err := s.Chain.HeaderNumberAt(ctx, head)
+	if err != nil {
+		return out, err
+	}
+	leases := make([]uint64, 0, len(want))
+	for l := range want {
+		leases = append(leases, l)
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i] < leases[j] })
+	if len(leases) > maxOwnLeasesPerRefresh {
+		leases = leases[:maxOwnLeasesPerRefresh]
+	}
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	fctx, cancel := context.WithTimeout(ctx, recordBudget)
+	defer cancel()
+	for _, lease := range leases {
+		facts, ok, err := s.Chain.FinalizedLeaseFactsAt(ctx, head, lease)
+		if err != nil || !ok || !facts.Active || number >= uint64(facts.End) {
+			continue
+		}
+		if facts.Consumer != want[lease] {
+			continue // not the declaring account's lease at this head
+		}
+		present, err := s.Chain.PresentKeyAt(ctx, head, facts.Provider)
+		if err != nil {
+			continue
+		}
+		t, ok := s.resolve(fctx, lease, number, facts.Provider, present, now())
+		if ok {
+			out[lease] = t
+		}
+	}
+	return out, nil
 }
