@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,10 +72,15 @@ type ProviderDirectory interface {
 	ListSchedulableProviders(context.Context) ([]agentmanager.SchedulableProvider, error)
 }
 
-// leaseActiveTimeout bounds how long the DEPLOYING step waits, after the
-// Agent confirmed its deploy, for the provider's activate_lease to reach
-// finalized storage before the step is retried (ADR-045 Amendment 2).
-const leaseActiveTimeout = 90 * time.Second
+// defaultActivationBudget bounds one look, by the DEPLOYING step after the
+// Agent confirmed its deploy, for the provider's activate_lease in finalized
+// storage (ADR-045 Amendment 2). The step does not wait longer than this: a
+// lease that is not active yet is retried on a later pass, so the worker slot
+// goes back to the other workloads in the meantime.
+const defaultActivationBudget = 5 * time.Second
+
+// defaultStepLimit bounds one whole workload step, see Worker.stepLimit.
+const defaultStepLimit = 5 * time.Minute
 
 type LeaseRegistrar interface {
 	// EnsureLeaseCreated creates the lease (signed by the bridge account,
@@ -180,11 +186,17 @@ type Worker struct {
 	interval, blockTime time.Duration
 	workerID            string
 	claimDuration       time.Duration
-	retryPolicy         RetryPolicy
+	activationBudget    time.Duration
+	// stepLimit bounds one whole step, so a call with no deadline of its own
+	// cannot keep a worker slot and its claim for good.
+	stepLimit   time.Duration
+	retryPolicy RetryPolicy
 	// onChain is the optional on-chain scheduling path (ADR-038 §7/§8): nil
 	// means the Control-Plane-side flag is off and SCHEDULING always ranks
 	// off-chain.
 	onChain OnChainScheduler
+	// slots bounds how many workloads run at once; see worker_slots.go.
+	slots *workerSlots
 }
 
 // RetryPolicy bounds how many times retry() re-queues a workload in its
@@ -236,7 +248,7 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 // rank providers at all" the way there is for "we have no live reputation
 // signal" or "no WireGuard overlay in this environment".
 func NewWorker(store PersistentStore, directory ProviderDirectory, leases LeaseRegistrar, dispatcher AgentDispatcher, ranker *scheduler.Ranker) *Worker {
-	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, retryPolicy: DefaultRetryPolicy()}
+	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, slots: newWorkerSlots(defaultStopSlots, defaultWorkSlots, defaultPerOwnerSlots, defaultPerProviderSlots), interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, activationBudget: defaultActivationBudget, stepLimit: defaultStepLimit, retryPolicy: DefaultRetryPolicy()}
 }
 
 // SetRetryPolicy overrides the default RetryPolicy. A setter, like
@@ -294,25 +306,16 @@ func (w *Worker) SetVolumeAttachments(volumes VolumeAttachments) { w.volumes = v
 func (w *Worker) SetSecurityGroupResolver(resolver SecurityGroupResolver) {
 	w.securityGroups = resolver
 }
-func (w *Worker) Run(ctx context.Context) {
-	ticker := time.NewTicker(w.interval)
-	defer ticker.Stop()
-	for {
-		if err := w.processOne(ctx); err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
-			slog.Error("workload orchestration step failed", "error", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
 func (w *Worker) processOne(ctx context.Context) error {
 	item, err := w.store.ClaimNext(ctx, w.workerID, w.claimDuration)
 	if err != nil {
 		return err
 	}
+	return w.processItem(ctx, item)
+}
+
+// processItem runs one step of a claimed workload.
+func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) error {
 	switch item.State {
 	case "REQUESTED":
 		return w.store.BeginScheduling(ctx, item)
@@ -481,9 +484,15 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 		deployCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 		defer cancel()
+		slog.Info("workload deployment attempt started", "workload_id", item.WorkloadID, "attempt", item.AttemptCount+1)
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
 			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", err)
+		}
+		// An Agent chooses this text. One of an unusual form is retried here,
+		// so it is never written to a row that would refuse it.
+		if !containerIDPattern.MatchString(containerID) {
+			return w.retry(ctx, item, "AGENT_RESPONSE_INVALID", errors.New("agent returned a container id of an invalid form"))
 		}
 		// ADR-045 Amendment 2 / AGENTS.md ("never report RUNNING before
 		// authoritative confirmation"): the Agent confirmed the container, and
@@ -491,7 +500,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		// that is visible as Active in FINALIZED storage. Anything else is a
 		// retry (the whole DEPLOYING step is idempotent: the Agent replays the
 		// deployment from its persisted mapping), never a RUNNING report.
-		activeCtx, activeCancel := context.WithTimeout(ctx, leaseActiveTimeout)
+		activeCtx, activeCancel := context.WithTimeout(ctx, w.activationBudget)
 		defer activeCancel()
 		if len(provider.PublicKey) != 32 {
 			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider public key is invalid"))
@@ -504,6 +513,8 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 		leaseBlocks := uint32((time.Duration(definition.DurationSeconds)*time.Second + w.blockTime - 1) / w.blockTime)
 		if _, err := w.leases.WaitLeaseActive(activeCtx, activeLeaseID, providerKey, item.ResourceHash, leaseBlocks); err != nil {
+			// Not active within this look: a retry, so the next pass looks
+			// again and the slot is free meanwhile.
 			return w.retry(ctx, item, "LEASE_NOT_ACTIVE", err)
 		}
 		if w.overlay != nil {
@@ -587,15 +598,23 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	attempt := item.AttemptCount + 1
 	if attempt >= w.retryPolicy.MaxAttempts {
 		terminal := fmt.Errorf("giving up after %d attempts (%s): %w", attempt, code, cause)
-		if err := w.store.MarkFailed(ctx, item, code, terminal.Error()); err != nil {
-			return err
+		recordCtx, cancelRecord := recordContext(ctx)
+		defer cancelRecord()
+		if err := w.store.MarkFailed(recordCtx, item, code, terminal.Error()); err != nil {
+			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 		}
-		return terminal
+		return recordedOutcome{terminal}
 	}
-	if err := w.store.RetryLater(ctx, item, code, cause.Error(), w.backoffFor(attempt)); err != nil {
-		return err
+	delay := w.backoffFor(attempt)
+	// Logged here, not only by the caller: a stop or deploy that keeps failing
+	// must show its code and its next try, without any secret in the message.
+	slog.Warn("workload step will retry", "workload_id", item.WorkloadID, "state", item.State, "error_code", code, "attempt", attempt, "retry_in", delay.String(), "error", logText(cause.Error()))
+	recordCtx, cancelRecord := recordContext(ctx)
+	defer cancelRecord()
+	if err := w.store.RetryLater(recordCtx, item, code, cause.Error(), delay); err != nil {
+		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 	}
-	return cause
+	return recordedOutcome{cause}
 }
 
 // backoffFor returns w.retryPolicy.BaseBackoff doubled per additional
@@ -919,3 +938,37 @@ func canonicalResourceHash(definition []byte, image string) [32]byte {
 	copy(result[:], hash.Sum(nil))
 	return result
 }
+
+// errOutcomeNotRecorded means a step ended but neither its result nor its
+// retry could be written. The worker then keeps the claim until it expires,
+// rather than running the same step again at the next tick.
+var errOutcomeNotRecorded = errors.New("workload outcome not recorded")
+
+// logText cuts an error text for a log line. An Agent chooses its text, so its
+// length is not trusted.
+func logText(message string) string {
+	if runes := []rune(message); len(runes) > logTextLimit {
+		return string(runes[:logTextLimit])
+	}
+	return message
+}
+
+// recordContext is the context a retry or a terminal failure is written with.
+// It outlives the step's own deadline and a shutdown, for at most a few
+// seconds, so a step that ran out of time still has its outcome recorded.
+func recordContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
+// recordedOutcome marks an error whose retry or terminal failure was written.
+// Its claim can be released; any other error leaves the claim to expire.
+type recordedOutcome struct{ cause error }
+
+func (e recordedOutcome) Error() string { return e.cause.Error() }
+func (e recordedOutcome) Unwrap() error { return e.cause }
+
+// containerIDPattern is the form of a container id the Agent may return.
+var containerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+// logTextLimit is the most characters of an error text one log line carries.
+const logTextLimit = 512
