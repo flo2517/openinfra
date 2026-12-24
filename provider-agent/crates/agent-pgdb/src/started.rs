@@ -55,17 +55,26 @@ impl ContainerEngine for GuardedEngine {
                     .to_string(),
             ));
         };
-        self.inner.start(container_id, mounts).await?;
-        let observed = self.inner.inspect(container_id).await?;
-        if !observed.running {
-            return Err(ExecutorError::StateConfirmation(container_id.to_string()));
-        }
-        if let Err(reason) = hook.started(container_id).await {
-            // The hook stops the container when it cannot apply the groups; this makes sure it is down.
+        // Any failure after the call to start (Docker may have started the container) stops it again, so a
+        // container is never left running without its groups (DP55).
+        let confirmed = match self.inner.start(container_id, mounts).await {
+            Err(error) => Err(error),
+            Ok(()) => match self.inner.inspect(container_id).await {
+                Err(error) => Err(error),
+                Ok(observed) if !observed.running => {
+                    Err(ExecutorError::StateConfirmation(container_id.to_string()))
+                }
+                Ok(_) => hook.started(container_id).await.map_err(|reason| {
+                    ExecutorError::Engine(format!(
+                        "the tenant's security groups are not applied: {reason}"
+                    ))
+                }),
+            },
+        };
+        if let Err(error) = confirmed {
+            // The hook stops a container it cannot give its groups; this makes sure it is down.
             let _ = self.inner.stop(container_id).await;
-            return Err(ExecutorError::Engine(format!(
-                "the tenant's security groups are not applied: {reason}"
-            )));
+            return Err(error);
         }
         Ok(())
     }
@@ -183,6 +192,10 @@ mod tests {
     #[derive(Default)]
     struct Recording {
         calls: Mutex<Vec<String>>,
+        /// The start errors after Docker has started the container.
+        start_fails: bool,
+        /// The inspect after the start errors.
+        inspect_fails: bool,
     }
 
     impl Recording {
@@ -198,6 +211,9 @@ mod tests {
         }
         async fn start(&self, _id: &str, _mounts: StartMounts<'_>) -> Result<(), ExecutorError> {
             self.calls.lock().unwrap().push("start".into());
+            if self.start_fails {
+                return Err(ExecutorError::Engine("the start errored".into()));
+            }
             Ok(())
         }
         async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -206,6 +222,9 @@ mod tests {
         }
         async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
             self.calls.lock().unwrap().push("inspect".into());
+            if self.inspect_fails {
+                return Err(ExecutorError::Engine("the inspect errored".into()));
+            }
             Ok(ContainerObservation {
                 running: true,
                 status: "running".into(),
@@ -249,6 +268,15 @@ mod tests {
         }
     }
 
+    /// The same log, for an engine with a failing start or inspect.
+    fn failing(start_fails: bool, inspect_fails: bool) -> Arc<Recording> {
+        Arc::new(Recording {
+            start_fails,
+            inspect_fails,
+            ..Default::default()
+        })
+    }
+
     fn guarded(log: &Arc<Recording>, fail: Option<bool>) -> GuardedEngine {
         let hook: Option<Arc<dyn StartedHook>> = fail.map(|fail| {
             Arc::new(Hook {
@@ -281,6 +309,33 @@ mod tests {
         let engine = guarded(&log, Some(true));
         assert!(engine.start("c", StartMounts::NoVolumes).await.is_err());
         assert_eq!(log.calls(), ["start", "inspect", "groups", "stop"]);
+    }
+
+    /// DP55: an inspect that fails after the start leaves the container stopped, with no groups.
+    #[tokio::test]
+    async fn dp55_a_failed_inspect_after_the_start_stops_the_container() {
+        let log = failing(false, true);
+        let engine = guarded(&log, Some(false));
+        assert!(engine.start("c", StartMounts::NoVolumes).await.is_err());
+        assert!(
+            log.calls().contains(&"stop".to_string()),
+            "{:?}",
+            log.calls()
+        );
+        assert!(!log.calls().contains(&"groups".to_string()));
+    }
+
+    /// DP55: a start that errors after Docker started the container leaves it stopped.
+    #[tokio::test]
+    async fn dp55_a_failed_start_after_docker_started_stops_the_container() {
+        let log = failing(true, false);
+        let engine = guarded(&log, Some(false));
+        assert!(engine.start("c", StartMounts::NoVolumes).await.is_err());
+        assert!(
+            log.calls().contains(&"stop".to_string()),
+            "{:?}",
+            log.calls()
+        );
     }
 
     #[tokio::test]
