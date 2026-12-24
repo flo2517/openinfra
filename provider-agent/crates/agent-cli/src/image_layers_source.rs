@@ -553,7 +553,13 @@ pub fn unused_blob_files(
     for image in image_refs.iter().filter(|image| image.starts_with(&prefix)) {
         let (_, manifest) = image.rsplit_once('@')?;
         let hex = manifest.strip_prefix("sha256:")?;
-        let bytes = std::fs::read(dir.join(hex)).ok()?;
+        // A record whose manifest is gone was already given back at its end: it needs nothing.
+        // Any other read error means what it names is unknown, so nothing is removed.
+        let bytes = match std::fs::read(dir.join(hex)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
         in_use.insert(manifest.to_string());
         in_use.extend(digests_named_in(&bytes));
     }
@@ -587,6 +593,15 @@ pub fn sweep_unused_at_start(
     state: &agent_core::local_state::LocalState,
     mirror: &str,
 ) -> usize {
+    // Partial files left by a crash are never completed: remove them before any fetch, so they
+    // stop counting in the stored bytes.
+    let partials = remove_partial_files(dir);
+    if partials > 0 {
+        tracing::info!(
+            partials,
+            "image layers: partial layer files removed at start"
+        );
+    }
     let Ok(records) = state.workloads() else {
         tracing::warn!(
             "image layers: the start sweep is skipped, the workload records are unreadable"
@@ -610,9 +625,51 @@ pub fn sweep_unused_at_start(
     removed
 }
 
+/// Removes every `.<hex>.<n>.partial` file in the layer directory. Returns how many went.
+pub fn remove_partial_files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_partial = name.starts_with('.') && name.ends_with(".partial");
+        if is_partial
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod start_sweep_tests {
     use super::*;
+
+    #[test]
+    fn a_record_whose_manifest_is_gone_needs_nothing_and_does_not_stop_the_sweep() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unused = hex('c');
+        std::fs::write(dir.path().join(&unused), b"unused").unwrap();
+        // The record's manifest was given back at its end: it is missing, not unreadable.
+        let images = vec![format!("127.0.0.1:5055/app@sha256:{}", hex('a'))];
+        let files = unused_blob_files(dir.path(), &images, "127.0.0.1:5055", 10)
+            .expect("a missing manifest is not an error");
+        assert_eq!(files, vec![dir.path().join(&unused)]);
+    }
+
+    #[test]
+    fn partial_files_are_removed_and_blobs_are_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let partial = format!(".{}.{:016x}.partial", hex('d'), 7u64);
+        std::fs::write(dir.path().join(&partial), b"half").unwrap();
+        std::fs::write(dir.path().join(hex('e')), b"whole").unwrap();
+        assert_eq!(remove_partial_files(dir.path()), 1);
+        assert!(!dir.path().join(&partial).exists());
+        assert!(dir.path().join(hex('e')).exists());
+    }
 
     fn hex(byte: char) -> String {
         std::iter::repeat_n(byte, 64).collect()
@@ -642,6 +699,8 @@ mod start_sweep_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let unused = hex('c');
         std::fs::write(dir.path().join(&unused), b"unused").unwrap();
+        // A manifest path that is a directory is a read error, not a missing manifest.
+        std::fs::create_dir(dir.path().join(hex('a'))).unwrap();
         let images = vec![format!("127.0.0.1:5055/app@sha256:{}", hex('a'))];
         assert!(unused_blob_files(dir.path(), &images, "127.0.0.1:5055", 10).is_none());
     }
