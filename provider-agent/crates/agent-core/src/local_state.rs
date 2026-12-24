@@ -2108,6 +2108,65 @@ impl LocalState {
         Ok(())
     }
 
+    /// ADR-075 Amendment 1, the tenant's stop: every managed database of `lease_id` that is still starting
+    /// or running keeps its volume for the retention period and becomes Retained. Each step is recorded
+    /// before the next: the retention first, then the phase. A Retained database is never started again by
+    /// the start loop, and its data stays. Returns the databases it retained.
+    pub fn retain_databases_of_lease(
+        &self,
+        lease_id: &str,
+        until_unix: i64,
+    ) -> Result<Vec<String>, LocalStateError> {
+        let ids: Vec<String> = self
+            .workloads()?
+            .into_iter()
+            .filter(|record| {
+                is_database_record_id(&record.workload_id)
+                    && record.lease_id == lease_id
+                    && matches!(
+                        record.phase,
+                        WorkloadPhase::Starting | WorkloadPhase::Running
+                    )
+            })
+            .map(|record| record.workload_id)
+            .collect();
+        for id in &ids {
+            // A database without a retention entry is not stopped: its data has no retention to keep it.
+            if self.retain_volume_until(id, until_unix)?.is_none() {
+                return Err(LocalStateError::WorkloadConflict(format!(
+                    "{id} has no volume retention: it is not stopped"
+                )));
+            }
+            let mut record = self.workload(id)?;
+            record.phase = WorkloadPhase::Retained;
+            self.store_workload(&record)?;
+        }
+        Ok(ids)
+    }
+
+    /// ADR-058: names the managed database's container as the workload's own container, so the lease's
+    /// consumers find the container that runs. The workload is Starting with that container from now on.
+    pub fn attach_database_container(
+        &self,
+        workload_id: &str,
+        container_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        record.container_id = Some(container_id.to_string());
+        record.phase = WorkloadPhase::Starting;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn workloads(&self) -> Result<Vec<WorkloadRecord>, LocalStateError> {
         self.workloads
             .iter()
@@ -2994,6 +3053,98 @@ mod tests {
         }
         let state = LocalState::open_bounded(&path).expect("reopen again");
         assert!(state.functions().expect("read").is_empty());
+    }
+
+    /// ADR-058 / ADR-075 Amendment 1: a tenant's stop retains the lease's managed databases (data kept,
+    /// Retained, retention set) and leaves every other record alone. A Retained database is not running, so
+    /// the start loop starts only Starting or Running records.
+    #[test]
+    fn a_tenant_stop_retains_the_databases_of_its_lease_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let record = |id: &str, lease: &str, phase: WorkloadPhase| WorkloadRecord {
+            chain: None,
+            tenant: None,
+            volume_uuid: None,
+            tenant_key: None,
+            tenant_network: false,
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: lease.to_string(),
+            image: "example:tag".to_string(),
+            spec_hash: [1; 32],
+            container_id: Some(format!("c-{id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        };
+        let db = "pgdb-6f1d2c3e-0000-4000-8000-000000000002";
+        let other_db = "pgdb-6f1d2c3e-0000-4000-8000-000000000003";
+        state
+            .reserve_workload(&record(db, "7", WorkloadPhase::Starting), 10)
+            .expect("reserve");
+        state
+            .store_workload(&record(db, "7", WorkloadPhase::Running))
+            .expect("store");
+        state
+            .reserve_workload(&record(other_db, "8", WorkloadPhase::Running), 10)
+            .expect("reserve");
+        state
+            .reserve_workload(&record("tenant", "7", WorkloadPhase::Running), 10)
+            .expect("reserve");
+
+        for id in [db, other_db] {
+            state
+                .begin_volume_retention(
+                    id,
+                    &VolumeRetention {
+                        tenant: [9; 32],
+                        volume_name: format!("vol-{id}"),
+                        retained_until: None,
+                        volume_bytes: 1,
+                    },
+                )
+                .expect("retention");
+        }
+        let retained = state.retain_databases_of_lease("7", 42).expect("retain");
+        assert_eq!(retained, vec![db.to_string()]);
+        assert_eq!(
+            state.workload(db).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert_eq!(
+            state.workload(other_db).expect("other").phase,
+            WorkloadPhase::Running
+        );
+        assert_eq!(
+            state.workload("tenant").expect("tenant").phase,
+            WorkloadPhase::Running
+        );
+        let until = |id: &str| {
+            state
+                .volume_retentions()
+                .expect("retentions")
+                .into_iter()
+                .find(|(key, _)| key == id)
+                .and_then(|(_, retention)| retention.retained_until)
+        };
+        assert_eq!(
+            until(db),
+            Some(42),
+            "the database's volume is retained until the deadline"
+        );
+        assert_eq!(
+            until(other_db),
+            None,
+            "another lease's database keeps its own retention"
+        );
     }
 }
 
