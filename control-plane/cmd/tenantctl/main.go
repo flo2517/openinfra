@@ -272,7 +272,7 @@ func run(args []string) error {
 	// ADR-052 Stage 0: the Agent refuses a tag-only image, because a tag can
 	// move after the spec is signed. Refuse it here too, before the wallet is
 	// read, with the same shape internal/workloadapi enforces (digestImage).
-	if !pinnedImage.MatchString(*image) {
+	if function == nil && !pinnedImage.MatchString(*image) {
 		return errors.New("--image must be pinned as name@sha256:<64 lowercase hex>, not a tag (resolve it with: docker inspect --format '{{index .RepoDigests 0}}' <ref>)")
 	}
 
