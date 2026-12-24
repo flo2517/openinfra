@@ -269,15 +269,22 @@ func (v *Validator) Serve(ctx context.Context, listener net.Listener) error {
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: pki.CurvePreferences(),
 		Certificates:     []tls.Certificate{v.certificate},
-		// A node's certificate is self-signed: VerifyConnection checks its key
-		// against the registry's, and TLS proves the node holds it.
-		ClientAuth: tls.RequireAnyClientCert,
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if err := pki.RequireEd25519Leaf(state); err != nil {
+		// A node's certificate is self-signed: there is no authority to chain
+		// it to. Its key is checked against the registry's, and TLS proves the
+		// node holds it. No session is resumed, so the check runs each time;
+		// Attend checks the key again.
+		ClientAuth:             tls.RequireAnyClientCert,
+		VerifyConnection:       pki.RequireEd25519Leaf,
+		SessionTicketsDisabled: true,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("storagevalidator: no certificate")
+			}
+			certificate, err := x509.ParseCertificate(raw[0])
+			if err != nil {
 				return err
 			}
-			key, _ := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-			if v.expected(key) == nil {
+			if key, ok := certificate.PublicKey.(ed25519.PublicKey); !ok || v.expected(key) == nil {
 				return errors.New("storagevalidator: not a node expected here")
 			}
 			return nil
