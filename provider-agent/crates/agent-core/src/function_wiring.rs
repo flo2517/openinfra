@@ -18,6 +18,24 @@ pub fn function_fetch(
     live: LeaseLiveness,
 ) -> LayerFunctionFetch {
     LayerFunctionFetch {
+        sources: crate::layer_fetch::fixed_sources(sources),
+        dest_dir,
+        limits,
+        registry,
+        live,
+    }
+}
+
+/// The same adapter over a per-deployment source factory: each fetch asks the factory for its
+/// own sources, so one lease's sources never serve another (ADR-077 storage source).
+pub fn function_fetch_with_factory(
+    sources: Arc<dyn crate::layer_fetch::LayerSourceFactory>,
+    dest_dir: PathBuf,
+    limits: ImageLimits,
+    registry: Arc<RwLock<LeaseLayers>>,
+    live: LeaseLiveness,
+) -> LayerFunctionFetch {
+    LayerFunctionFetch {
         sources,
         dest_dir,
         limits,

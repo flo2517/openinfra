@@ -332,6 +332,10 @@ dev-clean:
 	# contract in both directions (stale config removed; identity.key and
 	# the rest of the state directory never touched).
 	deployments/scripts/reset-generated-agent-config.sh
+	# The next dev-up makes a new funder. Its account is in the genesis state,
+	# so the new chain has a genesis hash of its own: with the old one, signed
+	# messages and the Agent's records of the old chain would still fit it.
+	rm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex
 
 e2e:
 	test -x tests/e2e/run.sh
