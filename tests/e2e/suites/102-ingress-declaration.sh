@@ -341,7 +341,13 @@ sleep 5
 # The gateway's own answer for a lease with no route: it closes the connection without an HTTP answer
 # (curl prints 000) and logs "no routable replica". Both are checked, and the process must still be
 # alive, so a gateway that died cannot pass as a refusal.
-no_route_count() { grep -c 'connection closed, no routable replica' "$gateway_log" 2>/dev/null || true; }
+# One line per minute and reason (CF23): a refusal counts as its line or as the minute's count.
+no_route_count() {
+  local lines counts
+  lines="$(grep -c 'connection closed, no routable replica' "$gateway_log" 2>/dev/null || true)"
+  counts="$(grep -c 'more no-replica refusals' "$gateway_log" 2>/dev/null || true)"
+  echo $((lines + counts))
+}
 no_route_before="$(no_route_count)"
 route_no_route() {
   curl -s -o /dev/null --max-time 20 "http://127.0.0.1:${gateway_port}/" || true
@@ -358,7 +364,15 @@ log "after the withdrawal the gateway closed the connection (000), logged no rou
 other_seed="$stack_dir/other.key"
 head -c 32 /dev/urandom >"$other_seed" && chmod 600 "$other_seed"
 other_state="$stack_dir/other-state.json"
-other_refusals_before="$(grep -c "intake refused a declaration for lease $lease: the key is not the lease's consumer" "$gateway_log" || true)"
+# The gateway writes one line per refusal reason and minute and counts the rest; the count is
+# written when the minute ends (CF23). A refusal is therefore seen as its own line or in that count.
+consumer_refusals() {
+  local lines counts
+  lines="$(grep -c "intake refused a declaration for lease $lease: the key is not the lease's consumer" "$gateway_log" || true)"
+  counts="$(grep -c "more the key is not the lease's consumer refusals" "$gateway_log" || true)"
+  echo $((lines + counts))
+}
+other_refusals_before="$(consumer_refusals)"
 other_out="$(ingress declare --wallet "$other_seed" --chain "$chain_rpc" --mailbox "$mailbox_url" \
   --intake "$intake_url" --lease "$lease" --state "$other_state" --genesis "$genesis" \
   --gateway "$gw_account" --label shop --port 8080 --expiry "$expiry")" \
@@ -366,8 +380,8 @@ other_out="$(ingress declare --wallet "$other_seed" --chain "$chain_rpc" --mailb
 # The refusal must be the consumer check: the intake answers 409 and logs that reason for this lease.
 grep -q "gateway intake answered 409" <<<"$other_out" \
   || fail "a declaration by another wallet was not refused by the intake with 409: $other_out"
-other_refusals_after="$(grep -c "intake refused a declaration for lease $lease: the key is not the lease's consumer" "$gateway_log" || true)"
-[[ "$other_refusals_after" -gt "$other_refusals_before" ]] \
+consumer_refusal_logged() { [[ "$(consumer_refusals)" -gt "$other_refusals_before" ]]; }
+wait_until 90 5 "the gateway to log the consumer refusal for lease $lease" consumer_refusal_logged \
   || fail "the gateway did not log the consumer refusal for lease $lease"
 log "a declaration by another wallet for lease $lease: refused by the consumer check (409)"
 
