@@ -2,7 +2,8 @@ package ownname
 
 import (
 	"context"
-	"errors"
+	"crypto/rand"
+	"encoding/binary"
 	"net"
 	"sync"
 	"time"
@@ -14,42 +15,105 @@ type Querier interface {
 	Query(ctx context.Context, name string) Reply
 }
 
-// NetResolver asks one resolver at Addr (host:port) with the standard library.
-// It is for loopback tests in slice 2; DNS over an authenticated channel is slice 3.
+// NetResolver asks one resolver at Addr (host:port) over UDP with the wire format
+// of wire.go. It is for loopback tests in slice 2; DNS over an authenticated
+// channel is slice 3.
 type NetResolver struct {
 	Addr    string
 	Timeout time.Duration
 }
 
-// Query returns the TXT records of name as Records (each record's pieces joined
-// with nothing between them, by the resolver library), or silence on error.
-func (r NetResolver) Query(ctx context.Context, name string) Reply {
-	timeout := r.Timeout
-	if timeout == 0 {
-		timeout = 2 * time.Second
+func (r NetResolver) timeout() time.Duration {
+	if r.Timeout == 0 {
+		return 2 * time.Second
 	}
-	res := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "udp", r.Addr)
-		},
+	return r.Timeout
+}
+
+// exchange sends one question and returns the parsed response, or an error for silence.
+func (r NetResolver) exchange(ctx context.Context, name string, qtype uint16) (response, error) {
+	var idb [2]byte
+	if _, err := rand.Read(idb[:]); err != nil {
+		return response{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	txts, err := res.LookupTXT(ctx, name)
+	id := binary.BigEndian.Uint16(idb[:])
+	q, err := buildQuery(id, name, qtype)
 	if err != nil {
-		var de *net.DNSError
-		if errors.As(err, &de) && de.IsNotFound {
-			return Reply{Answered: true} // no such name: a present "absent" answer
+		return response{}, err
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "udp", r.Addr)
+	if err != nil {
+		return response{}, err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(r.timeout())
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write(q); err != nil {
+		return response{}, err
+	}
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return response{}, err
 		}
-		return Reply{} // silence
+		resp, err := parseResponse(buf[:n], id)
+		if err != nil {
+			continue // a stray or malformed datagram is not the answer
+		}
+		return resp, nil
 	}
-	records := make([][]string, 0, len(txts))
-	for _, t := range txts {
-		records = append(records, []string{t})
+}
+
+// Query returns the TXT records and the CNAME flag of name at this resolver.
+// Silence (timeout, error) gives Answered false.
+func (r NetResolver) Query(ctx context.Context, name string) Reply {
+	cname, cerr := r.exchange(ctx, name, typeCNAME)
+	if cerr != nil {
+		return Reply{}
 	}
-	return Reply{Answered: true, Records: records}
+	if cname.rcode == 2 {
+		return Reply{Answered: true, Servfail: true}
+	}
+	for _, a := range cname.answers {
+		if a.typ == typeCNAME {
+			return Reply{Answered: true, CNAME: true, AD: cname.ad}
+		}
+	}
+	txt, err := r.exchange(ctx, name, typeTXT)
+	if err != nil {
+		return Reply{}
+	}
+	if txt.rcode == 2 {
+		return Reply{Answered: true, Servfail: true, AD: txt.ad}
+	}
+	reply := Reply{Answered: true, AD: txt.ad}
+	if txt.rcode == 3 {
+		return reply // no such name: absent
+	}
+	for _, a := range txt.answers {
+		if a.typ == typeTXT {
+			reply.Records = append(reply.Records, a.pieces)
+		}
+	}
+	return reply
+}
+
+// IsCNAME reports whether name is a CNAME at this resolver. The second result is
+// false when the resolver did not answer. It is used for the full name, which must
+// not be a CNAME when a declaration is recorded (ADR-082 Amendment 1).
+func (r NetResolver) IsCNAME(ctx context.Context, name string) (cname bool, answered bool) {
+	resp, err := r.exchange(ctx, name, typeCNAME)
+	if err != nil {
+		return false, false
+	}
+	for _, a := range resp.answers {
+		if a.typ == typeCNAME {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // CheckName asks exactly three queriers for the record name and agrees the answer for want.
