@@ -235,6 +235,25 @@ func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvide
 	return stopKeepingDataResult(response, err)
 }
 
+// StopAndDelete stops a workload for good, and the Agent deletes its volumes:
+// only for a stop its tenant asked for. It is safe to send twice, and a workload
+// the Agent does not know is stopped.
+func (c *Client) StopAndDelete(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+	connection, client, err := c.ConnectVerified(ctx, provider)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	response, err := client.Stop(ctx, &agentv1.StopRequest{WorkloadId: workloadID})
+	if err != nil {
+		return fmt.Errorf("stop workload on Agent: %w", err)
+	}
+	if !response.Success {
+		return fmt.Errorf("Agent rejected stop: %s", response.Error)
+	}
+	return nil
+}
+
 // stopKeepingDataResult reads the answer to the call itself. The same Agent has
 // just answered GetAgentInfo to this caller, so a refusal is about the method.
 func stopKeepingDataResult(response *agentv1.StopKeepingDataResponse, err error) error {

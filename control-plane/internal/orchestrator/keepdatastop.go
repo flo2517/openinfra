@@ -27,16 +27,18 @@ const (
 // KeepDataStopStore is the stopper's view of the workload store.
 type KeepDataStopStore interface {
 	ListKeepDataStops(ctx context.Context, providerIDs []string, perProvider int) ([]workloadapi.KeepDataStop, error)
-	MarkKeepDataStop(ctx context.Context, workloadID string, finished bool) error
+	MarkKeepDataStop(ctx context.Context, stop workloadapi.KeepDataStop, finished bool) error
 }
 
 // KeepDataStopClient sends the stop to an Agent.
 type KeepDataStopClient interface {
 	StopKeepingData(ctx context.Context, provider agentmanager.RegisteredProvider, workloadID string) error
+	StopAndDelete(ctx context.Context, provider agentmanager.RegisteredProvider, workloadID string) error
 }
 
 // KeepDataStopper stops the containers of workloads the worker gave up on, and
-// keeps their volumes, so that nobody goes on paying for them. A stop stays
+// keeps their volumes, so that nobody goes on paying for them. Once the tenant
+// has asked for the stop of such a workload, its volumes go too. A stop stays
 // recorded until the Agent has answered. It is safe to send twice.
 type KeepDataStopper struct {
 	store     KeepDataStopStore
@@ -105,8 +107,8 @@ func (s *KeepDataStopper) sendAll(ctx context.Context, provider agentmanager.Reg
 		if turn.Err() != nil {
 			return
 		}
-		finished := s.send(turn, provider, stop.WorkloadID)
-		if err := s.store.MarkKeepDataStop(ctx, stop.WorkloadID, finished); err != nil {
+		finished := s.send(turn, provider, stop)
+		if err := s.store.MarkKeepDataStop(ctx, stop, finished); err != nil {
 			slog.Error("could not record a stop that keeps the data; it will be sent again", "workload_id", stop.WorkloadID, "error", err)
 		}
 		if !finished {
@@ -116,9 +118,17 @@ func (s *KeepDataStopper) sendAll(ctx context.Context, provider agentmanager.Reg
 }
 
 // send returns whether the Agent gave its last word.
-func (s *KeepDataStopper) send(ctx context.Context, provider agentmanager.RegisteredProvider, workloadID string) bool {
-	err := s.client.StopKeepingData(ctx, provider, workloadID)
-	log := slog.With("workload_id", workloadID, "provider_id", provider.ProviderID)
+func (s *KeepDataStopper) send(ctx context.Context, provider agentmanager.RegisteredProvider, stop workloadapi.KeepDataStop) bool {
+	log := slog.With("workload_id", stop.WorkloadID, "provider_id", provider.ProviderID)
+	if stop.TenantAsked {
+		if err := s.client.StopAndDelete(ctx, provider, stop.WorkloadID); err != nil {
+			log.Warn("a tenant's stop of a failed workload did not finish on the Agent; it will be sent again", "error", err)
+			return false
+		}
+		log.Info("stopped a failed workload for its tenant; its volumes are deleted")
+		return true
+	}
+	err := s.client.StopKeepingData(ctx, provider, stop.WorkloadID)
 	switch {
 	case err == nil:
 		log.Info("stopped a workload given up on; its volumes are kept")

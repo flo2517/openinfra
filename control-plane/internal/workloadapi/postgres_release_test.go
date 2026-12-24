@@ -206,23 +206,23 @@ func TestGivingUpAfterADeployRecordsAStopThatKeepsTheData(t *testing.T) {
 	if absent, err := repository.ListKeepDataStops(ctx, []string{"provider-b"}, 10); err != nil || len(absent) != 0 {
 		t.Fatalf("another provider's stops = %v, err = %v", absent, err)
 	}
-	if err := repository.MarkKeepDataStop(ctx, third, true); err != nil {
+	if err := repository.MarkKeepDataStop(ctx, workloadapi.KeepDataStop{WorkloadID: third}, true); err != nil {
 		t.Fatal(err)
 	}
 	// The janitor being done with the lease does not end the stop.
 	if err := repository.MarkLeaseReleased(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.MarkKeepDataStop(ctx, first, false); err != nil {
+	if err := repository.MarkKeepDataStop(ctx, workloadapi.KeepDataStop{WorkloadID: first}, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := due(); !slices.Equal(got, []string{second, first}) {
 		t.Fatalf("due = %v, want the one tried last at the end", got)
 	}
-	if err := repository.MarkKeepDataStop(ctx, second, true); err != nil {
+	if err := repository.MarkKeepDataStop(ctx, workloadapi.KeepDataStop{WorkloadID: second}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.MarkKeepDataStop(ctx, second, false); err != nil {
+	if err := repository.MarkKeepDataStop(ctx, workloadapi.KeepDataStop{WorkloadID: second}, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := due(); !slices.Equal(got, []string{first}) {
@@ -255,5 +255,66 @@ func TestKeepDataStopsAreListedPerProvider(t *testing.T) {
 	}
 	if want := []string{"provider-a", "provider-a", "provider-b"}; !slices.Equal(providers, want) {
 		t.Fatalf("providers = %v, want %v", providers, want)
+	}
+}
+
+// The tenant's stop of a failed workload has to reach the Agent, also when a
+// stop that keeps the data is under way or was answered before.
+func TestATenantsStopOfAFailedWorkloadIsRecorded(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	failed := insertWorkloadWithLease(t, ctx, pool, "FAILED", 1)
+	stopped := insertWorkloadWithLease(t, ctx, pool, "STOPPED", 2)
+	owner, project := uuid.NewString(), uuid.NewString()
+	due := func() []workloadapi.KeepDataStop {
+		t.Helper()
+		stops, err := repository.ListKeepDataStops(ctx, []string{"provider-a"}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stops
+	}
+	for _, stop := range []func(id, request string) (workloadapi.Workload, error){
+		func(id, request string) (workloadapi.Workload, error) {
+			return repository.RequestStop(ctx, id, request, owner, time.Now())
+		},
+		func(id, request string) (workloadapi.Workload, error) {
+			return repository.RequestStopByProject(ctx, id, request, project, time.Now())
+		},
+	} {
+		if _, err := pool.Exec(ctx, `INSERT INTO users (user_id, display_name) VALUES ($1, 'tenant') ON CONFLICT DO NOTHING`, owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO projects (project_id, name) VALUES ($1::uuid, $1::text) ON CONFLICT DO NOTHING`, project); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workloads SET owner_id=$1, project_id=$2, stop_request_id=NULL, keep_data_stop_due_at=NULL`, owner, project); err != nil {
+			t.Fatal(err)
+		}
+		if got := due(); len(got) != 0 {
+			t.Fatalf("due before the tenant's stop: %v", got)
+		}
+		for _, id := range []string{failed, stopped} {
+			if _, err := stop(id, uuid.NewString()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := []workloadapi.KeepDataStop{{WorkloadID: failed, ProviderID: "provider-a", TenantAsked: true}}
+		if got := due(); !slices.Equal(got, want) {
+			t.Fatalf("due = %v, want %v", got, want)
+		}
+		// A try that kept the data ends after the tenant asked.
+		if err := repository.MarkKeepDataStop(ctx, workloadapi.KeepDataStop{WorkloadID: failed}, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := due(); !slices.Equal(got, want) {
+			t.Fatalf("due = %v, want the tenant's stop still to be sent", got)
+		}
+		if err := repository.MarkKeepDataStop(ctx, want[0], true); err != nil {
+			t.Fatal(err)
+		}
+		if got := due(); len(got) != 0 {
+			t.Fatalf("due = %v after the Agent answered", got)
+		}
 	}
 }

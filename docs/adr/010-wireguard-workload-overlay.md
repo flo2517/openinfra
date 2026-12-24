@@ -34,7 +34,9 @@ recorded with the failure, and sent at each sweep (15 seconds) in which the
 provider has a fresh heartbeat, until the Agent answers. Providers are asked side by
 side, so one that does not answer delays only its own stops. An Agent too old for
 that call refuses it; the Control Plane logs it once and does not ask again, and
-the container then runs until the tenant's stop or the lease's end. RUNNING is
+the container then runs until the tenant's stop or the lease's end. Once the
+tenant asks for the stop, before or after the failure, a plain `Stop` is sent the
+same way and the volumes are deleted. RUNNING is
 never persisted with a partial overlay, so with an overlay configured only the
 orchestrator sets it, never an Agent's heartbeat. Stop
 revokes the namespace attachment and peer before the Lease is completed.

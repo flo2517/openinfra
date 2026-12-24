@@ -600,6 +600,10 @@ been read as a promise of two new calls. This amendment says what it requires.
    watcher's sweep, #438). A terminal lease also takes the container and its volumes away. A dispute
    does not: the container is stopped for good, and its volumes stay until the tenant's stop, the
    ruling or the lease's end, because a dispute is what a tenant opens when a workload went wrong.
+   What a failed or lost workload left goes in the same sweep only when the lease is `Completed` and
+   its consumer is the tenant whose signed spec was deployed. For a lease held by another account, such
+   as a Control Plane's, the Agent cannot tell why it ended: it keeps the data until a `Stop` or the
+   recorded term.
    This is accepted by the coordinator under the owner's delegation, 2026-12-24. The provider is not
    paid for the disk it holds in that time: storage is not measured today, for any workload.
    **The tenant cannot read that data.** The container never starts again, and a snapshot needs an
