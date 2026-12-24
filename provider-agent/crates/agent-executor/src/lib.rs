@@ -2470,6 +2470,13 @@ impl DockerExecutor {
             self.erase_secrets(workload_id);
             self.discard_container(&mut record).await;
             self.save_workload(&record)?;
+            // Not answered as done: whoever asked has to ask again.
+            if let Some(container_id) = record.container_id {
+                return Err(ExecutorError::Engine(format!(
+                    "the container {container_id} of a failed workload could not be removed"
+                ))
+                .into());
+            }
             return Ok(());
         }
         record.phase = WorkloadPhase::Stopping;
@@ -7808,7 +7815,11 @@ mod tests {
         let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, new_request()).await;
         set(&engine.fail_remove, true);
 
-        executor.stop(&workload_id).await.expect("stop");
+        // Whoever asked has to know that it is not done, to ask again.
+        executor
+            .stop(&workload_id)
+            .await
+            .expect_err("the container stays");
 
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Failed);

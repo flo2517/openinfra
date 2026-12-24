@@ -24,10 +24,10 @@ func (s *keepDataStops) ListKeepDataStops(_ context.Context, providerIDs []strin
 		return !slices.Contains(providerIDs, stop.ProviderID)
 	}), nil
 }
-func (s *keepDataStops) MarkKeepDataStop(_ context.Context, workloadID string, finished bool) error {
+func (s *keepDataStops) MarkKeepDataStop(_ context.Context, tried workloadapi.KeepDataStop, finished bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	i := slices.IndexFunc(s.due, func(stop workloadapi.KeepDataStop) bool { return stop.WorkloadID == workloadID })
+	i := slices.IndexFunc(s.due, func(stop workloadapi.KeepDataStop) bool { return stop.WorkloadID == tried.WorkloadID })
 	stop := s.due[i]
 	s.due = slices.Delete(s.due, i, i+1)
 	if !finished {
@@ -40,7 +40,9 @@ type keepDataClient struct {
 	mu   sync.Mutex
 	errs map[string]error
 	sent []string
-	wait func(workloadID string)
+	// deleted are the ones sent as a stop that deletes the volumes.
+	deleted []string
+	wait    func(workloadID string)
 }
 
 func (c *keepDataClient) StopKeepingData(_ context.Context, _ agentmanager.RegisteredProvider, workloadID string) error {
@@ -51,6 +53,37 @@ func (c *keepDataClient) StopKeepingData(_ context.Context, _ agentmanager.Regis
 	defer c.mu.Unlock()
 	c.sent = append(c.sent, workloadID)
 	return c.errs[workloadID]
+}
+
+func (c *keepDataClient) StopAndDelete(_ context.Context, _ agentmanager.RegisteredProvider, workloadID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deleted = append(c.deleted, workloadID)
+	return c.errs[workloadID]
+}
+
+func TestOnlyATenantsStopDeletesTheVolumes(t *testing.T) {
+	store := &keepDataStops{due: []workloadapi.KeepDataStop{
+		{WorkloadID: "given-up", ProviderID: "a"},
+		{WorkloadID: "tenant-stop", ProviderID: "a", TenantAsked: true},
+	}}
+	client := &keepDataClient{errs: map[string]error{"tenant-stop": errors.New("connection lost")}}
+	provider := staticDirectory{{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "a"}}}
+	// The provider is away, then its connection is lost, then it answers.
+	for _, directory := range []staticDirectory{nil, provider, provider} {
+		if len(client.deleted) == 1 {
+			client.errs = nil
+		}
+		if err := NewKeepDataStopper(store, directory, client).Sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(client.sent, []string{"given-up"}) || !slices.Equal(client.deleted, []string{"tenant-stop", "tenant-stop"}) {
+		t.Fatalf("kept %v, deleted %v", client.sent, client.deleted)
+	}
+	if len(store.due) != 0 {
+		t.Fatalf("still due: %v", store.due)
+	}
 }
 
 func TestAStopThatKeepsTheDataIsSentUntilTheAgentAnswers(t *testing.T) {

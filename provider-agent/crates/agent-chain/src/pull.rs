@@ -271,6 +271,13 @@ pub trait LeaseActions: Send + Sync {
     fn record_lease_completed(&self, _workload_id: &str, _lease_id: u64) {}
 }
 
+/// A workload that no longer runs and may have left data: not a database, whose
+/// volume has its own retention (ADR-075).
+fn keeps_data(record: &agent_core::local_state::WorkloadRecord) -> bool {
+    matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost)
+        && !agent_core::local_state::is_database_record_id(&record.workload_id)
+}
+
 /// The pull watcher (ADR-044 §4). Constructed by agent-cli in
 /// `chain_mode = pull` from the same configured [`ChainVerifier`] the verify
 /// path uses, the Agent's 32-byte chain account, its durable
@@ -368,6 +375,11 @@ impl PullWatcher {
     /// is disputed is stopped and keeps its data. Per-workload
     /// failures are logged and retried on the next cycle, never silent.
     /// Returns how many containers were stopped this pass.
+    ///
+    /// What a failed or lost workload left goes as well once its tenant ended
+    /// the lease. Only a lease the tenant signed itself says so: a lease in
+    /// another account's name may have been ended for another reason, so its
+    /// data stays until a stop or the recorded term.
     async fn stop_finished_leases(&self) -> Result<usize, String> {
         let Some(stop) = self.actions.as_ref() else {
             return Ok(0);
@@ -380,7 +392,10 @@ impl PullWatcher {
         for record in records {
             // The lease of its number may be another chain's: only the end of its
             // own term, which the executor watches, stops a workload like that.
-            if record.phase != WorkloadPhase::Running || !self.local_state.is_named(&record) {
+            let kept = keeps_data(&record);
+            if (record.phase != WorkloadPhase::Running && !kept)
+                || !self.local_state.is_named(&record)
+            {
                 continue;
             }
             let Ok(lease_id) = record.lease_id.parse::<u64>() else {
@@ -394,6 +409,37 @@ impl PullWatcher {
                     continue;
                 }
             };
+            if kept {
+                if lease.state != LeaseState::Completed || record.tenant != Some(lease.consumer) {
+                    continue;
+                }
+                // The Agent itself closed the lease of a retired one, and the
+                // closer removes it.
+                match self.local_state.is_retired(&record.workload_id) {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(error) => {
+                        warn!(lease_id, %error, "pull watcher: the retired mark could not be read; retrying next cycle");
+                        continue;
+                    }
+                }
+                // The executor's record says what is left: it is asked again
+                // until nothing is.
+                match stop.stop_workload(&record.workload_id).await {
+                    Ok(()) => info!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        "pull watcher: the tenant ended the lease of a failed workload; its kept data is removed"
+                    ),
+                    Err(error) => warn!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        %error,
+                        "pull watcher: the kept data of a failed workload could not be removed; retrying next cycle"
+                    ),
+                }
+                continue;
+            }
             let ended = match lease.state {
                 LeaseState::Completed | LeaseState::Expired => true,
                 // A dispute never goes back to Active, but the term is not over.
@@ -1861,6 +1907,114 @@ mod tests {
             "nothing is removed"
         );
         assert!(stop.ended.lock().unwrap().is_empty());
+    }
+
+    /// The first look at the chain is after the lease ended, as for an Agent
+    /// that was away.
+    #[tokio::test]
+    async fn kept_data_goes_only_when_the_tenant_ended_its_own_lease() {
+        let tenant = [0x22; 32];
+        let other = [0x23; 32];
+        for (phase, state, signer, removed) in [
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Completed,
+                Some(tenant),
+                true,
+            ),
+            (
+                WorkloadPhase::Lost,
+                LeaseState::Completed,
+                Some(tenant),
+                true,
+            ),
+            // Pushed by a Control Plane, whose account holds the lease.
+            (WorkloadPhase::Failed, LeaseState::Completed, None, false),
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Completed,
+                Some(other),
+                false,
+            ),
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Disputed,
+                Some(tenant),
+                false,
+            ),
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Active,
+                Some(tenant),
+                false,
+            ),
+            // The recorded term removes it, with its own clock tolerance.
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Expired,
+                Some(tenant),
+                false,
+            ),
+        ] {
+            let fx = fixture(0x7a);
+            for id in ["w1", "pgdb-00000000-0000-4000-8000-000000000001"] {
+                reserve_local(&fx.local_state, id, 42);
+                let mut record = fx.local_state.workload(id).expect("record");
+                record.phase = phase;
+                record.tenant = signer;
+                fx.local_state.store_workload(&record).expect("store");
+            }
+            fx.chain.with_lease(
+                42,
+                &Lease {
+                    state,
+                    ..active_lease(fx.account)
+                },
+            );
+            let stop = Arc::new(RecordingStop::default());
+            let watcher = PullWatcher {
+                actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+                ..fx.watcher
+            };
+
+            watcher.stop_finished_leases().await.expect("sweep");
+
+            let expected: &[&str] = if removed { &["w1"] } else { &[] };
+            assert_eq!(
+                *stop.stopped.lock().unwrap(),
+                expected,
+                "{phase:?} {state:?} {signer:?}"
+            );
+            assert!(stop.disputed.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The closing of its escrow ended that lease, not the tenant.
+    #[tokio::test]
+    async fn a_retired_workload_is_left_to_the_closer() {
+        let fx = fixture(0x7b);
+        reserve_local(&fx.local_state, "w1", 42);
+        let mut record = fx.local_state.workload("w1").expect("record");
+        record.phase = WorkloadPhase::Failed;
+        record.tenant = Some([0x22; 32]);
+        fx.local_state.store_workload(&record).expect("store");
+        fx.local_state.retire_workload("w1").expect("retire");
+        fx.chain.with_lease(
+            42,
+            &Lease {
+                state: LeaseState::Completed,
+                ..active_lease(fx.account)
+            },
+        );
+        let stop = Arc::new(RecordingStop::default());
+        let watcher = PullWatcher {
+            actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+            ..fx.watcher
+        };
+
+        watcher.stop_finished_leases().await.expect("sweep");
+
+        assert!(stop.stopped.lock().unwrap().is_empty());
     }
 
     /// The other chain has a lease of the same number for this provider, and is
