@@ -1117,3 +1117,16 @@ func scanWorkload(row scanner) (Workload, error) {
 func (r *PostgresRepository) MarkStoppedLeaseDeferred(ctx context.Context, item Workload, leaseID uint64) error {
 	return r.markStopped(ctx, item, &leaseID, markStoppedDeferredSQL)
 }
+
+// DeployingLease returns the lease of a DEPLOYING workload the provider owns.
+func (r *PostgresRepository) DeployingLease(ctx context.Context, workloadID, providerID string) (uint64, bool, error) {
+	var leaseID int64
+	err := r.pool.QueryRow(ctx, `SELECT lease_id FROM workloads WHERE workload_id=$1 AND provider_id=$2 AND state='DEPLOYING' AND lease_id IS NOT NULL`, workloadID, providerID).Scan(&leaseID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return uint64(leaseID), true, nil
+}
