@@ -1718,8 +1718,8 @@ mod unreachable_tests {
             lease: 1,
         };
         let first = Instant::now();
-        assert_eq!(slots.note_unreachable(key.clone(), first), first);
+        assert_eq!(slots.note_unreachable(key, first), first);
         let later = first + Duration::from_secs(60);
-        assert_eq!(slots.note_unreachable(key.clone(), later), first);
+        assert_eq!(slots.note_unreachable(key, later), first);
     }
 }

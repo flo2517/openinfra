@@ -316,27 +316,26 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                     };
                     tracing::info!(lease_id, outcome = %fetch_outcome, "image layers: fetch returned");
                     let result = match fetched {
-                        Ok(Ok(())) => match {
-                            let pulled = pull.pull_reference(tenant, lease_id, &digest).await;
-                            if let Err(error) = &pulled {
-                                tracing::info!(lease_id, error = ?error, "image layers: the pull through the mirror failed");
-                            }
-                            pulled
-                        } {
+                        Ok(Ok(())) => match pull.pull_reference(tenant, lease_id, &digest).await {
                             Ok(reference) => {
                                 failed_pulls.lock().map(|mut m| m.remove(&lease_id)).ok();
                                 Ok(reference)
                             }
                             // The daemon holds another image under this name: final.
-                            Err(agent_api::functionsweep::PullError::Mismatch(reason)) => Err(
-                                agent_core::function_tie::FunctionFetchError::Refused(reason),
-                            ),
+                            Err(agent_api::functionsweep::PullError::Mismatch(reason)) => {
+                                tracing::info!(lease_id, %reason, "image layers: the pull through the mirror failed");
+                                Err(agent_core::function_tie::FunctionFetchError::Refused(
+                                    reason,
+                                ))
+                            }
                             // The daemon or the mirror could not be reached: a try later, not counted.
                             Err(agent_api::functionsweep::PullError::Unavailable(reason)) => {
+                                tracing::info!(lease_id, %reason, "image layers: the pull through the mirror failed");
                                 Err(agent_core::function_tie::FunctionFetchError::NotYet(reason))
                             }
                             // The pull failed or timed out: counted, as the functions count theirs.
                             Err(agent_api::functionsweep::PullError::Failed(reason)) => {
+                                tracing::info!(lease_id, %reason, "image layers: the pull through the mirror failed");
                                 let tries = failed_pulls
                                     .lock()
                                     .map(|mut m| {
