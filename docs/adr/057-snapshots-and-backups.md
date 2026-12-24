@@ -660,7 +660,7 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 
 - Restoring a snapshot, on the same or on another provider, requires the tenant's client to be online. The client reads the storage index, the secrets root and the objects, then gives the provider the sealed bytes or the plaintext to verify.
 - Moving a volume to another provider is therefore a tenant action that the tenant's client carries out. The provider cannot do it alone.
-- Snapshot creation is unchanged. It needs the tenant's client too, because the tenant signs the manifest.
+- Snapshot creation: see the correction below. The tenant's client signs the manifest in every case.
 
 **What is not solved.**
 
@@ -673,6 +673,13 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 - (b) Packed objects through the ordinary `Put`, as above. Chosen.
 
 **Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
+
+**Correction on who uploads (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical ADR texts).** The uploader depends on where the volume is.
+
+- **A volume on a provider:** the Agent uploads the packed objects of this amendment to storage nodes, with `w = 2` acknowledgements, as §4.1 step 4 already says. Only the Agent has the volume's data, so the Agent does the upload. Its write goes under the write grant of ADR-068 Amendment 4 once that is decided. Until then the Agent does not upload, and the snapshot is not started.
+- **A volume the tenant holds itself:** the tenant's client writes the packed objects with the ordinary `Put`, as this amendment describes. No provider is involved.
+
+In both cases the layout, the object names, the 63-chunk objects and the order of writes (objects, then manifest, then signature) are unchanged, and the tenant's client signs the manifest. Creation for a provider's volume therefore needs the tenant's client only for the signature, not for the upload.
 
 ## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
 
