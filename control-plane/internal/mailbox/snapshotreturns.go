@@ -209,12 +209,12 @@ func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, provider [
 	}
 	l, ok := s.leases[lease]
 	if ok {
-		for _, e := range l.entries {
+		for i, e := range l.entries {
 			if e.sequence == sequence {
 				if bytes.Equal(e.raw, raw) {
 					return nil
 				}
-				return ErrReturnSequenceReused
+				return replaceHeld(l, i, raw)
 			}
 		}
 	}
@@ -246,6 +246,42 @@ func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, provider [
 		l.entries = l.entries[1:]
 	}
 	return nil
+}
+
+// replaceHeld swaps the held record at entry i for raw when raw is the same record under the
+// provider's present key (see sameRecordAfterRotation). The caller has checked raw's Ed25519 half
+// under that key. The lease's highest sequence does not change, and the bytes are counted once.
+func replaceHeld(l *snapshotReturnLease, i int, raw []byte) error {
+	if !sameRecordAfterRotation(l.entries[i].raw, raw) {
+		return ErrReturnSequenceReused
+	}
+	delta := len(raw) - len(l.entries[i].raw)
+	if l.bytes+delta > MaxSnapshotReturnBytesPerLease {
+		return ErrReturnLeaseBytes
+	}
+	l.entries[i].raw = append([]byte(nil), raw...)
+	l.bytes += delta
+	return nil
+}
+
+// sameRecordAfterRotation reports whether two records differ only in the provider key id and the
+// signature: the fixed fields before the key id are equal, and so are the sealed tails. Both must
+// decode, so a record the mailbox cannot read is never replaced.
+func sameRecordAfterRotation(held, raw []byte) bool {
+	a, err := decodeSnapshotReturn(held)
+	if err != nil {
+		return false
+	}
+	b, err := decodeSnapshotReturn(raw)
+	if err != nil {
+		return false
+	}
+	keyIDAt := snapshotReturnFixedLen - 32
+	if !bytes.Equal(a.fixed[:keyIDAt], b.fixed[:keyIDAt]) {
+		return false
+	}
+	sealedAt := snapshotReturnFixedLen + compositesig.Composite65.SignatureSize()
+	return bytes.Equal(held[sealedAt:], raw[sealedAt:])
 }
 
 // Get returns the held record at (lease, sequence), if the lease holds it.
