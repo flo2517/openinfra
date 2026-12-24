@@ -136,15 +136,23 @@ func (s *Store) Accounts(ctx context.Context) ([][32]byte, error) {
 // Apply stores key as the key in force of key.Account, in one transaction.
 // key.CompositeKeyPending is ignored: the store sets it.
 func (s *Store) Apply(ctx context.Context, key Key) error {
-	if key.Rotations > math.MaxInt64 || key.Block > math.MaxInt64 {
-		return errors.New("keyinforce: counter or block does not fit the stored bigint")
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := ApplyTx(ctx, tx, key); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
+// ApplyTx is Apply inside the caller's transaction. It locks the provider row itself and does not commit: the join
+// stores its provider row and this key in one transaction.
+func ApplyTx(ctx context.Context, tx pgx.Tx, key Key) error {
+	if key.Rotations > math.MaxInt64 || key.Block > math.MaxInt64 {
+		return errors.New("keyinforce: counter or block does not fit the stored bigint")
+	}
 	stored, err := readKey(ctx, tx, key.Account, true)
 	if err != nil {
 		return err
@@ -189,10 +197,7 @@ func (s *Store) Apply(ctx context.Context, key Key) error {
 		next.CompositeKeyPending = key.CompositePublicKey == nil &&
 			(stored.CompositePublicKey != nil || stored.CompositeKeyPending)
 	}
-	if err := update(ctx, tx, next); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return update(ctx, tx, next)
 }
 
 // queryer is the part of pgx that readKey needs, so it can run in or out of a

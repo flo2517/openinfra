@@ -47,7 +47,7 @@ func newFreshKey(t *testing.T) []byte {
 
 // an agent endpoint given as an address literal must be public.
 func TestAgentEndpointRefusesInternalAddressLiterals(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	for _, endpoint := range []string{
 		"https://10.0.0.5:443",
 		"https://192.168.1.9:443",
@@ -74,7 +74,7 @@ func TestAgentEndpointRefusesInternalAddressLiterals(t *testing.T) {
 // deleted. The key itself is not limited: many callers may ask for one key.
 func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	clock := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	service.now = func() time.Time { return clock }
 
@@ -101,7 +101,7 @@ func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 // its cap; the evicted challenges belong to the callers that hold the most.
 func TestFullTableEvictsFromTheLargestCallerAndAdmitsANewcomer(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	for i := 0; i < maxPendingChallenges/maxPendingChallengesPerSource; i++ {
 		for j := 0; j < maxPendingChallengesPerSource; j++ {
@@ -124,7 +124,7 @@ func TestFullTableEvictsFromTheLargestCallerAndAdmitsANewcomer(t *testing.T) {
 // challenge is still there to complete.
 func TestFloodDoesNotEvictARealProviderWithOneChallenge(t *testing.T) {
 	repository := newMemoryRepository()
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	clock := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	service.now = func() time.Time { return clock }
 
@@ -145,7 +145,7 @@ func TestFloodDoesNotEvictARealProviderWithOneChallenge(t *testing.T) {
 		}
 	}
 	// The provider completes its join with the challenge it began before the flood.
-	signature := ed25519.Sign(realPrivate, append([]byte(joinDomain), real.ChallengeNonce...))
+	signature := ed25519.Sign(realPrivate, joinSigned(real, realPublic, nil, "", nil))
 	if _, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
 		RequestId: uuid.NewString(), ChallengeId: real.ChallengeId, ChallengeSignature: signature,
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
@@ -172,7 +172,7 @@ func joinFrom(t *testing.T, service *Service, remote string, forwarded []string,
 
 // A caller address may hold at most maxPendingChallengesPerSource open challenges.
 func TestBeginJoinCapsOpenChallengesPerSourceAddress(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	for i := 0; i < maxPendingChallengesPerSource; i++ {
 		if _, err := joinFrom(t, service, "203.0.113.7:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
@@ -189,7 +189,7 @@ func TestBeginJoinCapsOpenChallengesPerSourceAddress(t *testing.T) {
 
 // An IPv6 caller is counted by its /64: changing the low bits does not get a new allowance.
 func TestBeginJoinCountsIPv6SourcesByPrefix(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	for i := 0; i < maxPendingChallengesPerSource; i++ {
 		remote := fmt.Sprintf("[2001:db8:1:2::%x]:4000", i+1)
@@ -211,7 +211,7 @@ func TestBeginJoinReadsTheSourceThroughTheTrustedProxyRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	service.SetTrustedProxies(trusted)
 	for i := 0; i < maxPendingChallengesPerSource; i++ {
@@ -233,7 +233,7 @@ var replayRequestID = uuid.NewString()
 
 // A repeat of a request that already has a challenge returns it even when the source's cap is full.
 func TestBeginJoinReplayReturnsTheFirstAnswerWhenFull(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	firstKey := newFreshKey(t)
 	first, err := joinFrom(t, service, "203.0.113.30:4000", nil, firstKey, replayRequestID)
@@ -259,7 +259,7 @@ func TestBeginJoinReplayReturnsTheFirstAnswerWhenFull(t *testing.T) {
 
 // Private agent endpoints are refused by default and accepted only when the dev stack allows them.
 func TestInternalAgentEndpointIsAllowedOnlyWhenEnabled(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	if err := joinBegin(t, service, newFreshKey(t), "https://10.0.0.5:443"); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("default: a private endpoint must be refused, got %v", err)
 	}
@@ -272,7 +272,7 @@ func TestInternalAgentEndpointIsAllowedOnlyWhenEnabled(t *testing.T) {
 // A third party that knows a provider's public key cannot use up the provider's joins: its
 // requests from another address do not count against the owner.
 func TestThirdPartyBeginsDoNotBlockTheKeyOwner(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	owner := newFreshKey(t)
 	for i := 0; i < 5; i++ {
@@ -333,7 +333,7 @@ func (r *slowCountRepository) EvictOldestChallenges(ctx context.Context, now tim
 // under the lock that checks the room, not after a slow count.
 func TestParallelBeginsFromOneAddressRespectTheSourceCap(t *testing.T) {
 	repo := &slowCountRepository{memoryRepository: newMemoryRepository()}
-	service := NewService(repo, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repo, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	const attempts = 80
 	var wg sync.WaitGroup
@@ -362,7 +362,7 @@ func TestParallelBeginsFromOneAddressRespectTheSourceCap(t *testing.T) {
 // JN6: a reservation that is not stored yet is never picked as an eviction victim, because its
 // delete would find nothing and the begin would be stored untracked.
 func TestUnstoredReservationIsNeverAnEvictionVictim(t *testing.T) {
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	if !service.reserveSource("203.0.113.20", "reserved-not-stored", now.Add(time.Minute), now) {
 		t.Fatal("reservation refused on an empty source")

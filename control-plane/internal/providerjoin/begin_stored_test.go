@@ -3,9 +3,11 @@ package providerjoin
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/compositesig"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
@@ -28,7 +30,7 @@ func beginWith(t *testing.T, record JoinRecord, mutate func(*controlplanev1.Begi
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(&stateRepository{memoryRepository: newMemoryRepository(), record: record}, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(&stateRepository{memoryRepository: newMemoryRepository(), record: record}, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	request := &controlplanev1.BeginJoinRequest{
 		RequestId: uuid.NewString(), PublicKey: public, Account: public, JoinVersion: 2,
 		ProtocolVersion: "1", AgentVersion: "0.1.0",
@@ -80,5 +82,45 @@ func TestBeginJoinRefusesARevokedProvider(t *testing.T) {
 	record := JoinRecord{Found: true, Status: sharedv1.NodeStatus_NODE_STATUS_REVOKED}
 	if err := beginWith(t, record, func(*controlplanev1.BeginJoinRequest) {}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("revoked: code = %s (%v), want PermissionDenied", status.Code(err), err)
+	}
+}
+
+// compositeKeyFor is a composite key whose Ed25519 half is private's key, with a fresh ML-DSA half each time.
+func compositeKeyFor(t *testing.T, private ed25519.PrivateKey) *compositesig.PrivateKey {
+	t.Helper()
+	tail := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(tail); err != nil {
+		t.Fatal(err)
+	}
+	key, err := compositesig.NewPrivateKey(compositesig.Composite65, append(append([]byte(nil), private.Seed()...), tail...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// A rotation the Control Plane has not stored yet may carry a new composite key: the transaction applies the pending
+// rules to it. At the stored counter the registered key stays final.
+func TestBeginJoinLetsARotationCarryANewCompositeKey(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered := compositeKeyFor(t, private)
+	next := compositeKeyFor(t, private)
+	record := JoinRecord{Found: true, CompositePublicKey: registered.PublicKey(), Status: sharedv1.NodeStatus_NODE_STATUS_ACTIVE}
+	begin := func(rotations uint64, composite []byte) error {
+		service := NewService(&stateRepository{memoryRepository: newMemoryRepository(), record: record}, newMemoryHeartbeatStore(), &memoryRegistrar{})
+		_, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+			RequestId: uuid.NewString(), PublicKey: public, Account: public, Rotations: rotations, JoinVersion: 2,
+			ProtocolVersion: "1", AgentVersion: "0.1.0", CompositePublicKey: composite,
+		})
+		return err
+	}
+	if err := begin(1, next.PublicKey()); err != nil {
+		t.Fatalf("rotation with a new composite key: %v", err)
+	}
+	if status.Code(begin(0, next.PublicKey())) != codes.FailedPrecondition {
+		t.Fatal("a second composite key at the stored counter was not refused at BeginJoin")
 	}
 }

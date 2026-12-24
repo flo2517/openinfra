@@ -225,44 +225,86 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 		!bytes.Equal(challengeComposite, completion.Challenge.CompositePublicKey) {
 		return Completion{}, ErrConflict
 	}
-	// ADR-050: once a provider registered a composite key, a join may not
-	// swap in another one (that is a rotation, ADR-049). A join without a
-	// composite key keeps the registered one (dual-accept, and an Agent
-	// rollback must not erase it).
-	var registeredComposite []byte
+	// The provider row is keyed by sha256(account) and holds the account in public_key (ADR-045 Amendment 9 §1). A
+	// revoked provider changes nothing. The row is created or refreshed here; its key in force is stored by keyinforce's
+	// rules in this transaction, from the finalized read CompleteJoin made before it (RA47, RA48).
 	var registeredStatus int16
 	err = tx.QueryRow(ctx, `
-		SELECT composite_public_key, status FROM providers WHERE provider_id = $1 FOR UPDATE`,
+		SELECT status FROM providers WHERE provider_id = $1 FOR UPDATE`,
 		completion.ProviderID,
-	).Scan(&registeredComposite, &registeredStatus)
+	).Scan(&registeredStatus)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Completion{}, err
 	}
 	if sharedv1.NodeStatus(registeredStatus) == sharedv1.NodeStatus_NODE_STATUS_REVOKED {
 		return Completion{}, ErrProviderRevoked
 	}
-	if len(registeredComposite) > 0 && len(challengeComposite) > 0 && !bytes.Equal(registeredComposite, challengeComposite) {
-		return Completion{}, ErrCompositeKeyMismatch
-	}
-
 	_, err = tx.Exec(ctx, `
 		INSERT INTO providers (
 			provider_id, public_key, protocol_version, agent_version,
-			agent_endpoint, capabilities, status, registered_at, composite_public_key
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			agent_endpoint, capabilities, status, registered_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (provider_id) DO UPDATE SET
 			protocol_version = EXCLUDED.protocol_version,
 			agent_version = EXCLUDED.agent_version,
 			agent_endpoint = EXCLUDED.agent_endpoint,
-			capabilities = EXCLUDED.capabilities,
-			composite_public_key = COALESCE(EXCLUDED.composite_public_key, providers.composite_public_key)`,
-		completion.ProviderID, publicKey, completion.Challenge.ProtocolVersion,
+			capabilities = EXCLUDED.capabilities`,
+		completion.ProviderID, completion.Challenge.Account, completion.Challenge.ProtocolVersion,
 		completion.Challenge.AgentVersion, completion.Challenge.AgentEndpoint,
 		completion.Capabilities, int16(completion.Status), completion.RegisteredAt,
-		nilIfEmpty(challengeComposite),
 	)
 	if err != nil {
 		return Completion{}, err
+	}
+	var accountKey, presentKey [32]byte
+	copy(accountKey[:], completion.Challenge.Account)
+	copy(presentKey[:], publicKey)
+	err = keyinforce.ApplyTx(ctx, tx, keyinforce.Key{
+		Account:    accountKey,
+		PresentKey: presentKey,
+		Rotations:  completion.ChainRotations,
+		Block:      completion.ChainBlock,
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, keyinforce.ErrKeyInUse):
+		return Completion{}, ErrKeyHeldElsewhere
+	case errors.Is(err, keyinforce.ErrOlderBlock), errors.Is(err, keyinforce.ErrSmallerCounter):
+		return Completion{}, ErrChainReadStale
+	case errors.Is(err, keyinforce.ErrSameCounter):
+		return Completion{}, ErrKeyChangedAtCounter
+	default:
+		return Completion{}, err
+	}
+
+	// ADR-050 and ADR-045 Amendment 9 §3, composite key. A pending account completes with its composite key, which is
+	// its first since the rotation (RA50). The first composite key of a counter is final until the next rotation: a
+	// different one is refused. A join without one keeps the registered key, and a pending account refuses to join
+	// without one, so it can never fall back to Ed25519 alone (RA58).
+	var storedComposite []byte
+	var pending bool
+	err = tx.QueryRow(ctx, `
+		SELECT composite_public_key, composite_key_pending FROM providers WHERE provider_id = $1`,
+		completion.ProviderID,
+	).Scan(&storedComposite, &pending)
+	if err != nil {
+		return Completion{}, err
+	}
+	switch {
+	case len(challengeComposite) == 0:
+		if pending {
+			return Completion{}, ErrPendingNeedsComposite
+		}
+	case pending || len(storedComposite) == 0:
+		_, err = tx.Exec(ctx, `
+			UPDATE providers SET composite_public_key = $2, composite_key_pending = false WHERE provider_id = $1`,
+			completion.ProviderID, challengeComposite,
+		)
+		if err != nil {
+			return Completion{}, err
+		}
+	case !bytes.Equal(storedComposite, challengeComposite):
+		return Completion{}, ErrCompositeKeyMismatch
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO provider_chain_registrations (provider_id, state)

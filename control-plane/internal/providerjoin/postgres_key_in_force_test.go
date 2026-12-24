@@ -17,7 +17,7 @@ import (
 func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
-	service := providerjoin.NewService(repo, noHeartbeats{}, okRegistrar{})
+	service := newExternalJoinService(repo, noHeartbeats{}, okRegistrar{})
 	seed := make([]byte, ed25519.SeedSize)
 	if _, err := rand.Read(seed); err != nil {
 		t.Fatal(err)
@@ -42,10 +42,11 @@ func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
 	}
 }
 
-func TestAProviderWithoutAChainReadIsRefusedWhenAgeIsSet(t *testing.T) {
+// A join stores the read it made, so a new provider is fresh at once (RA47). A read older than the age is refused.
+func TestAJoinIsFreshAndAnOldReadIsRefused(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
-	service := providerjoin.NewService(repo, noHeartbeats{}, okRegistrar{})
+	service := newExternalJoinService(repo, noHeartbeats{}, okRegistrar{})
 	seed := make([]byte, ed25519.SeedSize)
 	if _, err := rand.Read(seed); err != nil {
 		t.Fatal(err)
@@ -56,7 +57,13 @@ func TestAProviderWithoutAChainReadIsRefusedWhenAgeIsSet(t *testing.T) {
 	}
 	keyinforce.SetMaxAge(time.Minute)
 	t.Cleanup(func() { keyinforce.SetMaxAge(0) })
+	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); err != nil {
+		t.Fatalf("a fresh join: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE providers SET key_checked_at = now() - interval '1 hour' WHERE provider_id = $1`, joined.ProviderId); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); !errors.Is(err, providerjoin.ErrKeyReadStale) {
-		t.Fatalf("never read: %v, want ErrKeyReadStale", err)
+		t.Fatalf("an hour-old read: %v, want ErrKeyReadStale", err)
 	}
 }

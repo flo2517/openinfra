@@ -80,7 +80,7 @@ func TestASignatureByTheReplacedKeyIsRefusedAfterARotation(t *testing.T) {
 	base.completion[uuid.NewString()] = Completion{ProviderID: providerID, Challenge: Challenge{PublicKey: oldPublic}, Status: sharedv1.NodeStatus_NODE_STATUS_ACTIVE}
 	repository := &rotatingRepository{memoryRepository: base, account: oldPublic, keyInForce: oldPublic}
 	refresher := &chainRefresher{repository: repository, chainKey: newPublic}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetKeyRefresher(refresher)
 	now := time.Unix(1_700_000_000, 0).UTC()
 	service.now = func() time.Time { return now }
@@ -123,7 +123,7 @@ func TestASignatureByAKeyTheChainDoesNotHoldIsRefusedAfterOneRead(t *testing.T) 
 	base.completion[uuid.NewString()] = Completion{ProviderID: providerID, Challenge: Challenge{PublicKey: storedPublic}, Status: sharedv1.NodeStatus_NODE_STATUS_ACTIVE}
 	repository := &rotatingRepository{memoryRepository: base, account: storedPublic, keyInForce: storedPublic}
 	refresher := &chainRefresher{repository: repository, chainKey: storedPublic}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetKeyRefresher(refresher)
 	now := time.Unix(1_700_000_000, 0).UTC()
 	service.now = func() time.Time { return now }

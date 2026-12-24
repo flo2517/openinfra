@@ -225,7 +225,7 @@ func TestJoinCompletesOnlyWithValidSignature(t *testing.T) {
 	}
 	repository := newMemoryRepository()
 	registrar := &memoryRegistrar{}
-	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
@@ -239,7 +239,7 @@ func TestJoinCompletesOnlyWithValidSignature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", nil))
 	completeRequest := &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
@@ -277,7 +277,7 @@ func TestCompleteJoinRejectsInvalidSignature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:       uuid.NewString(),
 		PublicKey:       publicKey,
@@ -326,7 +326,7 @@ func newSignedCompleteJoinRequest(t *testing.T, service *Service) (*controlplane
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", nil))
 	return &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
@@ -346,7 +346,7 @@ func newSignedCompleteJoinRequest(t *testing.T, service *Service) (*controlplane
 func TestCompleteJoinMapsBondRequiredToFailedPrecondition(t *testing.T) {
 	repository := newMemoryRepository()
 	registrar := &memoryRegistrar{err: fmt.Errorf("read finalized bond: %w", blockchainbridge.ErrActivationBondRequired)}
-	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 	request, _ := newSignedCompleteJoinRequest(t, service)
 
@@ -385,7 +385,7 @@ func (r *blockingRegistrar) EnsureActive(ctx context.Context, _ [ed25519.PublicK
 func TestCompleteJoinReturnsWithinRequestBoundsWhenRegistrationStalls(t *testing.T) {
 	repository := newMemoryRepository()
 	registrar := &blockingRegistrar{}
-	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 	request, _ := newSignedCompleteJoinRequest(t, service)
 
@@ -428,7 +428,7 @@ func TestBeginJoinValidatesAgentEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	request := &controlplanev1.BeginJoinRequest{RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0"}
 	for _, endpoint := range []string{"http://provider-agent:50052", "https://provider-agent:0", "https://provider-agent:65536"} {
 		request.AgentEndpoint = endpoint
@@ -451,7 +451,7 @@ func TestHeartbeatAcceptsValidSignatureAndRejectsReplay(t *testing.T) {
 	providerDigest := sha256.Sum256(publicKey)
 	providerID := fmt.Sprintf("%x", providerDigest)
 	repository.completion[uuid.NewString()] = Completion{ProviderID: providerID, Challenge: Challenge{PublicKey: publicKey}, Status: sharedv1.NodeStatus_NODE_STATUS_ACTIVE}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	now := time.Unix(1_700_000_000, 0).UTC()
 	service.now = func() time.Time { return now }
 	payload := &controlplanev1.HeartbeatSigningPayload{
@@ -517,7 +517,7 @@ func TestHeartbeatIncludesActiveValidatorSetWhenChainReadSucceeds(t *testing.T) 
 	validatorOne := [32]byte{1, 2, 3}
 	validatorTwo := [32]byte{4, 5, 6}
 	source := &memoryValidatorSource{validators: [][32]byte{validatorOne, validatorTwo}}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetValidatorSource(source)
 
@@ -547,7 +547,7 @@ func TestHeartbeatIncludesActiveValidatorSetWhenChainReadSucceeds(t *testing.T) 
 func TestHeartbeatSucceedsWithEmptyValidatorsWhenChainReadFails(t *testing.T) {
 	repository, request, now := heartbeatFixture(t)
 	source := &memoryValidatorSource{err: errors.New("substrate RPC unavailable")}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetValidatorSource(source)
 
@@ -575,7 +575,7 @@ func TestHeartbeatSucceedsWithEmptyValidatorsWhenChainReadFails(t *testing.T) {
 // before this ADR-013 slice existed.
 func TestHeartbeatSucceedsWithoutValidatorSourceConfigured(t *testing.T) {
 	repository, request, now := heartbeatFixture(t)
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 
 	response, err := service.ReportHeartbeat(context.Background(), request)
@@ -652,7 +652,7 @@ func TestHeartbeatReconcilesWorkloadStatusSynchronously(t *testing.T) {
 	}
 	repository, request, now := workloadStatusHeartbeatFixture(t, statuses)
 	reconciler := &memoryWorkloadReconciler{}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetWorkloadReconciler(reconciler)
 
@@ -681,7 +681,7 @@ func TestHeartbeatSucceedsWhenWorkloadReconciliationFails(t *testing.T) {
 	}
 	repository, request, now := workloadStatusHeartbeatFixture(t, statuses)
 	reconciler := &memoryWorkloadReconciler{err: errors.New("workload persistence unavailable")}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetWorkloadReconciler(reconciler)
 
@@ -708,7 +708,7 @@ func TestHeartbeatRejectsOversizedWorkloadStatus(t *testing.T) {
 		entries[i] = &controlplanev1.WorkloadStatusSummary{WorkloadId: uuid.NewString()}
 	}
 	request.Payload.WorkloadStatus = entries
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 
 	_, err := service.ReportHeartbeat(context.Background(), request)
@@ -723,7 +723,7 @@ func TestHeartbeatRejectsOversizedWorkloadStatus(t *testing.T) {
 func TestHeartbeatRejectsMalformedWorkloadStatusWorkloadID(t *testing.T) {
 	repository, request, now := heartbeatFixture(t)
 	request.Payload.WorkloadStatus = []*controlplanev1.WorkloadStatusSummary{{WorkloadId: "not-a-uuid"}}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 
 	_, err := service.ReportHeartbeat(context.Background(), request)
@@ -740,7 +740,7 @@ func TestHeartbeatRejectsMalformedWorkloadStatusWorkloadID(t *testing.T) {
 func TestCompleteJoinMapsSelfServiceActivationToFailedPrecondition(t *testing.T) {
 	repository := newMemoryRepository()
 	registrar := &memoryRegistrar{err: fmt.Errorf("provider is bonded: %w", blockchainbridge.ErrActivationSelfService)}
-	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 	request, _ := newSignedCompleteJoinRequest(t, service)
 
@@ -767,7 +767,7 @@ func TestCompleteJoinMapsSelfServiceActivationToFailedPrecondition(t *testing.T)
 func TestCompleteJoinMapsGovernedVerificationToFailedPrecondition(t *testing.T) {
 	repository := newMemoryRepository()
 	registrar := &memoryRegistrar{err: fmt.Errorf("provider is Registered: %w", blockchainbridge.ErrVerificationGoverned)}
-	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 	request, _ := newSignedCompleteJoinRequest(t, service)
 

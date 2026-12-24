@@ -37,16 +37,16 @@ import (
 )
 
 const (
-	joinDomain = "openinfra-join-v1\x00"
+	joinDomain = "openinfra-join-v2\x00"
 	// joinVersion is the only join message version accepted (ADR-045 Amendment 9 §3).
 	joinVersion uint32 = 2
 	// JoinCompositeContext is the ADR-050 composite signature context of the
 	// CompleteJoin challenge; the Agent uses the same literal.
-	JoinCompositeContext = "openinfra/join/v1"
+	JoinCompositeContext = "openinfra/join/v2"
 	// JoinBoundCompositeContext is the context of a composite join signature
 	// bound to the TLS session (RFC 9266): it signs the challenge bytes followed
 	// by the connection's 32-byte exporter value.
-	JoinBoundCompositeContext = "openinfra/join-tls/v1"
+	JoinBoundCompositeContext = "openinfra/join-tls/v2"
 	heartbeatDomain           = "openinfra-heartbeat-v1\x00"
 	completeTLSKeyDomain      = "openinfra-join-tls-key-v1\x00"
 	defaultChallengeTTL       = 2 * time.Minute
@@ -69,6 +69,14 @@ var (
 	// ErrProviderRevoked: REVOKED is final. No join or chain reconciliation
 	// moves a provider out of it (ADR-027 §4).
 	ErrProviderRevoked = errors.New("provider is revoked")
+	// ErrKeyHeldElsewhere: the key is already the key in force of another provider.
+	ErrKeyHeldElsewhere = errors.New("public_key is already the key in force of another provider")
+	// ErrKeyChangedAtCounter: the stored key in force differs from the chain's at the same counter.
+	ErrKeyChangedAtCounter = errors.New("the stored key in force differs from the chain's at this counter")
+	// ErrChainReadStale: the finalized read is older than the stored state.
+	ErrChainReadStale = errors.New("the finalized chain read is older than the stored key state: retry the join")
+	// ErrPendingNeedsComposite: a pending account completes only with its composite key.
+	ErrPendingNeedsComposite = errors.New("a pending account must join with its composite_public_key")
 )
 
 type Challenge struct {
@@ -101,6 +109,9 @@ type Completion struct {
 	Capabilities []byte
 	RegisteredAt time.Time
 	Status       sharedv1.NodeStatus
+	// ChainBlock and ChainRotations are the finalized head CompleteJoin read, stored with the key in force.
+	ChainBlock     uint64
+	ChainRotations uint64
 }
 
 type ChainFinalization struct {
@@ -250,6 +261,10 @@ type Service struct {
 	providerEvents ProviderEventSink
 	providerHeads  ProviderHeadSource
 	keyRefresher   KeyRefresher
+	chainGenesis   [32]byte
+	joinChain      JoinChain
+	joinReadsOnce  sync.Once
+	joinReads      *keyinforce.Limiter
 }
 
 // SetKeyRefresher lets a signature by a key the Control Plane does not hold cause one chain read before it is
@@ -273,8 +288,9 @@ func (s *Service) identityWithRefresh(ctx context.Context, providerID string, ve
 	}
 	var account [32]byte
 	copy(account[:], identity.Account)
-	refreshed, err := s.keyRefresher.Refresh(ctx, account)
-	if err != nil || !refreshed {
+	// The stored identity is read again whenever the refresher gave no error, even when it stored no new read (a waiter
+	// that shared one, or a read too soon): the stored state is the answer (RA62).
+	if _, err := s.keyRefresher.Refresh(ctx, account); err != nil {
 		return identity, false, nil
 	}
 	identity, err = s.repository.ProviderIdentity(ctx, providerID)
@@ -484,7 +500,10 @@ func (s *Service) checkStoredJoin(ctx context.Context, request *controlplanev1.B
 		return repositoryError(ErrProviderRevoked)
 	case record.Pending && len(request.CompositePublicKey) == 0:
 		return status.Error(codes.FailedPrecondition, "a pending account must join with its composite_public_key: a join without one is refused")
-	case !record.Pending && len(record.CompositePublicKey) > 0 && len(request.CompositePublicKey) > 0 && !bytes.Equal(record.CompositePublicKey, request.CompositePublicKey):
+	// At the counter already stored, a registered composite key is final. A higher counter is a rotation that the chain
+	// has not been stored for yet: the transaction decides it, with the pending rules.
+	case !record.Pending && request.Rotations == record.Rotations && len(record.CompositePublicKey) > 0 &&
+		len(request.CompositePublicKey) > 0 && !bytes.Equal(record.CompositePublicKey, request.CompositePublicKey):
 		return status.Error(codes.FailedPrecondition, "the composite key is already registered: a join does not replace it")
 	case request.Rotations < record.Rotations:
 		return status.Error(codes.FailedPrecondition, "the Agent's key counter is older than the one the Control Plane stored: the Agent must read its counter from the chain again")
@@ -683,7 +702,18 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	if err != nil {
 		return nil, repositoryError(err)
 	}
-	signed := append([]byte(joinDomain), challenge.Nonce...)
+	if s.chainGenesis == ([32]byte{}) {
+		return nil, status.Error(codes.Unavailable, "the chain genesis is not configured: joins are not accepted")
+	}
+	if challenge.JoinVersion != joinVersion || len(challenge.Account) != ed25519.PublicKeySize || len(challenge.Nonce) != 32 {
+		return nil, status.Error(codes.FailedPrecondition, "the challenge was begun without join version 2: update the Agent to join version 2")
+	}
+	if len(request.TlsPublicKey) != 0 && len(request.TlsPublicKey) != 32 {
+		return nil, status.Error(codes.InvalidArgument, "tls_public_key must be 32 bytes or empty")
+	}
+	// The signed message names the chain, the account, the key, the counter, the composite key, the TLS key and the
+	// endpoint (formats §3), so the signature cannot be moved to another network, account or key.
+	signed := JoinMessage(s.chainGenesis, challenge, request.TlsPublicKey)
 	if !ed25519.Verify(ed25519.PublicKey(challenge.PublicKey), signed, request.ChallengeSignature) {
 		return nil, status.Error(codes.Unauthenticated, "invalid challenge signature")
 	}
@@ -719,20 +749,32 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	case len(request.CompositeSignature) > 0:
 		return nil, status.Error(codes.InvalidArgument, "composite_signature without a composite_public_key at BeginJoin")
 	}
+	// Both signatures verified: one read of the finalized chain, then the chain's rules (ADR-045 Amendment 9 §3). The
+	// read comes before the stored answer of a retried join, so a key replaced within the challenge's life is refused.
+	state, err := s.readJoinChain(ctx, challenge.Account, challenge.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkChainJoin(state, challenge.Account, challenge.PublicKey, challenge.Rotations); err != nil {
+		return nil, err
+	}
 	capabilities, err := proto.Marshal(request.Capabilities)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid capabilities")
 	}
 	now := s.now().UTC()
-	providerDigest := sha256.Sum256(challenge.PublicKey)
+	// The provider is identified by its account (ADR-045 Amendment 9 §1): provider_id = sha256(account).
+	providerDigest := sha256.Sum256(challenge.Account)
 	completed, err := s.repository.CompleteJoin(ctx, Completion{
-		RequestID:    request.RequestId,
-		RequestHash:  completeRequestHash(request, capabilities),
-		Challenge:    challenge,
-		ProviderID:   hex.EncodeToString(providerDigest[:]),
-		Capabilities: capabilities,
-		RegisteredAt: now,
-		Status:       sharedv1.NodeStatus_NODE_STATUS_PENDING,
+		RequestID:      request.RequestId,
+		RequestHash:    completeRequestHash(request, capabilities),
+		Challenge:      challenge,
+		ProviderID:     hex.EncodeToString(providerDigest[:]),
+		Capabilities:   capabilities,
+		RegisteredAt:   now,
+		Status:         sharedv1.NodeStatus_NODE_STATUS_PENDING,
+		ChainBlock:     state.Block,
+		ChainRotations: challenge.Rotations,
 	})
 	if err != nil {
 		return nil, repositoryError(err)
@@ -1177,10 +1219,9 @@ func completeRequestHash(request *controlplanev1.CompleteJoinRequest, capabiliti
 	// Applied over the fixed-width digest so it cannot be confused with the
 	// variable-length fields above, and only when present, so a request
 	// without a TLS key keeps the same hash across a deploy.
-	if len(request.TlsPublicKey) > 0 {
-		input := append([]byte(completeTLSKeyDomain), result[:]...)
-		result = sha256.Sum256(append(input, request.TlsPublicKey...))
-	}
+	// Always applied in v2: the TLS key is part of the signed join, so it is part of the request's identity too.
+	input := append([]byte(completeTLSKeyDomain), result[:]...)
+	result = sha256.Sum256(append(input, request.TlsPublicKey...))
 	return result
 }
 
@@ -1190,8 +1231,11 @@ func repositoryError(err error) error {
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, ErrProviderRevoked):
 		return status.Error(codes.PermissionDenied, err.Error())
-	case errors.Is(err, ErrCompositeKeyMismatch):
+	case errors.Is(err, ErrCompositeKeyMismatch), errors.Is(err, ErrKeyHeldElsewhere),
+		errors.Is(err, ErrKeyChangedAtCounter), errors.Is(err, ErrPendingNeedsComposite):
 		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, ErrChainReadStale):
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, ErrKeyNotInForce), errors.Is(err, ErrKeyReadStale):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):

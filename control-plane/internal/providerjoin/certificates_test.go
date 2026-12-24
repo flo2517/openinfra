@@ -152,7 +152,7 @@ func TestCompleteJoinIssuesCertificateWhenTLSPublicKeyProvided(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetCertificateAuthority(newFixtureCA(t))
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
@@ -160,8 +160,8 @@ func TestCompleteJoinIssuesCertificateWhenTLSPublicKeyProvided(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
 	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
 	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
 		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
@@ -183,18 +183,19 @@ func TestCompleteJoinFailsLoudlyWhenTLSPublicKeyProvidedButNoCA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
 	_, err = service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
 		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
-		TlsPublicKey: mustEd25519Public(t),
+		TlsPublicKey: tlsPub,
 	})
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("code = %s, want Unavailable", status.Code(err))
@@ -207,7 +208,7 @@ func TestRenewCertificateHappyPath(t *testing.T) {
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now.Add(12 * time.Hour) }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -250,7 +251,7 @@ func TestRenewCertificateRejectsBootstrapConnection(t *testing.T) {
 	der, _ := x509.CreateCertificate(rand.Reader, template, template, selfSignedPub, selfSignedPriv)
 	bootstrapCert, _ := x509.ParseCertificate(der)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -274,7 +275,7 @@ func TestRenewCertificateRejectsSerialMismatch(t *testing.T) {
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -299,7 +300,7 @@ func TestRenewCertificateRejectsReplayedNonce(t *testing.T) {
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -326,7 +327,7 @@ func TestRenewCertificateRejectsClockSkewBeyondTolerance(t *testing.T) {
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -350,7 +351,7 @@ func TestRenewCertificateRejectsRevokedProvider(t *testing.T) {
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())

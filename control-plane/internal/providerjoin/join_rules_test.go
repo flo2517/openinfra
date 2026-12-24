@@ -32,7 +32,7 @@ func newCertificateJoinService(t *testing.T, registrar ProviderRegistrar) (*Serv
 	t.Helper()
 	repository := newMemoryRepository()
 	clock := &joinClock{now: time.Now().UTC()}
-	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return clock.now }
 	service.SetCertificateAuthority(newFixtureCA(t))
 	return service, repository, clock
@@ -44,8 +44,8 @@ func providerIDOf(publicKey []byte) string {
 
 func TestCompleteJoinKeepsARevokedStatus(t *testing.T) {
 	service, repository, _ := newCertificateJoinService(t, &memoryRegistrar{})
-	request, publicKey := newSignedCompleteJoinRequest(t, service)
-	request.TlsPublicKey = mustEd25519Public(t)
+	sign, publicKey := newJoinSigner(t, service)
+	request := sign(mustEd25519Public(t))
 	repository.revoked[providerIDOf(publicKey)] = true
 
 	response, err := service.CompleteJoin(context.Background(), request)
@@ -60,8 +60,8 @@ func TestCompleteJoinKeepsARevokedStatus(t *testing.T) {
 func TestCompleteJoinKeepsARevocationMadeDuringRegistration(t *testing.T) {
 	var revoke func()
 	service, repository, _ := newCertificateJoinService(t, hookRegistrar{during: func() { revoke() }})
-	request, publicKey := newSignedCompleteJoinRequest(t, service)
-	request.TlsPublicKey = mustEd25519Public(t)
+	sign, publicKey := newJoinSigner(t, service)
+	request := sign(mustEd25519Public(t))
 	revoke = func() { repository.revoked[providerIDOf(publicKey)] = true }
 
 	response, err := service.CompleteJoin(context.Background(), request)
@@ -75,8 +75,8 @@ func TestCompleteJoinKeepsARevocationMadeDuringRegistration(t *testing.T) {
 
 func TestCompleteJoinRetryWithinTheChallengeReturnsACertificate(t *testing.T) {
 	service, _, clock := newCertificateJoinService(t, &memoryRegistrar{})
-	request, _ := newSignedCompleteJoinRequest(t, service)
-	request.TlsPublicKey = mustEd25519Public(t)
+	sign, _ := newJoinSigner(t, service)
+	request := sign(mustEd25519Public(t))
 	if _, err := service.CompleteJoin(context.Background(), request); err != nil {
 		t.Fatalf("complete join: %v", err)
 	}
@@ -93,8 +93,8 @@ func TestCompleteJoinRetryWithinTheChallengeReturnsACertificate(t *testing.T) {
 
 func TestCompleteJoinRetryAfterTheChallengeExpiredIssuesNoCertificate(t *testing.T) {
 	service, _, clock := newCertificateJoinService(t, &memoryRegistrar{})
-	request, _ := newSignedCompleteJoinRequest(t, service)
-	request.TlsPublicKey = mustEd25519Public(t)
+	sign, _ := newJoinSigner(t, service)
+	request := sign(mustEd25519Public(t))
 	if _, err := service.CompleteJoin(context.Background(), request); err != nil {
 		t.Fatalf("complete join: %v", err)
 	}
@@ -116,8 +116,8 @@ func TestCompleteJoinIssuesACertificateWhenRegistrationOutlastsTheChallenge(t *t
 	var advance func()
 	service, _, clock := newCertificateJoinService(t, hookRegistrar{during: func() { advance() }})
 	advance = func() { clock.now = clock.now.Add(2 * defaultChallengeTTL) }
-	request, _ := newSignedCompleteJoinRequest(t, service)
-	request.TlsPublicKey = mustEd25519Public(t)
+	sign, _ := newJoinSigner(t, service)
+	request := sign(mustEd25519Public(t))
 
 	response, err := service.CompleteJoin(context.Background(), request)
 	if err != nil {
@@ -136,12 +136,12 @@ func TestCompleteJoinRetryMustCarryTheSameTLSKey(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, _, _ := newCertificateJoinService(t, &memoryRegistrar{})
-			request, _ := newSignedCompleteJoinRequest(t, service)
-			request.TlsPublicKey = change.first
+			sign, _ := newJoinSigner(t, service)
+			request := sign(change.first)
 			if _, err := service.CompleteJoin(context.Background(), request); err != nil {
 				t.Fatalf("complete join: %v", err)
 			}
-			request.TlsPublicKey = change.second
+			request = sign(change.second)
 			response, err := service.CompleteJoin(context.Background(), request)
 			if status.Code(err) != codes.AlreadyExists || response != nil {
 				t.Fatalf("code = %s (%v), want AlreadyExists and no response", status.Code(err), err)
@@ -150,10 +150,12 @@ func TestCompleteJoinRetryMustCarryTheSameTLSKey(t *testing.T) {
 	}
 }
 
-// Completions stored before the TLS key joined the hash must still match.
-func TestCompleteRequestHashWithoutTLSKeyIsUnchanged(t *testing.T) {
+// The TLS key is part of every complete request hash, an empty one included (formats §3): a retry with another TLS key is
+// a different request.
+func TestCompleteRequestHashAlwaysBindsTheTLSKey(t *testing.T) {
 	request := &controlplanev1.CompleteJoinRequest{ChallengeId: "c", ChallengeSignature: []byte("s")}
-	want := sha256.Sum256([]byte("c\x00s\x00caps"))
+	base := sha256.Sum256([]byte("c\x00s\x00caps"))
+	want := sha256.Sum256(append([]byte(completeTLSKeyDomain), base[:]...))
 	if got := completeRequestHash(request, []byte("caps")); got != want {
 		t.Fatalf("hash = %x, want %x", got, want)
 	}
@@ -177,7 +179,7 @@ func TestHeartbeatMustMatchTheCertificateIdentity(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			repository, request, now := heartbeatFixture(t)
-			service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+			service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 			service.now = func() time.Time { return now }
 			service.SetCertificateAuthority(ca)
 			leaf, _ := issueTestLeaf(t, ca, test.commonName(request.Payload.ProviderId), time.Now().UTC(), pki.DefaultLeafTTL)
@@ -207,4 +209,31 @@ func TestReconcileOnceLeavesARevokedProviderInactive(t *testing.T) {
 	if identity.Status != sharedv1.NodeStatus_NODE_STATUS_REVOKED {
 		t.Fatalf("status = %s, want REVOKED", identity.Status)
 	}
+}
+
+// newJoinSigner begins one join for a fresh identity and returns a signer of its CompleteJoinRequest for any TLS key,
+// with one request id, so a test can vary the TLS key of the same join.
+func newJoinSigner(t *testing.T, service *Service) (func(tls []byte) *controlplanev1.CompleteJoinRequest, []byte) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	requestID := uuid.NewString()
+	sign := func(tls []byte) *controlplanev1.CompleteJoinRequest {
+		return &controlplanev1.CompleteJoinRequest{
+			RequestId:          requestID,
+			ChallengeId:        begin.ChallengeId,
+			ChallengeSignature: ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tls)),
+			Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+			TlsPublicKey:       tls,
+		}
+	}
+	return sign, publicKey
 }

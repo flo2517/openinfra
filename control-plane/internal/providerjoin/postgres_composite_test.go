@@ -46,7 +46,10 @@ func join(t *testing.T, ctx context.Context, service *providerjoin.Service, edKe
 	if err != nil {
 		return nil, err
 	}
-	msg := append([]byte("openinfra-join-v1\x00"), begin.ChallengeNonce...)
+	msg := providerjoin.JoinMessage(externalChainGenesis, providerjoin.Challenge{
+		Nonce: begin.ChallengeNonce, Account: edKey.Public().(ed25519.PublicKey), PublicKey: edKey.Public().(ed25519.PublicKey),
+		JoinVersion: 2, CompositePublicKey: compositePub,
+	}, nil)
 	request := &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
@@ -74,7 +77,7 @@ func storedComposite(t *testing.T, ctx context.Context, repo *providerjoin.Postg
 func TestCompositeKeyIsStoredPinnedAndSurvivesLegacyRejoin(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
-	service := providerjoin.NewService(repo, noHeartbeats{}, okRegistrar{})
+	service := newExternalJoinService(repo, noHeartbeats{}, okRegistrar{})
 
 	seed := make([]byte, compositesig.SeedSize)
 	if _, err := rand.Read(seed); err != nil {

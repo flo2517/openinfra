@@ -45,7 +45,7 @@ func (k agentKeys) identity() []byte { return k.ed.Public().(ed25519.PublicKey) 
 
 func compositeBegin(t *testing.T, service *Service, k agentKeys, compositePub []byte) (*controlplanev1.BeginJoinResponse, error) {
 	t.Helper()
-	return service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId:          uuid.NewString(),
 		PublicKey:          k.identity(),
 		Account:            k.identity(),
@@ -54,6 +54,10 @@ func compositeBegin(t *testing.T, service *Service, k agentKeys, compositePub []
 		AgentVersion:       "0.1.0",
 		CompositePublicKey: compositePub,
 	})
+	if err == nil {
+		beginComposites.Store(begin.ChallengeId, compositePub)
+	}
+	return begin, err
 }
 
 func completeRequest(begin *controlplanev1.BeginJoinResponse, legacy, composite []byte) *controlplanev1.CompleteJoinRequest {
@@ -66,13 +70,18 @@ func completeRequest(begin *controlplanev1.BeginJoinResponse, legacy, composite 
 	}
 }
 
-func signedBytes(begin *controlplanev1.BeginJoinResponse) []byte {
-	return append([]byte(joinDomain), begin.ChallengeNonce...)
+// signedBytes is the message a join of k signs: the composite key it announced at BeginJoin, no endpoint, no TLS key.
+func signedBytes(k agentKeys, begin *controlplanev1.BeginJoinResponse) []byte {
+	var compositePub []byte
+	if stored, ok := beginComposites.Load(begin.ChallengeId); ok {
+		compositePub, _ = stored.([]byte)
+	}
+	return joinSigned(begin, k.identity(), compositePub, "", nil)
 }
 
 func newCompositeService() (*Service, *memoryRepository) {
 	repository := newMemoryRepository()
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 	return service, repository
 }
@@ -84,7 +93,7 @@ func TestCompositeJoinCompletesAndRegistersTheCompositeKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	msg := signedBytes(begin)
+	msg := signedBytes(k, begin)
 	compositeSig, err := k.composite.Sign(JoinCompositeContext, msg)
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +184,7 @@ func TestCompositeJoinRejectsEveryBrokenHalf(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			msg := signedBytes(begin)
+			msg := signedBytes(k, begin)
 			compositeSig, _ := k.composite.Sign(JoinCompositeContext, msg)
 			legacy, composite := tc.mutate(ed25519.Sign(k.ed, msg), compositeSig, msg)
 			_, err = service.CompleteJoin(context.Background(), completeRequest(begin, legacy, composite))
@@ -195,7 +204,7 @@ func TestCompositeSignatureWithoutAnnouncedKeyIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg := signedBytes(begin)
+	msg := signedBytes(k, begin)
 	compositeSig, _ := k.composite.Sign(JoinCompositeContext, msg)
 	_, err = service.CompleteJoin(context.Background(), completeRequest(begin, ed25519.Sign(k.ed, msg), compositeSig))
 	if status.Code(err) != codes.InvalidArgument {
@@ -238,8 +247,8 @@ func TestBeginRequestHashBindsTheCompositeKey(t *testing.T) {
 // The context literal is shared with the Rust Agent and pinned by the
 // "join-challenge" cross-language vector in compositesig.
 func TestJoinCompositeContextLiteral(t *testing.T) {
-	if JoinCompositeContext != "openinfra/join/v1" {
-		t.Fatalf("JoinCompositeContext = %q; the Agent and the vectors use openinfra/join/v1", JoinCompositeContext)
+	if JoinCompositeContext != "openinfra/join/v2" {
+		t.Fatalf("JoinCompositeContext = %q; the Agent and the vectors use openinfra/join/v2", JoinCompositeContext)
 	}
 }
 
