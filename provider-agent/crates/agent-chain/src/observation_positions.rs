@@ -59,8 +59,8 @@ pub fn advance(before: &Positions, records: &[Record], stamps: &[Option<LineStam
     let mut after = before.clone();
     for (index, record) in records.iter().enumerate() {
         let Some(stamp) = stamps.get(index).and_then(Option::as_ref) else {
-            // Nothing says which container this line came from: every position is unknown.
-            after.clear();
+            // Nothing says which container this line came from. The positions stay as they were,
+            // and the batch is recorded as unknown (see `has_unstamped`), so a restart declares a gap.
             continue;
         };
         let stream_index = match record.stream {
@@ -83,6 +83,11 @@ pub fn advance(before: &Positions, records: &[Record], stamps: &[Option<LineStam
         );
     }
     after
+}
+
+/// Whether a batch holds a line without its Docker time: its position is unknown (SG69).
+pub fn has_unstamped(records: &[Record], stamps: &[Option<LineStamp>]) -> bool {
+    (0..records.len()).any(|index| stamps.get(index).and_then(Option::as_ref).is_none())
 }
 
 /// The position of one line after `previous`, the last line of its container and stream (SG59). The
@@ -117,13 +122,15 @@ pub struct PositionsFile {
     pub before: Positions,
     pub after_last: u64,
     pub after: Positions,
+    /// The batch holds a line without its time: the positions after it are unknown (SG69).
+    pub after_unknown: bool,
 }
 
 impl PositionsFile {
     /// The positions that match the recorded state `recorded_last`, or `None` when neither matches.
     pub fn resolve(&self, recorded_last: Option<u64>) -> Option<Positions> {
         if recorded_last == Some(self.after_last) {
-            Some(self.after.clone())
+            (!self.after_unknown).then(|| self.after.clone())
         } else if recorded_last == self.before_last {
             Some(self.before.clone())
         } else {
@@ -137,6 +144,7 @@ impl PositionsFile {
             "before": positions_json(&self.before),
             "after_last": self.after_last,
             "after": positions_json(&self.after),
+            "after_unknown": self.after_unknown,
         })
     }
 
@@ -146,6 +154,7 @@ impl PositionsFile {
             before: positions_from_json(&value["before"])?,
             after_last: value["after_last"].as_u64()?,
             after: positions_from_json(&value["after"])?,
+            after_unknown: value["after_unknown"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -215,12 +224,14 @@ pub fn save_before_seal(
     before: &Positions,
     after_last: u64,
     after: &Positions,
+    after_unknown: bool,
 ) -> Result<(), ChainError> {
     let file = PositionsFile {
         before_last: recorded_last,
         before: before.clone(),
         after_last,
         after: after.clone(),
+        after_unknown,
     };
     write_atomic(
         &dir.join(POSITIONS_FILE),
@@ -398,11 +409,34 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_a_container_makes_every_position_unknown() {
+    fn a_line_without_a_container_keeps_the_positions_and_marks_the_batch_unknown() {
         let before = advance(&Positions::new(), &[record(0, "a")], &[stamp("c1", 10)]);
         assert!(!before.is_empty());
+        let records = [record(1, "b")];
+        let stamps = [None];
+        let after = advance(&before, &records, &stamps);
+        assert_eq!(
+            after, before,
+            "the known position is kept, never offered again"
+        );
+        assert!(has_unstamped(&records, &stamps));
+    }
+
+    #[test]
+    fn a_batch_with_an_unstamped_line_is_unknown_after_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = advance(&Positions::new(), &[record(0, "a")], &[stamp("c1", 10)]);
         let after = advance(&before, &[record(1, "b")], &[None]);
-        assert!(after.is_empty());
+        save_before_seal(dir.path(), Some(0), &before, 1, &after, true).unwrap();
+        assert!(
+            load(dir.path(), Some(1)).is_none(),
+            "after an unstamped batch the positions are unknown, so a restart declares a gap"
+        );
+        assert_eq!(
+            load(dir.path(), Some(0)),
+            Some(before),
+            "before it, they are known"
+        );
     }
 
     #[test]
@@ -410,7 +444,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = advance(&Positions::new(), &[record(0, "a")], &[stamp("c1", 10)]);
         let after = advance(&before, &[record(1, "b")], &[stamp("c1", 11)]);
-        save_before_seal(dir.path(), Some(0), &before, 1, &after).unwrap();
+        save_before_seal(dir.path(), Some(0), &before, 1, &after, false).unwrap();
         assert_eq!(
             load(dir.path(), Some(1)),
             Some(after.clone()),
@@ -436,7 +470,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = Positions::new();
         let after = advance(&before, &[record(0, "a")], &[stamp("c1", 10)]);
-        save_before_seal(dir.path(), None, &before, 0, &after).unwrap();
+        save_before_seal(dir.path(), None, &before, 0, &after, false).unwrap();
         let path = dir.path().join(POSITIONS_FILE);
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
