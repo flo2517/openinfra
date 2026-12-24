@@ -96,24 +96,25 @@ impl Reader<'_> {
     }
 }
 
-/// Checks that `grant` lets an Agent write on the node `node`, an account.
-/// `keys` holds, per tenant that may grant, the short id of its composite key.
-/// The writer, the lease, the expiry and the name are the caller's to check.
-pub fn check(
-    grant: &WriteGrant,
-    node: &[u8; 32],
-    keys: &HashMap<TenantKey, [u8; 32]>,
-) -> Result<Terms, WriteError> {
-    let parameters = ParamSet::Composite65;
-    if grant.public_key.len() != parameters.public_key_size()
-        || grant.signature.len() != parameters.signature_size()
-    {
-        return Err(WriteError::Malformed);
-    }
-    let tenant: TenantKey = grant.public_key[..32]
-        .try_into()
-        .map_err(|_| WriteError::Malformed)?;
-    let mut body = Reader(&grant.body);
+/// A grant body as it was signed, before any check against a node, a key or the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Body {
+    pub genesis: [u8; 32],
+    pub lease: u64,
+    pub agent: [u8; 32],
+    pub streams: u8,
+    pub max_day_bytes: u64,
+    pub max_total_bytes: u64,
+    pub expiry_height: u64,
+    /// The storage nodes the grant names: distinct, at most `MAX_NODES`.
+    pub nodes: Vec<[u8; 32]>,
+}
+
+/// Decodes a grant body strictly: the magic, the version, every field, at most `MAX_NODES` distinct
+/// nodes, a stream mask with only known bits, and no byte after the last node. The node and the
+/// Agent both decode with this one function, so there is one reading of the signed bytes.
+pub fn decode_body(bytes: &[u8]) -> Result<Body, WriteError> {
+    let mut body = Reader(bytes);
     if &body.take::<4>()? != MAGIC || body.byte()? != VERSION {
         return Err(WriteError::Malformed);
     }
@@ -140,17 +141,7 @@ pub fn check(
     if !body.0.is_empty() {
         return Err(WriteError::Malformed);
     }
-    // The cheap refusals come before the signatures.
-    if keys.get(&tenant) != Some(&composite::short_id(&grant.public_key)) {
-        return Err(WriteError::UnknownKey);
-    }
-    if !nodes.contains(node) {
-        return Err(WriteError::OtherNode);
-    }
-    composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
-        .map_err(|_| WriteError::BadSignature)?;
-    Ok(Terms {
-        tenant,
+    Ok(Body {
         genesis,
         lease,
         agent,
@@ -158,6 +149,73 @@ pub fn check(
         max_day_bytes,
         max_total_bytes,
         expiry_height,
+        nodes,
+    })
+}
+
+/// A grant whose signature verified: the tenant that signed it and the decoded body. The Agent
+/// uses it; whether the named node is this one, and whether the key is the tenant's, is the node's
+/// check (see [`check`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub tenant: TenantKey,
+    pub body: Body,
+}
+
+/// Decodes a grant and checks its signature under the grant's own key. Used by the Agent before it
+/// writes under a grant; the node runs the stricter [`check`] on top of the same decoding.
+pub fn verify_grant(grant: &WriteGrant) -> Result<Verified, WriteError> {
+    let parameters = ParamSet::Composite65;
+    if grant.public_key.len() != parameters.public_key_size()
+        || grant.signature.len() != parameters.signature_size()
+    {
+        return Err(WriteError::Malformed);
+    }
+    let tenant: TenantKey = grant.public_key[..32]
+        .try_into()
+        .map_err(|_| WriteError::Malformed)?;
+    let body = decode_body(&grant.body)?;
+    composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
+        .map_err(|_| WriteError::BadSignature)?;
+    Ok(Verified { tenant, body })
+}
+
+/// Checks that `grant` lets an Agent write on the node `node`, an account.
+/// `keys` holds, per tenant that may grant, the short id of its composite key.
+/// The writer, the lease, the expiry and the name are the caller's to check.
+pub fn check(
+    grant: &WriteGrant,
+    node: &[u8; 32],
+    keys: &HashMap<TenantKey, [u8; 32]>,
+) -> Result<Terms, WriteError> {
+    let parameters = ParamSet::Composite65;
+    if grant.public_key.len() != parameters.public_key_size()
+        || grant.signature.len() != parameters.signature_size()
+    {
+        return Err(WriteError::Malformed);
+    }
+    let tenant: TenantKey = grant.public_key[..32]
+        .try_into()
+        .map_err(|_| WriteError::Malformed)?;
+    let body = decode_body(&grant.body)?;
+    // The cheap refusals come before the signatures.
+    if keys.get(&tenant) != Some(&composite::short_id(&grant.public_key)) {
+        return Err(WriteError::UnknownKey);
+    }
+    if !body.nodes.contains(node) {
+        return Err(WriteError::OtherNode);
+    }
+    composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
+        .map_err(|_| WriteError::BadSignature)?;
+    Ok(Terms {
+        tenant,
+        genesis: body.genesis,
+        lease: body.lease,
+        agent: body.agent,
+        streams: body.streams,
+        max_day_bytes: body.max_day_bytes,
+        max_total_bytes: body.max_total_bytes,
+        expiry_height: body.expiry_height,
     })
 }
 

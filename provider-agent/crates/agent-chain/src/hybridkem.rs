@@ -230,9 +230,9 @@ impl PrivateKey {
             .map_err(|error| HybridKemError::InvalidKey(error.to_string()))
     }
 
-    /// The 32-byte decapsulation seed (fresh copy).
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.to_bytes().as_slice().to_vec()
+    /// The 32-byte decapsulation seed (fresh copy). Wiped when the caller drops it.
+    pub fn to_bytes(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(self.0.to_bytes().as_slice().to_vec())
     }
 
     /// The encapsulation key corresponding to this seed.
@@ -320,7 +320,11 @@ mod tests {
         let (pk, sk) = fixed_keypair(0x11);
         assert_eq!(pk.to_bytes().len(), PUBLIC_KEY_LEN);
         assert_eq!(sk.to_bytes().len(), PRIVATE_KEY_LEN);
-        assert_eq!(sk.to_bytes(), fixed_seed(0x11), "the seed round-trips");
+        assert_eq!(
+            &sk.to_bytes()[..],
+            &fixed_seed(0x11)[..],
+            "the seed round-trips"
+        );
     }
 
     #[test]

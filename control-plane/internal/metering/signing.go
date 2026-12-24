@@ -16,7 +16,7 @@ import (
 
 // meteringDomain must match agent-api's METERING_DOMAIN byte-for-byte --
 // a mismatch here means every metering signature fails verification.
-const meteringDomain = "openinfra-metering-v2\x00"
+const meteringDomain = "openinfra-metering-v3\x00"
 
 // CompositeContext is the ADR-050 composite signature context of metering
 // evidence; the Agent (agent-api) uses the same literal.
@@ -32,6 +32,7 @@ const CompositeContext = "openinfra/metering/v1"
 // depends on prost and protobuf-go producing byte-identical output.
 //
 //	METERING_DOMAIN
+//	  ++ genesis_hash  (32 bytes)
 //	  ++ be_u32(len(workload_id)) ++ workload_id
 //	  ++ be_u32(len(lease_id)) ++ lease_id
 //	  ++ be_u64(sequence)
@@ -46,13 +47,18 @@ const CompositeContext = "openinfra/metering/v1"
 //	  ++ be_u64(gpu_seconds)
 //	  ++ u8(final_statement)  (0 or 1)
 //
+// genesisHash is the genesis block hash of the lease's chain: a statement
+// holds on that chain only (ADR-029 Amendment 3). It is all zeros from an
+// Agent that follows no chain.
+//
 // The six counters are totals since the lease began, not figures for the
 // period alone. sdk/vectors/metering-statement.json pins these bytes.
-func signedBytes(summary *sharedv1.MeteringSummary) []byte {
+func signedBytes(genesisHash [32]byte, summary *sharedv1.MeteringSummary) []byte {
 	workloadID := []byte(summary.WorkloadId)
 	leaseID := []byte(summary.LeaseId)
-	signed := make([]byte, 0, len(meteringDomain)+4+len(workloadID)+4+len(leaseID)+8*8+4+1)
+	signed := make([]byte, 0, len(meteringDomain)+len(genesisHash)+4+len(workloadID)+4+len(leaseID)+8*8+4+1)
 	signed = append(signed, meteringDomain...)
+	signed = append(signed, genesisHash[:]...)
 	signed = appendU32Prefixed(signed, workloadID)
 	signed = appendU32Prefixed(signed, leaseID)
 	signed = appendU64(signed, summary.Sequence)
@@ -114,16 +120,16 @@ func evidenceHash(signed []byte) [32]byte {
 
 // verifySignature checks `signature` is a valid Ed25519 signature by
 // `publicKey` over `summary`'s canonical bytes.
-func verifySignature(publicKey ed25519.PublicKey, summary *sharedv1.MeteringSummary, signature []byte) bool {
+func verifySignature(publicKey ed25519.PublicKey, genesisHash [32]byte, summary *sharedv1.MeteringSummary, signature []byte) bool {
 	if len(publicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(publicKey, signedBytes(summary), signature)
+	return ed25519.Verify(publicKey, signedBytes(genesisHash, summary), signature)
 }
 
 // verifyCompositeSignature checks `signature` is a valid ADR-050 composite
 // Ed25519 + ML-DSA-65 signature by `compositeKey` over `summary`'s canonical
 // bytes, under CompositeContext. Both halves must verify.
-func verifyCompositeSignature(compositeKey []byte, summary *sharedv1.MeteringSummary, signature []byte) bool {
-	return compositesig.Verify(compositeKey, CompositeContext, signedBytes(summary), signature) == nil
+func verifyCompositeSignature(compositeKey []byte, genesisHash [32]byte, summary *sharedv1.MeteringSummary, signature []byte) bool {
+	return compositesig.Verify(compositeKey, CompositeContext, signedBytes(genesisHash, summary), signature) == nil
 }

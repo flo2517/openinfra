@@ -348,14 +348,24 @@ func (r *PostgresRepository) openDispute(ctx context.Context, invoiceLineID stri
 	return dispute, nil
 }
 
+// ResolutionRecorder writes the audit row of a resolution. It runs in the same
+// transaction as the decision: if it fails, the decision is not made.
+type ResolutionRecorder func(ctx context.Context, tx pgx.Tx) error
+
 // ResolveDispute records the outcome of an open dispute, with the resolver and
-// the time, in one update. It frees the dispute's slot under the limits; it does
-// not move money. The tenant of the line cannot decide its dispute
-// (ErrDisputeResolverIsConsumer). A dispute that is not open gets
-// ErrDisputeNotOpen, an unknown id gets ErrDisputeNotFound.
-func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string) (Dispute, error) {
+// the time, in one transaction together with the recorder's row. It frees the
+// dispute's slot under the limits; it does not move money. The tenant of the
+// line cannot decide its dispute (ErrDisputeResolverIsConsumer). A dispute that
+// is not open gets ErrDisputeNotOpen, an unknown id gets ErrDisputeNotFound.
+func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Dispute{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op after Commit
+
 	var consumerID string
-	err := r.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT i.consumer_id::text
 		FROM metering_disputes d
 		JOIN invoice_lines i ON i.invoice_line_id = d.invoice_line_id
@@ -374,7 +384,7 @@ func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID strin
 
 	var dispute Dispute
 	var raisedBy, status string
-	err = r.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE metering_disputes
 		SET status = $2, resolved_at = now(), resolved_by = $3::uuid
 		WHERE dispute_id = $1 AND status = 'open'
@@ -386,6 +396,14 @@ func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID strin
 		return Dispute{}, ErrDisputeNotOpen
 	}
 	if err != nil {
+		return Dispute{}, err
+	}
+	if record != nil {
+		if err := record(ctx, tx); err != nil {
+			return Dispute{}, fmt.Errorf("metering: recording the resolution: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return Dispute{}, err
 	}
 	dispute.RaisedBy = DisputeParty(raisedBy)

@@ -2,6 +2,7 @@ package queuedead
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"testing"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -32,7 +33,7 @@ func newFixture(t *testing.T) *fixture {
 		Sequence:       7,
 		Group:          []byte("g"),
 		PayloadHash:    [32]byte{9},
-		CiphertextHash: [32]byte{8},
+		CiphertextHash: sha256.Sum256([]byte("sealed payload")),
 		Deadline:       500,
 	}
 	core, err := queueentry.CoreBytes(f.original)
@@ -137,12 +138,12 @@ func TestOuterEntryCommitsToTheSealedBody(t *testing.T) {
 	}
 	dlq := QueueID(f.consumer, f.srcOwner, f.srcID)
 	outer := Outer(f.consumer, dlq, 1, [32]byte{}, 900, f.original, enc)
-	if err := CheckOuter(outer, enc); err != nil {
+	if err := CheckOuter(outer, enc, f.consumer); err != nil {
 		t.Fatalf("the outer entry must commit to its own body: %v", err)
 	}
 	tampered := append([]byte(nil), enc...)
 	tampered[len(tampered)-1] ^= 1
-	if err := CheckOuter(outer, tampered); err == nil {
+	if err := CheckOuter(outer, tampered, f.consumer); err == nil {
 		t.Fatal("a changed sealed body must not match the outer entry")
 	}
 }
@@ -197,5 +198,49 @@ func TestSizeLimit(t *testing.T) {
 	f.sealed.Ciphertext = make([]byte, room+1)
 	if _, err := f.sealed.Encode(); err == nil {
 		t.Fatal("a body one byte over the limit must be refused")
+	}
+}
+
+// QG16: a forwarder that changes the ciphertext but keeps the original's hash is refused.
+func TestForwardedCiphertextMustMatchTheOriginalHash(t *testing.T) {
+	f := newFixture(t)
+	f.sealed.Ciphertext = []byte("another payload")
+	enc, err := f.sealed.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyForward(enc, f.pin); err == nil {
+		t.Fatal("a ciphertext that does not match the original's hash must be refused")
+	}
+}
+
+// QG17: the outer entry must be the consumer's own, in its dead-letter queue for this source,
+// with the original's payload hash and group.
+func TestOuterEntryIsCheckedAgainstTheForward(t *testing.T) {
+	f := newFixture(t)
+	enc, err := f.sealed.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlq := QueueID(f.consumer, f.srcOwner, f.srcID)
+	good := Outer(f.consumer, dlq, 1, [32]byte{}, 900, f.original, enc)
+	if err := CheckOuter(good, enc, f.consumer); err != nil {
+		t.Fatalf("a correct outer entry must pass: %v", err)
+	}
+	cases := map[string]func(e *queueentry.Entry){
+		"another queue":   func(e *queueentry.Entry) { e.QueueID = QueueID(f.consumer, [32]byte{5}, f.srcID) },
+		"another signer":  func(e *queueentry.Entry) { e.ProducerKey = [32]byte{6} },
+		"another payload": func(e *queueentry.Entry) { e.PayloadHash = [32]byte{7} },
+		"another group":   func(e *queueentry.Entry) { e.Group = []byte("other") },
+	}
+	for name, mut := range cases {
+		bad := good
+		bad.QueueID = append([]byte(nil), good.QueueID...)
+		bad.Group = append([]byte(nil), good.Group...)
+		mut(&bad)
+		// the hash still commits to the body, so only the field checks can refuse it
+		if err := CheckOuter(bad, enc, f.consumer); err == nil {
+			t.Fatalf("an outer entry with %s must be refused", name)
+		}
 	}
 }

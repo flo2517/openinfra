@@ -45,6 +45,10 @@ type fakeNode struct {
 	silent bool
 	// denies answers challenges as if the blob were gone, and still serves it.
 	denies bool
+	// unlisted refuses the tenant's storage key, as a node that does not know it.
+	unlisted bool
+	// certificate is what the node presents, wherever it listens.
+	certificate tls.Certificate
 	// onGet runs once, as the next download starts.
 	onGet func()
 	// cutAfter ends a download as the node's time bound does, after that many
@@ -77,23 +81,35 @@ func startNode(t *testing.T, account byte) *fakeNode {
 	if err != nil {
 		t.Fatal(err)
 	}
+	node := &fakeNode{blobs: map[Hash][]byte{}, key: [32]byte(public), certificate: certificate}
+	node.address.Account = [32]byte{account}
+	node.serve(t)
+	return node
+}
+
+// serve listens on a new port: a node that is started again has moved.
+func (n *fakeNode) serve(t *testing.T) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	node := &fakeNode{blobs: map[Hash][]byte{}, key: [32]byte(public)}
-	node.address = NodeAddress{Account: [32]byte{account}, HostPort: listener.Addr().String()}
+	node := n
+	if node.server != nil {
+		node.server.Stop()
+	}
+	node.address.HostPort = listener.Addr().String()
 	node.server = grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
 		MinVersion:       tls.VersionTLS13,
-		Certificates:     []tls.Certificate{certificate},
+		Certificates:     []tls.Certificate{node.certificate},
 		ClientAuth:       tls.RequireAnyClientCert,
 		CurvePreferences: pki.CurvePreferences(),
 		VerifyConnection: pki.RequireEd25519Leaf,
 	})))
 	storagev1.RegisterStorageNodeServiceServer(node.server, node)
-	go func() { _ = node.server.Serve(listener) }()
-	t.Cleanup(node.server.Stop)
-	return node
+	server := node.server
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
 }
 
 func (n *fakeNode) record(ctx context.Context, message proto.Message) {
@@ -208,8 +224,11 @@ func (n *fakeNode) GetBlob(request *storagev1.GetBlobRequest, stream storagev1.S
 
 func (n *fakeNode) ChallengeBlob(ctx context.Context, request *storagev1.ChallengeBlobRequest) (*storagev1.ChallengeBlobResponse, error) {
 	n.mu.Lock()
-	silent, denies := n.silent, n.denies
+	silent, denies, unlisted := n.silent, n.denies, n.unlisted
 	n.mu.Unlock()
+	if unlisted {
+		return nil, status.Error(codes.PermissionDenied, "no listed tenant key was presented")
+	}
 	if silent {
 		return nil, status.Error(codes.Unavailable, "stopped")
 	}
