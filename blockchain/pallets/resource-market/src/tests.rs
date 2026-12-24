@@ -397,47 +397,56 @@ fn release_capacity_saturates_and_is_a_noop_at_zero() {
     });
 }
 
+/// The leases of a withdrawn offer still run: a new offer starts with what
+/// they hold, and their end releases it.
 #[test]
-fn removing_an_offer_clears_its_committed_capacity() {
-    // PR #218 review M3: the ledger must not outlive the offer it
-    // accounts against -- withdrawal clears it, loudly (event), instead
-    // of leaking an orphan commitment no lease hook can ever release.
+fn withdrawing_and_announcing_again_keeps_what_leases_hold() {
     new_test_ext().execute_with(|| {
         activate(1);
-        assert_ok!(ResourceMarket::announce_offer(
-            RuntimeOrigin::signed(1),
-            4,
-            1024,
-            512,
-            BoundedVec::try_from(vec![1]).unwrap()
-        ));
-        assert_ok!(ResourceMarket::reserve_capacity(
-            &1,
-            &pallet_resource_market::CapacityCommitment {
-                cpu: 2,
-                ram: 512,
-                storage: 256
-            }
-        ));
-        System::set_block_number(1);
+        let announce = || {
+            assert_ok!(ResourceMarket::announce_offer(
+                RuntimeOrigin::signed(1),
+                4,
+                1024,
+                512,
+                BoundedVec::default()
+            ));
+            assert_ok!(ResourceMarket::declare_offer_gpu(
+                RuntimeOrigin::signed(1),
+                2,
+                BoundedVec::try_from(b"nvidia-t4".to_vec()).unwrap()
+            ));
+        };
+        let held = pallet_resource_market::CapacityCommitment {
+            cpu: 3,
+            ram: 1000,
+            storage: 500,
+        };
+        announce();
+        assert_ok!(ResourceMarket::reserve_capacity(&1, &held));
+        assert_ok!(ResourceMarket::reserve_gpus(&1, 2));
+
         assert_ok!(ResourceMarket::remove_offer(RuntimeOrigin::signed(1)));
-        assert_eq!(
-            ResourceMarket::committed(1),
-            pallet_resource_market::CapacityCommitment::default(),
-            "removing the offer must clear its commitments"
+        assert_eq!(ResourceMarket::committed(1), held);
+        announce();
+        assert_eq!(ResourceMarket::committed(1), held);
+
+        for (cpu, ram, storage) in [(2, 0, 0), (0, 25, 0), (0, 0, 13)] {
+            let over = pallet_resource_market::CapacityCommitment { cpu, ram, storage };
+            assert_noop!(
+                ResourceMarket::reserve_capacity(&1, &over),
+                Error::<Test>::CapacityExceeded
+            );
+        }
+        assert_noop!(
+            ResourceMarket::reserve_gpus(&1, 1),
+            Error::<Test>::CapacityExceeded
         );
-        let events: Vec<_> = System::events()
-            .into_iter()
-            .filter(|e| {
-                matches!(
-                    &e.event,
-                    RuntimeEvent::ResourceMarket(
-                        pallet_resource_market::Event::CapacityCleared { .. }
-                    )
-                )
-            })
-            .collect();
-        assert_eq!(events.len(), 1, "exactly one CapacityCleared event");
+
+        ResourceMarket::release_capacity(&1, &held);
+        ResourceMarket::release_gpus(&1, 2);
+        assert!(!pallet_resource_market::Committed::<Test>::contains_key(1));
+        assert!(!pallet_resource_market::CommittedGpus::<Test>::contains_key(1));
     });
 }
 

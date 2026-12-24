@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
+use agent_core::local_state::LocalState;
 use tracing::{info, warn};
 
 use crate::activate::{decode_provider_status, ProviderStatus};
@@ -370,16 +371,28 @@ pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// The daemon's offer loop (`verify` and `pull` modes): runs for the life of
 /// the process. Waiting and in-sync states log on transition only; failures log
 /// every tick. Must be constructed from within a Tokio runtime context.
+///
+/// Nothing is published while the operator has a change of chain to confirm: a
+/// lease the offer attracts would not be started.
 pub fn spawn_offer_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
     account: [u8; 32],
     desired: DesiredOffer,
+    local_state: Arc<LocalState>,
 ) {
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
         let mut last_quiet: Option<&'static str> = None;
         loop {
+            if local_state.awaits_chain() || local_state.check_new_work().is_err() {
+                if last_quiet != Some("no_new_work") {
+                    info!("the offer is not published while this Agent takes no new work");
+                    last_quiet = Some("no_new_work");
+                }
+                tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
+                continue;
+            }
             // The next sleep: 1 s after a published step (announce is followed
             // at once by declare_offer_attributes), the short retry interval
             // while the offer is not yet published, the steady one when in sync.
@@ -751,5 +764,61 @@ mod tests {
             }
         }
         assert_eq!(found, Some(RESOURCE_MARKET_PALLET_INDEX));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_offer_is_published_before_the_operator_confirms_the_chain() {
+        use agent_core::local_state::{
+            RecordChain, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+        };
+        const CHAIN: [u8; 32] = [0xaa; 32];
+        let chain = Arc::new(TestChain::new());
+        let (identity, account, _identity_dir) = test_identity();
+        set_status(&chain, &account, 2);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(LocalState::open(dir.path()).expect("open state"));
+        state
+            .reserve_workload(
+                &WorkloadRecord {
+                    tenant: None,
+                    tenant_network: false,
+                    volume_uuid: None,
+                    tenant_key: None,
+                    gpu_devices: Vec::new(),
+                    workload_id: "old".to_string(),
+                    lease_id: "1".to_string(),
+                    image: "example@sha256:digest".to_string(),
+                    spec_hash: [7; 32],
+                    container_id: Some("container".to_string()),
+                    vm_handle: None,
+                    runtime: WorkloadRuntime::Container,
+                    phase: WorkloadPhase::Running,
+                    egress_mbps: 0,
+                    rate_limited: false,
+                    lease_end: Some(1_700_000_000),
+                    volume_mounts: Vec::new(),
+                    security_group_rules: None,
+                    security_groups_applied: false,
+                    verified_deploy: None,
+                    chain: None,
+                },
+                8,
+            )
+            .expect("reserve");
+        state
+            .settle_workload_chain("old", RecordChain::NotOn(CHAIN))
+            .expect("settle");
+        state.expect_chain();
+        let verifier: Arc<dyn ChainVerifier> = chain.clone();
+        spawn_offer_loop(verifier, identity, account, desired(), Arc::clone(&state));
+
+        tokio::time::sleep(OFFER_CHECK_INTERVAL).await;
+        assert!(chain.submitted_extrinsics().is_empty(), "chain not known");
+        state.bind_chain(CHAIN).expect("bind");
+        tokio::time::sleep(OFFER_CHECK_INTERVAL).await;
+        assert!(chain.submitted_extrinsics().is_empty(), "not confirmed");
+        state.confirm_chain(CHAIN).expect("confirm");
+        tokio::time::sleep(OFFER_RETRY_INTERVAL * 2).await;
+        assert!(!chain.submitted_extrinsics().is_empty());
     }
 }

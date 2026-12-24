@@ -62,19 +62,23 @@ version = "0.1.0"
 dependencies = [
  "agent-core",
  "agent-mesh",
+ "agent-storage",
  "agent-tls",
  "anyhow",
  "async-trait",
  "blake2-rfc",
  "ed25519-dalek",
+ "fs2",
  "hex",
  "hpke",
  "prost",
  "protoc-bin-vendored",
  "rand 0.8.7",
+ "rcgen",
  "reqwest",
  "rustls",
  "rustls-pemfile",
+ "schnorrkel",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -83,9 +87,11 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
+ "tonic",
  "tonic-build",
  "tracing",
  "twox-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -98,6 +104,7 @@ dependencies = [
  "agent-executor",
  "agent-inventory",
  "agent-mesh",
+ "agent-pgdb",
  "agent-snapshot",
  "agent-storage",
  "agent-tls",
@@ -202,6 +209,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bollard",
+ "futures-util",
  "rand 0.8.7",
  "serde",
  "serde_json",
@@ -219,6 +227,7 @@ name = "agent-pgdb"
 version = "0.1.0"
 dependencies = [
  "agent-api",
+ "agent-chain",
  "agent-core",
  "agent-executor",
  "agent-tls",
@@ -233,6 +242,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "uuid",
  "x509-parser",
 ]

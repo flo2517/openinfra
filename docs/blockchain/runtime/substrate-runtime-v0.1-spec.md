@@ -120,7 +120,6 @@ $\text{Points} = (\text{Unités Ressources} \times \text{Durée}) \times \left( 
 ### Appels sortants (Control Plane $\rightarrow$ BC)
 - `register_provider(pubkey)`
 - `create_lease(provider, consumer, res, dur)`
-- `submit_proof(provider, data)`
 - `get_reputation(provider)`
 
 ### Flux entrants (BC $\rightarrow$ Control Plane)

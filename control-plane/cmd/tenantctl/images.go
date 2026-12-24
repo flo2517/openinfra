@@ -26,6 +26,7 @@ import (
 )
 
 const imagesUsage = `usage:
+   or: tenantctl images publish-part --wallet <seed> --key <storage key> --index <file> --root <file> --chain <json-rpc> --lease <id> --list <file> --nodes <account>@<host>:<port>,... --mailbox <url>
    or: tenantctl images push-layers --layers <dir> --index <file> --root <file> --key <file> --chain <json-rpc> --nodes <account>@<host>:<port>,... --out <manifest.json>
 
   --layers holds one file per layer, named by its digest's 64 lowercase hex characters.
@@ -37,9 +38,12 @@ var layerFileName = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 // runImages dispatches `tenantctl images push-layers` (ADR-077 slice L1, tenant side).
 func runImages(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "publish-part" {
+		return runPublishPart(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "push-layers" {
 		fmt.Fprintln(stderr, imagesUsage)
-		return errors.New("an `images` command is required: push-layers")
+		return errors.New("an `images` command is required: push-layers or publish-part")
 	}
 	var layersDir, index, root, key, chain, nodesRaw, out, configPath, manifestPath string
 	var trustRPC bool

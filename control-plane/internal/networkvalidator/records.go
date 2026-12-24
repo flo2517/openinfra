@@ -593,6 +593,32 @@ func (r *RecordReader) keep(account [32]byte, rec endpointrecord.Record, wire []
 	r.cache[account] = cachedRecord{record: rec, wire: append([]byte(nil), wire...)}
 }
 
+// Get reads path, under the mailbox's base URL, with the mailbox's own transport
+// rules: its authorities, no redirect, one deadline. At most limit bytes of the
+// answer are read; a longer one is an error.
+func (m Mailbox) Get(ctx context.Context, path string, query url.Values, limit int64) (int, []byte, error) {
+	target := *m.base
+	target.Path = trimSlash(target.Path) + path
+	target.RawQuery = query.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	response, err := m.http.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if int64(len(body)) > limit {
+		return 0, nil, fmt.Errorf("the mailbox answered more than %d bytes", limit)
+	}
+	return response.StatusCode, body, nil
+}
+
 // fetch GETs one record. A mailbox that has none, or fails, is an error here.
 func (r *RecordReader) fetch(ctx context.Context, mailbox Mailbox, key [32]byte) ([]byte, error) {
 	target := *mailbox.base

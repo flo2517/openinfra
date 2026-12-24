@@ -327,6 +327,9 @@ logs matter most when the provider is gone.
 3. **Lease and expiry.** At each put the node reads the lease on the finalized chain: its provider is the
    agent, and the finalized height is below both the grant's expiry and the lease's recorded end plus
    1,200 blocks. A node that cannot read the chain refuses, and the writer retries.
+   The grant's expiry is a finalized block height, compared with the finalized height at each use by the
+   Agent and by the node; the mailbox part's `not_after` only sets how long the mailbox keeps the part and
+   which part is newest, so a part still live by its clock does not extend a grant that has expired.
 4. **Names and limits.** Names and counts are per storage key and lease, and the bytes also count against
    that key's quota on the node. A day is a fixed window of 28,800 finalized blocks, so up to twice the
    day limit can be written across a boundary. The name is on disk before the put is acknowledged, and the
@@ -342,7 +345,9 @@ logs matter most when the provider is gone.
 6. **What the reader does.** It asks every node its grant names and takes the union. The same name with
    different bytes on two nodes is a fork, and both are kept. A batch found on one node only is accepted
    if its signature verifies. The writer also stores a signed head at a fixed pace, with or without
-   activity, so that silence is a stored fact.
+   activity, so that silence is a stored fact. Before its first batch a run writes one start head, which
+   covers no batch and is written once per run (SG18). A stream that started and wrote nothing is then
+   "started, silent", not "no head at all".
 
 ### What it does not give
 
@@ -402,30 +407,46 @@ follows ADR-013 amendment §5: public unicast only, outside the development swit
 at most 4096 records, in memory), and only when the mailbox runs with `--storage-records`.
 `GET /storage-records?after={account}&limit={1..256}` lists them in account order, with `next` while there
 are more, and `complete: false` while the mailbox has not been able to take records for the whole warm-up
-or is full. A mailbox cannot forge or change a record. It can withhold one or serve an older valid one.
+or is full. A missing record is a 404 only once the mailbox could have taken that account's record, under
+its present key, for the warm-up, and a 503 before. A source gets at most 120 reads a minute. A mailbox
+cannot forge or change a record. It can withhold one or serve an older valid one.
 
 ### The node
 
 It publishes only when `storage.enabled` is set **and** `storage.advertised_address` is. The default
 publishes nothing. **A published address is public for good**: anyone can read it and keep it, and
-expiry does not take it back. The operator's documentation says so where the setting is described.
+expiry does not take it back. The operator's documentation says so where the setting is described. The
+Agent does not start with an address to publish that no tenant would dial (private, loopback,
+link-local), unless `storage.allow_private_address`, for a test network, is set.
 
 ### The tenant
 
 - A command, run by the tenant, asks each mailbox, verifies each record as above, applies the address
-  rules **before** it dials, and probes a bounded number of nodes at a time with a short timeout, using the
+  rules of ADR-013 §5 **before** it dials (one lookup, the checked address is the one dialled, nothing is
+  followed elsewhere), and probes a bounded number of nodes at a time with a short timeout, using the
   tenant's storage key. It prints those that accept the tenant.
+- A provider can sign a third party's address. A run therefore contacts each `ip:port` **once**, however
+  many accounts name it, and at most 256 addresses in all. It says when it stops at that limit. An
+  address looked up for a moved holder that does not answer is not tried again for that holder for a
+  day, which is as long as a record lasts; it can still be tried for another holder. In one pass, one
+  `ip:port` is tried at most 8 times without an answer.
 - When mailboxes disagree, do not answer or say their list is incomplete, the command says so. It never
   shows a short list as a whole one.
 - A holder that does not answer at its indexed address is looked up by account. The index takes the new
   address only after the node there has answered with the account's key **and** proved it still holds the
-  copy, and an older record never replaces a newer address.
+  copy. **The index keeps the record's `signed_at` beside the address it took from it, and publishes it
+  with the list (ADR-074)**, so that no record that is not newer replaces that address, here or on another
+  of the tenant's machines.
+- A moved address is the command's change to the index, not the tenant's: it never stops a later
+  publication, and never causes one by itself, so a node that keeps moving costs no fee. The next
+  publication made for another reason carries it; until then another machine finds the node the same way.
 
 ### What it costs
 
 - An operator who publishes makes `key -> address` public. A tenant that probes shows each node its IP
   address and storage public key.
-- Only bonded providers are listed, which bounds flooding. Three accounts are still not three
+- Only Verified or Active providers are listed. Both take a governance decision, which is what bounds
+  flooding; a Verified provider has not necessarily posted a bond. Three accounts are still not three
   independent operators.
 
 ### Slices

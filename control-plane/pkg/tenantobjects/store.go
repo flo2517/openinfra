@@ -53,6 +53,12 @@ type Config struct {
 	// Timeout bounds the exchange of one blob with one node. Zero: 10 minutes
 	// plus 10 seconds per MiB of the blob, so that a slow link can finish.
 	Timeout time.Duration
+	// Locator, when set, is asked where a holder that does not answer is now
+	// (ADR-068 Amendment 3). Unset, addresses stay as they are.
+	Locator Locator
+	// AllowPrivateAddresses lets an address taken from a storage record be a
+	// private or loopback one: a development setting.
+	AllowPrivateAddresses bool
 }
 
 // Store is the tenant's view of its objects.
@@ -61,11 +67,16 @@ type Store struct {
 	root      *tenantsecrets.Root
 	dialer    *dialer
 	timeout   time.Duration
+	locator   Locator
+
+	// looks are the addresses from records that did not answer.
+	looks *looks
 }
 
 // Open prepares the operations the given configuration allows.
 func Open(config Config) (*Store, error) {
-	store := &Store{indexPath: config.IndexPath, root: config.Root, timeout: config.Timeout}
+	store := &Store{indexPath: config.IndexPath, root: config.Root, timeout: config.Timeout, locator: config.Locator,
+		looks: newLooks()}
 	if config.Key != nil {
 		if config.Keys == nil {
 			return nil, errors.New("tenantobjects: a node key resolver is required to talk to nodes")
@@ -74,7 +85,7 @@ func Open(config Config) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		store.dialer = &dialer{certificate: certificate, keys: config.Keys}
+		store.dialer = &dialer{certificate: certificate, keys: config.Keys, allowPrivate: config.AllowPrivateAddresses}
 	}
 	return store, nil
 }
@@ -541,7 +552,16 @@ func (s *Store) load() (index, error) {
 	if err != nil {
 		return loaded, err
 	}
-	return loaded, checkIndex(s.root, s.indexPath, loaded)
+	if err := checkIndex(s.root, s.indexPath, loaded); err != nil {
+		return loaded, err
+	}
+	// Every dial of an address that came from a record follows its rules.
+	if s.dialer != nil {
+		for holder := range loaded.RecordDates {
+			s.dialer.guard(holder)
+		}
+	}
+	return loaded, nil
 }
 
 // save authenticates the index and writes it. Every write needs the root: an
@@ -552,6 +572,10 @@ func (s *Store) save(i *index) error {
 	i.Version = indexVersion
 	if i.Bucket != nil {
 		i.Version = publishedIndexVersion
+	}
+	i.dropUnusedDates()
+	if len(i.RecordDates) > 0 {
+		i.Version = datedIndexVersion
 	}
 	message, err := indexMessage(s.indexPath, *i)
 	if err != nil {
@@ -751,6 +775,8 @@ type RepairResult struct {
 	Failures []NodeFailure
 	// Written are the holders a copy was sent to and accepted by.
 	Written []string
+	// Moved are the holders found at a new address and recorded there.
+	Moved []Move
 	// Before and After are the digests of the objects the index names, around
 	// the repair's own write: what Publication compares. Nil if it wrote none.
 	Before, After []byte
@@ -804,7 +830,22 @@ func (s *Store) repair(ctx context.Context, name string, candidates []NodeAddres
 		if err != nil {
 			return result, err
 		}
-		if err := s.fetch(ctx, address, blob); err != nil {
+		err = s.fetch(ctx, address, blob)
+		if silent(err) && s.locator != nil {
+			// A node that moved looks lost: ask where its account is now.
+			move, followErr := s.follow(ctx, name, id, e.Size, holder)
+			switch {
+			case followErr != nil:
+				result.Failures = append(result.Failures, NodeFailure{Node: holder, Err: followErr})
+			case move != nil:
+				result.Moved = append(result.Moved, *move)
+				holder = move.To
+				if address, err = ParseNodeAddress(holder); err == nil {
+					err = s.fetch(ctx, address, blob)
+				}
+			}
+		}
+		if err != nil {
 			result.Failures = append(result.Failures, NodeFailure{Node: holder, Err: err})
 			broken = append(broken, address)
 			continue

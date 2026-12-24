@@ -96,7 +96,9 @@ fi
 declare -a worker_pids=()
 for i in 1 2; do
   grpc_port=$((50060 + i))
-  http_port=$((8080 + i))
+  # Not 8080 + i: Compose publishes the IPFS gateway on 127.0.0.1:8081 (IPFS_GATEWAY_PORT),
+  # so worker #1 died at bind with "address already in use" (run 51441345330).
+  http_port=$((8090 + i))
   work_dir="$(mktemp -d)"
   worker_pid="$(start_extra_controlplane_worker "$work_dir" "$grpc_port" "$http_port")" \
     || fail "extra control-plane worker #$i failed to start"

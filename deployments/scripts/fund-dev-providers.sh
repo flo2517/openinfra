@@ -8,11 +8,11 @@ set -euo pipefail
 # -- and, under --tenant, to the dev tenant's account (see below). The
 # funder is the dedicated genesis-endowed account this script signs with
 # (issue #312: funding used to sign with the Control Plane's
-# bridge/sudo key, the other genesis-endowed account, and raced the
+# bridge key, the other genesis-endowed account, and raced the
 # Control Plane's own bridge-key submissions for that one account's
 # nonce sequence -- a lost transfer per collision; the funder is an
 # ordinary account, no sudo and no pallet origin, endowed at genesis
-# alongside the bridge/sudo account, blockchain/node/src/chain_spec.rs,
+# alongside the bridge account, blockchain/node/src/chain_spec.rs,
 # from the funder-public.hex generate-dev-certs.sh generates next to the
 # bridge key). This is NOT custody: the funder account transfers its OWN
 # funds, and the provider still bonds with
@@ -101,7 +101,7 @@ REGISTRATION_HEADROOM=${REGISTRATION_HEADROOM:-20}
 FUND_AMOUNT=$((PROVIDER_STAKE + FEE_FLOAT + REGISTRATION_HEADROOM))
 
 # The dev FUNDER key (issue #312): this script's own signing identity for
-# the funding transfers -- never the bridge/sudo key (the Control Plane's;
+# the funding transfers -- never the bridge key (the Control Plane's;
 # sharing it is what made funding and CP submissions race on one nonce
 # sequence). generate-dev-certs.sh generates the pair; the chain spec
 # endows the public half at genesis (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE).
