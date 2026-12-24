@@ -17,6 +17,10 @@ type ClaimScope struct {
 	// their share of a worker's slots, so one provider cannot fill them all.
 	// Workloads with no provider yet are never excluded by it.
 	ExcludeProviders []string
+	// ExcludeOwnerProviders lists "owner|provider" pairs. An owner that already holds a slot on a
+	// provider is skipped there until it holds none: one owner has at most one of a provider's
+	// slots. A stop is never skipped by it.
+	ExcludeOwnerProviders []string
 }
 
 // ClaimWork is ClaimNext with a scope. The claim is the same database claim
@@ -39,6 +43,10 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 	if excludedProviders == nil {
 		excludedProviders = []string{}
 	}
+	excludedPairs := scope.ExcludeOwnerProviders
+	if excludedPairs == nil {
+		excludedPairs = []string{}
+	}
 	query := `WITH candidate AS (
 		SELECT workload_id FROM workloads
 		WHERE state IN (` + states + `)
@@ -46,7 +54,11 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 		  AND (worker_lease_until IS NULL OR worker_lease_until <= now())
 		  AND (owner_id IS NULL OR owner_id::text <> ALL($3::text[]))
 		  AND (provider_id IS NULL OR provider_id = '' OR provider_id <> ALL($4::text[]))
-		ORDER BY created_at
+		  AND (state = 'STOPPING' OR NOT (
+		        COALESCE(owner_id::text, '') || '|' || COALESCE(provider_id, '') = ANY($5::text[])))
+		-- The order is the time a workload became due: a retry goes behind those that waited longer,
+		-- so no workload is passed over for ever by newer ones.
+		ORDER BY COALESCE(next_attempt_at, created_at), created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
 	)
@@ -55,7 +67,7 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 	FROM candidate
 	WHERE w.workload_id=candidate.workload_id
 	RETURNING ` + returningWorkload
-	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String(), excluded, excludedProviders))
+	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String(), excluded, excludedProviders, excludedPairs))
 }
 
 // releaseClaimSQL matches the claim's version too. Two steps of one worker id
