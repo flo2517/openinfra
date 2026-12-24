@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -46,9 +47,10 @@ const (
 	// SnapshotReturnsPerLease is how many records a lease keeps (Amendment 8, rule 4).
 	SnapshotReturnsPerLease = 3
 
-	// SnapshotReturnLeasesPerProvider bounds how many leases one provider may hold places for at
-	// once, so one provider cannot fill the store for every other lease.
-	SnapshotReturnLeasesPerProvider = 16
+	// DefaultSnapshotReturnLeasesPerProvider is how many leases one provider may hold places for at
+	// once, unless the operator sets another number. The shared byte budget is the real limit; this
+	// stops one provider from taking every place in the store.
+	DefaultSnapshotReturnLeasesPerProvider = 256
 	// MaxSnapshotReturnBytes bounds one entry while it streams. A record whose sealed manifest is
 	// larger than this is not accepted inline; the blob path is not wired.
 	MaxSnapshotReturnBytes = 1 << 20
@@ -186,7 +188,7 @@ func NewSnapshotReturnStore(maxLeases int) *SnapshotReturnStore {
 	return &SnapshotReturnStore{
 		leases:         make(map[uint64]*snapshotReturnLease),
 		maxLeases:      maxLeases,
-		maxPerProvider: SnapshotReturnLeasesPerProvider,
+		maxPerProvider: DefaultSnapshotReturnLeasesPerProvider,
 	}
 }
 
@@ -318,6 +320,23 @@ func (s *Server) sweepSnapshotReturns(ctx context.Context, chain ChainValidator)
 		return 0
 	}
 	return s.returns.store.SweepAt(head)
+}
+
+// ConfigureSnapshotReturnLeasesPerProvider sets how many leases one provider may hold places for at
+// once. It is an operator setting: call it after EnableSnapshotReturns. The value must be at least 1
+// and no more than the store's lease bound.
+func (s *Server) ConfigureSnapshotReturnLeasesPerProvider(n int) error {
+	if s.returns == nil {
+		return errors.New("mailbox: the snapshot return route is not on")
+	}
+	store := s.returns.store
+	if n < 1 || n > store.maxLeases {
+		return fmt.Errorf("mailbox: leases per provider must be between 1 and %d (the store's lease bound)", store.maxLeases)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.maxPerProvider = n
+	return nil
 }
 
 // snapshotReturnRoute is the route's state: the chain reads it uses and its store.

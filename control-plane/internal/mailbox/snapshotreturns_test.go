@@ -334,3 +334,30 @@ func TestAMalformedRecordIsRefusedBeforeItsSignature(t *testing.T) {
 		t.Fatalf("the good record decodes: %v", err)
 	}
 }
+
+func TestTheDefaultLeasesPerProviderIsTwoHundredFiftySix(t *testing.T) {
+	if got := NewSnapshotReturnStore(1024).maxPerProvider; got != 256 {
+		t.Fatalf("the default leases per provider = %d, want 256", got)
+	}
+}
+
+func TestTheLeasesPerProviderIsAnOperatorSettingWithinTheLeaseBound(t *testing.T) {
+	key, _ := compositesig.GenerateKey(compositesig.Composite65)
+	chain := returnChain(t, key, 500, 1)
+	s := NewServer(NewStore(8), chain, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := s.ConfigureSnapshotReturnLeasesPerProvider(4); err == nil {
+		t.Fatal("configuring the leases per provider with the route off must fail")
+	}
+	s.EnableSnapshotReturns(chain, chain.genesis, 8)
+	for _, bad := range []int{0, 9} {
+		if err := s.ConfigureSnapshotReturnLeasesPerProvider(bad); err == nil {
+			t.Fatalf("leases per provider %d must be refused", bad)
+		}
+	}
+	if err := s.ConfigureSnapshotReturnLeasesPerProvider(4); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.returns.store.maxPerProvider; got != 4 {
+		t.Fatalf("leases per provider = %d, want 4", got)
+	}
+}
