@@ -3745,6 +3745,54 @@ impl DockerExecutor {
         Ok(stopped)
     }
 
+    /// Stops a container and confirms it. One that no longer exists is stopped.
+    async fn stop_and_leave(&self, container_id: &str) -> Result<(), ExecutorError> {
+        match self.engine.stop(container_id).await {
+            Ok(()) if self.engine.inspect(container_id).await?.running => {
+                Err(ExecutorError::StateConfirmation(container_id.to_string()))
+            }
+            Ok(()) | Err(ExecutorError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// ADR-044 Amendment 6. The workload is left as a failed one that nothing
+    /// starts again: its container and volumes go with [`Self::stop_locked`],
+    /// at the tenant's stop or the lease's end, or with the closing.
+    async fn stop_disputed_locked(&self, workload_id: &str) -> Result<()> {
+        let mut record = self.state.workload(workload_id)?;
+        // Over already, or a stop is under way.
+        if !record.phase.consumes_capacity() || record.phase == WorkloadPhase::Stopping {
+            return Ok(());
+        }
+        if agent_core::local_state::is_database_record_id(workload_id) {
+            // Its volume outlives the stop (ADR-075 Amendment 1). The retention
+            // counts from the lease's end, not from the dispute.
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs() as i64);
+            self.state.retain_volume_until(
+                workload_id,
+                record
+                    .lease_end
+                    .map_or(now, |end| end.max(now))
+                    .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+            )?;
+            return self.stop_locked(workload_id).await;
+        }
+        if record.verified_deploy.take().is_some() {
+            self.save_workload(&record)?;
+        }
+        if let Some(container_id) = record.container_id.as_deref() {
+            self.stop_and_leave(container_id).await?;
+        }
+        self.erase_secrets(workload_id);
+        record.phase = WorkloadPhase::Failed;
+        self.save_workload(&record)?;
+        info!(%workload_id, "stopped a workload whose lease is disputed; its data is kept");
+        Ok(())
+    }
+
     /// Stops a workload of another chain and leaves its container, volumes and
     /// secrets for [`crate::kept_until`]. On its own chain again, it can be
     /// started like any failed workload. Returns whether it was stopped now.
@@ -3757,17 +3805,7 @@ impl DockerExecutor {
             return Ok(false);
         }
         if let (true, Some(container_id)) = (stops, record.container_id.as_deref()) {
-            match self.engine.stop(container_id).await {
-                Ok(()) => {
-                    if self.engine.inspect(container_id).await?.running {
-                        return Err(
-                            ExecutorError::StateConfirmation(container_id.to_string()).into()
-                        );
-                    }
-                }
-                Err(ExecutorError::NotFound(_)) => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.stop_and_leave(container_id).await?;
         }
         if stops || self.state.kept_until(workload_id)?.is_none() {
             let until = crate::kept_until(&record, now_unix);
@@ -4490,6 +4528,11 @@ impl Executor for DockerExecutor {
         result
     }
 
+    async fn stop_disputed(&self, workload_id: &str) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        self.stop_disputed_locked(workload_id).await
+    }
+
     async fn retire(&self, workload_id: &str) -> Result<bool> {
         let _guard = self.operation_lock.lock().await;
         self.retire_locked(workload_id).await
@@ -4854,6 +4897,11 @@ impl Executor for RoutingExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
+    }
+
+    async fn stop_disputed(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?.stop_disputed(workload_id).await
     }
 
     async fn retire(&self, workload_id: &str) -> Result<bool> {
@@ -7437,6 +7485,48 @@ mod tests {
         assert_eq!(dropped_volumes(&engine), std::slice::from_ref(&workload_id));
         let record = executor.state.workload(&workload_id).expect("record");
         assert!(record.container_id.is_none() && !record.holds_slot());
+    }
+
+    /// A dispute stops the container for good. What it wrote goes only with the
+    /// tenant's stop or the lease's end.
+    #[tokio::test]
+    async fn a_disputed_workload_is_stopped_and_keeps_its_volumes() {
+        for tenant_stops in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let lease_end = 1_700_000_000i64;
+            let mut request = new_request();
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: lease_end,
+                nanos: 0,
+            });
+            let workload_id = request.workload_id.clone();
+            let id = executor.deploy(request).await.expect("deploy");
+
+            executor.stop_disputed(&workload_id).await.expect("stopped");
+            executor.stop_disputed(&workload_id).await.expect("again");
+            executor
+                .enforce_lease_expiry(UNIX_EPOCH + Duration::from_secs(lease_end as u64 - 1))
+                .await
+                .expect("expiry pass");
+            assert!(!engine.inspect(&id).await.expect("kept").running);
+            assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+            let record = executor.state.workload(&workload_id).expect("record");
+            assert_eq!(record.phase, WorkloadPhase::Failed);
+            assert!(record.verified_deploy.is_none(), "never started again");
+
+            if tenant_stops {
+                executor.stop(&workload_id).await.expect("stop");
+            } else {
+                executor
+                    .enforce_lease_expiry(UNIX_EPOCH + Duration::from_secs(lease_end as u64 + 121))
+                    .await
+                    .expect("expiry pass");
+            }
+            assert_eq!(removed(&engine), [id]);
+            assert_eq!(dropped_volumes(&engine), [workload_id]);
+        }
     }
 
     fn ruled_request() -> DeployRequest {

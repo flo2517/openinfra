@@ -4344,6 +4344,13 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
             .map_err(|error| error.to_string())
     }
 
+    async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
+        self.executor
+            .stop_disputed(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Layout 2, LEASE_COMPLETED: the lease is Completed at the finalized head
     /// and its terminal block is at or before it. Who asked is read from the
     /// tenant's call, not claimed here.

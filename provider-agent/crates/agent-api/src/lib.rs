@@ -243,6 +243,12 @@ pub trait Executor: Send + Sync {
     async fn delete_volume(&self, _volume_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor does not support Cinder volumes")
     }
+    /// Stops a workload whose lease is disputed, for good, and keeps its
+    /// container and its volumes: they go at the lease's end or the tenant's
+    /// stop.
+    async fn stop_disputed(&self, _workload_id: &str) -> anyhow::Result<()> {
+        anyhow::bail!("this executor cannot stop a workload and keep its data")
+    }
     /// Makes a stopped, failed or lost workload final, before its lease is
     /// closed (ADR-029 Amendment 1): nothing may run it again. `true` once it
     /// is final, `false` when it still runs.
