@@ -644,6 +644,13 @@ func chooseIngressSlot(s ingressSend, state ingressState, views []ingressSlotVie
 					return n, nil
 				}
 			}
+			// TP8: a withdrawal the mailbox took, which the gateway may have missed, is settled but
+			// still names the gateway. Choosing it sends the stored withdrawal to the intake again.
+			for n := 0; n < ingressSlotCount; n++ {
+				if r, ok := state.Slots[strconv.Itoa(n)]; ok && r.Gateway == gw && r.Withdrawn && !r.Pending {
+					return n, nil
+				}
+			}
 			return 0, errors.New("no declaration of this tool for that gateway in this lease: nothing to withdraw")
 		}
 		return 0, errors.New("withdraw needs --slot or --gateway: the declaration to withdraw")
