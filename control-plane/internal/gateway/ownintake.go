@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -90,8 +91,13 @@ type OwnIntake struct {
 // declaration it was taken with. The same revision with other content is refused (DN28).
 type ownRev struct {
 	Revision uint64 `json:"revision"`
-	Hash     string `json:"hash"`
+	Hash     string `json:"hash"`   // the digest of the declaration the revision was taken with
+	Lease    uint64 `json:"lease"`  // the lease the pair belongs to (DN32: cleared when it ends)
+	Record   string `json:"record"` // the record hash h, kept across a restart (DN32)
 }
+
+// maxOwnPairsPerLease bounds the (lease, name) pairs one lease may hold in the floor (DN32).
+const maxOwnPairsPerLease = 10
 
 // ErrOwnIntakeConfig is returned for a config missing a dependency the intake needs.
 var ErrOwnIntakeConfig = errors.New("own-domain intake needs a lease reader, a head reader and a name table")
@@ -117,6 +123,14 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 // be called only when the finalized chain says the lease is over, or its pin or statement
 // is lost (DN29). A route that is merely dropped does not end a lease's names.
 func (in *OwnIntake) LeaseEnded(lease uint64) int {
+	in.mu.Lock()
+	for k, r := range in.revisions {
+		if r.Lease == lease {
+			delete(in.revisions, k)
+		}
+	}
+	in.saveRevisionsLocked()
+	in.mu.Unlock()
 	return in.cfg.Table.LeaseDown(lease, "the lease ended on the finalized chain")
 }
 
@@ -216,7 +230,7 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	in.recordRevision(d, digest)
+	in.recordRevision(d, digest, hex.EncodeToString(h[:]))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -269,8 +283,16 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest string) int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	cur, ok := in.revisions[revKey(d.Lease, d.FullName)]
+	perLease := 0
+	for _, r := range in.revisions {
+		if r.Lease == d.Lease {
+			perLease++
+		}
+	}
 	switch {
 	case !ok && len(in.revisions) >= maxOwnRevisions:
+		return http.StatusServiceUnavailable
+	case !ok && perLease >= maxOwnPairsPerLease:
 		return http.StatusServiceUnavailable
 	case ok && d.Revision < cur.Revision:
 		return http.StatusConflict
@@ -283,14 +305,21 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest string) int {
 // withdraw is an expired declaration newer than the floor (DN28): it records the revision
 // and closes the name, if this account holds it through this lease.
 func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byte, digest string) {
+	acc, rec := hex.EncodeToString(account[:]), hex.EncodeToString(h[:])
+	in.mu.Lock()
+	cur, known := in.revisions[revKey(d.Lease, d.FullName)]
+	in.mu.Unlock()
+	// DN32: a withdrawal writes only about a pair that is already known with this record.
+	// DN33: it removes this lease from the name and no other lease.
+	knownSame := known && cur.Record == rec
+	if !knownSame && !in.cfg.Table.HoldsThrough(d.FullName, acc, rec, d.Lease) {
+		return
+	}
 	if in.revisionCheck(d, digest) != 0 {
 		return
 	}
-	tenant, decl, held := in.cfg.Table.Holder(d.FullName)
-	if held && tenant == hex.EncodeToString(account[:]) && decl == hex.EncodeToString(h[:]) {
-		in.cfg.Table.CloseName(d.FullName)
-	}
-	in.recordRevision(d, digest)
+	in.cfg.Table.RemoveLease(d.FullName, d.Lease)
+	in.recordRevision(d, digest, rec)
 }
 
 // handOver closes an old holder only on an agreed absence of its record (DN23, DN26). When
@@ -315,10 +344,16 @@ func (in *OwnIntake) handOver(ctx context.Context, d ownname.Declaration, accoun
 	}
 }
 
-func (in *OwnIntake) recordRevision(d ownname.Declaration, digest string) {
+// recordRevision raises the floor for a pair. It never lowers it (DN34): the highest
+// revision stays under the lock, whatever order two requests arrive in.
+func (in *OwnIntake) recordRevision(d ownname.Declaration, digest, record string) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Hash: digest}
+	k := revKey(d.Lease, d.FullName)
+	if cur, ok := in.revisions[k]; ok && cur.Revision > d.Revision {
+		return
+	}
+	in.revisions[k] = ownRev{Revision: d.Revision, Hash: digest, Lease: d.Lease, Record: record}
 	in.saveRevisionsLocked()
 }
 
@@ -349,17 +384,27 @@ func (in *OwnIntake) saveRevisionsLocked() {
 	}
 	b, err := json.Marshal(in.revisions)
 	if err != nil {
+		log.Printf("gateway: own-domain floor not saved: %v", err)
 		return
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(in.cfg.StatePath), ".ownrev-*")
 	if err != nil {
+		log.Printf("gateway: own-domain floor not saved: %v", err)
 		return
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	if tmp.Chmod(0o600) != nil || writeAndSync(tmp, b) != nil {
+	if err := tmp.Chmod(0o600); err != nil {
+		log.Printf("gateway: own-domain floor not saved: %v", err)
+		_ = tmp.Close()
 		return
 	}
-	_ = os.Rename(tmp.Name(), in.cfg.StatePath)
+	if err := writeAndSync(tmp, b); err != nil {
+		log.Printf("gateway: own-domain floor not saved: %v", err)
+		return
+	}
+	if err := os.Rename(tmp.Name(), in.cfg.StatePath); err != nil {
+		log.Printf("gateway: own-domain floor not saved: %v", err)
+	}
 }
 
 func writeAndSync(f *os.File, b []byte) error {
@@ -381,11 +426,15 @@ func (in *OwnIntake) loadRevisions() {
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	var revs map[string]ownRev
-	if err == nil {
-		err = json.NewDecoder(bytes.NewReader(b)).Decode(&revs)
-	}
 	if err != nil {
+		// A read error (EMFILE, EIO) is not a malformed file: nothing is set aside, and the
+		// floor is not loaded. The gateway starts, and the error is visible in the log.
+		log.Printf("gateway: own-domain floor not read: %v", err)
+		return
+	}
+	var revs map[string]ownRev
+	if err := json.NewDecoder(bytes.NewReader(b)).Decode(&revs); err != nil {
+		log.Printf("gateway: own-domain floor is malformed, set aside: %v", err)
 		_ = os.Rename(in.cfg.StatePath, in.cfg.StatePath+".unreadable")
 		return
 	}

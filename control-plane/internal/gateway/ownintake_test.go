@@ -481,3 +481,53 @@ func TestOwnIntakeRefusesANewPairWhenTheFloorIsFull(t *testing.T) {
 		t.Fatalf("a full floor answered %d for a new pair", code)
 	}
 }
+
+// DN32: a withdrawal for a name with no proof writes nothing.
+func TestOwnIntakeAWithdrawalWithNoProofWritesNothing(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declarationExpiring(t, "ghost.example.com", 7, 9, 100)); code != http.StatusAccepted {
+		t.Fatalf("an expired declaration with no proof answered %d", code)
+	}
+	in.mu.Lock()
+	n := len(in.revisions)
+	in.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a withdrawal with no proof wrote %d floor entries", n)
+	}
+}
+
+// DN33: a withdrawal by one lease removes only that lease from a name the leases share.
+func TestOwnIntakeAWithdrawalRemovesOnlyItsOwnLease(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("lease 7 answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 8, 1)); code != http.StatusNoContent {
+		t.Fatalf("lease 8 answered %d", code)
+	}
+	f.live[8] = true
+	if code := ownPost(t, in.Handler(), f.declarationExpiring(t, "shop.example.com", 8, 2, 100)); code != http.StatusAccepted {
+		t.Fatalf("lease 8's withdrawal answered %d", code)
+	}
+	if l, err := f.table.Serve("shop.example.com"); err != nil || l != 7 {
+		t.Fatalf("lease 8's withdrawal closed the name for lease 7: lease %d, err %v", l, err)
+	}
+}
+
+// DN32: a lease's pairs are cleared when it ends.
+func TestOwnIntakeLeaseEndClearsItsPairs(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("declaration answered %d", code)
+	}
+	in.LeaseEnded(7)
+	in.mu.Lock()
+	n := len(in.revisions)
+	in.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the floor kept %d pairs of an ended lease", n)
+	}
+}
