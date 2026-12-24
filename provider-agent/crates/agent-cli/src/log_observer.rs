@@ -69,6 +69,11 @@ struct Lease {
     ticket: Option<Ticket>,
     /// The container whose start was refused for good. It is not tried again (SG50).
     refused: Option<String>,
+    /// The container the current start or session is for (SG50): when its workload ends, the session
+    /// moves to a container of a workload still running.
+    container: Option<String>,
+    /// Each running workload's container.
+    containers: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -103,29 +108,22 @@ impl LogObserver {
     }
 }
 
-impl WorkloadObserver for LogObserver {
-    fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
-        let mut state = lock(&self.state);
-        state.lease_of.insert(workload_id.to_string(), lease_id);
-        let lease = state.leases.entry(lease_id).or_default();
-        lease.workloads.insert(workload_id.to_string());
-        // SG41: the lease already has a session, or a start for it is under way.
-        if lease.ticket.is_some() {
-            return;
-        }
-        // SG50: this container's start was refused for good; a new container gets its own attempt.
-        if lease.refused.as_deref() == Some(container_id) {
-            return;
-        }
+impl LogObserver {
+    /// Begins a start for the lease's container, under a new ticket, on its own thread. The caller holds
+    /// the state lock (SG49): the registry is only ever called under it.
+    fn begin_start(&self, state: &mut State, lease_id: u64, container: &str) {
         let key = lease_id.to_string();
         let Some(ticket) = self.registry.begin(&key) else {
             return;
         };
-        lease.ticket = Some(ticket);
+        if let Some(lease) = state.leases.get_mut(&lease_id) {
+            lease.ticket = Some(ticket);
+            lease.container = Some(container.to_string());
+        }
         let starter = Arc::clone(&self.starter);
         let registry = Arc::clone(&self.registry);
         let state_handle = Arc::clone(&self.state);
-        let container = container_id.to_string();
+        let container = container.to_string();
         thread::spawn(move || {
             start_and_attach(
                 starter.as_ref(),
@@ -137,25 +135,74 @@ impl WorkloadObserver for LogObserver {
             )
         });
     }
+}
+
+impl WorkloadObserver for LogObserver {
+    fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
+        let mut state = lock(&self.state);
+        state.lease_of.insert(workload_id.to_string(), lease_id);
+        let lease = state.leases.entry(lease_id).or_default();
+        lease.workloads.insert(workload_id.to_string());
+        lease
+            .containers
+            .insert(workload_id.to_string(), container_id.to_string());
+        // SG41: the lease already has a session, or a start for it is under way.
+        if lease.ticket.is_some() {
+            return;
+        }
+        // SG50: this container's start was refused for good; a new container gets its own attempt.
+        if lease.refused.as_deref() == Some(container_id) {
+            return;
+        }
+        self.begin_start(&mut state, lease_id, container_id);
+    }
 
     fn ended(&self, workload_id: &str) {
-        let ended_session = {
+        let mut to_stop: Option<Box<dyn LogSink>> = None;
+        {
             let mut state = lock(&self.state);
             let Some(lease_id) = state.lease_of.remove(workload_id) else {
                 return;
             };
-            let Some(lease) = state.leases.get_mut(&lease_id) else {
-                return;
+            let key = lease_id.to_string();
+            let (empty, moved_to) = {
+                let Some(lease) = state.leases.get_mut(&lease_id) else {
+                    return;
+                };
+                lease.workloads.remove(workload_id);
+                let ended_container = lease.containers.remove(workload_id);
+                if lease.workloads.is_empty() {
+                    (true, None)
+                } else if lease.container.is_some() && lease.container == ended_container {
+                    // SG50: the session's container has ended while other workloads run: the session
+                    // moves to a container one of them runs in.
+                    let next = lease
+                        .containers
+                        .values()
+                        .find(|container| Some(*container) != ended_container.as_ref())
+                        .cloned();
+                    match next {
+                        Some(next) => {
+                            lease.ticket = None;
+                            lease.container = None;
+                            (false, Some(next))
+                        }
+                        None => (false, None),
+                    }
+                } else {
+                    (false, None)
+                }
             };
-            lease.workloads.remove(workload_id);
-            if !lease.workloads.is_empty() {
-                return;
+            if empty {
+                state.leases.remove(&lease_id);
+                to_stop = self.registry.end(&key);
+            } else if let Some(container) = moved_to {
+                to_stop = self.registry.end(&key);
+                self.begin_start(&mut state, lease_id, &container);
             }
-            state.leases.remove(&lease_id);
-            self.registry.end(&lease_id.to_string())
-        };
+        }
         // A drain can take up to 20 s: it never runs on the executor's save.
-        if let Some(sink) = ended_session {
+        if let Some(sink) = to_stop {
             thread::spawn(move || sink.stop());
         }
     }
@@ -357,7 +404,7 @@ mod tests {
         let starter = FakeStarter::new(vec![Step::Start(Arc::clone(&stops))]);
         let observer = LogObserver::new(starter.clone());
         observer.running("w1", 5, "c1");
-        observer.running("w2", 5, "c2");
+        observer.running("w2", 5, "c1");
         wait_until(|| starter.starts.load(Ordering::SeqCst) >= 1);
         observer.ended("w1");
         thread::sleep(Duration::from_millis(50));
@@ -536,5 +583,33 @@ mod tests {
         observer.ended("w1");
         wait_until(|| stops.load(Ordering::SeqCst) == 1);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    /// SG50: when the container of the session ends while another workload of the lease runs, the session
+    /// moves to that workload's container: the old session is drained, and a new one starts for it.
+    #[test]
+    fn the_session_moves_to_a_container_still_running() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starter = FakeStarter::new(vec![
+            Step::Start(Arc::clone(&stops)),
+            Step::Start(Arc::new(AtomicUsize::new(0))),
+        ]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 21, "c1");
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) == 1);
+        observer.running("w2", 21, "c2");
+        observer.ended("w1");
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) == 2);
+        wait_until(|| stops.load(Ordering::SeqCst) == 1);
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "the session of the ended container is drained"
+        );
+        assert_eq!(
+            starter.sessions.load(Ordering::SeqCst),
+            2,
+            "a session starts for c2"
+        );
     }
 }

@@ -22,8 +22,10 @@ use agent_chain::log_session::{
 use agent_chain::observation_chain::{create_stream, BatchWriter};
 use agent_chain::observation_pipeline::{PipelineConfig, PipelineSlots};
 use agent_core::composite::CompositeKeyPair;
-use agent_core::observation::{Record, Stream};
-use agent_executor::observation_logs::{container_log_frames, pump_container_logs_into};
+use agent_core::observation::Stream;
+use agent_executor::observation_logs::{
+    container_log_frames, pump_container_logs_into, LogCaptureError, LogFrame,
+};
 use agent_storage::client::NodeTarget;
 use agent_storage::reader::ed25519_client_identity;
 use bollard::Docker;
@@ -58,6 +60,8 @@ pub trait LogSources: Send + Sync {
     fn finalized(&self) -> Option<(u64, [u8; 32])>;
     /// The chain's genesis hash.
     fn genesis(&self) -> [u8; 32];
+    /// The lease's consumer: the account whose key signs the grant (SG53).
+    fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String>;
     /// The clock, in seconds since the Unix epoch (a grant's `not_after_unix` may only shorten).
     fn now_unix(&self) -> u64;
 }
@@ -120,16 +124,27 @@ impl SessionStarter for LogStarter {
             Ok(None) => return Ok(None),
             Err(reason) => return Err(StartError::Refused(reason)),
         };
+        let consumer = self
+            .sources
+            .consumer(lease_id)
+            .map_err(StartError::Refused)?;
+        let genesis = self.sources.genesis();
         let finalized = self.sources.finalized();
         let now = self.sources.now_unix();
         let expiry = check_live(
             &part,
             lease_id,
             &self.config.agent,
+            consumer,
+            genesis,
             finalized.map(|(height, _)| height),
             now,
         )
         .map_err(refusal)?;
+        // SG53: the grant's streams decide which streams are written; no other stream gets a writer.
+        let granted_streams = agent_storage::write::verify_grant(&part.grant)
+            .map(|verified| verified.body.streams)
+            .unwrap_or(0);
 
         let listed = self.sources.storage_nodes().map_err(StartError::Refused)?;
         let targets: Vec<NodeTarget> = part
@@ -174,12 +189,14 @@ impl SessionStarter for LogStarter {
             .map(|verified| usize::try_from(verified.body.max_total_bytes).unwrap_or(usize::MAX))
             .unwrap_or(usize::MAX);
 
-        let genesis = self.sources.genesis();
         let base = self.config.base_dir.join(lease_id.to_string());
         let signer = Arc::clone(&self.config.signer);
         let open_writers = move |store: Arc<agent_chain::granted_store::GrantedStore>| {
             let mut writers = Vec::with_capacity(2);
             for stream in [Stream::Stdout, Stream::Stderr] {
+                if granted_streams & stream_bit(stream) == 0 {
+                    continue;
+                }
                 let dir = base.join(stream_folder(stream));
                 if !dir.join("chain.json").exists() {
                     create_stream(&dir, lease_id, stream)?;
@@ -232,6 +249,15 @@ impl SessionStarter for LogStarter {
             self.docker.clone(),
             container_id.to_string(),
         ))))
+    }
+}
+
+/// The grant's bit for a log stream (the write grant's stream table: stdout 1, stderr 2).
+fn stream_bit(stream: Stream) -> u8 {
+    match stream {
+        Stream::Stdout => 1,
+        Stream::Stderr => 2,
+        Stream::Metrics => 4,
     }
 }
 
@@ -305,36 +331,45 @@ fn run_pump(
     };
     runtime.block_on(async {
         let frames = container_log_frames(&docker, &container);
-        let mut sequences = [0u64; 2];
+        // The session numbers the lines, across containers (SG52). Metrics are not logs and are refused.
         let push = |stream: Stream, received_at: u64, payload: Vec<u8>| {
-            // Logs carry stdout and stderr only; any other stream is refused, never counted.
-            let index = match stream {
-                Stream::Stdout => 0,
-                Stream::Stderr => 1,
-                Stream::Metrics => return Err(agent_core::observation::ObservationError::Terminated),
-            };
-            let sequence = sequences[index];
-            sequences[index] = sequence
-                .checked_add(1)
-                .ok_or(agent_core::observation::ObservationError::SequenceExhausted)?;
-            // A full or closed queue drops the line inside the session; the pump never waits on it.
-            let _ = session.offer(Record {
-                stream,
-                sequence,
-                received_at_ms: received_at,
-                payload,
-            });
-            Ok(sequence)
+            session
+                .offer_line(stream, received_at, payload)
+                .ok_or(agent_core::observation::ObservationError::Terminated)
         };
-        tokio::select! {
-            result = pump_container_logs_into(push, BYTE_CAP, frames, LINE_CAP, now_ms) => {
-                if let Err(error) = result {
-                    tracing::warn!(container_id = container.as_str(), %error, "tenant logs: the pump ended with an error");
-                }
-            }
-            _ = stop => {}
+        if let Err(error) = pump_lines(frames, push, stop).await {
+            tracing::warn!(container_id = container.as_str(), %error, "tenant logs: the pump ended with an error");
         }
     });
+}
+
+/// How long a stop waits for the lines Docker still holds (SG54). A container that has exited ends its
+/// log stream by itself; a running one is cut after this.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Pumps frames into `push` until the stream ends. A stop does not cut the stream at once: the lines
+/// still held, and a last line without a newline, are read first, for up to `STOP_GRACE` (SG54).
+async fn pump_lines<S, F>(
+    frames: S,
+    push: F,
+    stop: oneshot::Receiver<()>,
+) -> Result<(), LogCaptureError>
+where
+    S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
+    F: FnMut(Stream, u64, Vec<u8>) -> Result<u64, agent_core::observation::ObservationError>,
+{
+    let pump = pump_container_logs_into(push, BYTE_CAP, frames, LINE_CAP, now_ms);
+    tokio::pin!(pump);
+    tokio::select! {
+        result = &mut pump => result.map(|_| ()),
+        _ = stop => match tokio::time::timeout(STOP_GRACE, &mut pump).await {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => {
+                tracing::warn!("tenant logs: the stop cut a log stream that was still running");
+                Ok(())
+            }
+        },
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +398,9 @@ mod tests {
         }
         fn genesis(&self) -> [u8; 32] {
             [9; 32]
+        }
+        fn consumer(&self, _lease_id: u64) -> Result<[u8; 32], String> {
+            Ok(crate::log_grant::tests::consumer())
         }
         fn now_unix(&self) -> u64 {
             self.now
@@ -499,5 +537,79 @@ mod tests {
         };
         sink.stop();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SG54: a stop does not drop the lines the stream still holds. Here the last line arrives after the
+    /// stop, and the stream ends by itself: the line is offered, where a stop that cut the pump at once
+    /// would lose it.
+    #[tokio::test]
+    async fn the_lines_still_held_at_a_stop_are_offered() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<LogFrame, LogCaptureError>>(8);
+        let frames = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let offered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&offered);
+        let push = move |_stream: Stream, _at: u64, payload: Vec<u8>| {
+            let mut lines = sink.lock().unwrap_or_else(|p| p.into_inner());
+            lines.push(String::from_utf8_lossy(&payload).into_owned());
+            Ok(lines.len() as u64 - 1)
+        };
+        tx.send(Ok(LogFrame {
+            stream: Stream::Stdout,
+            bytes: b"first\n".to_vec(),
+        }))
+        .await
+        .expect("send");
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let _ = stop_tx.send(());
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx
+                .send(Ok(LogFrame {
+                    stream: Stream::Stderr,
+                    bytes: b"last without a newline".to_vec(),
+                }))
+                .await;
+            // Dropping tx ends the stream, as a container that has exited does.
+        });
+        let _ = pump_lines(frames, push, stop_rx).await;
+        writer.await.expect("writer");
+        let lines = offered.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(lines.iter().any(|t| t.contains("first")), "{lines:?}");
+        assert!(
+            lines.iter().any(|t| t.contains("last without a newline")),
+            "the line held at the stop is offered: {lines:?}"
+        );
+    }
+
+    /// SG53: a grant whose tenant is not the lease's consumer is final for the container.
+    #[test]
+    fn a_grant_from_another_tenant_is_final() {
+        struct OtherConsumer;
+        impl LogSources for OtherConsumer {
+            fn grant_part(&self, _: u64) -> Result<Option<LogGrantPart>, String> {
+                Ok(Some(accepted_part()))
+            }
+            fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
+                Ok(Vec::new())
+            }
+            fn finalized(&self) -> Option<(u64, [u8; 32])> {
+                Some((1, [0; 32]))
+            }
+            fn genesis(&self) -> [u8; 32] {
+                [9; 32]
+            }
+            fn consumer(&self, _: u64) -> Result<[u8; 32], String> {
+                Ok([0xEE; 32])
+            }
+            fn now_unix(&self) -> u64 {
+                NOW
+            }
+        }
+        let mut starter = starter(None, None);
+        starter.sources = Arc::new(OtherConsumer);
+        assert!(matches!(
+            starter.start(LEASE, "c1"),
+            Err(StartError::Final(_))
+        ));
     }
 }
