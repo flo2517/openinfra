@@ -12,9 +12,6 @@ import (
 type LeaseFacts struct {
 	Active   bool
 	Consumer [32]byte // the lease's tenant account (Ed25519 half of its key)
-	// CompositeKey is the consumer's current composite key on the finalized head. The
-	// own-domain intake requires the declaration's key to be exactly this (DN23).
-	CompositeKey []byte
 }
 
 // LeaseReader reads a lease at the finalized head. The pallet-backed reader is

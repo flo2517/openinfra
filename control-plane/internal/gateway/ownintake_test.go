@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,15 +26,16 @@ func (f ownFakeLeases) LeaseFacts(context.Context, uint64) (LeaseFacts, bool, er
 }
 
 type ownFixture struct {
-	priv      *compositesig.PrivateKey
-	gateway   [32]byte
-	genesis   [32]byte
-	leases    *ownFakeLeases
-	cname     func(string) (bool, bool)
-	cnameRuns atomic.Int32
-	recordOK  bool
-	table     *ownname.Table
-	live      map[uint64]bool
+	priv       *compositesig.PrivateKey
+	gateway    [32]byte
+	genesis    [32]byte
+	leases     *ownFakeLeases
+	presentKey [32]byte
+	cname      func(string) (bool, bool)
+	cnameRuns  atomic.Int32
+	recordOK   bool
+	table      *ownname.Table
+	live       map[uint64]bool
 }
 
 func newOwnFixture(t *testing.T) *ownFixture {
@@ -46,7 +49,8 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	f.genesis = [32]byte{0x55}
 	consumer := [32]byte{}
 	copy(consumer[:], priv.PublicKey()[:32])
-	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer, CompositeKey: priv.PublicKey()}, found: true}
+	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer}, found: true}
+	copy(f.presentKey[:], priv.PublicKey()[:32])
 	f.cname = func(string) (bool, bool) { return false, true }
 	f.recordOK = true
 	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
@@ -67,7 +71,8 @@ func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 			f.cnameRuns.Add(1)
 			return f.cname(name)
 		},
-		Table: f.table,
+		Table:      f.table,
+		PresentKey: func(context.Context, [32]byte) ([32]byte, error) { return f.presentKey, nil },
 	}
 	if f.recordOK {
 		cfg.RecordCheck = func(context.Context, string, [32]byte) ownname.Outcome { return ownname.AgreedPresent }
@@ -82,6 +87,11 @@ func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 // declaration builds a signed version 2 declaration for the fixture's tenant.
 func (f *ownFixture) declaration(t *testing.T, name string, lease, revision uint64) []byte {
 	t.Helper()
+	return f.declarationExpiring(t, name, lease, revision, 5000)
+}
+
+func (f *ownFixture) declarationExpiring(t *testing.T, name string, lease, revision, expiry uint64) []byte {
+	t.Helper()
 	d := ownname.Declaration{
 		FullName: name,
 		Lease:    lease,
@@ -90,7 +100,7 @@ func (f *ownFixture) declaration(t *testing.T, name string, lease, revision uint
 		Key:      f.priv.PublicKey(),
 		Gateway:  f.gateway,
 		Revision: revision,
-		Expiry:   5000,
+		Expiry:   expiry,
 	}
 	for i := range d.Salt {
 		d.Salt[i] = 0x9
@@ -245,13 +255,13 @@ func TestOwnIntakeRefusesANameServedAsALeaseRoute(t *testing.T) {
 	}
 }
 
-// DN23: the declaration's key must be the lease's current key, not any key that signed.
-func TestOwnIntakeRequiresTheLeasesCurrentKey(t *testing.T) {
+// DN30: the declaration's Ed25519 half must be the account's present key at the finalized head.
+func TestOwnIntakeRequiresThePresentKey(t *testing.T) {
 	f := newOwnFixture(t)
-	f.leases.facts.CompositeKey = []byte(strings.Repeat("x", ownname.CompositeKeyLen))
+	f.presentKey = [32]byte{0x77}
 	in := f.intake(t, true)
 	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
-		t.Fatalf("a key other than the lease's current key answered %d", code)
+		t.Fatalf("a key other than the present key answered %d", code)
 	}
 }
 
@@ -270,7 +280,8 @@ func TestOwnIntakeHandsOverOnlyWhenTheOldRecordIsGone(t *testing.T) {
 	}
 	consumer2 := [32]byte{}
 	copy(consumer2[:], other.PublicKey()[:32])
-	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2, CompositeKey: other.PublicKey()}
+	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2}
+	copy(f.presentKey[:], other.PublicKey()[:32])
 	f.priv = other
 	holder := f.intake(t, true)
 	if code := ownPost(t, holder.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
@@ -316,7 +327,7 @@ func TestALeaseRouteDropClosesItsNames(t *testing.T) {
 	}
 	_, b := builderFor(t, struct{ RouteSource }{}, struct{ EndpointProber }{})
 	b.WithLeaseEnd(func(l uint64) { in.LeaseEnded(l) })
-	b.drop(7)
+	b.LeaseOver(7)
 	if f.table.Len() != 0 {
 		t.Fatal("a dropped lease route left its name served")
 	}
@@ -338,7 +349,8 @@ func TestOwnIntakeAFailedCheckDoesNotTakeTheName(t *testing.T) {
 	}
 	consumer2 := [32]byte{}
 	copy(consumer2[:], other.PublicKey()[:32])
-	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2, CompositeKey: other.PublicKey()}
+	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2}
+	copy(f.presentKey[:], other.PublicKey()[:32])
 	f.priv = other
 	newDecl := ownname.Declaration{FullName: "shop.example.com", Key: other.PublicKey(), Lease: 7, Genesis: f.genesis, Gateway: f.gateway, Port: 8443, Revision: 2, Expiry: 5000}
 	for i := range newDecl.Salt {
@@ -364,5 +376,108 @@ func TestOwnIntakeAFailedCheckDoesNotTakeTheName(t *testing.T) {
 	}
 	if tenant, _, ok := f.table.Holder("shop.example.com"); !ok || tenant == hex.EncodeToString(consumer2[:]) {
 		t.Fatal("a failed check took the name from its holder")
+	}
+}
+
+// DN29: a dropped route (a stalled head, an endpoint refused) keeps the lease's names.
+func TestADroppedRouteKeepsItsNames(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("declaration answered %d", code)
+	}
+	_, b := builderFor(t, struct{ RouteSource }{}, struct{ EndpointProber }{})
+	b.WithLeaseEnd(func(l uint64) { in.LeaseEnded(l) })
+	b.drop(7)
+	if f.table.Len() != 1 {
+		t.Fatal("a dropped route closed the lease's names; only the chain may end them")
+	}
+}
+
+// DN28: a declaration longer than the lifetime bound is refused.
+func TestOwnIntakeRefusesALongLifetime(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declarationExpiring(t, "shop.example.com", 7, 1, 100+MaxOwnDeclarationLifetime+1)); code != http.StatusConflict {
+		t.Fatalf("an over-long declaration answered %d", code)
+	}
+}
+
+// DN28: an expired declaration newer than the floor withdraws its name and is recorded.
+func TestOwnIntakeAnExpiredNewerDeclarationWithdrawsTheName(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first declaration answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declarationExpiring(t, "shop.example.com", 7, 2, 100)); code != http.StatusAccepted {
+		t.Fatalf("an expired newer declaration answered %d", code)
+	}
+	if f.table.Len() != 0 {
+		t.Fatal("an expired newer declaration did not withdraw the name")
+	}
+}
+
+// DN28: the same revision with other content is refused.
+func TestOwnIntakeRefusesAnEqualRevisionWithOtherContent(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 3)); code != http.StatusNoContent {
+		t.Fatalf("first declaration answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declarationExpiring(t, "shop.example.com", 7, 3, 4000)); code != http.StatusConflict {
+		t.Fatalf("an equal revision with other content answered %d", code)
+	}
+}
+
+// DN27: the revision floor survives a restart; an unreadable file is set aside and the start continues.
+func TestOwnIntakeKeepsTheRevisionFloorAcrossARestart(t *testing.T) {
+	f := newOwnFixture(t)
+	path := filepath.Join(t.TempDir(), "rev.json")
+	cfg := f.intake(t, true).cfg
+	cfg.StatePath = path
+	first, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, first.Handler(), f.declaration(t, "shop.example.com", 7, 5)); code != http.StatusNoContent {
+		t.Fatalf("first declaration answered %d", code)
+	}
+	restarted, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, restarted.Handler(), f.declaration(t, "shop.example.com", 7, 4)); code != http.StatusConflict {
+		t.Fatalf("a revision below the floor was accepted after a restart: %d", code)
+	}
+}
+
+func TestOwnIntakeSetsAnUnreadableFloorAsideAndStarts(t *testing.T) {
+	f := newOwnFixture(t)
+	path := filepath.Join(t.TempDir(), "rev.json")
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.intake(t, true).cfg
+	cfg.StatePath = path
+	if _, err := NewOwnIntake(cfg); err != nil {
+		t.Fatalf("an unreadable floor stopped the intake: %v", err)
+	}
+	if _, err := os.Stat(path + ".unreadable"); err != nil {
+		t.Fatal("the unreadable floor was not set aside")
+	}
+}
+
+// DN31: a full revision floor refuses a new pair and keeps the others.
+func TestOwnIntakeRefusesANewPairWhenTheFloorIsFull(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	in.mu.Lock()
+	for i := 0; i < maxOwnRevisions; i++ {
+		in.revisions[revKey(1000+uint64(i), "x.example.com")] = ownRev{Revision: 1}
+	}
+	in.mu.Unlock()
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusServiceUnavailable {
+		t.Fatalf("a full floor answered %d for a new pair", code)
 	}
 }
