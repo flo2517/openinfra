@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"testing"
@@ -174,8 +175,28 @@ func TestCommandBackendKeepsPrivateKeyOutOfArgumentsAndLogs(t *testing.T) {
 			t.Fatal("private key passed as command argument")
 		}
 	}
-	if string(captured) != string(private) {
-		t.Fatal("backend did not receive the private key through the protected file")
+	if string(captured) != base64.StdEncoding.EncodeToString(private) {
+		t.Fatal("backend did not receive the private key through the protected file, as the base64 text wg reads")
+	}
+}
+
+// the container ID reaches the helper after "--" and only in Docker's form.
+func TestAttachPassesTheContainerIDAfterSeparatorAndRefusesOtherForms(t *testing.T) {
+	var args []string
+	b := &CommandBackend{Interface: "wg0", Runner: func(_ context.Context, _ string, commandArgs ...string) ([]byte, error) {
+		args = append([]string(nil), commandArgs...)
+		return nil, nil
+	}}
+	if err := b.AttachNamespace(context.Background(), PeerConfig{ContainerID: "3f2a9c", Allocation: Allocation{Address: "10.254.0.5"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(args) < 2 || args[0] != "--" || args[1] != "3f2a9c" {
+		t.Fatalf("container ID must follow --, got %v", args)
+	}
+	for _, bad := range []string{"-x", "a b", "a;rm", ""} {
+		if err := b.AttachNamespace(context.Background(), PeerConfig{ContainerID: bad}); err == nil {
+			t.Fatalf("container ID %q must be refused", bad)
+		}
 	}
 }
 
