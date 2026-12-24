@@ -2608,14 +2608,13 @@ impl LocalState {
             .map(|record| record.workload_id)
             .collect();
         for id in &ids {
-            // A database without a retention entry is not stopped: its data has no retention to keep it.
             // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
-            if !self.end_database_retention(id, None, true, until_unix)? {
-                return Err(LocalStateError::WorkloadConflict(format!(
-                    "{id} has no volume retention: it is not stopped"
-                )));
-            }
+            // DP97: the tenant is passed, so a database without an entry gets one; the lease's stop is not
+            // held up by it. With no tenant either, the volume is kept and noted as unowned, as the other ends do.
             let mut record = self.workload(id)?;
+            if !self.end_database_retention(id, record.tenant, true, until_unix)? {
+                self.note_unowned_database_volume(id)?;
+            }
             record.phase = WorkloadPhase::Retained;
             self.store_workload(&record)?;
         }
@@ -4304,6 +4303,57 @@ mod end_retention_tests {
             "the chain clock keeps the zero period it was anchored with"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DP97: a tenant's stop of a lease whose database has no retention entry still stops the lease: the
+    /// tenant on the record writes the entry, and the database is retained.
+    #[test]
+    fn dp97_a_database_without_an_entry_does_not_hold_up_its_lease_stop() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let id = "pgdb-6f1d2c3e-0000-4000-8000-000000000009";
+        let record = WorkloadRecord {
+            chain: None,
+            tenant: Some([9; 32]),
+            volume_uuid: None,
+            tenant_key: None,
+            tenant_network: false,
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: "7".to_string(),
+            image: "example:tag".to_string(),
+            spec_hash: [1; 32],
+            container_id: Some(format!("c-{id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        };
+        state
+            .reserve_workload(&record, 10)
+            .expect("reserve the database without any retention entry");
+        let retained = state
+            .retain_databases_of_lease("7", 42)
+            .expect("the lease's stop is not refused over the missing entry");
+        assert_eq!(retained, vec![id.to_string()]);
+        assert_eq!(
+            state.workload(id).expect("database").phase,
+            WorkloadPhase::Retained
+        );
+        let entry = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(key, _)| key == id)
+            .expect("the tenant on the record wrote the entry");
+        assert_eq!(entry.1.retained_until, Some(42));
     }
 
     fn uuid_like() -> String {
