@@ -354,3 +354,10 @@ func sameGroupRequest(decision ReplicaGroupDecision, call []byte) (ReplicaGroupD
 	}
 	return decision, nil
 }
+
+// DecodeScheduledGroup reads a ScheduledGroups value at the finalized head:
+// the request hash, the replicas' workload hashes and the lease ids, in
+// replica order.
+func DecodeScheduledGroup(value []byte) (requestHash [32]byte, hashes [][32]byte, leases []uint64, err error) {
+	return decodeScheduledGroup(value)
+}

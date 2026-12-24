@@ -100,6 +100,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "s3" {
 		return runS3(args[1:], os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "schedule-group" {
+		return runScheduleGroup(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
