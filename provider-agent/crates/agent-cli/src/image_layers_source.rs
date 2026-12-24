@@ -241,7 +241,7 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
         tenant: TenantAccount,
         lease_id: u64,
         manifest_digest: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, agent_chain::delivery::DeployRefusal> {
         use agent_core::lease_layers::{FetchAnswer, LeaseKey};
         let key = LeaseKey {
             tenant,
@@ -256,8 +256,12 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
         };
         match answer {
             FetchAnswer::Ready(reference) => Ok(reference),
-            FetchAnswer::Refused(reason) => Err(format!("the image layers are refused: {reason}")),
-            FetchAnswer::Retry => Err("the image layers are not here yet, tried again".to_string()),
+            FetchAnswer::Refused(reason) => Err(agent_chain::delivery::DeployRefusal::Failed(
+                format!("the image layers are refused: {reason}"),
+            )),
+            FetchAnswer::Retry => Err(agent_chain::delivery::DeployRefusal::Later(
+                "the image layers are not here yet, tried again".to_string(),
+            )),
             FetchAnswer::Start(flag) => {
                 // IL6: the fetch and the pull run on their own task; this call returns at once.
                 let fetch = Arc::clone(&self.fetch);
@@ -339,7 +343,9 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                         }
                     }
                 });
-                Err("the image layers are being fetched, tried again".to_string())
+                Err(agent_chain::delivery::DeployRefusal::Later(
+                    "the image layers are being fetched, tried again".to_string(),
+                ))
             }
         }
     }
