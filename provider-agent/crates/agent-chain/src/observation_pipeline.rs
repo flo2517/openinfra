@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use agent_core::observation::DockerTime;
 use agent_core::observation::{GapRecord, Record, Stream};
 use tracing::{info, warn};
 
@@ -148,10 +149,17 @@ pub enum Offer {
     Dropped,
 }
 
+/// One record in the queue, with the Docker time of its line when it had one (SG52). The time goes
+/// with the record into the batch, so the writer can keep the position of the last sealed line.
+struct Queued {
+    record: Record,
+    stamp: Option<DockerTime>,
+}
+
 /// The producer side of one stream's pipeline. Cheap to clone.
 #[derive(Clone)]
 pub struct PipelineSender {
-    tx: SyncSender<Record>,
+    tx: SyncSender<Queued>,
     drops: Arc<Drops>,
     /// One more than the last sequence offered, so 0 means none yet.
     offered: Arc<AtomicU64>,
@@ -161,6 +169,11 @@ impl PipelineSender {
     /// Queues a record without waiting. A full or closed queue drops and counts it.
     /// The sequence counts as offered either way, so a shutdown marker covers it.
     pub fn offer(&self, record: Record) -> Offer {
+        self.offer_stamped(record, None)
+    }
+
+    /// As [`PipelineSender::offer`], with the line's Docker time (SG52).
+    pub fn offer_stamped(&self, record: Record, stamp: Option<DockerTime>) -> Offer {
         self.offered
             .fetch_max(record.sequence.saturating_add(1), Ordering::SeqCst);
         if record.payload.len() > MAX_RECORD_BYTES {
@@ -170,13 +183,13 @@ impl PipelineSender {
                 .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
             return Offer::Dropped;
         }
-        match self.tx.try_send(record) {
+        match self.tx.try_send(Queued { record, stamp }) {
             Ok(()) => Offer::Queued,
-            Err(TrySendError::Full(record)) | Err(TrySendError::Disconnected(record)) => {
+            Err(TrySendError::Full(queued)) | Err(TrySendError::Disconnected(queued)) => {
                 self.drops.records.fetch_add(1, Ordering::Relaxed);
                 self.drops
                     .bytes
-                    .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
+                    .fetch_add(queued.record.payload.len() as u64, Ordering::Relaxed);
                 Offer::Dropped
             }
         }
@@ -309,6 +322,8 @@ struct Pending {
     first: Option<u64>,
     last: u64,
     records: Vec<Record>,
+    /// The Docker time of each record, in the same order (SG52).
+    stamps: Vec<Option<DockerTime>>,
     gaps: Vec<GapRecord>,
     /// True once a write of this batch was attempted. Its bytes are then fixed: they are
     /// retried as they are, and records arriving meanwhile are counted as dropped.
@@ -339,7 +354,7 @@ impl Worker {
     fn run<S: BatchStore>(
         &self,
         mut writer: BatchWriter<S>,
-        rx: Receiver<Record>,
+        rx: Receiver<Queued>,
     ) -> BatchWriter<S> {
         // The next sequence the chain expects: after the last recorded batch, or 0.
         let mut expected = writer.recorded().map_or(0, |(last, _)| last + 1);
@@ -441,8 +456,9 @@ impl Worker {
         writer: &mut BatchWriter<S>,
         pending: &mut Pending,
         expected: &mut u64,
-        record: Record,
+        queued: Queued,
     ) {
+        let Queued { record, stamp } = queued;
         if record.sequence < *expected {
             // Already covered by a recorded batch, or a repeat: nothing new.
             return;
@@ -479,6 +495,7 @@ impl Worker {
         pending.last = record.sequence;
         *expected = record.sequence + 1;
         pending.records.push(record);
+        pending.stamps.push(stamp);
         if pending.records.len() >= self.config.batch_records {
             self.flush(writer, pending);
         }
@@ -534,7 +551,7 @@ impl Worker {
             // The writer sets the segment: the caller's value is replaced.
             segment: Default::default(),
         };
-        match writer.write(header, &pending.records, &pending.gaps) {
+        match writer.write_stamped(header, &pending.records, &pending.gaps, &pending.stamps) {
             Ok(_) => *pending = Pending::default(),
             Err(ChainError::Conflict(name)) => {
                 self.drops.diverged.store(true, Ordering::SeqCst);

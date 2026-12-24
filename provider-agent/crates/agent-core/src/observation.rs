@@ -64,6 +64,14 @@ pub struct GapRecord {
     pub dropped_bytes: u64,
 }
 
+/// The time Docker stamped on a container log line (SG52), as whole seconds since the Unix epoch and
+/// nanoseconds. Lines compare in time order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DockerTime {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
 /// Fixed caps for one lease buffer (ADR-053 §8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferLimits {

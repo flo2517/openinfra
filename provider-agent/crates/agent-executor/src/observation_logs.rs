@@ -46,23 +46,16 @@ pub enum LogCaptureError {
     InvalidLineLimit,
 }
 
-/// The time Docker stamped on a log line (RFC 3339 with nanoseconds, as the logs API writes it when
-/// timestamps are asked for). Kept as whole seconds and nanoseconds, so lines compare in time order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DockerTime {
-    pub seconds: i64,
-    pub nanos: u32,
-}
+pub use agent_core::observation::DockerTime;
 
-impl DockerTime {
-    /// Reads one RFC 3339 timestamp; `None` when the text is not one.
-    pub fn parse(text: &str) -> Option<Self> {
-        let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
-        Some(Self {
-            seconds: parsed.timestamp(),
-            nanos: parsed.timestamp_subsec_nanos(),
-        })
-    }
+/// Reads one RFC 3339 timestamp, as the logs API writes it with timestamps on; `None` when the text
+/// is not one.
+pub fn parse_docker_time(text: &str) -> Option<DockerTime> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(DockerTime {
+        seconds: parsed.timestamp(),
+        nanos: parsed.timestamp_subsec_nanos(),
+    })
 }
 
 /// The longest text read as a possible timestamp before the line is taken as message text.
@@ -107,7 +100,7 @@ impl LineSplitter {
         if self.header_mode {
             if byte == b' ' {
                 let text = String::from_utf8_lossy(&self.header).into_owned();
-                if let Some(time) = DockerTime::parse(&text) {
+                if let Some(time) = parse_docker_time(&text) {
                     self.stamp = Some(time);
                     self.header.clear();
                     self.header_mode = false;

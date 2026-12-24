@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use agent_core::observation::{Record, Stream};
+use agent_core::observation::{DockerTime, Record, Stream};
 
 use crate::granted_store::{Backoff, Expiry, GrantedStore, Putter};
 use crate::observation_chain::{BatchWriter, ChainError};
@@ -144,15 +144,25 @@ impl LeaseLogSession {
     /// Numbers one line of a stream with the session's next sequence and queues it. Returns the number
     /// given, or `None` for a stream that carries no logs. The number is taken before the queue is tried,
     /// so a line the queue drops leaves a hole the pipeline declares, never a repeat.
-    pub fn offer_line(&self, stream: Stream, received_at_ms: u64, payload: Vec<u8>) -> Option<u64> {
+    pub fn offer_line(
+        &self,
+        stream: Stream,
+        received_at_ms: u64,
+        stamp: Option<DockerTime>,
+        payload: Vec<u8>,
+    ) -> Option<u64> {
         let index = stream_index(stream)?;
         let sequence = self.numbers[index].fetch_add(1, Ordering::SeqCst);
-        let _ = self.offer(Record {
+        let record = Record {
             stream,
             sequence,
             received_at_ms,
             payload,
-        });
+        };
+        let _ = match self.senders.iter().find(|(s, _)| *s == stream) {
+            Some((_, sender)) => sender.offer_stamped(record, stamp),
+            None => Offer::Dropped,
+        };
         Some(sequence)
     }
 
@@ -528,7 +538,7 @@ mod tests {
             for _ in 0..container_lines {
                 numbers.push(
                     session
-                        .offer_line(Stream::Stdout, 1_000, b"line".to_vec())
+                        .offer_line(Stream::Stdout, 1_000, None, b"line".to_vec())
                         .unwrap(),
                 );
             }
@@ -538,7 +548,10 @@ mod tests {
             numbers, expected,
             "one unbroken run of numbers across the containers"
         );
-        assert_eq!(session.offer_line(Stream::Metrics, 1_000, Vec::new()), None);
+        assert_eq!(
+            session.offer_line(Stream::Metrics, 1_000, None, Vec::new()),
+            None
+        );
         session.stop();
     }
 }
