@@ -205,7 +205,7 @@ impl VmExecutor {
         }
         let runner: Arc<dyn crate::rate_limit::CommandRunner> =
             Arc::new(crate::rate_limit::SystemCommandRunner);
-        firewall::check_isolation_loaded(runner.as_ref())?;
+        firewall::check_isolation_loaded(runner.as_ref(), ids)?;
         cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         let engine = Arc::new(
             cloud_hypervisor::CloudHypervisorEngine::connect(
@@ -794,7 +794,15 @@ impl VmExecutor {
                 // removed by the name its key holds (VH19), so it does not run past its lease.
                 {
                     let _guard = self.operation_lock.lock().await;
-                    self.remove_unrecorded(&record.workload_id).await?;
+                    if let Err(error) = self.remove_unrecorded(&record.workload_id).await {
+                        // VH22: one VM that cannot be cleaned must not stop the Agent from starting,
+                        // its other workloads included. It stays Stopping, so the expiry pass and a
+                        // stop try again, and recovery goes on with the next record.
+                        warn!(workload_id = %record.workload_id, %error, "an orphan VM could not be removed; it is retried");
+                        record.phase = WorkloadPhase::Stopping;
+                        self.state.store_workload(&record)?;
+                        continue;
+                    }
                 }
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
@@ -1131,6 +1139,8 @@ mod tests {
         // Per-handle configured failure for rate_limit(); absent means
         // succeed.
         rate_limit_failures: StdMutex<HashMap<String, String>>,
+        // VH22: per-handle configured failure for remove(); absent means succeed.
+        remove_failures: StdMutex<HashMap<String, String>>,
         // Set to make create() / stop() fail.
         fail_create: std::sync::atomic::AtomicBool,
         fail_stop: std::sync::atomic::AtomicBool,
@@ -1210,6 +1220,14 @@ mod tests {
         }
 
         async fn remove(&self, handle: &str) -> Result<(), ExecutorError> {
+            if let Some(message) = self
+                .remove_failures
+                .lock()
+                .expect("remove failures lock")
+                .get(handle)
+            {
+                return Err(ExecutorError::Engine(message.clone()));
+            }
             self.removed
                 .lock()
                 .expect("removed lock")
@@ -1601,6 +1619,67 @@ mod tests {
             .await
             .expect("A's removal");
         assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
+    }
+
+    // VH22: one orphan VM that cannot be removed does not stop recovery of the others. The failing one
+    // is Stopping, so a later pass tries again; the other is removed and closed.
+    #[tokio::test]
+    async fn recover_goes_on_past_an_orphan_vm_that_cannot_be_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            4,
+            cache.path().to_path_buf(),
+        );
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        let mut orphans = Vec::new();
+        for _ in 0..2 {
+            let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            vm_executor.deploy(request.clone()).await.expect("deploy");
+            let key = handle_for_workload(&request.workload_id);
+            let mut record = vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            record.vm_handle = None;
+            record.phase = WorkloadPhase::Starting;
+            vm_executor.state.store_workload(&record).expect("store");
+            std::fs::write(
+                cloud_hypervisor::name_file(&root, &key),
+                format!("openinfra-{}", request.workload_id),
+            )
+            .expect("name record");
+            orphans.push((request.workload_id, key));
+        }
+        engine.removed.lock().expect("removed").clear();
+        let (stuck_id, stuck_key) = orphans[0].clone();
+        let (cleared_id, cleared_key) = orphans[1].clone();
+        engine
+            .remove_failures
+            .lock()
+            .expect("remove failures")
+            .insert(stuck_key, "a process does not die".to_string());
+
+        vm_executor.recover().await.expect("recover goes on");
+
+        assert_eq!(
+            vm_executor.state.workload(&stuck_id).expect("record").phase,
+            WorkloadPhase::Stopping
+        );
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&cleared_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed
+        );
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![cleared_key]);
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by

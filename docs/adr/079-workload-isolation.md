@@ -215,7 +215,7 @@ with their own addressing.
    loaded, the VM does not start.
    The policy also refuses IP traffic sent by the VMMs' uids: the output chain, built from the same
    `OPENINFRA_AGENT_VM_ID_RANGE`, refuses `meta skuid` in that range (VH16). The table is loaded by
-   `network-policy apply` with that variable set; without it there is no such rule.
+   `network-policy apply` with that variable set; without it there is no such rule. The Agent refuses to start with the VM backend on unless the loaded table holds its own range's rule (VH23).
 4. **Tests.** CI checks that a guest cannot reach the host's own services or a second guest.
 5. **Taps.** A VM's tap takes the container bridge prefix (`oinfra` plus eight hex digits), so the
    shared isolation table (section 1) already applies to it.
@@ -249,7 +249,7 @@ with their own addressing.
     A VM key is a hash of the workload name, so the slot record also names its workload, and a key held
     by another name is refused (VH13). A create that finds an old record of its own name stops every
     process of that uid first, and so does a failed create, before its tap and slot are released (VH12). A stop or a remove without a recorded handle removes a VM only when the name recorded for its key is this workload's (VH19). A restarted Agent removes a VM of a record without a handle by the name rule too, so an orphan VMM does not
-   run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap.
+   run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap. A recovery that cannot remove one orphan VM logs it, leaves it Stopping and goes on with the other records (VH22).
 11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
     `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
     without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
