@@ -2770,7 +2770,7 @@ struct DockerRoomHold {
 impl Drop for DockerRoomHold {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.records.write() {
-            guard.release_docker(self.bytes);
+            guard.release_ordinary_docker(self.bytes);
         }
     }
 }
@@ -3531,19 +3531,24 @@ impl DockerExecutor {
         self
     }
 
-    /// IL35: tells the layer room where Docker unpacks, so its room is checked on that disk.
-    pub async fn publish_docker_root(&self) {
+    /// IL35, IL42: tells the layer room where Docker unpacks, and that disk's floor, so its room is
+    /// checked on that disk. Returns false when Docker does not say or its disk cannot be read: the
+    /// Agent then refuses to start with the layers on, rather than check the wrong disk.
+    pub async fn publish_docker_root(&self) -> bool {
         let Some(layers) = self.image_layers.as_ref() else {
-            return;
+            return true;
         };
-        match self.engine.docker_root().await {
-            Some(root) => {
-                if let Ok(mut guard) = layers.records.write() {
-                    guard.set_docker_root(root);
-                }
-            }
-            None => warn!("image layers: Docker's data root is unknown; its room is checked on the layer folder's disk"),
+        let Some(root) = self.engine.docker_root().await else {
+            return false;
+        };
+        let Ok((_, total)) = agent_core::layer_fetch::filesystem_space(&root) else {
+            return false;
+        };
+        let floor = disk_floor_for(self.disk_floor_setting, total);
+        if let Ok(mut guard) = layers.records.write() {
+            guard.set_docker_root(root, floor);
         }
+        true
     }
 
     /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
@@ -6152,16 +6157,20 @@ impl DockerExecutor {
         if let Some(space) = self.engine.disk_space().await {
             let floor = disk_floor_for(self.disk_floor_setting, space.total);
             let short = |held: u64| space.free < floor + self.max_pull_bytes + held;
+            let mut layer_held = 0u64;
             let refused = match layer_records.as_ref() {
                 Some(records) => {
                     let mut guard = records.write().expect("image layers records lock");
+                    // IL40: ordinary pulls check the layers' holds only; they hold their own size
+                    // against the layers' checks, not against each other.
                     let held = guard
                         .downloading_bytes()
-                        .saturating_add(guard.docker_held());
+                        .saturating_add(guard.layer_docker_held());
+                    layer_held = held;
                     if short(held) {
                         true
                     } else {
-                        guard.reserve_docker(self.max_pull_bytes);
+                        guard.reserve_ordinary_docker(self.max_pull_bytes);
                         room_hold = Some(DockerRoomHold {
                             records: Arc::clone(records),
                             bytes: self.max_pull_bytes,
@@ -6173,7 +6182,7 @@ impl DockerExecutor {
             };
             if refused {
                 if !DISK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull; the provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
+                    warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, layer_held, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull and the image layers' holds; the holds are counted in layer_held (bytes). The provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
                 }
                 self.set_pull_state(workload_id, PullCancel::LowDisk);
                 self.pulls.lock().expect("pulls lock").remove(workload_id);
@@ -8484,6 +8493,36 @@ mod tests {
             executor.pull_admission(Some(tenant(7).account())).is_err(),
             "the proven tenant's second pull waits while its first holds the reserved place"
         );
+    }
+
+    /// IL40: an ordinary pull's hold does not make another ordinary pull wait. With 25 GiB free and a
+    /// 10 GiB floor, two 10 GiB pulls both start: the first holds its size, the second still fits.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_pull_does_not_wait_for_another_ordinary_pulls_hold() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let records = Arc::new(std::sync::RwLock::new(
+            agent_core::lease_layers::LeaseLayers::new(),
+        ));
+        let executor =
+            executor(engine.clone(), directory.path(), 8).with_image_layers(ImageLayerRecords {
+                records: Arc::clone(&records),
+                mirror: "127.0.0.1:5055".to_string(),
+                blob_dir: directory.path().join("blobs"),
+                disk_limit_bytes: 1 << 40,
+                liveness: None,
+            });
+        engine.set_disk(25 * GIB, 100 * GIB);
+        records.write().unwrap().reserve_ordinary_docker(8 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '3');
+        executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(2)))
+            .await
+            .expect("an ordinary pull starts while another ordinary pull holds its size");
+        assert!(engine.pulls_started.lock().unwrap().contains(&req.image));
+        records.write().unwrap().release_ordinary_docker(8 * GIB);
+        assert_eq!(records.read().unwrap().docker_held(), 0);
     }
 
     /// IL34: a layer fetch's hold on Docker's disk counts against an ordinary pull's room too. With

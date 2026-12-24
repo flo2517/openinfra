@@ -302,9 +302,14 @@ pub struct LeaseLayers {
     /// runs. Counted by every room check on that disk, so two pulls at once cannot both count the
     /// same free room.
     docker_held: u64,
-    /// The folder of Docker's data root: the disk Docker unpacks to. Set once the Agent reads it;
-    /// None until then, when the layer folder's disk is used.
-    docker_root: Option<std::path::PathBuf>,
+    /// The part of `docker_held` that ordinary pulls hold (IL40): ordinary pulls check only the layers' holds.
+    ordinary_docker_held: u64,
+    /// The folder of Docker's data root: the disk Docker unpacks to, with the floor of that disk.
+    /// None until the Agent reads it; a layer fetch waits until then (IL42).
+    docker_root: Option<(std::path::PathBuf, u64)>,
+    /// The exact bytes an accepted lease's image needs on Docker's disk (IL34): its next try holds
+    /// them again when its pull is tried again.
+    accepted_need: BTreeMap<LeaseKey, u64>,
     /// ADR-077 ID4: the background fetches of the delivery path (one per lease at a time).
     fetches: FetchSlots,
 }
@@ -787,6 +792,7 @@ impl LeaseLayers {
     /// another lease's name never matches.
     pub fn end_lease(&mut self, key: LeaseKey, mirror: &str) -> EndedLease {
         self.mark_ended(key.lease);
+        self.accepted_need.remove(&key);
         let Some(entry) = self.by_key.remove(&key) else {
             return EndedLease::default();
         };
@@ -904,9 +910,41 @@ impl LeaseLayers {
         self.downloading_bytes
     }
 
-    /// The bytes held on Docker's disk now (see `reserve_docker`).
+    /// The bytes held on Docker's disk now, by layer fetches and ordinary pulls.
     pub fn docker_held(&self) -> u64 {
         self.docker_held
+    }
+
+    /// The part of the Docker holds that layer fetches have (see `reserve_docker`).
+    pub fn layer_docker_held(&self) -> u64 {
+        self.docker_held.saturating_sub(self.ordinary_docker_held)
+    }
+
+    /// The part of the Docker holds that ordinary pulls have.
+    pub fn ordinary_docker_held(&self) -> u64 {
+        self.ordinary_docker_held
+    }
+
+    /// An ordinary pull holds `bytes` on Docker's disk while it runs (IL40).
+    pub fn reserve_ordinary_docker(&mut self, bytes: u64) {
+        self.ordinary_docker_held = self.ordinary_docker_held.saturating_add(bytes);
+        self.reserve_docker(bytes);
+    }
+
+    /// Gives back what an ordinary pull held.
+    pub fn release_ordinary_docker(&mut self, bytes: u64) {
+        self.ordinary_docker_held = self.ordinary_docker_held.saturating_sub(bytes);
+        self.release_docker(bytes);
+    }
+
+    /// The exact Docker bytes a lease's accepted image needs (IL34), recorded when it is accepted.
+    pub fn set_accepted_need(&mut self, key: LeaseKey, bytes: u64) {
+        self.accepted_need.insert(key, bytes);
+    }
+
+    /// The Docker bytes an accepted lease's image needs, when it was accepted.
+    pub fn accepted_need(&self, key: LeaseKey) -> Option<u64> {
+        self.accepted_need.get(&key).copied()
     }
 
     /// Holds `bytes` on Docker's disk until the matching `release_docker`.
@@ -921,12 +959,17 @@ impl LeaseLayers {
 
     /// The folder of Docker's data root, when the Agent has read it.
     pub fn docker_root(&self) -> Option<&std::path::Path> {
-        self.docker_root.as_deref()
+        self.docker_root.as_ref().map(|(root, _)| root.as_path())
     }
 
-    /// Sets the folder of Docker's data root: the disk the unpacked layers go to.
-    pub fn set_docker_root(&mut self, root: std::path::PathBuf) {
-        self.docker_root = Some(root);
+    /// The floor of Docker's disk (IL42): its own, not the layer folder's.
+    pub fn docker_floor(&self) -> u64 {
+        self.docker_root.as_ref().map_or(0, |(_, floor)| *floor)
+    }
+
+    /// Sets the folder of Docker's data root, the disk the unpacked layers go to, and that disk's floor.
+    pub fn set_docker_root(&mut self, root: std::path::PathBuf, floor: u64) {
+        self.docker_root = Some((root, floor));
     }
 
     /// Counts these digests as in use while a fetch needs them.

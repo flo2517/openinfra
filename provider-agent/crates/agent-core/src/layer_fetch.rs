@@ -604,6 +604,11 @@ impl Reservation {
     fn hold_docker(&mut self, bytes: u64) {
         self.held_docker = bytes;
     }
+
+    /// The exact bytes this fetch needs on Docker's disk (held, or held until its pull ends).
+    fn docker_need(&self) -> u64 {
+        self.held_docker
+    }
 }
 
 /// IL29: the kept sets to give back so that a download of `needed` bytes fits, oldest first: the
@@ -680,8 +685,13 @@ impl Drop for Reservation {
         }
         guard.release_fetch(&self.digests);
         match (self.accepted.get(), self.owner) {
-            // Accepted: the lease covers the blobs now.
-            (true, Some(key)) => guard.forget_kept(key),
+            // Accepted: the lease covers the blobs now. IL41: a lease that ended during the pull
+            // covers none of them, so the blobs it brought go now, under this lock.
+            (true, Some(key)) => {
+                guard.forget_kept(key);
+                let in_use = guard.digests_in_use();
+                remove_unused_blobs(&self.dir, &self.brought, &in_use);
+            }
             (true, None) => {}
             // Not accepted, for a lease: the verified blobs are kept until the lease ends or is
             // refused (IL21).
@@ -901,8 +911,31 @@ fn fetch_image_blobs_into(
     // Room above the disk floor for this image before any byte is downloaded: the free space must
     // hold the downloads already reserved, this image's compressed bytes, its unpacked cap and the
     // floor. The folder's own bytes are already out of the free space.
-    let (free, total_folder) =
+    let (mut free, total_folder) =
         filesystem_space(dest_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
+    let downloading = guard.downloading_bytes();
+    // IL37: when the room is short, the idle kept sets of other leases are given back first, before
+    // the download is refused (the same give-back as the one after the download).
+    if let Err(LeaseRoomRefusal::Later(_)) = download_room(
+        free,
+        total_folder,
+        limits.disk_floor_bytes,
+        downloading,
+        needed,
+    ) {
+        let shortfall = needed.saturating_sub(
+            free.saturating_sub(limits.disk_floor_bytes)
+                .saturating_sub(downloading),
+        );
+        let plan = docker_eviction_plan(&guard, owner, dest_dir, shortfall);
+        if !plan.is_empty() {
+            let given = guard.take_kept(&plan);
+            let in_use = guard.digests_in_use();
+            remove_unused_blobs(dest_dir, &given, &in_use);
+            (free, _) = filesystem_space(dest_dir)
+                .map_err(|error| LeaseImageError::Read(error.to_string()))?;
+        }
+    }
     match download_room(
         free,
         total_folder,
@@ -988,59 +1021,103 @@ fn fetch_image_blobs_into(
             }
         }
     }
-    // IL34/IL35: the exact size is known now. Docker unpacks it to its own disk and keeps the
-    // compressed blobs there too, so the room is checked on that disk, against every hold, and the
-    // size is held until the pull has ended (the reservation lives through it).
+    // IL34/IL35: the exact size is known now. This pull's own downloads are written, so they are
+    // out of the free space and no longer held; the room on Docker's disk is then taken and held
+    // until the pull has ended.
     let need = unpacked.saturating_add(total);
     let mut guard = registry
         .write()
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
-    let docker_dir = guard
-        .docker_root()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dest_dir.to_path_buf());
-    let (mut dfree, dtotal) =
-        filesystem_space(&docker_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
-    // This fetch's own download bytes are written by now, so they are out of the free space already.
-    let own_download = reservation.held_bytes;
-    let mut held = guard
-        .downloading_bytes()
-        .saturating_sub(own_download)
-        .saturating_add(guard.docker_held());
-    let mut room = docker_room(dfree, dtotal, limits.disk_floor_bytes, held, need);
-    if let Err(LeaseRoomRefusal::Later(_)) = room {
-        // IL37: the idle kept sets this lease does not need are given back when they are on the
-        // same disk, so their bytes count for the room too.
-        if same_device(dest_dir, &docker_dir) {
-            let shortfall = need.saturating_sub(
-                dfree
-                    .saturating_sub(limits.disk_floor_bytes)
-                    .saturating_sub(held),
-            );
-            let plan = docker_eviction_plan(&guard, owner, dest_dir, shortfall);
-            if !plan.is_empty() {
-                let given = guard.take_kept(&plan);
-                let in_use = guard.digests_in_use();
-                remove_unused_blobs(dest_dir, &given, &in_use);
-                (dfree, _) = filesystem_space(&docker_dir)
-                    .map_err(|error| LeaseImageError::Read(error.to_string()))?;
-                held = guard
-                    .downloading_bytes()
-                    .saturating_sub(own_download)
-                    .saturating_add(guard.docker_held());
-                room = docker_room(dfree, dtotal, limits.disk_floor_bytes, held, need);
-            }
-        }
-    }
-    match room {
-        Ok(()) => {}
-        Err(LeaseRoomRefusal::Later(reason)) => return Err(LeaseImageError::DiskFull(reason)),
-        Err(LeaseRoomRefusal::Final(reason)) => return Err(LeaseImageError::DiskLimit(reason)),
-    }
+    let written = std::mem::take(&mut reservation.held_bytes);
+    guard.release_download(written);
+    take_docker_room(&mut guard, owner, dest_dir, limits.disk_floor_bytes, need)?;
     guard.reserve_docker(need);
     reservation.hold_docker(need);
     drop(guard);
     Ok((digest, bytes, manifest.blobs))
+}
+
+/// Takes the room on Docker's disk for `need` bytes, under the caller's write lock (IL34, IL35, IL37,
+/// IL42). Its holds count, the downloads count, and the floor is Docker's own. Idle kept sets on the
+/// same disk are given back first when the room is short. Final when `need` can never fit.
+fn take_docker_room(
+    guard: &mut LeaseLayers,
+    owner: Option<LeaseKey>,
+    dest_dir: &Path,
+    folder_floor: u64,
+    need: u64,
+) -> Result<(), LeaseImageError> {
+    let docker_dir = guard
+        .docker_root()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dest_dir.to_path_buf());
+    let floor = if guard.docker_root().is_some() {
+        guard.docker_floor()
+    } else {
+        folder_floor
+    };
+    let (mut dfree, dtotal) =
+        filesystem_space(&docker_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
+    let held = guard
+        .downloading_bytes()
+        .saturating_add(guard.docker_held());
+    let reason = match docker_room(dfree, dtotal, floor, held, need) {
+        Ok(()) => return Ok(()),
+        Err(LeaseRoomRefusal::Final(reason)) => return Err(LeaseImageError::DiskLimit(reason)),
+        Err(LeaseRoomRefusal::Later(reason)) => reason,
+    };
+    if !same_device(dest_dir, &docker_dir) {
+        return Err(LeaseImageError::DiskFull(reason));
+    }
+    let shortfall = need.saturating_sub(dfree.saturating_sub(floor).saturating_sub(held));
+    let plan = docker_eviction_plan(guard, owner, dest_dir, shortfall);
+    if plan.is_empty() {
+        return Err(LeaseImageError::DiskFull(reason));
+    }
+    let given = guard.take_kept(&plan);
+    let in_use = guard.digests_in_use();
+    remove_unused_blobs(dest_dir, &given, &in_use);
+    (dfree, _) =
+        filesystem_space(&docker_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
+    let held = guard
+        .downloading_bytes()
+        .saturating_add(guard.docker_held());
+    match docker_room(dfree, dtotal, floor, held, need) {
+        Ok(()) => Ok(()),
+        Err(LeaseRoomRefusal::Final(reason)) => Err(LeaseImageError::DiskLimit(reason)),
+        Err(LeaseRoomRefusal::Later(reason)) => Err(LeaseImageError::DiskFull(reason)),
+    }
+}
+
+/// The hold of an image that was accepted by an earlier try (IL34): its next pull takes the room
+/// on Docker's disk again, with the exact bytes it needs, before the pull starts.
+fn accepted_pull_hold(
+    key: LeaseKey,
+    dest_dir: &Path,
+    folder_floor: u64,
+    registry: &Arc<RwLock<LeaseLayers>>,
+) -> Result<crate::function_tie::PullHold, FunctionFetch> {
+    let Some(need) = registry
+        .read()
+        .map_err(|_| FunctionFetch::NotYet)?
+        .accepted_need(key)
+    else {
+        return Ok(crate::function_tie::PullHold::none());
+    };
+    // Owns nothing but the Docker bytes: accepted, so its drop removes no blob.
+    let mut reservation = Reservation::new(registry.clone(), dest_dir.to_path_buf(), Vec::new());
+    reservation.accepted.set(true);
+    let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
+    take_docker_room(&mut guard, Some(key), dest_dir, folder_floor, need).map_err(|error| {
+        match error {
+            LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
+            _ => FunctionFetch::NotYet,
+        }
+    })?;
+    guard.reserve_docker(need);
+    reservation.hold_docker(need);
+    drop(guard);
+    Ok(crate::function_tie::PullHold::new(reservation))
 }
 
 /// Whether two paths are on one disk (one device number).
@@ -1624,6 +1701,7 @@ pub fn accept_fetched(
         .accept_manifest(key, &fetched.manifest, &fetched.manifest_bytes)
         .map_err(LeaseImageError::Accept)?;
     fetched.reservation.mark_accepted();
+    layers.set_accepted_need(key, fetched.reservation.docker_need());
     Ok(())
 }
 
@@ -1716,7 +1794,8 @@ pub fn fetch_for_function_cancellable(
         .map_err(|_| FunctionFetch::NotYet)?
         .serves_manifest(key, &digest)
     {
-        return Ok(crate::function_tie::PullHold::none());
+        // IL34: an image an earlier try accepted still needs its room on Docker's disk for its pull.
+        return accepted_pull_hold(key, dest_dir, limits.disk_floor_bytes, registry);
     }
     // IL19: the lease is read before the first byte too. An unknown read downloads nothing, so
     // the try costs no download; a lease that ended costs none either.
@@ -5008,7 +5087,7 @@ mod unpacked_room_tests {
         registry
             .write()
             .unwrap()
-            .set_docker_root(PathBuf::from("/nonexistent/openinfra-docker-root"));
+            .set_docker_root(PathBuf::from("/nonexistent/openinfra-docker-root"), 0);
         let result = fetch(
             1,
             &digest,
@@ -5064,6 +5143,127 @@ mod unpacked_room_tests {
         assert!(
             second.is_ok(),
             "the idle blobs make the room, got {second:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_try_after_a_failed_pull_takes_the_room_again() {
+        // IL34: the image was accepted by the first try; its pull failed, so the hold ended. The second
+        // try must take the room on Docker's disk again, not pass through with none.
+        let dir = tempfile::tempdir().unwrap();
+        let (digest, store) = image_with_config(&[file_layer(&vec![0u8; MIB as usize])], b"retry");
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let first = fetch(
+            1,
+            &digest,
+            store.clone(),
+            dir.path(),
+            limits(64 * MIB, 0),
+            &registry,
+        )
+        .expect("the first try fits");
+        let need = held(&registry);
+        assert!(need >= MIB, "the first try holds its room, held {need}");
+        drop(first);
+        assert_eq!(held(&registry), 0, "the failed pull gives its room back");
+        let second = fetch(
+            1,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, 0),
+            &registry,
+        )
+        .expect("the second try");
+        assert_eq!(held(&registry), need, "the second try holds its room again");
+        drop(second);
+        assert_eq!(held(&registry), 0);
+    }
+
+    #[test]
+    fn a_lease_that_ends_during_its_pull_leaves_no_blob_on_disk() {
+        // IL41: the lease ends while Docker pulls. When the pull ends, the blobs no lease covers go.
+        let dir = tempfile::tempdir().unwrap();
+        let (digest, store) = image_with_config(&[file_layer(&vec![0u8; MIB as usize])], b"ended");
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let hold = fetch(
+            1,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, 0),
+            &registry,
+        )
+        .expect("the image fits");
+        assert!(std::fs::read_dir(dir.path()).unwrap().count() > 0);
+        registry.write().unwrap().end_lease_number(1, "mirror");
+        drop(hold);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the blobs of the ended lease are removed when its pull ends"
+        );
+    }
+
+    #[test]
+    fn the_idle_sets_are_given_back_before_a_download_is_refused_for_the_folder() {
+        // IL37 (rest): the 8 MiB idle set of another lease goes before a 2 MiB download is refused
+        // for want of room in the folder. The second image then gets through.
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let (first_digest, first_store) =
+            image_with_config(&[file_layer(&noise(8 * MIB as usize))], b"idle-first");
+        let (free0, _) = filesystem_space(dir.path()).unwrap();
+        let first = fetch(
+            1,
+            &first_digest,
+            first_store,
+            dir.path(),
+            limits(64 * MIB, free0.saturating_sub(12 * MIB)),
+            &registry,
+        );
+        assert!(matches!(first, Err(FunctionFetch::NotYet)), "got {first:?}");
+        let (free, _) = filesystem_space(dir.path()).unwrap();
+        let (second_digest, second_store) =
+            image_with_config(&[file_layer(&noise(2 * MIB as usize))], b"idle-second");
+        let floor = free.saturating_sub(MIB);
+        let second = fetch(
+            2,
+            &second_digest,
+            second_store,
+            dir.path(),
+            limits(64 * MIB, floor),
+            &registry,
+        );
+        assert!(
+            second.is_ok(),
+            "the idle set makes the room in the folder, got {second:?}"
+        );
+    }
+
+    #[test]
+    fn docker_room_takes_docker_disks_own_floor_not_the_folders() {
+        // IL42: the floor of Docker's disk is its own. Here it keeps more than the disk has, so the
+        // image can never fit there, although the folder's floor is 0.
+        let dir = tempfile::tempdir().unwrap();
+        let (_, total) = filesystem_space(dir.path()).unwrap();
+        let (digest, store) = image_with_config(&[file_layer(&vec![0u8; MIB as usize])], b"floor");
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), total.saturating_sub(1024));
+        let result = fetch(
+            1,
+            &digest,
+            store,
+            dir.path(),
+            limits(64 * MIB, 0),
+            &registry,
+        );
+        assert!(
+            matches!(result, Err(FunctionFetch::Refused(_))),
+            "Docker's own floor makes it final, got {result:?}"
         );
     }
 

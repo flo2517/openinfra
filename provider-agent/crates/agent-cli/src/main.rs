@@ -1850,7 +1850,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some((_, records)) => executor.with_image_layers(records.clone()),
             None => executor,
         };
-        executor.publish_docker_root().await;
+        // IL42: with the layers on, Docker's data root must be readable: otherwise the room of the
+        // layers would be checked on the wrong disk. Refuse to start, and say what to mount.
+        if image_layers.is_some() && !executor.publish_docker_root().await {
+            anyhow::bail!(
+                "image layers are on, but this Agent cannot read Docker's data root or its free space: mount Docker's data root folder (usually /var/lib/docker) into this Agent read-only, or turn the layers off"
+            );
+        }
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }
