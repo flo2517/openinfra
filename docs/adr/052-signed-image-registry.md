@@ -441,6 +441,12 @@ Clarifications the limits do not cover:
   left the download phase, Docker's verify and extract get 120 s of silence. The 240 s deadline still
   bounds the whole pull. The 30 s rule was read in Docker's source for the containerd image store and
   in the classic store's event rule; it is not yet measured on every image store (open point below).
+  The same 30 s limit covers the wait for the first event: a registry that sends no
+  status within 30 s of the request is given up at 30 s, before Docker's own timeout (about 70 s on a
+  registry that never answers). A healthy registry that takes more than 30 s to answer is given up the
+  same way. That attempt ends as an Agent refusal (AGENT_DEPLOY_FAILED), and the Control Plane retries
+  the deploy after 5 s. The workload ends FAILED for the tenant only when the Control Plane's attempt cap
+  is reached (default 10, issue #138), not on the first slow answer.
 - When all 4 slots are taken, a newcomer may take the place of the oldest pull older than 60 s of the
   tenant holding the most pulls, if that tenant holds at least two and more than the newcomer does
   (PQ3c, PQ10). A tenant's only pull is never evicted. The place is given only once the newcomer holds
