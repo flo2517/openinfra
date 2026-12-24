@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,6 +79,9 @@ func newCloseFixture(t *testing.T, count int) (*fakeChain, roundKey, []closeVali
 			pending: map[roundKey]*pendingClose{key: {evidencedAt: time.Now().Add(-time.Minute)}},
 		}
 		chain.evidenceBy = append(chain.evidenceBy, registrar.Account())
+	}
+	for _, validator := range validators {
+		validator.pending[key].committee = slices.Clone(chain.evidenceBy)
 	}
 	return chain, key, validators
 }
@@ -242,4 +246,76 @@ func submissionsOf(validators [][32]byte) []blockchainbridge.Submission {
 		submissions[i].Validator = validator
 	}
 	return submissions
+}
+
+func TestAnIncompleteRoundClosesOnlyOnceEvidenceHasEnded(t *testing.T) {
+	chain, key, validators := newCloseFixture(t, 3)
+	for _, validator := range validators {
+		validator.pending[key].committee = append(validator.pending[key].committee, fill32(0x0F))
+	}
+
+	for block := uint64(4300); block < 4400; block++ {
+		for _, validator := range validators {
+			validator.attempt(block)
+		}
+	}
+	if got := countCloseCalls(chain); got != 0 {
+		t.Fatalf("close_round called %d times while a seat is still awaited, want 0", got)
+	}
+	for block := uint64(4400); block < 4500; block++ {
+		for _, validator := range validators {
+			validator.attempt(block)
+		}
+	}
+	if got := countCloseCalls(chain); got != 1 {
+		t.Errorf("close_round called %d times, want 1", got)
+	}
+}
+
+// Calls that do not close the round show each validator's turn: a round that
+// waited for a seat is still called by one validator at a time.
+func TestARoundThatWaitedIsStillClosedInTurns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lastSubmission is the block at which the awaited seat submits, 0
+		// for never.
+		lastSubmission uint64
+		firstCall      uint64
+	}{
+		{name: "the seat stays silent", firstCall: 4400},
+		{name: "the seat submits after the round", lastSubmission: 4360, firstCall: 4360},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, key, validators := newCloseFixture(t, 4)
+			chain.closeLands = false
+			late := validators[3].account
+			chain.evidenceBy = chain.evidenceBy[:3]
+
+			var blocksOfCalls []uint64
+			for block := uint64(4300); block < 4460; block++ {
+				if block == tc.lastSubmission {
+					chain.evidenceBy = append(chain.evidenceBy, late)
+				}
+				before := countCloseCalls(chain)
+				for _, validator := range validators[:3] {
+					validator.attempt(block)
+				}
+				switch calls := countCloseCalls(chain) - before; calls {
+				case 0:
+				case 1:
+					blocksOfCalls = append(blocksOfCalls, block)
+				default:
+					t.Fatalf("block %d: %d calls at once", block, calls)
+				}
+			}
+
+			turn := uint64(3)
+			for _, validator := range validators[:3] {
+				turn = min(turn, closeTurn(key, validator.account, submissionsOf(chain.evidenceBy)))
+			}
+			if want := tc.firstCall + turn*DefaultCloseTurnBlocks; len(blocksOfCalls) == 0 || blocksOfCalls[0] != want {
+				t.Errorf("calls at blocks %v, want the first at %d", blocksOfCalls, want)
+			}
+		})
+	}
 }

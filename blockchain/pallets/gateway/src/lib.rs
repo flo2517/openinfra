@@ -32,6 +32,7 @@ pub trait WeightInfo {
     fn register() -> Weight;
     fn deregister() -> Weight;
     fn set_bond_amount() -> Weight;
+    fn update() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -42,6 +43,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn set_bond_amount() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn update() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -133,6 +137,11 @@ pub mod pallet {
         BondAmountSet {
             amount: BalanceOf<T>,
         },
+        /// The gateway changed its endpoint, its transport key or both.
+        GatewayUpdated {
+            gateway: T::AccountId,
+            transport_key: TransportKey,
+        },
     }
 
     #[pallet::error]
@@ -189,6 +198,30 @@ pub mod pallet {
             T::UpdateOrigin::ensure_origin(origin)?;
             BondAmount::<T>::put(amount);
             Self::deposit_event(Event::BondAmountSet { amount });
+            Ok(())
+        }
+
+        /// Replace the caller's endpoint and transport key. The bond stays as
+        /// it is, whatever the amount for new registrations is now.
+        #[pallet::call_index(3)]
+        #[pallet::weight(T::WeightInfo::update())]
+        pub fn update(
+            origin: OriginFor<T>,
+            endpoint: Endpoint<T>,
+            transport_key: TransportKey,
+        ) -> DispatchResult {
+            let gateway = ensure_signed(origin)?;
+            ensure!(!endpoint.is_empty(), Error::<T>::EmptyEndpoint);
+            Gateways::<T>::try_mutate(&gateway, |record| -> DispatchResult {
+                let record = record.as_mut().ok_or(Error::<T>::NotRegistered)?;
+                record.endpoint = endpoint;
+                record.transport_key = transport_key;
+                Ok(())
+            })?;
+            Self::deposit_event(Event::GatewayUpdated {
+                gateway,
+                transport_key,
+            });
             Ok(())
         }
 

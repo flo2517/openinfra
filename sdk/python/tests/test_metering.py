@@ -21,10 +21,11 @@ def test_statements_are_signed_over_the_shared_bytes():
         fields = {
             name: int(vector[name])
             for name in MeteringStatement.__dataclass_fields__
-            if name not in ("workload_id", "lease_id", "final_statement")
+            if name not in ("genesis_hash", "workload_id", "lease_id", "final_statement")
         }
         message = metering_signed_bytes(
             MeteringStatement(
+                genesis_hash=bytes.fromhex(vector["genesis_hash"]),
                 workload_id=vector["workload_id"],
                 lease_id=vector["lease_id"],
                 final_statement=vector["final_statement"],

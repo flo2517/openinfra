@@ -110,3 +110,30 @@ func TestRepairTakesOneObjectOrAll(t *testing.T) {
 		}
 	}
 }
+
+func TestObjectMailboxFlagsGoWhereAddressesAreFollowed(t *testing.T) {
+	common := []string{"--index", "i", "--root", "r", "--key", "k", "--chain", "c"}
+	for _, args := range [][]string{
+		{"nodes", "--key", "k", "--chain", "c"},
+		{"get", "--name", "a", "--out", "o", "--mailboxes", "https://m.example"},
+		{"repair", "--name", "a", "--nodes", "n", "--mailbox-ca", "ca.pem"},
+	} {
+		if args[0] != "nodes" {
+			args = append(args, common...)
+		}
+		err := runObject(args, io.Discard, io.Discard)
+		if err == nil || errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "--mailbox") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	for _, c := range []struct{ mailboxes, ca, want string }{
+		{"http://127.0.0.1:1", "", "--allow-http-mailboxes"},
+		{"https://m.example", "", "--mailbox-ca is required"},
+		{"https://a.example,https://b.example,https://c.example", "x,y", "--mailbox-ca names 2 files"},
+	} {
+		_, err := tenantMailboxes(objectFlags{mailboxes: c.mailboxes, mailboxCA: c.ca})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}

@@ -96,7 +96,7 @@ func TestEncodeMeteringSummaryGoldenVector(t *testing.T) {
 // metering_signed_bytes_are_a_pinned_cross_language_fixture and
 // control-plane/internal/metering/signing_test.go carry: the on-chain
 // signature-verification message is the off-chain canonical bytes --
-// METERING_DOMAIN ++ be_u32-prefixed workload_id / decimal-lease_id
+// METERING_DOMAIN ++ genesis_hash ++ be_u32-prefixed workload_id / decimal-lease_id
 // strings ++ big-endian integers -- NOT this package's SCALE encoding.
 // The SCALE tuple's only job is to carry every field that layout covers,
 // in the pallet's declaration order; this test is the drift guard that
@@ -116,13 +116,14 @@ func TestCanonicalSigningBytesMatchTheOffChainFixture(t *testing.T) {
 		NetworkIngressMB:      256,
 		GPUSeconds:            0,
 	}
-	const wantHex = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000"
+	const wantHex = "6f70656e696e6672612d6d65746572696e672d76330045454545454545454545454545454545454545454545454545454545454545450000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000"
 
 	// Built exactly the way the pallet's metering_signing_payload builds
 	// it from this tuple (the mirror of agent-api's metering_signed_bytes
 	// and internal/metering's signedBytes).
 	var signed []byte
-	signed = append(signed, "openinfra-metering-v2\x00"...)
+	signed = append(signed, "openinfra-metering-v3\x00"...)
+	signed = append(signed, bytes.Repeat([]byte{0x45}, 32)...) // genesis hash
 	signed = binary.BigEndian.AppendUint32(signed, uint32(len(summary.WorkloadID)))
 	signed = append(signed, summary.WorkloadID...)
 	leaseIDString := strconv.FormatUint(summary.LeaseID, 10)
