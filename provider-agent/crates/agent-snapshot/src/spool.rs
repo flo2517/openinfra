@@ -1,6 +1,7 @@
-//! A file-backed return spool: one signed entry per lease, kept until a mailbox takes it
-//! (ADR-057 Amendment 8). Each store writes a temporary file and renames it into place, so a
-//! crash leaves the old entry or the new one, never a part of either.
+//! A file-backed return spool (ADR-057 Amendment 8). One signed entry per lease is held until a
+//! mailbox takes it. A copy of each taken entry is kept in `sent/` for the mailbox's window, keyed
+//! by lease and sequence, so it can be sent again. Each store writes a temporary file and renames
+//! it into place, so a crash leaves the old entry or the new one, never a part of either.
 //!
 //! The entry carries the signed record and the sealed manifest, never the DEK, so the
 //! directory holds no key. Files are created with owner-only permissions anyway.
@@ -15,9 +16,10 @@ pub struct FileSpool {
 }
 
 impl FileSpool {
-    /// Opens the spool in `dir`, creating the directory when it does not exist.
+    /// Opens the spool in `dir`, creating the directory and its `sent/` part when they do not exist.
     pub fn open(dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(dir).map_err(|e| format!("the return spool directory: {e}"))?;
+        fs::create_dir_all(dir.join(SENT_DIR))
+            .map_err(|e| format!("the return spool directory: {e}"))?;
         Ok(Self {
             dir: dir.to_path_buf(),
         })
@@ -25,6 +27,53 @@ impl FileSpool {
 
     fn path(&self, lease_id: u64) -> PathBuf {
         self.dir.join(format!("lease-{lease_id}.entry"))
+    }
+
+    fn sent_dir(&self) -> PathBuf {
+        self.dir.join(SENT_DIR)
+    }
+
+    fn sent_path(&self, lease_id: u64, sequence: u64) -> PathBuf {
+        self.sent_dir()
+            .join(format!("lease-{lease_id}-seq-{sequence}.entry"))
+    }
+}
+
+/// The directory of the sent copies, inside the spool directory.
+const SENT_DIR: &str = "sent";
+
+/// Writes `bytes` to `path` through a temporary file, renamed into place once synced, and syncs
+/// the directory that holds it. `what` names the entry in the error.
+fn write_atomic(path: &Path, bytes: &[u8], what: &str) -> Result<(), String> {
+    let tmp = path.with_extension("entry.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).map_err(|e| format!("{what}: {e}"))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("{what}: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("{what}: {e}"))?;
+    // The rename itself is durable only once the directory is synced.
+    #[cfg(unix)]
+    {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("{what}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path, what: &str) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{what}: {e}")),
     }
 }
 
@@ -58,39 +107,66 @@ impl ReturnSpool for FileSpool {
     }
 
     fn store(&self, lease_id: u64, entry: &[u8]) -> Result<(), String> {
-        let path = self.path(lease_id);
-        let tmp = path.with_extension("entry.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
-        file.write_all(entry)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
-        // The rename itself is durable only once the directory is synced.
-        #[cfg(unix)]
-        {
-            fs::File::open(&self.dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|e| format!("the held return entry for lease {lease_id}: {e}"))?;
-        }
-        Ok(())
+        write_atomic(
+            &self.path(lease_id),
+            entry,
+            &format!("the held return entry for lease {lease_id}"),
+        )
     }
 
     fn clear(&self, lease_id: u64) -> Result<(), String> {
-        match fs::remove_file(self.path(lease_id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("the held return entry for lease {lease_id}: {e}")),
+        remove_if_present(
+            &self.path(lease_id),
+            &format!("the held return entry for lease {lease_id}"),
+        )
+    }
+
+    fn sent(&self) -> Result<Vec<(u64, u64)>, String> {
+        let entries =
+            fs::read_dir(self.sent_dir()).map_err(|e| format!("the sent return entries: {e}"))?;
+        let mut sent = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("the sent return entries: {e}"))?;
+            let name = entry.file_name();
+            let key = name
+                .to_string_lossy()
+                .strip_prefix("lease-")
+                .and_then(|rest| rest.strip_suffix(".entry"))
+                .and_then(|rest| rest.split_once("-seq-"))
+                .and_then(|(lease, sequence)| {
+                    Some((lease.parse::<u64>().ok()?, sequence.parse::<u64>().ok()?))
+                });
+            if let Some(key) = key {
+                sent.push(key);
+            }
         }
+        sent.sort_unstable();
+        Ok(sent)
+    }
+
+    fn load_sent(&self, lease_id: u64, sequence: u64) -> Result<Option<Vec<u8>>, String> {
+        match fs::read(self.sent_path(lease_id, sequence)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "the sent return entry for lease {lease_id} sequence {sequence}: {e}"
+            )),
+        }
+    }
+
+    fn store_sent(&self, lease_id: u64, sequence: u64, entry: &[u8]) -> Result<(), String> {
+        write_atomic(
+            &self.sent_path(lease_id, sequence),
+            entry,
+            &format!("the sent return entry for lease {lease_id} sequence {sequence}"),
+        )
+    }
+
+    fn forget_sent(&self, lease_id: u64, sequence: u64) -> Result<(), String> {
+        remove_if_present(
+            &self.sent_path(lease_id, sequence),
+            &format!("the sent return entry for lease {lease_id} sequence {sequence}"),
+        )
     }
 }
 
@@ -157,9 +233,31 @@ mod tests {
         assert_eq!(spool.load(3).unwrap(), Some(b"second".to_vec()));
         let names: Vec<String> = fs::read_dir(&dir.0)
             .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["lease-3.entry".to_owned()]);
+    }
+
+    #[test]
+    fn a_sent_copy_survives_reopening_and_is_listed_until_forgotten() {
+        let dir = Dir::new("sent");
+        let spool = FileSpool::open(&dir.0).unwrap();
+        spool.store_sent(4, 9, b"taken once").unwrap();
+        spool.store_sent(4, 10, b"taken again").unwrap();
+        // A sent copy is not a held entry: the lease is not listed as held.
+        assert!(spool.leases().unwrap().is_empty());
+        let reopened = FileSpool::open(&dir.0).unwrap();
+        assert_eq!(reopened.sent().unwrap(), vec![(4, 9), (4, 10)]);
+        assert_eq!(
+            reopened.load_sent(4, 9).unwrap(),
+            Some(b"taken once".to_vec())
+        );
+        reopened.forget_sent(4, 9).unwrap();
+        reopened.forget_sent(4, 9).unwrap();
+        assert_eq!(reopened.load_sent(4, 9).unwrap(), None);
+        assert_eq!(reopened.sent().unwrap(), vec![(4, 10)]);
     }
 
     #[test]
