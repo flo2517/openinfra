@@ -901,10 +901,9 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	// that DOES ask and finds no CA configured gets a loud error, not a
 	// silently empty certificate_pem it would only discover was missing
 	// once it tries to dial with it.
-	if len(request.TlsPublicKey) == ed25519.PublicKeySize {
-		if s.ca == nil {
-			return nil, status.Error(codes.Unavailable, "certificate issuance is unavailable")
-		}
+	// Without a certificate authority the join completes with no certificate. The key was signed and checked above, and an
+	// Agent that enrols reports the missing certificate itself, so a Control Plane with no CA still takes its Agents.
+	if len(request.TlsPublicKey) == ed25519.PublicKeySize && s.ca != nil {
 		// A certificate is only issued while the challenge is live, including
 		// on a retry answered from the stored completion. now was read before
 		// registration, so a slow first join still gets its certificate.

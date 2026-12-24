@@ -178,7 +178,7 @@ func TestCompleteJoinIssuesCertificateWhenTLSPublicKeyProvided(t *testing.T) {
 	}
 }
 
-func TestCompleteJoinFailsLoudlyWhenTLSPublicKeyProvidedButNoCA(t *testing.T) {
+func TestCompleteJoinWithoutACertificateAuthorityCompletesWithNoCertificate(t *testing.T) {
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
@@ -193,13 +193,16 @@ func TestCompleteJoinFailsLoudlyWhenTLSPublicKeyProvidedButNoCA(t *testing.T) {
 	}
 	tlsPub := mustEd25519Public(t)
 	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
-	_, err = service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
 		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
 		TlsPublicKey: tlsPub,
 	})
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("code = %s, want Unavailable", status.Code(err))
+	if err != nil {
+		t.Fatalf("join without a certificate authority: %v", err)
+	}
+	if completed.CertificatePem != "" {
+		t.Fatal("a Control Plane without a certificate authority issued a certificate")
 	}
 }
 
