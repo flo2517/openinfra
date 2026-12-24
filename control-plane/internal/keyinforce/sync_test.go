@@ -229,14 +229,20 @@ func TestAFrozenHeadDoesNotMakeAKeyFresh(t *testing.T) {
 	}
 }
 
-// gatedReader blocks reads of one account until released, so a slow read can be held while others are made.
+// gatedReader blocks reads of the listed accounts until released, so slow reads can be held while others are made.
 type gatedReader struct {
-	blocked [32]byte
+	blocked map[[32]byte]bool
 	release chan struct{}
+	// ignoreCtx keeps a read held until release even past its own deadline, so a test can hold read slots.
+	ignoreCtx bool
 }
 
 func (g *gatedReader) ReadKeysInForce(ctx context.Context, accounts [][32]byte) ([]keyinforce.Read, error) {
-	if len(accounts) == 1 && accounts[0] == g.blocked {
+	if len(accounts) == 1 && g.blocked[accounts[0]] {
+		if g.ignoreCtx {
+			<-g.release
+			return nil, nil
+		}
 		select {
 		case <-g.release:
 		case <-ctx.Done():
@@ -251,7 +257,7 @@ func (g *gatedReader) ReadKeysInForce(ctx context.Context, accounts [][32]byte) 
 func TestASlowReadDoesNotHoldUpOtherRefreshes(t *testing.T) {
 	slow := [32]byte{1}
 	other := [32]byte{2}
-	reader := &gatedReader{blocked: slow, release: make(chan struct{})}
+	reader := &gatedReader{blocked: map[[32]byte]bool{slow: true}, release: make(chan struct{})}
 	syncer := keyinforce.NewSyncer(nil, reader, quietLogger(), 0)
 	done := make(chan struct{})
 	go func() {
@@ -275,4 +281,61 @@ func TestASlowReadDoesNotHoldUpOtherRefreshes(t *testing.T) {
 	}
 	close(reader.release)
 	<-done
+}
+
+// TestAFirstCallerLeavingDoesNotFailTheOthersWaiting is RA53: the read belongs to the refresh, not to its first caller.
+func TestAFirstCallerLeavingDoesNotFailTheOthersWaiting(t *testing.T) {
+	slow := [32]byte{3}
+	reader := &gatedReader{blocked: map[[32]byte]bool{slow: true}, release: make(chan struct{})}
+	syncer := keyinforce.NewSyncer(nil, reader, quietLogger(), 0)
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstDone := make(chan struct{})
+	go func() {
+		_, _ = syncer.Refresh(firstCtx, slow)
+		close(firstDone)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := syncer.Refresh(context.Background(), slow)
+		secondDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancelFirst()
+	<-firstDone
+	close(reader.release)
+	if err := <-secondDone; err != nil {
+		t.Fatalf("the waiting caller failed because the first caller left: %v", err)
+	}
+}
+
+// TestAnAccountWithoutASlotKeepsItsTurn is RA54: when the shared read slots are full past the deadline, the account that
+// got none may ask again at once, and is not held back by the refresh interval.
+func TestAnAccountWithoutASlotKeepsItsTurn(t *testing.T) {
+	old := 5 * time.Second
+	keyinforce.SetRefreshReadTimeoutForTest(200 * time.Millisecond)
+	t.Cleanup(func() { keyinforce.SetRefreshReadTimeoutForTest(old) })
+
+	blocked := map[[32]byte]bool{}
+	for i := 0; i < 4; i++ {
+		blocked[[32]byte{byte(10 + i)}] = true
+	}
+	reader := &gatedReader{blocked: blocked, release: make(chan struct{}), ignoreCtx: true}
+	syncer := keyinforce.NewSyncer(nil, reader, quietLogger(), time.Hour)
+	for account := range blocked {
+		go func(a [32]byte) { _, _ = syncer.Refresh(context.Background(), a) }(account)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	fifth := [32]byte{99}
+	_, err := syncer.Refresh(context.Background(), fifth)
+	if err == nil {
+		t.Fatal("the fifth account got a slot while four reads held them all")
+	}
+	close(reader.release)
+	time.Sleep(100 * time.Millisecond)
+	made, err := syncer.Refresh(context.Background(), fifth)
+	if err != nil || !made {
+		t.Fatalf("the account without a slot was held back by the refresh interval: made=%v err=%v", made, err)
+	}
 }

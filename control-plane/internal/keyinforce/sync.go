@@ -42,6 +42,10 @@ type Syncer struct {
 // maxConcurrentRefresh is the number of refresh reads that may run at once across all accounts.
 const maxConcurrentRefresh = 4
 
+// refreshReadTimeout bounds one refresh read (a variable so a test can shorten it). The read is owned by the refresh, not by the caller that asked for it, so the
+// caller's deadline or cancellation cannot fail the others waiting on the same account (RA53).
+var refreshReadTimeout = 5 * time.Second
+
 // refreshCall is one refresh read that others may wait on (single flight, RA46).
 type refreshCall struct {
 	done chan struct{}
@@ -106,14 +110,31 @@ func (y *Syncer) Refresh(ctx context.Context, account [32]byte) (bool, error) {
 	y.inflight[account] = call
 	y.mu.Unlock()
 
-	call.err = y.readOne(ctx, account)
+	// The read runs on its own context. The caller waits only as long as its own context allows.
+	go func() {
+		readCtx, cancel := context.WithTimeout(context.Background(), refreshReadTimeout)
+		defer cancel()
+		call.err = y.readOne(readCtx, account)
+		y.mu.Lock()
+		delete(y.inflight, account)
+		if errors.Is(call.err, errNoSlot) {
+			// An account that got no slot keeps its turn (RA54): it may ask again at once.
+			delete(y.lastRefresh, account)
+		}
+		y.mu.Unlock()
+		close(call.done)
+	}()
 
-	y.mu.Lock()
-	delete(y.inflight, account)
-	y.mu.Unlock()
-	close(call.done)
-	return true, call.err
+	select {
+	case <-call.done:
+		return true, call.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
+
+// errNoSlot reports that a refresh could not get one of the shared read slots before its time ran out.
+var errNoSlot = errors.New("key in force: no refresh slot before the deadline")
 
 // readOne makes one chain read for one account and stores it. It holds a slot for the read and the lock only for
 // storing.
@@ -121,7 +142,7 @@ func (y *Syncer) readOne(ctx context.Context, account [32]byte) error {
 	select {
 	case y.slots <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return errNoSlot
 	}
 	reads, err := y.reader.ReadKeysInForce(ctx, [][32]byte{account})
 	<-y.slots
