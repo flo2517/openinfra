@@ -41,6 +41,8 @@ const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 /// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
 /// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
 const TERM_END_TREE: &str = "term-ends-v2";
+/// ADR-039 Amendment 9: a lease refused before it started, once per lease: workload id -> lease id.
+const REFUSAL_MARK_TREE: &str = "refusal-marks-v1";
 const TERM_OVER_TREE: &str = "terms-seen-over-v1";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const EVENT_REFUSED_TREE: &str = "event_refused";
@@ -728,6 +730,7 @@ pub struct LocalState {
     event_refused: sled::Tree,
     pending_attestations: sled::Tree,
     term_ends: sled::Tree,
+    refusal_marks: sled::Tree,
     /// The leases whose end the finalized chain has shown, by workload.
     terms_seen_over: sled::Tree,
     /// Off unless something writes the entries the marks ask for.
@@ -776,6 +779,7 @@ impl LocalState {
         let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         let term_ends = database.open_tree(TERM_END_TREE)?;
+        let refusal_marks = database.open_tree(REFUSAL_MARK_TREE)?;
         let terms_seen_over = database.open_tree(TERM_OVER_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
@@ -804,6 +808,7 @@ impl LocalState {
             event_refused,
             pending_attestations,
             term_ends,
+            refusal_marks,
             terms_seen_over,
             marks_term_ends: AtomicBool::new(false),
             metering_totals,
@@ -1429,6 +1434,69 @@ impl LocalState {
         self.terms_seen_over.remove(workload_id.as_bytes())?;
         self.database.flush()?;
         Ok(queued.then_some(id))
+    }
+
+    /// ADR-039 Amendment 9: a lease the Agent refuses before it starts. In one transaction the
+    /// workload is marked Failed, the refusal is marked for this lease, and the signed REFUSED
+    /// entry is queued as a pending attestation. The pending entry is removed once the Control
+    /// Plane accepts it, and it is sent again after a restart if it was not. Returns the pending
+    /// id, or `None` when nothing was written: the workload has a container or is stopping, or
+    /// this lease was already refused (once per lease, also across a restart).
+    pub fn refuse_unstarted(
+        &self,
+        workload_id: &str,
+        lease_id: u64,
+        entry: &[u8],
+    ) -> Result<Option<u64>, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let key = workload_id.as_bytes();
+        let Some(stored) = self.workloads.get(key)? else {
+            return Ok(None);
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&stored)?;
+        if record.container_id.is_some()
+            || matches!(
+                record.phase,
+                WorkloadPhase::Stopping | WorkloadPhase::Stopped
+            )
+            || record.lease_id != lease_id.to_string()
+            || self.refusal_marks.get(key)?.is_some()
+        {
+            return Ok(None);
+        }
+        record.phase = WorkloadPhase::Failed;
+        let encoded = serde_json::to_vec(&record)?;
+        let id = self.database.generate_id()?;
+        let lease = lease_id.to_be_bytes();
+        (
+            &self.workloads,
+            &self.refusal_marks,
+            &self.pending_attestations,
+        )
+            .transaction(|(workloads, marks, pending)| {
+                workloads.insert(key, encoded.as_slice())?;
+                marks.insert(key, &lease[..])?;
+                pending.insert(&id.to_be_bytes(), entry)?;
+                Ok::<_, ConflictableTransactionError<std::convert::Infallible>>(())
+            })
+            .map_err(|error| match error {
+                TransactionError::Storage(error) => LocalStateError::Storage(error),
+                TransactionError::Abort(never) => match never {},
+            })?;
+        self.database.flush()?;
+        Ok(Some(id))
+    }
+
+    /// ADR-039 Amendment 9: the lease this workload was refused for, if it was refused before it started.
+    pub fn lease_refused(&self, workload_id: &str) -> Result<Option<u64>, LocalStateError> {
+        Ok(self
+            .refusal_marks
+            .get(workload_id.as_bytes())?
+            .and_then(|v| <[u8; 8]>::try_from(v.as_ref()).ok())
+            .map(u64::from_be_bytes))
     }
 
     /// Every pending attestation, oldest first.
@@ -3834,6 +3902,123 @@ mod event_head_tests {
         old.phase = WorkloadPhase::Stopped;
         state.store_workload(&old).unwrap();
         assert_eq!(end(&state), Some(1_500));
+    }
+
+    fn unstarted(workload_id: &str, lease_id: &str) -> WorkloadRecord {
+        let mut record = leased(workload_id, lease_id);
+        record.container_id = None;
+        record.phase = WorkloadPhase::Starting;
+        record
+    }
+
+    #[test]
+    fn a_refused_lease_is_failed_and_its_entry_queued_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        let state = LocalState::open(&path).expect("open");
+        state
+            .reserve_workload(&unstarted("w1", "7"), 1)
+            .expect("reserve");
+        let id = state
+            .refuse_unstarted("w1", 7, b"refused")
+            .unwrap()
+            .expect("queued");
+        assert_eq!(state.workload("w1").unwrap().phase, WorkloadPhase::Failed);
+        assert_eq!(state.lease_refused("w1").unwrap(), Some(7));
+        assert_eq!(
+            state.pending_attestations().unwrap(),
+            [(id, b"refused".to_vec())]
+        );
+        // A retried delivery for the same lease writes nothing more.
+        assert_eq!(state.refuse_unstarted("w1", 7, b"refused").unwrap(), None);
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_crash_before_the_transaction_writes_nothing_and_the_next_try_writes_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state
+                .reserve_workload(&unstarted("w1", "7"), 1)
+                .expect("reserve");
+        }
+        // Restarted before the refusal was written.
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(state.lease_refused("w1").unwrap(), None);
+        assert!(state.pending_attestations().unwrap().is_empty());
+        assert!(state
+            .refuse_unstarted("w1", 7, b"refused")
+            .unwrap()
+            .is_some());
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_crash_after_the_transaction_keeps_the_entry_for_the_restart_and_no_second_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state
+                .reserve_workload(&unstarted("w1", "7"), 1)
+                .expect("reserve");
+            state
+                .refuse_unstarted("w1", 7, b"refused")
+                .unwrap()
+                .expect("queued");
+            // Crash here: the entry is still pending, not yet sent.
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(
+            state.pending_attestations().unwrap(),
+            [(
+                state.pending_attestations().unwrap()[0].0,
+                b"refused".to_vec()
+            )]
+        );
+        assert_eq!(state.refuse_unstarted("w1", 7, b"refused").unwrap(), None);
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_crash_after_the_entry_was_accepted_does_not_write_it_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state
+                .reserve_workload(&unstarted("w1", "7"), 1)
+                .expect("reserve");
+            let id = state
+                .refuse_unstarted("w1", 7, b"refused")
+                .unwrap()
+                .expect("queued");
+            state.remove_pending_attestation(id).expect("accepted");
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(state.refuse_unstarted("w1", 7, b"refused").unwrap(), None);
+        assert!(state.pending_attestations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_workload_that_started_or_is_stopping_is_never_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(dir.path().join("state")).expect("open");
+        state
+            .reserve_workload(&leased("w1", "7"), 2)
+            .expect("reserve");
+        assert_eq!(state.refuse_unstarted("w1", 7, b"refused").unwrap(), None);
+        state
+            .reserve_workload(&unstarted("w2", "8"), 2)
+            .expect("reserve");
+        let mut stopping = state.workload("w2").unwrap();
+        stopping.phase = WorkloadPhase::Stopping;
+        state.store_workload(&stopping).unwrap();
+        assert_eq!(state.refuse_unstarted("w2", 8, b"refused").unwrap(), None);
+        assert!(state.pending_attestations().unwrap().is_empty());
+        assert_eq!(state.lease_refused("w1").unwrap(), None);
     }
 
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {

@@ -1112,4 +1112,6 @@ Rules.
 
 Where a hole stays. A refusal whose entry was not recorded (queue full, or the Agent stopped first) reads as "no reason available". It does not prove that no refusal happened.
 
-Not in this amendment. The Agent does not yet write `REFUSED` at its refusal paths: the encoder and the reader exist and are tested, the write-side wiring is the next slice.
+Crash handling (the write side). The refusal is stored with the lease's workload record in one transaction: the workload is marked Failed, the lease is marked as refused (once per lease, durable), and the signed entry is queued as a pending attestation. The pending entry is removed when the Control Plane accepts it, and it is sent again after a restart if it was not. So: a crash before the transaction writes nothing, and the next refusal writes once; a crash after it sends the entry on restart; a retried delivery for the same lease writes nothing more. A crash after the Control Plane accepted the entry but before the pending entry was removed sends the entry a second time. The reader keeps the first REFUSED entry, so the reading does not change.
+
+Not in this amendment: the executor does not yet call the refusal transaction at its refusal paths. The encoder, the reader and the transaction in the Agent's local state are written and tested; the executor and the emitter wiring is the next slice.
