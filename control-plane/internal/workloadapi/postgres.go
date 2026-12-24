@@ -1100,11 +1100,11 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 // busy_since is set on the first refusal of a wait and kept while the wait lasts. A wait
 // counts only while error_code is REGISTRAR_BUSY: every success clears that code, so a stale
 // busy_since from an earlier wait is replaced, never resumed (NL8).
-const busyWaitSQL = `UPDATE workloads SET next_attempt_at=now()+$2::interval, error_code=$6, last_error=$3, busy_since=CASE WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY') THEN COALESCE(busy_since, now()) ELSE now() END, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
+const busyWaitSQL = `UPDATE workloads SET next_attempt_at=now()+$2::interval, error_code=$6, last_error=$3, busy_since=CASE WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY','AGENT_PULLING') THEN COALESCE(busy_since, now()) ELSE now() END, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
 
 // busyCodes are the refusals that make a busy wait: the registrar's submission line, and the
 // Agent's pull limits. A wait keeps its start while the code stays one of these.
-var busyCodes = map[string]bool{"REGISTRAR_BUSY": true, "AGENT_BUSY": true}
+var busyCodes = map[string]bool{"REGISTRAR_BUSY": true, "AGENT_BUSY": true, "AGENT_PULLING": true}
 
 // RetryBusy reschedules item after a busy refusal, recorded under code (REGISTRAR_BUSY or
 // AGENT_BUSY). Only the first refusal of a wait (the workload's error_code was not a busy code)
@@ -1150,7 +1150,7 @@ func (r *PostgresRepository) RetryBusy(ctx context.Context, item Workload, code,
 // it has one.
 func (r *PostgresRepository) BusyWaitSince(ctx context.Context, workloadID string) (time.Time, bool, error) {
 	var since *time.Time
-	if err := r.pool.QueryRow(ctx, `SELECT CASE WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY') THEN busy_since END FROM workloads WHERE workload_id = $1`, workloadID).Scan(&since); err != nil {
+	if err := r.pool.QueryRow(ctx, `SELECT CASE WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY','AGENT_PULLING') THEN busy_since END FROM workloads WHERE workload_id = $1`, workloadID).Scan(&since); err != nil {
 		return time.Time{}, false, err
 	}
 	if since == nil {
