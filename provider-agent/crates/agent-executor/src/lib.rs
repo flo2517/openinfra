@@ -5353,6 +5353,14 @@ impl DockerExecutor {
         let Some(container_id) = record.container_id.clone() else {
             return Ok(false);
         };
+        // DP62: a container that a database record names is a database's, whichever record asks for it.
+        let database_container = self.state.workloads()?.iter().any(|other| {
+            agent_core::local_state::is_database_record_id(&other.workload_id)
+                && other.container_id.as_deref() == Some(container_id.as_str())
+        });
+        if database_container {
+            return Ok(false);
+        }
         match self.engine.inspect(&container_id).await {
             Ok(observation) if observation.running => return Ok(false),
             Ok(_) => {}
@@ -11937,6 +11945,64 @@ mod tests {
         executor.recover().await.expect("recover");
         assert_eq!(phase(executor, &workload_id), WorkloadPhase::Failed);
         (workload_id, id)
+    }
+
+    /// DP62: an ordinary record that names a database's container is not restarted, while the record
+    /// without that database record is.
+    #[tokio::test]
+    async fn a_container_a_database_record_names_is_not_restarted_by_the_executor() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, _id) =
+            a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
+        engine.ruled.lock().expect("ruled").clear();
+        engine.limited.lock().expect("limited").clear();
+        let owner = tenant(1).account();
+
+        let mut database = executor.state.workload(&workload_id).expect("record");
+        database.workload_id = format!("pgdb-{workload_id}");
+        executor
+            .state
+            .reserve_workload(&database, executor.settings.max_workloads)
+            .expect("reserved");
+        executor.state.store_workload(&database).expect("stored");
+        let created = engine.created.lock().expect("created").len();
+
+        assert!(!executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect("refused"));
+        assert_eq!(engine.created.lock().expect("created").len(), created);
+    }
+
+    /// A failed database record, named as a database, is refused by the executor's restart.
+    #[tokio::test]
+    async fn a_failed_database_record_is_not_restarted_by_the_executor() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, _id) =
+            a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
+        engine.ruled.lock().expect("ruled").clear();
+        engine.limited.lock().expect("limited").clear();
+        let owner = tenant(1).account();
+
+        let mut database = executor.state.workload(&workload_id).expect("record");
+        let database_id = format!("pgdb-{workload_id}");
+        database.workload_id = database_id.clone();
+        executor
+            .state
+            .reserve_workload(&database, executor.settings.max_workloads)
+            .expect("reserved");
+        executor.state.store_workload(&database).expect("stored");
+        let created = engine.created.lock().expect("created").len();
+
+        assert!(!executor
+            .restart_kept(&database_id, owner)
+            .await
+            .expect("refused"));
+        assert_eq!(engine.created.lock().expect("created").len(), created);
     }
 
     #[tokio::test]
