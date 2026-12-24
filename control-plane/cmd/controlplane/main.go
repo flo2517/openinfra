@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/agentmanager"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/dashboard"
 	"github.com/openinfra/network/internal/eventlog"
@@ -103,12 +104,16 @@ func run() error {
 	if substrateRPCURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
-	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{})
+	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{Timeout: blockchainbridge.ChainRPCTimeout})
 	if err != nil {
 		return err
 	}
 	chainCtx, chainCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer chainCancel()
+	genesisHash, err := chainClient.GenesisHash(chainCtx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis hash: %w", err)
+	}
 	chainHealth, err := chainClient.Health(chainCtx)
 	if err != nil {
 		return fmt.Errorf("connect Substrate: %w", err)
@@ -370,8 +375,8 @@ func run() error {
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
-		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", 52000)
-		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", 52179)
+		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", wireguard.DefaultFirstPort)
+		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", wireguard.DefaultLastPort)
 		overlay, overlayErr := wireguard.NewManager(wireguard.NewCommandBackend(interfaceName), firstPort, lastPort)
 		if overlayErr != nil {
 			return fmt.Errorf("configure WireGuard overlay: %w", overlayErr)
@@ -421,7 +426,9 @@ func run() error {
 				}
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
-			go metering.NewCollector(meteringRepository, fetchUsage, metering.NewService(meteringRepository), collectorInterval).Run(ctx)
+			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
 			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
 		}
 	}
@@ -482,8 +489,28 @@ func run() error {
 	if len(frontendReleaseCompositeKey) > 0 {
 		releaseRepository = releaseRepository.WithTrustedCompositePublicKey(frontendReleaseCompositeKey)
 	}
+	trustedProxies, err := clientaddr.Parse(os.Getenv("OPENINFRA_TRUSTED_PROXIES"))
+	if err != nil {
+		slog.Error("OPENINFRA_TRUSTED_PROXIES is invalid", "error", err)
+		os.Exit(1)
+	}
+	// Per-source limits on provider joins read the caller address through the same trusted proxies.
+	// Private agent endpoints are refused unless the dev stack explicitly allows them.
+	service.SetTrustedProxies(trustedProxies)
+	allowInternalAgentEndpoints := strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true")
+	service.SetAllowInternalAgentEndpoints(allowInternalAgentEndpoints)
+	if allowInternalAgentEndpoints {
+		slog.Warn("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS is true: providers may join with private or loopback agent endpoints. Development only; never set this on a network with real providers.")
+	}
+	// The public overview has its own budget, sized so that a console that
+	// refreshes every few seconds, and a few such consoles behind one address,
+	// stay within it. Cached pages cost nothing against it.
+	overviewRateLimit := envIntOrDefault("DASHBOARD_OVERVIEW_RATE_LIMIT_PER_MINUTE", 120)
+	overviewLimiter := ratelimit.NewRedisLimiter(redisClient, overviewRateLimit, 60)
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
 		WithUserLimiter(limiter).
+		WithOverviewLimiter(overviewLimiter).
+		WithTrustedProxies(trustedProxies).
 		WithMetering(metering.NewPostgresRepository(pool)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
@@ -517,7 +544,7 @@ func run() error {
 	openstackTokenRateLimit := envIntOrDefault("OPENSTACK_TOKEN_RATE_LIMIT_PER_MINUTE", 30)
 	openstackTokenLimiter := ratelimit.NewRedisLimiter(redisClient, openstackTokenRateLimit, 60)
 	openstackAPIServer := &http.Server{
-		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter, limiter).Handler(),
+		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter, limiter).WithTrustedProxies(trustedProxies).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

@@ -11,18 +11,23 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -102,6 +107,19 @@ type ProviderIdentity struct {
 
 type Repository interface {
 	CreateOrGetChallenge(context.Context, Challenge) (Challenge, error)
+	// PruneExpiredChallenges deletes the unconsumed challenges that expired before now.
+	PruneExpiredChallenges(ctx context.Context, now time.Time) error
+	// EvictOldestChallenges deletes the n oldest unconsumed, unexpired challenges. It is the
+	// fallback when this process does not know which caller holds the open challenges.
+	EvictOldestChallenges(ctx context.Context, now time.Time, n int) error
+	// DeleteChallenge removes one challenge.
+	DeleteChallenge(ctx context.Context, challengeID string) (bool, error)
+	// CountPendingChallenges counts the unconsumed, unexpired challenges: all of them,
+	// and those for publicKey.
+	CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (total, forKey int, err error)
+	// ChallengeByBeginRequest returns the challenge an earlier BeginJoin with this request id
+	// stored, if there is one, whatever its state.
+	ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error)
 	GetChallenge(context.Context, string) (Challenge, error)
 	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
 	// nothing, for a revoked provider.
@@ -161,6 +179,16 @@ type EventExporter interface {
 
 type Service struct {
 	controlplanev1.UnimplementedControlPlaneServiceServer
+	// trustedProxies decides which caller address a per-source limit counts (see clientaddr).
+	trustedProxies clientaddr.Trusted
+	// allowInternalEndpoints lets an agent_endpoint name a private or loopback address. Off in
+	// production; only the dev stack turns it on.
+	allowInternalEndpoints bool
+	// sourceMu guards openBySource: expiry times of the open challenges each source started.
+	// It is per process, so each Control Plane counts its own callers.
+	sourceMu           sync.Mutex
+	openBySource       map[string][]openEntry
+	lastSourceSweep    time.Time
 	repository         Repository
 	heartbeats         HeartbeatStore
 	registrar          ProviderRegistrar
@@ -249,8 +277,32 @@ func NewService(repository Repository, heartbeats HeartbeatStore, registrar Prov
 	}
 }
 
+// maxPendingChallengesPerSource caps the open challenges one caller address may hold. An IPv6
+// caller is counted by its /64, so one host cannot multiply it.
+const maxPendingChallengesPerSource = 16
+
+// openEntry is one open challenge a caller address started: its id and when it expires.
+type openEntry struct {
+	challengeID string
+	expiry      time.Time
+	// stored is set once the challenge is in the table. A reservation that is not stored yet is
+	// never a victim: its delete would find nothing, and the begin would then be stored untracked (JN6).
+	stored bool
+}
+
+// SetTrustedProxies sets the proxies whose X-Forwarded-For lines name the caller (see clientaddr).
+func (s *Service) SetTrustedProxies(trusted clientaddr.Trusted) { s.trustedProxies = trusted }
+
+// SetAllowInternalAgentEndpoints lets agent endpoints name private or loopback addresses.
+// Leave it off outside the dev stack.
+func (s *Service) SetAllowInternalAgentEndpoints(allowed bool) { s.allowInternalEndpoints = allowed }
+
+// Caps on the join challenges that are still open. A legitimate join needs one
+// challenge at a time, so these are far above normal use.
+const maxPendingChallenges = 1024
+
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
-	if err := validateBeginJoin(request); err != nil {
+	if err := validateBeginJoin(request, s.allowInternalEndpoints); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
@@ -258,8 +310,46 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, status.Error(codes.Internal, "challenge generation failed")
 	}
+	// Challenges that expired unused are removed first, so the caps below count only live ones.
+	// Each challenge a caller starts is stored until it expires: without these caps, one caller
+	// (or a few keys) could fill the table with challenges nobody completes.
+	now := s.now().UTC()
+	// A repeat of a request that already has a challenge gets that challenge back, even when the
+	// caps are full: it adds nothing to the open set.
+	_, replay, err := s.repository.ChallengeByBeginRequest(ctx, request.RequestId)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	source := s.sourceKey(ctx)
+	// The id is chosen before anything else, so the caller's slot can name it while it is reserved.
+	challengeID := uuid.NewString()
+	if !replay {
+		if err := s.repository.PruneExpiredChallenges(ctx, now); err != nil {
+			return nil, repositoryError(err)
+		}
+		// The caller's slot is taken under the same lock that checks the room, before anything
+		// is stored, so parallel begins from one address cannot all pass the check.
+		if !s.reserveSource(source, challengeID, now.Add(s.challengeTTL), now) {
+			return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges from this address, retry after they expire")
+		}
+		// A full table makes room by evicting the open challenges of the caller that holds the
+		// most, the oldest of those first, so a flood cannot push out a provider that has one open
+		// challenge. A real provider's begin therefore always succeeds. The newcomer's own
+		// reservation is never the victim.
+		total, _, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
+		if err != nil {
+			s.releaseSource(source, challengeID, now)
+			return nil, repositoryError(err)
+		}
+		if excess := total - maxPendingChallenges + 1; excess > 0 {
+			if err := s.evictForNewcomer(ctx, now, excess, challengeID); err != nil {
+				s.releaseSource(source, challengeID, now)
+				return nil, repositoryError(err)
+			}
+		}
+	}
 	challenge := Challenge{
-		ChallengeID:     uuid.NewString(),
+		ChallengeID:     challengeID,
 		BeginRequestID:  request.RequestId,
 		RequestHash:     beginRequestHash(request),
 		PublicKey:       bytes.Clone(request.PublicKey),
@@ -267,13 +357,24 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		AgentVersion:    request.AgentVersion,
 		AgentEndpoint:   request.AgentEndpoint,
 		Nonce:           nonce,
-		ExpiresAt:       s.now().UTC().Add(s.challengeTTL),
+		ExpiresAt:       now.Add(s.challengeTTL),
 
 		CompositePublicKey: bytes.Clone(request.CompositePublicKey),
 	}
 	stored, err := s.repository.CreateOrGetChallenge(ctx, challenge)
 	if err != nil {
+		if !replay {
+			s.releaseSource(source, challengeID, now)
+		}
 		return nil, repositoryError(err)
+	}
+	if !replay {
+		if stored.ChallengeID != challengeID {
+			// The stored challenge is not new: give back the slot reserved for it.
+			s.releaseSource(source, challengeID, now)
+		} else {
+			s.markStored(source, challengeID)
+		}
 	}
 	return &controlplanev1.BeginJoinResponse{
 		ChallengeId:    stored.ChallengeID,
@@ -283,6 +384,173 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		// i.e. when CompleteJoin could verify a bound signature on it.
 		TlsChannelBindingSupported: s.hasChannelBinding(ctx),
 	}, nil
+}
+
+// sourceKey is the caller address a per-source limit counts, read through the trusted-proxy
+// rule. Empty when the call has no peer (in-process calls), which the per-source limit skips.
+func (s *Service) sourceKey(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.Addr == nil {
+		return ""
+	}
+	var forwarded []string
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		forwarded = md.Get("x-forwarded-for")
+	}
+	ip := s.trustedProxies.IPFor(p.Addr.String(), forwarded)
+	return s.trustedProxies.KeyFor(ip)
+}
+
+// reserveSource takes one open-challenge slot for source at now, if it has room, and records
+// challengeID in it until expiry, in the same step under sourceMu. An empty source is not limited.
+// Expired entries are dropped first, and every source is swept at most once a minute, so a source
+// that never comes back does not stay in memory. A slot that is not used is given back with
+// releaseSource.
+func (s *Service) reserveSource(source, challengeID string, expiry, now time.Time) bool {
+	if source == "" {
+		return true
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.openBySource == nil {
+		s.openBySource = make(map[string][]openEntry)
+	}
+	if now.Sub(s.lastSourceSweep) >= time.Minute {
+		for key := range s.openBySource {
+			s.pruneSourceLocked(key, now)
+		}
+		s.lastSourceSweep = now
+	}
+	open := s.pruneSourceLocked(source, now)
+	if len(open) >= maxPendingChallengesPerSource {
+		return false
+	}
+	s.openBySource[source] = append(s.openBySource[source], openEntry{challengeID: challengeID, expiry: expiry})
+	return true
+}
+
+// markStored marks the reservation of challengeID as stored, so it may now be evicted.
+func (s *Service) markStored(source, challengeID string) {
+	if source == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	open := s.openBySource[source]
+	for i := range open {
+		if open[i].challengeID == challengeID {
+			open[i].stored = true
+			return
+		}
+	}
+}
+
+// releaseSource drops the entry for challengeID from source, for a challenge that was not stored
+// as new. An empty challengeID (the reservation was never recorded) changes nothing.
+func (s *Service) releaseSource(source, challengeID string, _ time.Time) {
+	if source == "" || challengeID == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	s.removeEntryLocked(source, challengeID)
+}
+
+// removeEntryLocked drops one open entry of source; the caller holds sourceMu.
+func (s *Service) removeEntryLocked(source, challengeID string) {
+	open := s.openBySource[source]
+	for i, e := range open {
+		if e.challengeID == challengeID {
+			open = append(open[:i], open[i+1:]...)
+			break
+		}
+	}
+	if len(open) == 0 {
+		delete(s.openBySource, source)
+	} else {
+		s.openBySource[source] = open
+	}
+}
+
+// pruneSourceLocked drops the expired entries of source; the caller holds sourceMu.
+func (s *Service) pruneSourceLocked(source string, now time.Time) []openEntry {
+	open := s.openBySource[source][:0]
+	for _, e := range s.openBySource[source] {
+		if e.expiry.After(now) {
+			open = append(open, e)
+		}
+	}
+	if len(open) == 0 {
+		delete(s.openBySource, source)
+		return nil
+	}
+	s.openBySource[source] = open
+	return open
+}
+
+// evictForNewcomer deletes excess open challenges to make room: first from the caller address
+// that holds the most of them, its oldest first. When this process does not track any, the oldest
+// open challenges of the table go instead.
+//
+// A tracked challenge that is already gone from the table (consumed by a completed join, or
+// swept as expired) frees no room: it is dropped from tracking and another victim is chosen.
+func (s *Service) evictForNewcomer(ctx context.Context, now time.Time, excess int, newcomerID string) error {
+	for excess > 0 {
+		victimSource, victimID := s.pickVictim(now, newcomerID)
+		if victimID == "" {
+			if err := s.repository.EvictOldestChallenges(ctx, now, 1); err != nil {
+				return err
+			}
+			excess--
+			continue
+		}
+		deleted, err := s.repository.DeleteChallenge(ctx, victimID)
+		if err != nil {
+			return err
+		}
+		s.sourceMu.Lock()
+		s.removeEntryLocked(victimSource, victimID)
+		s.sourceMu.Unlock()
+		if deleted {
+			excess--
+		}
+	}
+	return nil
+}
+
+// pickVictim returns the oldest open challenge of the address that holds the most, or nothing.
+// The newcomer's own reservation (skipID) is never chosen.
+func (s *Service) pickVictim(now time.Time, skipID string) (string, string) {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	var bestSource, bestID string
+	bestCount := 0
+	var bestExpiry time.Time
+	for source := range s.openBySource {
+		open := s.pruneSourceLocked(source, now)
+		others := open[:0:0]
+		for _, e := range open {
+			if e.challengeID != skipID && e.stored {
+				others = append(others, e)
+			}
+		}
+		open = others
+		if len(open) == 0 {
+			continue
+		}
+		oldest := open[0]
+		for _, e := range open[1:] {
+			if e.expiry.Before(oldest.expiry) {
+				oldest = e
+			}
+		}
+		switch {
+		case len(open) > bestCount,
+			len(open) == bestCount && oldest.expiry.Before(bestExpiry):
+			bestSource, bestID, bestCount, bestExpiry = source, oldest.challengeID, len(open), oldest.expiry
+		}
+	}
+	return bestSource, bestID
 }
 
 // hasChannelBinding reports whether the connection ctx arrived on can supply an
@@ -646,7 +914,7 @@ func validateHeartbeat(request *controlplanev1.ReportHeartbeatRequest, now time.
 	return nil
 }
 
-func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
+func validateBeginJoin(request *controlplanev1.BeginJoinRequest, allowInternal bool) error {
 	if request == nil {
 		return errors.New("request is required")
 	}
@@ -673,8 +941,26 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		if port, err := strconv.ParseUint(endpoint.Port(), 10, 16); err != nil || port == 0 {
 			return errors.New("agent_endpoint must have a port from 1 to 65535")
 		}
+		// An address literal must be a public one: a provider must not steer the
+		// Control Plane or its validators at this host's own private or loopback services.
+		// Host names are not resolved here; that is a known limit.
+		if ip := net.ParseIP(endpoint.Hostname()); ip != nil && !allowInternal && internalAddress(ip) {
+			return errors.New("agent_endpoint must not be a private, loopback or link-local address")
+		}
 	}
 	return nil
+}
+
+// internalAddress reports whether ip is not a public unicast address.
+func internalAddress(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
+		return true
+	}
+	// Shared address space (RFC 6598) is carrier-internal, not public.
+	return ip.To4() != nil && ip.To4()[0] == 100 && ip.To4()[1]&0xc0 == 64
 }
 
 // validateCompositePublicKey checks the optional ADR-050 composite identity

@@ -452,6 +452,63 @@ required; the two limits on open disputes; no ruling after the period, and expir
 under newer and older rounds; withdrawal refused while held and accepted afterwards; the
 migration runs once.
 
+## Amendment 4: what a round leaves in storage (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
+
+### 1. Only registered providers are scored
+
+`submit_evidence` refuses an account that is not a registered provider (`ProviderNotRegistered`).
+
+### 2. A round that never closed can be cleared
+
+`clear_round(provider, round, dimension)` (`call_index` 10) removes the submissions of a round once
+it is past its closing window. Anyone may call it and pays its normal fee. It never touches a
+round that can still close. It has no effect on scores, points or stakes.
+
+### 3. A round that can no longer be disputed is cleared too
+
+The committee and the counted submitters of a closed round serve disputes only. They are removed
+once the dispute window is over and no dispute on the round is open, by `clear_round` or by the
+closing of a later round of the same provider and dimension: each closing clears the one round that
+has just left both windows. The round's result stays, because penalties and rewards read it. This
+ends the "each closed round keeps its committee" of Amendment 3 §1.
+
+### Tests required
+
+An unregistered account cannot be scored; submissions are kept until the last block of the closing
+window and removable from the next one; a second clearing is refused; a committee is kept during the
+dispute window and while a dispute is open; closing rounds one after the other keeps the number of
+stored committees constant.
+
+## Amendment 5: availability proofs come one after the other (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
+
+- `submit_proof` accepts only the sequence that follows the last accepted one. A lower one is a
+  replay (`ProofSequenceReplay`), a higher one a gap (`ProofSequenceGap`). A provider reads the last
+  sequence on chain and signs the next; a proof lost on the way is signed again with the same number.
+- A proof never moves a provider's last heartbeat to an earlier block.
+- The runtime still does not verify the provider's signature in a proof (unchanged).
+
+Tests required: a gap is refused and the next number still accepted; an older observation leaves
+the heartbeat where it is.
+
+## Amendment 6: availability proofs leave the chain (Accepted 2026-12-24, decided by the coordinator under Florian's delegation)
+
+Validator rounds (ADR-011) measure a provider's availability and score it. `submit_proof` recorded a
+second figure that no program sent and no decision read, so it goes, and Amendment 5 ends with it.
+
+- `pallet-availability` keeps one call, `submit_heartbeat` (call 0). Call indices 1 to 3 are not used
+  again.
+- `LatestProof` and `LastProofSequence` are cleared once by a migration (storage version 1 to 2). The
+  heartbeats stay.
+- `ProofOrigin` is removed. A validator's signed evidence in a round is the only availability
+  statement on chain.
+- The Control Plane's provider view shows the reward points; its proof fields are removed.
+
+`transaction_version` moves, because a call is gone. Rollback is a runtime upgrade that adds the call
+back with empty storage.
+
+Tests required: indices 1 to 3 do not decode; the migration clears both maps, keeps the heartbeats
+and runs once.
+
 ## Verification
 
 Checked against source: `blockchain/pallets/network-validator/src/lib.rs:485-500,549-800,988-1010`;

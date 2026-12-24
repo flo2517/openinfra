@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,6 +25,9 @@ import (
 const (
 	indexVersion          = 1
 	publishedIndexVersion = 2
+	// An index that holds the date of an address carries the next one, so that
+	// a client that does not know of records refuses it.
+	datedIndexVersion = 3
 )
 
 type entry struct {
@@ -145,6 +149,10 @@ type index struct {
 	// Bucket is set once the index has been published (ADR-074).
 	Bucket     *publishedBucket `json:"bucket,omitempty"`
 	Superseded []supersededBlob `json:"superseded,omitempty"`
+	// RecordDates is, for each holder address taken from a storage record
+	// (ADR-068 Amendment 3), when that record was signed: no record that is not
+	// newer replaces it.
+	RecordDates map[string]uint64 `json:"record_dates,omitempty"`
 	// Sequence counts the writes of this index.
 	Sequence uint64 `json:"sequence,omitempty"`
 	// Tag authenticates the whole index; see indexMessage.
@@ -224,9 +232,9 @@ func loadIndex(path string) (index, error) {
 	if err := json.Unmarshal(blob, &loaded); err != nil {
 		return loaded, fmt.Errorf("tenantobjects: the index %s is damaged: %w", path, err)
 	}
-	if loaded.Version != indexVersion && loaded.Version != publishedIndexVersion {
+	if loaded.Version != indexVersion && loaded.Version != publishedIndexVersion && loaded.Version != datedIndexVersion {
 		return loaded, fmt.Errorf("tenantobjects: the index %s has version %d, this client reads %d",
-			path, loaded.Version, indexVersion)
+			path, loaded.Version, datedIndexVersion)
 	}
 	if loaded.Objects == nil {
 		loaded.Objects = map[string]entry{}
@@ -276,4 +284,30 @@ func syncDirectory(directory string) error {
 		err = closeErr
 	}
 	return err
+}
+
+// dropUnusedDates forgets the dates of addresses the index no longer names.
+func (i *index) dropUnusedDates() {
+	if len(i.RecordDates) == 0 {
+		return
+	}
+	used := map[string]bool{}
+	mark := func(holders []string) {
+		for _, holder := range holders {
+			used[holder] = true
+		}
+	}
+	for _, e := range i.Objects {
+		mark(e.Holders)
+	}
+	for _, l := range i.Leftovers {
+		mark(l.Nodes)
+	}
+	for _, old := range i.Superseded {
+		mark(old.Nodes)
+	}
+	if i.Bucket != nil && i.Bucket.Manifest != nil {
+		mark(i.Bucket.Manifest.Nodes)
+	}
+	maps.DeleteFunc(i.RecordDates, func(holder string, _ uint64) bool { return !used[holder] })
 }

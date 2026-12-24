@@ -135,6 +135,14 @@ pub async fn close_once(
     } = *closer;
     let lease = lease_id.to_string();
     let records = local_state.workloads_for_lease(&lease)?;
+    // Closing makes a kept workload final and removes its data: not on the word
+    // of a lease that may be another chain's.
+    if records
+        .iter()
+        .any(|record| record.phase != WorkloadPhase::Stopped && !local_state.is_named(record))
+    {
+        return Ok(CloseOutcome::NotStopped);
+    }
     let Some(record) = records
         .first()
         .filter(|_| records.iter().all(|record| is_over(record.phase)))
@@ -229,6 +237,7 @@ pub async fn close_once(
         totals = highest(totals, own);
     }
     let statement = Statement {
+        genesis_hash: &genesis,
         workload_id: &record.workload_id,
         lease_id: &lease,
         sequence: period.sequence,
@@ -327,7 +336,7 @@ pub async fn sweep(
     given_up: &mut BTreeSet<u64>,
 ) -> Result<(), ReleaseError> {
     closer.verifier.readiness().await?;
-    let records = closer.local_state.workloads()?;
+    let records = closer.local_state.chain_workloads()?;
     // Only a lease whose workloads are all stopped for good can be set aside:
     // a failed one may run again and stop later.
     let unfinished: BTreeSet<&str> = records
@@ -433,6 +442,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,
@@ -652,6 +662,89 @@ mod tests {
         close_once(&closer, 7, NOW).await.unwrap()
     }
 
+    /// ADR-029 Amendment 3: the lease is over and its final statement, sent just
+    /// before a runtime upgrade, was not taken. No try is spent while the Agent
+    /// does not know the new runtime, and the updated one signs a new statement
+    /// of the same totals.
+    #[tokio::test]
+    async fn a_final_statement_lost_at_an_upgrade_is_signed_again() {
+        let mut chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Stopped);
+        escrow(&chain, &agent.account, 0);
+        let totals = UsageTotals {
+            cpu_core_seconds: 90,
+            ..UsageTotals::default()
+        };
+        agent
+            .state
+            .add_metering_usage("workload-7", "7", totals)
+            .unwrap();
+        let attempts = || {
+            let attempt = agent.state.closing_attempt(&[0xaa; 32], 7).unwrap();
+            attempt.unwrap().attempts
+        };
+        async fn pass(chain: &TestChain, agent: &Agent) -> Result<(), ReleaseError> {
+            let retirer = Retirer::new(agent, chain);
+            let timing = SubmitTiming {
+                finality_wait: Duration::from_millis(20),
+                poll_interval: Duration::from_millis(5),
+                max_attempts: 1,
+                retry_backoff: Duration::from_millis(1),
+            };
+            let closer = Closer {
+                verifier: chain,
+                identity: &agent.identity,
+                account: &agent.account,
+                local_state: &agent.state,
+                retirer: &retirer,
+                wait_blocks: 0,
+                daily_limit: 20,
+                timing: &timing,
+            };
+            sweep(&closer, NOW, &mut BTreeSet::new(), &mut BTreeSet::new()).await
+        }
+
+        pass(&chain, &agent).await.unwrap();
+        pass(&chain, &agent).await.unwrap();
+        assert_eq!((attempts(), chain.submission_count()), (1, 1));
+
+        // The upgrade, for longer than every try would last.
+        let known = std::mem::replace(&mut chain.spec_version, 13);
+        for _ in 0..=MAX_CLOSE_ATTEMPTS {
+            chain
+                .finalized_number
+                .fetch_add(CLOSE_RETRY_BLOCKS, Ordering::SeqCst);
+            assert!(pass(&chain, &agent).await.is_err());
+        }
+        assert_eq!((attempts(), chain.submission_count()), (1, 1));
+
+        // The Agent built for the new runtime, on the same local state.
+        chain.spec_version = known;
+        pass(&chain, &agent).await.unwrap();
+        assert_eq!((attempts(), chain.submission_count()), (2, 2));
+        let extrinsic = chain.submitted_extrinsics().remove(1);
+        let signature: [u8; 64] = extrinsic[extrinsic.len() - 64..].try_into().unwrap();
+        let statement = Statement {
+            genesis_hash: &[0xaa; 32],
+            workload_id: "workload-7",
+            lease_id: "7",
+            sequence: 2,
+            period_start: NOW,
+            period_end: NOW,
+            schema_version: METERING_SCHEMA_VERSION,
+            totals,
+            final_statement: true,
+        };
+        assert!(extrinsic.ends_with(&statement.complete_and_payout_call(7, &signature)));
+        ed25519_dalek::VerifyingKey::from_bytes(&agent.account)
+            .unwrap()
+            .verify_strict(
+                &statement.signed_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn an_escrow_left_open_is_closed_a_bounded_number_of_times() {
         let chain = TestChain::new();
@@ -695,6 +788,7 @@ mod tests {
         let extrinsic = chain.submissions.lock().unwrap().last().unwrap().clone();
         let signature: [u8; 64] = extrinsic[extrinsic.len() - 64..].try_into().unwrap();
         let statement = Statement {
+            genesis_hash: &[0xaa; 32],
             workload_id: "workload-7",
             lease_id: "7",
             sequence: u64::from(MAX_CLOSE_ATTEMPTS),
@@ -939,6 +1033,7 @@ mod tests {
         let extrinsic = chain.submissions.lock().unwrap().last().unwrap().clone();
         let signature: [u8; 64] = extrinsic[extrinsic.len() - 64..].try_into().unwrap();
         let statement = Statement {
+            genesis_hash: &[0xaa; 32],
             workload_id: "workload-7",
             lease_id: "7",
             sequence: 1,

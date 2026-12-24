@@ -4,8 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+fs2 = "0.4"
 prost = "0.13"
 agent-core = { path = "../agent-core" }
+schnorrkel = "0.11"
+zeroize = "1.9"
+# ADR-068 Amendment 2: the granted writer for tenant logs (granted_store.rs).
+agent-storage = { path = "../agent-storage" }
+tonic = "0.12"
 # ADR-065: the chain adapter of the mesh controller, and the peer record it
 # consumes.
 agent-mesh = { path = "../agent-mesh" }
@@ -134,6 +140,8 @@ rustls-pemfile = "2"
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3"
+# Certificates for the https mailbox tests (delivery.rs).
+rcgen = "0.13"
 
 [build-dependencies]
 tonic-build = "0.12"

@@ -732,7 +732,7 @@ pub mod pallet {
     ///   pallet-resource-market and records its terminal block here
     ///   (ADR-047 §4). Without it, every completed or expired on-chain
     ///   lease leaked its committed capacity permanently (only
-    ///   abandon_unstarted_lease and remove_offer released), driving
+    ///   abandon_unstarted_lease released), driving
     ///   providers toward permanent NoEligibleProvider.
     /// - Issue #253: LANDED -- the frame_benchmarking suite
     ///   (`pallet-scheduling-benchmarks`) + its `Blockchain / Benchmarks`

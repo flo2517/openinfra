@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync/atomic"
+	"time"
 )
 
 const maxRPCResponseBytes = 1 << 20
@@ -103,6 +104,11 @@ func (h Header) BlockNumber() (uint64, error) {
 	return number, nil
 }
 
+// ChainRPCTimeout bounds one JSON-RPC call to the chain. A node that accepts the
+// connection and then stops answering must not hold the Control Plane's request
+// workers forever.
+const ChainRPCTimeout = 10 * time.Second
+
 type RPCClient struct {
 	endpoint string
 	http     *http.Client
@@ -156,6 +162,15 @@ func (c *RPCClient) BlockHash(ctx context.Context, number uint64) (string, error
 		return "", err
 	}
 	return hash, nil
+}
+
+// GenesisHash names the chain: signed statements and transactions carry it.
+func (c *RPCClient) GenesisHash(ctx context.Context) ([32]byte, error) {
+	genesis, err := c.BlockHash(ctx, 0)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return fixedHash(genesis)
 }
 
 func (c *RPCClient) FinalizedHead(ctx context.Context) (string, error) {

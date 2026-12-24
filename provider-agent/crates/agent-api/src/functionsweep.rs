@@ -71,11 +71,14 @@ pub struct PendingTie {
     pub failed_pulls: u32,
     /// The earliest unix second of the next attempt.
     pub next_attempt_unix: u64,
-    /// Fetches that answered NotYet so far. Each one waits longer, and after
-    /// `MAX_NOT_YET_TRIES` the function is refused (FN14).
+    /// Fetches that answered NotYet so far. Each one waits longer, and the function is refused
+    /// only once the deployment's own deadline (its lease's end) has passed (LY11).
     pub not_yet: u32,
     /// Passes deferred for a reason that is not about the image (FN19): each one waits longer.
     pub deferred: u32,
+    /// The last NotYet reason logged for this function. A reason is logged when it changes, not
+    /// on every pass, so a long wait is visible without flooding the log.
+    pub last_not_yet_reason: Option<String>,
 }
 
 impl PendingTie {
@@ -87,16 +90,53 @@ impl PendingTie {
             next_attempt_unix: 0,
             not_yet: 0,
             deferred: 0,
+            last_not_yet_reason: None,
         }
     }
 }
 
-/// A fetch that answers NotYet this many times refuses its function: the image never arrived (FN14).
-pub const MAX_NOT_YET_TRIES: u32 = 72;
+/// LY11: the deployment's own deadline has passed when the lease's end has come, or when the
+/// chain would abandon the unstarted lease (the watcher's rule: scheduled_at plus the deployment
+/// timeout, in finalized blocks). A missing record or a failed chain read is not a passed deadline.
+pub async fn start_deadline_passed(
+    chain: &dyn ChainVerifier,
+    lease_id: u64,
+    lease_end_unix: u64,
+    now: u64,
+) -> bool {
+    if now >= lease_end_unix {
+        return true;
+    }
+    let Ok(scheduled) = chain.read_scheduled(lease_id).await else {
+        return false;
+    };
+    // No record: the lease is not scheduled on chain. An ended lease is handled by its own path,
+    // so this does not end the wait by itself.
+    let Some(record) = scheduled else {
+        return false;
+    };
+    // LY11b: a deployment already confirmed on chain is past its start. Only the lease's end
+    // (checked above) can end its wait. A failed read keeps waiting.
+    let Ok(confirmed_at) = chain.read_confirmation(lease_id).await else {
+        return false;
+    };
+    if confirmed_at != 0 {
+        return false;
+    }
+    let Ok(head) = chain.finalized_head().await else {
+        return false;
+    };
+    let abandon_at =
+        u64::from(record.scheduled_at) + u64::from(agent_chain::pull::DEPLOYMENT_TIMEOUT_BLOCKS);
+    head.number >= abandon_at
+}
 
 /// How many functions are prepared (fetched and pulled) at once. At most one per tenant runs at a
 /// time, so a slow image holds one slot and never the other tenants (FN10).
 pub const FUNCTION_PREPARE_AT_ONCE: usize = 4;
+
+/// A fetch that answers NotYet this many times refuses its function: the image never arrived (FN14).
+pub const MAX_NOT_YET_TRIES: u32 = 72;
 
 /// A pull that fails this many times refuses its function for good.
 pub const MAX_FAILED_PULLS: u32 = 6;
@@ -104,6 +144,16 @@ pub const MAX_FAILED_PULLS: u32 = 6;
 pub const MAX_PULL_WAIT_SECS: u64 = 600;
 
 /// The wait after the `failed`-th failed pull: 15 seconds, doubling, capped at ten minutes.
+/// Records the NotYet reason of a function. Returns true when the reason differs from the last
+/// one logged, so the caller logs it once per change.
+pub fn note_not_yet_reason(pending: &mut PendingTie, reason: &str) -> bool {
+    if pending.last_not_yet_reason.as_deref() == Some(reason) {
+        return false;
+    }
+    pending.last_not_yet_reason = Some(reason.to_string());
+    true
+}
+
 pub fn pull_wait_secs(failed: u32) -> u64 {
     15u64
         .saturating_mul(1u64 << failed.min(16))
@@ -494,13 +544,26 @@ pub async fn recover_ties(
                     }
                 }
             },
-            Err(FunctionFetchError::NotYet(_)) => {
-                // FN14: a missing image waits longer each time, and after the bound it is refused.
+            Err(FunctionFetchError::NotYet(reason)) => {
+                // LY11: a missing image (a mailbox down, a part not published yet) waits longer each
+                // time and is retried until the deployment's own deadline. FN14: after
+                // MAX_NOT_YET_TRIES tries it is refused whatever the deadline, so one stuck image never
+                // holds a place for good. Whichever comes first refuses.
                 let Some(waiting) = pending.get_mut(&lease_id) else {
                     continue;
                 };
                 waiting.not_yet += 1;
-                if waiting.not_yet >= MAX_NOT_YET_TRIES {
+                if note_not_yet_reason(waiting, &reason) {
+                    tracing::warn!(
+                        lease_id,
+                        reason = reason.as_str(),
+                        tries = waiting.not_yet,
+                        "function waits for its image: not tied yet"
+                    );
+                }
+                if waiting.not_yet >= MAX_NOT_YET_TRIES
+                    || start_deadline_passed(chain, lease_id, waiting.lease_end_unix, now).await
+                {
                     let tries = waiting.not_yet;
                     refuse_for_good(
                         pending,
@@ -509,7 +572,9 @@ pub async fn recover_ties(
                         pull,
                         &mut report,
                         lease_id,
-                        format!("the image did not arrive ({tries} tries)"),
+                        format!(
+                            "the image did not arrive before the deployment's end ({tries} tries): {reason}"
+                        ),
                     )
                     .await;
                 } else if let Some(waiting) = pending.get_mut(&lease_id) {
@@ -554,6 +619,9 @@ mod recovery_tests {
     struct Chain {
         leases: Mutex<BTreeMap<u64, Lease>>,
         reachable: Mutex<bool>,
+        scheduled: Mutex<Option<agent_chain::codec::SchedulingRecord>>,
+        head: Mutex<u64>,
+        confirmed: Mutex<u32>,
     }
 
     #[async_trait]
@@ -562,7 +630,16 @@ mod recovery_tests {
             "mock"
         }
         async fn finalized_head(&self) -> Result<agent_chain::verifier::FinalizedHead, ChainError> {
-            unimplemented!()
+            Ok(agent_chain::verifier::FinalizedHead {
+                hash: [0; 32],
+                number: *self.head.lock().unwrap(),
+            })
+        }
+        async fn read_scheduled(
+            &self,
+            _lease_id: u64,
+        ) -> Result<Option<agent_chain::codec::SchedulingRecord>, ChainError> {
+            Ok(self.scheduled.lock().unwrap().clone())
         }
         async fn runtime_version(
             &self,
@@ -571,6 +648,9 @@ mod recovery_tests {
         }
         async fn lag_status(&self) -> Result<agent_chain::verifier::LagStatus, ChainError> {
             unimplemented!()
+        }
+        async fn read_confirmation(&self, _lease_id: u64) -> Result<u32, ChainError> {
+            Ok(*self.confirmed.lock().unwrap())
         }
         async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
             Ok(None)
@@ -736,6 +816,7 @@ mod recovery_tests {
                 failed_pulls: 0,
                 next_attempt_unix: 0,
                 not_yet: 0,
+                last_not_yet_reason: None,
                 deferred: 0,
             },
         );
@@ -748,7 +829,64 @@ mod recovery_tests {
         Chain {
             leases: Mutex::new(leases),
             reachable: Mutex::new(true),
+            scheduled: Mutex::new(None),
+            head: Mutex::new(0),
+            confirmed: Mutex::new(0),
         }
+    }
+
+    /// LY11: the deployment's start limit is the watcher's rule, scheduled_at plus the timeout in
+    /// blocks; the lease's end is the other limit.
+    #[tokio::test]
+    async fn the_start_limit_passes_at_the_abandonment_block_or_the_lease_end() {
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let timeout = u64::from(agent_chain::pull::DEPLOYMENT_TIMEOUT_BLOCKS);
+        *chain.scheduled.lock().unwrap() = Some(agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0; 32],
+            provider: [1; 32],
+            cpu: 1,
+            ram: 1,
+            storage: 1,
+            scheduled_at: 100,
+        });
+        *chain.head.lock().unwrap() = 100 + timeout - 1;
+        assert!(!start_deadline_passed(&chain, 7, u64::MAX, 0).await);
+        *chain.head.lock().unwrap() = 100 + timeout;
+        assert!(start_deadline_passed(&chain, 7, u64::MAX, 0).await);
+        *chain.head.lock().unwrap() = 0;
+        assert!(
+            start_deadline_passed(&chain, 7, 5, 5).await,
+            "the lease's end passes it"
+        );
+        assert!(!start_deadline_passed(&chain, 7, 5, 4).await);
+    }
+
+    /// LY11b: a deployment already confirmed on chain is not abandoned at the start limit after an
+    /// Agent restart. Its lease end still ends the wait, and the confirmation is read per call.
+    #[tokio::test]
+    async fn a_confirmed_deployment_is_not_abandoned_at_the_start_limit() {
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let timeout = u64::from(agent_chain::pull::DEPLOYMENT_TIMEOUT_BLOCKS);
+        *chain.scheduled.lock().unwrap() = Some(agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0; 32],
+            provider: [1; 32],
+            cpu: 1,
+            ram: 1,
+            storage: 1,
+            scheduled_at: 100,
+        });
+        *chain.head.lock().unwrap() = 100 + timeout + 10;
+        *chain.confirmed.lock().unwrap() = 0;
+        assert!(start_deadline_passed(&chain, 7, u64::MAX, 0).await);
+        *chain.confirmed.lock().unwrap() = 99 + timeout as u32;
+        assert!(
+            !start_deadline_passed(&chain, 7, u64::MAX, 0).await,
+            "confirmed: still waiting"
+        );
+        assert!(
+            start_deadline_passed(&chain, 7, 5, 5).await,
+            "the lease end still passes it"
+        );
     }
 
     fn fetch_with(outcome: Result<(), FunctionFetchError>) -> Fetch {
@@ -1308,8 +1446,9 @@ mod recovery_tests {
     }
 
     #[tokio::test]
-    async fn a_missing_image_waits_longer_each_time_and_is_refused_at_the_bound() {
+    async fn a_missing_image_waits_longer_each_time_and_is_refused_only_at_the_deployment_end() {
         let (service, store, mut pending, _dir) = restarted(7);
+        pending.get_mut(&7).unwrap().lease_end_unix = 1_000_000;
         let chain = chain_with(7, lease(5, LeaseState::Active));
         let fetch = fetch_with(Err(FunctionFetchError::NotYet("no source".into())));
         let registry = Registry::default();
@@ -1328,9 +1467,9 @@ mod recovery_tests {
         assert_eq!(report.waiting, vec![7]);
         assert_eq!(pending[&7].not_yet, 1);
         assert_eq!(pending[&7].next_attempt_unix, 10 + pull_wait_secs(1));
-        // At the bound, the function is refused and its record is kept.
+        // Past the deployment's end, the function is refused and its record is kept (LY11).
         let entry = pending.get_mut(&7).unwrap();
-        entry.not_yet = MAX_NOT_YET_TRIES - 1;
+        entry.lease_end_unix = 10;
         entry.next_attempt_unix = 0;
         let report = recover_ties(
             &mut pending,
@@ -1449,5 +1588,22 @@ mod recovery_tests {
         let mut preparing = BTreeMap::from([(6, entry.declaration.clone())]);
         finish_preparation(&mut waiting, &mut preparing, 6, None);
         assert!(waiting.is_empty() && preparing.is_empty());
+    }
+
+    #[test]
+    fn a_not_yet_reason_is_logged_once_per_change() {
+        let mut entry = waiting_entry(7, None, 0);
+        assert!(note_not_yet_reason(
+            &mut entry,
+            "the lease's copy does not serve the image yet"
+        ));
+        assert!(!note_not_yet_reason(
+            &mut entry,
+            "the lease's copy does not serve the image yet"
+        ));
+        assert!(note_not_yet_reason(
+            &mut entry,
+            "the layer copy is not there yet"
+        ));
     }
 }
