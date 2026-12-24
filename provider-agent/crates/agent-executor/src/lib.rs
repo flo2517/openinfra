@@ -12022,6 +12022,7 @@ mod passwd_uid_tests {
     }
 }
 
+#[cfg(test)]
 mod il4_reference_tests {
     use super::removable_mirror_reference;
 
