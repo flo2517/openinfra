@@ -163,11 +163,20 @@ type Repository interface {
 	// simply no-ops and is retried, from fresh state, on the next
 	// heartbeat or worker tick).
 	ReconcileFromAgent(ctx context.Context, workloadID, providerID string, fromStates []string, toState, containerID, errorCode string) (applied bool, err error)
+	// DeployingLease returns the lease of a DEPLOYING workload that providerID owns, if any.
+	DeployingLease(ctx context.Context, workloadID, providerID string) (leaseID uint64, found bool, err error)
+}
+
+// LeaseActiveChecker reports whether a lease is Active in finalized chain storage.
+type LeaseActiveChecker interface {
+	LeaseIsActive(ctx context.Context, leaseID uint64) (bool, error)
 }
 
 type Service struct {
 	repository Repository
 	now        func() time.Time
+	// leaseActive is the chain check a RUNNING report must pass (ADR-045 Amendment 2).
+	leaseActive LeaseActiveChecker
 	// vmImageAllowlist is ADR-033 §7's operator-configured "narrow,
 	// curated guest-image allowlist for the first slice": a VM
 	// workload's image URL (already required to be https:// -- see
@@ -193,6 +202,13 @@ type Service struct {
 
 func NewService(repository Repository) *Service {
 	return &Service{repository: repository, now: time.Now, maxActiveWorkloads: DefaultMaxActiveWorkloadsPerOwner}
+}
+
+// WithLeaseActiveChecker sets the chain check that a RUNNING report must pass.
+// Without it, RUNNING reports are not applied.
+func (s *Service) WithLeaseActiveChecker(checker LeaseActiveChecker) *Service {
+	s.leaseActive = checker
+	return s
 }
 
 // SetMaxActiveWorkloads sets the per-owner limit on non-terminal workloads.
@@ -303,11 +319,44 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 		if !ok {
 			continue
 		}
+		if toState == "RUNNING" {
+			// A container running is not yet a lease being active. The workload stays
+			// DEPLOYING until finalized storage shows the lease Active; the next
+			// heartbeat looks again.
+			confirmed, err := s.runningConfirmed(ctx, entry.WorkloadId, providerID)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if !confirmed {
+				continue
+			}
+		}
 		if _, err := s.repository.ReconcileFromAgent(ctx, entry.WorkloadId, providerID, fromStates, toState, entry.ContainerId, errorCode); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+// runningConfirmed reports whether a RUNNING report may be applied: the workload
+// is DEPLOYING for this provider and its lease is Active in finalized storage.
+// A missing chain check is an error, so a misconfigured Control Plane never
+// reports RUNNING unchecked.
+func (s *Service) runningConfirmed(ctx context.Context, workloadID, providerID string) (bool, error) {
+	if s.leaseActive == nil {
+		return false, errors.New("no chain check configured: RUNNING reports are not applied")
+	}
+	leaseID, found, err := s.repository.DeployingLease(ctx, workloadID, providerID)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	return s.leaseActive.LeaseIsActive(ctx, leaseID)
 }
 
 // reconciliationTransition is ADR-028 §4's conflict-resolution table: what

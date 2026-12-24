@@ -1403,3 +1403,12 @@ func equal32(left, right []byte) bool {
 // ErrLeaseNotActivated: the lease exists on chain but was never activated (state
 // Created), so it cannot be completed.
 var ErrLeaseNotActivated = errors.New("lease was never activated on chain")
+
+// LeaseIsActive reports whether the lease is Active in finalized storage.
+func (r *Registrar) LeaseIsActive(ctx context.Context, leaseID uint64) (bool, error) {
+	lease, found, err := r.finalizedLease(ctx, leaseID)
+	if err != nil {
+		return false, err
+	}
+	return found && lease.State == leaseStateActive, nil
+}
