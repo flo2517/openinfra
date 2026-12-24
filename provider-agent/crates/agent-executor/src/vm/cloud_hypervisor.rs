@@ -223,10 +223,12 @@ impl VmmSecurityPolicy {
                 "a VM socket has no folder to confine the VMM to".to_string(),
             )
         })?;
-        let mut rules = vec![format!("path={},access=[rw]", folder.display())];
+        // The access syntax is `access=rw` or `access=r`; the bracketed form is refused by
+        // cloud-hypervisor v55 (checked on the runner).
+        let mut rules = vec![format!("path={},access=rw", folder.display())];
         for extra in extra_paths {
             let access = if extra.writable { "rw" } else { "r" };
-            rules.push(format!("path={},access=[{access}]", extra.path.display()));
+            rules.push(format!("path={},access={access}", extra.path.display()));
         }
         let mut command = std::process::Command::new(&self.setpriv_binary);
         command
@@ -1206,8 +1208,8 @@ mod tests {
                 "true",
                 "--landlock",
                 "--landlock-rules",
-                "path=/tmp/wl-1,access=[rw]",
-                "path=/usr/share/cloud-hypervisor/hypervisor-fw,access=[r]",
+                "path=/tmp/wl-1,access=rw",
+                "path=/usr/share/cloud-hypervisor/hypervisor-fw,access=r",
                 "--api-socket",
                 "/tmp/wl-1/wl-1.sock",
             ]
