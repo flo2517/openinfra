@@ -64,8 +64,10 @@ struct RemoveMessage {
     gateway: String,
 }
 
-/// The largest JSON the relay reads in one frame. Larger frames are a protocol error on its side.
-pub const MAX_RELAY_FRAME: usize = 64 << 10;
+/// The largest JSON the relay reads in one frame (RW1). Above it the relay drops the whole link.
+pub const MAX_RELAY_FRAME: usize = 8 << 10;
+/// The longest host:port the relay accepts (RW1).
+pub const MAX_HOST_PORT: usize = 64;
 
 fn frame(json: &[u8]) -> Result<Vec<u8>, RelayWireError> {
     if json.len() > MAX_RELAY_FRAME {
@@ -80,13 +82,14 @@ fn frame(json: &[u8]) -> Result<Vec<u8>, RelayWireError> {
 
 /// The frame that sets or replaces one route. Refuses a line the relay would refuse.
 pub fn set_frame(line: &RelayLine) -> Result<Vec<u8>, RelayWireError> {
-    if line.host_port.is_empty() {
+    if line.host_port.is_empty() || line.host_port.len() > MAX_HOST_PORT {
         return Err(RelayWireError::EmptyHostPort);
     }
     if line.container_port == 0 {
         return Err(RelayWireError::ZeroContainerPort);
     }
-    if line.expires == 0 {
+    // RW3: an end at or below zero is no end at all.
+    if line.expires <= 0 {
         return Err(RelayWireError::NoExpiry);
     }
     let message = SetMessage {
@@ -181,5 +184,57 @@ mod tests {
         assert_eq!(v["op"], "remove");
         assert_eq!(v["lease"], 7);
         assert_eq!(v["gateway"], hex::encode([3u8; 32]));
+    }
+}
+
+#[cfg(test)]
+mod shared_vector_tests {
+    use super::*;
+
+    /// The frames the relay side wrote (testdata/relay-frames-v1.json, on the relay branch): the
+    /// Agent must write the same bytes for the same values.
+    #[test]
+    fn the_shared_set_and_remove_frames_are_written_byte_for_byte() {
+        let v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/relay-frames-go.json")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(v["set_body_json"].as_str().unwrap()).unwrap();
+        let l = &body["line"];
+        let key32 = |k: &str| -> [u8; 32] {
+            hex::decode(l[k].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let line = RelayLine {
+            lease: l["lease"].as_u64().unwrap(),
+            host_port: l["host_port"].as_str().unwrap().into(),
+            container: l["container"].as_str().unwrap().into(),
+            container_id: l["container_id"].as_str().unwrap().into(),
+            container_port: l["container_port"].as_u64().unwrap() as u16,
+            genesis: key32("genesis"),
+            provider: key32("provider"),
+            gateway: key32("gateway"),
+            gateway_key: key32("gateway_key"),
+            digest: key32("digest"),
+            expires: l["expires"].as_i64().unwrap(),
+        };
+        assert_eq!(
+            hex::encode(set_frame(&line).unwrap()),
+            v["set_frame_hex"].as_str().unwrap(),
+            "the set frame is the relay's byte for byte"
+        );
+
+        let remove = hex::decode(v["remove_frame_hex"].as_str().unwrap()).unwrap();
+        let rbody: serde_json::Value = serde_json::from_slice(&remove[4..]).unwrap();
+        let gateway: [u8; 32] = hex::decode(rbody["gateway"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            hex::encode(remove_frame(rbody["lease"].as_u64().unwrap(), &gateway).unwrap()),
+            v["remove_frame_hex"].as_str().unwrap(),
+            "the remove frame is the relay's byte for byte"
+        );
     }
 }

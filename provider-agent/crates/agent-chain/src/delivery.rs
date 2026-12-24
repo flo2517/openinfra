@@ -248,12 +248,6 @@ pub struct IngressSlotFetch {
     pub frames: [Option<Vec<u8>>; 4],
 }
 
-/// The revision a slot frame declares: bytes 66..74, little-endian (scheme, signature, slot first).
-pub fn ingress_frame_revision(frame: &[u8]) -> Option<u64> {
-    let bytes: [u8; 8] = frame.get(66..74)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
-}
-
 /// The Agent's way to the mailboxes named for a lease, shared by spec delivery
 /// and the mesh's peer records: one HTTP client, the lease's on-chain locators
 /// under the address policy, and the operator's own.
@@ -647,12 +641,14 @@ impl SpecDelivery {
         this_provider: [u8; 32],
     ) -> Result<Option<IngressSlotFetch>, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
+        // RW7: a failed read is an error, not "not live": the caller must not close lines on it.
         let view =
             match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
                 .await
+                .map_err(|e| ChainError::Rpc(format!("lease read for the ingress slots: {e}")))?
             {
-                Ok(Some(view)) => view,
-                Ok(None) | Err(_) => return Ok(None),
+                Some(view) => view,
+                None => return Ok(None),
             };
         if view.provider != this_provider
             || view.state == agent_core::callerauth::LeaseViewState::Ended
@@ -679,9 +675,20 @@ impl SpecDelivery {
                 };
                 match self.fetch_envelope(base, &path, request).await? {
                     Fetch::Envelope(frame) => {
-                        let Some(revision) = ingress_frame_revision(&frame) else {
-                            warn!(lease_id, slot, locator = %base, "ingress slot frame is too short; skipped");
-                            continue;
+                        // RW6: a frame counts only once its signature checks out for this lease
+                        // and slot; then the newest of the checked frames is kept.
+                        let revision = match crate::ingress_slots::verify_frame(
+                            &frame,
+                            &view.consumer,
+                            &genesis,
+                            lease_id,
+                            slot,
+                        ) {
+                            Ok(f) => f.revision,
+                            Err(reason) => {
+                                warn!(lease_id, slot, locator = %base, %reason, "ingress slot frame refused; skipped");
+                                continue;
+                            }
                         };
                         let held = &mut newest[slot as usize];
                         if held.as_ref().is_none_or(|(r, _)| revision > *r) {
@@ -2212,22 +2219,5 @@ mod tests {
         let specs = handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1, "exactly one verified delivery");
         assert_eq!(specs[0].spec_bytes, spec, "the exact committed bytes");
-    }
-}
-
-#[cfg(test)]
-mod ingress_fetch_tests {
-    use super::ingress_frame_revision;
-
-    #[test]
-    fn the_revision_is_read_from_bytes_66_to_74_little_endian() {
-        let mut frame = vec![0u8; 82];
-        frame[66..74].copy_from_slice(&42u64.to_le_bytes());
-        assert_eq!(ingress_frame_revision(&frame), Some(42));
-        assert_eq!(
-            ingress_frame_revision(&frame[..73]),
-            None,
-            "a short frame has no revision"
-        );
     }
 }
