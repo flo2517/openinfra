@@ -111,6 +111,7 @@ use tracing::{info, warn};
 
 use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
+use crate::previous_keys::PreviousKeys;
 use crate::verifier::{ChainError, ChainVerifier};
 
 /// DeployRequest fields this build understands (agent.proto). No must-understand block is
@@ -442,7 +443,7 @@ pub(crate) async fn bounded_body(
 pub struct SpecDelivery {
     verifier: Arc<dyn ChainVerifier>,
     private_key: Arc<PrivateKey>,
-    previous_keys: Arc<Vec<PrivateKey>>,
+    previous_keys: PreviousKeys,
     channel: Mailboxes,
     handler: Arc<dyn VerifiedSpecHandler>,
 }
@@ -488,9 +489,10 @@ impl SpecDelivery {
         self.channel.onchain_locators(lease_id).await
     }
 
-    /// Also opens envelopes sealed to the keys replaced by rotations.
-    pub fn with_previous_keys(mut self, previous: Vec<PrivateKey>) -> Self {
-        self.previous_keys = Arc::new(previous);
+    /// Also opens envelopes sealed to the keys replaced by rotations. The store is
+    /// shared with the other holders, so a reload reaches this one too.
+    pub fn with_previous_keys(mut self, previous: PreviousKeys) -> Self {
+        self.previous_keys = previous;
         self
     }
 
@@ -502,6 +504,7 @@ impl SpecDelivery {
     ) -> Result<Vec<u8>, hybridkem::HybridKemError> {
         hybridkem::open(&self.private_key, info, envelope).or_else(|error| {
             self.previous_keys
+                .current()
                 .iter()
                 .find_map(|key| hybridkem::open(key, info, envelope).ok())
                 .ok_or(error)
@@ -522,7 +525,7 @@ impl SpecDelivery {
             channel: Mailboxes::new(verifier.clone(), &mailboxes, options)?,
             verifier,
             private_key: Arc::new(private_key),
-            previous_keys: Arc::default(),
+            previous_keys: PreviousKeys::default(),
             handler,
         })
     }
@@ -832,8 +835,9 @@ impl SpecDelivery {
             };
             match self.fetch_envelope(base, &path, request).await? {
                 Fetch::Envelope(envelope) => {
+                    let previous = self.previous_keys.current();
                     let opened = std::iter::once(&*self.private_key)
-                        .chain(self.previous_keys.iter())
+                        .chain(previous.iter())
                         .find_map(|key| open(key, &genesis, lease_id, &consumer, &envelope));
                     match opened {
                         Some((not_after, part)) if not_after > now => {

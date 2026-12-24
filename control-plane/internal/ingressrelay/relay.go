@@ -26,6 +26,9 @@ type Line struct {
 	Gateway       [32]byte
 	GatewayKey    ed25519.PublicKey // the gateway's transport key at the Agent's finalized head
 	Digest        [32]byte          // the declaration's digest
+	// Expires is the declaration's not_after in Unix seconds (LH25). 0 means none. The relay
+	// refuses a line at or after it, and the Agent removes the line when the lease ends.
+	Expires int64
 }
 
 // Limits are the relay's bounds (Amendment 5, section 7).
@@ -62,6 +65,9 @@ type Checker interface {
 type Relay struct {
 	lim     Limits
 	checker Checker
+	// lost is set when the Agent's link ends: the relay then accepts nothing until a new
+	// relay is started (LH25).
+	lost bool
 
 	mu       sync.Mutex
 	entries  map[uint64]*entry
@@ -105,6 +111,9 @@ func (r *Relay) SetLine(l Line) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.lost || (l.Expires != 0 && time.Now().Unix() >= l.Expires) {
+		return ErrRefused
+	}
 	if e, ok := r.entries[l.Lease]; ok {
 		if e.line.HostPort == l.HostPort && e.line.Container == l.Container && e.line.ContainerID == l.ContainerID &&
 			e.line.ContainerPort == l.ContainerPort && e.line.Gateway == l.Gateway && e.line.Digest == l.Digest &&
@@ -224,6 +233,10 @@ func (r *Relay) Handle(c net.Conn) {
 		c.Close()
 		return
 	}
+	if line.Expires != 0 && time.Now().Unix() >= line.Expires {
+		c.Close()
+		return
+	}
 	var nonce [NonceSize]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		c.Close()
@@ -254,15 +267,18 @@ func (r *Relay) Handle(c net.Conn) {
 	}
 	defer r.release(cn)
 
+	// The container is checked after the connection is made (section 9b), so a container that
+	// replaced the address between the check and the dial cannot receive the bytes (LH24).
+	backend, err := net.DialTimeout("tcp", line.Container, r.lim.DialTimeout)
+	if err != nil {
+		cn.close()
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.lim.CheckTimeout)
 	okCheck, err := r.checker.Check(ctx, line.Lease, line.ContainerID, line.Container)
 	cancel()
 	if err != nil || !okCheck {
-		cn.close()
-		return
-	}
-	backend, err := net.DialTimeout("tcp", line.Container, r.lim.DialTimeout)
-	if err != nil {
+		_ = backend.Close()
 		cn.close()
 		return
 	}
@@ -373,3 +389,15 @@ func (r *Relay) forward(cn *conn) {
 }
 
 var errNoAgent = errors.New("ingressrelay: no agent")
+
+// ErrRefused reports a line the relay will not take: the Agent is lost, or the declaration has ended.
+var ErrRefused = errors.New("ingressrelay: the line is refused (the Agent is lost, or the declaration has ended)")
+
+// MarkLost records that the Agent's link ended: every line and connection is dropped, and the relay
+// refuses openings and new lines from then on (LH25).
+func (r *Relay) MarkLost() {
+	r.mu.Lock()
+	r.lost = true
+	r.mu.Unlock()
+	r.CloseAll()
+}
