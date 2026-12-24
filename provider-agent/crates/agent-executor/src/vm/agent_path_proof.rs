@@ -88,6 +88,41 @@ fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
     }
 }
 
+/// On a timeout, the host's side of the guest: the tap's link state and counters, its neighbour
+/// entry, and the guard's counters. A drop counter that rises means the rules, not the guest.
+fn host_diagnostics(sockets: &Path, id: &str) -> String {
+    let key = key_of(id);
+    let tap = key.clone();
+    let slot = std::fs::read_to_string(sockets.join(format!("{key}.slot")))
+        .unwrap_or_else(|_| "?".to_string());
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .map(|out| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+            .unwrap_or_else(|error| format!("{program} failed: {error}"))
+    };
+    let slot_number: String = slot.trim().to_string();
+    let guard_table = if slot_number.parse::<u32>().is_ok() {
+        super::firewall::guard_tables(slot_number.parse().unwrap()).0
+    } else {
+        "?".to_string()
+    };
+    format!(
+        "tap {tap} (slot {slot_number}):\n{}\nneighbours on the tap:\n{}\nguard table {guard_table}:\n{}\nisolation table counters:\n{}",
+        run("ip", &["-s", "link", "show", &tap]),
+        run("ip", &["neigh", "show", "dev", &tap]),
+        run("nft", &["list", "table", "inet", &guard_table]),
+        run("nft", &["list", "table", "inet", "openinfra_isolation"]),
+    )
+}
+
 /// On a timeout, the guest's own boot output, so a failure says what the guest did: the lines
 /// about cloud-init, the network and the proof's own units, then the end of the log.
 fn serial_tail(sockets: &Path, id: &str) -> String {
@@ -232,7 +267,8 @@ async fn deploy_serve_stop_restart_and_isolation() {
     while !answered() {
         if Instant::now() >= deadline {
             panic!(
-                "the guest at {first_guest} never answered HTTP; {}",
+                "the guest at {first_guest} never answered HTTP\n{}\n{}",
+                host_diagnostics(&sockets, first),
                 serial_tail(&sockets, first)
             );
         }

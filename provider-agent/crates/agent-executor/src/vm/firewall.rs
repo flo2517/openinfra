@@ -30,7 +30,7 @@ pub fn guard_script(slot: u32, tap: &str, guest: Ipv4Addr) -> String {
          delete table inet {filter}\n\
          table inet {filter} {{\n  chain guard {{\n    \
          type filter hook prerouting priority -20; policy accept;\n    \
-         iifname \"{tap}\" ip saddr != {guest} drop\n    \
+         iifname \"{tap}\" ip saddr != {guest} counter drop\n    \
          iifname \"{tap}\" meta nfproto ipv6 drop\n  }}\n}}\n\
          table ip {nat}\n\
          delete table ip {nat}\n\
@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn the_guard_pins_the_source_of_its_tap_to_its_own_guest() {
         let script = guard_script(3, "oinfra1a2b3c4d", GUEST);
-        assert!(script.contains("iifname \"oinfra1a2b3c4d\" ip saddr != 10.200.0.2 drop"));
+        assert!(script.contains("iifname \"oinfra1a2b3c4d\" ip saddr != 10.200.0.2 counter drop"));
         assert!(script.contains("iifname \"oinfra1a2b3c4d\" meta nfproto ipv6 drop"));
         assert!(script.contains("ip saddr 10.200.0.2 oifname != \"oinfra1a2b3c4d\" masquerade"));
     }
