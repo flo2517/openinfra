@@ -1,6 +1,8 @@
 package tenantsecrets
 
 import (
+	"crypto/hkdf"
+	"crypto/sha256"
 	"fmt"
 
 	"github.com/openinfra/network/internal/hybridkem"
@@ -42,4 +44,22 @@ func (r *Root) UnwrapObjectKey(objectID [ObjectIDSize]byte, wrapped []byte) (DEK
 	var key DEK
 	copy(key[:], plain)
 	return key, nil
+}
+
+// ObjectCopyIDSize is the size of the random identifier of one holder's copy.
+const ObjectCopyIDSize = 16
+
+const objectCopyDomain = "openinfra-object-copy-v1\x00"
+
+// CopyKey is the key of one holder's ciphertext of an object (ADR-080 §1),
+// derived from the object's data key and the copy's identifier.
+func CopyKey(key DEK, copyID [ObjectCopyIDSize]byte) (DEK, error) {
+	var out DEK
+	derived, err := hkdf.Key(sha256.New, key[:], nil, objectCopyDomain+string(copyID[:]), DEKSize)
+	if err != nil {
+		return out, fmt.Errorf("tenantsecrets: derive the copy key: %w", err)
+	}
+	defer clear(derived)
+	copy(out[:], derived)
+	return out, nil
 }

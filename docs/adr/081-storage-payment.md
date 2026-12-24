@@ -53,8 +53,9 @@ A day is a chain day (ADR-080 §4). A day of a deal is **paid** when, for that n
 - no round of the day is recorded as failed,
 
 once the dispute period of the day's rounds is over. Otherwise it returns to the tenant. No proof, no pay:
-this includes a day on which no window fell (about 1 day in 4000) and a day on which too few validators
-answered. The node bears that risk.
+this includes a day on which no window fell (about 1 day in 4000), a day on which too few validators
+answered, and a day on which validators abstained because their listener had no room for the node (such a
+round is neither passed nor failed). The node bears that risk.
 
 ### 3. Terms (Proposed)
 

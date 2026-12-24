@@ -273,6 +273,7 @@ dependencies = [
  "agent-core",
  "agent-tls",
  "anyhow",
+ "ed25519-dalek",
  "hex",
  "hyper-util",
  "prost",
