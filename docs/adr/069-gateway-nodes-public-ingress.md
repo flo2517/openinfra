@@ -262,6 +262,43 @@ Without the record, Option A is not in force, and the sensitive site keeps the h
 
 References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, including the CNAME rule in section 3), and https://letsencrypt.org/docs/caa/.
 
+### 8. Own-domain declarations (ADR-082 Amendment 1)
+
+A declaration for an own-domain name uses a new version. It carries the full name and a salt in place of the
+label and the suffix. Check 2 of §3 is replaced by the record check of ADR-082 Amendment 1, and the label and
+suffix rules of §5 do not apply to these names. The gateway routes an own-domain name only while that record
+check agrees, as the table in ADR-082 Amendment 1 says.
+
+Fields, in this order, for version 2 of the declaration (own-domain names). Nothing is signed until this list
+is accepted, and the signing context below keeps a version-2 declaration from being read as version 1:
+
+1. signing context: the ASCII bytes `openinfra/declaration/v2` (version 1 keeps its own context)
+2. full name: length (u16, big endian) and the lower-case ASCII name of ADR-082 Amendment 1
+3. salt: 32 bytes, the same salt that the record hash of ADR-082 Amendment 1 covers
+4. lease: u64, big endian
+5. port: u16, big endian
+6. genesis hash: 32 bytes
+7. account: the composite public key (both halves, 1984 bytes, ADR-050)
+8. gateway account: 32 bytes
+9. revision: u64, big endian; the renewal keeps the same salt and full name, so the record hash does not change
+10. expiry: u64 block number, big endian
+11. composite signature over fields 1 to 10 (ADR-050)
+
+The signed bytes are fields 1 to 10 concatenated in this order, with no separator and no length in front of
+field 1: the 24 bytes of the signing context come first, then each field in its encoding. Every reader builds
+the same bytes this way, and nothing else is signed under this context.
+
+The composite signature of field 11 is made under the same 24 bytes as field 1, `openinfra/declaration/v2`: that
+string is both the signing context passed to the composite signature (ADR-050) and the first field of the signed
+bytes. A signature under any other context is refused. Verifiers check the signature with that context and the
+signed bytes of fields 1 to 10.
+
+The revision counter of field 9 is kept per pair of lease and full name, not per lease. A second name on a
+lease has its own sequence, so an accepted revision for one name never closes the route of another name.
+
+The record hash `h` of ADR-082 Amendment 1 is computed from fields 2, 3, 6 and 7, so a renewal (new revision and
+expiry) keeps the same `h` and does not cut the route.
+
 ## Amendment 3: the endpoint of a lease, as a signed off-chain record (Accepted, 2026-12-23)
 
 Status: Accepted (2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs). It adds no public port, no deposit and no charge. Replaces the on-chain version of 2026-12-22, which is withdrawn. Nothing here is wired yet. Depends on the ADR-013 endpoint record (Amendment 1, PR #784) for the wire style and the address rules, and on the chain reads named below.

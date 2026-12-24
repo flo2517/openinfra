@@ -21,14 +21,14 @@ without a new declaration to every gateway.
 3. A route change is a new revision of the record. A gateway that reads a higher revision follows it at its
    next refresh. A gateway that cannot read the record keeps its last route only until the revocation bound
    of ADR-069 §6 (two finalized blocks plus one refresh), then withdraws it.
-4. A record never names a port or an address. The endpoint still comes from the lease's published record
-   (ADR-069 GR1). The record can only point a name at a group the tenant holds leases in.
+4. A record never names a port or an address. The endpoint still comes from the lease's published record.
+  The record can only point a name at a group the tenant holds leases in.
 5. The label rules and the suffix derivation of ADR-069 §5 apply unchanged.
 
 ## Consequences
 
 - One signature per change, not one per gateway. Gateways that already hold a declaration follow the record,
-  so the declaration still names the gateway (GR6b) and is not replaced by the record.
+  so the declaration still names the gateway and is not replaced by the record.
 - The record is a chain write per change. Its fee and its rate limit follow the existing per-account rules;
   nothing is charged until the metering epoch is set (ADR-078).
 - Gateways must read one more storage item per name at each refresh. The read is bounded per tenant.
@@ -62,9 +62,9 @@ Runtime: the pallet follows version 39, with the fee as a parameter (coordinator
 Public DNS for the name (ADR-069 §5, `docs/gateway-public-names.md`), payment, and autoscaling (on hold).
 
 
-## Amendment 1: the customer's own domain (proposed; no code until accepted)
+## Amendment 1: the customer's own domain (accepted; code in slice 1)
 
-Status: Proposed. Scope: v4.0 public names. A name the network provides stays a later version (above).
+Status: Accepted, decided by the coordinator under Florian's delegation of technical ADRs. The choice of the customer's own domain is Florian's, 24 December 2026. Scope: v4.0 public names. A name the network provides stays a later version (above).
 Nothing here opens a listener. The public listener needs its own security read and Florian's go-ahead.
 
 ### Decision
@@ -72,7 +72,7 @@ Nothing here opens a listener. The public listener needs its own security read a
 1. Own-domain names use a new declaration version. It carries the full name and the salt in place of the
    label and the suffix. ADR-069 §3 check 2 is replaced by the record check below, and the label and suffix
    rules of ADR-069 §5 do not apply to these names.
-   A full name is lower case, in ASCII form (A-labels), without a final dot, at most 253 bytes, with labels of
+   A full name is lower case, in ASCII form (A-labels), without a final dot, at most 242 bytes (so that the record name fits in 253), with labels of
    at most 63 bytes. A name not in this form is refused, never corrected. The bare domain (`example.com`) is
    allowed.
 2. The gateway routes on the name only. It never holds the customer's private key and never reads content.
@@ -168,6 +168,16 @@ A string that names another account is not a conflict. Each declaration counts o
 - A CNAME at the full name or the record name is refused.
 - The TLS-ALPN `acme-tls/1` protocol and plain-text port 80 for a declared name are refused. The ALPN parser has
   a fuzz seed.
+
+### Precisions (with slice 1)
+
+- A string is the value of one TXT record, with its pieces joined and nothing between them.
+- The u16 length is big endian, as in ADR-069. The test vector for `h` is in
+  `control-plane/internal/ownname/testdata/vectors.json`; the customer's tool must reproduce it.
+- A CNAME at the record name counts as absent for a name already routed, so the one-hour grace starts. A CNAME at
+  the full name refuses a new declaration.
+- After a restart, the check runs first. Without an agreed answer, a route that was open on disk opens again for
+  what is left of its 24 hours or of its one hour; a name that was not open stays closed.
 
 ### Slices
 

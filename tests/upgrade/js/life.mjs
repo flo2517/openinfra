@@ -1,0 +1,252 @@
+import { u8aConcat, stringToU8a } from '@polkadot/util';
+import { K, send, state, log, until, height } from './lib.mjs';
+import {
+  be,
+  lp,
+  h,
+  step,
+  usage,
+  govern,
+  execute,
+  schedule,
+  nameOf,
+  fund,
+  DIM,
+  signer,
+  act,
+  id,
+  leaseState,
+  settle,
+  providerName,
+  equal,
+  free,
+  bond,
+} from './actions.mjs';
+
+// What people do on the chain at each version. Old records are used, never only read.
+export const life = {
+  async 39(api) {
+    await step('39: a vote on a proposal of version 38 is refused, anyone removes it', async () => {
+      const old = state.get().left[38];
+      await send(api, K.g2, api.tx.governance.vote(old, true), { expect: 'governance.RuntimeChanged' });
+      await send(api, K.any, api.tx.governance.expire(old));
+    });
+    await step('39: a round opened under 38 closes', async () => {
+      const r = state.get().badRounds[1];
+      await send(api, K.g1, api.tx.networkValidator.closeRound(K.p2.address, r, 'Compute'));
+      equal(
+        'its score',
+        (await api.query.networkValidator.rounds(K.p2.address, r, 'Compute')).unwrap().status.type,
+        'Final',
+      );
+    });
+    await step('39: a provider withdraws its offer and makes a new one, its leases still count', async () => {
+      const before = (await api.query.resourceMarket.committed(K.p2.address)).toJSON();
+      await act(api, 'p2', api.tx.resourceMarket.removeOffer());
+      await act(api, 'p2', api.tx.resourceMarket.announceOffer(16000, 32768, 500, 'docker'));
+      await act(api, 'p2', api.tx.resourceMarket.declareOfferAttributes('eu-west', false));
+      await act(api, 'p2', api.tx.resourceMarket.declareOfferGpu(2, 'nvidia-t4'));
+      equal('committed', (await api.query.resourceMarket.committed(K.p2.address)).toJSON(), before);
+    });
+    await step('39: the gateway changes its address', async () => {
+      await act(api, 'gw', api.tx.gateway.update('gw2.example.test:443', h('transport2')));
+    });
+    await step('39: a payment', () => settle(api, 'long', false));
+  },
+  async 40(api) {
+    await step('40: a statement that does not name the chain is refused, a new one is paid', async () => {
+      const u = await usage(api, 'long', signer(providerName('long')), false);
+      const s = u.s;
+      const old = u8aConcat(
+        stringToU8a('openinfra-metering-v2\0'),
+        lp(s.workloadId),
+        lp(String(s.leaseId)),
+        be(s.sequence, 8),
+        be(s.periodStart, 8),
+        be(s.periodEnd, 8),
+        be(1, 4),
+        be(s.cpuCoreSeconds, 8),
+        be(0, 8),
+        be(0, 8),
+        be(0, 8),
+        be(0, 8),
+        be(0, 8),
+        new Uint8Array([0]),
+      );
+      await send(
+        api,
+        K.any,
+        api.tx.escrow.streamSettle(s.leaseId, { ...s, signature: signer(providerName('long')).sign(old) }),
+        { expect: 'escrow.InvalidSignature' },
+      );
+      await settle(api, 'long', false);
+    });
+    await step('40: a payment to a provider that changed its key', () => settle(api, 'rotated', false));
+    await step('40: the proposal of version 39 goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[39])),
+    );
+  },
+  async 41(api) {
+    await step('41: the proposal of version 40 goes and leaves its result', async () => {
+      await send(api, K.any, api.tx.governance.expire(state.get().left[40]));
+      equal(
+        'archived',
+        (await api.query.governance.endedProposals.entries()).map(([, v]) => [
+          v.unwrap().proposalId.toNumber(),
+          v.unwrap().outcome.type,
+        ]),
+        [[state.get().left[40], 'Outdated']],
+      );
+    });
+    await step('41: a payment', () => settle(api, 'rotated', false));
+  },
+  async 42(api) {
+    await step('42: the availability proofs are gone, the heartbeats stay', async () => {
+      equal(
+        'query',
+        Object.keys(api.query.availability).filter((k) => /proof/i.test(k)),
+        [],
+      );
+      equal('heartbeats', (await api.query.availability.lastHeartbeat.entries()).length, 3);
+    });
+    await step('42: the proposal of version 41 goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[41] ?? state.get().left[38])),
+    );
+    await step('42: the lease taken under 38 is paid to its end', async () => {
+      await settle(api, 'long', true);
+      equal('escrow', (await api.query.escrow.escrows(id('long'))).unwrap().state.type, 'Completed');
+      equal('lease', await leaseState(api, 'long'), 'Completed');
+    });
+    await step('42: the tenant that changed its key stops its lease, then the provider closes the bill', async () => {
+      await act(api, 't2', api.tx.lease.requestCompletion(id('rotated')));
+      equal('lease', await leaseState(api, 'rotated'), 'Completed');
+      await settle(api, 'rotated', true);
+      equal('escrow', (await api.query.escrow.escrows(id('rotated'))).unwrap().state.type, 'Completed');
+    });
+    await step('42: the other leases are stopped, the one never started is cancelled', async () => {
+      for (const n of ['long2', 'gpu', 'disputed']) await act(api, 't1', api.tx.lease.requestCompletion(id(n)));
+      for (const n of ['replica1', 'replica2']) await act(api, 't2', api.tx.lease.requestCompletion(id(n)));
+      await act(api, 't1', api.tx.scheduling.cancelUnstartedLease(id('pending')));
+      equal(
+        'capacity still committed',
+        (await api.query.resourceMarket.committed.entries()).length +
+          (await api.query.resourceMarket.committedGpus.entries()).length,
+        0,
+      );
+    });
+    await step('42: governance ends the dispute opened under 38', async () => {
+      const p = await govern(
+        api,
+        'the provider is paid 15',
+        api.tx.escrow.resolveDispute(id('disputed'), { PayProvider: 15 }),
+      );
+      await execute(api, p);
+      equal('open disputes', (await api.query.escrow.disputes.entries()).length, 0);
+    });
+    await step('42: governance ends the round dispute opened under 38', async () => {
+      const p = await govern(
+        api,
+        'the round stands',
+        api.tx.networkValidator.resolveDispute(K.p2.address, state.get().badRounds[0], DIM, false),
+      );
+      await execute(api, p);
+      equal('open disputes', (await api.query.networkValidator.openDisputes.entries()).length, 0);
+    });
+    await step('42: the queue, the bucket, the epoch, the network and the gateway are used and closed', async () => {
+      await act(api, 't1', api.tx.queueRegistry.updateCommitment(h('queue'), h('c3')));
+      equal(
+        'queue version',
+        (await api.query.queueRegistry.queues(K.t1.address, h('queue'))).unwrap().version.toNumber(),
+        3,
+      );
+      await act(api, 't1', api.tx.queueRegistry.retire(h('queue')));
+      await act(
+        api,
+        't1',
+        api.tx.bucketStorage.setManifest(h('bucket'), 3, '0x' + '33'.repeat(16), h('blob3'), [
+          K.p2.address,
+          K.p3.address,
+        ]),
+      );
+      await act(api, 't1', api.tx.bucketStorage.removeBucket(h('bucket')));
+      await act(api, 't1', api.tx.epoch.advance(h('res'), 2, K.t1.address, h('group3')));
+      await act(api, 't1', api.tx.epoch.remove(h('res')));
+      equal('memberships of ended leases', (await api.query.mesh.memberships.entries()).length, 0);
+      const f = await free(api, 'gw');
+      await act(api, 'gw', api.tx.gateway.deregister());
+      equal('bond given back, less the fee', (await free(api, 'gw')) - f > 90, true);
+    });
+    await step('42: every held payment is released', async () => {
+      const holds = await api.query.escrow.payoutHolds.entries();
+      const last = Math.max(
+        ...holds.map(([, v]) =>
+          Math.max(
+            v.unwrap().older.releaseAt.toNumber(),
+            v.unwrap().newer.isSome ? v.unwrap().newer.unwrap().releaseAt.toNumber() : 0,
+          ),
+        ),
+      );
+      log(`  waiting for block ${last}, now ${await height(api)}`);
+      await until('the last hold', async () => (await height(api)) > last, 3000);
+      const before = {};
+      for (const p of ['p1', 'p2', 'p3']) before[p] = await free(api, p);
+      const due = {};
+      for (const [k, v] of holds) {
+        const e = (await api.query.escrow.escrows(k.args[0])).unwrap();
+        const n = nameOf(e.provider.toString());
+        const sum =
+          v.unwrap().older.amount.toNumber() +
+          (v.unwrap().newer.isSome ? v.unwrap().newer.unwrap().amount.toNumber() : 0);
+        due[n] = (due[n] ?? 0) + sum;
+        await send(api, K.any, api.tx.escrow.releasePayout(k.args[0]));
+      }
+      const paid = {};
+      for (const p of Object.keys(due)) paid[p] = (await free(api, p)) - before[p];
+      log(`  due ${JSON.stringify(due)}, paid after the fee ${JSON.stringify(paid)}`);
+      equal('holds', (await api.query.escrow.payoutHolds.entries()).length, 0);
+    });
+    await step('42: the reward of a lease of version 38', async () => {
+      await send(api, K.any, api.tx.rewards.settleProviderReward(id('settled')));
+    });
+    await step('42: three bad rounds of version 38 cost the provider its penalty', async () => {
+      const r = state.get().badRounds;
+      const from =
+        (await api.query.networkValidator.rounds(K.p3.address, r[2], DIM)).unwrap().closedAt.toNumber() + 600;
+      await until('the dispute window', async () => (await height(api)) >= from, 3000);
+      await send(api, K.any, api.tx.providerSlashing.recordBreach(K.p3.address, DIM, r[0]));
+      await act(api, 'p3', api.tx.providerSlashing.appealSlash(K.p3.address, DIM));
+      const was = await bond(api, 'p3');
+      const p = await govern(
+        api,
+        'the appeal fails',
+        api.tx.providerSlashing.resolveSlashAppeal(K.p3.address, DIM, false),
+      );
+      await execute(api, p);
+      equal('penalty', was - (await bond(api, 'p3')), 150);
+    });
+    await step('42: an old round is cleared', async () => {
+      await send(api, K.any, api.tx.networkValidator.clearRound(K.p3.address, state.get().badRounds[0], DIM));
+    });
+    await step('42: a new lease is taken, started, paid and stopped', async () => {
+      await schedule(api, K.t1, 'new');
+      const n = providerName('new');
+      await act(api, n, api.tx.lease.activateLease(id('new')));
+      await act(api, n, api.tx.scheduling.confirmDeployedByProvider(id('new')));
+      await fund(api, K.t1, 'new', 500);
+      await settle(api, 'new', false);
+      await settle(api, 'new', true);
+      equal('lease', await leaseState(api, 'new'), 'Completed');
+    });
+    // A cancelled lease stays Created: its end is the block of the cancellation.
+    const now = await height(api);
+    equal(
+      'leases still open',
+      (await api.query.lease.leases.entries())
+        .map(([k, v]) => [k.args[0], v.unwrap()])
+        .filter(([, l]) => ['Created', 'Active', 'Disputed'].includes(l.state.type) && l.end.toNumber() > now)
+        .map(([i, l]) => `${i} ${l.state.type}`)
+        .sort(),
+      ['77 Created', '78 Active'],
+    );
+  },
+};

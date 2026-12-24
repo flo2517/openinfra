@@ -1001,6 +1001,16 @@ export_dev_chain_spec() {
     --out "$out"
 }
 
+# probe_from_public_registry <config.yaml> -- points the Agent's isolation probe (ADR-079) at the
+# busybox 1.37.0 digest on public.ecr.aws. The probe asks the registry only when the image is not on
+# the host yet (create first, pull on 404), and the default is on Docker Hub, whose anonymous pull
+# limit a shared runner reaches (run 51621686390). The same digest is served by public.ecr.aws.
+probe_from_public_registry() {
+  local config="$1" image="public.ecr.aws/docker/library/busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+  sed -i "s#^  isolation_probe_image: .*#  isolation_probe_image: ${image}#" "$config"
+  grep -q "^  isolation_probe_image: ${image}\$" "$config" || { echo "config.yaml: isolation_probe_image was not set" >&2; return 1; }
+}
+
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
 # start_provider_agent's shape, with the Phase A chain verification switched
 # on: the agent-cli init config's chain section is flipped to
@@ -1099,7 +1109,15 @@ start_chain_mode_agent() {
     # never starts an agent on the wrong mode.
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    # The dev opt-in for loopback mailbox locators (chain.allow_non_public_locators_dev, default
+    # false, never for production), set only by a suite that names it (suite 101, as suite 76 does).
+    if [[ "${E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS:-}" == "1" ]]; then
+      sed -i '/^  allow_non_public_locators_dev:/d' config.yaml
+      sed -i '/^chain:/a\  allow_non_public_locators_dev: true' config.yaml
+      grep -q "^  allow_non_public_locators_dev: true$" config.yaml || { echo "config.yaml: the dev locator opt-in was not written" >&2; exit 1; }
+    fi
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
+    probe_from_public_registry config.yaml || exit 1
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
       # once its escrow is funded on these terms. Opt-in: a suite that sets it

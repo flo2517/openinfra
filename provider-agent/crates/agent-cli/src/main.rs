@@ -12,6 +12,7 @@ mod ingress_glue;
 mod lease_records;
 mod log_grant;
 mod log_observer;
+mod log_sources;
 mod log_starter;
 mod mesh;
 mod mtls;
@@ -1453,6 +1454,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // VH38: with the VM option off, nothing would stop a VM that may still run (no VM executor,
+    // no lease pass). The Agent refuses to start until those VMs are stopped under the option on.
+    if !config.executor.vm_enabled {
+        let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
+        if !holding.is_empty() {
+            anyhow::bail!(
+                "the VM option is off, but these VM workloads may still run: {}; start the Agent with the VM option on and stop them first",
+                holding.join(", ")
+            );
+        }
+    }
     if chain_verifier.is_some() {
         local_state.expect_chain();
     }
@@ -2116,6 +2128,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         )),
         _ => None,
     };
+
+    // ADR-028 Amendment 1: a lease's end is estimated again while its chain can be read.
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        tokio::spawn(
+            agent_api::leaseclock::LeaseClock::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                account,
+            )
+            .run(),
+        );
+    }
 
     // ADR-039 Amendment 7: the signed stop of a workload whose term ended.
     if let (Some(verifier), Some(account), Some(emitter)) = (
@@ -6131,6 +6155,9 @@ struct TenantGroupsHook(Arc<DockerExecutor>);
 
 #[async_trait::async_trait]
 impl agent_pgdb::started::StartedHook for TenantGroupsHook {
+    async fn starting(&self, container_id: &str) -> Result<(), String> {
+        self.0.owe_managed_groups(container_id).map(|_| ())
+    }
     async fn started(&self, container_id: &str) -> Result<(), String> {
         self.0.managed_started(container_id).await
     }
