@@ -6,64 +6,84 @@ const (
 	// AbsentGrace is how long a routed name stays open after its string is
 	// agreed absent and no other declaration's string is present.
 	AbsentGrace = time.Hour
-	// UnknownLimit is how long a route stays open with no agreed answer.
+	// UnknownLimit is how long a route stays open after the last agreed answer.
 	UnknownLimit = 24 * time.Hour
 )
 
-// State is what the gateway keeps on disk for one declaration on one name.
-type State struct {
-	Routed      bool      // the declaration is routed now
-	AbsentSince time.Time // first agreed absent answer of the current absence; zero if none
-	LastAgreed  time.Time // last time an answer was agreed (present or absent)
+// Decl is one declaration on a name and the outcome agreed for it this round.
+// The slice order is the order in which the gateway recorded the declarations.
+type Decl struct {
+	ID      string
+	Outcome Outcome
 }
 
-// Input is one check of one declaration on one name.
-type Input struct {
-	Now          time.Time
-	Mine         Outcome // agreed outcome for this declaration's string
-	OtherRouted  bool    // another declaration is routed on the name
-	OtherPresent bool    // another declaration's string is agreed present
+// NameState is what the gateway keeps on disk for one name. At most one declaration
+// is routed on a name at any time (ADR-082 Amendment 1, DN12).
+type NameState struct {
+	Routed      string    // the routed declaration's ID; empty when the name is closed
+	AbsentSince time.Time // first agreed absence of the routed string; zero if none
+	LastAgreed  time.Time // last time an answer was agreed for the routed string
 }
 
-// Next gives the new state of a declaration on a name, following the table of
-// ADR-082 Amendment 1, "Routes".
-func Next(st State, in Input) State {
-	switch in.Mine {
-	case AgreedPresent:
-		st.LastAgreed = in.Now
-		st.AbsentSince = time.Time{}
-		if !st.Routed {
-			// Row 1 opens the route. Row 2 keeps the route of another declaration
-			// that is routed and whose string is present, so this one stays closed.
-			st.Routed = !(in.OtherRouted && in.OtherPresent)
-		}
-		return st
-	case AgreedAbsent:
-		st.LastAgreed = in.Now
-		if !st.Routed {
-			st.AbsentSince = time.Time{}
-			return st
-		}
-		if in.OtherPresent {
-			// Row 3: the routed string is absent and another valid string is present.
-			st.Routed = false
-			st.AbsentSince = time.Time{}
-			return st
-		}
-		// Row 4: one hour from the first agreed absence, then closed.
-		if st.AbsentSince.IsZero() {
-			st.AbsentSince = in.Now
-		}
-		if in.Now.Sub(st.AbsentSince) >= AbsentGrace {
-			st.Routed = false
-			st.AbsentSince = time.Time{}
-		}
-		return st
-	default:
-		// Row 5: no agreed answer keeps the last agreed state for 24 hours at most.
-		if st.Routed && in.Now.Sub(st.LastAgreed) >= UnknownLimit {
-			st.Routed = false
-		}
-		return st
+// DecideName gives the next state of one name from the agreed outcome of every
+// declaration on it. It is the one place a route is opened or closed, so two
+// declarations cannot be routed together.
+func DecideName(st NameState, now time.Time, decls []Decl) NameState {
+	// A time after now (the clock was set back) closes the route: the safe side.
+	if st.LastAgreed.After(now) || st.AbsentSince.After(now) {
+		return NameState{}
 	}
+	outcome := func(id string) Outcome {
+		for _, d := range decls {
+			if d.ID == id {
+				return d.Outcome
+			}
+		}
+		return Unknown
+	}
+	firstPresent := func(except string) string {
+		for _, d := range decls {
+			if d.ID != except && d.Outcome == AgreedPresent {
+				return d.ID
+			}
+		}
+		return ""
+	}
+
+	if st.Routed != "" {
+		switch outcome(st.Routed) {
+		case AgreedPresent:
+			st.LastAgreed = now
+			st.AbsentSince = time.Time{}
+		case AgreedAbsent:
+			st.LastAgreed = now
+			if firstPresent(st.Routed) != "" {
+				// Holder change: the routed string is agreed absent, another is agreed present.
+				st.Routed, st.AbsentSince = "", time.Time{}
+			} else {
+				if st.AbsentSince.IsZero() {
+					st.AbsentSince = now
+				}
+				if now.Sub(st.AbsentSince) >= AbsentGrace {
+					st.Routed, st.AbsentSince = "", time.Time{}
+				}
+			}
+		default: // Unknown
+			if !st.AbsentSince.IsZero() && now.Sub(st.AbsentSince) >= AbsentGrace {
+				st.Routed, st.AbsentSince = "", time.Time{} // DN13: the hour counts from the absence
+			} else if now.Sub(st.LastAgreed) >= UnknownLimit {
+				st.Routed, st.AbsentSince = "", time.Time{}
+			}
+		}
+	}
+
+	if st.Routed == "" {
+		// Nobody routed: open the one recorded first among those agreed present.
+		if id := firstPresent(""); id != "" {
+			st.Routed = id
+			st.LastAgreed = now
+			st.AbsentSince = time.Time{}
+		}
+	}
+	return st
 }

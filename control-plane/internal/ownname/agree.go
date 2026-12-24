@@ -10,6 +10,9 @@ type Reply struct {
 	Records  [][]string
 }
 
+// Resolvers is the number of resolvers the gateway asks: exactly three (ADR-082 Amendment 1).
+const Resolvers = 3
+
 // Outcome is what the gateway agrees on for one declaration.
 type Outcome int
 
@@ -22,9 +25,9 @@ const (
 	AgreedAbsent
 )
 
-// Agree applies the two-of-three rule to the replies for one declaration's hash.
+// Agree applies the two-of-three rule to exactly three replies for one declaration's hash.
 // Silent resolvers and SERVFAIL answers are not counted.
-func Agree(replies []Reply, want [32]byte) Outcome {
+func Agree(replies [Resolvers]Reply, want [32]byte) Outcome {
 	present, absent := 0, 0
 	for _, r := range replies {
 		if !r.Answered || r.Servfail {
