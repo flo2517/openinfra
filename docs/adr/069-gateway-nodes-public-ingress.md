@@ -508,7 +508,7 @@ A connection is admitted only when all of these hold:
 - the gateway is registered at the Agent's finalized head, and its transport key in the registry is the key that signed the opening (§3);
 - the lease is Active and before its end, and the declaration has not expired.
 
-The declaration reaches the Agent through the exchange in section 3a, and afterwards only its digest identifies it. A
+The declaration reaches the Agent through the lease's mailbox (section 3a), and afterwards only its digest identifies it. A
 withdrawal the Agent has not yet seen stays effective until the declaration's expiry, which is at most one day. This
 bound is stated, not hidden.
 
@@ -547,7 +547,7 @@ ever forwarded to the container.
   | domain | `openinfra/ingress-preamble/v1` followed by one zero byte (30 bytes) |
   | genesis hash | 32 |
   | gateway account | 32 |
-  | provider account | 32 | the provider's account id: a name, never a key to verify with (the signature is checked with its present key) |
+  | provider account | 32 | the provider's account id: a name, never a key to verify with |
   | lease | 8 (u64 LE) |
   | host_port (the address the gateway dialled, which is P) | 2 (u16 LE length) then ASCII bytes, at most 64 |
   | container port C | 2 (u16 LE) |
@@ -562,22 +562,24 @@ ever forwarded to the container.
 The proxy checks the signature after the cheap checks (format, length, declaration digest, lease, C = declared port)
 and before any chain read beyond the cached view.
 
-### 3a. The declaration, when the Agent does not have it
+### 3a. The declaration reaches the Agent through the lease's mailbox
 
-The opening is 73 fixed bytes and carries only the declaration's digest. A declaration with its composite signature is
-several kilobytes, so it cannot ride in the opening. The exchange after the gateway's signature verifies is:
+The gateway cannot be the way the Agent learns a declaration: the gateway finds the public port only in the lease's
+record, and that record exists only once the Agent knows the declaration. So the tenant gives the declaration to the
+Agent directly, through the mailbox of the lease:
 
-1. The proxy answers `declaration unknown` (a single byte `0x03`) when the Agent's table does not hold that digest.
-2. The gateway sends the declaration: a u16 big-endian length, then the exact bytes, at most 8 KiB. (The declaration's
-   own integers stay big-endian, as in Amendment 2.)
-3. The proxy hands the declaration to the Agent, which checks it: the gateway named is the gateway that signed the
-   opening; the genesis; the consumer of the lease; the composite signature; the expiry; the revision against the highest kept.
-   On success the Agent updates its table and the proxy answers the opening again.
-4. The gateway then opens again on a new connection, so the nonce of section 3 is new.
+- The tenant's tool signs one declaration per gateway, and renews it. It puts the declaration in the mailbox of the
+  lease on a route of its own, next to the log grant (`/envelopes/{lease_id}/ingress`), sealed to the Agent's key, so the
+  mailbox learns neither the gateway's name nor the declaration.
+- Only the lease's consumer writes. One size limit: 8 KiB per declaration. At most 4 declarations per lease. Off by default.
+- The Agent pulls them with its other envelopes. It checks each one, the cheap checks first and the composite signature
+  last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision. It keeps the highest revision
+  per (lease, gateway), fills its table, opens the port and publishes the record.
+- A withdrawal arrives the same way, so it does not wait for the expiry.
+- One lease has one container port C: a declaration for another gateway with another port is refused, because the
+  record carries one container_port.
 
-The digest is taken over the exact bytes sent, signature included. The same revision with other bytes is refused, as the
-gateway already refuses it. Limits: one costly check at a time per gateway, and at most 6 declarations per gateway per
-minute. The Agent runs one such check at a time for all gateways.
+Nothing large goes on the public port, and no costly check runs there. The gateway's opening stays 73 bytes.
 
 ### 4. Two ports, two fields
 
@@ -588,7 +590,7 @@ Record format version 2 (Amendment 3's record is version 1 and an old reader mus
 `port` equals the port in `host_port` and equals P, and `container_port` equals the declaration's port. The gateway
 compares C with the declaration before it opens a route.
 
-### 5. The right container, every time
+### 5. The right container, every time (the check itself is done by the Agent, section 9b)
 
 The container id comes from the Agent's own record of the lease, never from a fresh lookup by name. The address must lie
 on a workload bridge. After connecting, and before any byte is forwarded, the proxy checks that the same container id is
@@ -626,7 +628,7 @@ lifetime (1 hour).
 The Agent holds the provider's key and reaches the Docker API, which is root-equivalent, and it has CAP_NET_ADMIN. A flood on a
 public port must not slow its heartbeats, stops or lease confirmations. So the relay is its own small binary, started
 from the start with none of those: no provider key, no Docker access, no capability. The Agent gives it the admitted
-table over a local socket: lease, P, container address, C, admitted gateway, declaration digest, lease end. The Agent can
+table over a local socket (the table of section 9a, in full; this list is a summary of it). The Agent can
 close one lease or everything. The relay closes everything if it loses the Agent. The challenge proof (`0x01`) is passed to
 the Agent, which signs the answer.
 
@@ -676,9 +678,9 @@ deregistered gateway with a connection open; a lease that ends mid-connection; a
 another tenant; an Agent restart; the chain stopping; one gateway trying to take every place; bytes sent straight after the
 opening (forwarded once, none lost); no connection to the container before the checks pass.
 
-Also: a declaration larger than 8 KiB; a declaration with one changed byte (the digest is different
-and the Agent refuses it); a relay asking for a proof of a text outside the table; a socket from another uid; more than 6
-declarations a minute from one gateway.
+Also: a declaration larger than 8 KiB in the mailbox; a declaration with one changed byte (the Agent refuses it); a declaration
+from another consumer; a withdrawal that arrives in the mailbox before its expiry; a second container port for the same lease;
+a relay asking for a proof of a text outside the table; a socket from another uid; a relay that sends bytes to a closed or unknown digest.
 
 ### Test vectors
 
