@@ -185,7 +185,7 @@ func meaningOf(status int, reply string) string {
 
 func postIngress(base string, body []byte) (int, string, error) {
 	base = strings.TrimRight(base, "/")
-	if !strings.HasPrefix(base, "https://") && !strings.HasPrefix(base, "http://127.0.0.1") && !strings.HasPrefix(base, "http://localhost") {
+	if err := checkHTTPSOrLoopback(base); err != nil {
 		return 0, "", errors.New("the intake must be https, or loopback http for tests")
 	}
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

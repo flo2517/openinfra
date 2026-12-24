@@ -173,24 +173,87 @@ func TestWithdrawalIsALaterRevisionThatEndsAtTheHead(t *testing.T) {
 func TestRevisionGoesUpEvenWithTheStateLost(t *testing.T) {
 	now := uint64(1_800_000_000_000)
 	cases := []struct {
-		name              string
-		state, held, want uint64
+		name        string
+		floor, want uint64
 	}{
-		{"no state, nothing held: the clock", 0, 0, now},
-		{"the state holds a later revision than the clock", now + 50, 0, now + 51},
-		{"the mailbox holds a later revision", 0, now + 9, now + 10},
-		{"both below the clock", now - 5, now - 7, now},
+		{"nothing held: the clock", 0, now},
+		{"the highest held revision is below the clock", now - 7, now},
+		{"the highest held revision is above the clock", now + 50, now + 51},
 	}
 	for _, c := range cases {
-		if got := ingressRevision(now, c.state, c.held); got != c.want {
-			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		got, err := ingressRevision(now, c.floor)
+		if err != nil || got != c.want {
+			t.Errorf("%s: got %d, %v; want %d", c.name, got, err, c.want)
 		}
 	}
-	// A revision written after a lost state is still above one written before it.
-	earlier := ingressRevision(now, 0, 0)
-	later := ingressRevision(now+1, 0, earlier)
+	earlier, _ := ingressRevision(now, 0)
+	later, _ := ingressRevision(now+1, earlier)
 	if later <= earlier {
 		t.Fatalf("a later revision (%d) is not above the earlier one (%d)", later, earlier)
+	}
+}
+
+// TestAFloorFarAheadOfTheClockStopsThePublish: a revision near the top of the range is never
+// chosen automatically, so one bad record cannot lock a slot and gateway for good.
+func TestAFloorFarAheadOfTheClockStopsThePublish(t *testing.T) {
+	now := uint64(1_800_000_000_000)
+	if _, err := ingressRevision(now, ^uint64(0)-5); err == nil {
+		t.Fatal("a revision near the top of the u64 range was chosen")
+	}
+	if _, err := ingressRevision(now, now+ingressRevisionSlackMillis+1); err == nil {
+		t.Fatal("a floor beyond the slack was accepted")
+	}
+}
+
+// TestAFrameThatDoesNotVerifyIsNotCounted: the mailbox's frame is checked against the wallet
+// before its revision is used.
+func TestAFrameThatDoesNotVerifyIsNotCounted(t *testing.T) {
+	f := newMailboxFixture(t)
+	d := f.declare(t, "shop", 40, 5000)
+	frame, _ := f.build(t, d, 0, 4_000_000_000)
+	consumer := [32]byte(f.consumer.Public().(ed25519.PublicKey))
+	ok := ingressSlotView{Slot: 0, Held: true, Revision: 40, Frame: frame}
+	if err := verifyIngressView(ok, f.genesis, f.lease, consumer); err != nil {
+		t.Fatalf("a frame of this wallet does not verify: %v", err)
+	}
+	forged := append([]byte(nil), frame...)
+	forged[len(forged)-1] ^= 0xff
+	bad := ingressSlotView{Slot: 0, Held: true, Revision: 40, Frame: forged}
+	if err := verifyIngressView(bad, f.genesis, f.lease, consumer); err == nil {
+		t.Fatal("a changed frame was counted")
+	}
+}
+
+// TestALostMailboxDoesNotFreeALiveSlot: a slot the mailbox shows empty is still taken while this
+// tool's record for it is live.
+func TestALostMailboxDoesNotFreeALiveSlot(t *testing.T) {
+	gw := [32]byte{0x67}
+	now := uint64(1_000)
+	state := ingressState{Slots: map[string]ingressSlotRecord{
+		"0": {Gateway: hex.EncodeToString(bytes.Repeat([]byte{0x11}, 32)), Revision: 9, NotAfter: now + 100},
+		"1": {Gateway: hex.EncodeToString(bytes.Repeat([]byte{0x22}, 32)), Revision: 9, NotAfter: now - 1},
+	}}
+	views := make([]ingressSlotView, ingressSlotCount)
+	got, err := chooseIngressSlot(ingressSend{slot: -1, gateway: gw}, state, views, now)
+	if err != nil || got != 1 {
+		t.Fatalf("a live record was freed, or an ended one was not: got %d, %v", got, err)
+	}
+	if occupiedIngressSlot(0, state, views, now) != true {
+		t.Fatal("a live record with an empty mailbox slot was counted as free")
+	}
+}
+
+// TestTheLoopbackRuleReadsTheHost: a loopback-looking name with another host is refused.
+func TestTheLoopbackRuleReadsTheHost(t *testing.T) {
+	for _, bad := range []string{"http://127.0.0.1.example.com:8080", "http://203.0.113.9", "ftp://127.0.0.1"} {
+		if checkHTTPSOrLoopback(bad) == nil {
+			t.Errorf("%s was accepted", bad)
+		}
+	}
+	for _, good := range []string{"https://mb.example", "http://127.0.0.1:8080", "http://localhost:9"} {
+		if err := checkHTTPSOrLoopback(good); err != nil {
+			t.Errorf("%s was refused: %v", good, err)
+		}
 	}
 }
 
@@ -212,24 +275,24 @@ func TestSlotChoiceKeepsAGatewaysSlotAndFillsTheFreeOne(t *testing.T) {
 	views := empty()
 	views[0].Held = true
 	s := ingressSend{slot: -1, gateway: gw}
-	if got, err := chooseIngressSlot(s, state, views); err != nil || got != 2 {
+	if got, err := chooseIngressSlot(s, state, views, 0); err != nil || got != 2 {
 		t.Fatalf("the gateway's own slot: got %d, %v", got, err)
 	}
 	s.gateway = [32]byte{0x99}
-	if got, err := chooseIngressSlot(s, state, views); err != nil || got != 1 {
+	if got, err := chooseIngressSlot(s, state, views, 0); err != nil || got != 1 {
 		t.Fatalf("a new gateway takes the first free slot: got %d, %v", got, err)
 	}
 	full := empty()
 	for i := range full {
 		full[i].Held = true
 	}
-	if _, err := chooseIngressSlot(s, state, full); err == nil || !strings.Contains(err.Error(), "withdraw one") {
+	if _, err := chooseIngressSlot(s, state, full, 0); err == nil || !strings.Contains(err.Error(), "withdraw one") {
 		t.Fatalf("a full lease did not say how to free a slot: %v", err)
 	}
-	if got, err := chooseIngressSlot(ingressSend{slot: 3}, state, full); err != nil || got != 3 {
+	if got, err := chooseIngressSlot(ingressSend{slot: 3}, state, full, 0); err != nil || got != 3 {
 		t.Fatalf("an explicit slot is taken: got %d, %v", got, err)
 	}
-	if _, err := chooseIngressSlot(ingressSend{slot: 4}, state, full); err == nil {
+	if _, err := chooseIngressSlot(ingressSend{slot: 4}, state, full, 0); err == nil {
 		t.Fatal("slot 4 was accepted")
 	}
 }
@@ -442,14 +505,14 @@ func TestWithdrawFindsTheGatewaysSlotAndNeedsOne(t *testing.T) {
 		"3": {Gateway: hex.EncodeToString(gw[:]), Revision: 5, Withdrawn: true},
 	}}
 	views := make([]ingressSlotView, ingressSlotCount)
-	if got, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1, gateway: gw}, state, views); err != nil || got != 1 {
+	if got, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1, gateway: gw}, state, views, 0); err != nil || got != 1 {
 		t.Fatalf("withdraw by gateway: got %d, %v", got, err)
 	}
-	if _, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1}, state, views); err == nil {
+	if _, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1}, state, views, 0); err == nil {
 		t.Fatal("a withdrawal with neither a slot nor a gateway was accepted")
 	}
 	other := [32]byte{0x99}
-	if _, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1, gateway: other}, state, views); err == nil {
+	if _, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1, gateway: other}, state, views, 0); err == nil {
 		t.Fatal("a withdrawal for a gateway with no declaration was accepted")
 	}
 }

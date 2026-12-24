@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -53,9 +54,13 @@ const (
 // ingressSlotRecord is what this tool remembers about one slot: the gateway it declared, the
 // last revision it wrote, and the signed declaration (for a withdrawal, which replaces it).
 type ingressSlotRecord struct {
-	Gateway     string      `json:"gateway"`
-	Revision    uint64      `json:"revision"`
-	Withdrawn   bool        `json:"withdrawn,omitempty"`
+	Gateway   string `json:"gateway"`
+	Revision  uint64 `json:"revision"`
+	NotAfter  uint64 `json:"not_after,omitempty"`
+	Withdrawn bool   `json:"withdrawn,omitempty"`
+	// Pending is set before the PUT and cleared once the mailbox accepts it. A PUT that
+	// timed out leaves the record pending, so it can still be withdrawn.
+	Pending     bool        `json:"pending,omitempty"`
 	Declaration ingressFile `json:"declaration"`
 }
 
@@ -96,17 +101,20 @@ func saveIngressState(path string, st ingressState) error {
 	return writeStateAtomic(path, append(blob, '\n'))
 }
 
-// ingressRevision picks the revision of a new frame: the clock in milliseconds, or one above
-// what this tool wrote or the mailbox holds, whichever is larger.
-func ingressRevision(nowMillis, stateRevision, heldRevision uint64) uint64 {
-	r := nowMillis
-	if stateRevision+1 > r {
-		r = stateRevision + 1
+// ingressRevisionSlackMillis bounds how far above the clock a revision may sit. A floor
+// beyond it is refused, so nothing pushes the tenant toward the top of the u64 range.
+const ingressRevisionSlackMillis = 24 * 3600 * 1000
+
+// ingressRevision picks a revision above floor, the highest revision held for any slot of the
+// lease (the Agent keeps a floor per gateway, so a gateway may move slots), and not below the clock.
+func ingressRevision(nowMillis, floor uint64) (uint64, error) {
+	if floor > nowMillis+ingressRevisionSlackMillis {
+		return 0, fmt.Errorf("a revision %d is recorded far ahead of this clock (%d ms). No declaration is sent: check the clock and the state file", floor, nowMillis)
 	}
-	if heldRevision+1 > r {
-		r = heldRevision + 1
+	if floor+1 > nowMillis {
+		return floor + 1, nil
 	}
-	return r
+	return nowMillis, nil
 }
 
 // ingressBuild is one declaration turned into the bytes the mailbox receives.
@@ -161,11 +169,45 @@ func withdrawalOf(d gateway.IngressDeclaration, revision, head uint64) gateway.I
 
 // ingressSlotURL is one slot's route on the mailbox.
 func ingressSlotURL(mailbox string, lease uint64, slot int) (string, error) {
-	base := strings.TrimRight(mailbox, "/")
-	if !strings.HasPrefix(base, "https://") && !strings.HasPrefix(base, "http://127.0.0.1") && !strings.HasPrefix(base, "http://localhost") {
-		return "", errors.New("the mailbox must be https, or loopback http for tests")
+	if err := checkHTTPSOrLoopback(mailbox); err != nil {
+		return "", err
 	}
+	base := strings.TrimRight(mailbox, "/")
 	return base + "/envelopes/" + strconv.FormatUint(lease, 10) + "/ingress/" + strconv.Itoa(slot), nil
+}
+
+// checkHTTPSOrLoopback accepts https, or http to exactly 127.0.0.1 or localhost. It parses the
+// URL, so a host such as 127.0.0.1.example.com is refused.
+func checkHTTPSOrLoopback(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("the mailbox must be an absolute URL")
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if host := u.Hostname(); host == "127.0.0.1" || host == "localhost" {
+			return nil
+		}
+	}
+	return errors.New("the mailbox must be https, or loopback http for tests")
+}
+
+// verifyIngressView checks a frame the mailbox returned, against this wallet, before its
+// revision is used: a frame that does not verify is not counted.
+func verifyIngressView(v ingressSlotView, genesis [32]byte, lease uint64, consumer [32]byte) error {
+	if !v.Held {
+		return nil
+	}
+	parsed, ok := envelopesig.VerifyIngressFrame(genesis, lease, consumer, v.Frame)
+	if !ok {
+		return errors.New("the frame does not verify against this wallet")
+	}
+	if int(parsed.Slot) != v.Slot {
+		return errors.New("the frame is signed for another slot")
+	}
+	return nil
 }
 
 // ingressSlotView is what the mailbox holds in one slot. Its gateway is sealed and not shown.
@@ -402,6 +444,7 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	defer chain.wipe()
 	step("1/7 genesis pinned, lease %d read at block %d, consumer matches the wallet", s.lease, chain.head)
 	consumerKey, ck := chain.consumer, chain.ck
+	consumer := [32]byte(consumerKey.Public().(ed25519.PublicKey))
 	if !s.withdraw {
 		if chain.lease.State != leaseStateActive {
 			return fmt.Errorf("lease %d is not active (state %d): nothing is sent", s.lease, chain.lease.State)
@@ -427,24 +470,41 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 		if err != nil {
 			return err
 		}
+		if err := verifyIngressView(views[n], chain.genesis, s.lease, consumer); err != nil {
+			return fmt.Errorf("slot %d: %w; nothing is sent", n, err)
+		}
+	}
+	nowMillis := uint64(time.Now().UnixMilli())
+	nowUnix := uint64(time.Now().Unix())
+
+	// The highest revision held for any slot, in the mailbox (verified above) or in this tool's
+	// state. A new revision must be above all of them, not only the chosen slot's.
+	var floor uint64
+	for n := 0; n < ingressSlotCount; n++ {
+		if views[n].Held {
+			floor = max64(floor, views[n].Revision)
+		}
+		if r, ok := state.Slots[strconv.Itoa(n)]; ok {
+			floor = max64(floor, r.Revision)
+		}
 	}
 
-	slot, err := chooseIngressSlot(s, state, views)
+	slot, err := chooseIngressSlot(s, state, views, nowUnix)
 	if err != nil {
 		return err
 	}
-	record, hadRecord := state.Slots[strconv.Itoa(slot)]
-	var stateRevision uint64
-	if hadRecord {
-		stateRevision = record.Revision
-	}
-	heldRevision := views[slot].Revision
+	key := strconv.Itoa(slot)
+	record, hadRecord := state.Slots[key]
+	prevRecord, hadPrevRecord := state.Slots[key]
 
 	revision := s.revision
 	if revision == 0 {
-		revision = ingressRevision(uint64(time.Now().UnixMilli()), stateRevision, heldRevision)
-	} else if revision <= stateRevision || (views[slot].Held && revision <= heldRevision) {
-		return fmt.Errorf("--revision %d is not above the slot's current revision (%d): the mailbox would refuse it", revision, max64(stateRevision, heldRevision))
+		revision, err = ingressRevision(nowMillis, floor)
+		if err != nil {
+			return err
+		}
+	} else if revision <= floor {
+		return fmt.Errorf("--revision %d is not above the highest revision held for this lease (%d): the mailbox would refuse it", revision, floor)
 	}
 
 	var d gateway.IngressDeclaration
@@ -484,38 +544,68 @@ func runIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) er
 	}
 	step("3/7 declaration sealed to the provider's key; frame signed by the consumer; PUT signed")
 
+	// The state is written before the PUT, marked pending, so a PUT that times out can still be
+	// settled later. Nothing is lost if the process stops between the two.
+	state.Slots[key] = ingressSlotRecord{
+		Gateway: gatewayHex, Revision: revision, NotAfter: notAfter, Withdrawn: s.withdraw,
+		Pending: true, Declaration: ingressFileOf(signed),
+	}
+	if err := saveIngressState(s.statePath, state); err != nil {
+		return fmt.Errorf("the state file was not written, so nothing was sent: %w", err)
+	}
+	step("4/7 state file records slot %d as pending", slot)
+
 	status, reply, err := putIngressSlot(ctx, &http.Client{Timeout: 15 * time.Second}, s.mailbox, s.lease, slot, frame, put)
 	if err != nil {
-		return err
+		return fmt.Errorf("slot %d: the PUT did not finish (%v). The slot stays marked pending in the state file, because the mailbox may have stored the frame. Settle it with `tenantctl ingress withdraw --slot %d` or declare again", slot, err, slot)
 	}
 	if status < 200 || status >= 300 {
-		step("4/7 mailbox refused the frame (HTTP %d)", status)
-		return fmt.Errorf("slot %d: %s", slot, explainIngressRefusal(status, reply))
+		// The mailbox said no, so nothing is stored: the previous record comes back.
+		if hadPrevRecord {
+			state.Slots[key] = prevRecord
+		} else {
+			delete(state.Slots, key)
+		}
+		if err := saveIngressState(s.statePath, state); err != nil {
+			return fmt.Errorf("slot %d refused, and the state file was not restored: %w", slot, err)
+		}
+		step("5/7 mailbox refused the frame: HTTP %d, reply %q", status, reply)
+		return fmt.Errorf("slot %d: %s (mailbox replied %q)", slot, explainIngressRefusal(status, reply), reply)
 	}
-	step("4/7 mailbox accepted the frame (HTTP %d)", status)
+	step("5/7 mailbox answered HTTP %d, reply %q", status, reply)
 
-	state.Slots[strconv.Itoa(slot)] = ingressSlotRecord{
-		Gateway: gatewayHex, Revision: revision, Withdrawn: s.withdraw,
-		Declaration: ingressFileOf(signed),
-	}
+	rec := state.Slots[key]
+	rec.Pending = false
+	state.Slots[key] = rec
 	if err := saveIngressState(s.statePath, state); err != nil {
 		return fmt.Errorf("the mailbox accepted slot %d, but the state file was not written: %w", slot, err)
 	}
-	step("5/7 state file written: slot %d, gateway %s, revision %d", slot, gatewayHex, revision)
+	step("6/7 state file: slot %d, gateway %s, revision %d, not pending", slot, gatewayHex, revision)
 	if s.withdraw {
-		fmt.Printf("slot %d withdrawn: revision %d, the route stops at block %d (the head).\n", slot, revision, chain.head)
+		fmt.Printf("slot %d: the withdrawal (revision %d, expiry at block %d) is stored in the mailbox. The route stops once the Agent reads it.\n", slot, revision, chain.head)
 	} else {
-		fmt.Printf("slot %d accepted: gateway %s, port %d, revision %d, expiry block %d, frame valid until unix %d.\n",
+		fmt.Printf("slot %d: stored in the mailbox: gateway %s, port %d, revision %d, expiry block %d, frame valid until unix %d.\n",
 			slot, gatewayHex, s.port, revision, s.expiry, notAfter)
 		if views[slot].Held && !(hadRecord && record.Gateway == gatewayHex) {
 			fmt.Printf("note: slot %d held a declaration for another gateway, which this one replaces.\n", slot)
 		}
 	}
+	step("7/7 done")
 	return nil
 }
 
+// occupiedIngressSlot reports whether a slot holds a live declaration: one the mailbox holds, or
+// one this tool recorded that has not ended. A mailbox that lost its memory does not free it.
+func occupiedIngressSlot(n int, state ingressState, views []ingressSlotView, nowUnix uint64) bool {
+	if views[n].Held {
+		return true
+	}
+	r, ok := state.Slots[strconv.Itoa(n)]
+	return ok && !r.Withdrawn && r.NotAfter > nowUnix
+}
+
 // chooseIngressSlot picks the slot for a publish or withdrawal.
-func chooseIngressSlot(s ingressSend, state ingressState, views []ingressSlotView) (int, error) {
+func chooseIngressSlot(s ingressSend, state ingressState, views []ingressSlotView, nowUnix uint64) (int, error) {
 	if s.slot >= 0 {
 		if s.slot >= ingressSlotCount {
 			return 0, fmt.Errorf("--slot must be 0 to %d", ingressSlotCount-1)
@@ -543,11 +633,11 @@ func chooseIngressSlot(s ingressSend, state ingressState, views []ingressSlotVie
 		}
 	}
 	for n := 0; n < ingressSlotCount; n++ {
-		if !views[n].Held {
+		if !occupiedIngressSlot(n, state, views, nowUnix) {
 			return n, nil
 		}
 	}
-	return 0, errors.New("all four slots of this lease hold a declaration: withdraw one with `tenantctl ingress unpublish --slot <n>`, or pick a slot with --slot to replace it")
+	return 0, errors.New("all four slots of this lease hold a live declaration: withdraw one with `tenantctl ingress withdraw --slot <n>`, or pick a slot with --slot to replace it")
 }
 
 func max64(a, b uint64) uint64 {
