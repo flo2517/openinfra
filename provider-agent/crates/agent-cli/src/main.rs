@@ -1773,6 +1773,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             verifier,
                             &local_state,
                             account,
+                            pause_gate.clone(),
                         )
                         .await?;
                         handler = handler.with_database_admission(admission);
@@ -5218,12 +5219,16 @@ async fn managed_database_admission(
     verifier: &Arc<dyn agent_chain::verifier::ChainVerifier>,
     local_state: &Arc<LocalState>,
     account: [u8; 32],
+    pause_gate: agent_core::gate::Gate,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
-    let engine = agent_executor::BollardEngine::connect()
-        .map_err(|error| anyhow::anyhow!("connect to Docker for managed databases: {error}"))?;
+    // The same pause gate as the Agent's, so a snapshot's pause stops a database start too (DP42),
+    // and the same probe image as the Agent's own engine.
+    let engine = agent_executor::BollardEngine::connect_with_gate(pause_gate)
+        .map_err(|error| anyhow::anyhow!("connect to Docker for managed databases: {error}"))?
+        .with_probe_image(settings.isolation_probe_image.clone());
     let policy = agent_executor::TenantNetworkPolicy::from_settings(settings).map_err(|error| {
         anyhow::anyhow!("the tenant network policy for managed databases: {error}")
     })?;
