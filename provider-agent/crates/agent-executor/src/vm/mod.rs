@@ -348,6 +348,7 @@ impl VmExecutor {
             egress_mbps: request.egress_mbps,
             rate_limited: false,
             lease_end: Some(request.lease_end),
+            first_lease_end: None,
             // ADR-034 §5: Cinder volumes and VM boot disks are
             // deliberately separate mechanisms -- attaching a Cinder
             // volume to a VM workload is out of scope (ADR-034 §8), and
@@ -2704,7 +2705,7 @@ mod tests {
         assert_eq!(stopped, vec![request.workload_id.clone()]);
         // It ran until its term ended (ADR-039 Amendment 7).
         assert_eq!(
-            state.term_ends().expect("marks"),
+            crate::tests::marks_of(state),
             vec![(request.workload_id.clone(), 7)]
         );
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);

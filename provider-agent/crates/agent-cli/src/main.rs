@@ -2116,6 +2116,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         _ => None,
     };
 
+    // ADR-028 Amendment 1: a lease's end is estimated again while its chain can be read.
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        tokio::spawn(
+            agent_api::leaseclock::LeaseClock::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                account,
+            )
+            .run(),
+        );
+    }
+
     // ADR-039 Amendment 7: the signed stop of a workload whose term ended.
     if let (Some(verifier), Some(account), Some(emitter)) = (
         chain_verifier.as_ref(),

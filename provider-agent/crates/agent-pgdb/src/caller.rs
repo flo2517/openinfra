@@ -715,6 +715,7 @@ fn database_record(
         egress_mbps: 0,
         rate_limited: false,
         lease_end: Some(lease_end),
+        first_lease_end: None,
         gpu_devices: Vec::new(),
         volume_mounts: vec![VolumeMount {
             volume_name: spec.volume_name.clone(),
