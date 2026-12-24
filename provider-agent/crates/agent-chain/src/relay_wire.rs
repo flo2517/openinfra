@@ -1,0 +1,240 @@
+//! The Agent's side of the ingress relay socket (ADR-069 Amendment 5, section 3a).
+//!
+//! Each message is a u32 big-endian length, then JSON: the same frames the relay reads in
+//! `control-plane/internal/ingressrelay/agent.go`. A set line carries the lease's route; a remove
+//! names the lease and the gateway whose line ends (LH25). The relay refuses a line with no
+//! expiry or no container port, so this writer refuses them too, before anything is sent.
+
+use serde::Serialize;
+
+/// One route the Agent gives the relay: where the container listens and which gateway may use it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayLine {
+    pub lease: u64,
+    pub host_port: String,
+    pub container: String,
+    pub container_id: String,
+    pub container_port: u16,
+    pub genesis: [u8; 32],
+    pub provider: [u8; 32],
+    pub gateway: [u8; 32],
+    pub gateway_key: [u8; 32],
+    pub digest: [u8; 32],
+    /// The declaration's not_after in Unix seconds. Zero is refused: a line must end.
+    pub expires: i64,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RelayWireError {
+    #[error("the host:port is empty")]
+    EmptyHostPort,
+    #[error("the container port is zero")]
+    ZeroContainerPort,
+    #[error("the line has no expiry")]
+    NoExpiry,
+    #[error("the frame is larger than the relay accepts")]
+    TooLarge,
+}
+
+#[derive(Serialize)]
+struct WireLine<'a> {
+    lease: u64,
+    host_port: &'a str,
+    container: &'a str,
+    container_id: &'a str,
+    container_port: u16,
+    genesis: String,
+    provider: String,
+    gateway: String,
+    gateway_key: String,
+    digest: String,
+    expires: i64,
+}
+
+#[derive(Serialize)]
+struct SetMessage<'a> {
+    op: &'static str,
+    line: WireLine<'a>,
+}
+
+#[derive(Serialize)]
+struct RemoveMessage {
+    op: &'static str,
+    lease: u64,
+    gateway: String,
+}
+
+/// The largest JSON the relay reads in one frame (RW1). Above it the relay drops the whole link.
+pub const MAX_RELAY_FRAME: usize = 8 << 10;
+/// The longest host:port the relay accepts (RW1).
+pub const MAX_HOST_PORT: usize = 64;
+
+fn frame(json: &[u8]) -> Result<Vec<u8>, RelayWireError> {
+    if json.len() > MAX_RELAY_FRAME {
+        return Err(RelayWireError::TooLarge);
+    }
+    let len = u32::try_from(json.len()).map_err(|_| RelayWireError::TooLarge)?;
+    let mut out = Vec::with_capacity(4 + json.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(json);
+    Ok(out)
+}
+
+/// The frame that sets or replaces one route. Refuses a line the relay would refuse.
+pub fn set_frame(line: &RelayLine) -> Result<Vec<u8>, RelayWireError> {
+    if line.host_port.is_empty() || line.host_port.len() > MAX_HOST_PORT {
+        return Err(RelayWireError::EmptyHostPort);
+    }
+    if line.container_port == 0 {
+        return Err(RelayWireError::ZeroContainerPort);
+    }
+    // RW3: an end at or below zero is no end at all.
+    if line.expires <= 0 {
+        return Err(RelayWireError::NoExpiry);
+    }
+    let message = SetMessage {
+        op: "set",
+        line: WireLine {
+            lease: line.lease,
+            host_port: &line.host_port,
+            container: &line.container,
+            container_id: &line.container_id,
+            container_port: line.container_port,
+            genesis: hex::encode(line.genesis),
+            provider: hex::encode(line.provider),
+            gateway: hex::encode(line.gateway),
+            gateway_key: hex::encode(line.gateway_key),
+            digest: hex::encode(line.digest),
+            expires: line.expires,
+        },
+    };
+    frame(&serde_json::to_vec(&message).expect("a set message always serialises"))
+}
+
+/// The frame that ends one gateway's line of a lease (and only that line).
+pub fn remove_frame(lease: u64, gateway: &[u8; 32]) -> Result<Vec<u8>, RelayWireError> {
+    let message = RemoveMessage {
+        op: "remove",
+        lease,
+        gateway: hex::encode(gateway),
+    };
+    frame(&serde_json::to_vec(&message).expect("a remove message always serialises"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line() -> RelayLine {
+        RelayLine {
+            lease: 7,
+            host_port: "10.0.0.5:30080".into(),
+            container: "web".into(),
+            container_id: "abc123".into(),
+            container_port: 8080,
+            genesis: [1; 32],
+            provider: [2; 32],
+            gateway: [3; 32],
+            gateway_key: [4; 32],
+            digest: [5; 32],
+            expires: 1_900_000_000,
+        }
+    }
+
+    fn body(frame: &[u8]) -> serde_json::Value {
+        let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            len,
+            frame.len() - 4,
+            "the length prefix is the JSON's length"
+        );
+        serde_json::from_slice(&frame[4..]).unwrap()
+    }
+
+    #[test]
+    fn a_set_frame_carries_every_field_the_relay_reads() {
+        let v = body(&set_frame(&line()).unwrap());
+        assert_eq!(v["op"], "set");
+        let l = &v["line"];
+        assert_eq!(l["lease"], 7);
+        assert_eq!(l["host_port"], "10.0.0.5:30080");
+        assert_eq!(l["container_port"], 8080);
+        assert_eq!(l["genesis"], hex::encode([1u8; 32]));
+        assert_eq!(l["gateway_key"], hex::encode([4u8; 32]));
+        assert_eq!(l["digest"], hex::encode([5u8; 32]));
+        assert_eq!(l["expires"], 1_900_000_000);
+    }
+
+    #[test]
+    fn a_line_the_relay_would_refuse_is_not_sent() {
+        let mut no_end = line();
+        no_end.expires = 0;
+        assert_eq!(set_frame(&no_end), Err(RelayWireError::NoExpiry));
+        let mut no_port = line();
+        no_port.container_port = 0;
+        assert_eq!(set_frame(&no_port), Err(RelayWireError::ZeroContainerPort));
+        let mut no_host = line();
+        no_host.host_port.clear();
+        assert_eq!(set_frame(&no_host), Err(RelayWireError::EmptyHostPort));
+    }
+
+    #[test]
+    fn a_remove_frame_names_the_lease_and_the_gateway() {
+        let v = body(&remove_frame(7, &[3; 32]).unwrap());
+        assert_eq!(v["op"], "remove");
+        assert_eq!(v["lease"], 7);
+        assert_eq!(v["gateway"], hex::encode([3u8; 32]));
+    }
+}
+
+#[cfg(test)]
+mod shared_vector_tests {
+    use super::*;
+
+    /// The frames the relay side wrote (testdata/relay-frames-v1.json, on the relay branch): the
+    /// Agent must write the same bytes for the same values.
+    #[test]
+    fn the_shared_set_and_remove_frames_are_written_byte_for_byte() {
+        let v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/relay-frames-go.json")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(v["set_body_json"].as_str().unwrap()).unwrap();
+        let l = &body["line"];
+        let key32 = |k: &str| -> [u8; 32] {
+            hex::decode(l[k].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let line = RelayLine {
+            lease: l["lease"].as_u64().unwrap(),
+            host_port: l["host_port"].as_str().unwrap().into(),
+            container: l["container"].as_str().unwrap().into(),
+            container_id: l["container_id"].as_str().unwrap().into(),
+            container_port: l["container_port"].as_u64().unwrap() as u16,
+            genesis: key32("genesis"),
+            provider: key32("provider"),
+            gateway: key32("gateway"),
+            gateway_key: key32("gateway_key"),
+            digest: key32("digest"),
+            expires: l["expires"].as_i64().unwrap(),
+        };
+        assert_eq!(
+            hex::encode(set_frame(&line).unwrap()),
+            v["set_frame_hex"].as_str().unwrap(),
+            "the set frame is the relay's byte for byte"
+        );
+
+        let remove = hex::decode(v["remove_frame_hex"].as_str().unwrap()).unwrap();
+        let rbody: serde_json::Value = serde_json::from_slice(&remove[4..]).unwrap();
+        let gateway: [u8; 32] = hex::decode(rbody["gateway"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            hex::encode(remove_frame(rbody["lease"].as_u64().unwrap(), &gateway).unwrap()),
+            v["remove_frame_hex"].as_str().unwrap(),
+            "the remove frame is the relay's byte for byte"
+        );
+    }
+}

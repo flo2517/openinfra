@@ -256,8 +256,21 @@ pub fn parse_declaration(plain: &[u8]) -> Result<IngressDeclaration, SlotError> 
 /// whose expiry block has passed). A withdrawal moves the floors and is not a declaration (LH28).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
-    Declared(Box<IngressDeclaration>),
-    Withdrawn,
+    Declared(Box<DeclaredSlot>),
+    /// A withdrawal: the gateway whose route ends (section 3a).
+    Withdrawn {
+        gateway: [u8; 32],
+    },
+}
+
+/// A declaration the reader accepted, with the SHA-256 of the payload bytes it opened: the digest
+/// the gateway's opening names (ADR-069 Amendment 5, section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredSlot {
+    pub declaration: IngressDeclaration,
+    pub payload_digest: [u8; 32],
+    /// The frame's not_after, in Unix seconds: the route's end on the relay.
+    pub not_after: u64,
 }
 
 /// The floors of this Agent, kept on disk: per (lease, slot) the highest revision with the digest of
@@ -494,15 +507,20 @@ pub fn read_slot(
     let withdrawn = f.not_after <= now || d.expiry <= head_block;
     if withdrawn {
         floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
-        return Ok(ReadOutcome::Withdrawn);
+        return Ok(ReadOutcome::Withdrawn { gateway: d.gateway });
     }
     if standing == Standing::New {
         floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
     }
-    Ok(ReadOutcome::Declared(Box::new(d)))
+    let payload_digest: [u8; 32] = Sha256::digest(&plain).into();
+    Ok(ReadOutcome::Declared(Box::new(DeclaredSlot {
+        declaration: d,
+        payload_digest,
+        not_after: f.not_after,
+    })))
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -641,7 +659,7 @@ mod tests {
     /// The signed declaration of the vector, sealed to a fresh Agent key and framed with its own
     /// revision. A changed revision or expiry would break the composite signature, so the tests use
     /// the vector as it is signed and vary the frame's not_after only.
-    fn sealed_frame(not_after: u64) -> (IngressDeclaration, Vec<u8>, PrivateKey) {
+    pub(crate) fn sealed_frame(not_after: u64) -> (IngressDeclaration, Vec<u8>, PrivateKey) {
         let v = vector("ingress-payload-go.json");
         let frame_vector = vector("ingress-declaration-go.json");
         let seed = hex::decode(frame_vector["seed"].as_str().unwrap()).unwrap();
@@ -733,11 +751,14 @@ mod tests {
         let ReadOutcome::Declared(got) = outcome else {
             panic!("a current declaration was read as withdrawn");
         };
-        assert_eq!(got.label, "shop");
-        assert_eq!(got.lease, lease);
-        assert_eq!(got.revision, revision);
-        assert_eq!(got.port, 8080);
-        assert_eq!(floors.gateway_floor(lease, &got.gateway), revision);
+        assert_eq!(got.declaration.label, "shop");
+        assert_eq!(got.declaration.lease, lease);
+        assert_eq!(got.declaration.revision, revision);
+        assert_eq!(got.declaration.port, 8080);
+        assert_eq!(
+            floors.gateway_floor(lease, &got.declaration.gateway),
+            revision
+        );
         // The same copy read again (a restart) is still current: it is the gateway's newest.
         let again = read_slot(
             &frame,
@@ -769,7 +790,9 @@ mod tests {
             &mut floors,
         )
         .unwrap();
-        assert!(matches!(out, ReadOutcome::Declared(ref x) if x.revision == d.revision));
+        assert!(
+            matches!(out, ReadOutcome::Declared(ref x) if x.declaration.revision == d.revision)
+        );
         let mut restarted = SlotFloors::open(&floors.path).unwrap();
         let again = read_slot(
             &frame,
@@ -808,7 +831,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            ReadOutcome::Withdrawn,
+            ReadOutcome::Withdrawn { gateway: d.gateway },
             "an expired frame is not Ok (LH28)"
         );
         assert_eq!(
@@ -835,7 +858,7 @@ mod tests {
             &mut floors,
         )
         .unwrap();
-        assert_eq!(out, ReadOutcome::Withdrawn);
+        assert!(matches!(out, ReadOutcome::Withdrawn { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
