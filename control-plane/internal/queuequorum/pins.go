@@ -19,10 +19,40 @@ import (
 // queue version (QG37, QG55). One key per provider. A key that is not the pinned one does not
 // vote until repair. A pin is on disk before its key's first vote counts (QG55a).
 type Pins struct {
-	path string
-	mu   sync.Mutex
-	m    map[string]string // "<version>/<provider hex>" -> node key hex
+	path    string
+	genesis [32]byte
+	queueID []byte
+	version uint32
+	newOK   bool // an explicit new-version act (QG58): a first pin above sequence 1 needs it
+	mu      sync.Mutex
+	m       map[string]string // "<version>/<provider hex>" -> node key hex
 }
+
+// Binds reports whether these pins belong to this chain, queue and version (QG58). A producer
+// refuses an entry whose queue is not bound here.
+func (p *Pins) Binds(genesis [32]byte, queueID []byte, version uint32) bool {
+	return p.genesis == genesis && bytes.Equal(p.queueID, queueID) && p.version == version
+}
+
+// HasVersion reports whether the file already holds a pin for the bound version.
+func (p *Pins) HasVersion() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	prefix := strconv.FormatUint(uint64(p.version), 10) + "/"
+	for k := range p.m {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowNewVersion is the explicit act that lets a version with no pins take its first pin at a
+// sequence above 1 (QG58). The producer never sets it.
+func (p *Pins) AllowNewVersion() { p.newOK = true }
+
+// NewVersionAllowed reports whether AllowNewVersion was called.
+func (p *Pins) NewVersionAllowed() bool { return p.newOK }
 
 // PinFileName names the pin file of one queue on one chain (QG55c): two queues, or the same
 // queue on two chains, never share a file.
@@ -38,7 +68,7 @@ func PinFileName(genesis [32]byte, queueID []byte) string {
 // refuses too.
 func OpenPins(dir string, genesis [32]byte, queueID []byte, version uint32, hasEntries bool) (*Pins, error) {
 	path := filepath.Join(dir, PinFileName(genesis, queueID))
-	p := &Pins{path: path, m: map[string]string{}}
+	p := &Pins{path: path, genesis: genesis, queueID: append([]byte(nil), queueID...), version: version, m: map[string]string{}}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		if hasEntries {
