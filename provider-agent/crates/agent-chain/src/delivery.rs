@@ -239,6 +239,16 @@ enum Fetched {
     Settled(DeliveryOutcome),
 }
 
+/// The four ingress slots of one lease as the mailboxes hold them (ADR-069 Amendment 5, section 3a),
+/// with the genesis and the lease's consumer the reader needs to check and open them. Frames are
+/// not opened here: `ingress_slots::read_slot` does that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressSlotFetch {
+    pub genesis: [u8; 32],
+    pub consumer: [u8; 32],
+    pub frames: [Option<Vec<u8>>; 4],
+}
+
 /// The Agent's way to the mailboxes named for a lease, shared by spec delivery
 /// and the mesh's peer records: one HTTP client, the lease's on-chain locators
 /// under the address policy, and the operator's own.
@@ -625,6 +635,87 @@ impl SpecDelivery {
 
     /// The candidate loop shared by every kind of sealed part. `open` checks the frame against the
     /// lease's consumer, opens and parses it, and returns its not_after with the part.
+    /// The four ingress slots of a lease, each the frame of the newest revision any candidate
+    /// mailbox holds (ADR-069 Amendment 5, section 3a). None when the lease is not live here.
+    /// The same signed request and bounded read as every other part (fetch_envelope).
+    pub async fn fetch_ingress_slots(
+        &self,
+        lease_id: u64,
+        this_provider: [u8; 32],
+    ) -> Result<Option<IngressSlotFetch>, ChainError> {
+        let genesis = self.verifier.signing_genesis_hash().await?;
+        // RW7: a failed read is an error, not "not live": the caller must not close lines on it.
+        let view =
+            match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
+                .await
+                .map_err(|e| ChainError::Rpc(format!("lease read for the ingress slots: {e}")))?
+            {
+                Some(view) => view,
+                None => return Ok(None),
+            };
+        if view.provider != this_provider
+            || view.state == agent_core::callerauth::LeaseViewState::Ended
+        {
+            return Ok(None);
+        }
+        let candidates = self.channel.named_for(lease_id).await?;
+        let mut newest: Vec<Option<(u64, Vec<u8>)>> =
+            vec![None; crate::ingress_slots::SLOTS as usize];
+        for slot in 0..crate::ingress_slots::SLOTS {
+            let path = format!("/envelopes/{lease_id}/ingress/{slot}");
+            for candidate in &candidates {
+                let base = &candidate.base;
+                let request = match self
+                    .channel
+                    .request(candidate, reqwest::Method::GET, &path)
+                    .await
+                {
+                    Ok(request) => request,
+                    Err(reason) => {
+                        warn!(lease_id, slot, locator = %base, %reason, "ingress slot locator refused; skipped");
+                        continue;
+                    }
+                };
+                match self.fetch_envelope(base, &path, request).await? {
+                    Fetch::Envelope(frame) => {
+                        // RW6: a frame counts only once its signature checks out for this lease
+                        // and slot; then the newest of the checked frames is kept.
+                        let revision = match crate::ingress_slots::verify_frame(
+                            &frame,
+                            &view.consumer,
+                            &genesis,
+                            lease_id,
+                            slot,
+                        ) {
+                            Ok(f) => f.revision,
+                            Err(reason) => {
+                                warn!(lease_id, slot, locator = %base, %reason, "ingress slot frame refused; skipped");
+                                continue;
+                            }
+                        };
+                        let held = &mut newest[slot as usize];
+                        if held.as_ref().is_none_or(|(r, _)| revision > *r) {
+                            *held = Some((revision, frame));
+                        }
+                    }
+                    Fetch::None | Fetch::Gone => {}
+                    Fetch::Unusable(reason) => {
+                        warn!(lease_id, slot, locator = %base, %reason, "ingress slot unusable; skipped");
+                    }
+                }
+            }
+        }
+        let frames: Vec<Option<Vec<u8>>> = newest.into_iter().map(|f| f.map(|(_, b)| b)).collect();
+        let frames: [Option<Vec<u8>>; 4] = frames
+            .try_into()
+            .expect("SLOTS is 4, so the vector has four entries");
+        Ok(Some(IngressSlotFetch {
+            genesis,
+            consumer: view.consumer,
+            frames,
+        }))
+    }
+
     async fn fetch_part<T>(
         &self,
         lease_id: u64,
