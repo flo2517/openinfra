@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -70,15 +69,14 @@ type Store struct {
 	timeout   time.Duration
 	locator   Locator
 
-	// unanswered are the addresses from records that did not answer, and until
-	// when (a time.Time) they are not tried again.
-	unanswered *sync.Map
+	// looks are the addresses from records that did not answer.
+	looks *looks
 }
 
 // Open prepares the operations the given configuration allows.
 func Open(config Config) (*Store, error) {
 	store := &Store{indexPath: config.IndexPath, root: config.Root, timeout: config.Timeout, locator: config.Locator,
-		unanswered: &sync.Map{}}
+		looks: newLooks()}
 	if config.Key != nil {
 		if config.Keys == nil {
 			return nil, errors.New("tenantobjects: a node key resolver is required to talk to nodes")

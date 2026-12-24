@@ -1,0 +1,288 @@
+{
+  "leaf_bytes": 65536,
+  "commitments": [
+    {
+      "blobs": [
+        {
+          "id": "6400000000000000000000000000000000000000000000000000000000000000",
+          "first": 0,
+          "size": 1,
+          "challenge_root": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
+        }
+      ],
+      "root": "c7d62a3f0d55ea541c8647bfab4ccb40b83bbdf98078eead74a8c5f9e3029611",
+      "leaves": 1,
+      "answers": [
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": []
+        },
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": []
+        },
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": []
+        }
+      ]
+    },
+    {
+      "blobs": [
+        {
+          "id": "6202000000000000000000000000000000000000000000000000000000000000",
+          "first": 2,
+          "size": 9,
+          "challenge_root": "3171ef09ef2fdc316b1654ff9b6307dea8fbfa79f155a46a661ca931d48571e8"
+        },
+        {
+          "id": "6301000000000000000000000000000000000000000000000000000000000000",
+          "first": 1,
+          "size": 131077,
+          "challenge_root": "3629465f533c89bf1a6d8beab94003b95176a26309dbc903db2c930b0da990e4"
+        },
+        {
+          "id": "6400000000000000000000000000000000000000000000000000000000000000",
+          "first": 0,
+          "size": 65536,
+          "challenge_root": "75d3913244a9f7c765bea2770eb800c391c49cc1b62f7ce0ee9c192d1f1b9864"
+        }
+      ],
+      "root": "005deb2da9b0a86714680ba24d4d73c49d3097d24a87ce31dba2548c301730bb",
+      "leaves": 5,
+      "answers": [
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": [
+            {
+              "hash": "59346313980d36bec39b8899222955919d68fcc0bdef8789160f6fb9a05798d5",
+              "leaves": 3,
+              "left": false
+            },
+            {
+              "hash": "d7db6e3290e4e23289e5c1f5049fa3170e8329702549530d380372e119abe13a",
+              "leaves": 1,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "blob_path": [
+            "237356e18b503616912abb8ffaed3a72591e397d4ac294c4637917d48a3f529d",
+            "55dbd394c3bdabd0dccd3dcac6943d00e1f8cf7484c71641b330e148b3a69e29"
+          ],
+          "blob_leaves": 3,
+          "path": [
+            {
+              "hash": "e8f2290b1f19c80016df4c46772c716a869a006db9817186305e7c8de628da3c",
+              "leaves": 1,
+              "left": true
+            },
+            {
+              "hash": "d7db6e3290e4e23289e5c1f5049fa3170e8329702549530d380372e119abe13a",
+              "leaves": 1,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 4,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": [
+            {
+              "hash": "06cc428a31c62614a774667dca9b3669215c8410c0b045a3f1217da6e4d7bab7",
+              "leaves": 4,
+              "left": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "blobs": [
+        {
+          "id": "6004000000000000000000000000000000000000000000000000000000000000",
+          "first": 4,
+          "size": 327680,
+          "challenge_root": "bae7c148a2a9bbea772e0b28b462b2c5213c5a7967b4445ad23b5a14c3e96a43"
+        },
+        {
+          "id": "6103000000000000000000000000000000000000000000000000000000000000",
+          "first": 3,
+          "size": 1,
+          "challenge_root": "583c7dfb7b3055d99465544032a571e10a134b1b6f769422bbb71fd7fa167a5d"
+        },
+        {
+          "id": "6202000000000000000000000000000000000000000000000000000000000000",
+          "first": 2,
+          "size": 65537,
+          "challenge_root": "b7ede05653138d07311624f06cc86f4895b78eaf64f74e50e1adaa939e292783"
+        },
+        {
+          "id": "6301000000000000000000000000000000000000000000000000000000000000",
+          "first": 1,
+          "size": 7,
+          "challenge_root": "8a851ff82ee7048ad09ec3847f1ddf44944104d2cbd17ef4e3db22c6785a0d45"
+        },
+        {
+          "id": "6400000000000000000000000000000000000000000000000000000000000000",
+          "first": 0,
+          "size": 196609,
+          "challenge_root": "c724f3dc2e3e657bb63922b40a9b96fcb485cf0be9bf8c54b9e51c6202bd0f73"
+        }
+      ],
+      "root": "016445e4a87b0ed6378f674fc0e41d54ff947e8b820d2ab21b29c50c4e216534",
+      "leaves": 13,
+      "answers": [
+        {
+          "index": 0,
+          "blob_path": [
+            "55244662bf9e10e911951f47073cf81eeec5d5b9ec1a95e785e21a9c047ab290",
+            "3206ac7b8bbf54a8be82972ce588ae466586b0c851e03f63d50097f16ea1698f",
+            "f8a3a130a8df2af06467730c095e25b7d925bcbca55660ad94b2397edb36fee1"
+          ],
+          "blob_leaves": 5,
+          "path": [
+            {
+              "hash": "17eb599e47f37e47f857cf9448f61927046611525f30a10c97767900a4bca7b0",
+              "leaves": 1,
+              "left": false
+            },
+            {
+              "hash": "fc82ac724803d59ac0c6c7a1661b5578ba09ad56d87ec5cc7da3dc16d142cea0",
+              "leaves": 3,
+              "left": false
+            },
+            {
+              "hash": "3ce9225668b39654e3ddd08878e97162006f97ed4eab924511eace63c61c9b62",
+              "leaves": 4,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 6,
+          "blob_path": [
+            "b894c5014be1934ed94625d131254ba84e97a2115ac9a697b680fe256f50e5cc"
+          ],
+          "blob_leaves": 2,
+          "path": [
+            {
+              "hash": "f08f2b441e2a63c21a1646d5585fd9386dd262f444b611946655cc55b77a1bc1",
+              "leaves": 1,
+              "left": false
+            },
+            {
+              "hash": "c46d3468f400213899a132a88dbbf74247e9ac5a8af14df24c5ab0666e2f3035",
+              "leaves": 6,
+              "left": true
+            },
+            {
+              "hash": "3ce9225668b39654e3ddd08878e97162006f97ed4eab924511eace63c61c9b62",
+              "leaves": 4,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 12,
+          "blob_path": [
+            "a403e323935e69d1b2d49d5c9f0bdc65fc0b5dddfe2f38e5e11d5ecac1f90408",
+            "077c0f7ec2d00419ed03530c19e7b3f9a1ffb2b293e0de325681dc48fb5c7ef8"
+          ],
+          "blob_leaves": 4,
+          "path": [
+            {
+              "hash": "94fa6b01d64660337581eef2926a33e316443ae61e548f1de4d6ec8e7ce023d8",
+              "leaves": 9,
+              "left": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "challenge": {
+    "genesis": "0100000000000000000000000000000000000000000000000000000000000000",
+    "seed": "0200000000000000000000000000000000000000000000000000000000000000",
+    "node": "0300000000000000000000000000000000000000000000000000000000000000",
+    "validator": "0400000000000000000000000000000000000000000000000000000000000000",
+    "nonce": "0500000000000000000000000000000000000000000000000000000000000000",
+    "samples": [
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 4
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      }
+    ]
+  }
+}

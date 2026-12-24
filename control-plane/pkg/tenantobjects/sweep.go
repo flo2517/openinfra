@@ -141,6 +141,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 	if clock == nil {
 		clock = time.Now
 	}
+	w.Store.looks.newPass()
 	seen := map[string]shortObject{}
 	// A node that could not be reached is not dialled again for the audits of
 	// this pass: each attempt may take a minute.
