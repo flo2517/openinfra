@@ -47,3 +47,16 @@ func TestTheAgentsSocketDirectoryModeDecidesTheConnect(t *testing.T) {
 		ln.Close()
 	}
 }
+
+// AW12: the relay refuses root and the Agent's own uid, and accepts its own user.
+func TestTheRelayRunsAsItsOwnUserOnly(t *testing.T) {
+	if err := CheckRelayUser(0, 1001); err == nil {
+		t.Error("root was accepted")
+	}
+	if err := CheckRelayUser(1001, 1001); err == nil {
+		t.Error("the Agent's own uid was accepted")
+	}
+	if err := CheckRelayUser(1002, 1001); err != nil {
+		t.Errorf("the relay's own user was refused: %v", err)
+	}
+}

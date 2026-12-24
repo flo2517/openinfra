@@ -262,6 +262,18 @@ func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAd
 	}
 }
 
+// CheckRelayUser refuses a relay that runs as root or as the Agent's own uid (AW12): the relay must
+// be a user of its own, so that a compromise of the relay does not hand over the Agent's files.
+func CheckRelayUser(relayUID, agentUID uint32) error {
+	if relayUID == 0 {
+		return errors.New("ingressrelay: refusing to run as root: run the relay as its own user (AW12)")
+	}
+	if relayUID == agentUID {
+		return errors.New("ingressrelay: refusing to run as the Agent's user: run the relay as its own user (AW12)")
+	}
+	return nil
+}
+
 // PeerUID returns the uid of the process on the other end of a Unix socket (SO_PEERCRED). The
 // Agent uses it to accept only the relay's user.
 func PeerUID(c *net.UnixConn) (uint32, error) {

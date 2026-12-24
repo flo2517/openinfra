@@ -38,6 +38,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "ingressrelay: --listen port:", err)
 		os.Exit(2)
 	}
+	if err := ingressrelay.CheckRelayUser(uint32(os.Getuid()), uint32(*agentUID)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	conn, err := ingressrelay.ConnectAgent(*agentSocket, uint32(*agentUID))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ingressrelay: agent socket:", err)
