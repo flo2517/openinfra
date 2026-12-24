@@ -44,10 +44,21 @@ impl PortRange {
     }
 }
 
+/// How long a freed port stays unused, so a late packet or a stale route cannot reach the next lease
+/// (AW6).
+pub const FREED_HOLD_SECS: u64 = 3600;
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     range: String,
     leases: BTreeMap<u64, u16>,
+    /// The container port C of each lease with an accepted declaration (AW10): kept on disk, so a
+    /// restart does not bring version 1 back for a lease that has one.
+    #[serde(default)]
+    containers: BTreeMap<u64, u16>,
+    /// Freed ports and the time each was freed (AW6).
+    #[serde(default)]
+    freed: Vec<(u16, u64)>,
 }
 
 /// The lease-to-port choices, kept on disk next to the slot floors.
@@ -56,27 +67,36 @@ pub struct PublishedPorts {
     path: PathBuf,
     range: PortRange,
     leases: BTreeMap<u64, u16>,
+    containers: BTreeMap<u64, u16>,
+    freed: Vec<(u16, u64)>,
 }
 
 impl PublishedPorts {
     /// Opens the choices at `path` for `range`. A file made for another range is refused.
     pub fn open(path: &Path, range: PortRange) -> Result<Self, PortError> {
-        let leases = match std::fs::read(path) {
+        let saved = match std::fs::read(path) {
             Ok(bytes) => {
                 let saved: Saved =
                     serde_json::from_slice(&bytes).map_err(|e| PortError::Io(e.to_string()))?;
                 if saved.range != range.text() {
                     return Err(PortError::RangeChanged(path.display().to_string()));
                 }
-                saved.leases
+                saved
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved {
+                range: range.text(),
+                leases: BTreeMap::new(),
+                containers: BTreeMap::new(),
+                freed: Vec::new(),
+            },
             Err(e) => return Err(PortError::Io(e.to_string())),
         };
         Ok(Self {
             path: path.to_path_buf(),
             range,
-            leases,
+            leases: saved.leases,
+            containers: saved.containers,
+            freed: saved.freed,
         })
     }
 
@@ -84,12 +104,43 @@ impl PublishedPorts {
         self.leases.get(&lease).copied()
     }
 
-    /// The lease's port: the one it already has, or the lowest free port in the range.
+    /// The container port C recorded for a lease with an accepted declaration.
+    pub fn container_port(&self, lease: u64) -> Option<u16> {
+        self.containers.get(&lease).copied()
+    }
+
+    /// Records C for a lease (AW10), saved before it is used.
+    pub fn set_container_port(&mut self, lease: u64, port: u16) -> Result<(), PortError> {
+        let old = self.containers.insert(lease, port);
+        if let Err(e) = self.save() {
+            match old {
+                Some(v) => self.containers.insert(lease, v),
+                None => self.containers.remove(&lease),
+            };
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The lease's port, with the clock read now (see `port_for_at`).
     pub fn port_for(&mut self, lease: u64) -> Result<u16, PortError> {
+        self.port_for_at(lease, unix_now())
+    }
+
+    /// The lease's port: the one it already has, or the lowest port in the range that is neither in
+    /// use nor freed within the hold (AW6). Called only once a declaration is accepted (AW9).
+    pub fn port_for_at(&mut self, lease: u64, now: u64) -> Result<u16, PortError> {
         if let Some(p) = self.get(lease) {
             return Ok(p);
         }
-        let used: std::collections::BTreeSet<u16> = self.leases.values().copied().collect();
+        self.freed
+            .retain(|(_, at)| now < at.saturating_add(FREED_HOLD_SECS));
+        let used: std::collections::BTreeSet<u16> = self
+            .leases
+            .values()
+            .copied()
+            .chain(self.freed.iter().map(|(p, _)| *p))
+            .collect();
         let port = (self.range.low..=self.range.high)
             .find(|p| !used.contains(p))
             .ok_or(PortError::Exhausted)?;
@@ -101,13 +152,25 @@ impl PublishedPorts {
         Ok(port)
     }
 
-    /// Frees the lease's port once the lease has ended. A lease with no port is a no-op.
+    /// Frees the lease's port and its C once the lease has ended. The port stays unused for the hold.
+    /// A lease with no port is a no-op.
+    /// Frees the lease's port with the clock read now (see `release_at`).
     pub fn release(&mut self, lease: u64) -> Result<(), PortError> {
+        self.release_at(lease, unix_now())
+    }
+
+    pub fn release_at(&mut self, lease: u64, now: u64) -> Result<(), PortError> {
         let Some(port) = self.leases.remove(&lease) else {
             return Ok(());
         };
+        let container = self.containers.remove(&lease);
+        self.freed.push((port, now));
         if let Err(e) = self.save() {
+            self.freed.pop();
             self.leases.insert(lease, port);
+            if let Some(c) = container {
+                self.containers.insert(lease, c);
+            }
             return Err(e);
         }
         Ok(())
@@ -117,6 +180,8 @@ impl PublishedPorts {
         let saved = Saved {
             range: self.range.text(),
             leases: self.leases.clone(),
+            containers: self.containers.clone(),
+            freed: self.freed.clone(),
         };
         let bytes = serde_json::to_vec(&saved).map_err(|e| PortError::Io(e.to_string()))?;
         let tmp = self.path.with_extension("json.tmp");
@@ -138,6 +203,13 @@ impl PublishedPorts {
         std::fs::rename(&tmp, &self.path).map_err(io)?;
         Ok(())
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -170,9 +242,13 @@ mod tests {
         let d = dir("lowest");
         let r = PortRange::parse("20000-20002").unwrap();
         let mut p = PublishedPorts::open(&d.join("ports.json"), r).unwrap();
-        assert_eq!(p.port_for(7).unwrap(), 20000);
-        assert_eq!(p.port_for(8).unwrap(), 20001);
-        assert_eq!(p.port_for(7).unwrap(), 20000, "a lease keeps its port");
+        assert_eq!(p.port_for_at(7, 1_000).unwrap(), 20000);
+        assert_eq!(p.port_for_at(8, 1_000).unwrap(), 20001);
+        assert_eq!(
+            p.port_for_at(7, 1_000).unwrap(),
+            20000,
+            "a lease keeps its port"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -183,14 +259,14 @@ mod tests {
         let r = PortRange::parse("20000-20999").unwrap();
         {
             let mut p = PublishedPorts::open(&path, r).unwrap();
-            p.port_for(7).unwrap();
-            p.port_for(8).unwrap();
+            p.port_for_at(7, 1_000).unwrap();
+            p.port_for_at(8, 1_000).unwrap();
         }
         let mut again = PublishedPorts::open(&path, r).unwrap();
         assert_eq!(again.get(7), Some(20000));
         assert_eq!(again.get(8), Some(20001));
         assert_eq!(
-            again.port_for(9).unwrap(),
+            again.port_for_at(9, 1_000).unwrap(),
             20002,
             "a new lease skips the kept ports"
         );
@@ -198,20 +274,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_end_frees_its_port_for_reuse() {
+    fn a_freed_port_is_held_for_an_hour_then_reused() {
         let d = dir("release");
         let path = d.join("ports.json");
         let r = PortRange::parse("20000-20001").unwrap();
         let mut p = PublishedPorts::open(&path, r).unwrap();
-        p.port_for(7).unwrap();
-        p.port_for(8).unwrap();
-        p.release(7).unwrap();
+        p.port_for_at(7, 1_000).unwrap();
+        p.port_for_at(8, 1_000).unwrap();
+        p.release_at(7, 5_000).unwrap();
         assert_eq!(
-            p.port_for(9).unwrap(),
-            20000,
-            "the freed port is the lowest free one"
+            p.port_for_at(9, 5_010),
+            Err(PortError::Exhausted),
+            "the freed port is held for the hour (AW6)"
         );
-        p.release(42).unwrap();
+        assert_eq!(p.port_for_at(9, 5_000 + FREED_HOLD_SECS).unwrap(), 20000);
+        p.release_at(42, 1_000).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -221,12 +298,62 @@ mod tests {
         let path = d.join("ports.json");
         let r = PortRange::parse("20000-20000").unwrap();
         let mut p = PublishedPorts::open(&path, r).unwrap();
-        p.port_for(7).unwrap();
-        assert_eq!(p.port_for(8), Err(PortError::Exhausted));
+        p.port_for_at(7, 1_000).unwrap();
+        assert_eq!(p.port_for_at(8, 1_000), Err(PortError::Exhausted));
         assert_eq!(
             PublishedPorts::open(&path, PortRange::parse("30000-30010").unwrap()).err(),
             Some(PortError::RangeChanged(path.display().to_string()))
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_container_port_is_kept_on_disk_across_a_restart() {
+        let d = dir("container");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20999").unwrap();
+        {
+            let mut p = PublishedPorts::open(&path, r).unwrap();
+            p.port_for_at(7, 1_000).unwrap();
+            p.set_container_port(7, 8080).unwrap();
+        }
+        let again = PublishedPorts::open(&path, r).unwrap();
+        assert_eq!(
+            again.container_port(7),
+            Some(8080),
+            "a restart keeps C (AW10)"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_from_before_these_fields_still_loads() {
+        let d = dir("old-file");
+        let path = d.join("ports.json");
+        std::fs::write(&path, br#"{"range":"20000-20999","leases":{"7":20000}}"#).unwrap();
+        let r = PortRange::parse("20000-20999").unwrap();
+        let p = PublishedPorts::open(&path, r).unwrap();
+        assert_eq!(p.get(7), Some(20000));
+        assert_eq!(p.container_port(7), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_full_range_refuses_a_new_lease_but_never_blocks_a_withdrawal() {
+        let d = dir("full-withdraw");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20001").unwrap();
+        let mut p = PublishedPorts::open(&path, r).unwrap();
+        p.port_for_at(7, 1_000).unwrap();
+        p.port_for_at(8, 1_000).unwrap();
+        assert_eq!(p.port_for_at(9, 1_000), Err(PortError::Exhausted));
+        p.release_at(7, 1_000).unwrap();
+        assert_eq!(
+            p.get(7),
+            None,
+            "a withdrawal frees its port with the range full (AW9)"
+        );
+        assert_eq!(p.get(8), Some(20001), "the other lease keeps its port");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
