@@ -597,7 +597,14 @@ Agent directly, through the mailbox of the lease:
   also after the frame expires, so an old declaration cannot come back. A withdrawal is a later revision of the
   same slot and stays until the lease ends or its not_after, whichever is first; a withdrawal's not_after should
   be the longest the route allows.
-- One size limit: 8 KiB per declaration. Off by default: the route answers 404 until the mailbox is configured.
+- One size limit: 8 KiB per frame, sealed. The sealed declaration is a binary payload with one exact encoding:
+  version 1; label_len and label; suffix (16); lease (u64 BE) and port (u16 BE); genesis, account and gateway
+  (32 each); revision and expiry (u64 BE); composite_key_len (u16 BE) and the key; signature_len (u16 BE) and the
+  signature. Nothing may follow the last field, and any other version or length is refused. Only the Composite65
+  key is accepted for a declaration, so the largest declaration (a 63-byte label) is 5564 bytes as a payload and
+  stays under the limit once sealed. The composite signature covers the message the declaration defines, and the
+  frame signature covers the sealed bytes exactly as they are sent; nothing is re-encoded before it is checked.
+  Go and Rust share the vectors. Off by default: the route answers 404 until the mailbox is configured.
 - The Agent reads the four slots with its other envelopes. It checks each frame, the cheap checks first and the
   composite signature last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision.
   If two slots name the same gateway, it takes the later revision, keeps the highest revision per (lease, gateway),
