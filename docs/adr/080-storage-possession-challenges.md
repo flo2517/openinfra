@@ -340,14 +340,23 @@ For the repository owner, because each changes what is held or paid:
   each.
 - **Answering on chain.** A megabyte per challenge does not fit in a block budget.
 
-## Amendment 1 (2026-12-24, Proposed): image layers, and keys given to a reader
+## Amendment 1 (2026-12-24, Proposed): where a ciphertext per holder proves nothing about copies
 
-- **Image layers keep one ciphertext on their three holders** (`tenantctl images push`). The layer part of
-  ADR-077 has one blob and one key a layer, whichever node serves it. For these objects neither the audit
-  nor the challenges prove three separate copies. They move to a ciphertext per holder once the part can
-  name a blob and a key for each holder.
-- **A reader gets the key of every copy of the objects it is granted**, and can rebuild every copy from
-  one. A provider that runs the lease and also stores the object can therefore keep one copy of it. A
-  ciphertext per holder does not hold against that operator for the objects delegated to it.
-- **Migration changes the object's id and data key** (`object repair --reencrypt`), so a key given out
-  before opens none of the new copies.
+Accepted by the coordinator under the owner's delegation, on two conditions about this text, once the
+security read of it is done. Until then it is Proposed.
+
+**Image layers keep one ciphertext on their three holders** (`tenantctl images push`). The layer part of
+ADR-077 has one blob and one key a layer, whichever node serves it. With one ciphertext, several holders can
+answer from a single stored copy. A challenge on a layer therefore proves that the data is available, **never
+that three copies exist**, and nothing may treat it as proof of copies, neither a score nor a payment. How
+layers are paid, if ever, is among the owner's open questions. Layers move to a ciphertext per holder once
+the part can name a blob and a key for each holder.
+
+**A read grant gives its reader the key of every copy of the objects it names.** Whoever holds the grant and
+also runs a node can keep one copy and rebuild its own when asked, so for those objects the same limit
+applies: a challenge proves availability, not a copy of its own. The answer deadline does **not** reduce
+this: a sampled leaf is rebuilt by encrypting 4 KiB again, far inside 10 s per MiB. Naming in a grant one
+copy only, with that copy's key, would prevent it, at the cost of reading from one holder; it is not done.
+
+**Migration changes the object's id and data key** (`object repair --reencrypt`), so a key given out before
+opens none of the new copies.
