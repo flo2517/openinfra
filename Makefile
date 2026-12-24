@@ -2,8 +2,9 @@
 COMPOSE_EXTRA ?=
 # The Compose Provider Agent's chain mode (ADR-044 Amendment 2): off, verify or
 # pull. `pull` is the default: the Agent finds its work on the finalized chain
-# and is paid through its own statements. `off` is the explicit rollback
-# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid.
+# and is paid through its own statements. `off` is an explicit rollback
+# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid, and it never
+# activates a lease, so the Control Plane fails its workloads (LEASE_NOT_ACTIVE).
 AGENT_CHAIN_MODE ?= pull
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
