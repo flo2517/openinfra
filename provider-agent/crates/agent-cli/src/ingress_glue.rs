@@ -58,10 +58,16 @@ pub fn from_env(
     let range = PortRange::parse(range.trim()).map_err(|e| format!("{PORT_RANGE_ENV}: {e}"))?;
     let public_ip = get(PUBLIC_IP_ENV)
         .ok_or_else(|| format!("{PORT_RANGE_ENV} is set, so {PUBLIC_IP_ENV} is required"))?;
-    let public_ip = public_ip.trim().to_string();
-    if public_ip.parse::<std::net::IpAddr>().is_err() {
-        return Err(format!("{PUBLIC_IP_ENV} must be a literal IP address"));
-    }
+    // Kept as the address prints: a record refuses any other spelling.
+    let public_ip = match public_ip.trim().parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_some() => {
+            return Err(format!(
+                "{PUBLIC_IP_ENV} must not be an IPv4-mapped address"
+            ));
+        }
+        Ok(ip) => ip.to_string(),
+        Err(_) => return Err(format!("{PUBLIC_IP_ENV} must be a literal IP address")),
+    };
     let relay_socket = get(RELAY_SOCKET_ENV)
         .ok_or_else(|| format!("{PORT_RANGE_ENV} is set, so {RELAY_SOCKET_ENV} is required"))?;
     let relay_uid = get(RELAY_UID_ENV)
@@ -113,7 +119,16 @@ fn listens(port: u16) -> bool {
 fn relay_endpoint(relay: &RelayLink, lease: u64) -> Option<(String, u16)> {
     let (host_port, container_port) = relay.endpoint(lease)?;
     let port = crate::lease_records::port_of(&host_port).ok()?;
-    listens(port).then_some((host_port, container_port))
+    if !listens(port) {
+        // The relay holds the line: its --listen port is not the lease's P, or it is not up yet.
+        info!(
+            lease,
+            port,
+            "ingress: nothing listens on the lease's published port; its record is not changed"
+        );
+        return None;
+    }
+    Some((host_port, container_port))
 }
 
 /// The relay is another user than the Agent and than root (ADR-069 Amendment 5, section 9): it
@@ -378,6 +393,24 @@ mod tests {
     fn the_switch_is_off_when_the_range_is_unset() {
         let got = from_env(env(&[(PUBLIC_IP_ENV, "203.0.113.7")]), Path::new("/state")).unwrap();
         assert_eq!(got, None, "no range means nothing is turned on");
+    }
+
+    #[test]
+    fn the_public_address_is_kept_as_it_prints() {
+        let with = |ip: &str| {
+            from_env(
+                env(&[
+                    (PORT_RANGE_ENV, "20000-20999"),
+                    (PUBLIC_IP_ENV, ip),
+                    (RELAY_SOCKET_ENV, "/run/relay.sock"),
+                    (RELAY_UID_ENV, "990"),
+                ]),
+                Path::new("/state"),
+            )
+            .map(|config| config.unwrap().public_ip)
+        };
+        assert_eq!(with("2001:DB8:0:0::1").unwrap(), "2001:db8::1");
+        assert!(with("::ffff:203.0.113.7").is_err());
     }
 
     #[test]

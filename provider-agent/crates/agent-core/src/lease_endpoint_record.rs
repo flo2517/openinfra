@@ -66,41 +66,50 @@ impl LeaseRecord {
 
     /// The shape rules (LR2 and the lengths): one spelling of a literal address and port.
     pub fn check_shape(&self) -> Result<(), RecordRefused> {
+        match self.shape_fault() {
+            None => Ok(()),
+            Some(_) => Err(RecordRefused),
+        }
+    }
+
+    /// Which shape rule the record breaks, for a log line: the rule, never the record's content.
+    pub fn shape_fault(&self) -> Option<&'static str> {
         let hp = &self.host_port;
         if hp.is_empty() || hp.len() > MAX_HOST_PORT {
-            return Err(RecordRefused);
+            return Some("the endpoint is empty or too long");
         }
         if hp.bytes().any(|c| c <= b' ' || c >= 0x7f) {
-            return Err(RecordRefused);
+            return Some("the endpoint holds a space or a byte that is not ASCII");
         }
         // A zone, a name, or anything that is not a socket address is refused by the parse.
         // LR5: a numeric zone parses here but is not one spelling: refuse any '%' and any scope id.
         if hp.contains('%') {
-            return Err(RecordRefused);
+            return Some("the endpoint names a zone");
         }
-        let sock: SocketAddr = hp.parse().map_err(|_| RecordRefused)?;
+        let Ok(sock) = hp.parse::<SocketAddr>() else {
+            return Some("the endpoint is not a literal address:port (a host name is not one)");
+        };
         if let SocketAddr::V6(v6) = sock {
             if v6.scope_id() != 0 {
-                return Err(RecordRefused);
+                return Some("the endpoint names a zone");
             }
         }
         if sock.port() != self.port || self.port == 0 {
-            return Err(RecordRefused);
+            return Some("the port is zero or not the endpoint's");
         }
-        let ip = sock.ip();
-        if let IpAddr::V6(v6) = ip {
+        if let IpAddr::V6(v6) = sock.ip() {
             if v6.to_ipv4_mapped().is_some() {
-                return Err(RecordRefused);
+                return Some("the endpoint is an IPv4-mapped IPv6 address");
             }
         }
         // The text must be the one the parsed address prints.
         if sock.to_string() != *hp {
-            return Err(RecordRefused);
+            return Some("the endpoint is not spelled as its address prints");
         }
         if self.lifetime == 0 || self.lifetime > MAX_LIFETIME {
-            return Err(RecordRefused);
+            return Some("the lifetime is zero or too long");
         }
-        Ok(())
+        None
     }
 }
 

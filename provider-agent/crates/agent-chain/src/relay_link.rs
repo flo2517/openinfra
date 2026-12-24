@@ -189,6 +189,11 @@ impl RelayLink {
         let key = (line.lease, line.gateway);
         let mut state = self.state();
         if !state.closed && state.lines.get(&key) != Some(&line) {
+            info!(
+                lease = line.lease,
+                connected = state.link.is_some(),
+                "ingress: a line is set for the lease"
+            );
             state.lines.insert(key, line);
             state.send(frame);
         }
