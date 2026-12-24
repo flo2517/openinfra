@@ -215,3 +215,13 @@ func TestCompleteJoinIsRefusedWithoutAChain(t *testing.T) {
 		t.Fatalf("no chain: code = %s (%v), want Unavailable", status.Code(err), err)
 	}
 }
+
+// BeginJoin tells the Agent the genesis its join is signed for, so an Agent that reads no chain can sign (formats §3).
+func TestBeginJoinTellsTheAgentTheChainGenesis(t *testing.T) {
+	account, _ := newTestKey(t)
+	service, _ := chainedService(&fixedJoinChain{state: blockchainbridge.JoinChainState{Block: 7}})
+	begin := beginJoinV2(t, service, account, account, 0)
+	if string(begin.ChainGenesis) != string(testChainGenesis[:]) {
+		t.Fatalf("chain genesis = %x, want the service's genesis", begin.ChainGenesis)
+	}
+}

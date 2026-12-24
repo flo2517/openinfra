@@ -481,6 +481,8 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		// Advertised only when this very connection has a TLS 1.3 exporter,
 		// i.e. when CompleteJoin could verify a bound signature on it.
 		TlsChannelBindingSupported: s.hasChannelBinding(ctx),
+		// An Agent that reads no chain signs its join for this genesis (formats §3).
+		ChainGenesis: bytes.Clone(s.chainGenesis[:]),
 	}, nil
 }
 

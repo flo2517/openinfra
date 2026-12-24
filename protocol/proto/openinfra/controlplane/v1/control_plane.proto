@@ -152,6 +152,9 @@ message BeginJoinResponse {
   // when this is true; a Control Plane that predates the field leaves it false,
   // so a newer Agent keeps sending the unbound form it understands.
   bool tls_channel_binding_supported = 4;
+  // The chain genesis hash (32 bytes) this Control Plane serves. An Agent that reads no chain (chain mode off) signs its
+  // join for this genesis; an Agent with a chain connection uses the genesis of its own chain.
+  bytes chain_genesis = 5;
 }
 
 message CompleteJoinRequest {

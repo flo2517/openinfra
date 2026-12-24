@@ -624,8 +624,11 @@ type BeginJoinResponse struct {
 	// when this is true; a Control Plane that predates the field leaves it false,
 	// so a newer Agent keeps sending the unbound form it understands.
 	TlsChannelBindingSupported bool `protobuf:"varint,4,opt,name=tls_channel_binding_supported,json=tlsChannelBindingSupported,proto3" json:"tls_channel_binding_supported,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// The chain genesis hash (32 bytes) this Control Plane serves. An Agent that reads no chain (chain mode off) signs its
+	// join for this genesis; an Agent with a chain connection uses the genesis of its own chain.
+	ChainGenesis  []byte `protobuf:"bytes,5,opt,name=chain_genesis,json=chainGenesis,proto3" json:"chain_genesis,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BeginJoinResponse) Reset() {
@@ -684,6 +687,13 @@ func (x *BeginJoinResponse) GetTlsChannelBindingSupported() bool {
 		return x.TlsChannelBindingSupported
 	}
 	return false
+}
+
+func (x *BeginJoinResponse) GetChainGenesis() []byte {
+	if x != nil {
+		return x.ChainGenesis
+	}
+	return nil
 }
 
 type CompleteJoinRequest struct {
@@ -1907,13 +1917,14 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\x12\x18\n" +
 	"\aaccount\x18\a \x01(\fR\aaccount\x12\x1c\n" +
 	"\trotations\x18\b \x01(\x04R\trotations\x12!\n" +
-	"\fjoin_version\x18\t \x01(\rR\vjoinVersion\"\xdd\x01\n" +
+	"\fjoin_version\x18\t \x01(\rR\vjoinVersion\"\x82\x02\n" +
 	"\x11BeginJoinResponse\x12!\n" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12'\n" +
 	"\x0fchallenge_nonce\x18\x02 \x01(\fR\x0echallengeNonce\x129\n" +
 	"\n" +
 	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12A\n" +
-	"\x1dtls_channel_binding_supported\x18\x04 \x01(\bR\x1atlsChannelBindingSupported\"\xdc\x02\n" +
+	"\x1dtls_channel_binding_supported\x18\x04 \x01(\bR\x1atlsChannelBindingSupported\x12#\n" +
+	"\rchain_genesis\x18\x05 \x01(\fR\fchainGenesis\"\xdc\x02\n" +
 	"\x13CompleteJoinRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +
