@@ -3206,6 +3206,15 @@ mod start_pass_tests {
                 entry.1 = 0;
             }
         }
+        // The tenant's record of the same container, Running.
+        let mut tenant = h.admission.state.workload(DATABASE_ID).expect("record");
+        tenant.workload_id = "tenant-on-the-database-container".to_string();
+        tenant.phase = agent_core::local_state::WorkloadPhase::Running;
+        h.admission
+            .state
+            .reserve_workload(&tenant, 10)
+            .expect("reserve");
+        h.admission.state.store_workload(&tenant).expect("store");
         // The gate pauses it: the record is Fenced and its container is down.
         let mut record = h.admission.state.workload(DATABASE_ID).expect("record");
         record.phase = agent_core::local_state::WorkloadPhase::Fenced;
@@ -3218,6 +3227,15 @@ mod start_pass_tests {
             record.phase,
             agent_core::local_state::WorkloadPhase::Fenced,
             "the start loop ended a paused database"
+        );
+        assert_eq!(
+            h.admission
+                .state
+                .workload("tenant-on-the-database-container")
+                .expect("tenant record")
+                .phase,
+            agent_core::local_state::WorkloadPhase::Running,
+            "the start loop ended the tenant's record of a paused database"
         );
     }
 

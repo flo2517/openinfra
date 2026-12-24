@@ -226,7 +226,9 @@ pub(crate) fn fail_after_last_attempt(
     ) {
         return Ok(());
     }
-    let mut records = vec![database.clone()];
+    // DP75: the tenant's records first, the database's last: a crash between the two writes leaves the
+    // database Starting or Running, so the next pass finishes it, and never a tenant record stuck Starting.
+    let mut records = Vec::new();
     if let Some(container) = database.container_id.as_deref() {
         records.extend(
             state
@@ -239,6 +241,7 @@ pub(crate) fn fail_after_last_attempt(
                 }),
         );
     }
+    records.push(database.clone());
     for mut record in records {
         if matches!(
             record.phase,
