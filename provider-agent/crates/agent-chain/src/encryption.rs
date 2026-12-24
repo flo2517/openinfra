@@ -113,12 +113,29 @@ pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey),
 
 /// Brings a running Agent's replaced keys in line with the key file: the
 /// Agent reads the file first and replaces what it holds only after the whole list
-/// has been read. A file that is gone drops every key the store holds (the operator
-/// deleted it). A file that is there but cannot be read, or is not a whole number of
-/// seeds, keeps the keys held, and the error says that nothing was erased. Returns
-/// how many replaced keys are held afterwards.
+/// has been read. A file that is gone (and only that: any other failure to look at
+/// it is an error) drops every key the store holds, once the folder's entries are
+/// synced, so the deletion survives a restart. A file that is there but cannot be
+/// read, or is not a whole number of seeds, keeps the keys held, and the error says
+/// that nothing was erased. Returns how many replaced keys are held afterwards.
 pub fn reload_previous_keys(path: &Path, store: &PreviousKeys) -> Result<usize, KeyFileError> {
-    if !previous_key_path(path).exists() {
+    reload_from_file(path, store).inspect_err(|error| {
+        warn!(
+            %error,
+            held = store.len(),
+            "reload: the replaced-keys file cannot be read; nothing was erased and the Agent still holds its replaced keys"
+        );
+    })
+}
+
+fn reload_from_file(path: &Path, store: &PreviousKeys) -> Result<usize, KeyFileError> {
+    let previous = previous_key_path(path);
+    let present = previous.try_exists().map_err(|error| KeyFileError::Io {
+        path: previous.display().to_string(),
+        error: error.to_string(),
+    })?;
+    if !present {
+        sync_folder_of(path)?;
         let dropped = store.len();
         store.replace(Vec::new());
         info!(
@@ -127,22 +144,27 @@ pub fn reload_previous_keys(path: &Path, store: &PreviousKeys) -> Result<usize, 
         );
         return Ok(0);
     }
-    match load_previous_keys(path) {
-        Ok(keys) => {
-            let held = keys.len();
-            store.replace(keys);
-            info!(held, "reload: the Agent holds {held} replaced key(s)");
-            Ok(held)
-        }
-        Err(error) => {
-            warn!(
-                %error,
-                held = store.len(),
-                "reload: the replaced-keys file cannot be read; nothing was erased and the Agent still holds its replaced keys"
-            );
-            Err(error)
-        }
-    }
+    let keys = load_previous_keys(path)?;
+    sync_folder_of(path)?;
+    let held = keys.len();
+    store.replace(keys);
+    info!(held, "reload: the Agent holds {held} replaced key(s)");
+    Ok(held)
+}
+
+/// Syncs the folder that holds the key file, so the entries the reload is about to act
+/// on are on disk before the reload acts on them.
+fn sync_folder_of(path: &Path) -> Result<(), KeyFileError> {
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(folder)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| KeyFileError::Io {
+            path: folder.display().to_string(),
+            error: error.to_string(),
+        })
 }
 
 /// Where [`replace_key_pair`] keeps the seeds it replaced.
@@ -197,7 +219,12 @@ const SEED_LEN: usize = 32;
 
 /// The content of the file of replaced seeds: empty when there is none.
 fn read_previous_seeds(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
-    if !path.exists() {
+    // Only "not found" means there are no replaced keys; any other failure is an error.
+    let present = path.try_exists().map_err(|error| KeyFileError::Io {
+        path: path.display().to_string(),
+        error: error.to_string(),
+    })?;
+    if !present {
         return Ok(Zeroizing::new(Vec::new()));
     }
     let seeds =
@@ -464,6 +491,34 @@ mod tests {
         agent_core::keyfile::write_private_key(&previous_key_path(&path), b"short")
             .expect("corrupt");
         assert!(reload_previous_keys(&path, &store).is_err());
+        assert_eq!(store.len(), 1, "nothing was erased");
+        let opener = ProviderEnvelopeOpener::new(current).with_previous(store);
+        assert_eq!(opener.open(b"info", &sealed).expect("still opens"), b"spec");
+    }
+
+    #[test]
+    fn a_reload_that_cannot_tell_whether_the_file_exists_keeps_every_key() {
+        use crate::secret_opener::ProviderEnvelopeOpener;
+        use agent_core::secret_rotation::EnvelopeOpener;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        let (_, first) = load_or_generate_key_pair(&path).expect("first");
+        let sealed = hybridkem::seal(&first, b"info", b"spec").expect("seal");
+        replace_key_pair(&path).expect("replace");
+        let (current, _) = load_or_generate_key_pair(&path).expect("second");
+        let store = PreviousKeys::new(load_previous_keys(&path).expect("kept"));
+
+        // A regular file stands where a folder should be: the file cannot be looked
+        // up at all, which is not the same as the file being gone.
+        let blocker = directory.path().join("blocker");
+        std::fs::write(&blocker, b"not a folder").expect("blocker");
+        let unreachable = blocker.join("encryption.key");
+        assert!(
+            load_previous_keys(&unreachable).is_err(),
+            "a file that cannot be looked up is not an empty list"
+        );
+        assert!(reload_previous_keys(&unreachable, &store).is_err());
         assert_eq!(store.len(), 1, "nothing was erased");
         let opener = ProviderEnvelopeOpener::new(current).with_previous(store);
         assert_eq!(opener.open(b"info", &sealed).expect("still opens"), b"spec");
