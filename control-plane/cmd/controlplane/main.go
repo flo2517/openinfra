@@ -413,6 +413,7 @@ func run() error {
 	// that no longer run. Runs whether or not the on-chain scheduling flag is
 	// on: a lease scheduled before the flag was turned off must still be
 	// released.
+	go orchestrator.NewKeepDataStopper(workloadRepository, directory, agentClient).Run(ctx)
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents

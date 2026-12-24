@@ -28,9 +28,13 @@ and the attachment is retried on the same container; the workload is reported as
 failed after the last attempt. A full stop is never sent for it, because the
 Agent then deletes the workload's volumes. After the last attempt the container
 is stopped with its volumes kept (`StopKeepingData`, ADR-028), so its use ends
-there. An Agent too old for that call refuses it, and the container then runs
-until the tenant's stop or the lease's end. RUNNING is never
-persisted with a partial overlay, so with an overlay configured only the
+there. The same holds whenever the Control Plane gives up after a deployment was
+sent, since the container may run even if the answer was lost. The stop is
+recorded with the failure, and sent at each sweep (15 seconds) in which the
+provider has a fresh heartbeat, until the Agent answers. An Agent too old for
+that call refuses it; the Control Plane logs it once and does not ask again, and
+the container then runs until the tenant's stop or the lease's end. RUNNING is
+never persisted with a partial overlay, so with an overlay configured only the
 orchestrator sets it, never an Agent's heartbeat. Stop
 revokes the namespace attachment and peer before the Lease is completed.
 Revoke is idempotent, and Rotate always generates a new key and port.

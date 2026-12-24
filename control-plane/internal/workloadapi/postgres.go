@@ -940,6 +940,44 @@ func (r *PostgresRepository) MarkLeaseChecked(ctx context.Context, workloadID st
 	return err
 }
 
+// KeepDataStop is a workload given up on whose Agent has not confirmed yet that
+// its container is stopped.
+type KeepDataStop struct {
+	WorkloadID string
+	ProviderID string
+}
+
+// ListKeepDataStops returns up to limit of those providers' stops, the least
+// recently tried first.
+func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs []string, limit int) ([]KeepDataStop, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, provider_id FROM workloads
+		WHERE keep_data_stop_due_at IS NOT NULL AND provider_id = ANY($1)
+		ORDER BY keep_data_stop_due_at
+		LIMIT $2`, providerIDs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var stops []KeepDataStop
+	for rows.Next() {
+		var stop KeepDataStop
+		if err := rows.Scan(&stop.WorkloadID, &stop.ProviderID); err != nil {
+			return nil, err
+		}
+		stops = append(stops, stop)
+	}
+	return stops, rows.Err()
+}
+
+// MarkKeepDataStop records a try: finished, or to be made again after the others.
+func (r *PostgresRepository) MarkKeepDataStop(ctx context.Context, workloadID string, finished bool) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET keep_data_stop_due_at = CASE WHEN $2 THEN NULL ELSE now() END
+		WHERE workload_id = $1 AND keep_data_stop_due_at IS NOT NULL`, workloadID, finished)
+	return err
+}
+
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent
@@ -1049,7 +1087,11 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 // same optimistic-concurrency WHERE clause (version/worker_id/lease) as
 // every other Mark* method so a worker that lost its claim never
 // terminates a workload another worker has since picked back up.
-const markFailedSQL = `UPDATE workloads SET state='FAILED', attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
+//
+// Once a deployment was sent, its container may run whatever the error says: the
+// answer can be lost, the overlay can fail. The same write records that the Agent
+// has to stop it (ListKeepDataStops).
+const markFailedSQL = `UPDATE workloads SET state='FAILED', keep_data_stop_due_at=CASE WHEN state IN ('DEPLOYING','STOPPING') THEN now() END, attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkFailed(ctx context.Context, item Workload, code, message string) error {
 	message = storedText(message)

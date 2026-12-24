@@ -218,8 +218,13 @@ func (c *Client) FetchUsageSummary(ctx context.Context, provider RegisteredProvi
 	return response, nil
 }
 
+// ErrStopKeepingDataUnknown: the Agent is too old for StopKeepingData. It
+// changed nothing, and will answer the same again.
+var ErrStopKeepingDataUnknown = errors.New("the Agent does not know the stop that keeps the data")
+
 // StopKeepingData stops a workload for good and leaves its volumes on the
-// provider. An Agent that does not know the call refuses it and changes nothing.
+// provider. It is safe to send twice. A workload the Agent does not know is
+// stopped.
 func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
@@ -227,7 +232,19 @@ func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvide
 	}
 	defer connection.Close()
 	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID})
-	if err != nil {
+	return stopKeepingDataResult(response, err)
+}
+
+// stopKeepingDataResult reads the answer to the call itself. The same Agent has
+// just answered GetAgentInfo to this caller, so a refusal is about the method.
+func stopKeepingDataResult(response *agentv1.StopKeepingDataResponse, err error) error {
+	switch status.Code(err) {
+	case codes.OK:
+	case codes.NotFound:
+		return nil
+	case codes.PermissionDenied, codes.Unimplemented:
+		return fmt.Errorf("%w: %w", ErrStopKeepingDataUnknown, err)
+	default:
 		return fmt.Errorf("stop workload on Agent and keep its data: %w", err)
 	}
 	if !response.Success {

@@ -107,7 +107,6 @@ type OnChainScheduler interface {
 type AgentDispatcher interface {
 	DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error)
 	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error
-	StopKeepingData(context.Context, agentmanager.RegisteredProvider, string) error
 }
 
 // DeploymentReconciler queries authoritative Agent state before replaying a
@@ -542,15 +541,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 				// workload's volumes and refuses to deploy it again. The overlay
 				// undid its own part, so the container has no peer, and the
 				// workload is not RUNNING before a later attempt attaches it.
-				if item.AttemptCount+1 >= w.retryPolicy.MaxAttempts {
-					// No later attempt: nobody pays for a container that never got
-					// its network. An Agent too old for this call refuses it.
-					stopCtx, stopCancel := context.WithTimeout(ctx, 45*time.Second)
-					if err := w.dispatcher.StopKeepingData(stopCtx, provider.RegisteredProvider, item.WorkloadID); err != nil {
-						slog.Error("a workload given up on still runs until its tenant's stop or its lease's end", "workload_id", item.WorkloadID, "provider_id", item.ProviderID, "error", err)
-					}
-					stopCancel()
-				}
+				// After the last one, KeepDataStopper stops the container.
 				return w.retry(ctx, item, "OVERLAY_ATTACH_FAILED", attachErr)
 			}
 		}
