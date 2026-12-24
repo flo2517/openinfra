@@ -164,7 +164,14 @@ impl<'a> Driver<'a> {
             return Ok(None);
         }
         let held = self.held_leases(finalized, lease_end);
-        if let Some(lease) = held.iter().copied().find(|lease| self.due(*lease, now)) {
+        // The due entry that has waited longest goes first: one never sent, then the earliest
+        // wait. A fixed order would let the lowest lease take every round.
+        let due = held
+            .iter()
+            .copied()
+            .filter(|lease| self.due(*lease, now))
+            .min_by_key(|lease| self.backoff.get(lease).map(|b| b.next));
+        if let Some(lease) = due {
             if let Some(entry) = self.load_held(lease) {
                 if self.resend(lease, &entry, now) {
                     return Ok(Some(lease));
@@ -385,6 +392,7 @@ mod tests {
     const DEK: [u8; 32] = [0x11; 32];
     const TENANT_A: [u8; 32] = [0xa0; 32];
     const TENANT_B: [u8; 32] = [0xb0; 32];
+    const TENANT_C: [u8; 32] = [0xc0; 32];
 
     fn key() -> CompositeKeyPair {
         CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x44; 64]).unwrap()
@@ -457,6 +465,25 @@ mod tests {
 
         fn held(&self, _lease_id: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
             Ok(self.holds.lock().unwrap().clone())
+        }
+    }
+
+    /// A route that refuses (later) the leases listed, and takes every other one.
+    #[derive(Default)]
+    struct TwoRefused {
+        refused: Vec<u64>,
+    }
+
+    impl ReturnRoute for TwoRefused {
+        fn put(&self, lease_id: u64, _entry: &[u8]) -> Result<(), PutError> {
+            if self.refused.contains(&lease_id) {
+                return Err(PutError::Later("the store is full".into()));
+            }
+            Ok(())
+        }
+
+        fn held(&self, _lease_id: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
         }
     }
 
@@ -912,6 +939,66 @@ mod tests {
             3,
             "1 first send, 1 resend, 1 lease 2"
         );
+    }
+
+    #[test]
+    fn a_lease_that_keeps_waiting_does_not_starve_the_others() {
+        // Three held entries. Leases 1 and 2 are refused every time; lease 3 would be taken. With
+        // the head advancing every 30 seconds, the lowest-first order gives lease 3 no turn, while
+        // the longest-waiting order sends it at the third step.
+        let all_held = Route {
+            refuse: Some(PutError::Later("the store is full".into())),
+            ..Route::default()
+        };
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let k = key();
+        let t0 = Instant::now();
+        let mut first = fresh(&all_held, &spool, &runner, &k, Duration::ZERO, t0);
+        assert_eq!(
+            first.round(&[(TENANT_A, 1)], &end_far, t0).unwrap(),
+            Some(1)
+        );
+        let at_1s = t0 + Duration::from_secs(1);
+        assert_eq!(
+            first.round(&[(TENANT_B, 2)], &end_far, at_1s).unwrap(),
+            Some(2)
+        );
+        let at_2s = t0 + Duration::from_secs(2);
+        assert_eq!(
+            first.round(&[(TENANT_C, 3)], &end_far, at_2s).unwrap(),
+            Some(3)
+        );
+        drop(first);
+
+        let refusing_one_and_two = TwoRefused {
+            refused: vec![1, 2],
+        };
+        let mut d = fresh(
+            &refusing_one_and_two,
+            &spool,
+            &runner,
+            &k,
+            Duration::ZERO,
+            t0,
+        );
+        let ready = [(TENANT_A, 1), (TENANT_B, 2), (TENANT_C, 3)];
+        let mut taken_at = None;
+        for step in 0..4u64 {
+            let now = t0 + Duration::from_secs(30 * step);
+            d.observe_head(12 + step, now);
+            if d.round(&ready, &end_far, now).unwrap() == Some(3) {
+                taken_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            taken_at,
+            Some(2),
+            "lease 3 is sent at the third step, not starved"
+        );
+        assert!(spool.load(3).unwrap().is_none());
+        assert!(spool.load(1).unwrap().is_some() && spool.load(2).unwrap().is_some());
     }
 
     #[test]
