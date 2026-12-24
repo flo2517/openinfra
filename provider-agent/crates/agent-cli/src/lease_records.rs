@@ -223,11 +223,11 @@ async fn run(
     }
 }
 
-/// The lease ids of the workloads this Agent holds. A lease with no workload here is not
+/// The lease ids of the workloads this Agent holds on its chain. A lease with no workload here is not
 /// published for.
 pub fn local_lease_ids(local: &LocalState) -> Result<Vec<u64>> {
     let mut ids = BTreeSet::new();
-    for record in local.workloads()? {
+    for record in local.chain_workloads()? {
         match record.lease_id.parse::<u64>() {
             Ok(id) => {
                 ids.insert(id);

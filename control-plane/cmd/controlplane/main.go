@@ -104,12 +104,16 @@ func run() error {
 	if substrateRPCURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
-	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{})
+	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{Timeout: blockchainbridge.ChainRPCTimeout})
 	if err != nil {
 		return err
 	}
 	chainCtx, chainCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer chainCancel()
+	genesisHash, err := chainClient.GenesisHash(chainCtx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis hash: %w", err)
+	}
 	chainHealth, err := chainClient.Health(chainCtx)
 	if err != nil {
 		return fmt.Errorf("connect Substrate: %w", err)
@@ -370,9 +374,12 @@ func run() error {
 	// into any container on any real deploy (see Worker.SetVolumeAttachments'
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
+	if err := refuseWireGuardInterface(os.Getenv("WIREGUARD_INTERFACE")); err != nil {
+		return err
+	}
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
-		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", 52000)
-		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", 52179)
+		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", wireguard.DefaultFirstPort)
+		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", wireguard.DefaultLastPort)
 		overlay, overlayErr := wireguard.NewManager(wireguard.NewCommandBackend(interfaceName), firstPort, lastPort)
 		if overlayErr != nil {
 			return fmt.Errorf("configure WireGuard overlay: %w", overlayErr)
@@ -422,7 +429,9 @@ func run() error {
 				}
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
-			go metering.NewCollector(meteringRepository, fetchUsage, metering.NewService(meteringRepository), collectorInterval).Run(ctx)
+			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
 			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
 		}
 	}
@@ -487,6 +496,14 @@ func run() error {
 	if err != nil {
 		slog.Error("OPENINFRA_TRUSTED_PROXIES is invalid", "error", err)
 		os.Exit(1)
+	}
+	// Per-source limits on provider joins read the caller address through the same trusted proxies.
+	// Private agent endpoints are refused unless the dev stack explicitly allows them.
+	service.SetTrustedProxies(trustedProxies)
+	allowInternalAgentEndpoints := strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true")
+	service.SetAllowInternalAgentEndpoints(allowInternalAgentEndpoints)
+	if allowInternalAgentEndpoints {
+		slog.Warn("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS is true: providers may join with private or loopback agent endpoints. Development only; never set this on a network with real providers.")
 	}
 	// The public overview has its own budget, sized so that a console that
 	// refreshes every few seconds, and a few such consoles behind one address,
@@ -853,4 +870,15 @@ func parseEventLogEnabled(raw string) (bool, error) {
 		return true, err
 	}
 	return parsed, nil
+}
+
+// refuseWireGuardInterface refuses WIREGUARD_INTERFACE at startup. The overlay cannot add a peer
+// today (the peer key is not in the form wg accepts), and it puts one interface key on the Control
+// Plane's host. The P2P mesh (ADR-065) replaces it. Nothing that works today is lost, since no peer
+// can be added.
+func refuseWireGuardInterface(value string) error {
+	if value == "" {
+		return nil
+	}
+	return errors.New("WIREGUARD_INTERFACE is refused: the WireGuard overlay cannot add a peer today; the P2P mesh (ADR-065) replaces it. Unset WIREGUARD_INTERFACE")
 }

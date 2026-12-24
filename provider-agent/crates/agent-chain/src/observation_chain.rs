@@ -45,6 +45,8 @@ use crate::observation_seal::{
 const MAGIC: &[u8] = b"OISB";
 const SEALED_VERSION: u8 = 2;
 const STATE_FILE: &str = "chain.json";
+/// The lock a writer holds while it is open: one writer per stream folder (SG41).
+const LOCK_FILE: &str = "writer.lock";
 const PENDING_FILE: &str = "pending.sealed";
 
 #[derive(Debug, Error)]
@@ -418,12 +420,13 @@ pub struct WrittenBatch {
 
 /// The Agent's batch writer for one stream.
 pub struct BatchWriter<S: BatchStore> {
+    lock: StreamLock,
     store: S,
     dir: PathBuf,
     enabled: bool,
     recipient: PublicKey,
     genesis: [u8; 32],
-    signer: CompositeKeyPair,
+    signer: std::sync::Arc<CompositeKeyPair>,
     state: ChainState,
     /// The segment this run writes in (OW1b), opened by the first batch of the run. Its
     /// predecessor is named by that first batch only: cleared once a batch of the segment is
@@ -432,13 +435,30 @@ pub struct BatchWriter<S: BatchStore> {
     /// The finalized height of the last head written for the run's segment (SG4). Heads are
     /// paced by it; a run's first head is due at once.
     last_head_height: Option<u64>,
+    /// Whether this run has published its start head: the one head a stream writes before any batch
+    /// (SG18). Once per run, so a restart loop writes one head per start and no more.
+    start_head_written: bool,
     #[cfg(test)]
     fail_next_state_save: bool,
     #[cfg(test)]
     fixed_segment: Option<[u8; 16]>,
 }
 
+/// The folder lock a writer holds while it is open: an exclusive flock on the lock file (SG41). The
+/// kernel releases it when the file closes, and when the process dies, so a crash leaves no lock
+/// behind. The file stays on disk; only the lock counts.
+struct StreamLock {
+    _file: fs::File,
+}
+
 impl<S: BatchStore> BatchWriter<S> {
+    /// Gives the store back and releases the folder lock, so the folder can be opened again.
+    pub fn into_store(self) -> S {
+        let BatchWriter { store, lock, .. } = self;
+        drop(lock);
+        store
+    }
+
     /// Opens the stream's writer from its state directory, then finishes any batch
     /// that a crash left pending. Refuses a missing state.
     pub fn open(
@@ -447,7 +467,7 @@ impl<S: BatchStore> BatchWriter<S> {
         enabled: bool,
         recipient: PublicKey,
         genesis: [u8; 32],
-        signer: CompositeKeyPair,
+        signer: std::sync::Arc<CompositeKeyPair>,
     ) -> Result<Self, ChainError> {
         let path = dir.join(STATE_FILE);
         if !path.exists() {
@@ -455,7 +475,18 @@ impl<S: BatchStore> BatchWriter<S> {
         }
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         let state = ChainState::from_json(&value)?;
+        // SG41: a second writer on the same folder would start its own segments at sequence 0, which
+        // a reader takes for a fork. The lock is released when this writer drops.
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(LOCK_FILE))?;
+        fs2::FileExt::try_lock_exclusive(&lock_file).map_err(|_| {
+            ChainError::Store("the stream folder is already open for writing".to_string())
+        })?;
         let mut writer = Self {
+            lock: StreamLock { _file: lock_file },
             store,
             dir,
             enabled,
@@ -465,6 +496,7 @@ impl<S: BatchStore> BatchWriter<S> {
             state,
             run_segment: None,
             last_head_height: None,
+            start_head_written: false,
             #[cfg(test)]
             fail_next_state_save: false,
             #[cfg(test)]
@@ -658,23 +690,36 @@ impl<S: BatchStore> BatchWriter<S> {
         if !self.enabled {
             return Err(ChainError::Disabled);
         }
-        let segment = match (self.run_segment, self.state.segment) {
-            (Some(run), Some(recorded)) if run.id == recorded && self.state.started => run.id,
+        // Before any batch, the run's start head covers nothing, so a silent stream is "started,
+        // silent" and not "no head at all" (SG18). Once per run. After a batch, the heads cover the
+        // recorded batches, as before.
+        // The start head opens the run's segment, if no batch has; the first batch of the run then
+        // writes into that segment, with no predecessor (nothing was recorded before it).
+        let run = match self.run_segment {
+            Some(run) => Some(run),
+            None if !self.state.started && !self.start_head_written => Some(self.open_segment()?),
+            None => None,
+        };
+        let (segment, covered) = match (run, self.state.segment) {
+            (Some(run), Some(recorded)) if run.id == recorded && self.state.started => (
+                run.id,
+                Some(Covered {
+                    last_sequence: self.state.last_sequence,
+                    link: self.state.last_link,
+                }),
+            ),
+            (Some(run), None) if !self.state.started && !self.start_head_written => (run.id, None),
             _ => return Ok(None),
         };
         if !head_due(self.last_head_height, height) {
             return Ok(None);
         }
-        let covered = Covered {
-            last_sequence: self.state.last_sequence,
-            link: self.state.last_link,
-        };
         let head = seal_head(
             &self.signer,
             self.state.lease_id,
             self.state.stream,
             segment,
-            Some(covered),
+            covered,
             Anchor {
                 height,
                 genesis: self.genesis,
@@ -686,11 +731,14 @@ impl<S: BatchStore> BatchWriter<S> {
             self.state.lease_id,
             self.state.stream,
             &segment,
-            Some(covered),
+            covered,
             height,
         );
         self.store.put(&name, &encode_head(&head))?;
         self.last_head_height = Some(height);
+        if covered.is_none() {
+            self.start_head_written = true;
+        }
         Ok(Some(name))
     }
 
@@ -757,7 +805,9 @@ mod tests {
     ) -> Result<BatchWriter<MemoryStore>, ChainError> {
         // A second key pair of the same shape stands in for the Agent's signer on reopen:
         // the writer must sign with the same key, so the test reuses the fixture's signer.
-        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap();
+        let signer = std::sync::Arc::new(
+            CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap(),
+        );
         BatchWriter::open(
             store,
             f.dir.path().to_path_buf(),
@@ -783,6 +833,54 @@ mod tests {
 
     fn stored(store: &MemoryStore, name: &str) -> SealedBatch {
         decode_sealed(&store.get(name).unwrap().unwrap()).unwrap()
+    }
+
+    /// SG41: a process that dies while it holds the folder lock releases it, so the next writer
+    /// opens. The holder is a real child process, killed with the lock held.
+    #[test]
+    fn a_killed_holder_releases_the_folder_lock() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let lock_path = f.dir.path().join(LOCK_FILE);
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "exec 9>'{}'; flock -x 9; exec sleep 60",
+                lock_path.display()
+            ))
+            .spawn()
+            .expect("spawn the lock holder");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while open_writer(&f, MemoryStore::new(), true).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the holder never took the lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        holder.kill().expect("kill the holder");
+        holder.wait().expect("reap the holder");
+        assert!(
+            open_writer(&f, MemoryStore::new(), true).is_ok(),
+            "a dead holder must not keep the folder locked"
+        );
+        assert!(
+            lock_path.exists(),
+            "the lock file stays; only the lock counts"
+        );
+    }
+
+    #[test]
+    fn a_second_writer_on_the_same_folder_is_refused_until_the_first_drops() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let first = open_writer(&f, MemoryStore::new(), true).unwrap();
+        assert!(
+            open_writer(&f, MemoryStore::new(), true).is_err(),
+            "one writer per stream folder"
+        );
+        drop(first);
+        assert!(open_writer(&f, MemoryStore::new(), true).is_ok());
     }
 
     #[test]
@@ -819,7 +917,7 @@ mod tests {
         assert_eq!(first.name, name_at(&writer.store, 0));
         assert_eq!(second.first_sequence, 2);
 
-        let store = writer.store;
+        let store = writer.into_store();
         let opened_first = open_batch(
             &f.secret,
             &GENESIS,
@@ -853,7 +951,7 @@ mod tests {
         assert!(writer.recorded().is_none());
 
         // Restart: a new writer finishes the pending batch.
-        let store = writer.store;
+        let store = writer.into_store();
         let mut restarted = open_writer(&f, store, true).unwrap();
         assert!(!f.dir.path().join(PENDING_FILE).exists());
         assert_eq!(restarted.recorded().map(|(seq, _)| seq), Some(0));
@@ -913,7 +1011,7 @@ mod tests {
         bytes[middle] ^= 0x01;
         fs::write(&path, &bytes).unwrap();
 
-        let store = writer.store;
+        let store = writer.into_store();
         assert!(
             open_writer(&f, store, true).is_err(),
             "an altered pending batch is refused at once"
@@ -932,7 +1030,7 @@ mod tests {
         assert!(writer.recorded().is_none());
 
         // Restart: the same bytes are put again (accepted, identical), and the state advances.
-        let mut restarted = open_writer(&f, writer.store, true).unwrap();
+        let mut restarted = open_writer(&f, writer.into_store(), true).unwrap();
         assert_eq!(
             restarted.store.names().len(),
             1,
@@ -1069,7 +1167,7 @@ mod tests {
         let last = stored(&run1.store, &name_at(&run1.store, 1));
         let first_segment = last.header.segment.id;
         let last_link = batch_link(&last);
-        let store = run1.store;
+        let store = run1.into_store();
 
         let mut run2 = open_writer(&f, store, true).unwrap();
         run2.write(header(2, 2), &[record(2)], &[]).unwrap();
@@ -1101,14 +1199,14 @@ mod tests {
         run1.write(header(0, 0), &[record(0)], &[]).unwrap();
         let first = stored(&run1.store, &name_at(&run1.store, 0));
         let first_segment = first.header.segment.id;
-        let store = run1.store;
+        let store = run1.into_store();
 
         // Run 2: the put of its first batch is refused, so the batch stays pending.
         store.fail_next_put();
         let mut run2 = open_writer(&f, store, true).unwrap();
         assert!(run2.write(header(1, 1), &[record(1)], &[]).is_err());
         assert!(f.dir.path().join(PENDING_FILE).exists());
-        let store = run2.store;
+        let store = run2.into_store();
 
         // Run 3: the pending batch is finished with its own bytes, in its own segment.
         let mut run3 = open_writer(&f, store, true).unwrap();
@@ -1161,20 +1259,40 @@ mod tests {
     }
 
     #[test]
-    fn a_head_is_written_only_once_the_segment_has_a_recorded_batch() {
+    fn a_stream_publishes_one_start_head_before_its_first_batch() {
         let f = fixture();
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        // The start head covers nothing: a silent stream is "started, silent", not "no head" (SG18).
+        let start = writer
+            .write_head(1_000, [0xbb; 32])
+            .unwrap()
+            .expect("the start head, once per run");
         assert_eq!(
-            writer.write_head(1_000, [0xbb; 32]).unwrap(),
+            start,
+            crate::observation_head::head_object_name(
+                LEASE,
+                Stream::Stdout,
+                &segment_of(&writer),
+                None,
+                1_000,
+            )
+        );
+        let start_head =
+            crate::observation_head::decode_head(&writer.store.get(&start).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(start_head.covered, None);
+        crate::observation_head::check_head(&f.signer.public_key(), &start_head).unwrap();
+        assert_eq!(
+            writer.write_head(2_000, [0xbb; 32]).unwrap(),
             None,
-            "nothing recorded yet"
+            "one start head per run, whatever the height"
         );
         writer.write(header(0, 0), &[record(0)], &[]).unwrap();
         let name = writer
-            .write_head(2_000, [0xbb; 32])
+            .write_head(3_000, [0xbb; 32])
             .unwrap()
-            .expect("a head once a batch is recorded");
+            .expect("a head covering the recorded batch");
         assert_eq!(
             name,
             crate::observation_head::head_object_name(
@@ -1185,20 +1303,12 @@ mod tests {
                     last_sequence: 0,
                     link: batch_link(&stored(&writer.store, &name_at(&writer.store, 0))),
                 }),
-                2_000,
+                3_000,
             )
         );
         let bytes = writer.store.get(&name).unwrap().unwrap();
         let head = crate::observation_head::decode_head(&bytes).unwrap();
         crate::observation_head::check_head(&f.signer.public_key(), &head).unwrap();
-        assert_eq!(head.height, 2_000, "the head carries the finalized height");
-        assert_eq!(
-            head.covered,
-            Some(crate::observation_head::Covered {
-                last_sequence: 0,
-                link: batch_link(&stored(&writer.store, &name_at(&writer.store, 0))),
-            })
-        );
     }
 
     #[test]
@@ -1321,6 +1431,7 @@ mod tests {
             .public_key();
         let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x22; 64]).unwrap();
         let signer_public = signer.public_key();
+        let signer = std::sync::Arc::new(signer);
         let store = std::sync::Arc::new(MemoryStore::new());
         let mut writer = BatchWriter::open(
             std::sync::Arc::clone(&store),

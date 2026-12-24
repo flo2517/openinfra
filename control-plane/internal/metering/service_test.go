@@ -55,7 +55,7 @@ func (f *testFixture) signedResponse(sequence, periodEnd uint64) *agentv1.GetUsa
 		CpuCoreSeconds: 10, RamMbSeconds: 20, StorageGbSeconds: 30,
 		NetworkEgressMb: 5, NetworkIngressMb: 5, GpuSeconds: 0,
 	}
-	signature := ed25519.Sign(f.privateKey, signedBytes(summary))
+	signature := ed25519.Sign(f.privateKey, signedBytes([32]byte{}, summary))
 	return &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: signature}
 }
 
@@ -201,7 +201,7 @@ func TestRecordUsageQuarantinesConflictingEvidenceUnderTheSameSequence(t *testin
 
 	conflicting := f.signedResponse(1, uint64(f.now.Unix()))
 	conflicting.Summary.CpuCoreSeconds = 999 // different content, same sequence
-	conflicting.Signature = ed25519.Sign(f.privateKey, signedBytes(conflicting.Summary))
+	conflicting.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, conflicting.Summary))
 	result, err := f.service.RecordUsage(context.Background(), f.providerID, conflicting)
 	if err != nil {
 		t.Fatalf("conflicting submission: %v", err)
@@ -224,7 +224,7 @@ func TestRecordUsageQuarantinesARegressedSequenceAfterAnAgentRestart(t *testing.
 		// Each statement moves a total, so none is the unchanged repeat of MU4.
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds += sequence * 10
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(context.Background(), f.providerID, response)
 		if err != nil || result.Outcome != OutcomeAccepted {
 			t.Fatalf("priming sequence %d: outcome=%s err=%v", sequence, result.Outcome, err)
@@ -257,7 +257,7 @@ func TestRecordUsageQuarantinesARegressedSequenceAfterAnAgentRestart(t *testing.
 	// regressed value, it did not wedge the cursor.
 	next := f.signedResponse(6, uint64(f.now.Unix()))
 	next.Summary.CpuCoreSeconds += 1000
-	next.Signature = ed25519.Sign(f.privateKey, signedBytes(next.Summary))
+	next.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, next.Summary))
 	result, err = f.service.RecordUsage(context.Background(), f.providerID, next)
 	if err != nil || result.Outcome != OutcomeAccepted {
 		t.Fatalf("sequence 6 after the regressed attempt: outcome=%s err=%v", result.Outcome, err)
@@ -301,7 +301,7 @@ func TestRecordUsageQuarantinesChargeOverflow(t *testing.T) {
 	// plus a nonzero ram counter overflows the addition step.
 	response.Summary.CpuCoreSeconds = ^uint64(0)
 	response.Summary.RamMbSeconds = 1
-	response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+	response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 
 	result, err := f.service.RecordUsage(context.Background(), f.providerID, response)
 	if err != nil {
@@ -320,7 +320,7 @@ func TestRecordUsageRejectsAPeriodLongerThanTheMaximum(t *testing.T) {
 	f := newTestFixture(t)
 	response := f.signedResponse(1, uint64(f.now.Unix()))
 	response.Summary.PeriodStart = response.Summary.PeriodEnd - maxMeteringPeriodSeconds - 1
-	response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+	response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 
 	result, err := f.service.RecordUsage(context.Background(), f.providerID, response)
 	if err != nil {
@@ -342,6 +342,21 @@ func TestRecordUsageRejectsAnUnknownProvider(t *testing.T) {
 	}
 }
 
+func TestRecordUsageTakesOnlyStatementsOfItsChain(t *testing.T) {
+	f := newTestFixture(t)
+	f.service.WithGenesis([32]byte{1})
+	response := f.signedResponse(1, uint64(f.now.Unix()))
+	result, err := f.service.RecordUsage(context.Background(), f.providerID, response)
+	if err != nil || result.Outcome != OutcomeInvalidSignature {
+		t.Fatalf("a statement for another chain: outcome=%s err=%v, want invalid_signature", result.Outcome, err)
+	}
+	response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{1}, response.Summary))
+	result, err = f.service.RecordUsage(context.Background(), f.providerID, response)
+	if err != nil || result.Outcome != OutcomeAccepted {
+		t.Fatalf("a statement for this chain: outcome=%s err=%v, want accepted", result.Outcome, err)
+	}
+}
+
 func TestRecordUsageRejectsAWorkloadOwnedByAnotherProvider(t *testing.T) {
 	f := newTestFixture(t)
 	otherPublicKey, otherPrivateKey, err := ed25519.GenerateKey(rand.Reader)
@@ -354,7 +369,7 @@ func TestRecordUsageRejectsAWorkloadOwnedByAnotherProvider(t *testing.T) {
 		WorkloadId: f.workloadID, LeaseId: "42", Sequence: 1,
 		PeriodStart: uint64(f.now.Unix()) - 1, PeriodEnd: uint64(f.now.Unix()), MeteringSchemaVersion: 1,
 	}
-	response := &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: ed25519.Sign(otherPrivateKey, signedBytes(summary))}
+	response := &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: ed25519.Sign(otherPrivateKey, signedBytes([32]byte{}, summary))}
 
 	result, err := f.service.RecordUsage(context.Background(), "provider-2", response)
 	if err != nil {
@@ -438,7 +453,7 @@ func TestRecordUsageDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
 
 	second := f.signedResponse(2, uint64(f.now.Unix())+10)
 	second.Summary.CpuCoreSeconds += 100
-	second.Signature = ed25519.Sign(f.privateKey, signedBytes(second.Summary))
+	second.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, second.Summary))
 	next, err := f.service.RecordUsage(context.Background(), f.providerID, second)
 	if err != nil || next.Outcome != OutcomeAccepted {
 		t.Fatalf("second statement: outcome=%v err=%v", next.Outcome, err)
@@ -470,7 +485,7 @@ func TestRecordUsageAnswersUnchangedTotalsWithoutStoringThem(t *testing.T) {
 
 	moved := f.signedResponse(2, uint64(f.now.Unix())+120)
 	moved.Summary.CpuCoreSeconds += 5
-	moved.Signature = ed25519.Sign(f.privateKey, signedBytes(moved.Summary))
+	moved.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, moved.Summary))
 	next, err := f.service.RecordUsage(context.Background(), f.providerID, moved)
 	if err != nil || next.Outcome != OutcomeAccepted {
 		t.Fatalf("the sequence cursor must not have moved: outcome=%s err=%v", next.Outcome, err)
@@ -479,7 +494,7 @@ func TestRecordUsageAnswersUnchangedTotalsWithoutStoringThem(t *testing.T) {
 	final := f.signedResponse(3, uint64(f.now.Unix())+180)
 	final.Summary.CpuCoreSeconds += 5 // equal to the last accepted totals
 	final.Summary.FinalStatement = true
-	final.Signature = ed25519.Sign(f.privateKey, signedBytes(final.Summary))
+	final.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, final.Summary))
 	stopped, err := f.service.RecordUsage(context.Background(), f.providerID, final)
 	if err != nil || stopped.Outcome != OutcomeAccepted || stopped.EvidenceID == "" {
 		t.Fatalf("a final statement with equal totals must be stored: outcome=%s err=%v", stopped.Outcome, err)

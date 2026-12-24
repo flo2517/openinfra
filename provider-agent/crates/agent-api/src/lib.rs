@@ -200,6 +200,16 @@ pub trait Executor: Send + Sync {
     ) -> anyhow::Result<String> {
         self.deploy(req).await
     }
+    /// The executor's own request checks, run before any layer is fetched for the request (IL11).
+    /// The default accepts it.
+    async fn check_deploy(&self, _req: &DeployRequest) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Whether a deploy error is a refusal of the request itself, which another try will not
+    /// change (IL11). The default says no.
+    fn refused_for_good(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
     /// Starts again the kept container of a failed workload whose tenant is
     /// `consumer`. The caller has checked the finalized lease. Returns whether
     /// it started one.
@@ -410,8 +420,9 @@ fn bandwidth_signed_bytes(
 /// The bytes signed (and hashed into `evidence_hash`) for a
 /// `GetUsageSummary` response (ADR-029 §6, issue #20). The layout is
 /// [`agent_chain::metering`]'s, shared with the Agent's own closing call.
-fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
+fn metering_signed_bytes(genesis_hash: &[u8; 32], summary: &MeteringSummary) -> Vec<u8> {
     Statement {
+        genesis_hash,
         workload_id: &summary.workload_id,
         lease_id: &summary.lease_id,
         sequence: summary.sequence,
@@ -431,12 +442,29 @@ fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
     .signed_bytes()
 }
 
+/// The genesis hash an Agent that follows no chain (`chain_mode: off`) signs
+/// its statements with. No chain takes them.
+const NO_CHAIN: [u8; 32] = [0; 32];
+
 /// Bound on the chain read of one usage summary; the Control Plane gives the
 /// whole call 10 s.
 const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// The chain this Agent's metering statements are for.
+    async fn metering_genesis_hash(&self) -> Result<[u8; 32], Status> {
+        let Some(chain) = self.chain.as_ref() else {
+            return Ok(NO_CHAIN);
+        };
+        tokio::time::timeout(METERING_FLOOR_TIMEOUT, chain.signing_genesis_hash())
+            .await
+            .map_err(|_| Status::unavailable("reading the chain's genesis hash timed out"))?
+            .map_err(|error| {
+                Status::unavailable(format!("could not read the chain's genesis hash: {error}"))
+            })
+    }
+
     /// ADR-029 Amendment 1: an Agent that lost its state starts the lease's
     /// totals from what the chain has settled. Without the read the statement
     /// goes out as it is: the chain refuses a lower total, and the next call
@@ -1042,6 +1070,8 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        // Before the sample, which moves the sequence and the period.
+        let genesis_hash = self.metering_genesis_hash().await?;
         self.recover_metering_floor(&req.workload_id).await;
         let sample = self
             .executor
@@ -1070,7 +1100,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             gpu_seconds: sample.gpu_seconds,
             final_statement,
         };
-        let signed = metering_signed_bytes(&summary);
+        let signed = metering_signed_bytes(&genesis_hash, &summary);
         let signature = self
             .identity_manager
             .sign(&signed)
@@ -1718,6 +1748,10 @@ async fn run_predeploy_verification(
         .read_confirmation(lease_id)
         .await
         .map_err(verification_error)?;
+    agent_chain::chain_records::compare_with_lease(local_state, account, lease_id, &lease)
+        .map_err(|error| {
+            PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
+        })?;
     let records = local_state
         .workloads_for_lease(&req.lease_id)
         .map_err(|error| {
@@ -1736,6 +1770,14 @@ async fn run_predeploy_verification(
         // redeploy.
         return Err(PreDeployRefusal::ConfirmationWithoutLocalRecord);
     }
+    if !records
+        .iter()
+        .any(|record| record.workload_id == req.workload_id)
+    {
+        local_state
+            .check_new_work()
+            .map_err(|error| PreDeployRefusal::ChainReadiness(error.to_string()))?;
+    }
     // Local uniqueness: at most one workload per lease. A push whose
     // workload_id differs from the record already bound to this lease_id is
     // forgery or state corruption; a push with the SAME workload_id is the
@@ -1751,8 +1793,11 @@ async fn run_predeploy_verification(
             )));
         }
     }
-
-    Ok(())
+    local_state
+        .expect_workload(&req.workload_id, &req.lease_id, lease.resource_hash)
+        .map_err(|error| {
+            PreDeployRefusal::VerificationError(format!("local state write failed: {error}"))
+        })
 }
 
 #[cfg(test)]
@@ -2693,7 +2738,7 @@ mod tests {
         assert_eq!(summary.sequence, 1);
         assert_eq!(summary.metering_schema_version, METERING_SCHEMA_VERSION);
 
-        let signed = metering_signed_bytes(&summary);
+        let signed = metering_signed_bytes(&NO_CHAIN, &summary);
         let public_key_hex = identity.get_public_key().await.expect("public key");
         let public_key = hex::decode(public_key_hex).expect("hex decode public key");
         assert!(identity
@@ -2739,7 +2784,8 @@ mod tests {
             .await
             .expect("get_usage_summary")
             .into_inner();
-        let signed = metering_signed_bytes(&response.summary.expect("summary is present"));
+        let signed =
+            metering_signed_bytes(&NO_CHAIN, &response.summary.expect("summary is present"));
 
         assert_eq!(METERING_COMPOSITE_CONTEXT, "openinfra/metering/v1");
         assert_eq!(
@@ -2840,9 +2886,9 @@ mod tests {
             gpu_seconds: 0,
             final_statement: false,
         };
-        let signed = metering_signed_bytes(&summary);
+        let signed = metering_signed_bytes(&[0x45; 32], &summary);
 
-        const EXPECTED_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
+        const EXPECTED_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d76330045454545454545454545454545454545454545454545454545454545454545450000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
         assert_eq!(
             hex::encode(&signed),
             EXPECTED_WIRE_BYTES_HEX,
@@ -2874,9 +2920,9 @@ mod tests {
         );
         assert_eq!(
             hex::encode(&signature),
-            "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d87178\
-             1a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d239\
-             00"
+            "24b200481de77c70d488f72f471ea45b8ed1446bb96a9136680b84fc24da2ef\
+             d8ae54da452cb673da74cd543098da10d713d696e4de4ca11c16c76a1960a18\
+             07"
         );
     }
 
@@ -3189,6 +3235,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         }
     }
 
@@ -4246,7 +4293,11 @@ mod tests {
                 gpu_seconds: number("gpu_seconds"),
                 final_statement: vector["final_statement"].as_bool().expect("flag"),
             };
-            let signed = metering_signed_bytes(&summary);
+            let genesis: [u8; 32] = hex::decode(text("genesis_hash"))
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
+            let signed = metering_signed_bytes(&genesis, &summary);
             assert_eq!(hex::encode(&signed), text("signed_bytes"));
             assert_eq!(hex::encode(key.sign(&signed).to_bytes()), text("signature"));
         }
@@ -4299,6 +4350,8 @@ mod tests {
             .add_metering_usage("workload-7", "7", Default::default())
             .expect("totals");
         assert_eq!(totals.cpu_core_seconds, 900);
+        // `MockChain`'s genesis hash.
+        assert_eq!(server.metering_genesis_hash().await.unwrap(), [0xaa; 32]);
     }
 
     #[tokio::test]
@@ -4534,6 +4587,25 @@ mod tests {
         assert_eq!(stops(), ["workload-7"]);
     }
 
+    /// One subscriber for the whole test process, installed on first use. A per-thread subscriber
+    /// (set_default) is not reliable here: under parallel load the warning line was missed in about half
+    /// of the runs, because tracing cached the callsite before this thread's subscriber existed.
+    fn process_log() -> LogCapture {
+        static LOGS: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+        LOGS.get_or_init(|| {
+            let logs = LogCapture::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_thread_names(true)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            logs
+        })
+        .clone()
+    }
+
     /// Collects what the tracing subscriber writes, so a test can read the
     /// warning an operator reads in the Agent's log.
     #[derive(Clone, Default)]
@@ -4595,18 +4667,8 @@ mod tests {
     /// later and not before, and the warning is not repeated while it waits.
     #[tokio::test]
     async fn an_exhausted_escrow_is_warned_once_then_stopped_one_wait_later() {
-        let logs = LogCapture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        // A current-thread runtime runs every poll below on this thread, so
-        // this subscriber sees all of them.
-        let _guard = tracing::subscriber::set_default(subscriber);
-        // Another test in this process may already have cached this log
-        // site as "off" while no subscriber was set (tests run in parallel).
-        tracing::callsite::rebuild_interest_cache();
+        const THIS_TEST: &str = "an_exhausted_escrow_is_warned_once_then_stopped_one_wait_later";
+        let logs = process_log();
         let notices = Arc::new(NoticeRecorder::default());
 
         let provider = [0x11; 32];
@@ -4638,7 +4700,15 @@ mod tests {
                 escrow_of_lease_7(provider, state),
             );
         };
-        let warnings = || logs.text().matches("cannot pay for more").count();
+        // The log is process-wide, and a sibling test warns on the same line: count this test's lines only.
+        let mine = || {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains(THIS_TEST))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let warnings = || mine().matches("cannot pay for more").count();
         let stops = || executor.stops.lock().unwrap().clone();
 
         // Funded: no warning and no stop.
@@ -4650,11 +4720,7 @@ mod tests {
         set(4);
         watch.poll(start + 2 * hour).await;
         assert_eq!(warnings(), 1);
-        assert!(
-            logs.text().contains("stops_in_secs=3600"),
-            "log: {}",
-            logs.text()
-        );
+        assert!(mine().contains("stops_in_secs=3600"), "log: {}", mine());
         assert!(stops().is_empty());
 
         // Still waiting: no second warning, no stop yet.
@@ -4666,12 +4732,7 @@ mod tests {
         watch.poll(start + 3 * hour).await;
         assert_eq!(stops(), ["workload-7"]);
         assert_eq!(warnings(), 1);
-        assert_eq!(
-            logs.text()
-                .matches("its escrow can pay nothing more")
-                .count(),
-            1
-        );
+        assert_eq!(mine().matches("its escrow can pay nothing more").count(), 1);
 
         // The same warning, signed: one NOTICE for the lease and workload,
         // with the cause and a planned stop one wait after it was written.
@@ -4848,7 +4909,8 @@ mod tests {
         let image =
             "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, image));
+        let lease = lease_for(account, &definition, image);
+        chain.with_lease(7, &lease);
         // An on-chain-scheduled lease: the confirmation is keyed on this
         // record (an off-chain create_lease lease has none and is never
         // confirmed -- the worker skips it).
@@ -4881,6 +4943,7 @@ mod tests {
             Some(submitter),
             AgentConfig::default(),
         );
+        let state = Arc::clone(&server.local_state);
         let response = drive_deploy(
             server,
             receiver,
@@ -4896,6 +4959,8 @@ mod tests {
         .expect("a matching push deploys");
         assert!(response.success);
         assert_eq!(response.container_id, "container-1");
+        let kept = state.kept_commitment("workload-7", "7");
+        assert_eq!(kept.expect("read"), Some(lease.resource_hash));
 
         // The confirmation lands: the worker submitted it and the marker was
         // re-read from (simulated) verified finalized state -- the relay's

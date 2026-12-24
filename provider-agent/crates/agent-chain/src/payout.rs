@@ -850,7 +850,7 @@ pub async fn sweep(
     let mut leases = discovery.leases.clone();
     leases.extend(
         local_state
-            .workloads()?
+            .chain_workloads()?
             .iter()
             .filter_map(|record| record.lease_id.parse::<u64>().ok()),
     );
@@ -1385,6 +1385,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                     },
                     10,
                 )

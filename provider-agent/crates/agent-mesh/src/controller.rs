@@ -14,9 +14,12 @@ use std::io::{self, Read};
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::dial::Dialer;
@@ -36,6 +39,10 @@ pub const MAX_FINALITY_LAG: u64 = 20;
 /// the runtime's source.
 pub const BLOCK_TIME: Duration = Duration::from_secs(3);
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(UNREACHABLE_AFTER_SECS);
+/// What a pass waits for the chain. A head finalized during a pass waits for
+/// it and then has its own, so twice this is within the 10 s in which ADR-065
+/// §6 has a revoked peer removed.
+pub const READ_LIMIT: Duration = Duration::from_secs(4);
 /// Blocks before a key that has not shown up on-chain is submitted again.
 const REPUBLISH_AFTER: u64 = 20;
 const STATE_FILE: &str = "state.json";
@@ -215,7 +222,7 @@ struct LeaseRecord {
 }
 
 pub struct Controller<C, R, H> {
-    chain: C,
+    chain: Arc<C>,
     records: R,
     helper: H,
     /// The chain of the last head read.
@@ -245,6 +252,173 @@ pub struct Controller<C, R, H> {
 /// How long past its record's deadline an address is still dialled at all:
 /// 24 hours.
 const OLD_ADDRESS_BLOCKS: u64 = 24 * 3_600 / BLOCK_TIME.as_secs();
+
+/// What a lease's pass read: the head, and, when the lease is in a network,
+/// its membership, whether it is over, and the network's members.
+type Seen = (Head, Option<(Membership, bool, Vec<Member>)>);
+
+/// A view that could not be read whole, and what the reads that did answer
+/// rule out: a peer the chain is known to have revoked does not wait for them.
+#[derive(Debug, Default)]
+struct Unread {
+    error: String,
+    /// The lease's membership, when it was read.
+    own: Option<Membership>,
+    ruled: Ruled,
+}
+
+#[derive(Debug, Default)]
+struct Ruled {
+    /// Every peer: the lease itself is over, or the view is too old.
+    all: bool,
+    /// The network's slots, when they were read.
+    slots: Option<Vec<Option<u64>>>,
+    /// By slot: the only key its occupant may still have, or none.
+    keys: BTreeMap<u8, Option<Key>>,
+}
+
+impl Ruled {
+    fn allows(&self, peer: &Peer) -> bool {
+        let occupied = |slots: &Vec<Option<u64>>| {
+            slots
+                .get(usize::from(peer.slot))
+                .is_some_and(Option::is_some)
+        };
+        !self.all
+            && self.slots.as_ref().is_none_or(occupied)
+            && (self.keys.get(&peer.slot)).is_none_or(|key| key.as_ref() == Some(&peer.public_key))
+    }
+}
+
+/// `read`, unless the pass's time for the chain is over.
+async fn within<T>(
+    deadline: tokio::time::Instant,
+    read: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| Err("the chain source is too slow".into()))
+}
+
+/// Reads what a lease's pass needs. Each read is at the source's head of the
+/// moment: that is looked at again, so that a source that went back gives no
+/// view. What a part view rules out needs no such look: it only takes away.
+async fn view<C: MeshChain>(
+    chain: &C,
+    head: Head,
+    lease_id: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Seen, Box<Unread>> {
+    let read = network(chain, head, lease_id, deadline).await?;
+    within(deadline, chain.head())
+        .await
+        .map_err(|error| Unread {
+            error,
+            ..Unread::default()
+        })?;
+    Ok(read)
+}
+
+/// The members are read side by side: a full network takes no more round trips
+/// than a small one. Each read has the pass's deadline to itself, so that what
+/// answered is not lost with what did not.
+async fn network<C: MeshChain>(
+    chain: &C,
+    head: Head,
+    lease_id: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Seen, Box<Unread>> {
+    let at = head.hash;
+    let now = head.number.saturating_add(head.finality_lag);
+    let own = within(deadline, chain.membership(at, lease_id))
+        .await
+        .map_err(|error| Unread {
+            error,
+            ..Unread::default()
+        })?;
+    let Some(own) = own else {
+        return Ok((head, None));
+    };
+    let (state, slots) = tokio::join!(
+        within(deadline, chain.lease(at, lease_id)),
+        within(deadline, chain.slots(at, own.consumer, own.network_tag))
+    );
+    let over = |state: &Option<LeaseState>| !state.is_some_and(|l| l.open && now < l.end_block);
+    let mut ruled = Ruled {
+        all: head.finality_lag > MAX_FINALITY_LAG || state.as_ref().is_ok_and(over),
+        slots: slots.as_ref().ok().cloned(),
+        keys: BTreeMap::new(),
+    };
+    let (state, slots) = match (state, slots) {
+        (Ok(state), Ok(slots)) => (state, slots),
+        (Err(error), _) | (_, Err(error)) => {
+            return Err(Box::new(Unread {
+                error,
+                own: Some(own),
+                ruled,
+            }))
+        }
+    };
+    let ended = !state.is_some_and(|l| l.open);
+    let listed = slots.into_iter().enumerate();
+    let listed = listed.filter_map(|(slot, occupant)| Some((u8::try_from(slot).ok()?, occupant?)));
+    let own_network = &own;
+    let members = join_all(listed.map(|(slot, occupant)| async move {
+        let (membership, state) = tokio::join!(
+            within(deadline, chain.membership(at, occupant)),
+            within(deadline, chain.lease(at, occupant))
+        );
+        // Only what the membership itself confirms.
+        let confirmed = |membership: &Membership| {
+            membership.consumer == own_network.consumer
+                && membership.network_tag == own_network.network_tag
+                && membership.slot == slot
+        };
+        // What either answer alone already refuses.
+        let gone = membership
+            .as_ref()
+            .is_ok_and(|m| !m.as_ref().is_some_and(confirmed))
+            || state.as_ref().is_ok_and(over);
+        let key = match &membership {
+            _ if gone => Some(None),
+            Ok(Some(membership)) => Some(membership.wg_public_key.clone()),
+            _ => None,
+        };
+        let member = match (membership, state) {
+            (Ok(Some(membership)), Ok(Some(state))) if confirmed(&membership) => Ok(Some(Member {
+                lease_id: occupant,
+                slot,
+                wg_public_key: membership.wg_public_key,
+                open: state.open,
+                end_block: state.end_block,
+                signer: state.signer,
+            })),
+            (Ok(_), Ok(_)) => Ok(None),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        (slot, key, member)
+    }))
+    .await;
+    let mut read = Vec::new();
+    let mut failure = None;
+    for (slot, key, member) in members {
+        if let Some(key) = key {
+            ruled.keys.insert(slot, key);
+        }
+        match member {
+            Ok(member) => read.extend(member),
+            Err(error) => failure = Some(error),
+        }
+    }
+    match failure {
+        Some(error) => Err(Box::new(Unread {
+            error,
+            own: Some(own),
+            ruled,
+        })),
+        None => Ok((head, Some((own, ended, read)))),
+    }
+}
 
 /// What to say of one peer, keeping `since` at its last handshake.
 fn link(handshake: Option<&Handshake>, since: &mut Instant, now: Now) -> Link {
@@ -313,7 +487,7 @@ fn ration(
     }
 }
 
-impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
+impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
     /// `refuse_endpoint` is the Agent's rule for addresses it will not dial.
     pub fn open(
         chain: C,
@@ -347,7 +521,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             }
         }
         Ok(Self {
-            chain,
+            chain: Arc::new(chain),
             records,
             helper,
             genesis: [0; 32],
@@ -385,16 +559,41 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             }
         }
         self.dialer.prune(now.monotonic);
-        let head = self.chain.head().await;
+        let deadline = tokio::time::Instant::now() + READ_LIMIT;
+        let head = within(deadline, self.chain.head()).await;
         if let Ok(head) = &head {
             self.on_chain_of(head.genesis);
         }
-        for lease in leases {
-            let report = match self.one(lease, &head, now).await {
-                Ok(report) => report,
-                Err(error) => Report::Failed(error),
+        // Every lease is read at once, and each is applied as soon as it is
+        // read: a slow read holds up no other lease's removals. A lease with
+        // no tenant is not read.
+        let mut views = JoinSet::new();
+        for (index, lease) in leases.iter().enumerate() {
+            let view = match (lease.tenant, &head) {
+                (None, _) => None,
+                (Some(_), Ok(head)) => {
+                    let (chain, head) = (Arc::clone(&self.chain), *head);
+                    let lease_id = lease.lease_id;
+                    views.spawn(async move {
+                        (index, view(chain.as_ref(), head, lease_id, deadline).await)
+                    });
+                    continue;
+                }
+                (Some(_), Err(error)) => Some(Err(Box::new(Unread {
+                    error: error.clone(),
+                    ..Unread::default()
+                }))),
             };
-            reports.insert(lease.lease_id, report);
+            let report = self.one(lease, head.as_ref().ok(), view, now).await;
+            reports.insert(lease.lease_id, report.unwrap_or_else(Report::Failed));
+        }
+        while let Some(done) = views.join_next().await {
+            // Nothing aborts a read: it ends, or it panicked.
+            let (index, view) =
+                done.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+            let lease = &leases[index];
+            let report = self.one(lease, head.as_ref().ok(), Some(view), now).await;
+            reports.insert(lease.lease_id, report.unwrap_or_else(Report::Failed));
         }
         if let Err(error) = self.save() {
             tracing::warn!(%error, "cannot save the mesh state");
@@ -414,35 +613,30 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         self.genesis = genesis;
     }
 
+    /// `view` is what was read for the lease, or `None` when it has no tenant.
     async fn one(
         &mut self,
         lease: &LocalLease,
-        head: &Result<Head, String>,
+        head: Option<&Head>,
+        view: Option<Result<Seen, Box<Unread>>>,
         now: Now,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
-        if lease.tenant.is_none() {
+        let Some(view) = view else {
             self.leave(lease_id, false).await?;
             return Ok(Report::Refused);
-        }
-        let read = match head {
-            Ok(head) => match self.read(*head, lease_id).await {
-                // Each read is at the source's head of the moment: looked at
-                // again, so that a source that went back gives no view.
-                Ok(read) => self.chain.head().await.map(|_| read),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error.clone()),
         };
-        let (head, found) = match read {
+        let (head, found) = match view {
             Ok(read) => read,
-            Err(error) => {
+            Err(unread) => {
                 // A short outage keeps the tunnels; a longer one, or none
                 // ever read since the start, drops every peer.
                 if !self.applied_recently(lease_id, now) {
                     self.drop_peers(lease_id).await?;
+                } else if head.is_some() {
+                    self.cut(lease, &unread).await;
                 }
-                return Err(format!("cannot read the chain: {error}"));
+                return Err(format!("cannot read the chain: {}", unread.error));
             }
         };
         let report = self.apply(lease, head, found.as_ref(), now).await;
@@ -462,6 +656,36 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         self.read_at
             .get(&lease_id)
             .is_some_and(|at| now.monotonic.duration_since(*at) <= grace)
+    }
+
+    /// After a view read in part: takes off the peers that what did answer
+    /// rules out. Nothing is added or dialled.
+    async fn cut(&mut self, lease: &LocalLease, unread: &Unread) {
+        let lease_id = lease.lease_id;
+        // The lease is no longer where its interface was made for.
+        let moved = unread.own.as_ref().is_some_and(|own| {
+            lease.tenant != Some(own.consumer)
+                || self
+                    .state
+                    .get(&lease_id)
+                    .and_then(|r| r.attached)
+                    .is_some_and(|at| at != (own.network_tag, own.slot))
+        });
+        let Some(applied) = self.applied.get(&lease_id) else {
+            return;
+        };
+        let kept: Vec<Peer> = applied
+            .iter()
+            .filter(|peer| !moved && unread.ruled.allows(peer))
+            .map(|peer| Peer {
+                endpoint: None,
+                forget_endpoint: false,
+                ..peer.clone()
+            })
+            .collect();
+        if kept.len() < applied.len() && self.set_peers(lease_id, kept).await.is_err() {
+            self.drop_all(lease_id).await;
+        }
     }
 
     /// After a pass that read the chain and then failed: a peer the chain no
@@ -718,48 +942,6 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
     /// The lease's membership and its network's members, all at `head`. The
     /// flag says that the lease itself is over, not merely out of a network.
     #[allow(clippy::type_complexity)]
-    async fn read(
-        &self,
-        head: Head,
-        lease_id: u64,
-    ) -> Result<(Head, Option<(Membership, bool, Vec<Member>)>), String> {
-        let at = head.hash;
-        let Some(own) = self.chain.membership(at, lease_id).await? else {
-            return Ok((head, None));
-        };
-        let ended = !self
-            .chain
-            .lease(at, lease_id)
-            .await?
-            .is_some_and(|l| l.open);
-        let slots = self.chain.slots(at, own.consumer, own.network_tag).await?;
-        let mut members = Vec::new();
-        for (slot, occupant) in slots.into_iter().enumerate() {
-            let Some(occupant) = occupant else { continue };
-            let Some(membership) = self.chain.membership(at, occupant).await? else {
-                continue;
-            };
-            let Some(state) = self.chain.lease(at, occupant).await? else {
-                continue;
-            };
-            // Only what the membership itself confirms.
-            let consistent = membership.consumer == own.consumer
-                && membership.network_tag == own.network_tag
-                && usize::from(membership.slot) == slot;
-            if consistent {
-                members.push(Member {
-                    lease_id: occupant,
-                    slot: membership.slot,
-                    wg_public_key: membership.wg_public_key,
-                    open: state.open,
-                    end_block: state.end_block,
-                    signer: state.signer,
-                });
-            }
-        }
-        Ok((head, Some((own, ended, members))))
-    }
-
     /// The private key to configure, after publishing whatever the chain is
     /// missing, and whether the chain shows it.
     async fn key(

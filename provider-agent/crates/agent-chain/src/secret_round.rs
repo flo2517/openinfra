@@ -564,6 +564,7 @@ mod tests {
         RotationBinding {
             tsi_public_key: key.to_vec(),
             secret_names: vec!["db".to_string()],
+            commitment: None,
         }
     }
 
@@ -804,6 +805,7 @@ mod tests {
                 RotationBinding {
                     tsi_public_key: vec![3],
                     secret_names: vec!["a".into(), "b".into()],
+                    commitment: None,
                 },
             ),
         ]

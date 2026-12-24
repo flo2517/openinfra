@@ -347,7 +347,7 @@ impl ConfirmationSubmitter {
     /// not-yet-synced light client refuses with `NotSynced` until it can
     /// answer, which is an explicit refusal, never a silent pass.
     pub async fn rescan(&self, local_state: &LocalState) -> Result<usize, RescanError> {
-        let records = local_state.workloads()?;
+        let records = local_state.chain_workloads()?;
         let mut enqueued = 0;
         for record in records {
             if !record.phase.consumes_capacity() {
@@ -1156,6 +1156,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         }
     }
 

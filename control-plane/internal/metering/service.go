@@ -224,6 +224,8 @@ type Service struct {
 	// epoch gates billing (ADR-078): the zero value is unset, so an
 	// unconfigured service records evidence but charges nothing.
 	epoch Epoch
+	// genesisHash names the chain whose statements are accepted.
+	genesisHash [32]byte
 }
 
 func NewService(repository Repository) *Service {
@@ -234,6 +236,14 @@ func NewService(repository Repository) *Service {
 // service for chaining. The default, unset epoch charges nothing.
 func (s *Service) WithEpoch(epoch Epoch) *Service {
 	s.epoch = epoch
+	return s
+}
+
+// WithGenesis sets the genesis block hash of the chain the leases are on: only
+// statements signed for that chain are accepted (ADR-029 Amendment 3). Unset,
+// the service takes only those of Agents that follow no chain.
+func (s *Service) WithGenesis(genesisHash [32]byte) *Service {
+	s.genesisHash = genesisHash
 	return s
 }
 
@@ -274,7 +284,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		}
 		return Result{}, err
 	}
-	if !verifySignature(publicKey, summary, response.Signature) {
+	if !verifySignature(publicKey, s.genesisHash, summary, response.Signature) {
 		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeInvalidSignature, "signature does not verify against the provider's registered public key")
 	}
 	// ADR-050 stage 1, dual-accept: the Ed25519 signature above is still
@@ -291,7 +301,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			return Result{}, err
 		}
 		if len(compositeKey) > 0 {
-			if !verifyCompositeSignature(compositeKey, summary, response.CompositeSignature) {
+			if !verifyCompositeSignature(compositeKey, s.genesisHash, summary, response.CompositeSignature) {
 				return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeInvalidSignature, "composite signature does not verify against the provider's registered composite key")
 			}
 			compositeSignature = response.CompositeSignature
@@ -342,7 +352,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		return ChargeForPeriod(s.epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
-	hash := evidenceHash(signedBytes(summary))
+	hash := evidenceHash(signedBytes(s.genesisHash, summary))
 	result, err := s.repository.AcceptEvidence(ctx, AcceptRequest{
 		ProviderID:    providerID,
 		WorkloadID:    summary.WorkloadId,
@@ -413,7 +423,7 @@ func (s *Service) reject(ctx context.Context, providerID string, summary *shared
 		if sequence != 0 {
 			rejection.Sequence = &sequence
 		}
-		hash := evidenceHash(signedBytes(summary))
+		hash := evidenceHash(signedBytes(s.genesisHash, summary))
 		rejection.EvidenceHash = &hash
 	}
 	if err := s.repository.RecordRejection(ctx, rejection); err != nil {
