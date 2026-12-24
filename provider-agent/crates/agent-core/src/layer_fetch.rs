@@ -494,10 +494,6 @@ pub enum LeaseRoomRefusal {
     Final(String),
 }
 
-/// The room on Docker's disk for one image after its walk: `need` is its exact unpacked size plus
-/// its compressed copy, which Docker keeps while it unpacks. The room is the free space less the
-/// floor and less what is held there (downloads and other pulls). Final when `need` is more than
-/// the disk keeps above its floor with nothing held (IL38).
 /// IL40 fallback: a room refusal that is only for now says why, when ordinary pulls hold part of the room. Those
 /// pulls hold their largest size until they end, so this pull is tried again then; it is never given up for it.
 pub fn later_room_reason(reason: String, ordinary_held: u64) -> String {
@@ -518,6 +514,10 @@ pub fn room_shortfall(free: u64, floor: u64, held: u64, need: u64) -> u64 {
         .saturating_sub(free)
 }
 
+/// The room on Docker's disk for one image after its walk: `need` is its exact unpacked size plus
+/// its compressed copy, which Docker keeps while it unpacks. The room is the free space less the
+/// floor and less what is held there (downloads and other pulls). Final when `need` is more than
+/// the disk keeps above its floor with nothing held (IL38).
 pub fn docker_room(
     free: u64,
     total: u64,

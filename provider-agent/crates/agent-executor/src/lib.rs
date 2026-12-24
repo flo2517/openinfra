@@ -4123,9 +4123,6 @@ impl DockerExecutor {
         self
     }
 
-    /// IL35, IL42: tells the layer room where Docker unpacks, and that disk's floor, so its room is
-    /// checked on that disk. Returns false when Docker does not say or its disk cannot be read: the
-    /// Agent then refuses to start with the layers on, rather than check the wrong disk.
     /// IL40 fallback: with the layers on, the bytes the Docker disk must have when the Agent starts, when
     /// it has fewer. `None` when the disk is big enough, or the Agent cannot read it.
     pub async fn docker_room_shortfall_at_start(&self) -> Option<u64> {
@@ -4137,6 +4134,9 @@ impl DockerExecutor {
         (total < needed).then_some(needed)
     }
 
+    /// IL35, IL42: tells the layer room where Docker unpacks, and that disk's floor, so its room is
+    /// checked on that disk. Returns false when Docker does not say or its disk cannot be read: the
+    /// Agent then refuses to start with the layers on, rather than check the wrong disk.
     pub async fn publish_docker_root(&self) -> bool {
         let Some(layers) = self.image_layers.as_ref() else {
             return true;

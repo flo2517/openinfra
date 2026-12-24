@@ -2044,7 +2044,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         if let Some(needed) = executor.docker_room_shortfall_at_start().await {
             warn!(
                 needed,
-                "image layers are on, but Docker's disk is smaller than the room four ordinary pulls at once and one image need: layer pulls wait until ordinary pulls end. Free disk needed: the floor, plus 4 x OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES, plus one image (10 GiB pulls, 1 GiB images by default; see the provider guide)"
+                "image layers are on, but Docker's disk is smaller than the room four ordinary pulls at once and one image need: layer pulls wait until ordinary pulls end. Free disk needed: the floor, plus 4 x OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES, plus one image at the default unpacked cap of 10 GiB. The figure uses the defaults (10 GiB per pull, 10 GiB per image) and leaves out the image's compressed copy; images already stored are not counted. See the provider guide"
             );
         }
         Arc::new(executor)
