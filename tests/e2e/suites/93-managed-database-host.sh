@@ -105,6 +105,24 @@ if [ "$restored" != "42" ]; then
   fail "restored row is '$restored', expected 42"
 fi
 
+# Liveness only: the restored database comes back on the same volume after a clean restart and after a kill.
+# The row is not read here. A customer's connection path is not decided yet (ADR-058 section 3), and the suite
+# must not read the database password from the Agent; the row checks wait for that design.
+log "6a. Restart keeps the same volume and the database comes back"
+docker restart mdb93-restore >/dev/null
+for _ in $(seq 60); do docker exec mdb93-restore pg_isready -q 2>/dev/null && break; sleep 1; done
+docker exec mdb93-restore pg_isready -q || fail "database did not come back after a restart"
+docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' mdb93-restore | grep -qw "$vol_restore" \
+  || fail "the restarted container does not mount the same volume"
+
+log "6b. A kill (SIGKILL) and a start keep the same volume and the database comes back"
+docker kill -s KILL mdb93-restore >/dev/null
+docker start mdb93-restore >/dev/null
+for _ in $(seq 60); do docker exec mdb93-restore pg_isready -q 2>/dev/null && break; sleep 1; done
+docker exec mdb93-restore pg_isready -q || fail "database did not come back after a kill"
+docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' mdb93-restore | grep -qw "$vol_restore" \
+  || fail "the container after a kill does not mount the same volume"
+
 log "6. Removal leaves no container, volume or tenant network behind"
 docker rm -f mdb93-pg mdb93-restore >/dev/null
 docker volume rm "$vol_backup" "$vol_restore" >/dev/null
