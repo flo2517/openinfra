@@ -66,6 +66,7 @@ pub mod peer_mailbox;
 pub mod peer_record;
 pub mod pull;
 pub mod register;
+pub mod relay_opening;
 pub mod relay_wire;
 pub mod rotation;
 pub mod secret_opener;
