@@ -204,7 +204,10 @@ jobs:
         run: |
           set -euo pipefail
           dir="$(mktemp -d)"
-          truncate -s 4G "$dir/xfs.img"
+          # The stack's image builds need most of the runner's disk, so the image takes 80% of what is free
+          # (a sparse file: nothing is written until it is used). A 4 GiB image ran out in dev-up.
+          avail="$(df --output=avail -B1 "$dir" | tail -1 | tr -d ' ')"
+          truncate -s "$(( avail * 80 / 100 ))" "$dir/xfs.img"
           sudo mkfs.xfs -q -f "$dir/xfs.img"
           mkdir -p "$dir/mnt" "$dir/exec"
           sudo mount -o loop,pquota "$dir/xfs.img" "$dir/mnt" \
