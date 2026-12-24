@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"github.com/openinfra/network/internal/pki"
 	"io"
 	"net"
 	"net/http"
@@ -95,7 +96,7 @@ func TestDoTResolverAnswersOverTLS(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 	cert := srv.TLS.Certificates[0]
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, CurvePreferences: pki.CurvePreferences()})
 	if err != nil {
 		t.Fatal(err)
 	}

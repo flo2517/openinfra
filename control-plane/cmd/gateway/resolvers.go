@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/openinfra/network/internal/gateway"
@@ -13,9 +14,30 @@ import (
 // ownResolvers builds the three resolvers of the own-domain checks (ADR-082 Amendment 1): each
 // one is a DNS over TLS endpoint ("addr@server-name") or a DNS over HTTPS URL. The endpoints
 // are fixed here, never learned from the network, and they must be three different ones.
-func ownResolvers(dot, doh []string) ([]ownname.Querier, error) {
+//
+// DN50: the three must be run by three different operators. The operator of a host comes from
+// the built-in list, or from --own-operator host=name; a resolver with no operator is refused.
+func ownResolvers(dot, doh, declared []string) ([]ownname.Querier, error) {
 	var out []ownname.Querier
+	var ops []string
 	seen := map[string]bool{}
+	named := map[string]string{}
+	for _, v := range declared {
+		host, op, ok := strings.Cut(v, "=")
+		if !ok || host == "" || strings.TrimSpace(op) == "" {
+			return nil, errors.New("--own-operator needs host=name")
+		}
+		named[strings.ToLower(host)] = strings.TrimSpace(op)
+	}
+	operatorFor := func(host string) (string, error) {
+		if op, ok := named[strings.ToLower(host)]; ok {
+			return op, nil
+		}
+		if op, ok := ownname.OperatorOf(host); ok {
+			return op, nil
+		}
+		return "", errors.New("resolver " + host + " has no known operator: name it with --own-operator " + host + "=<name>")
+	}
 	for _, v := range dot {
 		addr, server, ok := strings.Cut(v, "@")
 		if !ok || addr == "" || server == "" {
@@ -25,6 +47,15 @@ func ownResolvers(dot, doh []string) ([]ownname.Querier, error) {
 			return nil, errors.New("the own-domain resolvers must be three different endpoints")
 		}
 		seen[addr] = true
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, errors.New("--own-dot needs addr:port@server-name")
+		}
+		op, err := operatorFor(host)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
 		out = append(out, ownname.DoT(addr, server, nil))
 	}
 	for _, u := range doh {
@@ -35,10 +66,22 @@ func ownResolvers(dot, doh []string) ([]ownname.Querier, error) {
 			return nil, errors.New("the own-domain resolvers must be three different endpoints")
 		}
 		seen[u] = true
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Hostname() == "" {
+			return nil, errors.New("--own-doh needs an https URL")
+		}
+		op, err := operatorFor(parsed.Hostname())
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
 		out = append(out, ownname.DoH(u, nil))
 	}
 	if len(out) != ownname.Resolvers {
 		return nil, errors.New("--own-domain needs exactly three resolvers (--own-dot or --own-doh)")
+	}
+	if err := ownname.CheckOperators(ops); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

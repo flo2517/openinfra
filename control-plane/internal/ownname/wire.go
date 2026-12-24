@@ -27,7 +27,7 @@ var errShort = errors.New("ownname: short DNS message")
 func buildQuery(id uint16, name string, qtype uint16) ([]byte, error) {
 	msg := make([]byte, 12, 12+len(name)+6)
 	binary.BigEndian.PutUint16(msg[0:], id)
-	binary.BigEndian.PutUint16(msg[2:], 0x0100) // RD
+	binary.BigEndian.PutUint16(msg[2:], 0x0120) // RD and AD: a validating resolver sets AD only when asked (DN48)
 	binary.BigEndian.PutUint16(msg[4:], 1)      // one question
 	for _, label := range strings.Split(name, ".") {
 		if len(label) == 0 || len(label) > 63 {

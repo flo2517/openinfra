@@ -210,6 +210,16 @@ func (t *Table) open(name string, e Entry) error {
 		h.recs[e.Declaration] = set
 	}
 	set[e.Lease] = true
+	// DN44: a lease that declares a new record for the name replaces its older ones in this same
+	// step: the lease keeps one record per name, the old one is not checked or served any more.
+	for decl, leases := range h.recs {
+		if decl != e.Declaration && leases[e.Lease] {
+			delete(leases, e.Lease)
+			if len(leases) == 0 {
+				delete(h.recs, decl)
+			}
+		}
+	}
 	if !wasIn {
 		t.perLease[e.Lease]++
 	}

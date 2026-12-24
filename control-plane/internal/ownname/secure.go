@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"github.com/openinfra/network/internal/pki"
 	"io"
 	"net"
 	"net/http"
@@ -80,7 +81,7 @@ func (s Secure) IsCNAME(ctx context.Context, name string) (cname bool, answered 
 // DoT returns a resolver over DNS over TLS at addr (host:port), with the certificate checked
 // for serverName against roots. roots nil uses the system roots. Verification is never off.
 func DoT(addr, serverName string, roots *x509.CertPool) Secure {
-	cfg := &tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12}
+	cfg := &tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12, CurvePreferences: pki.CurvePreferences()}
 	return Secure{Send: func(ctx context.Context, msg []byte) ([]byte, error) {
 		d := tls.Dialer{NetDialer: &net.Dialer{}, Config: cfg}
 		conn, err := d.DialContext(ctx, "tcp", addr)
