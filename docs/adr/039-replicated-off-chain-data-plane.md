@@ -948,7 +948,7 @@ Before a real network: one workload per lease at ingest, and a maximum size per 
 
 Tests required. RUNNING then STOPPED stored for an unrecorded workload; a lease held by another provider, an absent lease, no anchor, a workload id that is not a canonical UUID, and `WORKLOAD_LIFECYCLE` are each refused; a recorded workload never reads the chain; an unreachable chain records no rejection; a fork block, a block above the finalized head and a record of the wrong length give no provider.
 
-## Amendment 5 — a notice before a planned stop (Proposed, 2026-12-23)
+## Amendment 5 — a notice before a planned stop (Accepted, 2026-12-23)
 
 Status: Accepted, decided by the coordinator under Florian's delegation. This amendment adds a signed NOTICE entry. It changes no existing entry, layout or reader rule.
 

@@ -4684,15 +4684,21 @@ impl DockerExecutor {
         ))
     }
 
-    async fn recover(&self) -> Result<(), ExecutorError> {
-        // DP56: the containers of managed databases. Their records are left to the database's start loop.
-        let database_containers: std::collections::HashSet<String> = self
+    /// DP63: the containers that a managed database's record names. Their tenant records and their exits
+    /// belong to the database's start loop, not to the tenant's pass.
+    fn database_container_ids(&self) -> Result<std::collections::HashSet<String>, LocalStateError> {
+        Ok(self
             .state
             .workloads()?
             .into_iter()
             .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
             .filter_map(|r| r.container_id)
-            .collect();
+            .collect())
+    }
+
+    async fn recover(&self) -> Result<(), ExecutorError> {
+        // DP56: the containers of managed databases. Their records are left to the database's start loop.
+        let database_containers = self.database_container_ids()?;
         for mut record in self.state.workloads()? {
             // A stopped workload's container is already gone: there is
             // nothing to inspect, and it must not come back as Lost.
@@ -4711,6 +4717,53 @@ impl DockerExecutor {
                 if let Err(error) = self.erase_retained_database_keys(&record).await {
                     warn!(workload_id = %record.workload_id, %error, "a retained database's keys are not erased yet");
                 }
+                continue;
+            }
+            // DP61: a tenant record whose container is a managed database's gets its security groups back on an
+            // Agent restart, as the database's start does (DP61b: the Agent may have stopped between its start
+            // and its groups, so Starting counts too). A container that is down or cannot be read is left to the
+            // database's start loop (DP61a). A failure stops the container and leaves the record Starting, so the
+            // start loop starts it again with its groups (DP61c); Failed only when the container still runs.
+            if !agent_core::local_state::is_database_record_id(&record.workload_id)
+                && matches!(
+                    record.phase,
+                    WorkloadPhase::Running | WorkloadPhase::Starting
+                )
+                && record.security_group_rules.is_some()
+                && record
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|c| database_containers.contains(c))
+            {
+                let container_id = record.container_id.clone().unwrap_or_default();
+                match self.engine.inspect(&container_id).await {
+                    Ok(observation) if observation.running => {}
+                    _ => continue,
+                }
+                record.security_groups_applied = false;
+                match self
+                    .apply_security_groups_or_fail(&mut record, &container_id)
+                    .await
+                {
+                    Ok(()) => {
+                        self.apply_rate_limit_if_needed(&mut record, &container_id)
+                            .await;
+                        record.phase = WorkloadPhase::Running;
+                    }
+                    Err(error) => {
+                        let still_running = matches!(
+                            self.engine.inspect(&container_id).await,
+                            Ok(observation) if observation.running
+                        );
+                        warn!(workload_id = %record.workload_id, %error, still_running, "a managed database's groups are not back after a restart");
+                        record.phase = if still_running {
+                            WorkloadPhase::Failed
+                        } else {
+                            WorkloadPhase::Starting
+                        };
+                    }
+                }
+                self.save_workload(&record)?;
                 continue;
             }
             // DP56: a managed database that is down is started again by its start loop, which starts only
@@ -4916,10 +4969,15 @@ impl DockerExecutor {
     /// Returns the workloads marked.
     async fn note_exits(&self, container_id: Option<&str>) -> Result<Vec<String>> {
         let mut marked = Vec::new();
+        let database_containers = self.database_container_ids()?;
         for seen in self.state.workloads()? {
             let Some(container) = watched_container(&seen) else {
                 continue;
             };
+            // DP63: a managed database's container is its start loop's to restart.
+            if database_containers.contains(container) {
+                continue;
+            }
             if container_id.is_some_and(|only| only != container)
                 || self.phase_without_container(container).await.is_none()
             {
@@ -4936,6 +4994,9 @@ impl DockerExecutor {
             let Some(container) = watched_container(&record) else {
                 continue;
             };
+            if database_containers.contains(container) {
+                continue;
+            }
             let Some(phase) = self.phase_without_container(container).await else {
                 continue;
             };
@@ -4958,10 +5019,15 @@ impl DockerExecutor {
     /// that are no longer lost.
     async fn recheck_lost(&self) -> Result<Vec<String>> {
         let mut found = Vec::new();
+        let database_containers = self.database_container_ids()?;
         for seen in self.state.workloads()? {
             let Some(container) = lost_container(&seen) else {
                 continue;
             };
+            // DP63: a managed database's container is its start loop's to restart.
+            if database_containers.contains(container) {
+                continue;
+            }
             if self.engine.inspect(container).await.is_err() {
                 continue;
             }
@@ -5706,11 +5772,10 @@ impl DockerExecutor {
             return Ok(false);
         };
         // DP62: a container that a database record names is a database's, whichever record asks for it.
-        let database_container = self.state.workloads()?.iter().any(|other| {
-            agent_core::local_state::is_database_record_id(&other.workload_id)
-                && other.container_id.as_deref() == Some(container_id.as_str())
-        });
-        if database_container {
+        if self
+            .database_container_ids()?
+            .contains(container_id.as_str())
+        {
             return Ok(false);
         }
         match self.engine.inspect(&container_id).await {
@@ -6620,7 +6685,17 @@ impl DockerExecutor {
             .apply_security_groups_or_fail(&mut record, container_id)
             .await
         {
-            record.phase = WorkloadPhase::Failed;
+            // DP61c: the container was stopped, so nothing runs without its groups; the record stays Starting and
+            // the start loop tries again with its groups. Failed only when the container still runs.
+            let still_running = matches!(
+                self.engine.inspect(container_id).await,
+                Ok(observation) if observation.running
+            );
+            record.phase = if still_running {
+                WorkloadPhase::Failed
+            } else {
+                WorkloadPhase::Starting
+            };
             let _ = self.save_workload(&record);
             return Err(error.to_string());
         }
@@ -7820,72 +7895,8 @@ mod tests {
         }
     }
 
-    /// Issue #283: opens the sled-backed `LocalState` at `path`, waiting
-    /// bounded on sled's *asynchronous* release of the database-file lock.
-    ///
-    /// sled's drop path never joins its global write threadpool: the last
-    /// `Arc<File>` -- and with it the exclusive `fs2` lock on the db file
-    /// -- can still be held by a queued `write_to_log` task for a sliver
-    /// after the final `Db` handle is dropped. A restart-shaped test that
-    /// drops one `LocalState` and immediately reopens the same directory
-    /// can therefore meet sled's non-blocking `try_lock_exclusive` still
-    /// holding `WouldBlock` under CI load -- the #283 flake class, observed
-    /// in CI (run 48224883320, job "Provider Agent / Rust") on the
-    /// byte-identical agent-core twin test
-    /// `local_state::tests::workload_mapping_survives_reopen_and_enforces_conflicts`
-    /// (`could not acquire lock on "/tmp/.tmp3aetrc/db": WouldBlock`); the
-    /// same drop-then-reopen shape exists in this crate's restart tests.
-    ///
-    /// The retry engages only for that exact contention error and is
-    /// bounded by a hard deadline, so no assertion is weakened: every
-    /// other storage error -- and a lock that is genuinely never released
-    /// -- still fails the test loudly. (sled's own `testing` feature makes
-    /// the same trade for the same reason: it blocks on `lock_exclusive`
-    /// instead of `try_lock_exclusive` "because during testing there are
-    /// many filesystem race condition[s] ... causing locks to be held for
-    /// long periods of time".) The brief `thread::sleep` only ever blocks
-    /// the current test thread while that contention window is open; these
-    /// tests drive `FakeEngine`s and have no runtime-timing sensitivity.
-    ///
-    /// This helper deliberately mirrors the canonical, regression-tested
-    /// twin in agent-core's `local_state.rs` test module: `cfg(test)` items
-    /// do not cross crate boundaries, and promoting test-only logic into
-    /// agent-core's production API was rejected (production opens
-    /// `LocalState` once per process and `flock` is per-fd, so a
-    /// same-process drop->reopen is the only shape that can hit the race).
-    /// agent-core's `open_local_state_waits_out_a_briefly_held_db_lock`
-    /// guards the shared mechanism; keep the two matchers byte-identical.
     pub(crate) fn open_local_state(path: &std::path::Path) -> Arc<LocalState> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match LocalState::open(path) {
-                Ok(state) => return Arc::new(state),
-                Err(err) if is_sled_db_lock_contention(&err) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock at {} still held after 10s: {err}",
-                        path.display()
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => panic!("open local state at {}: {err}", path.display()),
-            }
-        }
-    }
-
-    /// The contention signal sled surfaces through `LocalStateError`:
-    /// its failed `try_lock_exclusive` is an `io::Error` whose Display
-    /// reads `could not acquire lock on "<path>": ... WouldBlock ...`
-    /// (wrapped by sled as `IO error: ...`, then by `LocalStateError` as
-    /// `local state storage failed: ...`). agent-executor deliberately
-    /// does not depend on sled directly -- adding one would rewrite the
-    /// workspace Cargo.lock, which is out of #283's scope -- so the
-    /// signal is matched on the error text. Should sled ever reword it,
-    /// the retry simply never engages and the test behaves exactly as
-    /// before; it can never fail silently.
-    fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-        matches!(err, LocalStateError::Storage(_))
-            && err.to_string().contains("could not acquire lock")
+        Arc::new(LocalState::open(path).expect("open local state"))
     }
 
     fn executor(engine: Arc<FakeEngine>, path: &std::path::Path, max: usize) -> DockerExecutor {
@@ -15090,7 +15101,7 @@ mod tests {
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Running);
 
-        // A start whose groups fail: the record is Failed, and the step says so.
+        // DP61c: a start whose groups fail stops the container and leaves the record Starting: the start loop tries again.
         engine
             .security_group_failures
             .lock()
@@ -15101,7 +15112,260 @@ mod tests {
         executor.state.store_workload(&record).expect("store");
         assert!(executor.managed_started(&container_id).await.is_err());
         let record = executor.state.workload(&workload_id).expect("record");
-        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.phase, WorkloadPhase::Starting);
+    }
+
+    /// DP61: after an Agent restart, a running managed database gets its tenant record's security groups
+    /// back: the groups are applied again on recovery, not left to the start.
+    #[tokio::test]
+    async fn dp61_a_running_database_gets_its_groups_back_after_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let calls = || engine.security_group_calls.lock().expect("calls").len();
+        assert_eq!(calls(), 1);
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+
+        executor.recover().await.expect("recover");
+
+        assert_eq!(
+            calls(),
+            2,
+            "the running database's groups are applied again after the restart"
+        );
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(record.security_groups_applied);
+    }
+
+    /// DP61a: a managed database's tenant record that is Running while its container is down (a host reboot)
+    /// is left as it is for the database's start loop: not Failed, and nothing is stopped or applied.
+    #[tokio::test]
+    async fn dp61a_a_down_database_container_keeps_its_tenant_record_running() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, false);
+        let calls_before = engine.security_group_calls.lock().expect("calls").len();
+
+        executor.recover().await.expect("recover");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Running,
+            "a down database is left alone"
+        );
+        assert_eq!(
+            engine.security_group_calls.lock().expect("calls").len(),
+            calls_before,
+            "nothing is applied to a container that is down"
+        );
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
+    }
+
+    /// DP61b: an Agent killed between the database's start and its groups leaves the tenant record Starting
+    /// with its container running. The restart applies the groups and makes it Running.
+    #[tokio::test]
+    async fn dp61b_a_starting_database_container_gets_its_groups_on_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        let mut starting = ordinary.clone();
+        starting.phase = WorkloadPhase::Starting;
+        starting.security_groups_applied = false;
+        executor.state.store_workload(&starting).expect("store");
+        observe(&engine, &container_id, true);
+
+        executor.recover().await.expect("recover");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(record.security_groups_applied);
+    }
+
+    /// DP61c: one failed group application stops the database's container but leaves its tenant record
+    /// Starting, so the start loop starts it again with its groups. It is not Failed for good.
+    #[tokio::test]
+    async fn dp61c_one_passing_error_leaves_the_database_to_its_start_loop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, true);
+        engine
+            .security_group_failures
+            .lock()
+            .expect("lock")
+            .insert(container_id.clone(), "nft refused once".to_string());
+
+        executor.recover().await.expect("recover");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Starting,
+            "one failure must not end it for good"
+        );
+        assert!(!record.security_groups_applied);
+        assert!(
+            engine
+                .stopped
+                .lock()
+                .expect("stopped")
+                .contains(&container_id),
+            "the container without its groups is stopped"
+        );
+
+        // The start loop's next start, once the failure has passed, applies the groups and runs it.
+        engine.security_group_failures.lock().expect("lock").clear();
+        observe(&engine, &container_id, false);
+        executor
+            .managed_started(&container_id)
+            .await
+            .expect("the next start succeeds");
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+    }
+
+    /// DP63: a managed database's container that stops while the Agent runs is left to the database's start
+    /// loop; its tenant record is not ended for good.
+    #[tokio::test]
+    async fn dp63_a_database_container_that_stops_while_the_agent_runs_is_not_ended_for_good() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(Uuid::new_v4(), Uuid::new_v4(), None);
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, false);
+
+        executor.note_exits(None).await.expect("check");
+        executor.recheck_lost().await.expect("recheck");
+
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Running,
+            "the tenant record is not Failed"
+        );
     }
 
     /// DP56: after an Agent restart, a managed database that is down is left to the database's start loop,
