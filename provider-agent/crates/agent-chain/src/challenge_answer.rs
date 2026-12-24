@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use agent_core::challenge_gate::{ChallengeGate, GatewayEntry, SignedChallenge};
+use agent_core::challenge_gate::{
+    ChallengeGate, GatewayEntry, SignedChallenge, MAX_CHALLENGE_LIFETIME_SECS,
+};
 use agent_core::composite::CompositeKeyPair;
 use agent_core::endpoint_proof::{self, Challenge};
 
@@ -114,11 +116,22 @@ impl ChallengeAnswerer for GatewayChallenges {
         msg: &[u8],
         sig: &[u8; 64],
     ) -> Option<Vec<u8>> {
+        // CG4: the checks that need no chain read come first, so a frame that cannot pass costs no read.
+        let challenge = Challenge::from_message(msg)?;
+        if challenge.lease != lease || challenge.address != host_port {
+            return None;
+        }
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        if expires < wall || expires > wall.saturating_add(MAX_CHALLENGE_LIFETIME_SECS) {
+            return None;
+        }
+        if self.gate.lock().ok()?.has_seen(&challenge.nonce) {
+            return None;
+        }
         let chain = self.chain.as_ref()?;
         // The gateway's key is read by the Agent itself from finalized state, never taken from the relay.
         let entry = read_gateway_entry(chain.as_ref(), &gateway).await.ok()??;
         let head = chain.finalized_head().await.ok()?.number;
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         self.answer_with(
             entry,
             head,

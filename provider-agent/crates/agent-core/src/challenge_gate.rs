@@ -173,6 +173,11 @@ impl ChallengeGate {
         self
     }
 
+    /// Whether this nonce was already admitted and is still inside the window. Read-only.
+    pub fn has_seen(&self, nonce: &[u8; 32]) -> bool {
+        self.seen_nonces.contains_key(nonce)
+    }
+
     /// Sets the view one challenge is checked against: the host:port the lease publishes and the
     /// leases this Agent runs. The Agent publishes one address per lease, so the caller sets the
     /// view for the lease a challenge names while it holds the gate, and admits it there.
