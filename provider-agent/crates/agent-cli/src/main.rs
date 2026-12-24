@@ -984,6 +984,31 @@ fn image_layers_switch_for_start(
     })
 }
 
+/// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
+/// (10 GiB by default). A zero or unreadable value keeps the default, and says so in the log
+/// (IL39), where the entry limit refuses to start.
+fn image_layers_unpacked_bytes() -> u64 {
+    let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES") else {
+        return agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(bytes) if bytes > 0 => bytes,
+        _ => {
+            warn!(value = %raw, "image layers: OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES is not a positive number; the default is used");
+            agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES
+        }
+    }
+}
+
+/// ADR-077: the disk floor the image must leave above its room, from the executor's floor setting
+/// for the disk that holds the layer folder.
+fn image_layers_disk_floor(dir: &std::path::Path) -> u64 {
+    let total = agent_core::layer_fetch::filesystem_space(dir)
+        .map(|(_, total)| total)
+        .unwrap_or(0);
+    agent_executor::disk_floor_for(agent_executor::disk_floor_setting(), total)
+}
+
 /// The image-wide entry limit (ADR-077, archive limits), from
 /// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
 fn image_layers_max_entries() -> Option<u64> {
@@ -1145,9 +1170,6 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
     }
 }
 
-/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
-/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
-/// fills a store (piece 4), the mirror serves no blobs.
 /// ADR-077 I2: the function fetch over the configured layer source, answering liveness from the
 /// records. Without a liveness answer every lease reads as Unknown, which is NotYet: nothing is
 /// fetched or tied. `None` when no source directory is configured.
@@ -1157,6 +1179,8 @@ fn function_image_fetch(
 ) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
     let limits = agent_core::layer_fetch::ImageLimits {
         disk_bytes: records.disk_limit_bytes,
+        unpacked_bytes: image_layers_unpacked_bytes(),
+        disk_floor_bytes: image_layers_disk_floor(&records.blob_dir),
         max_entries: image_layers_max_entries()
             .unwrap_or(agent_core::layer_fetch::ImageLimits::default().max_entries),
         ..Default::default()
@@ -1201,6 +1225,9 @@ fn image_layer_factory(
     Some(agent_core::layer_fetch::fixed_sources(sources))
 }
 
+/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
+/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
+/// fills a store (piece 4), the mirror serves no blobs.
 async fn start_image_layers_mirror(
     blob_dir: PathBuf,
     pull_mode: bool,
@@ -1823,6 +1850,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some((_, records)) => executor.with_image_layers(records.clone()),
             None => executor,
         };
+        executor.publish_docker_root().await;
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }
@@ -2143,6 +2171,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         })?;
                         let limits = agent_core::layer_fetch::ImageLimits {
                             disk_bytes: records.disk_limit_bytes,
+                            unpacked_bytes: image_layers_unpacked_bytes(),
+                            disk_floor_bytes: image_layers_disk_floor(&records.blob_dir),
                             max_entries: image_layers_max_entries().unwrap_or(
                                 agent_core::layer_fetch::ImageLimits::default().max_entries,
                             ),
@@ -2245,14 +2275,22 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             match ingress_glue::from_env(|k| env::var(k).ok(), &ingress_state) {
                 Ok(None) => {}
                 Ok(Some(cfg)) => match (delivery.clone(), sync_key.clone()) {
-                    (Some(ingress_delivery), Some(key)) => ingress_glue::spawn(
-                        cfg,
-                        Arc::clone(verifier),
-                        ingress_delivery,
-                        Arc::clone(&local_state),
-                        key,
-                        account,
-                    )?,
+                    (Some(ingress_delivery), Some(key)) => {
+                        // ADR-069 Amendment 6: the challenge answer needs the Agent's composite key.
+                        // Its chain reads are retried in the background, so they never end the Agent.
+                        ingress_glue::spawn(
+                            cfg,
+                            Arc::clone(verifier),
+                            ingress_delivery,
+                            Arc::clone(&local_state),
+                            key,
+                            account,
+                            ingress_glue::ChallengeSetup {
+                                composite: identity_manager.composite_identity()?,
+                                account,
+                            },
+                        )?
+                    }
                     _ => warn!(
                         "ingress: the port range is set, but this Agent has no encryption key or \
                          delivery component: the ingress pass is not running"
@@ -2478,11 +2516,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     match agent_core::endpoint_publisher::record_endpoint(&lease_endpoint) {
                         Err(error) => error!(%error, "lease records are NOT published: the advertised endpoint is refused"),
                         Ok(host_port) => {
-                            let seed = Ed25519IdentityManager::new(lease_key_path.clone())?.ed25519_seed();
-                            let pin = endpoint_publish::tls_key_pin(
-                                std::str::from_utf8(&certificate)
-                                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
-                            )?;
+                            let lease_identity = Ed25519IdentityManager::new(lease_key_path.clone())?;
+                            let seed = lease_identity.ed25519_seed();
+                            // CF17: the record names the Agent's composite key by its BLAKE2b-256 (ADR-050
+                            // short id), the key that signs the statement the gateway pins. The TLS key pin
+                            // above is the endpoint record's own key, not this one.
+                            let fingerprint = lease_identity.composite_identity()?.short_id();
+                            info!(fingerprint = %hex::encode(fingerprint), "lease record key fingerprint (BLAKE2b-256 of the composite public key)");
                             let store_path = PathBuf::from(format!(
                                 "{}-lease-signed-at",
                                 lease_state_path.display()
@@ -2490,7 +2530,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let inputs = lease_records::Inputs {
                                 account: chain_account.unwrap_or_default(),
                                 seed,
-                                key_fingerprint: pin,
+                                key_fingerprint: fingerprint,
                                 host_port,
                                 store_path,
                             };
@@ -6077,4 +6117,17 @@ async fn managed_database_admission(
         }
     });
     Ok(admission)
+}
+
+#[cfg(test)]
+mod image_layers_room_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_unpacked_cap_is_ten_gib_unless_the_provider_sets_it() {
+        // The variable is read on each call; the test only asserts the default when it is unset.
+        if std::env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES").is_err() {
+            assert_eq!(image_layers_unpacked_bytes(), 10 * 1024 * 1024 * 1024);
+        }
+    }
 }
