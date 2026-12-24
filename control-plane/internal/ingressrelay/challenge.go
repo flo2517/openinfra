@@ -11,7 +11,7 @@ import (
 )
 
 // Answerer is the Agent's side of an endpoint-ownership challenge. The Agent checks the gateway's
-// signature again, signs only for a lease it runs and a host name declared for that lease, and
+// signature again, signs only for a lease it runs and a host:port declared for that lease, and
 // returns the answer. The relay never holds the Agent's key.
 type Answerer interface {
 	Answer(ctx context.Context, lease uint64, gateway [32]byte, expires uint64, msg, sig []byte) ([]byte, error)
@@ -20,7 +20,7 @@ type Answerer interface {
 // answerChallenge runs a connection whose first byte is the challenge kind. The relay checks the
 // frame and the gateway's signature itself, before it bothers the Agent: the frame must name a
 // lease this relay runs now, with the gateway that owns the line, the line's genesis and provider,
-// and the host name the line publishes. Answers are limited per source, per gateway and in total.
+// and the host:port the line publishes. Answers are limited per source, per gateway and in total.
 // The container never sees any byte of a challenge, and the connection closes after the answer.
 func (r *Relay) answerChallenge(c net.Conn, prefix string) {
 	_ = c.SetDeadline(time.Now().Add(r.lim.ChallengeTimeout))
@@ -39,15 +39,18 @@ func (r *Relay) answerChallenge(c net.Conn, prefix string) {
 		c.Close()
 		return
 	}
+	// CF2: the line is looked up by lease and gateway, and an expired or lost line answers nothing.
 	r.mu.Lock()
-	e, ok := r.entries[fields.Lease]
+	e, ok := r.entries[lineKey{lease: fields.Lease, gateway: f.GatewayAccount}]
 	var line Line
 	if ok {
 		line = e.line
 	}
+	lost := r.lost
 	r.mu.Unlock()
-	if !ok || line.Gateway != f.GatewayAccount || line.HostPort != fields.Address ||
-		line.Genesis != fields.Genesis || line.Provider != fields.Account || line.Lease != fields.Lease {
+	if !ok || lost || (line.Expires != 0 && now.Unix() >= line.Expires) ||
+		line.HostPort != fields.Address || line.Genesis != fields.Genesis ||
+		line.Provider != fields.Account || line.Lease != fields.Lease {
 		c.Close()
 		return
 	}
@@ -57,7 +60,7 @@ func (r *Relay) answerChallenge(c net.Conn, prefix string) {
 		return
 	}
 	answerer, ok := r.checker.(Answerer)
-	if !ok || !r.challenges.allow(prefix, f.GatewayAccount, now) {
+	if !ok || !r.challenges.allow(prefix, f.GatewayAccount, f.Signature, f.Expires, now) {
 		c.Close()
 		return
 	}
@@ -87,12 +90,15 @@ type challengeLimiter struct {
 	all       []time.Time
 	bySource  map[string][]time.Time
 	byGateway map[[32]byte][]time.Time
+	// CF5: a frame already answered is refused until its own expiry, so a replay spends no share.
+	seen map[[64]byte]uint64
 }
 
 func newChallengeLimiter(lim Limits) *challengeLimiter {
 	return &challengeLimiter{
 		perSource: lim.ChallengePerSource, perGW: lim.ChallengePerGateway, total: lim.ChallengeTotal,
 		window: lim.ChallengeWindow, bySource: map[string][]time.Time{}, byGateway: map[[32]byte][]time.Time{},
+		seen: map[[64]byte]uint64{},
 	}
 }
 
@@ -105,21 +111,45 @@ func prune(ts []time.Time, cutoff time.Time) []time.Time {
 	return ts[i:]
 }
 
-// allow reports whether one more answer fits at now, and records it if it does.
-func (l *challengeLimiter) allow(source string, gateway [32]byte, now time.Time) bool {
+// allow reports whether one more answer fits at now, and records it if it does. A frame whose
+// signature was already seen, or that is past its expiry, is refused without spending anything.
+func (l *challengeLimiter) allow(source string, gateway [32]byte, sig []byte, expires uint64, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	var key [64]byte
+	copy(key[:], sig)
+	for k, exp := range l.seen {
+		if exp < uint64(now.Unix()) {
+			delete(l.seen, k)
+		}
+	}
+	if _, dup := l.seen[key]; dup {
+		return false
+	}
 	cutoff := now.Add(-l.window)
 	l.all = prune(l.all, cutoff)
 	src := prune(l.bySource[source], cutoff)
 	gw := prune(l.byGateway[gateway], cutoff)
 	if len(l.all) >= l.total || len(src) >= l.perSource || len(gw) >= l.perGW {
-		l.bySource[source] = src
-		l.byGateway[gateway] = gw
+		l.store(source, gateway, src, gw)
 		return false
 	}
 	l.all = append(l.all, now)
-	l.bySource[source] = append(src, now)
-	l.byGateway[gateway] = append(gw, now)
+	l.store(source, gateway, append(src, now), append(gw, now))
+	l.seen[key] = expires
 	return true
+}
+
+// store keeps the per-source and per-gateway lists, and deletes a key whose list is empty (CF5).
+func (l *challengeLimiter) store(source string, gateway [32]byte, src, gw []time.Time) {
+	if len(src) == 0 {
+		delete(l.bySource, source)
+	} else {
+		l.bySource[source] = src
+	}
+	if len(gw) == 0 {
+		delete(l.byGateway, gateway)
+	} else {
+		l.byGateway[gateway] = gw
+	}
 }

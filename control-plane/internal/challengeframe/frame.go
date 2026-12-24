@@ -1,7 +1,7 @@
 // Package challengeframe is the wire form of an endpoint-ownership challenge (ADR-069
 // challenge framing, Proposed amendment). A gateway sends one frame to a provider's public port; the relay
 // recognises it by its first byte, checks the gateway's signature, and passes it to the Agent,
-// which answers only if it runs the lease and the host name is declared for it.
+// which answers only if it runs the lease and the host:port is declared for it.
 //
 // Frame layout (integers big-endian):
 //
@@ -11,7 +11,7 @@
 //	                    than MaxLifetime away is refused too
 //	message length  2   FixedLen .. MaxMessageLen
 //	message         n   the challenge: nonce, genesis, provider account, lease, finalized block,
-//	                    block hash, host name (see ParseMessage)
+//	                    block hash, host:port (see ParseMessage)
 //	signature       64  Ed25519 by the gateway's transport key over AuthMessage
 package challengeframe
 
@@ -33,18 +33,22 @@ const Kind byte = 0x01
 const AuthDomain = "openinfra/gateway-challenge-auth/v2\x00"
 
 // FixedLen is the message's fixed part: nonce 32, genesis 32, provider account 32, lease 8,
-// finalized block 8, block hash 32, host name length 2.
+// finalized block 8, block hash 32, host:port length 2.
 const FixedLen = 146
 
-// MaxAddressLen is the longest host name a challenge may name (the relay's MaxHostPort).
+// MaxAddressLen is the longest host:port a challenge may name (the relay's MaxHostPort).
 const MaxAddressLen = 64
 
-// MaxMessageLen is the longest message: the fixed part and a full host name.
+// MaxMessageLen is the longest message: the fixed part and a full host:port.
 const MaxMessageLen = FixedLen + MaxAddressLen
 
 // MaxLifetime bounds how far ahead a challenge's expiry may be. A challenge is short-lived, so a
 // captured frame is worth little after it.
 const MaxLifetime = 60 * time.Second
+
+// SignLifetime is how far ahead the gateway sets a challenge's expiry (CF1). It is half of
+// MaxLifetime, so a provider clock that runs behind the gateway's by seconds still accepts it.
+const SignLifetime = 30 * time.Second
 
 // SignatureSize is the Ed25519 signature length.
 const SignatureSize = ed25519.SignatureSize
@@ -130,7 +134,7 @@ type Fields struct {
 	Address   string
 }
 
-// ParseMessage reads a challenge message. Its length must be exactly FixedLen plus the host name
+// ParseMessage reads a challenge message. Its length must be exactly FixedLen plus the host:port
 // length it declares.
 func ParseMessage(msg []byte) (Fields, error) {
 	var f Fields

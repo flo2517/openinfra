@@ -138,7 +138,7 @@ func Probe(ctx context.Context, conn net.Conn, finalizedKey []byte, c Challenge,
 	if conn.RemoteAddr() == nil || conn.RemoteAddr().String() != c.Address {
 		return fmt.Errorf("%w: connection is to %v, the challenge names %q", ErrProofRefused, conn.RemoteAddr(), c.Address)
 	}
-	expires := uint64(time.Now().Add(challengeframe.MaxLifetime).Unix())
+	expires := uint64(time.Now().Add(challengeframe.SignLifetime).Unix())
 	raw, err := challengeframe.Encode(challengeframe.Frame{
 		GatewayAccount: t.Account,
 		Expires:        expires,

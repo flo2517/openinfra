@@ -90,15 +90,15 @@ func backoffFor(failures int) time.Duration {
 	return d
 }
 
-// Probe checks endpoint against the policy, honours its back-off, dials the
-// literal address with the dial-time check, and runs the ownership exchange on
-// that one connection.
 // SetTransport sets the identity the prober signs its challenges with. A prober without one refuses
 // to probe: an unsigned challenge is not sent.
 func (p *Prober) SetTransport(t Transport) {
 	p.transport = t
 }
 
+// Probe checks endpoint against the policy, honours its back-off, dials the
+// literal address with the dial-time check, and runs the ownership exchange on
+// that one connection.
 func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Challenge) error {
 	// GP1: the challenge must name the endpoint it is sent to. The caller is not
 	// trusted to pass the same string twice.

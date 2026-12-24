@@ -14,6 +14,7 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -28,12 +29,12 @@ type wireMsg struct {
 	ID            uint64    `json:"id,omitempty"`
 	OK            bool      `json:"ok,omitempty"`
 	Lease         uint64    `json:"lease,omitempty"`
+	Gateway       string    `json:"gateway,omitempty"`
 	Line          *wireLine `json:"line,omitempty"`
 	ContainerID   string    `json:"container_id,omitempty"`
 	ContainerAddr string    `json:"container_addr,omitempty"`
-	// The challenge answer: the gateway's account, its expiry, the challenge message and the
-	// gateway's signature (base64 for the byte fields), and the Agent's answer.
-	Gateway string `json:"gateway,omitempty"`
+	// The challenge answer: the gateway's expiry, the challenge message and the gateway's
+	// signature (base64 for the byte fields), and the Agent's answer.
 	Expires uint64 `json:"expires,omitempty"`
 	Msg     string `json:"msg,omitempty"`
 	Sig     string `json:"sig,omitempty"`
@@ -51,6 +52,7 @@ type wireLine struct {
 	Gateway       string `json:"gateway"`
 	GatewayKey    string `json:"gateway_key"`
 	Digest        string `json:"digest"`
+	Expires       int64  `json:"expires"` // always sent: 0 would mean no end, which the relay refuses (LH25)
 }
 
 func writeFrame(w io.Writer, m wireMsg) error {
@@ -98,6 +100,7 @@ func lineFromWire(w wireLine) (Line, error) {
 	var l Line
 	var err error
 	l.Lease, l.HostPort, l.Container, l.ContainerID, l.ContainerPort = w.Lease, w.HostPort, w.Container, w.ContainerID, w.ContainerPort
+	l.Expires = w.Expires
 	if l.Genesis, err = decodeHex32(w.Genesis); err != nil {
 		return l, err
 	}
@@ -136,8 +139,10 @@ func ConnectAgent(path string, expectedUID uint32) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dir.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("ingressrelay: the socket directory is readable by others")
+	// AW12: the directory is 0710 (the relay's group may only enter it, nobody else reaches the
+	// socket): group read or write, and any access for others, are refused.
+	if dir.Mode().Perm()&0o067 != 0 {
+		return nil, errors.New("ingressrelay: the socket directory is open to its group for reading or writing, or to others")
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -174,7 +179,7 @@ func Attach(conn net.Conn, lim Limits) *Relay {
 
 func (l *link) read() {
 	defer func() {
-		l.relay.CloseAll()
+		l.relay.MarkLost()
 		l.conn.Close()
 	}()
 	for {
@@ -191,11 +196,26 @@ func (l *link) read() {
 			if err != nil {
 				return
 			}
+			// A refused line ends only that line (LH33): an expired or refused line does not end the link.
 			if err := l.relay.SetLine(line); err != nil {
+				// RL1: a refused line replaces nothing, so the old line of that gateway goes too.
+				if errors.Is(err, ErrRefused) || errors.Is(err, ErrMalformed) {
+					l.relay.RemoveGateway(line.Lease, line.Gateway)
+					break
+				}
 				return
 			}
 		case "remove":
-			l.relay.RemoveLine(m.Lease)
+			// LH25 and RW2: a remove names the gateway whose line ends. One that names none is
+			// ignored: it must not drop the lease's other gateways' lines.
+			if m.Gateway == "" {
+				break
+			}
+			gw, err := decodeHex32(m.Gateway)
+			if err != nil {
+				return
+			}
+			l.relay.RemoveGateway(m.Lease, gw)
 		case "closeall":
 			l.relay.CloseAll()
 		case "checked", "answered":
@@ -232,7 +252,18 @@ func (l *link) unregister(id uint64) {
 func (l *link) send(m wireMsg) error {
 	l.wmu.Lock()
 	defer l.wmu.Unlock()
-	return writeFrame(l.conn, m)
+	// LH35: a write to the Agent cannot hold the link past the check timeout.
+	if d := l.relay.lim.CheckTimeout; d > 0 {
+		_ = l.conn.SetWriteDeadline(time.Now().Add(d))
+	}
+	err := writeFrame(l.conn, m)
+	_ = l.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// RL2: a partial frame would shift everything after it, so the link is closed; the read
+		// loop then marks the relay lost.
+		_ = l.conn.Close()
+	}
+	return err
 }
 
 // Check implements Checker: it asks the Agent, and a timeout or a broken link is a no.
@@ -250,7 +281,7 @@ func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAd
 	}
 }
 
-// Answer implements Answerer: the Agent signs the challenge only for a lease it runs and a host name
+// Answer implements Answerer: the Agent signs the challenge only for a lease it runs and a host:port
 // declared for it. A timeout, a refusal or a broken link is no answer.
 func (l *link) Answer(ctx context.Context, lease uint64, gateway [32]byte, expires uint64, msg, sig []byte) ([]byte, error) {
 	id, ch := l.register()
@@ -271,6 +302,18 @@ func (l *link) Answer(ctx context.Context, lease uint64, gateway [32]byte, expir
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// CheckRelayUser refuses a relay that runs as root or as the Agent's own uid (AW12): the relay must
+// be a user of its own, so that a compromise of the relay does not hand over the Agent's files.
+func CheckRelayUser(relayUID, agentUID uint32) error {
+	if relayUID == 0 {
+		return errors.New("ingressrelay: refusing to run as root: run the relay as its own user (AW12)")
+	}
+	if relayUID == agentUID {
+		return errors.New("ingressrelay: refusing to run as the Agent's user: run the relay as its own user (AW12)")
+	}
+	return nil
 }
 
 // PeerUID returns the uid of the process on the other end of a Unix socket (SO_PEERCRED). The
@@ -301,7 +344,8 @@ func EncodeLine(l Line) wireLine {
 		ContainerPort: l.ContainerPort,
 		Genesis:       hex.EncodeToString(l.Genesis[:]), Provider: hex.EncodeToString(l.Provider[:]),
 		Gateway: hex.EncodeToString(l.Gateway[:]), GatewayKey: hex.EncodeToString(l.GatewayKey),
-		Digest: hex.EncodeToString(l.Digest[:]),
+		Digest:  hex.EncodeToString(l.Digest[:]),
+		Expires: l.Expires,
 	}
 }
 
@@ -311,9 +355,9 @@ func WriteSet(w io.Writer, l Line) error {
 	return writeFrame(w, wireMsg{Op: "set", Line: &wl})
 }
 
-// WriteRemove sends one remove message (the Agent's side).
-func WriteRemove(w io.Writer, lease uint64) error {
-	return writeFrame(w, wireMsg{Op: "remove", Lease: lease})
+// WriteRemove sends one remove message for one gateway's line of a lease (the Agent's side).
+func WriteRemove(w io.Writer, lease uint64, gateway [32]byte) error {
+	return writeFrame(w, wireMsg{Op: "remove", Lease: lease, Gateway: hex.EncodeToString(gateway[:])})
 }
 
 // ReadCheck reads one check request (the Agent's side).

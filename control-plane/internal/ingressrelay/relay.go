@@ -27,6 +27,9 @@ type Line struct {
 	Gateway       [32]byte
 	GatewayKey    ed25519.PublicKey // the gateway's transport key at the Agent's finalized head
 	Digest        [32]byte          // the declaration's digest
+	// Expires is the declaration's not_after in Unix seconds (LH25). 0 means none. The relay
+	// refuses a line at or after it, and the Agent removes the line when the lease ends.
+	Expires int64
 }
 
 // Limits are the relay's bounds (Amendment 5, section 7).
@@ -61,7 +64,7 @@ func DefaultLimits() Limits {
 		OpeningTimeout: 5 * time.Second, Idle: 60 * time.Second, MaxAge: 15 * time.Minute,
 		CheckTimeout: time.Second, DialTimeout: 5 * time.Second,
 		ChallengeTimeout: 2 * time.Second, ChallengeAnswerTimeout: 3 * time.Second,
-		ChallengePerSource: 10, ChallengePerGateway: 20, ChallengeTotal: 100, ChallengeWindow: time.Minute,
+		ChallengePerSource: 60, ChallengePerGateway: 60, ChallengeTotal: 600, ChallengeWindow: time.Minute,
 	}
 }
 
@@ -76,23 +79,37 @@ type Relay struct {
 	lim        Limits
 	checker    Checker
 	challenges *challengeLimiter
+	// lost is set when the Agent's link ends: the relay then accepts nothing until a new
+	// relay is started (LH25).
+	lost   bool
+	lostCh chan struct{} // closed when the Agent's link ends (LH34)
 
 	mu       sync.Mutex
-	entries  map[uint64]*entry
+	entries  map[lineKey]*entry
 	total    int
 	pending  int
 	prefixes map[string]int
+}
+
+// lineKey names a line: one per lease and gateway (LH31). A lease may have up to four lines.
+type lineKey struct {
+	lease   uint64
+	gateway [32]byte
 }
 
 type entry struct {
 	line  Line
 	conns map[*conn]struct{}
 	perGW map[[32]byte]int
+	timer *time.Timer // closes the line's connections at its expiry (LH25)
 }
 
 type conn struct {
 	lease   uint64
 	gateway [32]byte
+	key     lineKey
+	// entry is the line the opening was made against; admission refuses a line that was replaced (LH32).
+	entry   *entry
 	client  net.Conn
 	backend net.Conn
 	once    sync.Once
@@ -110,7 +127,7 @@ func (c *conn) close() {
 // New makes a relay with the given limits and container checker.
 func New(lim Limits, checker Checker) *Relay {
 	return &Relay{lim: lim, checker: checker, challenges: newChallengeLimiter(lim),
-		entries: map[uint64]*entry{}, prefixes: map[string]int{}}
+		entries: map[lineKey]*entry{}, prefixes: map[string]int{}, lostCh: make(chan struct{})}
 }
 
 // SetLine adds or replaces a lease's line. A changed line closes the lease's open connections.
@@ -118,43 +135,82 @@ func (r *Relay) SetLine(l Line) error {
 	if len(l.HostPort) == 0 || len(l.HostPort) > MaxHostPort || l.ContainerPort == 0 || len(l.GatewayKey) != ed25519.PublicKeySize {
 		return ErrMalformed
 	}
+	if l.Expires <= 0 {
+		return ErrMalformed // LH25, RW3: a line without an end, or an end at or below zero, is not taken
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e, ok := r.entries[l.Lease]; ok {
+	if r.lost || time.Now().Unix() >= l.Expires {
+		return ErrRefused
+	}
+	key := lineKey{lease: l.Lease, gateway: l.Gateway}
+	if e, ok := r.entries[key]; ok {
 		if e.line.HostPort == l.HostPort && e.line.Container == l.Container && e.line.ContainerID == l.ContainerID &&
 			e.line.ContainerPort == l.ContainerPort && e.line.Gateway == l.Gateway && e.line.Digest == l.Digest &&
-			e.line.Provider == l.Provider && e.line.Genesis == l.Genesis && string(e.line.GatewayKey) == string(l.GatewayKey) {
+			e.line.Provider == l.Provider && e.line.Genesis == l.Genesis && string(e.line.GatewayKey) == string(l.GatewayKey) &&
+			e.line.Expires == l.Expires {
 			return nil
 		}
-		r.closeLocked(l.Lease)
+		// A changed line, its expiry included, replaces the old one and closes its connections now.
+		r.closeLocked(key)
+		delete(r.entries, key)
 	}
-	r.entries[l.Lease] = &entry{line: l, conns: map[*conn]struct{}{}, perGW: map[[32]byte]int{}}
+	e := &entry{line: l, conns: map[*conn]struct{}{}, perGW: map[[32]byte]int{}}
+	// The line's connections close at its expiry, not at the next refusal (LH25).
+	e.timer = time.AfterFunc(time.Until(time.Unix(l.Expires, 0)), func() { r.expire(key, e) })
+	r.entries[key] = e
 	return nil
+}
+
+// expire drops a line at its expiry and closes its connections, if it is still the same line.
+func (r *Relay) expire(key lineKey, e *entry) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.entries[key]; ok && cur == e {
+		r.closeLocked(key)
+		delete(r.entries, key)
+	}
 }
 
 // RemoveLine drops a lease and closes its connections.
 func (r *Relay) RemoveLine(lease uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.closeLocked(lease)
-	delete(r.entries, lease)
+	for k := range r.entries {
+		if k.lease == lease {
+			r.closeLocked(k)
+			delete(r.entries, k)
+		}
+	}
+}
+
+// RemoveGateway drops one line of a lease and closes its connections (LH33: only that line).
+func (r *Relay) RemoveGateway(lease uint64, gateway [32]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := lineKey{lease: lease, gateway: gateway}
+	r.closeLocked(k)
+	delete(r.entries, k)
 }
 
 // CloseAll drops every line and closes every connection. The relay calls it when it loses the Agent.
 func (r *Relay) CloseAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for lease := range r.entries {
-		r.closeLocked(lease)
+	for k := range r.entries {
+		r.closeLocked(k)
 	}
-	r.entries = map[uint64]*entry{}
+	r.entries = map[lineKey]*entry{}
 }
 
 // closeLocked closes a lease's connections. The caller holds r.mu.
-func (r *Relay) closeLocked(lease uint64) {
-	e, ok := r.entries[lease]
+func (r *Relay) closeLocked(key lineKey) {
+	e, ok := r.entries[key]
 	if !ok {
 		return
+	}
+	if e.timer != nil {
+		e.timer.Stop()
 	}
 	for c := range e.conns {
 		c.close()
@@ -245,13 +301,17 @@ func (r *Relay) Handle(c net.Conn) {
 		return
 	}
 	r.mu.Lock()
-	e, ok := r.entries[op.Lease]
+	e, ok := r.entries[lineKey{lease: op.Lease, gateway: op.Gateway}]
 	var line Line
 	if ok {
 		line = e.line
 	}
 	r.mu.Unlock()
 	if !ok || line.Digest != op.Digest || line.Gateway != op.Gateway {
+		c.Close()
+		return
+	}
+	if line.Expires != 0 && time.Now().Unix() >= line.Expires {
 		c.Close()
 		return
 	}
@@ -278,26 +338,30 @@ func (r *Relay) Handle(c net.Conn) {
 
 	// Admission: the lease's line may have changed while the signature was checked, so the
 	// check is against the line now.
-	cn := &conn{lease: op.Lease, gateway: op.Gateway, client: c}
+	cn := &conn{lease: op.Lease, gateway: op.Gateway, client: c, key: lineKey{lease: op.Lease, gateway: op.Gateway}, entry: e}
 	if !r.admit(cn) {
 		c.Close()
 		return
 	}
 	defer r.release(cn)
 
-	ctx, cancel := context.WithTimeout(context.Background(), r.lim.CheckTimeout)
-	okCheck, err := r.checker.Check(ctx, line.Lease, line.ContainerID, line.Container)
-	cancel()
-	if err != nil || !okCheck {
-		cn.close()
-		return
-	}
+	// The container is checked after the connection is made (section 9b), so a container that
+	// replaced the address between the check and the dial cannot receive the bytes (LH24).
 	backend, err := net.DialTimeout("tcp", line.Container, r.lim.DialTimeout)
 	if err != nil {
 		cn.close()
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.lim.CheckTimeout)
+	okCheck, err := r.checker.Check(ctx, line.Lease, line.ContainerID, line.Container)
+	cancel()
+	if err != nil || !okCheck {
+		_ = backend.Close()
+		cn.close()
+		return
+	}
 	if !r.attach(cn, backend) {
+		_ = backend.Close() // LH35: the backend is closed when the attach is refused, not left open
 		cn.close()
 		return
 	}
@@ -331,8 +395,8 @@ func (r *Relay) releasePending(prefix string) {
 func (r *Relay) admit(cn *conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.entries[cn.lease]
-	if !ok {
+	e, ok := r.entries[cn.key]
+	if !ok || e != cn.entry {
 		return false
 	}
 	if len(e.conns) >= r.lim.PerLease || e.perGW[cn.gateway] >= r.lim.PerGatewayLease || r.total >= r.lim.PerAgent {
@@ -348,8 +412,8 @@ func (r *Relay) admit(cn *conn) bool {
 func (r *Relay) attach(cn *conn, backend net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.entries[cn.lease]
-	if !ok {
+	e, ok := r.entries[cn.key]
+	if !ok || e != cn.entry {
 		return false
 	}
 	if _, admitted := e.conns[cn]; !admitted {
@@ -362,7 +426,7 @@ func (r *Relay) attach(cn *conn, backend net.Conn) bool {
 func (r *Relay) release(cn *conn) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e, ok := r.entries[cn.lease]; ok {
+	if e, ok := r.entries[cn.key]; ok {
 		if _, admitted := e.conns[cn]; admitted {
 			delete(e.conns, cn)
 			e.perGW[cn.gateway]--
@@ -404,3 +468,22 @@ func (r *Relay) forward(cn *conn) {
 }
 
 var errNoAgent = errors.New("ingressrelay: no agent")
+
+// ErrRefused reports a line the relay will not take: the Agent is lost, or the declaration has ended.
+var ErrRefused = errors.New("ingressrelay: the line is refused (the Agent is lost, or the declaration has ended)")
+
+// MarkLost records that the Agent's link ended: every line and connection is dropped, and the relay
+// refuses openings and new lines from then on (LH25).
+func (r *Relay) MarkLost() {
+	r.mu.Lock()
+	if !r.lost {
+		r.lost = true
+		close(r.lostCh)
+	}
+	r.mu.Unlock()
+	r.CloseAll()
+}
+
+// Lost is closed when the Agent's link ends. The command exits then, so its supervisor restarts it
+// with a fresh link (LH34).
+func (r *Relay) Lost() <-chan struct{} { return r.lostCh }
