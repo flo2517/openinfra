@@ -297,11 +297,32 @@ fn highest(a: UsageTotals, b: UsageTotals) -> UsageTotals {
     }
 }
 
+/// DP23: a database held after its lease ended (`Retained`) is over, so its lease closes like any
+/// other. Its volume is kept by the retention record, not by a running workload.
 fn is_over(phase: WorkloadPhase) -> bool {
     matches!(
         phase,
-        WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Lost
+        WorkloadPhase::Stopped
+            | WorkloadPhase::Failed
+            | WorkloadPhase::Lost
+            | WorkloadPhase::Retained
     )
+}
+
+#[cfg(test)]
+mod dp23_tests {
+    use super::*;
+
+    /// DP23: a lease whose database is retained (its volume held) is closed, not left open.
+    #[test]
+    fn a_retained_database_is_over() {
+        assert!(is_over(WorkloadPhase::Retained));
+        assert!(is_over(WorkloadPhase::Stopped));
+        assert!(!is_over(WorkloadPhase::Running));
+        // DP26: a paused database is not over; its lease is not closed as if it had stopped.
+        assert!(!is_over(WorkloadPhase::Fenced));
+        assert!(!is_over(WorkloadPhase::Starting));
+    }
 }
 
 /// One pass over the workloads of this Agent. `done` holds the leases that need

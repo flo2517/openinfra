@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -146,13 +148,13 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	// The baseline the counters being charged start from: the time the Control
-	// Plane received the previous accepted statement of this lease and workload,
-	// read under the same cursor lock. MU7: the provider's signed period end never
-	// sets it, since a date signed in advance would move the baseline.
+	// The baseline the counters being charged start from: for each accepted
+	// statement, the earlier of its period end and its receipt time, latest
+	// across statements, read under the same cursor lock (MU7, MU7b). The
+	// provider's date can only move the baseline earlier, never into the epoch.
 	var previousAcceptedAt *time.Time
 	if err := tx.QueryRow(ctx, `
-		SELECT MAX(received_at) FROM metering_evidence
+		SELECT MAX(LEAST(period_end, received_at)) FROM metering_evidence
 		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
 		request.ProviderID, request.LeaseID, request.WorkloadID,
 	).Scan(&previousAcceptedAt); err != nil {
@@ -301,6 +303,10 @@ func (r *PostgresRepository) InvoiceLineExists(ctx context.Context, invoiceLineI
 	return exists, err
 }
 
+// InsertDispute stores a dispute. When the same party already has an open
+// dispute on the line, the database writes nothing (migration 000034) and that
+// open dispute is returned with Reused set. A tenant at the open-dispute limit
+// for this party gets ErrDisputeLimitReached.
 func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error) {
 	dispute.DisputeID = uuid.NewString()
 	err := r.pool.QueryRow(ctx, `
@@ -309,9 +315,99 @@ func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute)
 		RETURNING raised_at`,
 		dispute.DisputeID, dispute.InvoiceLineID, string(dispute.RaisedBy), dispute.Reason, string(dispute.Status),
 	).Scan(&dispute.RaisedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The trigger skipped the insert: this party's open dispute is already there.
+		return r.openDispute(ctx, dispute.InvoiceLineID, dispute.RaisedBy)
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "P0001" && strings.Contains(pgErr.Message, "open dispute limit reached") {
+			return Dispute{}, ErrDisputeLimitReached
+		}
+		return Dispute{}, err
+	}
+	return dispute, nil
+}
+
+// openDispute returns the open dispute that `party` has on a line, marked Reused.
+func (r *PostgresRepository) openDispute(ctx context.Context, invoiceLineID string, party DisputeParty) (Dispute, error) {
+	var dispute Dispute
+	var raisedBy, status string
+	err := r.pool.QueryRow(ctx, `
+		SELECT dispute_id, invoice_line_id, raised_by, reason, status, raised_at
+		FROM metering_disputes
+		WHERE invoice_line_id = $1 AND status = 'open' AND raised_by = $2`,
+		invoiceLineID, string(party),
+	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
 	if err != nil {
 		return Dispute{}, err
 	}
+	dispute.RaisedBy = DisputeParty(raisedBy)
+	dispute.Status = DisputeStatus(status)
+	dispute.Reused = true
+	return dispute, nil
+}
+
+// ResolutionRecorder writes the audit row of a resolution. It runs in the same
+// transaction as the decision: if it fails, the decision is not made.
+type ResolutionRecorder func(ctx context.Context, tx pgx.Tx) error
+
+// ResolveDispute records the outcome of an open dispute, with the resolver and
+// the time, in one transaction together with the recorder's row. It frees the
+// dispute's slot under the limits; it does not move money. The tenant of the
+// line cannot decide its dispute (ErrDisputeResolverIsConsumer). A dispute that
+// is not open gets ErrDisputeNotOpen, an unknown id gets ErrDisputeNotFound.
+func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Dispute{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op after Commit
+
+	var consumerID string
+	err = tx.QueryRow(ctx, `
+		SELECT i.consumer_id::text
+		FROM metering_disputes d
+		JOIN invoice_lines i ON i.invoice_line_id = d.invoice_line_id
+		WHERE d.dispute_id = $1`,
+		disputeID,
+	).Scan(&consumerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Dispute{}, ErrDisputeNotFound
+	}
+	if err != nil {
+		return Dispute{}, err
+	}
+	if consumerID == actorID {
+		return Dispute{}, ErrDisputeResolverIsConsumer
+	}
+
+	var dispute Dispute
+	var raisedBy, status string
+	err = tx.QueryRow(ctx, `
+		UPDATE metering_disputes
+		SET status = $2, resolved_at = now(), resolved_by = $3::uuid
+		WHERE dispute_id = $1 AND status = 'open'
+		RETURNING dispute_id, invoice_line_id, raised_by, reason, status, raised_at`,
+		disputeID, string(outcome), actorID,
+	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The dispute exists (checked above), so no open row means it was resolved.
+		return Dispute{}, ErrDisputeNotOpen
+	}
+	if err != nil {
+		return Dispute{}, err
+	}
+	if record != nil {
+		if err := record(ctx, tx); err != nil {
+			return Dispute{}, fmt.Errorf("metering: recording the resolution: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Dispute{}, err
+	}
+	dispute.RaisedBy = DisputeParty(raisedBy)
+	dispute.Status = DisputeStatus(status)
 	return dispute, nil
 }
 
@@ -408,6 +504,32 @@ func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWork
 		WHERE state = 'RUNNING' AND provider_id IS NOT NULL AND workload_id::text > $1
 		ORDER BY workload_id::text
 		LIMIT $2`, afterWorkloadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+// LookupWorkloads returns the RUNNING or final-statement-eligible workloads
+// among ids, with their providers (MU10). A retry the page no longer holds is
+// looked up here, so it is not dropped just because the page moved on.
+func (r *PostgresRepository) LookupWorkloads(ctx context.Context, ids []string) ([]RunningWorkload, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.workload_id::text = ANY($1)
+		  AND (
+		        w.state = 'RUNNING'
+		     OR (w.state IN ('STOPPED', 'FAILED')
+		         AND w.updated_at > now() - make_interval(secs => $2)
+		         AND NOT EXISTS (
+		               SELECT 1 FROM metering_evidence e
+		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
+		ORDER BY w.workload_id::text`, ids, FinalStatementGraceSeconds)
 	if err != nil {
 		return nil, err
 	}

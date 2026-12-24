@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -22,8 +23,26 @@ type RouteChain interface {
 }
 
 // RecordFetcher reads a lease's signed endpoint record at a block (gateway.LeaseRecordClient).
+// accept checks one answer and returns its signed_at; the newest verified answer is kept (GC19).
 type RecordFetcher interface {
-	Fetch(ctx context.Context, lease, block uint64) ([]byte, error)
+	Fetch(ctx context.Context, lease, block uint64, accept func([]byte) (uint64, bool)) ([]byte, error)
+}
+
+// fetchConcurrency bounds the record reads of one refresh (GC14). recordBudget is the one
+// time budget for all of a refresh's record reads (GC14b): a silent mailbox cannot hold a
+// refresh past it, and the leases then use their kept records.
+const (
+	fetchConcurrency = 8
+	recordBudget     = 3 * time.Second
+)
+
+// kept is the last verified record of a lease, with the key it verified under (GC14).
+type kept struct {
+	target   gateway.Target
+	signedAt uint64
+	lifetime uint32
+	key      [32]byte
+	lease    uint64
 }
 
 // RouteSource is a gateway.RouteSource over the chain and the mailboxes. The group
@@ -38,10 +57,13 @@ type RouteSource struct {
 	Genesis       [32]byte
 	Now           func() time.Time
 	AllowLoopback bool
+
+	mu   sync.Mutex
+	keep map[uint64]kept
 }
 
 // FinalizedView implements gateway.RouteSource.
-func (s RouteSource) FinalizedView(ctx context.Context, consumer, commitment [32]byte) (gateway.FinalizedView, bool, error) {
+func (s *RouteSource) FinalizedView(ctx context.Context, consumer, commitment [32]byte) (gateway.FinalizedView, bool, error) {
 	head, err := headFor(ctx)
 	if err != nil {
 		return gateway.FinalizedView{}, false, err
@@ -66,6 +88,14 @@ func (s RouteSource) FinalizedView(ctx context.Context, consumer, commitment [32
 	if s.Now != nil {
 		now = s.Now
 	}
+	// GC14b: one budget for every record read of this refresh.
+	fctx, cancel := context.WithTimeout(ctx, recordBudget)
+	defer cancel()
+	var (
+		wg  sync.WaitGroup
+		vmu sync.Mutex
+		sem = make(chan struct{}, fetchConcurrency)
+	)
 	for _, lease := range leases {
 		facts, ok, err := s.Chain.FinalizedLeaseFactsAt(ctx, head, lease)
 		if err != nil {
@@ -73,30 +103,27 @@ func (s RouteSource) FinalizedView(ctx context.Context, consumer, commitment [32
 		}
 		// Active and before its end at this head (reader rule 3, Amendment 3).
 		if !ok || !facts.Active || number >= uint64(facts.End) {
+			s.forget(lease)
 			continue
 		}
 		present, err := s.Chain.PresentKeyAt(ctx, head, facts.Provider)
 		if err != nil {
 			return gateway.FinalizedView{}, false, err
 		}
-		wire, err := s.Records.Fetch(ctx, lease, number)
-		if err != nil {
-			continue
-		}
-		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, facts.Provider, lease, ed25519.PublicKey(present[:]), now())
-		if err != nil {
-			continue
-		}
-		if err := gateway.CheckLeaseAddress(rec, s.AllowLoopback); err != nil {
-			continue
-		}
-		view.Targets[lease] = gateway.Target{
-			Endpoint: rec.HostPort,
-			Account:  facts.Provider,
-			Genesis:  s.Genesis,
-			Key:      append([]byte(nil), present[:]...),
-		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(lease uint64, facts blockchainbridge.LeaseFacts, present [32]byte) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			t, ok := s.resolve(fctx, lease, number, facts.Provider, present, now())
+			vmu.Lock()
+			defer vmu.Unlock()
+			if ok {
+				view.Targets[lease] = t
+			}
+		}(lease, facts, present)
 	}
+	wg.Wait()
 	return view, true, nil
 }
 
@@ -112,3 +139,56 @@ func hashBytes(head string) ([32]byte, error) {
 }
 
 var _ RouteChain = (*blockchainbridge.Registrar)(nil)
+
+// resolve returns the lease's target from a verified record, or from the last verified
+// record while that record's own lifetime runs and its key is unchanged (GC14).
+func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provider, present [32]byte, now time.Time) (gateway.Target, bool) {
+	accept := func(wire []byte) (uint64, bool) {
+		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
+		if err != nil || gateway.CheckLeaseAddress(rec, s.AllowLoopback) != nil {
+			return 0, false
+		}
+		return rec.SignedAt, true
+	}
+	wire, err := s.Records.Fetch(ctx, lease, number, accept)
+	if err == nil {
+		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
+		if err == nil {
+			t := gateway.Target{Endpoint: rec.HostPort, Port: rec.Port, Account: provider, Genesis: s.Genesis, Key: append([]byte(nil), present[:]...)}
+			// GC17: a record older than the one kept under the same key does not replace it,
+			// and the newer kept address is the one served.
+			s.mu.Lock()
+			k, have := s.keep[lease]
+			s.mu.Unlock()
+			if have && k.key == present && k.signedAt > rec.SignedAt && now.Unix() < int64(k.signedAt)+int64(k.lifetime) {
+				return k.target, true
+			}
+			s.remember(lease, kept{target: t, signedAt: rec.SignedAt, lifetime: rec.Lifetime, key: present, lease: lease})
+			return t, true
+		}
+	}
+	// No mailbox served a verifiable record: the last one still lives while its own
+	// lifetime runs, the key is the same and the lease is live (GC14).
+	s.mu.Lock()
+	k, ok := s.keep[lease]
+	s.mu.Unlock()
+	if ok && k.key == present && now.Unix() < int64(k.signedAt)+int64(k.lifetime) {
+		return k.target, true
+	}
+	return gateway.Target{}, false
+}
+
+func (s *RouteSource) remember(lease uint64, k kept) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keep == nil {
+		s.keep = map[uint64]kept{}
+	}
+	s.keep[lease] = k
+}
+
+func (s *RouteSource) forget(lease uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.keep, lease)
+}

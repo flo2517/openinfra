@@ -15,7 +15,9 @@ import (
 
 type fakeRepository struct {
 	users map[[32]byte]userauth.User
-	err   error
+	// scoped maps a key's hash to the project it is limited to.
+	scoped map[[32]byte]string
+	err    error
 }
 
 func (r fakeRepository) CreateUser(context.Context, string) (userauth.User, error) { panic("unused") }
@@ -42,6 +44,9 @@ func (r fakeRepository) AuthenticateScoped(_ context.Context, hash [32]byte) (us
 	user, ok := r.users[hash]
 	if !ok {
 		return userauth.User{}, nil, userauth.ErrInvalidKey
+	}
+	if project, scoped := r.scoped[hash]; scoped {
+		return user, &project, nil
 	}
 	return user, nil, nil
 }
@@ -283,5 +288,53 @@ func TestStreamInterceptorSkipsAuthForUnprotectedStreams(t *testing.T) {
 	err := callStreamWith(t, interceptor, "/openinfra.controlplane.v1.ControlPlaneService/SomeFutureStream", metadata.MD{})
 	if err != nil {
 		t.Fatalf("an unprotected streaming method must pass through untouched: %v", err)
+	}
+}
+
+const streamMethod = "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"
+
+type recordingStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s recordingStream) Context() context.Context { return s.ctx }
+
+// streamCall runs the stream interceptor for SubscribeEvents with the given
+// authorization metadata, and reports the error and whether the handler ran.
+func streamCall(t *testing.T, repository userauth.Repository, rawBearer string) (error, bool) {
+	t.Helper()
+	interceptor := userauth.NewStreamInterceptor(repository, &fakeLimiter{allow: true})
+	md := metadata.Pairs("authorization", "Bearer "+rawBearer)
+	ctx := metadata.NewIncomingContext(context.Background(), md)
+	called := false
+	err := interceptor(nil, recordingStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: streamMethod}, func(any, grpc.ServerStream) error {
+		called = true
+		return nil
+	})
+	return err, called
+}
+
+func repositoryWithKey(role string, project string) fakeRepository {
+	hash := userauth.HashAPIKey(rawKey)
+	repository := fakeRepository{users: map[[32]byte]userauth.User{hash: {UserID: "operator-1", Role: role}}}
+	if project != "" {
+		repository.scoped = map[[32]byte]string{hash: project}
+	}
+	return repository
+}
+
+func TestAnUnscopedOperatorOpensTheEventStream(t *testing.T) {
+	err, called := streamCall(t, repositoryWithKey(userauth.RoleOperatorReadOnly, ""), rawKey)
+	if err != nil || !called {
+		t.Fatalf("unscoped operator: err=%v called=%v, want the stream to open", err, called)
+	}
+}
+
+func TestAProjectScopedOperatorCannotOpenTheEventStream(t *testing.T) {
+	err, called := streamCall(t, repositoryWithKey(userauth.RoleOperatorAdmin, "project-1"), rawKey)
+	assertCode(t, err, codes.PermissionDenied)
+	if called {
+		t.Fatal("a project-scoped operator reached the stream handler")
 	}
 }
