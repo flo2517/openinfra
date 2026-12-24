@@ -63,25 +63,6 @@ pub struct SecretStore {
     require_memory_backed: bool,
 }
 
-/// DP45 at the store: the database-only names (server certificate, server key, SCRAM verifier) are
-/// written only into a managed database's own folder, never into an ordinary workload's.
-fn reserved_for_databases_only<'a>(
-    workload_id: &str,
-    names: impl Iterator<Item = &'a str>,
-) -> Result<(), ExecutorError> {
-    if agent_core::local_state::is_database_record_id(workload_id) {
-        return Ok(());
-    }
-    for name in names {
-        if agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&name) {
-            return Err(ExecutorError::InvalidRequest(format!(
-                "the name {name:?} is reserved for a managed database"
-            )));
-        }
-    }
-    Ok(())
-}
-
 impl SecretStore {
     /// A store rooted at `base`. Nothing is created until a secret arrives.
     pub fn new(base: impl Into<PathBuf>) -> Self {
@@ -132,7 +113,6 @@ impl SecretStore {
                 "workload_id must be a UUID".to_string(),
             ));
         }
-        reserved_for_databases_only(workload_id, secrets.iter().map(|s| s.name.as_str()))?;
         validate_secrets(secrets).map_err(|reason| {
             ExecutorError::InvalidRequest(format!("the spec's secrets are refused: {reason}"))
         })?;
@@ -224,7 +204,6 @@ impl SecretStore {
                 "workload_id must be a UUID".to_string(),
             ));
         }
-        reserved_for_databases_only(workload_id, std::iter::once(name))?;
         // The validation copy is wiped as soon as the check has run (SU8).
         let mut probe = [SecretFile {
             name: name.to_string(),
@@ -409,33 +388,6 @@ mod tests {
     }
 
     use super::*;
-
-    /// DP45 at the store: a database-only name is written only into a database's folder.
-    #[test]
-    fn a_database_only_name_is_refused_for_an_ordinary_workload() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().expect("root");
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("0700");
-        let store = SecretStore::allowing_disk(root.path().to_path_buf());
-        let ordinary = Uuid::new_v4().to_string();
-        let file = |name: &str| SecretFile {
-            name: name.to_string(),
-            value: b"v".to_vec(),
-        };
-        for name in ["server.key", "server.crt", "scram_verifier"] {
-            assert!(
-                store
-                    .materialize_with(&ordinary, &[file(name)], &[])
-                    .is_err(),
-                "{name}"
-            );
-        }
-        let db = format!("pgdb-{}", Uuid::new_v4());
-        store
-            .materialize_with(&db, &[file("server.key")], &[])
-            .expect("a database may hold its own server key");
-    }
 
     const WORKLOAD: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
 

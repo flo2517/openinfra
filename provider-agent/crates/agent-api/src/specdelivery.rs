@@ -611,19 +611,6 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             crate::secrets::refuse_database_block(request.database.as_ref())
                 .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
         }
-        // DP45: the database-only names are for a database block; a workload without one may not name them.
-        if request.database.is_none() {
-            if let Some(name) = request
-                .secrets
-                .iter()
-                .find(|s| agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&s.name.as_str()))
-            {
-                return Err(format!(
-                    "the spec's secrets are refused: {:?} is reserved for a managed database",
-                    name.name
-                ));
-            }
-        }
 
         // -- ADR-051 §4: persist the lease's rotation binding (the TSI public
         // key the sealed spec commits, and the secret names) before the deploy,
@@ -633,7 +620,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         if !request.tsi_public_key.is_empty() || !request.secrets.is_empty() {
             let binding = agent_core::local_state::RotationBinding {
                 tsi_public_key: request.tsi_public_key.clone(),
-                secret_names: request.secrets.iter().map(|s| s.name.clone()).collect(),
+                // DP45: with a database block, the database-only names are not rotatable: they are not bound.
+                secret_names: request
+                    .secrets
+                    .iter()
+                    .filter(|s| {
+                        request.database.is_none()
+                            || !agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&s.name.as_str())
+                    })
+                    .map(|s| s.name.clone())
+                    .collect(),
             };
             self.local_state
                 .store_rotation_binding(&lease_id.to_string(), &binding)
@@ -769,9 +765,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // DP45: the ordinary container gets the secrets without the database-only names. The database
         // gets them from the admission above, in its own mount.
         let mut ordinary = request.clone();
-        ordinary
-            .secrets
-            .retain(|s| !agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&s.name.as_str()));
+        if request.database.is_some() {
+            ordinary
+                .secrets
+                .retain(|s| !agent_core::DATABASE_ONLY_SECRET_NAMES.contains(&s.name.as_str()));
+        }
         let container_id = match self.executor.deploy_for_tenant(ordinary, tenant).await {
             Ok(container_id) => container_id,
             Err(error) => {
@@ -2049,50 +2047,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_database_only_names_stay_out_of_the_ordinary_container() {
+    async fn an_ordinary_workload_may_use_a_file_named_server_key() {
         let executor = Arc::new(RecordingExecutor {
             deploys: std::sync::Mutex::new(Vec::new()),
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
         let handler: &dyn VerifiedSpecHandler = &handler;
-        let file = |name: &str| SecretFile {
-            name: name.into(),
-            value: b"v".to_vec(),
+        let request = DeployRequest {
+            workload_id: "tenant-wl-server-key".to_string(),
+            image: "docker.io/library/nginx:latest".to_string(),
+            secrets: vec![SecretFile {
+                name: "server.key".into(),
+                value: b"tls".to_vec(),
+            }],
+            ..Default::default()
         };
-        let spec = |secrets: Vec<SecretFile>| {
-            let request = DeployRequest {
-                workload_id: "tenant-wl-dp45".to_string(),
-                image: "docker.io/library/nginx:latest".to_string(),
-                secrets,
-                ..Default::default()
-            };
-            let mut out = vec![0xa5u8; SPEC_SALT_LEN];
-            out.extend_from_slice(&request.encode_to_vec());
-            out
-        };
-
-        // No database: a database-only name is refused, and nothing deploys.
-        let error = handler
-            .on_verified_spec(verified(spec(vec![
-                file("server.key"),
-                file("db-password"),
-            ])))
-            .await
-            .expect_err("a database-only name without a database must refuse");
-        assert!(
-            error.contains("reserved for a managed database"),
-            "got: {error}"
-        );
-        assert!(executor.deploys.lock().unwrap().is_empty());
-
-        // Ordinary names deploy as before.
+        let mut out = vec![0xa5u8; SPEC_SALT_LEN];
+        out.extend_from_slice(&request.encode_to_vec());
         handler
-            .on_verified_spec(verified(spec(vec![file("db-password")])))
+            .on_verified_spec(verified(out))
             .await
-            .expect("an ordinary set deploys");
+            .expect("an ordinary workload with server.key deploys");
         let deploys = executor.deploys.lock().unwrap();
         assert_eq!(deploys[0].secrets.len(), 1);
-        assert_eq!(deploys[0].secrets[0].name, "db-password");
+        assert_eq!(deploys[0].secrets[0].name, "server.key");
     }
 
     #[tokio::test]
