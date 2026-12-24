@@ -9,25 +9,40 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/keyinforce"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 )
 
 type PostgresRepository struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	keyMaxAge time.Duration
 }
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
+// SetKeyMaxAge sets how old the last stored chain read of a provider's key in force may be before the provider is
+// refused. Zero leaves the age unchecked, for a Control Plane without a chain.
+func (r *PostgresRepository) SetKeyMaxAge(maxAge time.Duration) { r.keyMaxAge = maxAge }
+
+// ProviderIdentity returns a provider's account and key in force (ADR-045 Amendment 9 §1). A provider whose key in
+// force is pending or unknown is refused, and so is one whose last read is older than the configured age.
 func (r *PostgresRepository) ProviderIdentity(ctx context.Context, providerID string) (ProviderIdentity, error) {
 	var identity ProviderIdentity
 	var nodeStatus int16
-	err := r.pool.QueryRow(ctx, `SELECT public_key, composite_public_key, status FROM providers WHERE provider_id = $1`, providerID).Scan(&identity.PublicKey, &identity.CompositePublicKey, &nodeStatus)
+	var rotated, pending, unknown bool
+	var checkedAt *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT public_key, COALESCE(present_public_key, public_key), composite_public_key,
+		(present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at, status
+		FROM providers WHERE provider_id = $1`, providerID).Scan(&identity.Account, &identity.PublicKey, &identity.CompositePublicKey, &rotated, &pending, &unknown, &checkedAt, &nodeStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProviderIdentity{}, ErrProviderNotFound
 	}
 	if err != nil {
+		return ProviderIdentity{}, err
+	}
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, r.keyMaxAge, time.Now()); err != nil {
 		return ProviderIdentity{}, err
 	}
 	identity.Status = sharedv1.NodeStatus(nodeStatus)

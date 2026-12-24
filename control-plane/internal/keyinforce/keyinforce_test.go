@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -454,5 +455,72 @@ func TestAnUnknownAccountIsRefused(t *testing.T) {
 	}
 	if err := store.Apply(ctx, rotated(t, account, 1, 1)); !errors.Is(err, keyinforce.ErrUnknownProvider) {
 		t.Fatalf("Apply for an unknown account: %v", err)
+	}
+}
+
+// TestMarkUnknownKeepsTheStoredKeyAndFlagsIt: a rotation the chain shows, which cannot be stored, marks the
+// provider unknown. The stored key is not changed by the mark.
+func TestMarkUnknownKeepsTheStoredKeyAndFlagsIt(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	first := rotated(t, account, 1, 100)
+	if err := store.Apply(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkUnknown(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Unknown || got.PresentKey != first.PresentKey || got.Rotations != 1 {
+		t.Fatalf("after the mark: %+v, want unknown with the stored key at counter 1", got)
+	}
+}
+
+// TestASuccessfulReadClearsTheUnknownMarkAndRecordsItsTime: once a read is stored, the provider is usable
+// again, and the read time is the time of the store.
+func TestASuccessfulReadClearsTheUnknownMarkAndRecordsItsTime(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	if err := store.MarkUnknown(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().Add(-time.Second)
+	if err := store.Apply(ctx, rotated(t, account, 1, 100)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unknown {
+		t.Fatal("a stored read did not clear the unknown mark")
+	}
+	if got.CheckedAt.Before(before) {
+		t.Fatalf("checked at %v, want the time of the store (after %v)", got.CheckedAt, before)
+	}
+}
+
+func TestAccountsListsEveryProvider(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	first := insertProvider(t, ctx, pool)
+	second := insertProvider(t, ctx, pool)
+	accounts, err := keyinforce.New(pool).Accounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[32]byte]bool{}
+	for _, a := range accounts {
+		seen[a] = true
+	}
+	if len(accounts) != 2 || !seen[first] || !seen[second] {
+		t.Fatalf("accounts %d, want both providers", len(accounts))
 	}
 }

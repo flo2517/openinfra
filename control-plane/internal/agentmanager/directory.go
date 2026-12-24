@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/keyinforce"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"github.com/redis/go-redis/v9"
@@ -18,7 +20,10 @@ const heartbeatKeyPrefix = "openinfra:heartbeat:"
 var ErrHeartbeatNotFresh = errors.New("provider heartbeat is not fresh")
 
 type RegisteredProvider struct {
-	ProviderID      string
+	ProviderID string
+	// Account is the provider's account; its SHA-256 is ProviderID.
+	Account []byte
+	// PublicKey is the key in force (ADR-045 Amendment 9 §1), the one key the Agent may connect with.
 	PublicKey       []byte
 	ProtocolVersion string
 	AgentVersion    string
@@ -111,19 +116,23 @@ func NewPostgresRegistry(pool *pgxpool.Pool) *PostgresRegistry { return &Postgre
 // interface's doc comment for why).
 func (r *PostgresRegistry) GetProvider(ctx context.Context, providerID string) (RegisteredProvider, error) {
 	var provider RegisteredProvider
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, public_key, protocol_version, agent_version, COALESCE(agent_endpoint, '') FROM providers WHERE provider_id = $1`, providerID).
-		Scan(&provider.ProviderID, &provider.PublicKey, &provider.ProtocolVersion, &provider.AgentVersion, &provider.AgentEndpoint)
+	var rotated, pending, unknown bool
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, public_key, COALESCE(present_public_key, public_key), (present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, protocol_version, agent_version, COALESCE(agent_endpoint, '') FROM providers WHERE provider_id = $1`, providerID).
+		Scan(&provider.ProviderID, &provider.Account, &provider.PublicKey, &rotated, &pending, &unknown, &provider.ProtocolVersion, &provider.AgentVersion, &provider.AgentEndpoint)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RegisteredProvider{}, ErrProviderNotFound
 	}
 	if err != nil {
 		return RegisteredProvider{}, err
 	}
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, nil, 0, time.Now()); err != nil {
+		return RegisteredProvider{}, err
+	}
 	return provider, nil
 }
 
 func (r *PostgresRegistry) ListActive(ctx context.Context) ([]RegisteredProvider, error) {
-	rows, err := r.pool.Query(ctx, `SELECT provider_id, public_key, protocol_version, agent_version, COALESCE(agent_endpoint, '') FROM providers WHERE status = $1 ORDER BY provider_id`, int16(sharedv1.NodeStatus_NODE_STATUS_ACTIVE))
+	rows, err := r.pool.Query(ctx, `SELECT provider_id, public_key, COALESCE(present_public_key, public_key), protocol_version, agent_version, COALESCE(agent_endpoint, '') FROM providers WHERE status = $1 AND composite_key_pending = false AND key_in_force_unknown = false AND NOT (present_public_key IS NOT NULL AND present_public_key <> public_key) ORDER BY provider_id`, int16(sharedv1.NodeStatus_NODE_STATUS_ACTIVE))
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +140,7 @@ func (r *PostgresRegistry) ListActive(ctx context.Context) ([]RegisteredProvider
 	var providers []RegisteredProvider
 	for rows.Next() {
 		var provider RegisteredProvider
-		if err := rows.Scan(&provider.ProviderID, &provider.PublicKey, &provider.ProtocolVersion, &provider.AgentVersion, &provider.AgentEndpoint); err != nil {
+		if err := rows.Scan(&provider.ProviderID, &provider.Account, &provider.PublicKey, &provider.ProtocolVersion, &provider.AgentVersion, &provider.AgentEndpoint); err != nil {
 			return nil, err
 		}
 		providers = append(providers, provider)

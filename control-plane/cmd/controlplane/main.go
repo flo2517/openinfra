@@ -299,6 +299,11 @@ func run() error {
 	}
 	providerRepository := providerjoin.NewPostgresRepository(pool)
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
+	// ADR-045 Amendment 9 §1: the key in force comes from the chain at one finalized block, kept current by a sync
+	// that also serves the one read a refused signature may cause.
+	if err := startKeyInForceSync(ctx, pool, chainClient, providerRepository, service); err != nil {
+		return err
+	}
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
 	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.

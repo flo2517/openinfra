@@ -75,20 +75,21 @@ func (s *Service) RenewCertificate(ctx context.Context, request *controlplanev1.
 		return nil, status.Error(codes.Unauthenticated, "current_certificate_serial does not match this connection's certificate")
 	}
 
-	identity, err := s.repository.ProviderIdentity(ctx, request.ProviderId)
+	now := s.now().UTC()
+	if err := validateRenewalTimestamp(request.Timestamp, now); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	signed := renewalSigningPayload(request.NewTlsPublicKey, request.CurrentCertificateSerial, request.Timestamp, request.Nonce)
+	identity, verified, err := s.identityWithRefresh(ctx, request.ProviderId, func(publicKey []byte) bool {
+		return len(publicKey) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(publicKey), signed, request.Signature)
+	})
 	if err != nil {
 		return nil, repositoryError(err)
 	}
 	if identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		return nil, status.Error(codes.FailedPrecondition, "provider is not active")
 	}
-
-	now := s.now().UTC()
-	if err := validateRenewalTimestamp(request.Timestamp, now); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	signed := renewalSigningPayload(request.NewTlsPublicKey, request.CurrentCertificateSerial, request.Timestamp, request.Nonce)
-	if !ed25519.Verify(ed25519.PublicKey(identity.PublicKey), signed, request.Signature) {
+	if !verified {
 		return nil, status.Error(codes.Unauthenticated, "invalid renewal signature")
 	}
 	if err := s.renewalNonces.Accept(ctx, request.ProviderId, request.Nonce); err != nil {

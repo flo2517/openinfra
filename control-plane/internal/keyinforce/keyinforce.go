@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -57,6 +58,12 @@ type Key struct {
 	Rotations uint64
 	// Block is the finalized block the key in force was read at.
 	Block uint64
+	// CheckedAt is when this key in force was last stored from a chain read. It is zero for a
+	// provider that was never read.
+	CheckedAt time.Time
+	// Unknown is set when a rotation the chain shows could not be stored: the provider is then refused
+	// until a later read stores it (ADR-045 Amendment 9 §1).
+	Unknown bool
 }
 
 var (
@@ -80,6 +87,43 @@ func New(pool *pgxpool.Pool) *Store {
 // Current returns the key in force of account.
 func (s *Store) Current(ctx context.Context, account [32]byte) (Key, error) {
 	return readKey(ctx, s.pool, account, false)
+}
+
+// MarkUnknown flags account as having a key in force that the store cannot
+// vouch for. It keeps the stored key and counter, so nothing older comes back,
+// and the flag clears with the next stored read.
+func (s *Store) MarkUnknown(ctx context.Context, account [32]byte) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE providers SET key_in_force_unknown = true WHERE public_key = $1`, account[:])
+	if err != nil {
+		return fmt.Errorf("keyinforce: mark key in force unknown: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrUnknownProvider
+	}
+	return nil
+}
+
+// Accounts lists the account of every provider, for the chain read.
+func (s *Store) Accounts(ctx context.Context) ([][32]byte, error) {
+	rows, err := s.pool.Query(ctx, `SELECT public_key FROM providers ORDER BY public_key`)
+	if err != nil {
+		return nil, fmt.Errorf("keyinforce: list accounts: %w", err)
+	}
+	defer rows.Close()
+	var accounts [][32]byte
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if len(raw) != 32 {
+			return nil, errors.New("keyinforce: stored account is not 32 bytes")
+		}
+		var account [32]byte
+		copy(account[:], raw)
+		accounts = append(accounts, account)
+	}
+	return accounts, rows.Err()
 }
 
 // Apply stores key as the key in force of key.Account, in one transaction.
@@ -152,16 +196,17 @@ type queryer interface {
 
 func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, error) {
 	query := `SELECT COALESCE(present_public_key, public_key), composite_public_key, composite_key_pending,
-		key_rotations, key_in_force_block
+		key_rotations, key_in_force_block, key_checked_at, key_in_force_unknown
 		FROM providers WHERE public_key = $1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var present, composite []byte
-	var pending bool
+	var pending, unknown bool
 	var rotations int64
 	var block *int64
-	err := q.QueryRow(ctx, query, account[:]).Scan(&present, &composite, &pending, &rotations, &block)
+	var checkedAt *time.Time
+	err := q.QueryRow(ctx, query, account[:]).Scan(&present, &composite, &pending, &rotations, &block, &checkedAt, &unknown)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrUnknownProvider
 	}
@@ -173,6 +218,10 @@ func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, 
 		CompositePublicKey:  composite,
 		CompositeKeyPending: pending,
 		Rotations:           uint64(rotations),
+		Unknown:             unknown,
+	}
+	if checkedAt != nil {
+		key.CheckedAt = *checkedAt
 	}
 	if len(present) != len(key.PresentKey) {
 		return Key{}, errors.New("keyinforce: stored present key is not 32 bytes")
@@ -187,7 +236,7 @@ func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, 
 func update(ctx context.Context, tx pgx.Tx, key Key) error {
 	_, err := tx.Exec(ctx, `UPDATE providers
 		SET present_public_key = $2, composite_public_key = $3, composite_key_pending = $4,
-		    key_rotations = $5, key_in_force_block = $6
+		    key_rotations = $5, key_in_force_block = $6, key_checked_at = now(), key_in_force_unknown = false
 		WHERE public_key = $1`,
 		key.Account[:], key.PresentKey[:], key.CompositePublicKey, key.CompositeKeyPending,
 		int64(key.Rotations), int64(key.Block))

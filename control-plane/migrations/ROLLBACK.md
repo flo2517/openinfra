@@ -489,3 +489,12 @@ are kept, and the rollback changes nothing. Run it with `psql -f` with or withou
 transaction, and `COMMIT` then rolls the whole script back. Roll back only while
 no provider's key in force differs from its account and no counter is above zero.
 A rotated provider cannot get its account's composite key back without re-joining.
+
+## 000043_key_in_force_state.sql
+
+```sql
+ALTER TABLE providers DROP COLUMN IF EXISTS key_in_force_unknown;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_checked_at;
+```
+Rolling this back loses the read times and the unknown marks. A provider whose key in force is
+unknown would then be accepted again under the key it had. Roll back only while no provider is marked unknown.

@@ -1,0 +1,60 @@
+package providerjoin_test
+
+// ADR-045 Amendment 9 §1 against a real Postgres: a rotated provider is refused by every reader of its key in
+// force, and with an age limit a provider the chain was never read for is refused.
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/openinfra/network/internal/providerjoin"
+)
+
+func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
+	ctx, pool := newTestPool(t)
+	repo := providerjoin.NewPostgresRepository(pool)
+	service := providerjoin.NewService(repo, noHeartbeats{}, okRegistrar{})
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	joined, err := join(t, ctx, service, ed25519.NewKeyFromSeed(seed), nil, nil, false)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); err != nil {
+		t.Fatalf("an unrotated provider is refused: %v", err)
+	}
+
+	next := make([]byte, ed25519.PublicKeySize)
+	if _, err := rand.Read(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE providers SET present_public_key = $1 WHERE provider_id = $2`, next, joined.ProviderId); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); !errors.Is(err, providerjoin.ErrKeyNotInForce) {
+		t.Fatalf("a rotated provider: %v, want ErrKeyNotInForce", err)
+	}
+}
+
+func TestAProviderWithoutAChainReadIsRefusedWhenAgeIsSet(t *testing.T) {
+	ctx, pool := newTestPool(t)
+	repo := providerjoin.NewPostgresRepository(pool)
+	service := providerjoin.NewService(repo, noHeartbeats{}, okRegistrar{})
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	joined, err := join(t, ctx, service, ed25519.NewKeyFromSeed(seed), nil, nil, false)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	repo.SetKeyMaxAge(time.Minute)
+	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); !errors.Is(err, providerjoin.ErrKeyReadStale) {
+		t.Fatalf("never read: %v, want ErrKeyReadStale", err)
+	}
+}

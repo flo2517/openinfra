@@ -23,6 +23,7 @@ import (
 	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/keyinforce"
 	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
@@ -99,11 +100,28 @@ type ChainFinalization struct {
 }
 
 type ProviderIdentity struct {
+	// Account is the provider's account: its id is derived from it, and it never changes.
+	Account []byte
+	// PublicKey is the key in force (ADR-045 Amendment 9 §1): the only key a signature of this provider is
+	// checked against.
 	PublicKey []byte
 	// CompositePublicKey is the registered ADR-050 composite key, nil for a
 	// provider that has not upgraded yet.
 	CompositePublicKey []byte
 	Status             sharedv1.NodeStatus
+}
+
+// ErrKeyNotInForce and ErrKeyReadStale are the shared refusals of keyinforce.CheckInForce.
+var (
+	ErrKeyNotInForce = keyinforce.ErrNotInForce
+	ErrKeyReadStale  = keyinforce.ErrReadStale
+)
+
+// KeyRefresher makes one read of the chain for an account, at most once per limit. A signature by a key the
+// Control Plane does not hold causes that read before the refusal (ADR-045 Amendment 9 §1). It reports whether a
+// read was made.
+type KeyRefresher interface {
+	Refresh(ctx context.Context, account [32]byte) (bool, error)
 }
 
 type Repository interface {
@@ -208,6 +226,38 @@ type Service struct {
 	eventExporter  EventExporter
 	providerEvents ProviderEventSink
 	providerHeads  ProviderHeadSource
+	keyRefresher   KeyRefresher
+}
+
+// SetKeyRefresher lets a signature by a key the Control Plane does not hold cause one chain read before it is
+// refused. Nil leaves the refusal immediate.
+func (s *Service) SetKeyRefresher(refresher KeyRefresher) { s.keyRefresher = refresher }
+
+// identityWithRefresh returns the provider's identity and whether verify accepts it under the key in force. When
+// verify refuses the key in force, the Control Plane reads the chain once more for this provider (rate-limited by
+// the refresher), then checks again. A signature by a key it does not hold is refused after that read.
+func (s *Service) identityWithRefresh(ctx context.Context, providerID string, verify func(publicKey []byte) bool) (ProviderIdentity, bool, error) {
+	identity, err := s.repository.ProviderIdentity(ctx, providerID)
+	if err != nil {
+		return ProviderIdentity{}, false, err
+	}
+	if verify(identity.PublicKey) {
+		return identity, true, nil
+	}
+	if s.keyRefresher == nil || len(identity.Account) != 32 {
+		return identity, false, nil
+	}
+	var account [32]byte
+	copy(account[:], identity.Account)
+	refreshed, err := s.keyRefresher.Refresh(ctx, account)
+	if err != nil || !refreshed {
+		return identity, false, nil
+	}
+	identity, err = s.repository.ProviderIdentity(ctx, providerID)
+	if err != nil {
+		return ProviderIdentity{}, false, err
+	}
+	return identity, verify(identity.PublicKey), nil
 }
 
 func (s *Service) SetWorkloadService(workloads WorkloadService) { s.workloads = workloads }
@@ -743,19 +793,21 @@ func (s *Service) ReportHeartbeat(ctx context.Context, request *controlplanev1.R
 	if err := s.checkHeartbeatPeer(ctx, request.Payload.ProviderId); err != nil {
 		return nil, err
 	}
-	identity, err := s.repository.ProviderIdentity(ctx, request.Payload.ProviderId)
-	if err != nil {
-		return nil, repositoryError(err)
-	}
 	payloadBytes, err := proto.MarshalOptions{Deterministic: true}.Marshal(request.Payload)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid heartbeat payload")
 	}
 	signed := append([]byte(heartbeatDomain), payloadBytes...)
+	identity, verified, err := s.identityWithRefresh(ctx, request.Payload.ProviderId, func(publicKey []byte) bool {
+		return len(publicKey) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(publicKey), signed, request.Signature)
+	})
+	if err != nil {
+		return nil, repositoryError(err)
+	}
 	if identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		return nil, status.Error(codes.FailedPrecondition, "provider is not active")
 	}
-	if !ed25519.Verify(ed25519.PublicKey(identity.PublicKey), signed, request.Signature) {
+	if !verified {
 		return nil, status.Error(codes.Unauthenticated, "invalid heartbeat signature")
 	}
 	payloadHash := sha256.Sum256(payloadBytes)
@@ -1073,6 +1125,8 @@ func repositoryError(err error) error {
 	case errors.Is(err, ErrProviderRevoked):
 		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, ErrCompositeKeyMismatch):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, ErrKeyNotInForce), errors.Is(err, ErrKeyReadStale):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):
 		return status.Error(codes.NotFound, err.Error())

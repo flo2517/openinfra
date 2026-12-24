@@ -1,0 +1,134 @@
+package keyinforce
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// Read is one account's key in force at one finalized block, as the chain shows it.
+type Read struct {
+	Account   [32]byte
+	Current   []byte
+	Rotations uint64
+	Block     uint64
+}
+
+// Reader reads the key in force of accounts at one finalized block. The command adapts the chain bridge to it.
+type Reader interface {
+	ReadKeysInForce(ctx context.Context, accounts [][32]byte) ([]Read, error)
+}
+
+// Syncer stores what the chain shows (ADR-045 Amendment 9 §1). The chain is the source: nothing here trusts a
+// message from the Agent that it has rotated. A read that is behind the stored state is refused and the stored
+// state stays. A newer rotation that cannot be stored marks its provider unknown, so the replaced key is refused
+// too (RA39).
+type Syncer struct {
+	store      *Store
+	reader     Reader
+	logger     *slog.Logger
+	minRefresh time.Duration
+	now        func() time.Time
+
+	mu          sync.Mutex
+	lastRefresh map[[32]byte]time.Time
+}
+
+// NewSyncer returns a Syncer. minRefresh limits how often one account is read again on a refresh request.
+func NewSyncer(store *Store, reader Reader, logger *slog.Logger, minRefresh time.Duration) *Syncer {
+	return &Syncer{
+		store:       store,
+		reader:      reader,
+		logger:      logger,
+		minRefresh:  minRefresh,
+		now:         time.Now,
+		lastRefresh: map[[32]byte]time.Time{},
+	}
+}
+
+// SyncOnce reads every provider's key in force at one finalized block and stores each read.
+func (y *Syncer) SyncOnce(ctx context.Context) error {
+	accounts, err := y.store.Accounts(ctx)
+	if err != nil {
+		return err
+	}
+	reads, err := y.reader.ReadKeysInForce(ctx, accounts)
+	if err != nil {
+		return err
+	}
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	for _, read := range reads {
+		y.apply(ctx, read)
+	}
+	return nil
+}
+
+// Refresh reads one account again, at most once per minRefresh. It is the one extra read a signature by a key
+// the Control Plane does not hold causes before it is refused. It reports whether a read was made.
+func (y *Syncer) Refresh(ctx context.Context, account [32]byte) (bool, error) {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	now := y.now()
+	if last, ok := y.lastRefresh[account]; ok && now.Sub(last) < y.minRefresh {
+		return false, nil
+	}
+	y.lastRefresh[account] = now
+	reads, err := y.reader.ReadKeysInForce(ctx, [][32]byte{account})
+	if err != nil {
+		return false, err
+	}
+	for _, read := range reads {
+		y.apply(ctx, read)
+	}
+	return true, nil
+}
+
+// Run calls SyncOnce now and then every interval, until ctx ends. A failed read is logged and does not stop the loop:
+// the stored read ages, and the readers refuse it once it is older than their limit.
+func (y *Syncer) Run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if err := y.SyncOnce(ctx); err != nil && ctx.Err() == nil {
+			y.logger.Error("key in force read failed; providers age until a read stores", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// apply stores one read. The caller holds y.mu.
+func (y *Syncer) apply(ctx context.Context, read Read) {
+	stored, err := y.store.Current(ctx, read.Account)
+	if err != nil {
+		y.logger.Error("key in force: read the stored state", "error", err)
+		return
+	}
+	key := Key{Account: read.Account, PresentKey: read.Account, Rotations: read.Rotations, Block: read.Block}
+	if len(read.Current) == 32 {
+		copy(key.PresentKey[:], read.Current)
+	}
+	err = y.store.Apply(ctx, key)
+	switch {
+	case err == nil:
+		return
+	case errors.Is(err, ErrSmallerCounter):
+		y.logger.Warn("key in force: a read with a smaller rotation counter is refused; the stored state stays", "rotations", read.Rotations, "stored", stored.Rotations)
+		return
+	case errors.Is(err, ErrOlderBlock) && read.Rotations == stored.Rotations:
+		y.logger.Warn("key in force: a read behind the stored block is refused; the stored state stays", "block", read.Block, "stored", stored.Block)
+		return
+	}
+	// A rotation the chain shows that cannot be stored (RA39). The provider is refused, including under its
+	// replaced key, until a read is stored. The operator is told here and in the refusals.
+	if markErr := y.store.MarkUnknown(ctx, read.Account); markErr != nil {
+		y.logger.Error("key in force: mark unknown failed", "error", markErr)
+	}
+	y.logger.Error("key in force: the chain shows a key the Control Plane cannot store; the provider is refused until it can", "error", err, "rotations", read.Rotations)
+}
