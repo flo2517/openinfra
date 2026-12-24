@@ -796,6 +796,33 @@ impl BollardEngine {
         }
     }
 
+    /// Says at start, not only at the first stop, that no volume can be deleted.
+    async fn report_volume_access(&self) {
+        if let Err(error) = self.workload_volumes(WORKLOAD_ID_LABEL).await {
+            error!(%error, "the volumes of stopped workloads cannot be deleted, so their stops will not finish");
+        }
+    }
+
+    /// The names of the volumes that carry this label.
+    async fn workload_volumes(&self, label: &str) -> Result<Vec<String>, ExecutorError> {
+        let filters = HashMap::from([("label".to_string(), vec![label.to_string()])]);
+        let volumes = self
+            .docker
+            .list_volumes(Some(bollard::volume::ListVolumesOptions { filters }))
+            .await
+            .map_err(|error| {
+                ExecutorError::Engine(format!(
+                    "Docker did not list the volumes (a socket proxy has to allow its volume calls): {error}"
+                ))
+            })?;
+        Ok(volumes
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|volume| volume.name)
+            .collect())
+    }
+
     pub fn connect() -> Result<Self, ExecutorError> {
         Self::connect_with_gate(agent_core::gate::Gate::new())
     }
@@ -1839,23 +1866,22 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
-        let filters = HashMap::from([(
-            "label".to_string(),
-            vec![format!("{WORKLOAD_ID_LABEL}={workload_id}")],
-        )]);
-        let volumes = self
-            .docker
-            .list_volumes(Some(bollard::volume::ListVolumesOptions { filters }))
-            .await
-            .map_err(container_error)?;
-        for volume in volumes.volumes.unwrap_or_default() {
+        let label = format!("{WORKLOAD_ID_LABEL}={workload_id}");
+        // One that stays does not keep the others.
+        let mut result = Ok(());
+        for name in self.workload_volumes(&label).await? {
             // Never forced: Docker keeps a volume a container still uses.
-            self.docker
-                .remove_volume(&volume.name, None)
+            match self
+                .docker
+                .remove_volume(&name, None)
                 .await
-                .map_err(container_error)?;
+                .map_err(container_error)
+            {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => result = Err(error),
+            }
         }
-        Ok(())
+        result
     }
 
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
@@ -2388,6 +2414,7 @@ impl DockerExecutor {
             .with_probe_image(settings.isolation_probe_image.clone())
             .with_mirror(mirror);
         engine.report_version().await;
+        engine.report_volume_access().await;
         let executor = Self {
             engine: Arc::new(engine),
             state,
@@ -2467,7 +2494,7 @@ impl DockerExecutor {
             // there is only the record to close, and the volumes a container
             // that no longer exists may have left.
             self.erase_secrets(workload_id);
-            self.drop_workload_volumes(workload_id).await;
+            self.drop_workload_volumes(workload_id).await?;
             self.state.clear_gate_stop(workload_id)?;
             record.phase = WorkloadPhase::Stopped;
             self.save_workload(&record)?;
@@ -2476,16 +2503,11 @@ impl DockerExecutor {
         // A failed workload stays failed, but what it left behind goes.
         if record.phase == WorkloadPhase::Failed {
             self.erase_secrets(workload_id);
-            self.discard_container(&mut record).await;
+            let discarded = self.discard_container(&mut record).await;
             self.save_workload(&record)?;
-            // Not answered as done: whoever asked has to ask again.
-            if let Some(container_id) = record.container_id {
-                return Err(ExecutorError::Engine(format!(
-                    "the container {container_id} of a failed workload could not be removed"
-                ))
-                .into());
-            }
-            return Ok(());
+            // Not answered as done when something stays: whoever asked has to
+            // ask again.
+            return Ok(discarded?);
         }
         record.phase = WorkloadPhase::Stopping;
         self.save_workload(&record)?;
@@ -2515,7 +2537,7 @@ impl DockerExecutor {
                 )?
                 .is_some();
         if !retained {
-            self.drop_workload_volumes(workload_id).await;
+            self.drop_workload_volumes(workload_id).await?;
         }
         // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
         self.state.clear_gate_stop(workload_id)?;
@@ -2587,7 +2609,7 @@ impl DockerExecutor {
             }
         }
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await;
+        self.drop_workload_volumes(workload_id).await?;
         record.container_id = None;
         record.phase = WorkloadPhase::Stopped;
         self.save_workload(&record)?;
@@ -2942,17 +2964,18 @@ impl DockerExecutor {
     /// Removes a failed workload's container and anonymous volumes. The
     /// record forgets the container only once it is gone, so a later call
     /// retries, and a redeploy creates a new one.
-    async fn discard_container(&self, record: &mut WorkloadRecord) {
+    async fn discard_container(&self, record: &mut WorkloadRecord) -> Result<(), ExecutorError> {
         let Some(container_id) = record.container_id.clone() else {
-            return;
+            return Ok(());
         };
         match self.engine.remove(&container_id).await {
             Ok(()) | Err(ExecutorError::NotFound(_)) => {
                 record.container_id = None;
-                self.drop_workload_volumes(&record.workload_id).await;
+                self.drop_workload_volumes(&record.workload_id).await
             }
             Err(error) => {
                 warn!(%container_id, %error, "failed to remove a failed workload's container");
+                Err(error)
             }
         }
     }
@@ -2997,10 +3020,16 @@ impl DockerExecutor {
         }
     }
 
-    async fn drop_workload_volumes(&self, workload_id: &str) {
-        if let Err(error) = self.engine.remove_workload_volumes(workload_id).await {
-            warn!(%workload_id, %error, "failed to remove a workload's leftover volumes");
-        }
+    async fn drop_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        self.engine
+            .remove_workload_volumes(workload_id)
+            .await
+            .map_err(|error| {
+                warn!(%workload_id, %error, "failed to remove a workload's leftover volumes");
+                ExecutorError::Engine(format!(
+                    "the workload's container is gone, but its volumes were not all deleted and their data is still on this host: {error}"
+                ))
+            })
     }
 
     fn disk_quota(&self) -> Result<DiskQuota, ExecutorError> {
@@ -5109,6 +5138,8 @@ mod tests {
         removed_keeping_volumes: StdMutex<Vec<String>>,
         // Set to make remove() and remove_keeping_volumes() fail.
         fail_remove: std::sync::atomic::AtomicBool,
+        // Set to make remove_workload_volumes() fail.
+        fail_volumes: std::sync::atomic::AtomicBool,
         // The containers that ran to a clean end.
         clean_exits: StdMutex<std::collections::HashSet<String>>,
     }
@@ -5331,6 +5362,9 @@ mod tests {
         }
 
         async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_volumes) {
+                return Err(ExecutorError::Engine("volume is in use".to_string()));
+            }
             self.dropped_volumes
                 .lock()
                 .expect("dropped volumes lock")
@@ -8005,6 +8039,79 @@ mod tests {
             .await
             .expect("stopped"));
         assert_eq!(engine.started.lock().expect("started").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_left_a_volume_is_not_answered_as_done() {
+        for (phase, container_left) in [
+            (WorkloadPhase::Running, true),
+            (WorkloadPhase::Failed, true),
+            (WorkloadPhase::Failed, false),
+            (WorkloadPhase::Lost, true),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let request = new_request();
+            let workload_id = request.workload_id.clone();
+            let container = executor.deploy(request).await.expect("deploy");
+            let mut record = executor.state.workload(&workload_id).expect("record");
+            record.phase = phase;
+            if !container_left {
+                engine.observations.lock().expect("lock").remove(&container);
+                record.container_id = None;
+            }
+            executor.state.store_workload(&record).expect("store");
+            set(&engine.fail_volumes, true);
+
+            for _ in 0..2 {
+                let error = executor
+                    .stop(&workload_id)
+                    .await
+                    .expect_err("a volume stays");
+                assert!(
+                    error.to_string().contains("data is still on this host"),
+                    "{error}"
+                );
+                assert!(!engine
+                    .observations
+                    .lock()
+                    .expect("lock")
+                    .contains_key(&container));
+                let record = executor.state.workload(&workload_id).expect("record");
+                assert!(!record.phase.is_over(), "{phase:?} {container_left}");
+            }
+
+            set(&engine.fail_volumes, false);
+            executor.stop(&workload_id).await.expect("stop");
+            executor.stop(&workload_id).await.expect("again");
+            let record = executor.state.workload(&workload_id).expect("record");
+            assert_eq!(record.phase, WorkloadPhase::Stopped);
+            assert_eq!(dropped_volumes(&engine), [workload_id]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_workload_whose_volume_stays_is_removed_later() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let container = executor.deploy(request).await.expect("deploy");
+        observe(&engine, &container, false);
+        executor.note_exits(None).await.expect("check");
+        assert!(executor.retire(&workload_id).await.expect("retire"));
+        set(&engine.fail_volumes, true);
+        executor
+            .remove_retired(&workload_id)
+            .await
+            .expect_err("a volume stays");
+        set(&engine.fail_volumes, false);
+        executor.remove_retired(&workload_id).await.expect("remove");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+        assert_eq!(dropped_volumes(&engine), [workload_id]);
     }
 
     /// KC16b: a stop that answered Ok but left the container on the record is not finished, so the
