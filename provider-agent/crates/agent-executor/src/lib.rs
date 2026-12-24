@@ -2820,6 +2820,26 @@ fn disk_floor(total: u64) -> u64 {
     DISK_FLOOR_MIN.max(total / 100 * DISK_FLOOR_PERCENT)
 }
 
+/// The smallest floor any setting can give. A floor below it would let pulls fill the Docker disk.
+const DISK_FLOOR_HARD_MIN: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The free space a disk of `total` bytes keeps: the provider's OPENINFRA_AGENT_DISK_FLOOR when set (bytes, never
+/// under DISK_FLOOR_HARD_MIN), otherwise the default of `disk_floor`.
+fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
+    match setting {
+        Some(bytes) => bytes.max(DISK_FLOOR_HARD_MIN),
+        None => disk_floor(total),
+    }
+}
+
+/// A positive number of bytes from OPENINFRA_AGENT_DISK_FLOOR; anything else keeps the default.
+fn disk_floor_setting() -> Option<u64> {
+    std::env::var("OPENINFRA_AGENT_DISK_FLOOR")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|bytes| *bytes > 0)
+}
+
 /// CP14: the bytes a pull reports to the rate: its download while a layer downloads, and None while nothing
 /// downloads (extracting), when no rate applies. A None is not a zero.
 fn pull_report(progress: &PullProgress) -> Option<u64> {
@@ -2855,7 +2875,7 @@ fn contended_pull_message(workload_id: &str) -> String {
 
 fn low_disk_pull_message(workload_id: &str) -> String {
     format!(
-        "the Docker disk for the image pull of workload {workload_id} is under its free-space floor; try again"
+        "the Docker disk for the image pull of workload {workload_id} is under its free-space floor; try again; the provider sets the floor with OPENINFRA_AGENT_DISK_FLOOR and the largest pull with OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES"
     )
 }
 
@@ -2989,6 +3009,8 @@ pub struct DockerExecutor {
     last_cut: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// CP14: the most bytes one pull may move (see `max_pull_bytes_setting`).
     max_pull_bytes: u64,
+    /// The provider's disk floor (OPENINFRA_AGENT_DISK_FLOOR), when it set one (see `disk_floor_for`).
+    disk_floor_setting: Option<u64>,
     /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
     observer: Option<Arc<dyn WorkloadObserver>>,
     /// The workloads the observer was told are running, so an end is told once.
@@ -3221,6 +3243,7 @@ impl DockerExecutor {
             waiters: Default::default(),
             last_cut: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
+            disk_floor_setting: disk_floor_setting(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
@@ -3254,6 +3277,7 @@ impl DockerExecutor {
             waiters: Default::default(),
             last_cut: Default::default(),
             max_pull_bytes: max_pull_bytes_setting(),
+            disk_floor_setting: disk_floor_setting(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
@@ -5568,7 +5592,9 @@ impl DockerExecutor {
             self.mark_cut_wish(workload_id, false);
             return Some((PullCancel::Slow, slow_pull_message(workload_id, rate)));
         }
-        let candidate = if disk.is_some_and(|space| space.free < disk_floor(space.total)) {
+        let candidate = if disk
+            .is_some_and(|space| space.free < disk_floor_for(self.disk_floor_setting, space.total))
+        {
             Some((PullCancel::LowDisk, low_disk_pull_message(workload_id)))
         } else if self.has_waiters(now) && age >= CONTENDED_PULL_LIMIT {
             Some((PullCancel::Contended, contended_pull_message(workload_id)))
@@ -5903,7 +5929,9 @@ impl DockerExecutor {
         let mut samples: Vec<(tokio::time::Instant, u64)> = Vec::new();
         // CP14: before the pull starts, the disk must keep its floor and room for this pull. A short disk is busy.
         if let Some(space) = self.engine.disk_space().await {
-            if space.free < disk_floor(space.total) + self.max_pull_bytes {
+            if space.free
+                < disk_floor_for(self.disk_floor_setting, space.total) + self.max_pull_bytes
+            {
                 self.set_pull_state(workload_id, PullCancel::LowDisk);
                 self.pulls.lock().expect("pulls lock").remove(workload_id);
                 return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
@@ -16826,5 +16854,18 @@ mod passwd_uid_tests {
     fn another_file_is_refused() {
         let archive = tar_entry("group", b'0', PASSWD);
         assert!(passwd_uid(&archive, "postgres").is_err());
+    }
+}
+
+#[cfg(test)]
+mod disk_floor_setting_tests {
+    use super::*;
+
+    /// The floor setting replaces the default, and no setting goes under the hard minimum.
+    #[test]
+    fn a_disk_floor_setting_replaces_the_default_and_never_goes_under_two_gib() {
+        assert_eq!(disk_floor_for(None, 40 * 1024 * 1024 * 1024), 10 * 1024 * 1024 * 1024);
+        assert_eq!(disk_floor_for(Some(4 * 1024 * 1024 * 1024), 40 * 1024 * 1024 * 1024), 4 * 1024 * 1024 * 1024);
+        assert_eq!(disk_floor_for(Some(1024), 40 * 1024 * 1024 * 1024), DISK_FLOOR_HARD_MIN);
     }
 }
