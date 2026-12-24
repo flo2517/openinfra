@@ -103,6 +103,41 @@ pub fn leaf_certificate_serial(certificate_pem: &str) -> anyhow::Result<String> 
     Ok(serial.to_string())
 }
 
+/// A self-signed certificate for `keypair` whose common name is `name`: the shape the Control Plane issues, for tests.
+#[cfg(test)]
+pub(crate) fn certificate_naming(keypair: &FreshKeypair, name: &str) -> String {
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.self_signed(&keypair.key_pair).expect("sign").pem()
+}
+
+/// A leaf certificate that the Agent would store must name the provider (its common name is the provider id) and carry the
+/// Agent's own TLS public key (raw Ed25519), so a certificate for another name or key is never stored.
+pub fn check_leaf_identity(
+    certificate_pem: &str,
+    tls_public_key: &[u8; 32],
+    provider_id: &str,
+) -> anyhow::Result<()> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(certificate_pem.as_bytes())
+        .map_err(|error| anyhow::anyhow!("parse leaf certificate PEM: {error}"))?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
+        .map_err(|error| anyhow::anyhow!("parse leaf certificate DER: {error}"))?;
+    let common_name = certificate
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|attribute| attribute.as_str().ok());
+    anyhow::ensure!(
+        common_name == Some(provider_id),
+        "the certificate names {common_name:?}, not the provider id {provider_id}"
+    );
+    anyhow::ensure!(
+        certificate.public_key().subject_public_key.data.as_ref() == tls_public_key.as_slice(),
+        "the certificate does not carry this Agent's own TLS key"
+    );
+    Ok(())
+}
+
 /// Builds the exact byte layout `RenewCertificateRequest.signature`
 /// covers (see that field's proto doc comment, and
 /// `certificates.go`'s `renewalSigningPayload`, which this must match

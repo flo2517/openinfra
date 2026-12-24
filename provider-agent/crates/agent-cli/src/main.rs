@@ -3688,7 +3688,15 @@ async fn handle_join(dev: bool) -> Result<()> {
              (CA_KEY_FILE), so nothing was stored; ask the operator to configure the Control Plane's CA, then run join again"
         );
     }
-    record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
+    // The answer is checked before anything is written: the id, and a certificate this Agent would store.
+    store_join_answer(
+        std::path::Path::new("config.yaml"),
+        &account,
+        &join_tls_key,
+        &joined.provider_id,
+        &joined.certificate_pem,
+        bootstrap.is_some(),
+    )?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
     // use it instead of any static TLS_CERT_FILE from here on, and so the
@@ -4771,6 +4779,30 @@ fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
     let mut config = parse_config(&fs::read_to_string(path)?)?;
     config.agent.id = Some(provider_id.to_string());
     persist_config_at(path, &config)
+}
+
+/// Checks a join's answer, then writes its provider id. The id must be sha256 of this account, and a certificate that the
+/// Agent would store must name that id and carry this Agent's own TLS key. A refused answer writes nothing, so config.yaml
+/// keeps what it had.
+fn store_join_answer(
+    path: &std::path::Path,
+    account: &[u8; 32],
+    tls_public_key: &[u8; 32],
+    provider_id: &str,
+    certificate_pem: &str,
+    stores_certificate: bool,
+) -> Result<()> {
+    let expected = hex::encode(Sha256::digest(account));
+    anyhow::ensure!(
+        provider_id == expected,
+        "the Control Plane answered provider id {provider_id}, but this account's provider id is {expected}: nothing was stored"
+    );
+    if stores_certificate && !certificate_pem.is_empty() {
+        pki::check_leaf_identity(certificate_pem, tls_public_key, &expected).context(
+            "the certificate the Control Plane returned is not this Agent's: nothing was stored",
+        )?;
+    }
+    record_provider_id(path, provider_id)
 }
 
 /// Whatever the umask, the Agent's own config.yaml must pass
@@ -6769,5 +6801,80 @@ mod join_chain_clock {
     fn a_client_at_genesis_is_not_caught_up() {
         // Timestamp::Now is 0 at genesis: the client that is "ready" at block 0 must not pass.
         assert!(check_chain_clock(0, NOW_MS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod join_answer {
+    use super::store_join_answer;
+    use sha2::{Digest, Sha256};
+
+    fn config_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("config.yaml");
+        super::persist_config_at(&path, &super::AgentConfig::default()).unwrap();
+        path
+    }
+
+    fn provider_id(account: &[u8; 32]) -> String {
+        hex::encode(Sha256::digest(account))
+    }
+
+    fn certificate_for(key: &super::pki::FreshKeypair, name: &str) -> String {
+        super::pki::certificate_naming(key, name)
+    }
+
+    #[test]
+    fn a_wrong_provider_id_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_file(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let account = [7u8; 32];
+        let tls = [9u8; 32];
+        let error = store_join_answer(&path, &account, &tls, &"ab".repeat(32), "", false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was stored"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_right_id_is_written_without_a_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_file(&dir);
+        let account = [7u8; 32];
+        let id = provider_id(&account);
+        store_join_answer(&path, &account, &[9u8; 32], &id, "", true).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&format!("id: {id}")), "{written}");
+    }
+
+    #[test]
+    fn a_certificate_for_another_key_or_name_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = [7u8; 32];
+        let id = provider_id(&account);
+        let own = super::pki::generate_leaf_keypair().unwrap();
+        let other = super::pki::generate_leaf_keypair().unwrap();
+
+        let wrong_name = certificate_for(&own, "not-this-provider");
+        let path = config_file(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            store_join_answer(&path, &account, &own.public_key_raw, &id, &wrong_name, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let wrong_key = certificate_for(&other, &id);
+        assert!(
+            store_join_answer(&path, &account, &own.public_key_raw, &id, &wrong_key, true).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let right = certificate_for(&own, &id);
+        store_join_answer(&path, &account, &own.public_key_raw, &id, &right, true).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("id: {id}")));
     }
 }
