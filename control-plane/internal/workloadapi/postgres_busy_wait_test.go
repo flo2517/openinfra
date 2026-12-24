@@ -16,7 +16,7 @@ func TestRetryBusyKeepsTheAttemptCountAndTheWaitStart(t *testing.T) {
 	repository := workloadapi.NewPostgresRepository(pool)
 	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 10)
 
-	if err := repository.RetryBusy(ctx, item, "registrar busy", 0); err != nil {
+	if err := repository.RetryBusy(ctx, item, "REGISTRAR_BUSY", "registrar busy", 0); err != nil {
 		t.Fatalf("RetryBusy: %v", err)
 	}
 	state, errorCode, _, nextAttemptAt, workerID, attemptCount := readFailureFields(t, ctx, pool, item.WorkloadID)
@@ -42,7 +42,7 @@ func TestRetryBusyKeepsTheAttemptCountAndTheWaitStart(t *testing.T) {
 	if reclaimed.WorkloadID != item.WorkloadID {
 		t.Fatalf("claimed %q, want %q", reclaimed.WorkloadID, item.WorkloadID)
 	}
-	if err := repository.RetryBusy(ctx, reclaimed, "registrar busy again", 0); err != nil {
+	if err := repository.RetryBusy(ctx, reclaimed, "REGISTRAR_BUSY", "registrar busy again", 0); err != nil {
 		t.Fatalf("second RetryBusy: %v", err)
 	}
 	again, _, err := repository.BusyWaitSince(ctx, item.WorkloadID)
@@ -75,7 +75,7 @@ func TestBusyWaitWritesOneEventPerWait(t *testing.T) {
 
 	workerRound := item
 	for round := 0; round < 3; round++ {
-		if err := repository.RetryBusy(ctx, workerRound, "registrar busy", 0); err != nil {
+		if err := repository.RetryBusy(ctx, workerRound, "REGISTRAR_BUSY", "registrar busy", 0); err != nil {
 			t.Fatalf("RetryBusy round %d: %v", round, err)
 		}
 		claimed, err := repository.ClaimNext(ctx, "worker-after-busy", time.Minute)
@@ -104,7 +104,7 @@ func TestAStaleWaitStartIsReplacedAfterASuccess(t *testing.T) {
 	repository := workloadapi.NewPostgresRepository(pool)
 	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 10)
 
-	if err := repository.RetryBusy(ctx, item, "registrar busy", 0); err != nil {
+	if err := repository.RetryBusy(ctx, item, "REGISTRAR_BUSY", "registrar busy", 0); err != nil {
 		t.Fatalf("RetryBusy: %v", err)
 	}
 	// Simulate the old wait, two hours back, and then a success: every success transition
@@ -124,7 +124,7 @@ func TestAStaleWaitStartIsReplacedAfterASuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClaimNext: %v", err)
 	}
-	if err := repository.RetryBusy(ctx, claimed, "registrar busy again", 0); err != nil {
+	if err := repository.RetryBusy(ctx, claimed, "REGISTRAR_BUSY", "registrar busy again", 0); err != nil {
 		t.Fatalf("RetryBusy after the success: %v", err)
 	}
 	since, waiting, err := repository.BusyWaitSince(ctx, item.WorkloadID)
@@ -133,5 +133,39 @@ func TestAStaleWaitStartIsReplacedAfterASuccess(t *testing.T) {
 	}
 	if time.Since(since) > time.Minute {
 		t.Fatalf("the new wait started %s ago, want now: the stale start was resumed", time.Since(since))
+	}
+}
+
+// PQ6/PQ7: an Agent's busy refusal is recorded under its own code, and its wait is bounded by the
+// same start as the registrar's, so the limit applies to it.
+func TestAgentBusyRefusalIsRecordedAsAgentBusyAndKeepsItsWaitStart(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 10)
+
+	if err := repository.RetryBusy(ctx, item, "AGENT_BUSY", "this Agent has as many image pulls in progress as it allows", 0); err != nil {
+		t.Fatalf("RetryBusy: %v", err)
+	}
+	_, errorCode, _, _, _, attemptCount := readFailureFields(t, ctx, pool, item.WorkloadID)
+	if errorCode != "AGENT_BUSY" || attemptCount != 0 {
+		t.Fatalf("error_code %q, attempt_count %d; want AGENT_BUSY and 0", errorCode, attemptCount)
+	}
+	since, waiting, err := repository.BusyWaitSince(ctx, item.WorkloadID)
+	if err != nil || !waiting || time.Since(since) > time.Minute {
+		t.Fatalf("BusyWaitSince = %v, %v, %v; want a recent Agent wait", since, waiting, err)
+	}
+	claimed, err := repository.ClaimNext(ctx, "worker-agent-busy", time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimWork: %v", err)
+	}
+	if err := repository.RetryBusy(ctx, claimed, "AGENT_BUSY", "still busy", 0); err != nil {
+		t.Fatalf("second RetryBusy: %v", err)
+	}
+	again, _, err := repository.BusyWaitSince(ctx, item.WorkloadID)
+	if err != nil || !again.Equal(since) {
+		t.Fatalf("the wait start moved from %v to %v; a busy wait keeps its start", since, again)
+	}
+	if err := repository.RetryBusy(ctx, claimed, "NOT_A_BUSY_CODE", "x", 0); err == nil {
+		t.Fatal("a code that is not a busy code was accepted")
 	}
 }

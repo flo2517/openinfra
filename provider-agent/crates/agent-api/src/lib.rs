@@ -158,7 +158,8 @@ const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
 pub enum AgentEvent {
     CmdDeploy {
         request: DeployRequest,
-        responder: oneshot::Sender<Result<String, String>>,
+        // The typed error is kept (not a string) so a busy refusal reaches the RPC as its own status.
+        responder: oneshot::Sender<anyhow::Result<String>>,
     },
     CmdStop {
         workload_id: String,
@@ -934,11 +935,18 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     error: "".to_string(),
                 }))
             }
-            Ok(Ok(Err(e))) => Ok(Response::new(DeployResponse {
-                success: false,
-                container_id: "".to_string(),
-                error: e,
-            })),
+            // PQ6: a busy refusal is a gRPC ResourceExhausted, so the Control Plane waits for it
+            // without counting an attempt. Any other refusal stays a response, as before.
+            Ok(Ok(Err(e))) => {
+                if let Some(BusyRefusal(reason)) = e.downcast_ref::<BusyRefusal>() {
+                    return Err(Status::resource_exhausted(reason.clone()));
+                }
+                Ok(Response::new(DeployResponse {
+                    success: false,
+                    container_id: "".to_string(),
+                    error: e.to_string(),
+                }))
+            }
             Ok(Err(_)) => Err(Status::internal(
                 "Responder dropped without sending response",
             )),
@@ -2057,6 +2065,64 @@ mod tests {
             provider_events: Some(emitter),
         };
         (server, identity_dir)
+    }
+
+    /// PQ6: a busy refusal from the executor reaches the Control Plane as ResourceExhausted on the
+    /// Deploy RPC, not as a response with success false, which the Control Plane would count.
+    #[tokio::test]
+    async fn a_busy_refusal_is_sent_as_resource_exhausted_on_the_rpc() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err(anyhow::Error::new(BusyRefusal(
+                    "this Agent has as many image pulls in progress as it allows; retry later"
+                        .to_string(),
+                ))));
+            }
+        });
+        let status = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-busy",
+                "b",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect_err("a busy refusal is an RPC error, not a response");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+
+    /// Any other refusal stays a response with success false, as before.
+    #[tokio::test]
+    async fn another_refusal_stays_a_response_not_an_rpc_error() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err(anyhow::anyhow!("image is not pinned")));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-refused",
+                "c",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("a refusal is a response")
+        .into_inner();
+        assert!(!response.success);
+        assert!(response.error.contains("not pinned"));
     }
 
     #[tokio::test]

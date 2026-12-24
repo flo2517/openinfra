@@ -2093,8 +2093,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     // slow pull does not hold up the events behind it (PQ1).
                     let finish = Arc::clone(&event_executor).begin_deploy(request).await;
                     tokio::spawn(async move {
-                        let result = finish.await.map_err(|e| e.to_string());
-                        let _ = responder.send(result);
+                        let _ = responder.send(finish.await);
                     });
                 }
                 AgentEvent::CmdStop {

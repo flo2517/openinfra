@@ -58,7 +58,7 @@ type PersistentStore interface {
 	RetryLater(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// RetryBusy reschedules a workload whose provider account's submission line was
 	// full. It does not count an attempt (see waitBusy).
-	RetryBusy(context.Context, workloadapi.Workload, string, time.Duration) error
+	RetryBusy(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// BusyWaitSince reports when the workload's current registrar wait began.
 	BusyWaitSince(context.Context, string) (time.Time, bool, error)
 	// MarkFailed is retry's terminal counterpart, used once RetryPolicy's
@@ -658,17 +658,21 @@ func (w *Worker) waitBusy(ctx context.Context, item workloadapi.Workload, cause 
 	if err != nil {
 		return err
 	}
+	// Written like every retry and terminal failure: outliving the step's own deadline, and its
+	// outcome is recorded (errOutcomeNotRecorded and recordedOutcome, as in retry).
+	recordCtx, cancelRecord := recordContext(ctx)
+	defer cancelRecord()
 	if waiting && time.Since(since) >= w.retryPolicy.BusyLimit {
 		terminal := fmt.Errorf("giving up after waiting %s for %s (%s): %w", w.retryPolicy.BusyLimit, what, code, cause)
-		if err := w.store.MarkFailed(ctx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
-			return err
+		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
+			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 		}
-		return terminal
+		return recordedOutcome{terminal}
 	}
-	if err := w.store.RetryBusy(ctx, item, cause.Error(), w.retryPolicy.BaseBackoff); err != nil {
-		return err
+	if err := w.store.RetryBusy(recordCtx, item, code, cause.Error(), w.retryPolicy.BaseBackoff); err != nil {
+		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 	}
-	return cause
+	return recordedOutcome{cause}
 }
 
 // backoffFor returns w.retryPolicy.BaseBackoff doubled per additional

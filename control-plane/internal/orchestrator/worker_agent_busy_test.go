@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -92,5 +93,14 @@ func TestOtherAgentDeployErrorsStillCountAsAttempts(t *testing.T) {
 		if got := agentDeployError(err); errors.Is(got, ErrAgentBusy) {
 			t.Fatalf("%v was classified as busy", err)
 		}
+	}
+}
+
+// The Agent client wraps the RPC error with %w (agentmanager.DeployAndConfirm); the busy code must
+// survive that wrapping, or the refusal counts as an attempt.
+func TestAgentBusyCodeSurvivesTheClientsWrapping(t *testing.T) {
+	wrapped := fmt.Errorf("deploy workload on Agent: %w", status.Error(codes.ResourceExhausted, "busy"))
+	if !errors.Is(agentDeployError(wrapped), ErrAgentBusy) {
+		t.Fatal("a busy code wrapped by the client was not classified as busy")
 	}
 }
