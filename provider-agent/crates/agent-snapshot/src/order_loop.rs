@@ -5,20 +5,22 @@
 //!
 //! - A head is fresh while its number advanced within one round period; a stale
 //!   head starts no pass ([`HeadTracker`]).
-//! - One pass at a time, and a fair turn between leases ([`FairQueue`]).
+//! - One pass at a time, and a fair turn between tenants ([`TenantQueue`]).
 //! - A stop, or a lease that has ended, wins over a running pass
 //!   ([`StopSignal`], [`pass_may_continue`]).
 //! - Sealed chunks go to a private folder counted against the Agent's disk
-//!   ([`FolderSink`]); the folder is emptied at every start ([`clear_spool`]).
+//!   ([`FolderSink`]); the folder is emptied after every pass and at every start
+//!   ([`clear_spool`]).
 //! - A named size limit, at most the archive's total limit. The sizes are summed
 //!   before the pause and counted again while copying ([`check_before_pause`],
 //!   [`CopyBudget`]).
 
 use crate::archive::{ArchiveError, MAX_TOTAL};
 use crate::seal::{ChunkInfo, ChunkSink};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -78,12 +80,15 @@ pub struct HeadTracker {
 }
 
 impl HeadTracker {
-    /// Records a finalized head read. A number above the one held advances it; the
-    /// same number or a lower one changes nothing.
+    /// Records a finalized head read. The first read is only a baseline: it is not an
+    /// advance, so a head is not fresh until a later read shows a higher number. A number
+    /// above the one held after that is an advance; the same number or a lower one changes
+    /// nothing.
     pub fn observe(&mut self, number: u64, now: Instant) {
         match self.number {
+            None => self.number = Some(number),
             Some(held) if number <= held => {}
-            _ => {
+            Some(_) => {
                 self.number = Some(number);
                 self.advanced_at = Some(now);
             }
@@ -98,29 +103,34 @@ impl HeadTracker {
     }
 }
 
-/// A fair turn between leases. Each call takes the next ready lease after the one
-/// served last, in lease id order, wrapping around.
+/// A fair turn between tenants. Each call takes the next tenant after the one served
+/// last, in tenant id order and wrapping around, and serves that tenant's lowest ready lease.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct FairQueue {
+pub struct TenantQueue {
     last: Option<u64>,
 }
 
-impl FairQueue {
-    /// The lease to serve next among `ready`, or `None` when none is ready.
-    pub fn next(&mut self, ready: &[u64]) -> Option<u64> {
-        let ids: BTreeSet<u64> = ready.iter().copied().collect();
-        let pick = match self.last {
-            Some(last) => ids
+impl TenantQueue {
+    /// `ready` holds (tenant, lease) pairs that can be read now. Returns the lease to serve,
+    /// or `None` when nothing is ready.
+    pub fn next(&mut self, ready: &[(u64, u64)]) -> Option<u64> {
+        let mut lowest: BTreeMap<u64, u64> = BTreeMap::new();
+        for &(tenant, lease) in ready {
+            lowest
+                .entry(tenant)
+                .and_modify(|held| *held = (*held).min(lease))
+                .or_insert(lease);
+        }
+        let (tenant, lease) = match self.last {
+            Some(last) => lowest
                 .range(last.saturating_add(1)..)
                 .next()
-                .or_else(|| ids.iter().next())
-                .copied(),
-            None => ids.iter().next().copied(),
-        };
-        if let Some(id) = pick {
-            self.last = Some(id);
+                .or_else(|| lowest.iter().next()),
+            None => lowest.iter().next(),
         }
-        pick
+        .map(|(tenant, lease)| (*tenant, *lease))?;
+        self.last = Some(tenant);
+        Some(lease)
     }
 }
 
@@ -158,21 +168,44 @@ impl StopSignal {
     }
 }
 
-/// A running pass checks this at each of its checkpoints. A stop, or a lease that
-/// has ended (the finalized head reached its end), ends the pass.
-pub fn pass_may_continue(stop: &StopSignal, finalized_head: u64, lease_end: u64) -> bool {
-    !stop.stopped() && finalized_head < lease_end
+/// A running pass checks this at each of its checkpoints. The pass continues only while
+/// its own stop signal is clear, the head is fresh, and the lease has not ended (the
+/// finalized head has not reached its end). Each pass gets a new [`StopSignal`].
+pub fn pass_may_continue(
+    stop: &StopSignal,
+    head_fresh: bool,
+    finalized_head: u64,
+    lease_end: u64,
+) -> bool {
+    !stop.stopped() && head_fresh && finalized_head < lease_end
 }
 
 /// The snapshot would be larger than the limit. The message names the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the snapshot is {total} bytes, above the size limit of {limit} bytes; it is refused")]
+#[error(
+    "the snapshot may seal to {total} bytes, above the size limit of {limit} bytes; it is refused"
+)]
 pub struct OverLimit {
     pub total: u64,
     pub limit: u64,
 }
 
-/// Before the pause: the sizes of the files are summed and refused above the limit.
+/// The sealing adds framing and tags and the archive adds headers, so the sealed size is
+/// bounded by the raw size plus a fraction of it and a fixed allowance. These are margins
+/// chosen for the bound, not measured overheads; the copy budget enforces the limit on the
+/// real bytes either way.
+pub const SEAL_MARGIN_DIVISOR: u64 = 8;
+pub const SEAL_MARGIN_FIXED: u64 = 1 << 20;
+
+/// The bound on the sealed size of a snapshot of `total` raw bytes.
+pub fn sealed_bound(total: u64) -> u64 {
+    total
+        .saturating_add(total / SEAL_MARGIN_DIVISOR)
+        .saturating_add(SEAL_MARGIN_FIXED)
+}
+
+/// Before the pause: the sizes of the files are summed, and the snapshot is refused when
+/// the sealed bound of that sum is above the limit.
 pub fn check_before_pause(
     file_sizes: impl IntoIterator<Item = u64>,
     limit: u64,
@@ -184,8 +217,12 @@ pub fn check_before_pause(
             limit,
         })?;
     }
-    if total > limit {
-        return Err(OverLimit { total, limit });
+    let bound = sealed_bound(total);
+    if bound > limit {
+        return Err(OverLimit {
+            total: bound,
+            limit,
+        });
     }
     Ok(total)
 }
@@ -250,10 +287,20 @@ impl ChunkSink for FolderSink<'_> {
     }
 }
 
-/// Empties the private folder at a start. Only its files are removed; the folder
-/// stays. A folder that does not exist yet is created.
+/// The mode of the spool folder: only the Agent's user may read or write it.
+pub const SPOOL_MODE: u32 = 0o700;
+
+/// Empties the private folder: at a start, and after every pass. Only the files and folders
+/// inside it are removed; the folder stays, with mode [`SPOOL_MODE`], and is created if it
+/// does not exist yet.
 pub fn clear_spool(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(SPOOL_MODE)
+            .create(dir)?;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(SPOOL_MODE))?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
@@ -268,6 +315,7 @@ pub fn clear_spool(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// A scratch folder that is removed when the test ends.
     struct Scratch(PathBuf);
@@ -329,6 +377,12 @@ mod tests {
         let base = Instant::now();
         let mut head = HeadTracker::default();
         assert!(!head.is_fresh(base, Duration::from_secs(60)), "never seen");
+        // The first read is a baseline, not an advance.
+        head.observe(99, at(base, 0));
+        assert!(
+            !head.is_fresh(at(base, 1), Duration::from_secs(60)),
+            "a first read is not fresh"
+        );
         head.observe(100, at(base, 0));
         assert!(head.is_fresh(at(base, 60), Duration::from_secs(60)));
         // Read again with the same number: the advance time does not move.
@@ -342,16 +396,23 @@ mod tests {
     }
 
     #[test]
-    fn the_fair_queue_turns_between_ready_leases_and_wraps() {
-        let mut q = FairQueue::default();
+    fn turns_go_between_tenants_not_leases() {
+        let mut q = TenantQueue::default();
         assert_eq!(q.next(&[]), None);
-        assert_eq!(q.next(&[7, 3, 9]), Some(3));
-        assert_eq!(q.next(&[7, 3, 9]), Some(7));
-        assert_eq!(q.next(&[7, 3, 9]), Some(9));
-        assert_eq!(q.next(&[7, 3, 9]), Some(3), "wraps to the first");
-        // A lease that is not ready is skipped; duplicates count once.
-        assert_eq!(q.next(&[3, 3, 9]), Some(9));
-        assert_eq!(q.next(&[3, 9]), Some(3));
+        // Tenant 1 has leases 10 and 11; tenant 2 has lease 20.
+        let ready = [(1, 11), (1, 10), (2, 20)];
+        assert_eq!(q.next(&ready), Some(10), "tenant 1's lowest ready lease");
+        assert_eq!(
+            q.next(&ready),
+            Some(20),
+            "then tenant 2, not tenant 1's second lease"
+        );
+        assert_eq!(q.next(&ready), Some(10), "wraps to tenant 1");
+        assert_eq!(
+            q.next(&[(2, 20)]),
+            Some(20),
+            "a tenant with nothing ready is skipped"
+        );
     }
 
     #[test]
@@ -370,30 +431,43 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_or_a_lease_end_ends_a_pass_at_its_next_checkpoint() {
+    fn a_stop_a_stale_head_or_a_lease_end_ends_a_pass_at_its_next_checkpoint() {
         let stop = StopSignal::default();
-        assert!(pass_may_continue(&stop, 10, 20));
-        assert!(!pass_may_continue(&stop, 20, 20), "the lease has ended");
+        assert!(pass_may_continue(&stop, true, 10, 20));
+        assert!(
+            !pass_may_continue(&stop, true, 20, 20),
+            "the lease has ended"
+        );
+        assert!(
+            !pass_may_continue(&stop, false, 10, 20),
+            "a stale head ends the pass"
+        );
         stop.stop();
-        assert!(!pass_may_continue(&stop, 10, 20), "a stop wins");
-        assert!(!pass_may_continue(&stop.clone(), 10, 20));
+        assert!(!pass_may_continue(&stop, true, 10, 20), "a stop wins");
+        assert!(!pass_may_continue(&stop.clone(), true, 10, 20));
+        // Each pass has its own stop signal: a new one is clear again.
+        assert!(pass_may_continue(&StopSignal::default(), true, 10, 20));
     }
 
     #[test]
-    fn the_sizes_are_summed_before_the_pause_and_refused_with_the_limit() {
-        assert_eq!(check_before_pause([10, 20, 30], 60), Ok(60));
+    fn the_sizes_are_summed_before_the_pause_with_a_margin_for_sealing() {
+        let limit = 4 << 20;
+        assert_eq!(check_before_pause([10, 20, 30], limit), Ok(60));
+        assert!(check_before_pause([2 << 20], limit).is_ok());
+        // The bound adds an eighth and a MiB: a raw size that just fits does not fit sealed.
+        let raw = limit - SEAL_MARGIN_FIXED;
         assert_eq!(
-            check_before_pause([10, 20, 31], 60),
+            check_before_pause([raw], limit),
             Err(OverLimit {
-                total: 61,
-                limit: 60
+                total: sealed_bound(raw),
+                limit
             })
         );
-        let message = check_before_pause([u64::MAX, 1], 60)
+        let message = check_before_pause([u64::MAX, 1], limit)
             .unwrap_err()
             .to_string();
         assert!(
-            message.contains("60 bytes"),
+            message.contains(&limit.to_string()),
             "the message names the limit: {message}"
         );
     }
@@ -447,9 +521,15 @@ mod tests {
         let dir = Scratch::new("start");
         let spool = dir.0.join("spool");
         fs::create_dir_all(spool.join("nested")).unwrap();
+        fs::set_permissions(&spool, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(spool.join("left-over.sealed"), b"old").unwrap();
         clear_spool(&spool).expect("clear");
         assert!(spool.is_dir());
         assert_eq!(fs::read_dir(&spool).unwrap().count(), 0);
+        let mode = fs::metadata(&spool).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, SPOOL_MODE,
+            "the folder is private to the Agent's user"
+        );
     }
 }
