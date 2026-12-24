@@ -270,7 +270,7 @@ impl Responder {
                     ))
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "the storage answer was not recorded for a dispute");
+                    tracing::warn!(%error, "the storage answer was not recorded in full for a dispute");
                 }
             }
         }

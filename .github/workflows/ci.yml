@@ -806,6 +806,17 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
         run: cargo fmt --all -- --check
+      # The tests of the release clocks are compiled out of a build that has a
+      # test clock, so they would not say that one became the default.
+      - name: Refuse test clocks in the default build
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        run: |
+          ./tools/check-no-test-clocks.sh --workspace
+          # And the check still sees one that is asked for.
+          status=0
+          ./tools/check-no-test-clocks.sh --workspace --features openinfra-runtime/fast-challenges 2>/dev/null || status=$?
+          [ "$status" = 3 ] || { echo "the check did not see fast-challenges (status $status)" >&2; exit 1; }
       - name: Lint
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain

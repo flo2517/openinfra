@@ -96,6 +96,8 @@ const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP76: a database whose container was ever created. Kept apart from the retention entries.
 const CREATED_TREE: &str = "database-container-created-v1";
+/// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
+const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
@@ -200,6 +202,13 @@ pub struct VolumeRetention {
     /// The volume's size limit in bytes: what the retained volume takes from the provider's disk.
     #[serde(default)]
     pub volume_bytes: i64,
+    /// DP77: how long the volume is kept once the chain's clock first reads it as ended: the retention
+    /// period for a database that ran, zero for one that never started.
+    #[serde(default)]
+    pub chain_period_secs: i64,
+    /// DP77: the finalized chain time at which the volume may go, set at the first sweep after the end.
+    #[serde(default)]
+    pub chain_until: Option<i64>,
 }
 
 /// Every retention entry by workload id, an undecodable one as its own error (DP80c).
@@ -746,6 +755,7 @@ pub struct LocalState {
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
     created: sled::Tree,
+    unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
@@ -790,6 +800,7 @@ impl LocalState {
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let created = database.open_tree(CREATED_TREE)?;
+        let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         Ok(Self {
@@ -820,6 +831,7 @@ impl LocalState {
             chain: RwLock::new(ChainScope::Off),
             retention,
             created,
+            unowned,
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
@@ -2083,11 +2095,119 @@ impl LocalState {
         Ok(())
     }
 
-    /// Sets the retention deadline of a pending entry, once. A deadline already set stays.
-    pub fn retain_volume_until(
+    /// Records a database volume whose end had no tenant and no retention entry: the volume is kept, and
+    /// each start reports it.
+    pub fn note_unowned_database_volume(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.unowned.insert(
+            workload_id.as_bytes(),
+            database_volume_name(workload_id).as_bytes(),
+        )?;
+        self.unowned.flush()?;
+        Ok(())
+    }
+
+    /// The database volumes that are kept with no retention entry, as (record id, volume name).
+    pub fn unowned_database_volumes(&self) -> Result<Vec<(String, String)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.unowned.iter() {
+            let (key, value) = item?;
+            out.push((
+                String::from_utf8_lossy(&key).into_owned(),
+                String::from_utf8_lossy(&value).into_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// DP89: a database that starts again forgets its old end: its deadline and its chain reading go, so the
+    /// next end writes a new one instead of keeping the earlier, shorter one.
+    pub fn clear_volume_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
+            return Ok(());
+        };
+        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
+        entry.retained_until = None;
+        entry.chain_until = None;
+        entry.chain_period_secs = 0;
+        self.retention
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+        self.retention.flush()?;
+        Ok(())
+    }
+
+    /// DP87: forgets that a container was created, once its volume is gone, so a later entry does not
+    /// claim a volume that no longer exists.
+    pub fn forget_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.created.remove(workload_id.as_bytes())?;
+        self.created.flush()?;
+        Ok(())
+    }
+
+    /// The one function that ends a managed database's volume retention: every end, whatever its reason,
+    /// goes through here. It always writes the retention: a missing entry is made from the tenant, and an
+    /// entry keeps the first deadline and the longest chain period it was given, so a later end cannot shorten
+    /// a retention. `ran` is false only for a database proven never to have started. Returns false when no
+    /// entry exists and no tenant is given: the volume then has no entry, so the sweep keeps it.
+    pub fn end_database_retention(
         &self,
         workload_id: &str,
-        until_unix: i64,
+        tenant: Option<[u8; 32]>,
+        ran: bool,
+        until_if_unset: i64,
+    ) -> Result<bool, LocalStateError> {
+        if !is_database_record_id(workload_id) {
+            return Ok(false);
+        }
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let existing: Option<VolumeRetention> = match self.retention.get(workload_id.as_bytes())? {
+            Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+            None => None,
+        };
+        let mut entry = match (existing, tenant) {
+            (Some(entry), _) => entry,
+            (None, Some(tenant)) => VolumeRetention {
+                tenant,
+                volume_name: database_volume_name(workload_id),
+                retained_until: None,
+                volume_bytes: 0,
+                chain_period_secs: 0,
+                chain_until: None,
+            },
+            (None, None) => return Ok(false),
+        };
+        if entry.retained_until.is_none() {
+            entry.retained_until = Some(until_if_unset);
+        }
+        if entry.chain_until.is_none() {
+            let period = if ran || entry.chain_period_secs > 0 {
+                DATABASE_VOLUME_RETENTION_SECS
+            } else {
+                0
+            };
+            entry.chain_period_secs = period;
+        }
+        self.retention
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+        self.retention.flush()?;
+        // An entry now exists, so the volume is no longer unowned.
+        self.unowned.remove(workload_id.as_bytes())?;
+        self.unowned.flush()?;
+        Ok(true)
+    }
+
+    /// DP77: anchors the volume's end in the finalized chain's time: the first reading after the end plus its
+    /// period. An anchor already set stays. Returns the entry, if there is one.
+    pub fn anchor_volume_chain(
+        &self,
+        workload_id: &str,
+        chain_now: i64,
     ) -> Result<Option<VolumeRetention>, LocalStateError> {
         let _guard = self
             .workload_lock
@@ -2097,8 +2217,8 @@ impl LocalState {
             return Ok(None);
         };
         let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
-        if entry.retained_until.is_none() {
-            entry.retained_until = Some(until_unix);
+        if entry.chain_until.is_none() {
+            entry.chain_until = Some(chain_now.saturating_add(entry.chain_period_secs));
             self.retention
                 .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
             self.retention.flush()?;
@@ -2468,7 +2588,8 @@ impl LocalState {
             .collect();
         for id in &ids {
             // A database without a retention entry is not stopped: its data has no retention to keep it.
-            if self.retain_volume_until(id, until_unix)?.is_none() {
+            // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
+            if !self.end_database_retention(id, None, true, until_unix)? {
                 return Err(LocalStateError::WorkloadConflict(format!(
                     "{id} has no volume retention: it is not stopped"
                 )));
@@ -3515,6 +3636,8 @@ mod tests {
                         volume_name: format!("vol-{id}"),
                         retained_until: None,
                         volume_bytes: 1,
+                        chain_period_secs: 0,
+                        chain_until: None,
                     },
                 )
                 .expect("retention");
@@ -4045,6 +4168,12 @@ mod event_head_tests {
 /// no record with this prefix is one of a lease's workloads.
 pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
 
+/// DP81: the one name of a database's data volume, from its record id. Placement, the start that mounts it
+/// again, and the sweep that deletes it all use this function.
+pub fn database_volume_name(record_id: &str) -> String {
+    format!("openinfra-pgdata-{record_id}")
+}
+
 /// Whether a local-state record belongs to a managed database rather than a workload.
 /// DP44: the secret folder that holds a managed database's CA key. It is named from the database's
 /// workload uuid (as text), so the executor can erase it at the lease's end without agent-pgdb.
@@ -4073,4 +4202,67 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod end_retention_tests {
+    use super::*;
+
+    /// Item (no tenant known): an end with no retention entry and no tenant writes nothing, so the volume has
+    /// no entry and the sweep keeps it; the caller is told by the return value.
+    #[test]
+    fn an_end_with_no_tenant_and_no_entry_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000001";
+        let made = state
+            .end_database_retention(id, None, true, 1_000)
+            .expect("end");
+        assert!(
+            !made,
+            "an end with no tenant reported a retention it could not write"
+        );
+        assert!(state
+            .volume_retentions()
+            .expect("read")
+            .iter()
+            .all(|(entry_id, _)| entry_id != id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A later end cannot shorten a retention: the first deadline and the longest chain period stay.
+    #[test]
+    fn a_later_end_keeps_the_first_deadline_and_the_longest_period() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000002";
+        assert!(state
+            .end_database_retention(id, Some([3u8; 32]), true, 5_000)
+            .expect("first end"));
+        assert!(state
+            .end_database_retention(id, None, false, 1_000)
+            .expect("second end"));
+        let (_, entry) = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == id)
+            .expect("entry");
+        assert_eq!(entry.retained_until, Some(5_000));
+        assert_eq!(
+            entry.chain_period_secs, DATABASE_VOLUME_RETENTION_SECS,
+            "a later never-ran end shortened the retention"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn uuid_like() -> String {
+        format!(
+            "{:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )
+    }
 }

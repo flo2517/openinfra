@@ -46,7 +46,17 @@ type LeaseFacts struct {
 	Active      bool
 	End         uint32
 	BlockNumber uint64
+	// Over is the clear answer that the lease has ended at this block: Completed or
+	// Expired in storage, or Active with the block at or past its end. Created, Disputed
+	// and a missing lease are not a clear answer, so they do not set it.
+	Over bool
 }
+
+// Lease states as the pallet stores them (lease.State).
+const (
+	leaseStateOverCompleted = 2
+	leaseStateOverExpired   = 3
+)
 
 // FinalizedLeaseFactsAt reads one lease at the given finalized head. found is false
 // for a lease the chain does not know.
@@ -61,6 +71,8 @@ func (r *Registrar) FinalizedLeaseFactsAt(ctx context.Context, head string, leas
 		Active:      l.State == leaseStateActive,
 		End:         l.End,
 		BlockNumber: l.FinalizedBlockNumber,
+		Over: l.State == leaseStateOverCompleted || l.State == leaseStateOverExpired ||
+			(l.State == leaseStateActive && l.FinalizedBlockNumber >= uint64(l.End)),
 	}, true, nil
 }
 

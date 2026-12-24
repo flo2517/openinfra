@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -33,7 +35,7 @@ func (p *grpcRepairPeer) Answer(ctx context.Context, q queuenode.RepairQuery) (q
 		return queuestore.RepairAnswer{}, false, errors.New("unreachable")
 	}
 	resp, err := p.client.RepairAnswer(ctx, &queuev1.RepairAnswerRequest{QueueId: q.QueueID, ProducerKey: q.Producer[:],
-		Sequence: q.Sequence, Challenge: q.Challenge[:], ReplicaSet: q.ReplicaSet})
+		Sequence: q.Sequence, Challenge: q.Challenge[:], ReplicaSet: q.ReplicaSet, ReplicaCertificate: q.Certificate})
 	if err != nil {
 		return queuestore.RepairAnswer{}, false, err
 	}
@@ -54,7 +56,7 @@ func (p *grpcRepairPeer) Read(ctx context.Context, q queuenode.RepairQuery) ([]q
 		return nil, errors.New("unreachable")
 	}
 	resp, err := p.client.RepairRead(ctx, &queuev1.RepairReadRequest{QueueId: q.QueueID, ProducerKey: q.Producer[:],
-		FromSequence: q.Sequence, MaxEntries: q.MaxEntries, MaxBytes: q.MaxBytes, ReplicaSet: q.ReplicaSet})
+		FromSequence: q.Sequence, MaxEntries: q.MaxEntries, MaxBytes: q.MaxBytes, ReplicaSet: q.ReplicaSet, ReplicaCertificate: q.Certificate})
 	if err != nil {
 		return nil, err
 	}
@@ -102,12 +104,26 @@ func repairSetup(t *testing.T, n int) (*fiveEnv, *queuestore.Store, *queuenode.R
 	for _, nd := range env.nodes {
 		nodeKey[nd.provider] = nd.nodeKey
 	}
+	// The behind replica's caller: a node key, certified by its provider's key (ADR-084 Amendment 2).
+	callerPub, callerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callerNode [32]byte
+	copy(callerNode[:], callerPub)
+	c := queuereplica.Certificate{Genesis: env.genesis, Provider: env.accounts[0], NodeKey: callerNode,
+		Purpose: queuereplica.Purpose, IssuedAt: uint64(time.Now().Add(-time.Minute).Unix()), NotAfter: uint64(time.Now().Add(time.Hour).Unix())}
+	copy(c.Signature[:], ed25519.Sign(env.provKeys[0], queuereplica.Message(c)))
+	callerCert, err := queuereplica.MarshalCertificate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var peers []*grpcRepairPeer
 	var repPeers []queuenode.RepairPeer
 	for i := 1; i < len(env.nodes); i++ {
 		nd := env.nodes[i]
 		p := &grpcRepairPeer{name: nd.addr, client: queuev1.NewQueueServiceClient(
-			signedDial(t, nd.addr, env.provKeys[0], env.genesis, nd.provider, nd.lease, dialOpts{}))}
+			signedDial(t, nd.addr, callerPriv, env.genesis, nd.provider, nd.lease, dialOpts{}))}
 		peers = append(peers, p)
 		repPeers = append(repPeers, p)
 	}
@@ -121,8 +137,9 @@ func repairSetup(t *testing.T, n int) (*fiveEnv, *queuestore.Store, *queuenode.R
 			}
 			return k, nil
 		},
-		Producers: [][]byte{env.producer.PublicKey()},
-		Head:      func() (uint64, error) { return 100, nil },
+		Producers:  [][]byte{env.producer.PublicKey()},
+		Head:       func() (uint64, error) { return 100, nil },
+		CallerCert: callerCert,
 	}
 	return env, store, r, peers
 }

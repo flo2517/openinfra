@@ -121,6 +121,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		Enabled: true, ListenAddr: s.ListenAddr, Store: store, Leases: s.Leases,
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
 		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
+		PresentKey: s.PresentKey,
 	})
 	if err != nil {
 		store.Close()

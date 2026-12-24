@@ -329,3 +329,25 @@ func TestRepairSurvivesAnUnreadableProviderKey(t *testing.T) {
 		t.Fatal("repair did not finish")
 	}
 }
+
+// QG90: a normal send of an entry the repair is also storing runs at the same moment (run under
+// -race). Both must end with the entry stored once, and neither may fail.
+func TestRepairAndASendOfTheSameEntryRunTogether(t *testing.T) {
+	w := newRepairWorld(t, 3)
+	store := newBehindStore(t)
+	r := w.behind(t, store)
+	done := make(chan error, 1)
+	go func() {
+		e := w.chain[0]
+		done <- store.Append(e.Entry, e.Signature, e.Ciphertext)
+	}()
+	if _, err := r.Repair(context.Background(), w.queueID, w.producerKey(), 1, 3); err != nil {
+		t.Fatalf("Repair beside a send: %v", err)
+	}
+	if err := <-done; err != nil && !errors.Is(err, queuestore.ErrAlreadyStored) {
+		t.Fatalf("send beside a repair: %v", err)
+	}
+	if store.Tip(w.queueID, w.producerKey()) != 3 {
+		t.Fatalf("tip %d, want 3", store.Tip(w.queueID, w.producerKey()))
+	}
+}
