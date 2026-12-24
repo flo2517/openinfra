@@ -136,7 +136,7 @@ esac
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 compose=(docker compose --env-file "$repo_root/.env" -f "$repo_root/deployments/docker-compose.yml")
-state_dir="$repo_root/deployments/local/agent"
+state_dir="$repo_root/deployments/local/agent${OPENINFRA_AGENT_STATE_SUFFIX:-}"
 config_file="$state_dir/config.yaml"
 spec_out="$repo_root/deployments/local/chain/chain-spec-agent.json"
 container_spec_path="/run/openinfra-chain/chain-spec-agent.json"

@@ -257,7 +257,7 @@ scenario_agent_timeout() {
   log "=== scenario: Agent timeout ==="
   local work_dir port provider_id api_key wid
   work_dir="$(mktemp -d)"
-  port=50110
+  port=$((50110 + ${OPENINFRA_PORT_OFFSET:-0}))
   provider_id="$(start_provider_agent "$work_dir" "$port")" || fail "scenario_agent_timeout: provider agent failed to join/start"
   # This scenario needs the workload to land on *this* disposable agent
   # specifically, not whichever provider the scheduler ranks highest (it
@@ -394,8 +394,8 @@ scenario_chain_delay() {
 # this matrix are completely unaffected by this scenario running.
 scenario_postgres_torn_connection() {
   log "=== scenario: Postgres torn connection (toxiproxy reset_peer) ==="
-  local toxi_admin="http://127.0.0.1:${TOXIPROXY_ADMIN_PORT:-8474}"
-  local toxi_pg_port="${TOXIPROXY_POSTGRES_PORT:-15432}"
+  local toxi_admin="http://127.0.0.1:${TOXIPROXY_ADMIN_PORT:-$((8474 + ${OPENINFRA_PORT_OFFSET:-0}))}"
+  local toxi_pg_port="${TOXIPROXY_POSTGRES_PORT:-$((15432 + ${OPENINFRA_PORT_OFFSET:-0}))}"
   local proxy_name="postgres-e2e-chaos"
 
   # Lazy expansion of the global `compose` array (not a locally-scoped
@@ -410,7 +410,7 @@ scenario_postgres_torn_connection() {
   curl -fsS "$toxi_admin/proxies/$proxy_name" >/dev/null \
     || fail "toxiproxy proxy $proxy_name not found at $toxi_admin -- check deployments/local/toxiproxy/config.json"
 
-  local work_dir grpc_port=50130 http_port=8130 worker_pid
+  local work_dir grpc_port=$((50130 + ${OPENINFRA_PORT_OFFSET:-0})) http_port=$((8130 + ${OPENINFRA_PORT_OFFSET:-0})) worker_pid
   work_dir="$(mktemp -d)"
   local proxied_database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${toxi_pg_port}/${POSTGRES_DB}?sslmode=disable"
   worker_pid="$(start_extra_controlplane_worker "$work_dir" "$grpc_port" "$http_port" "$proxied_database_url")" \

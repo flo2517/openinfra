@@ -42,6 +42,11 @@ export E2E_RUN_ID="$run_id"
 
 suite_name="$(basename "${BASH_SOURCE[1]:-suite}" .sh)"
 
+# e2e_port <ENV_NAME> <base_port> -- a host port: the explicit environment value
+# when set, else base + OPENINFRA_PORT_OFFSET (default 0, the stack's own
+# defaults). One offset moves every host port the suites and dev stack use.
+e2e_port() { local value="${!1:-}"; echo "${value:-$(( $2 + ${OPENINFRA_PORT_OFFSET:-0} ))}"; }
+
 log() {
   # stderr, not stdout: the start_* helpers are called as $(...) and return
   # their provider id on stdout, so a progress line on stdout would be
@@ -464,13 +469,25 @@ eval "$(agent_client_tls_env)"
 # against an already-finalized registration is the same idempotent-replay
 # path ReportHeartbeat already relies on.
 agent_join_with_retry() {
-  local work_dir="$1" join_output attempt
+  local work_dir="$1" join_output attempt previous_error="" error_text
   for attempt in 1 2 3 4 5; do
-    if join_output="$(cd "$work_dir" && timeout "${E2E_JOIN_TIMEOUT:-150}s" "$E2E_BIN_DIR/agent-cli" join)"; then
+    # stderr is captured too: a failed join names its cause there.
+    if join_output="$(cd "$work_dir" && timeout "${E2E_JOIN_TIMEOUT:-150}s" "$E2E_BIN_DIR/agent-cli" join 2>&1)"; then
       echo "$join_output"
       return 0
     fi
     log "agent join attempt $attempt/5 in $work_dir failed or timed out: ${join_output:-<none>}"
+    # Two identical failures in a row mean the same error will repeat: stop
+    # early, unless the error is one that clears with time (the provider
+    # registration is not finalized yet, or a reconciler is still running).
+    # Such errors keep all five attempts, so a passing run is not weakened.
+    error_text="$(grep -E 'Error|error|failed|refus|precondition' <<<"$join_output" | tail -1)"
+    if [[ -n "$error_text" && "$error_text" == "$previous_error" ]] \
+       && ! grep -qiE 'not (yet )?finalized|finaliz|pending|in progress|reconcil' <<<"$error_text"; then
+      log "agent join: the same error twice in a row; stopping early (not a time-clearing error)"
+      return 1
+    fi
+    previous_error="$error_text"
     # 20s, not a token pause: a client-side timeout here does not mean
     # nothing was submitted -- providerjoin.Service's own EnsureActive
     # can still be finalizing server-side after agent-cli's client gives
@@ -567,7 +584,7 @@ withdraw_agent_offer() {
 # grep: a config format drift fails loudly here.
 prepare_agent_for_bonded_join() {
   local work_dir="$1" label="$2"
-  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
   (
     cd "$work_dir" || exit 1
     sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
@@ -845,7 +862,7 @@ blockchain_node_peer_id() {
 node_genesis_hash() {
   curl -sf -H 'content-type: application/json' \
     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' \
-    http://127.0.0.1:9944/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
+    http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
 }
 
 # genesis_matches_agent <start_log> -- after an Agent has started, compares the
@@ -1112,7 +1129,7 @@ start_chain_mode_agent() {
     log "agent-cli account did not print a 64-hex account: '$agent_account'"
     return 1
   fi
-  if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+  if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}" \
       "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:${mode}-agent" 2>&1)"; then
     log "fund-dev-providers.sh failed for the ${mode} agent in $work_dir: $fund_output"
     return 1
@@ -1207,7 +1224,7 @@ forge_deploy_push() {
 deploy_confirmation_block() {
   local lease_id="$1" output
   output="$("$E2E_BIN_DIR/chainverify" confirmation --lease-id "$lease_id" \
-    --rpc "${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}")" || return 1
+    --rpc "${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}")" || return 1
   case "$output" in
     CONFIRMATION_BLOCK\ *) echo "${output#CONFIRMATION_BLOCK }" ;;
     CONFIRMATION_UNCONFIRMED) echo 0 ;;
