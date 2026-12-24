@@ -56,6 +56,16 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 		  AND (provider_id IS NULL OR provider_id = '' OR provider_id <> ALL($4::text[]))
 		  AND (state = 'STOPPING' OR NOT (
 		        COALESCE(owner_id::text, '') || '|' || COALESCE(provider_id, '') = ANY($5::text[])))
+		  -- CP6: among the deployments waiting with AGENT_BUSY for one provider, only the first in order is asked.
+		  -- Order: a deployment whose last pull was given up goes last, then the oldest wait, then creation.
+		  AND (error_code IS DISTINCT FROM 'AGENT_BUSY' OR NOT EXISTS (
+			SELECT 1 FROM workloads AS ahead
+			WHERE ahead.provider_id = workloads.provider_id
+			  AND ahead.error_code = 'AGENT_BUSY'
+			  AND ahead.workload_id <> workloads.workload_id
+			  AND ahead.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')
+			  AND (ahead.pull_given_up, COALESCE(ahead.busy_since, ahead.created_at), ahead.created_at, ahead.workload_id)
+			    < (workloads.pull_given_up, COALESCE(workloads.busy_since, workloads.created_at), workloads.created_at, workloads.workload_id)))
 		  -- CP4: a marked deployment is never held back by another marked one, so every marked row is
 		  -- asked again; an unmarked one still waits behind a marked one of its owner on the provider.
 		  AND (state = 'STOPPING' OR error_code = 'AGENT_PULLING' OR NOT EXISTS (
