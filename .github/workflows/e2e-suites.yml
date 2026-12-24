@@ -529,7 +529,8 @@ jobs:
           [[ -s "$config" ]] || echo '{}' | sudo tee "$config" >/dev/null
           jq '."registry-mirrors" = ["http://127.0.0.1:5001"]' "$config" > "$RUNNER_TEMP/daemon.json"
           sudo cp "$RUNNER_TEMP/daemon.json" "$config"
-          sudo systemctl reload docker
+          # Not a reload: Docker 28 then loses the address of `host-gateway`, which Compose needs.
+          sudo systemctl restart docker
           # The suites' own Agents look for the probe image on the host first.
           docker pull -q "$(grep -oE 'busybox@sha256:[0-9a-f]{64}' provider-agent/crates/agent-core/src/lib.rs | head -n 1)"
 
