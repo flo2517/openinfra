@@ -135,8 +135,21 @@ impl PartialSettler {
         }
         self.verifier.readiness().await?;
         let genesis = self.verifier.signing_genesis_hash().await?;
-        for record in self.local_state.chain_workloads()? {
+        let records = self.local_state.chain_workloads()?;
+        // ADR-058: a lease with a managed database is metered through the database's record only, whatever
+        // the tenant's record says: its container is the database's, so it is one bill, not two.
+        let database_leases: std::collections::HashSet<String> = records
+            .iter()
+            .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .map(|r| r.lease_id.clone())
+            .collect();
+        for record in records {
             if record.phase != WorkloadPhase::Running {
+                continue;
+            }
+            if !agent_core::local_state::is_database_record_id(&record.workload_id)
+                && database_leases.contains(&record.lease_id)
+            {
                 continue;
             }
             let Ok(lease_id) = record.lease_id.parse::<u64>() else {
@@ -295,6 +308,97 @@ mod tests {
             .lock()
             .unwrap()
             .insert(escrow_storage_key(7), value);
+    }
+
+    /// Records which workloads are sampled.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Sampler for Recording {
+        async fn sample(&self, workload_id: &str, now_unix: u64) -> Result<Sample, String> {
+            self.0.lock().unwrap().push(workload_id.to_string());
+            Ok(Sample {
+                sequence: 4,
+                period_start: now_unix - 60,
+                period_end: now_unix,
+                totals: UsageTotals {
+                    cpu_core_seconds: 60,
+                    ..UsageTotals::default()
+                },
+            })
+        }
+    }
+
+    /// ADR-058: a lease with a managed database is metered through the database's record only. With both
+    /// the tenant's record and the database's Running, one settlement goes out for the lease, and it is
+    /// the database's.
+    #[tokio::test]
+    async fn a_lease_with_a_managed_database_is_metered_through_the_database_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, [9u8; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let identity = Arc::new(Ed25519IdentityManager::new(key_path).unwrap());
+        let account = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let state = Arc::new(LocalState::open(dir.path().join("state")).unwrap());
+        let record = |id: &str| WorkloadRecord {
+            workload_id: id.into(),
+            lease_id: "7".into(),
+            image: "example:tag".into(),
+            spec_hash: [1; 32],
+            container_id: Some(format!("c-{id}")),
+            vm_handle: None,
+            runtime: Default::default(),
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: None,
+            gpu_devices: Vec::new(),
+            volume_mounts: Vec::new(),
+            volume_uuid: None,
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+            tenant: None,
+            tenant_network: false,
+            tenant_key: None,
+        };
+        let db = "pgdb-6f1d2c3e-0000-4000-8000-000000000004";
+        // Sorted before the database's id, so a tenant record that was not skipped would settle first.
+        state.reserve_workload(&record("a-tenant-7"), 4).unwrap();
+        state.reserve_workload(&record(db), 4).unwrap();
+        let chain = Arc::new(TestChain::new());
+        escrow(&chain, &account, 0);
+        chain.with_lease(7, &chain.lease(account, LeaseState::Active));
+        let sampler = Arc::new(Recording::default());
+        let mut settler = PartialSettler::new(
+            chain.clone(),
+            identity,
+            state,
+            sampler.clone(),
+            account,
+            PartialPolicy {
+                period_secs: 3600,
+                min_charge: 10,
+            },
+        );
+        // The first look only notes the period; a later period settles.
+        settler.poll(NOW).await.unwrap();
+        settler.poll(NOW + 10 * 3600).await.unwrap();
+        let sampled = sampler.0.lock().unwrap().clone();
+        assert!(!sampled.is_empty(), "the lease must be settled");
+        assert!(
+            sampled.iter().all(|id| id == db),
+            "only the database's record is metered: {sampled:?}"
+        );
     }
 
     fn setup(cpu_core_seconds: u64) -> Setup {
