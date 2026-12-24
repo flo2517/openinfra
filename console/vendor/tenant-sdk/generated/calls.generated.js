@@ -44,10 +44,10 @@ export function checkedVariant(name, value, members) {
         throw new RangeError(`${name} must be one of ${members.join(", ")}, got ${value}`);
     return value;
 }
-export function encodeArgs146(value) {
+export function encodeArgs147(value) {
     return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb"), leBytes(value.gpuCount, 1, "value.gpuCount")]);
 }
-export function encodeArgs147(value) {
+export function encodeArgs148(value) {
     return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2, "value.minReputationBps"), Uint8Array.of(value.requiresVm ? 1 : 0)]);
 }
 /** Scheduling::schedule_workload: pallet 19, call 0. */

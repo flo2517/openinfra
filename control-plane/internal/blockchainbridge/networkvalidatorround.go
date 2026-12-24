@@ -134,6 +134,11 @@ func (c *RPCClient) NetworkValidatorQuorum(ctx context.Context) (uint32, error) 
 	return uint32(quorum), nil
 }
 
+// IntegerConstant is runtimeConstant for other packages.
+func (c *RPCClient) IntegerConstant(ctx context.Context, pallet, name string) (uint64, error) {
+	return c.runtimeConstant(ctx, pallet, name)
+}
+
 // runtimeConstant reads one integer constant of a pallet from the chain's
 // metadata.
 func (c *RPCClient) runtimeConstant(ctx context.Context, pallet, name string) (uint64, error) {

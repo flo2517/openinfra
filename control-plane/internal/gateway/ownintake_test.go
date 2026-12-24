@@ -1,0 +1,326 @@
+package gateway
+
+import (
+	"context"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/ownname"
+)
+
+type ownFakeLeases struct {
+	facts LeaseFacts
+	found bool
+	err   error
+}
+
+func (f ownFakeLeases) LeaseFacts(context.Context, uint64) (LeaseFacts, bool, error) {
+	return f.facts, f.found, f.err
+}
+
+type ownFixture struct {
+	priv      *compositesig.PrivateKey
+	gateway   [32]byte
+	genesis   [32]byte
+	leases    *ownFakeLeases
+	cname     func(string) (bool, bool)
+	cnameRuns atomic.Int32
+	recordOK  bool
+	table     *ownname.Table
+	live      map[uint64]bool
+}
+
+func newOwnFixture(t *testing.T) *ownFixture {
+	t.Helper()
+	priv, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &ownFixture{priv: priv, live: map[uint64]bool{7: true}}
+	f.gateway = [32]byte{0x44}
+	f.genesis = [32]byte{0x55}
+	consumer := [32]byte{}
+	copy(consumer[:], priv.PublicKey()[:32])
+	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer, CompositeKey: priv.PublicKey()}, found: true}
+	f.cname = func(string) (bool, bool) { return false, true }
+	f.recordOK = true
+	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
+	return f
+}
+
+func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
+	t.Helper()
+	cfg := OwnIntakeConfig{
+		Enabled:    enabled,
+		Gateway:    f.gateway,
+		OwnGenesis: f.genesis,
+		Leases:     f.leases,
+		Head: func(context.Context) (string, uint64, error) {
+			return "0xhead", 100, nil
+		},
+		CNAMECheck: func(_ context.Context, name string) (bool, bool) {
+			f.cnameRuns.Add(1)
+			return f.cname(name)
+		},
+		Table: f.table,
+	}
+	if f.recordOK {
+		cfg.RecordCheck = func(context.Context, string, [32]byte) ownname.Outcome { return ownname.AgreedPresent }
+	}
+	in, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in
+}
+
+// declaration builds a signed version 2 declaration for the fixture's tenant.
+func (f *ownFixture) declaration(t *testing.T, name string, lease, revision uint64) []byte {
+	t.Helper()
+	d := ownname.Declaration{
+		FullName: name,
+		Lease:    lease,
+		Port:     8443,
+		Genesis:  f.genesis,
+		Key:      f.priv.PublicKey(),
+		Gateway:  f.gateway,
+		Revision: revision,
+		Expiry:   5000,
+	}
+	for i := range d.Salt {
+		d.Salt[i] = 0x9
+	}
+	msg, err := d.SignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Signature, err = f.priv.Sign(ownname.DeclarationContext, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := d.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sealed
+}
+
+func ownPost(t *testing.T, h http.Handler, body []byte) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v2/ingress", strings.NewReader(string(body)))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+func TestOwnIntakeIsOffByDefault(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, false)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNotFound {
+		t.Fatalf("a disabled intake answered %d", code)
+	}
+	if f.table.Len() != 0 {
+		t.Fatal("a disabled intake opened a name")
+	}
+}
+
+func TestOwnIntakeRefusesWhatItCannotDecode(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), []byte("not a declaration")); code != http.StatusBadRequest {
+		t.Fatalf("undecodable body answered %d", code)
+	}
+	bad := f.declaration(t, "shop.example.com", 7, 1)
+	bad[len(bad)-1] ^= 1
+	if code := ownPost(t, in.Handler(), bad); code != http.StatusUnauthorized {
+		t.Fatalf("a bad signature answered %d", code)
+	}
+	if n := f.cnameRuns.Load(); n != 0 {
+		t.Fatalf("%d lookups ran for a declaration that failed before them", n)
+	}
+}
+
+func TestOwnIntakeLeaseCheckBeforeAnyLookup(t *testing.T) {
+	f := newOwnFixture(t)
+	f.leases.facts.Active = false
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("an inactive lease answered %d", code)
+	}
+	if n := f.cnameRuns.Load(); n != 0 {
+		t.Fatalf("a lookup ran for a lease that is not active (%d)", n)
+	}
+}
+
+func TestOwnIntakeRefusesACNAMEAtTheFullName(t *testing.T) {
+	f := newOwnFixture(t)
+	f.cname = func(string) (bool, bool) { return true, true }
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("a CNAME at the full name answered %d", code)
+	}
+	if f.table.Len() != 0 {
+		t.Fatal("a CNAME at the full name opened the name")
+	}
+}
+
+func TestOwnIntakeRetriesAnUnansweredLookup(t *testing.T) {
+	f := newOwnFixture(t)
+	f.cname = func(string) (bool, bool) { return false, false }
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusServiceUnavailable {
+		t.Fatalf("an unanswered lookup answered %d", code)
+	}
+	if f.table.Len() != 0 {
+		t.Fatal("an unanswered lookup opened the name")
+	}
+}
+
+func TestOwnIntakeOpensOnlyWhenTheRecordAgrees(t *testing.T) {
+	f := newOwnFixture(t)
+	f.recordOK = false
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusAccepted {
+		t.Fatalf("an unchecked declaration answered %d", code)
+	}
+	if f.table.Len() != 0 {
+		t.Fatal("a declaration with no record check opened a name")
+	}
+}
+
+func TestOwnIntakeOpensAndServesWhileTheLeaseIsLive(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("an agreed declaration answered %d", code)
+	}
+	if l, err := f.table.Serve("shop.example.com"); err != nil || l != 7 {
+		t.Fatalf("serve: lease %d, err %v", l, err)
+	}
+	f.live[7] = false
+	if _, err := f.table.Serve("shop.example.com"); err == nil {
+		t.Fatal("the name served while its lease was not live")
+	}
+}
+
+func TestOwnIntakeRefusesAnOlderRevision(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 5)); code != http.StatusNoContent {
+		t.Fatalf("first declaration answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 4)); code != http.StatusConflict {
+		t.Fatalf("an older revision answered %d", code)
+	}
+}
+
+func TestOwnIntakeFullTableRefusesWithoutTouchingOthers(t *testing.T) {
+	f := newOwnFixture(t)
+	f.table = ownname.NewTable(1, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "a.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first name answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declaration(t, "b.example.com", 7, 1)); code != http.StatusServiceUnavailable {
+		t.Fatalf("a full table answered %d", code)
+	}
+	if _, err := f.table.Serve("a.example.com"); err != nil {
+		t.Fatal("the existing name stopped when the table refused a new one")
+	}
+}
+
+func TestOwnIntakeRefusesANameServedAsALeaseRoute(t *testing.T) {
+	f := newOwnFixture(t)
+	if err := f.table.MarkLease("shop.gateway.test", 7); err != nil {
+		t.Fatal(err)
+	}
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.gateway.test", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("a name served as a lease route was taken by a name entry: %d", code)
+	}
+}
+
+// DN23: the declaration's key must be the lease's current key, not any key that signed.
+func TestOwnIntakeRequiresTheLeasesCurrentKey(t *testing.T) {
+	f := newOwnFixture(t)
+	f.leases.facts.CompositeKey = []byte(strings.Repeat("x", ownname.CompositeKeyLen))
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("a key other than the lease's current key answered %d", code)
+	}
+}
+
+// DN23: a new holder waits for the old entry. While the old record agrees, it is refused;
+// once the old record is gone, the old entry closes and the new holder takes the name.
+func TestOwnIntakeHandsOverOnlyWhenTheOldRecordIsGone(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first holder answered %d", code)
+	}
+	// A second tenant with its own key on the same chain.
+	other, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer2 := [32]byte{}
+	copy(consumer2[:], other.PublicKey()[:32])
+	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2, CompositeKey: other.PublicKey()}
+	f.priv = other
+	holder := f.intake(t, true)
+	if code := ownPost(t, holder.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("a new holder took a name whose old record still agrees: %d", code)
+	}
+	// The old record is gone and the new one agrees: the old entry closes, the new one opens.
+	newDecl := ownname.Declaration{FullName: "shop.example.com", Key: other.PublicKey(), Lease: 7, Genesis: f.genesis, Gateway: f.gateway, Port: 8443, Revision: 2, Expiry: 5000}
+	for i := range newDecl.Salt {
+		newDecl.Salt[i] = 0x9
+	}
+	newH, err := newDecl.RecordHashOf(f.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := holder.cfg
+	cfg.RecordCheck = func(_ context.Context, _ string, h [32]byte) ownname.Outcome {
+		if h == newH {
+			return ownname.AgreedPresent
+		}
+		return ownname.AgreedAbsent
+	}
+	handover, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, handover.Handler(), f.declaration(t, "shop.example.com", 7, 2)); code != http.StatusNoContent {
+		t.Fatalf("a new holder after the old record went answered %d", code)
+	}
+	if tenant, _, _ := f.table.Holder("shop.example.com"); tenant != hex.EncodeToString(consumer2[:]) {
+		t.Fatal("the name did not pass to the new holder")
+	}
+}
+
+// A lease whose route is dropped closes its own-domain names in the same step, through
+// the route builder's hook (the lease-end path).
+func TestALeaseRouteDropClosesItsNames(t *testing.T) {
+	f := newOwnFixture(t)
+	var cut []string
+	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(n string) { cut = append(cut, n) })
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("declaration answered %d", code)
+	}
+	_, b := builderFor(t, struct{ RouteSource }{}, struct{ EndpointProber }{})
+	b.WithLeaseEnd(func(l uint64) { in.LeaseEnded(l) })
+	b.drop(7)
+	if f.table.Len() != 0 {
+		t.Fatal("a dropped lease route left its name served")
+	}
+	if len(cut) != 1 || cut[0] != "shop.example.com" {
+		t.Fatalf("the name's connections were not cut: %v", cut)
+	}
+}

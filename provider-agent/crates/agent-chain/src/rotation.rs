@@ -73,7 +73,14 @@ pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     let path = marker_path(key_path);
     std::fs::write(&path, b"rotation in progress\n")
         .and_then(|()| std::fs::File::open(&path)?.sync_all())
-        .and_then(|()| std::fs::File::open(agent_core::keyfile::folder_of(&path))?.sync_all())
+        .and_then(|()| {
+            // A bare file name has an empty parent, which opens as ENOENT: the current directory is the parent.
+            let dir = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => std::path::Path::new("."),
+            };
+            std::fs::File::open(dir)?.sync_all()
+        })
         .map_err(|error| RotationError::Marker(error.to_string()))
 }
 

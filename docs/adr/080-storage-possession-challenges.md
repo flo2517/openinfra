@@ -2,15 +2,13 @@
 
 ## Status
 
-Accepted, except the amounts left to the repository owner (2026-12-24), decided by the coordinator under
-their delegation, on the text revised after a security read. The owner's: the deposits, the penalty on the
-bond, pay counted by window and for the paying tenant's data, the 90 days, and the minimum number of
-validators (see "Open points"). Nothing that depends on them is paid or slashed until decided. Settles gate
-G2 of ADR-055 for objects. Refs #58.
+Accepted (2026-12-24), decided by the coordinator under the repository owner's delegation, on the text
+revised after a security read. The deposits, the penalty on the bond, the 90 days and the minimum number of
+validators were decided by the owner the same day (see "The owner's decisions"). What is left belongs to
+payment (ADR-081, see "Open points"). Nothing is paid and nothing is slashed. Settles gate G2 of ADR-055 for
+objects. Refs #58.
 
-The repository owner decided one point on 2026-12-22: a day without proof is not paid (ADR-081). Whether a
-failed challenge also costs part of the provider's bond is **open** (§6). The other points that change what
-is held or paid are listed under "Open points".
+The repository owner decided on 2026-12-22 that a day without proof is not paid (ADR-081).
 
 ## Context
 
@@ -143,8 +141,8 @@ node  = SHA-256("openinfra-storage-commitment-node-v1" || left || left leaves as
 ```
 
   It divides as RFC 6962 divides. The challenge tree of a blob is the RFC 6962 tree over its sealed bytes
-  cut into 4 KiB leaves. A node keeps the leaf hashes beside its blobs (32 bytes for 4 KiB, 0.8 % of the
-  disk).
+  cut into 4 KiB leaves. A node keeps the whole tree of each blob beside it (under 64 bytes for 4 KiB, 1.6 % of
+  the disk), so that answering a sample hashes one path, however much the node holds.
 - **Deadline: 10 seconds for each MiB of leaves asked** (256 leaves), a part counting whole.
 - **Score: 10000 if all verify in time, else 0.** A fraction score would be useless: a node holding most of
   its data would never fail.
@@ -195,6 +193,19 @@ stops when the Control Plane does. So the connection goes the other way.
   The submission's `payload_hash` covers both, so a pass without the node's signature is a provable lie, and
   a node holds a signed challenge and its own answer to show in a dispute. The time stays the validator's
   word.
+- **What the record costs a node.** It is written before the first leaf is sent, with the leaves and their
+  proofs, one per signed challenge and at most 8 per validator and round, and kept 4 days: a dispute window
+  and the time governance has to rule come to about 2 days and 6 hours. A node drawn once in 12 windows by
+  5 validators writes about 120 records a day of 200 samples each, about 100 MB a day and 400 MB at rest.
+  Samples grow with the number of commitments, 13 each, so the Agent's limit of 64 makes it about 400 MB a
+  day and 1.6 GB at rest, and validators that change their challenge could multiply either by up to 8.
+  The records are outside the storage quota. **The leaves have a cap in bytes set by the operator**, 2 GiB
+  by default. Each validator with a record has the same share of it, a fifth at most, and the oldest leaves
+  of its own records make room for its new ones. When more validators hold records, the shares shrink.
+  **What the two sides signed is never removed for room** (about 1 KB a challenge, at most 8 per validator
+  and round): a validator cannot push out the evidence against itself, and the node can make the leaves
+  again while it keeps the blob. From the third challenge of one validator in a round on, no leaves are
+  kept. The node goes on answering. Leaves larger than a share are not written, and a warning says so.
 - A node that has not connected 60 seconds after the round's first block is finalized scores 0 with that
   validator.
 
@@ -219,12 +230,13 @@ Decided:
 - The provider disputes a round with `dispute_round`, under the existing rule (bond of 100, returned if no
   ruling comes in time).
 
-**Open: a penalty on the bond.** The existing slashing rule would apply to these rounds as it stands: three
-rounds in a row under 5000 with at least 4 submissions, then anyone calls `record_breach`, and after the
-1 day appeal window 150 of the node's bond (minimum 1000) is burned, at most about once a day. It would not
-repay the tenant. The owner has not accepted this for stored data. **Until they do, a challenge window round
-must not count toward a breach**: `record_breach` refuses it, and refuses any streak of `Storage` rounds
-older than `SpanRetention`, whose day record may be gone. `Storage` rounds outside the windows keep the
+**No penalty on the bond at first** (the owner, 2026-12-24): a node that fails already loses the day's pay,
+and a network fault cannot be told from cheating. The existing slashing rule would apply to these rounds as
+it stands: three rounds in a row under 5000 with at least 4 submissions, then anyone calls `record_breach`,
+and after the 1 day appeal window 150 of the node's bond (minimum 1000) is burned, at most about once a day.
+It would not repay the tenant. So **a challenge window round does not count toward a breach**:
+`record_breach` refuses it, and refuses any streak of `Storage` rounds older than `SpanRetention`, whose day
+record may be gone. `Storage` rounds outside the windows keep the
 rule they have today (ADR-036). A node with any commitment, even one of its own, has that exclusion in 1
 window in 12, not of its choosing; this is accepted.
 
@@ -234,7 +246,7 @@ There is no maintenance state.
 
 - A node that is off for two rounds of a challenge window is not paid for that day.
 - A node that is off for three rounds in a row (10 to 15 minutes) can already be slashed for the
-  `Availability` score (ADR-036), with or without storage. If the penalty of §6 is adopted, the same applies
+  `Availability` score (ADR-036), with or without storage. If a penalty of §6 is ever adopted, the same applies
   to a challenge window.
 - A stop shorter than one round (5 minutes) touches at most two rounds, so it cannot make three for a
   slash. It can fail a window.
@@ -294,23 +306,36 @@ The tenant's `repair`, which reads every copy in full, stays the only way to fin
 | Validators learn and flood a node's address | Only committee members of a challenged node | Stated in §5 |
 | Offline node | Scored 0; the day is not paid | No planned-maintenance state (§7) |
 | Strangers connect to a validator's listener | Only a key the registry lists, for a node assigned to it, gets past TLS | Floods before TLS ends, as on any public port |
+| Strangers behind a node's own address take its places on a listener | A new connection of a source at its bound takes the place of its oldest one that has proved nothing | A shared address is the node's risk: it is scored as not connecting |
+
+## The owner's decisions (2026-12-24)
+
+| Point | Decided | Where |
+|---|---|---|
+| Commitment deposit | 10 per node, held from the tenant and returned with the record | `CommitmentDeposit` |
+| Span deposit | 3 per change of size, returned after 90 days. At 1 unit it was under the fee of about 2 that pruning costs | `CommitmentSpanDeposit` |
+| Penalty on the bond | None at first (§6) | the exclusion of §6 |
+| Time to claim a day | 90 days. After that the node loses the pay and the money returns to the tenant | the chain keeps a day's record 90 days (`StorageRetentionDays`); ADR-081 builds the claim and the refund |
+| Validators before anything is paid | At least 5, run by 5 different people | a condition for turning payment on; the chain cannot tell who runs a validator |
+
+A tenant has 16 held per node when its commitment starts: 10, and 3 for each of the two spans paid ahead.
+
+**What the chain enforces today:** the two deposits and the exclusion from slashing. Payment is not built, so
+nothing enforces the claim or the validator condition yet. Anyone who bonds can register a validator, and
+one person can register five: a round counts for a day with at least 4 ratings, whoever they come from.
+ADR-081 has to say what stops payment when the validators are not five different people.
 
 ## Open points
 
-For the repository owner, because each changes what is held or paid:
+For ADR-081, before payment:
 
-1. **Penalty on the bond** for failed challenges (§6). If there is one: should it grow with the bytes a node
-   commits?
-2. **The commitment deposit**: provisionally the bucket deposit.
-3. **The day rule** of §4, which ADR-081 must take: counted by window, not by round, and a commitment of the
-   paying tenant at the agreed size.
-4. **How long a day can be claimed**: spans are kept 90 days once superseded, so an older day cannot be
-   proven and returns to the tenant.
-5. **The minimum number of active validators** by different operators before anything is paid.
-6. **A commitment ended while a deal runs.** Either side can end it alone, from the next window, and the
-   node can then lose a day it still holds the data for. To be settled in ADR-081 before payment; proposed:
-   ending the commitment of a running deal is ending the deal, with its one-day rule.
-7. **The deposit for each span.**
+1. **The day rule** of §4: counted by window, not by round, and a commitment of the paying tenant at the
+   agreed size.
+2. **A commitment ended while a deal runs.** Either side can end it alone, from the next window, and the
+   node can then lose a day it still holds the data for. Proposed: ending the commitment of a running deal is
+   ending the deal, with its one-day rule.
+
+A penalty on the bond can be proposed again later, with whether it grows with the bytes a node commits.
 
 ## Tests required
 
@@ -330,7 +355,7 @@ For the repository owner, because each changes what is held or paid:
 - a proposal expires and can be removed; the node can refuse it;
 - every span has a deposit until it is removed, and a node can end a commitment without paying one;
 - a streak older than the retention cannot be used in `record_breach`;
-- a challenge window round cannot be used in `record_breach` while §6 is open;
+- a challenge window round cannot be used in `record_breach`;
 - every commitment in force is sampled by every validator.
 
 ## Alternatives rejected
@@ -360,3 +385,13 @@ copy only, with that copy's key, would prevent it, at the cost of reading from o
 
 **Migration changes the object's id and data key** (`object repair --reencrypt`), so a key given out before
 opens none of the new copies.
+
+## Note (2026-12-24, confirmed by the coordinator): the node keeps the whole challenge tree
+
+§4 first said a node keeps the leaf hashes beside its blobs (32 bytes for 4 KiB, 0.8 % of the disk). It now
+keeps every level of the tree (under 64 bytes for 4 KiB, 1.6 %), so that answering a sample reads and hashes
+one path. Rebuilding the tree for each challenge left too little margin under the deadline.
+
+Measured on 2 CPUs, five validators at once, 200 samples each: under 0.25 s for one 256 MiB object and for
+eight of them, with and without SHA instructions, against a deadline of 7.8 s. **Not tested on spinning
+disks**: there the random reads alone may come near the deadline.

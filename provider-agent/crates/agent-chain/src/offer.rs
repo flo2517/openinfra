@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
 use agent_core::local_state::LocalState;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::activate::{decode_provider_status, ProviderStatus};
@@ -486,6 +487,10 @@ pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// lease the offer attracts would not be started. While the operator has paused
 /// the Agent ([`agent_core::pause`], looked up at `state_path` on every turn),
 /// the offer is withdrawn instead, on any chain.
+///
+/// Nothing is published either until `can_start` is true: until then a new
+/// workload would not start on this host. An offer that already stands is left
+/// as it is, so a restart while a registry is down takes nothing back.
 pub fn spawn_offer_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
@@ -493,6 +498,7 @@ pub fn spawn_offer_loop(
     desired: DesiredOffer,
     local_state: Arc<LocalState>,
     state_path: PathBuf,
+    can_start: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
@@ -510,6 +516,14 @@ pub fn spawn_offer_loop(
                 if last_quiet != Some("no_new_work") {
                     info!("the offer is not published while this Agent takes no new work");
                     last_quiet = Some("no_new_work");
+                }
+                tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
+                continue;
+            }
+            if !paused && !*can_start.borrow() {
+                if last_quiet != Some("cannot_start") {
+                    info!("no offer is published until this host can start a workload");
+                    last_quiet = Some("cannot_start");
                 }
                 tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
                 continue;
@@ -942,9 +956,50 @@ mod tests {
                 desired(),
                 Arc::clone(&state),
                 file.join("state"),
+                watch::channel(true).1,
             );
             tokio::time::sleep(2 * OFFER_CHECK_INTERVAL).await;
             assert_eq!(chain.submission_count(), 0, "standing offer: {standing}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_cannot_start_a_workload_offers_nothing_and_takes_nothing_back() {
+        // No offer, then the offer of an earlier run with another capacity.
+        for standing in [None, Some(1)] {
+            let (identity, account, dir) = test_identity();
+            let state_path = dir.path().join("state");
+            let state = Arc::new(LocalState::open(&state_path).unwrap());
+            let chain = Arc::new(TestChain::new());
+            set_status(&chain, &account, 2);
+            if let Some(cpu_millicores) = standing {
+                let old = DesiredOffer {
+                    cpu_millicores,
+                    ..desired()
+                };
+                chain
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .insert(offers_storage_key(&account), offer_bytes(&old, "eu", true));
+            }
+            let (can_start, receiver) = watch::channel(false);
+            spawn_offer_loop(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                identity,
+                account,
+                desired(),
+                state,
+                state_path,
+                receiver,
+            );
+            tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+            assert_eq!(chain.submission_count(), 0, "standing: {standing:?}");
+
+            can_start.send(true).unwrap();
+            tokio::time::sleep(2 * OFFER_RETRY_INTERVAL).await;
+            let sent = chain.submitted_extrinsics();
+            assert!(sent[0].ends_with(&announce_offer_call(&desired())));
         }
     }
 
@@ -968,6 +1023,7 @@ mod tests {
             desired(),
             state,
             state_path.clone(),
+            watch::channel(true).1,
         );
         tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
         let sent = chain.submitted_extrinsics();
@@ -1087,6 +1143,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(1_700_000_000),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -1108,6 +1165,7 @@ mod tests {
             desired(),
             Arc::clone(&state),
             dir.path().to_path_buf(),
+            watch::channel(true).1,
         );
 
         tokio::time::sleep(OFFER_CHECK_INTERVAL).await;
