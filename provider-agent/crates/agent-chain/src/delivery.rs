@@ -551,25 +551,32 @@ impl SpecDelivery {
         lease_id: u64,
         this_provider: [u8; 32],
     ) -> Result<Option<crate::log_grant_part::LogGrantPart>, ChainError> {
-        let lookup = self.fetch_part(
-            lease_id,
-            this_provider,
-            crate::image_layers_part::LOG_GRANT_PATH_SUFFIX,
-            "log grant",
-            |key, genesis, lease, consumer, envelope| {
-                use crate::image_layers_part::{open_plain, verify_frame_for, LOG_GRANT};
-                let (frame_not_after, sealed) =
-                    verify_frame_for(LOG_GRANT, genesis, lease, consumer, envelope).ok()?;
-                let plain = open_plain(LOG_GRANT, key, genesis, lease, &sealed).ok()?;
-                let part = crate::log_grant_part::parse(&plain).ok()?;
-                // SG37: a part is returned only when its grant is this lease's, this genesis and
-                // this Agent's; a part that fails the check is skipped like a forged one.
-                crate::log_grant_part::check_for(&part, *genesis, lease, *consumer, this_provider)
+        let lookup = self
+            .fetch_part(
+                lease_id,
+                this_provider,
+                crate::image_layers_part::LOG_GRANT_PATH_SUFFIX,
+                "log grant",
+                |key, genesis, lease, consumer, envelope| {
+                    use crate::image_layers_part::{open_plain, verify_frame_for, LOG_GRANT};
+                    let (frame_not_after, sealed) =
+                        verify_frame_for(LOG_GRANT, genesis, lease, consumer, envelope).ok()?;
+                    let plain = open_plain(LOG_GRANT, key, genesis, lease, &sealed).ok()?;
+                    let part = crate::log_grant_part::parse(&plain).ok()?;
+                    // SG37: a part is returned only when its grant is this lease's, this genesis and
+                    // this Agent's; a part that fails the check is skipped like a forged one.
+                    crate::log_grant_part::check_for(
+                        &part,
+                        *genesis,
+                        lease,
+                        *consumer,
+                        this_provider,
+                    )
                     .ok()?;
-                (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
-            },
-        )
-        .await?;
+                    (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
+                },
+            )
+            .await?;
         Ok(match lookup {
             PartLookup::Found(part) => Some(part),
             PartLookup::Absent | PartLookup::Invalid(_) => None,
