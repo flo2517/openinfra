@@ -172,6 +172,46 @@ impl VerifiedSpec {
     }
 }
 
+/// Why the deploy hook refused a verified spec (PQ18). The kind decides the next try.
+///
+/// - `Later` is a "come back soon": the Agent is busy, the escrow is not funded yet, or the image
+///   layers are still being fetched. Nothing failed, so the lease is tried again after the short
+///   fixed wait [`RETRY_FIRST`], and that wait does not grow.
+/// - `Failed` is a deploy that went wrong. Each one doubles the wait before the next try (PQ15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeployRefusal {
+    Later(String),
+    Failed(String),
+}
+
+impl DeployRefusal {
+    /// The reason, for the log.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Later(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
+
+impl std::fmt::Display for DeployRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+/// A plain reason is a failed deploy: every refusal that is not marked "later" counts as one.
+impl From<String> for DeployRefusal {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<DeployRefusal> for String {
+    fn from(refusal: DeployRefusal) -> Self {
+        refusal.reason().to_string()
+    }
+}
+
 /// The deploy hook: implemented above this crate (agent-api's
 /// `specdelivery`), because deploying needs the executor, the proto types
 /// and the confirmation queue -- none of which belong in the chain-access
@@ -180,7 +220,7 @@ impl VerifiedSpec {
 #[async_trait]
 pub trait VerifiedSpecHandler: Send + Sync {
     /// Handles one fully verified spec delivery.
-    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String>;
+    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), DeployRefusal>;
     /// The lease is being abandoned at its DeploymentTimeout, so nothing will deploy it (IL7).
     /// A handler gives back what it kept for the lease. The default keeps nothing.
     async fn on_abandoned(&self, _lease_id: u64) {}
@@ -204,6 +244,8 @@ pub enum DeliveryOutcome {
     /// A deploy of this lease is already in a task, or every task slot is taken: nothing is
     /// fetched or handed off this cycle.
     InFlight,
+    /// The lease's last deploy failed and its wait is not over (PQ15): nothing is fetched this cycle.
+    Backoff,
     /// A named refusal: NO candidate delivered a matching spec and at least
     /// one produced a mismatching envelope (the reason lists every
     /// candidate's failure), the lease's chain state is terminal/disputed,
@@ -466,11 +508,56 @@ pub struct SpecDelivery {
     deploying: Arc<StdMutex<HashSet<u64>>>,
     /// PQ4: the deploy tasks at once. A hand-off without a free slot waits for a later cycle.
     slots: Arc<tokio::sync::Semaphore>,
+    /// PQ15: leases whose last deploy failed, with the number of failures and the time of the next try.
+    retry_after: Arc<StdMutex<std::collections::HashMap<u64, RetryState>>>,
 }
 
 /// PQ4: deploy tasks the watcher runs at once. The Agent's own pull limit (4 pulls) bounds the
 /// pulls inside them; this bounds the tasks themselves.
-pub const DELIVERY_TASKS: usize = 4;
+pub const DELIVERY_TASKS: usize = 8;
+
+/// PQ15: the wait before a lease whose deploy failed is tried again: 5 s, doubling, at most 5 min.
+pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+/// PQ18 (coordinator, 24 Dec): the wait before a "come back soon" try grows from [`RETRY_FIRST`] up to this
+/// cap. An unfunded escrow costs a chain read per try, and one account can hold several leases.
+const RETRY_LATER_MAX: Duration = Duration::from_secs(30);
+
+/// The wait before the next try of a `Later` refusal, after `refusals` of them in a row (1 is the first).
+pub(crate) fn later_wait(refusals: u32) -> Duration {
+    RETRY_FIRST
+        .checked_mul(2u32.saturating_pow(refusals.saturating_sub(1)))
+        .unwrap_or(RETRY_LATER_MAX)
+        .min(RETRY_LATER_MAX)
+}
+
+/// PQ15 and PQ18: what the watcher remembers of a lease whose deploy did not succeed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryState {
+    /// Failed deploys in a row (PQ15). Each doubles the wait, up to `RETRY_MAX`.
+    pub(crate) failures: u32,
+    /// "Come back soon" refusals in a row (PQ18). Each grows the wait, up to `RETRY_LATER_MAX`.
+    pub(crate) refusals: u32,
+    /// The first instant the lease is tried again.
+    pub(crate) next: tokio::time::Instant,
+}
+
+/// PQ13/PQ4: a deploy task's hold on its lease and its slot. Dropping it, even by a panic, frees the
+/// slot first and then takes the lease out of flight, so a settled lease can always take a slot.
+struct InFlight {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    deploying: Arc<StdMutex<HashSet<u64>>>,
+    lease_id: u64,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Ok(mut deploying) = self.deploying.lock() {
+            deploying.remove(&self.lease_id);
+        }
+    }
+}
 
 /// What one sealed-part fetch found: a valid part, none held, or held parts that do not open or
 /// parse for this lease.
@@ -558,6 +645,7 @@ impl SpecDelivery {
             handler,
             deploying: Arc::new(StdMutex::new(HashSet::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(DELIVERY_TASKS)),
+            retry_after: Arc::new(StdMutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -577,6 +665,16 @@ impl SpecDelivery {
         // PQ4: a lease whose deploy is in a task is not looked at again until that task ends.
         if self.is_deploying(lease_id) {
             return Ok(DeliveryOutcome::InFlight);
+        }
+        // PQ15: a lease whose last deploy failed waits for its next try.
+        let waiting = self
+            .retry_after
+            .lock()
+            .expect("retry lock")
+            .get(&lease_id)
+            .is_some_and(|state| tokio::time::Instant::now() < state.next);
+        if waiting {
+            return Ok(DeliveryOutcome::Backoff);
         }
         let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
             return Ok(DeliveryOutcome::InFlight);
@@ -609,20 +707,64 @@ impl SpecDelivery {
             .expect("deploying lock")
             .insert(lease_id);
         let handler = Arc::clone(&self.handler);
-        let deploying = Arc::clone(&self.deploying);
+        let retry_after = Arc::clone(&self.retry_after);
+        let hold = InFlight {
+            permit: Some(permit),
+            deploying: Arc::clone(&self.deploying),
+            lease_id,
+        };
         tokio::spawn(async move {
             let result = handler.on_verified_spec(verified).await;
-            // The slot is free before the lease is no longer in flight, so a lease that is settled
-            // can always take one.
-            drop(permit);
-            deploying.lock().expect("deploying lock").remove(&lease_id);
+            {
+                let mut retries = retry_after.lock().expect("retry lock");
+                match &result {
+                    Ok(()) => {
+                        retries.remove(&lease_id);
+                    }
+                    // PQ18: a "come back soon" waits 5 s, then longer, up to 30 s. A busy Agent or
+                    // an unfunded escrow is not left waiting for minutes, and is not read every 5 s.
+                    Err(DeployRefusal::Later(_)) => {
+                        let mut state = retries.get(&lease_id).copied().unwrap_or(RetryState {
+                            failures: 0,
+                            refusals: 0,
+                            next: tokio::time::Instant::now(),
+                        });
+                        state.refusals += 1;
+                        state.next = tokio::time::Instant::now() + later_wait(state.refusals);
+                        retries.insert(lease_id, state);
+                    }
+                    Err(DeployRefusal::Failed(_)) => {
+                        let mut state = retries.get(&lease_id).copied().unwrap_or(RetryState {
+                            failures: 0,
+                            refusals: 0,
+                            next: tokio::time::Instant::now(),
+                        });
+                        state.failures += 1;
+                        state.refusals = 0;
+                        let delay = RETRY_FIRST
+                            .checked_mul(2u32.saturating_pow(state.failures - 1))
+                            .unwrap_or(RETRY_MAX)
+                            .min(RETRY_MAX);
+                        state.next = tokio::time::Instant::now() + delay;
+                        retries.insert(lease_id, state);
+                    }
+                }
+            }
+            // The hold goes last: the slot is free and the lease is out of flight together.
+            drop(hold);
             match result {
                 Ok(()) => info!(lease_id, "pull watcher: deploy task ended"),
-                Err(reason) => warn!(
+                Err(DeployRefusal::Later(reason)) => info!(
+                    lease_id,
+                    %reason,
+                    "pull watcher: deploy not yet possible (come back soon); the lease is tried \
+                     again shortly"
+                ),
+                Err(DeployRefusal::Failed(reason)) => warn!(
                     lease_id,
                     %reason,
                     "pull watcher: deploy hook refused; the lease stays tracked and is tried again \
-                     on a later cycle"
+                     on a later cycle, after a wait that grows with each failure"
                 ),
             }
         });
@@ -1668,6 +1810,13 @@ mod tests {
 
     use super::*;
 
+    /// PQ18: the "come back soon" wait starts at 5 s, doubles, and stops at 30 s.
+    #[test]
+    fn later_waits_grow_from_five_seconds_to_thirty() {
+        let waits: Vec<u64> = (1..=6).map(|n| super::later_wait(n).as_secs()).collect();
+        assert_eq!(waits, vec![5, 10, 20, 30, 30, 30]);
+    }
+
     #[test]
     fn a_mailbox_locator_with_control_bytes_or_spaces_is_refused() {
         // SU4: a CR, LF or space in a locator would be written into the request.
@@ -1972,7 +2121,7 @@ mod tests {
 
     #[async_trait]
     impl VerifiedSpecHandler for RecordingHandler {
-        async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+        async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), DeployRefusal> {
             self.specs.lock().unwrap().push(verified);
             Ok(())
         }
@@ -1986,7 +2135,7 @@ mod tests {
 
     #[async_trait]
     impl VerifiedSpecHandler for SlowHandler {
-        async fn on_verified_spec(&self, _verified: VerifiedSpec) -> Result<(), String> {
+        async fn on_verified_spec(&self, _verified: VerifiedSpec) -> Result<(), DeployRefusal> {
             tokio::time::pause();
             tokio::time::sleep(DELIVERY_ATTEMPT_TIMEOUT * 3).await;
             self.finished
