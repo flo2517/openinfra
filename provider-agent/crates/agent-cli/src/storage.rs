@@ -245,8 +245,7 @@ pub(crate) async fn start(
                 // network, as the chain spec says it is one.
                 let test_network = agent_chain::configured_chain_spec(&config.chain)?
                     .is_some_and(|spec| spec.development);
-                let records = Records::open(&path.join("commitments"), Arc::clone(&store))
-                    .context("opening the storage commitment records")?;
+                let records = Records::open(&path.join("commitments"), Arc::clone(&store));
                 crate::storage_challenge::spawn(
                     Arc::new(
                         Responder::new(

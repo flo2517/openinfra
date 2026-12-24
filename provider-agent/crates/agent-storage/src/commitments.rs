@@ -8,7 +8,7 @@
 //! deleted until the chain needs that list no more.
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -50,16 +50,23 @@ pub struct Records {
 
 impl Records {
     /// Opens the records under `dir` and holds back the blobs of every accepted
-    /// list.
-    pub fn open(dir: &Path, store: Arc<Store>) -> Result<Arc<Self>, RecordError> {
+    /// list. What cannot be read is logged and left out: a damaged record must
+    /// not stop the Agent, and the list is taken again from the tenant's.
+    pub fn open(dir: &Path, store: Arc<Store>) -> Arc<Self> {
         let records = Self {
             dir: dir.to_path_buf(),
             store,
         };
         for tenant in records.store.tenants().copied().collect::<Vec<_>>() {
-            records.hold(&tenant)?;
+            if let Err(error) = records.hold(&tenant) {
+                tracing::error!(
+                    %error,
+                    tenant = %hex::encode(tenant),
+                    "the storage commitment records of a tenant cannot be read"
+                );
+            }
         }
-        Ok(Arc::new(records))
+        Arc::new(records)
     }
 
     fn folder(&self, kind: &str, tenant: &TenantKey) -> PathBuf {
@@ -110,9 +117,10 @@ impl Records {
         leaves: u64,
     ) -> Result<(), RecordError> {
         let accepted = self.folder(ACCEPTED, tenant);
-        let sums = match read(&accepted, root)? {
-            Some(sums) => sums,
-            None => read(&self.folder(PENDING, tenant), root)?.ok_or(RecordError::Unknown)?,
+        // A damaged accepted list is replaced by the tenant's.
+        let sums = match read(&accepted, root) {
+            Ok(Some(sums)) => sums,
+            _ => read(&self.folder(PENDING, tenant), root)?.ok_or(RecordError::Unknown)?,
         };
         if sums.commitment()
             != (Commitment {
@@ -148,9 +156,16 @@ impl Records {
         let folder = self.folder(ACCEPTED, tenant);
         self.store.hold_committed(tenant, || {
             let mut held = HashSet::new();
-            for (_, root) in files(&folder)? {
-                let sums = read(&folder, &root)?.ok_or(RecordError::Unknown)?;
-                held.extend(sums.entries().iter().map(|entry| entry.blob_id));
+            for (path, root) in files(&folder)? {
+                match read(&folder, &root) {
+                    Ok(Some(sums)) => held.extend(sums.entries().iter().map(|entry| entry.blob_id)),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        %error,
+                        record = %path.display(),
+                        "a storage commitment record is damaged"
+                    ),
+                }
             }
             Ok(held)
         })
@@ -200,7 +215,7 @@ fn read(folder: &Path, root: &Hash) -> Result<Option<Sums>, RecordError> {
     }
 }
 
-/// Writes a list whole or not at all.
+/// Writes a list whole or not at all, and to the disk before it counts.
 fn write(folder: &Path, root: &Hash, data: &[u8]) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -209,8 +224,15 @@ fn write(folder: &Path, root: &Hash, data: &[u8]) -> io::Result<()> {
     builder.create(folder)?;
     let path = folder.join(hex::encode(root));
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, data)?;
-    std::fs::rename(temporary, path)
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    std::fs::rename(temporary, path)?;
+    // The names too: the folder's, and its own if it was just made.
+    for named in [Some(folder), folder.parent()].into_iter().flatten() {
+        std::fs::File::open(named)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The lists in a folder, each with the root that names it.
@@ -267,7 +289,7 @@ mod tests {
             grant_keys: HashMap::new(),
         };
         let store = Store::open(&dir.join("store"), limits).unwrap();
-        let records = Records::open(&dir.join("commitments"), Arc::clone(&store)).unwrap();
+        let records = Records::open(&dir.join("commitments"), Arc::clone(&store));
         (store, records)
     }
 
@@ -327,6 +349,46 @@ mod tests {
         assert!(store.delete(&ALICE, &ids[0]).is_err());
         records.keep(&ALICE, &[]).unwrap();
         assert!(store.delete(&ALICE, &ids[0]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_damaged_list_stops_nothing_and_is_taken_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, records) = open(dir.path());
+        let id = put(&store, 1).await;
+        let other = put(&store, 2).await;
+        let terms = records.record(&ALICE, &[id]).await.unwrap();
+        let kept = records.record(&ALICE, &[other]).await.unwrap();
+        for terms in [terms, kept] {
+            records
+                .accept(&ALICE, &terms.root, terms.leaves)
+                .await
+                .unwrap();
+        }
+        // What a power cut may leave, and something that is not a file at all.
+        let accepted = records.folder(ACCEPTED, &ALICE);
+        std::fs::write(accepted.join(hex::encode(terms.root)), []).unwrap();
+        std::fs::create_dir(accepted.join(hex::encode([8; 32]))).unwrap();
+
+        drop((store, records));
+        let (store, records) = open(dir.path());
+        assert!(records.sums(&ALICE, &terms.root).is_err());
+        assert!(matches!(
+            store.delete(&ALICE, &other),
+            Err(StoreError::Committed)
+        ));
+        records
+            .accept(&ALICE, &terms.root, terms.leaves)
+            .await
+            .unwrap();
+        assert_eq!(
+            records.sums(&ALICE, &terms.root).unwrap().commitment(),
+            terms
+        );
+        assert!(matches!(
+            store.delete(&ALICE, &id),
+            Err(StoreError::Committed)
+        ));
     }
 
     #[tokio::test]

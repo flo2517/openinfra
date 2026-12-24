@@ -209,26 +209,27 @@ pub async fn proposal<V: ChainVerifier + ?Sized>(
         .transpose()
 }
 
-/// The roots the node still has to answer for on a commitment: those in force
+/// The terms the node still has to answer for on a commitment: those in force
 /// in `window` or later.
-pub async fn roots_in_use<V: ChainVerifier + ?Sized>(
+pub async fn terms_in_use<V: ChainVerifier + ?Sized>(
     chain: &V,
     node: &[u8; 32],
     tenant: &[u8; 32],
     window: u64,
-) -> Result<Vec<[u8; 32]>, ChainError> {
+) -> Result<Vec<Terms>, ChainError> {
     let Some(value) = chain
         .read_storage_finalized(&pair_key("Commitments", node, tenant))
         .await?
     else {
         return Ok(Vec::new());
     };
-    let mut roots = Vec::new();
+    let mut terms = Vec::new();
     // Terms replaced in this window stay in force until the next one.
     for window in [window, window + 1] {
-        roots.extend(terms_in_force(&value, window)?.map(|terms| terms.root));
+        terms.extend(terms_in_force(&value, window)?);
     }
-    Ok(roots)
+    terms.dedup();
+    Ok(terms)
 }
 
 /// Accepts a proposal, naming the three values the node checked.

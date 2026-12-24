@@ -98,48 +98,77 @@ struct Node {
 }
 
 impl Node {
-    /// Accepts the proposals whose list the node holds, and lets go of the
-    /// lists the chain needs no more.
-    async fn settle(&self, round: u64, height: u64) -> Result<()> {
+    /// Accepts the proposals whose list the node holds, takes again a list
+    /// that went bad, and lets go of the lists the chain needs no more.
+    async fn settle(&self, round: u64, height: u64) {
+        for tenant in &self.tenants {
+            // One tenant's trouble does not leave out the others.
+            if let Err(error) = self.settle_tenant(tenant, round, height).await {
+                let error = format!("{error:#}");
+                let who = hex::encode(tenant.account);
+                warn!(round, tenant = %who, %error, "storage commitments could not be settled");
+            }
+        }
+    }
+
+    async fn settle_tenant(&self, tenant: &Tenant, round: u64, height: u64) -> Result<()> {
         let chain = self.chain.as_ref();
         let window = round / WINDOW_ROUNDS;
-        for tenant in &self.tenants {
-            let mut needed =
-                storage_duty::roots_in_use(chain, &self.account, &tenant.account, window).await?;
-            let proposal = storage_duty::proposal(chain, &self.account, &tenant.account)
-                .await?
-                .filter(|proposal| u64::from(proposal.expires_at) > height);
-            needed.extend(proposal.map(|proposal| proposal.terms.root));
-            self.records.keep(&tenant.owner, &needed)?;
-            let Some(proposal) = proposal else {
-                continue;
-            };
-            let who = hex::encode(tenant.account);
-            if proposal.terms.leaves < self.min_leaves {
-                debug!(tenant = %who, "a proposed commitment is below storage.commitment_min_bytes");
+        let in_use =
+            storage_duty::terms_in_use(chain, &self.account, &tenant.account, window).await?;
+        let proposal = storage_duty::proposal(chain, &self.account, &tenant.account)
+            .await?
+            .filter(|proposal| u64::from(proposal.expires_at) > height);
+        let needed: Vec<_> = in_use
+            .iter()
+            .map(|terms| terms.root)
+            .chain(proposal.map(|proposal| proposal.terms.root))
+            .collect();
+        self.records.keep(&tenant.owner, &needed)?;
+        let who = hex::encode(tenant.account);
+        for terms in &in_use {
+            if self.records.sums(&tenant.owner, &terms.root).is_ok() {
                 continue;
             }
             match self
                 .records
-                .accept(&tenant.owner, &proposal.terms.root, proposal.terms.leaves)
+                .accept(&tenant.owner, &terms.root, terms.leaves)
                 .await
             {
-                Ok(()) => {
-                    storage_duty::accept_commitment(
-                        chain,
-                        self.identity.as_ref(),
-                        &self.account,
-                        &tenant.account,
-                        &proposal,
-                    )
-                    .await?;
-                    info!(tenant = %who, "storage commitment accepted; waiting for the chain");
-                }
-                Err(RecordError::Unknown) => {
-                    debug!(tenant = %who, "a proposal names terms this node has no list for");
-                }
-                Err(error) => warn!(tenant = %who, %error, "a proposal was not accepted"),
+                Ok(()) => info!(tenant = %who, "a storage commitment list was taken again"),
+                Err(error) => warn!(
+                    tenant = %who, %error,
+                    "no good list for a commitment in force: the tenant has to run `object commit`"
+                ),
             }
+        }
+        let Some(proposal) = proposal else {
+            return Ok(());
+        };
+        if proposal.terms.leaves < self.min_leaves {
+            debug!(tenant = %who, "a proposed commitment is below storage.commitment_min_bytes");
+            return Ok(());
+        }
+        match self
+            .records
+            .accept(&tenant.owner, &proposal.terms.root, proposal.terms.leaves)
+            .await
+        {
+            Ok(()) => {
+                storage_duty::accept_commitment(
+                    chain,
+                    self.identity.as_ref(),
+                    &self.account,
+                    &tenant.account,
+                    &proposal,
+                )
+                .await?;
+                info!(tenant = %who, "storage commitment accepted; waiting for the chain");
+            }
+            Err(RecordError::Unknown) => {
+                debug!(tenant = %who, "a proposal names terms this node has no list for");
+            }
+            Err(error) => warn!(tenant = %who, %error, "a proposal was not accepted"),
         }
         Ok(())
     }
@@ -198,6 +227,29 @@ impl Node {
     }
 }
 
+/// Answers a round's committee in its own task.
+fn answer(responder: Arc<Responder>, duty: Duty, validators: Vec<Validator>) {
+    let round = duty.round;
+    info!(
+        round,
+        validators = validators.len(),
+        "challenged: answering the committee"
+    );
+    tokio::spawn(async move {
+        let names: Vec<String> = validators
+            .iter()
+            .map(|validator| hex::encode(validator.account))
+            .collect();
+        let answers = responder.attend_round(Arc::new(duty), validators).await;
+        for (validator, answer) in names.iter().zip(answers) {
+            match answer {
+                Ok(()) => info!(round, %validator, "challenge answered"),
+                Err(error) => warn!(round, %validator, %error, "challenge not answered"),
+            }
+        }
+    });
+}
+
 /// Accepts commitments and answers challenges in the background until the
 /// process ends.
 #[allow(clippy::too_many_arguments)]
@@ -249,48 +301,25 @@ pub(crate) fn spawn(
                 }
             };
             let round = height / round_blocks;
-            if looked == Some(round) {
-                continue;
+            // The duty first: the node has a bounded time to connect.
+            if looked != Some(round) {
+                match node.duty(genesis, round).await {
+                    Ok(None) => looked = Some(round),
+                    Ok(Some((duty, validators))) => {
+                        looked = Some(round);
+                        answer(Arc::clone(&responder), duty, validators);
+                    }
+                    Err(error) if told != Some(round) => {
+                        told = Some(round);
+                        let error = format!("{error:#}");
+                        warn!(round, %error, "storage challenge: the duty could not be read");
+                    }
+                    Err(_) => {}
+                }
             }
             if settled != Some(round) {
                 settled = Some(round);
-                if let Err(error) = node.settle(round, height).await {
-                    let error = format!("{error:#}");
-                    warn!(round, %error, "storage commitments could not be settled");
-                }
-            }
-            match node.duty(genesis, round).await {
-                Ok(None) => looked = Some(round),
-                Ok(Some((duty, validators))) => {
-                    looked = Some(round);
-                    let responder = Arc::clone(&responder);
-                    info!(
-                        round,
-                        validators = validators.len(),
-                        "challenged: answering the committee"
-                    );
-                    tokio::spawn(async move {
-                        let names: Vec<String> = validators
-                            .iter()
-                            .map(|validator| hex::encode(validator.account))
-                            .collect();
-                        let answers = responder.attend_round(Arc::new(duty), validators).await;
-                        for (validator, answer) in names.iter().zip(answers) {
-                            match answer {
-                                Ok(()) => info!(round, %validator, "challenge answered"),
-                                Err(error) => {
-                                    warn!(round, %validator, %error, "challenge not answered")
-                                }
-                            }
-                        }
-                    });
-                }
-                Err(error) if told != Some(round) => {
-                    told = Some(round);
-                    let error = format!("{error:#}");
-                    warn!(round, %error, "storage challenge: the duty could not be read");
-                }
-                Err(_) => {}
+                node.settle(round, height).await;
             }
         }
     });
