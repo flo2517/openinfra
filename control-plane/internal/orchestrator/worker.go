@@ -185,6 +185,8 @@ type Worker struct {
 	// means the Control-Plane-side flag is off and SCHEDULING always ranks
 	// off-chain.
 	onChain OnChainScheduler
+	// slots bounds how many workloads run at once; see worker_slots.go.
+	slots *workerSlots
 }
 
 // RetryPolicy bounds how many times retry() re-queues a workload in its
@@ -236,7 +238,7 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 // rank providers at all" the way there is for "we have no live reputation
 // signal" or "no WireGuard overlay in this environment".
 func NewWorker(store PersistentStore, directory ProviderDirectory, leases LeaseRegistrar, dispatcher AgentDispatcher, ranker *scheduler.Ranker) *Worker {
-	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, retryPolicy: DefaultRetryPolicy()}
+	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, slots: newWorkerSlots(defaultStopSlots, defaultWorkSlots, defaultPerOwnerSlots), interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, retryPolicy: DefaultRetryPolicy()}
 }
 
 // SetRetryPolicy overrides the default RetryPolicy. A setter, like
@@ -294,25 +296,16 @@ func (w *Worker) SetVolumeAttachments(volumes VolumeAttachments) { w.volumes = v
 func (w *Worker) SetSecurityGroupResolver(resolver SecurityGroupResolver) {
 	w.securityGroups = resolver
 }
-func (w *Worker) Run(ctx context.Context) {
-	ticker := time.NewTicker(w.interval)
-	defer ticker.Stop()
-	for {
-		if err := w.processOne(ctx); err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
-			slog.Error("workload orchestration step failed", "error", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
 func (w *Worker) processOne(ctx context.Context) error {
 	item, err := w.store.ClaimNext(ctx, w.workerID, w.claimDuration)
 	if err != nil {
 		return err
 	}
+	return w.processItem(ctx, item)
+}
+
+// processItem runs one step of a claimed workload.
+func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) error {
 	switch item.State {
 	case "REQUESTED":
 		return w.store.BeginScheduling(ctx, item)
