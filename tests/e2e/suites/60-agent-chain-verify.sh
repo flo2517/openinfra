@@ -160,7 +160,7 @@ zone_c="e2e-60-c-$zone_run"
 # because this suite's disposable Agents run as host processes.
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id (see the helper's message)"
 chain_spec_path="$test_dir/chain-spec-dev.json"
-export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
   || fail "chain spec export for openinfra-dev failed (needs the running node image + the dev sudo key from make dev-up)"
 log "chain spec exported (openinfra-dev, boot peer $peer_id, RAW genesis -- checkpoint warp-sync is residual #274)"
 
@@ -168,7 +168,7 @@ log "chain spec exported (openinfra-dev, boot peer $peer_id, RAW genesis -- chec
 # (start_chain_verify_agent registers the work dir's cleanup itself, the same
 # way start_provider_agent does.)
 agent_a_dir="$(mktemp -d)"
-agent_a_port=50120
+agent_a_port=$((50120 + ${OPENINFRA_PORT_OFFSET:-0}))
 provider_id_a="$(E2E_AGENT_ZONE="$zone_a" start_chain_verify_agent "$agent_a_dir" "$agent_a_port" "$chain_spec_path" "$agent_a_dir/agent.pid")" \
   || fail "verify agent A failed to join/start"
 log "verify agent A joined as $provider_id_a (chain_mode: verify, light_client, port $agent_a_port)"
@@ -352,7 +352,7 @@ log "stop passed through the verify-mode Agent (exempt from chain checks, as des
 # would refuse the push before the chain checks ever run); no further
 # submissions happen after this point, so B's schedulability is irrelevant.
 agent_b_dir="$(mktemp -d)"
-agent_b_port=50121
+agent_b_port=$((50121 + ${OPENINFRA_PORT_OFFSET:-0}))
 provider_id_b="$(start_chain_verify_agent "$agent_b_dir" "$agent_b_port" "$chain_spec_path" "$agent_b_dir/agent.pid")" \
   || fail "verify agent B failed to join/start"
 wait_agent_chain_synced "$agent_b_port" "agent B" \
@@ -375,7 +375,7 @@ log "row 1b: lease $lease_id (provider $provider_id_a) pushed to agent B ($provi
 # 1b) are stopped and their heartbeat TTLs awaited out -- the same fixture
 # discipline the suite's header applies to the always-on Compose agents.
 agent_c_dir="$(mktemp -d)"
-agent_c_port=50122
+agent_c_port=$((50122 + ${OPENINFRA_PORT_OFFSET:-0}))
 provider_id_c="$(E2E_AGENT_ZONE="$zone_c" start_chain_mode_agent "$agent_c_dir" "$agent_c_port" "$chain_spec_path" "$agent_c_dir/agent.pid" "pull")" \
   || fail "pull agent C failed to join/start"
 log "pull agent C joined as $provider_id_c (chain_mode: pull, light_client, port $agent_c_port)"

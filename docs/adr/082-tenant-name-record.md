@@ -41,6 +41,8 @@ Decided by the coordinator under Florian's delegation of technical choices, 2026
 2. Only the tenant's composite key may change a record (decided). The Control Plane never signs a tenant record (ADR-063).
 3. The Control Plane may not write a tenant's name record, so custodial names are out of scope for #55 (decided).
 
+Scope (Florian, 2026-12-24): v4.0 names are the tenant's own domain only, so a name record the network provides is a later version and not part of v4.0.
+
 Still open, for Florian (not decided here):
 
 - The fee and rate limit of a name write (money). Nothing is charged until the metering epoch is set (ADR-078).

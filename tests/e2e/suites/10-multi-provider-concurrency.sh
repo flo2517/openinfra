@@ -83,7 +83,7 @@ if [[ -n "$multi_node_active" ]]; then
 else
   log "COMPOSE_PROFILES=multi-node is not active -- falling back to 3 disposable host-process Provider Agents (see README.md / tests/e2e/AGENTS.md to enable the multi-node profile)"
   for i in 1 2 3; do
-    port=$((50100 + i))
+    port=$((50100 + i + ${OPENINFRA_PORT_OFFSET:-0}))
     work_dir="$(mktemp -d)"
     provider_id="$(start_provider_agent "$work_dir" "$port")" \
       || fail "provider agent #$i failed to join/start"
@@ -214,7 +214,7 @@ if [[ -n "$multi_node_active" ]] \
   && "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx networkvalidator-2 \
   && "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx networkvalidator-3; then
   log "full Network Validator committee is up -- checking quorum"
-  dashboard_url="${E2E_DASHBOARD_URL:-http://127.0.0.1:8080}"
+  dashboard_url="${E2E_DASHBOARD_URL:-http://127.0.0.1:$(e2e_port CONTROL_PLANE_HTTP_PORT 8080)}"
 
   health_output="$(curl -fsS "$dashboard_url/api/v1/validator/health")" \
     || fail "validator health endpoint unreachable at $dashboard_url"

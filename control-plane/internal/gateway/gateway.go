@@ -107,6 +107,7 @@ type Gateway struct {
 	fromNew  bool
 	cfg      Config
 	table    *replicaroute.Table
+	refusals *refusalLog
 	group    map[uint64]bool
 	observer map[string]bool
 	targets  map[uint64]Target // the route targets of the last publish, by lease
@@ -195,7 +196,7 @@ func New(cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Gateway{fromNew: true, cfg: cfg, table: table, group: group, observer: observers,
+	return &Gateway{fromNew: true, cfg: cfg, table: table, refusals: newRefusalLog(cfg.Now), group: group, observer: observers,
 		perSrc: make(map[string]int), perWide: make(map[string]int), srcRate: make(map[string]*srcWindow),
 		live: make(map[uint64]map[*proxied]struct{}), gen: make(map[uint64]uint64)}, nil
 }
@@ -530,7 +531,7 @@ func (g *Gateway) handle(client net.Conn) {
 		g.mu.Lock()
 		g.refused++
 		g.mu.Unlock()
-		log.Printf("gateway: connection closed, no routable replica: %v", err)
+		g.refusals.Logf("no-replica", "gateway: connection closed, no routable replica: %v", err)
 		return
 	}
 	own, err := buildOwn(g.cfg, readInterfaces)
@@ -541,14 +542,14 @@ func (g *Gateway) handle(client net.Conn) {
 	dialer := net.Dialer{Timeout: g.cfg.DialTimeout, Control: dialControl(g.cfg.AllowLoopbackEndpoints, own)}
 	backend, err := dialer.Dial("tcp", target.Endpoint)
 	if err != nil {
-		log.Printf("gateway: dial replica endpoint failed: %v", err)
+		g.refusals.Logf("dial", "gateway: dial replica endpoint failed: %v", err)
 		return
 	}
 	defer backend.Close()
 	// The track comes before the opening, so a revocation during the opening cuts the connection too.
 	pc, ok := g.track(lease, gen, target.Endpoint, client, backend)
 	if !ok {
-		log.Printf("gateway: connection closed, its lease changed while it was dialled")
+		g.refusals.Logf("lease-changed", "gateway: connection closed, its lease changed while it was dialled")
 		return
 	}
 	defer g.untrack(pc)
@@ -556,7 +557,7 @@ func (g *Gateway) handle(client net.Conn) {
 	// byte of the visitor's is forwarded (Amendment 5, section 3).
 	if target.ContainerPort != 0 {
 		if err := performOpening(backend, g.cfg.TransportKey, g.cfg.GatewayAccount, target.Genesis, lease, target); err != nil {
-			log.Printf("gateway: lease %d: the opening to the Agent failed: %v", lease, err)
+			g.refusals.Logf("opening-failed", "gateway: lease %d: the opening to the Agent failed: %v", lease, err)
 			return
 		}
 	}

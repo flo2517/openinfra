@@ -83,7 +83,7 @@ pub async fn backup_job(
             // certificate the Agent mounted. Without this the job would accept any server answering
             // under the database's name.
             "PGSSLMODE=verify-full".to_string(),
-            // The database's own authority, not the server's certificate: the server certificate is signed by it.
+            // The database's own trust anchor: its server certificate is self-signed, so the same file is the root.
             format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{SERVER_CERT_NAME}"),
         ],
         cmd: vec![

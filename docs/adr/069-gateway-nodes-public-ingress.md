@@ -243,7 +243,7 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 - **Option A: the tenant's own domain (#55).** The name sits in a domain the tenant controls, so the gateway cannot obtain the certificate without the tenant's cooperation. This needs decentralized DNS and does not exist yet.
 - **Option B: the client checks the tenant's key.** The workload proves its TLS key with the tenant's composite key, and the client checks that the key hashes to the name's suffix. This works for SDK and CLI clients. A browser cannot do it, so browser traffic keeps the gap.
 
-**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
+**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. For v4.0, customers use a name in their own domain only (Florian, 2026-12-24). Names the network provides come in a later version (ADR-082). The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
 
 **What Option A protects, and the exact step (GR7b).** A dishonest gateway does not need to control the zone. The name points to the gateway's address, so the gateway receives the certificate authority's HTTP or TLS validation itself, and can end TLS with a certificate it obtains. Your own domain therefore does not close the gap by itself: a CAA record must stop issuance to anyone but the tenant. The record must limit issuance to the tenant's own ACME account (`accounturi`) and to DNS validation (`validationmethods=dns-01`), which the gateway cannot answer for a name it does not control. Both parameters are defined by RFC 8657. The steps:
 
@@ -672,8 +672,10 @@ P, the container id and address, C, the genesis, the provider account, the host_
 gateway account, its transport key and the block it was read at, the declaration's digest and expiry, and the lease's end.
 The Agent removes a line as soon as any of these changes.
 
-The socket between the Agent and the relay is the new border. Its directory is mode 0700, the socket is owned by the
-Agent, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with bounded messages.
+The socket between the Agent and the relay is the new border. The relay runs as a user of its own, neither root nor the
+Agent's. The socket's directory is owned by the Agent with the relay's group and is mode 0710, the socket is owned by the
+Agent with that group and is mode 0660, and the Agent checks the peer's uid (SO_PEERCRED). One relay at a time, with
+bounded messages.
 
 A relay that is taken over can do only this: ask for an endpoint proof of a (lease, P) that the Agent's table holds
 (never of text it chooses), and open connections only to the addresses and ports of the table. A firewall rule for the

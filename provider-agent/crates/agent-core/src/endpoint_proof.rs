@@ -64,6 +64,33 @@ impl Challenge {
     }
 }
 
+impl Challenge {
+    /// Reads the canonical message back into a challenge: the exact inverse of `message`.
+    /// `None` for any length that does not match the address length it declares.
+    pub fn from_message(msg: &[u8]) -> Option<Self> {
+        const FIXED: usize = 32 * 3 + 8 + 8 + 32 + 2;
+        if msg.len() < FIXED {
+            return None;
+        }
+        let arr = |at: usize| -> [u8; 32] { msg[at..at + 32].try_into().expect("32 bytes") };
+        let u64_at = |at: usize| u64::from_be_bytes(msg[at..at + 8].try_into().expect("8 bytes"));
+        let addr_len = u16::from_be_bytes([msg[FIXED - 2], msg[FIXED - 1]]) as usize;
+        if msg.len() != FIXED + addr_len {
+            return None;
+        }
+        let address = std::str::from_utf8(&msg[FIXED..]).ok()?.to_string();
+        Some(Self {
+            nonce: arr(0),
+            genesis: arr(32),
+            account: arr(64),
+            lease: u64_at(96),
+            finalized_block: u64_at(104),
+            finalized_block_hash: arr(112),
+            address,
+        })
+    }
+}
+
 /// The responder's side. Signs only for its own address, its own leases, and
 /// its own chain genesis and account (GP2): lease ids are per chain, so a key
 /// must not vouch for another chain's lease of the same number.
