@@ -491,3 +491,23 @@ func dialWith(addr string, gw, dig [32]byte, lease uint64, gen, prov [32]byte, h
 	}
 	return c, nil
 }
+
+// TestAfterTheAgentIsLostNoLineIsTaken: LH25. A lost link ends the relay's acceptance: no line
+// is set, and openings close.
+func TestAfterTheAgentIsLostNoLineIsTaken(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	h.relay.MarkLost()
+	if err := h.relay.SetLine(h.line(2)); err != ErrRefused {
+		t.Fatalf("a line after the Agent was lost = %v, want ErrRefused", err)
+	}
+}
+
+// TestAnExpiredLineIsRefused: LH25. A declaration at or past its not_after is not taken.
+func TestAnExpiredLineIsRefused(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	l := h.line(3)
+	l.Expires = time.Now().Unix() - 1
+	if err := h.relay.SetLine(l); err != ErrRefused {
+		t.Fatalf("an expired line = %v, want ErrRefused", err)
+	}
+}
