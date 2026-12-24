@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum PortError {
     #[error("the published port range is not 'low-high' with 1 <= low <= high")]
     BadRange,
-    #[error("the state folder's port choices were made for another range; refusing to reuse them")]
-    RangeChanged,
+    #[error("the published port choices in {0} were made for another range; refusing to reuse them. Delete that file only when no lease uses this gateway, then start the Agent again")]
+    RangeChanged(String),
     #[error("every published port in the range is in use")]
     Exhausted,
     #[error("the port choices could not be read or saved: {0}")]
@@ -66,7 +66,7 @@ impl PublishedPorts {
                 let saved: Saved =
                     serde_json::from_slice(&bytes).map_err(|e| PortError::Io(e.to_string()))?;
                 if saved.range != range.text() {
-                    return Err(PortError::RangeChanged);
+                    return Err(PortError::RangeChanged(path.display().to_string()));
                 }
                 saved.leases
             }
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(p.port_for(8), Err(PortError::Exhausted));
         assert_eq!(
             PublishedPorts::open(&path, PortRange::parse("30000-30010").unwrap()).err(),
-            Some(PortError::RangeChanged)
+            Some(PortError::RangeChanged(path.display().to_string()))
         );
         let _ = std::fs::remove_dir_all(&d);
     }

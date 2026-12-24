@@ -143,6 +143,53 @@ pub fn plan(
     out
 }
 
+/// What one pass of the wiring needs from the Agent for one lease.
+pub struct PassInput<'a> {
+    pub lease: u64,
+    pub provider: [u8; 32],
+    pub now: u64,
+    pub head_block: u64,
+    pub private_key: &'a PrivateKey,
+    pub floors: &'a mut SlotFloors,
+    pub ports: &'a mut crate::published_ports::PublishedPorts,
+    /// The Agent's public IP literal; the published address is this with the lease's port P.
+    pub public_ip: &'a str,
+    pub relay_socket: &'a Path,
+    pub relay_uid: u32,
+}
+
+/// One pass for one lease: choose the lease's P, plan from the fetched slots, and send the actions
+/// to the relay. The relay socket is touched only when there is something to send.
+pub fn pass(
+    input: PassInput<'_>,
+    fetch: &IngressSlotFetch,
+    gateway_entry: &dyn Fn(&[u8; 32]) -> Option<GatewayEntry>,
+    containers: &dyn RunningContainers,
+) -> io::Result<SlotPlan> {
+    let port = input
+        .ports
+        .port_for(input.lease)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let published = format!("{}:{port}", input.public_ip);
+    let plan = plan(
+        fetch,
+        input.lease,
+        input.provider,
+        input.now,
+        input.head_block,
+        input.private_key,
+        input.floors,
+        &published,
+        gateway_entry,
+        containers,
+    );
+    if !plan.actions.is_empty() {
+        let mut conn = connect(input.relay_socket, input.relay_uid)?;
+        send(&mut conn, &plan.actions)?;
+    }
+    Ok(plan)
+}
+
 /// Connects to the relay socket and refuses it unless the socket belongs to the expected uid
 /// (the relay runs as its own user; the Agent checks the owner before it sends anything).
 pub fn connect(path: &Path, expected_uid: u32) -> io::Result<UnixStream> {
@@ -289,6 +336,48 @@ mod tests {
         fn running(&self, _lease: u64) -> Option<RunningContainer> {
             self.0.clone()
         }
+    }
+
+    #[test]
+    fn a_pass_with_nothing_accepted_never_touches_the_relay_socket() {
+        let dir = std::env::temp_dir().join(format!("wiring-pass-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut floors = SlotFloors::open(&dir.join("floors.json")).unwrap();
+        let mut ports = crate::published_ports::PublishedPorts::open(
+            &dir.join("ports.json"),
+            crate::published_ports::PortRange::parse("20000-20999").unwrap(),
+        )
+        .unwrap();
+        let (_, key) = crate::hybridkem::generate_keypair().unwrap();
+        // A socket path that does not exist: a pass that tried to connect would fail.
+        let missing = dir.join("no-relay.sock");
+        // One garbage frame in slot 0: refused by the reader, so nothing is sent.
+        let fetch = IngressSlotFetch {
+            genesis: [1; 32],
+            consumer: [2; 32],
+            frames: [Some(vec![0u8; 100]), None, None, None],
+        };
+        let input = PassInput {
+            lease: 7,
+            provider: [3; 32],
+            now: 1_000,
+            head_block: 100,
+            private_key: &key,
+            floors: &mut floors,
+            ports: &mut ports,
+            public_ip: "203.0.113.7",
+            relay_socket: &missing,
+            relay_uid: 0,
+        };
+        let plan = pass(input, &fetch, &|_| None, &Fixed(None)).unwrap();
+        assert!(plan.actions.is_empty());
+        assert_eq!(plan.refused.len(), 1);
+        assert_eq!(
+            ports.get(7),
+            Some(20000),
+            "the lease got its published port"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
