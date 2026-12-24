@@ -92,6 +92,9 @@ func run(args []string) error {
 	leaseRecords := flags.Bool("lease-records", false, "serve the signed lease endpoint record route (/lease-endpoint-records/, ADR-069 Amendment 3): Agents PUT their signed record for each lease, registered gateways GET it signed. Off by default: the route answers 404 and nothing is stored. Needs --lease-mailbox-id")
 	leaseMailboxID := flags.String("lease-mailbox-id", "", "with --lease-records: the public base URL this mailbox is served at, exactly as gateways and Agents are configured to name it (normalised to lower case, no final slash). Gateways sign it into every read")
 	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https. Not behind a proxy on this machine: a proxy that ends TLS makes every request look loopback, so expose --tls-listen instead")
+	ingressDecls := flags.Bool("ingress-declarations", false, "serve the declaration route (/envelopes/{lease_id}/ingress/{slot}, ADR-069 Amendment 5, 3a): a tenant's signed route declarations for its gateways, in four slots per lease. Off by default: the route answers 404 and nothing is stored")
+	ingressLeases := flags.Int("ingress-max-leases", 1024, "with --ingress-declarations: the declaration store's held-lease bound. Puts beyond it are refused (503)")
+	ingressPerConsumer := flags.Int("ingress-per-consumer", 4, "with --ingress-declarations: the leases one consumer account may hold declarations for at once (429 past it)")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n] [--tls-listen addr --tls-cert file --tls-key file]")
@@ -124,6 +127,11 @@ func run(args []string) error {
 	}
 	store := mailbox.NewStore(*maxLeases)
 	server := mailbox.NewServer(store, mailbox.NewCachingValidator(mailbox.NewRPCValidator(rpc), *chainCache), logger)
+	if *ingressDecls {
+		if err := server.ConfigureIngress(*ingressLeases, *ingressPerConsumer); err != nil {
+			return err
+		}
+	}
 	if *imageLayers {
 		if err := server.ConfigureLayers(*layersLeases, *layersPerConsumer); err != nil {
 			return err
