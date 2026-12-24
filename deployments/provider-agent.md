@@ -175,7 +175,7 @@ Rollout and upgrade path (ADR-044 Amendment 2). An install is in `off`, `verify`
 
 | From | To `pull` | Back |
 |---|---|---|
-| A fresh dev stack | `make dev-up` (default `pull`) | `make dev-up AGENT_CHAIN_MODE=off` after `make dev-clean`, or edit the line below |
+| A fresh dev stack | `make dev-up` (default `pull`) | `make dev-up AGENT_CHAIN_MODE=off` after `make dev-clean` (not paid; its workloads fail with LEASE_NOT_ACTIVE), or edit the line below |
 | A running stack in `off` or `verify` | `deployments/scripts/enable-agent-chain-verify.sh --mode pull`, then `docker compose restart provider-agent` | set `chain_mode: off` in `deployments/local/agent/config.yaml`, restart |
 | An Agent outside Compose | `agent-cli init --chain-spec <path>` for a new install (`init --chain-mode off` to roll back); for an existing `config.yaml` set `chain.chain_mode: pull` and `chain.chain_spec_path` by hand (a later release never rewrites a config) | `chain.chain_mode: off`, restart |
 

@@ -504,7 +504,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 		leaseBlocks := uint32((time.Duration(definition.DurationSeconds)*time.Second + w.blockTime - 1) / w.blockTime)
 		if _, err := w.leases.WaitLeaseActive(activeCtx, activeLeaseID, providerKey, item.ResourceHash, leaseBlocks); err != nil {
-			return w.retry(ctx, item, "LEASE_NOT_ACTIVE", err)
+			return w.retry(ctx, item, "LEASE_NOT_ACTIVE", fmt.Errorf("lease %d was not activated by its provider: check that the provider's Agent sets chain.chain_mode to pull or verify (off never activates a lease, so the provider is not paid and its workloads cannot run): %w", activeLeaseID, err))
 		}
 		if w.overlay != nil {
 			// ADR-035 §1: a bound port's fixed_ip takes the place of

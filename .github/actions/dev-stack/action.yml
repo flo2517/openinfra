@@ -22,9 +22,9 @@ inputs:
   agent-chain-mode:
     description: >-
       Chain mode of the Compose Provider Agent (off, verify or pull), passed to
-      make dev-up as AGENT_CHAIN_MODE (ADR-044 Amendment 2).
+      make dev-up as AGENT_CHAIN_MODE (ADR-044 Amendment 2). pull is the default.
     required: false
-    default: "off"
+    default: "pull"
 runs:
   using: composite
   steps:
