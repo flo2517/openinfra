@@ -167,9 +167,15 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	provider := n.cfg.Certificate.Provider
 	sig := n.cfg.Signer.SignRepairAnswer(queuestore.RepairAnswerMessage(n.cfg.Genesis, provider, b.QueueId, challenge, hash, b.Sequence, height))
 	key := n.cfg.Signer.PublicKey()
+	// QG99: the answer carries the certificate that names this node key, so the asker can check it
+	// under the provider's present key. Nothing else proves the node key belongs to the provider.
+	certRaw, err := queuereplica.MarshalCertificate(*n.cfg.Certificate)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	return &queuev1.RepairAnswerResponse{
 		Found: true, EntryHash: hash[:], Height: height,
-		ReplicaKey: key[:], Provider: provider[:], Signature: sig,
+		ReplicaKey: key[:], Provider: provider[:], Signature: sig, ReplicaCertificate: certRaw,
 	}, nil
 }
 

@@ -1,12 +1,15 @@
 package queuenode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 )
 
@@ -35,6 +38,8 @@ type RepairBody struct {
 // production; tests implement it in process.
 type RepairPeer interface {
 	Name() string
+	// Provider is the provider account this peer was configured for. An answer must name it (QG99).
+	Provider() [32]byte
 	// Answer returns the peer's answer for the query's sequence, and found=false when it holds no entry.
 	Answer(ctx context.Context, q RepairQuery) (queuestore.RepairAnswer, bool, error)
 	// Read returns bodies from the query's sequence on, in order, within the peer's own limits.
@@ -160,19 +165,10 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
 	}
-	// Present keys at the checker's own head: an answer must be signed by the provider's key then.
+	// QG99: the members of the set are the node keys that the answers prove. An answer is signed by a
+	// node key, and that key is named by the replica certificate the provider's present key signed.
+	// A provider whose answer has no such certificate counts for nothing (QG88 and QG99).
 	var set []queuestore.ReplicaRef
-	for _, p := range r.ReplicaSet {
-		var prov [32]byte
-		copy(prov[:], p)
-		// QG88: an unreadable key is no vote, not a failed repair. That provider's answers have no
-		// member key to match, so they count for nothing, and the other providers still can.
-		key, err := r.PresentKey(prov)
-		if err != nil {
-			continue
-		}
-		set = append(set, queuestore.ReplicaRef{Key: key, Provider: prov})
-	}
 	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	var answers []queuestore.RepairAnswer
 	notHeld := 0 // peers that answered, and said they hold no such entry
@@ -188,7 +184,12 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		if err != nil || !found {
 			continue
 		}
+		member, err := r.verifyAnswer(a, p.Provider())
+		if err != nil {
+			continue
+		}
 		answers = append(answers, a)
+		set = append(set, member)
 		bodyPeers = append(bodyPeers, p)
 	}
 	if len(answers) < r.W {
@@ -241,4 +242,43 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 		}
 	}
 	return errors.New("no listed producer key matches this entry")
+}
+
+// maxRepairCertBytes bounds an answer's certificate before it is parsed (QG99).
+const maxRepairCertBytes = 4096
+
+// verifyAnswer checks that an answer comes from the provider the peer was configured for and from the
+// node key that the provider's present key certified for that provider. It returns the member the
+// answer proves: the node key, listed under the provider (QG99). An answer that does not verify is no vote.
+func (r *Repairer) verifyAnswer(a queuestore.RepairAnswer, asked [32]byte) (queuestore.ReplicaRef, error) {
+	if a.Provider != asked {
+		return queuestore.ReplicaRef{}, errors.New("answer names another provider than the peer it came from")
+	}
+	listed := false
+	for _, p := range r.ReplicaSet {
+		if len(p) == 32 && bytes.Equal(p, asked[:]) {
+			listed = true
+		}
+	}
+	if !listed {
+		return queuestore.ReplicaRef{}, errors.New("the answering provider is not in the replica set")
+	}
+	if len(a.Certificate) == 0 || len(a.Certificate) > maxRepairCertBytes {
+		return queuestore.ReplicaRef{}, errors.New("answer has no usable replica certificate")
+	}
+	c, err := queuereplica.ParseCertificate(a.Certificate)
+	if err != nil {
+		return queuestore.ReplicaRef{}, err
+	}
+	if c.Provider != asked || c.Genesis != r.Genesis || c.NodeKey != a.Key {
+		return queuestore.ReplicaRef{}, errors.New("certificate does not name this provider, group and node key")
+	}
+	present, err := r.PresentKey(asked)
+	if err != nil {
+		return queuestore.ReplicaRef{}, err
+	}
+	if err := queuereplica.Verify(c, r.Genesis, asked, present, time.Now()); err != nil {
+		return queuestore.ReplicaRef{}, err
+	}
+	return queuestore.ReplicaRef{Key: a.Key, Provider: asked}, nil
 }

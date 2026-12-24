@@ -90,6 +90,7 @@ func (p *GRPCPeer) Answer(ctx context.Context, q RepairQuery) (queuestore.Repair
 	copy(a.EntryHash[:], resp.EntryHash)
 	a.Height = resp.Height
 	a.Signature = resp.Signature
+	a.Certificate = resp.ReplicaCertificate
 	return a, true, nil
 }
 
@@ -120,3 +121,6 @@ func (p *GRPCPeer) Read(ctx context.Context, q RepairQuery) ([]RepairBody, error
 	}
 	return out, nil
 }
+
+// Provider is the provider account the peer was dialed for.
+func (p *GRPCPeer) Provider() [32]byte { return p.provider }

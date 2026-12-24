@@ -188,6 +188,19 @@ Decisions:
   is switched on. Opening a port is the owner's decision.
 - **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
 
+Repair answers carry the certificate (QG99, amendment 3):
+
+- A repair answer carries the answering node's replica certificate (field 7 of RepairAnswerResponse). An answer without one
+  is refused, and it counts for nothing.
+- The asker accepts an answer only when the certificate is at most 4096 bytes (checked before it is parsed), names the provider
+  the asker dialed, names the queue's genesis as its group, carries the node key the answer is signed with, and verifies under
+  that provider's present key at the asker's own head.
+- The members of a repair are the node keys these certificates prove, not the provider keys. Before this rule the repairer
+  compared answers with the account key, so no real repair could succeed; the tests passed only because they supplied the node
+  key as the present key.
+- The five-node tests use the account key as the present key, as the chain does, and a rotated provider's old certificate does
+  not verify.
+
 Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
 
 ## Required before the queues are switched on
