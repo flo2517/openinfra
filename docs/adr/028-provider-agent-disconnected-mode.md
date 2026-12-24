@@ -231,6 +231,9 @@ construction, not by a race-prone ordering convention layered on top.
   failure, so the Control Plane asks again; `STOPPED` is attested only by the call that stopped it.
   The Agent records the workload id before it answers, known or not, and refuses every later deployment
   of it, including one that was still waiting.
+- **A `Lost` workload is looked at again** (added 2026-12-24), every 20 seconds for a container and 15
+  for a VM, not only when the Agent starts. If it runs it is taken back as `recover()` does, if it is
+  stopped it becomes `Failed`, and with no answer it stays `Lost`.
 - **A tenant's stop of a failed workload deletes what was kept** (added 2026-12-24). The Control Plane
   records it and sends a plain `Stop` at each sweep until the Agent answers, also to an Agent that was
   away. `Stop` fails while the container could not be removed, so that it is sent again.
