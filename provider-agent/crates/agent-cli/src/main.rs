@@ -5692,3 +5692,24 @@ mod bond_state_access_tests {
         assert!(bond_marker_notice(agent_core::ChainMode::Off, &access).is_none());
     }
 }
+
+#[cfg(test)]
+mod replica_certificate_checks {
+    use super::{ensure_certificate_account, resolve_issued_at};
+
+    #[test]
+    fn only_the_providers_own_account_is_accepted() {
+        // QG45
+        assert!(ensure_certificate_account([1; 32], [1; 32]).is_ok());
+        assert!(ensure_certificate_account([1; 32], [2; 32]).is_err());
+    }
+
+    #[test]
+    fn issued_at_defaults_to_now_and_refuses_the_future() {
+        // QG46
+        assert_eq!(resolve_issued_at(None, 1_000).unwrap(), 1_000);
+        assert_eq!(resolve_issued_at(Some(1_300), 1_000).unwrap(), 1_300);
+        assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
+        assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
+    }
+}
