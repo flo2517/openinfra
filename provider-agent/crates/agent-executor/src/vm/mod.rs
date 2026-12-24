@@ -36,10 +36,11 @@ use agent_core::ExecutorSettings;
 use async_trait::async_trait;
 use image::ImageFetcher;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -131,6 +132,48 @@ pub struct VmExecutor {
     settings: ExecutorSettings,
     image_fetcher: Arc<dyn ImageFetcher>,
     operation_lock: Mutex<()>,
+    /// Image downloads in progress, by workload. A stop fires its entry.
+    downloads: Downloads,
+    /// How many image downloads may run at once across all workloads.
+    download_slots: Semaphore,
+}
+
+/// Image downloads in progress, by workload id. Each value is the sender a
+/// stop uses to cancel that workload's download.
+type Downloads = std::sync::Mutex<HashMap<String, Arc<watch::Sender<bool>>>>;
+
+/// At most this many image downloads run at once, so a burst of deploys
+/// cannot fill the disk or the link.
+const MAX_CONCURRENT_IMAGE_DOWNLOADS: usize = 2;
+
+/// Holds one workload's place in `Downloads` for as long as its download
+/// (or the rest of its deploy) is in progress.
+struct DownloadClaim<'a> {
+    downloads: &'a Downloads,
+    workload_id: String,
+    cancel: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for DownloadClaim<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(&self.workload_id)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.cancel))
+        {
+            map.remove(&self.workload_id);
+        }
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 impl VmExecutor {
@@ -172,6 +215,8 @@ impl VmExecutor {
             settings,
             image_fetcher,
             operation_lock: Mutex::new(()),
+            downloads: std::sync::Mutex::new(HashMap::new()),
+            download_slots: Semaphore::new(MAX_CONCURRENT_IMAGE_DOWNLOADS),
         })
     }
 
@@ -325,10 +370,14 @@ impl VmExecutor {
         Ok(())
     }
 
-    pub async fn deploy(&self, request: VmDeployRequest) -> Result<String, ExecutorError> {
-        self.check_vm_workloads_enabled()?;
-        let _guard = self.operation_lock.lock().await;
-        let candidate = self.validate(&request)?;
+    /// Runs under the operation lock. Validates and reserves the workload
+    /// and answers the cases that need no image: `Some(handle)` when the VM
+    /// is already running; `None` when the image must be fetched first.
+    async fn plan_deploy(
+        &self,
+        request: &VmDeployRequest,
+    ) -> Result<Option<String>, ExecutorError> {
+        let candidate = self.validate(request)?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_vm_workloads)?;
@@ -363,38 +412,169 @@ impl VmExecutor {
                     self.apply_rate_limit_if_needed(&mut record, &handle).await;
                     record.phase = WorkloadPhase::Running;
                     self.state.store_workload(&record)?;
-                    return Ok(handle);
+                    return Ok(Some(handle));
                 }
                 if record.phase == WorkloadPhase::Stopped {
                     return Err(ExecutorError::StateConfirmation(handle));
                 }
             }
         }
+        // The record is Starting from here, so the deploy in progress is
+        // visible to the state while its image downloads.
+        if record.phase != WorkloadPhase::Starting {
+            record.phase = WorkloadPhase::Starting;
+            self.state.store_workload(&record)?;
+        }
+        Ok(None)
+    }
 
-        // ADR-033 §4: fetched and digest-verified before any engine call
-        // -- never after, mirroring the Docker-side image-pull-before-
-        // create ordering, but here the verification is the boot-safety
-        // gate itself (Docker's own registry already enforces content
-        // addressing by digest; a qcow2 blob over plain HTTPS has no
-        // such built-in guarantee).
-        let image_path = match image::fetch_and_verify_image(
-            self.image_fetcher.as_ref(),
-            &self.settings.vm_image_cache_dir,
-            &request.vm_image_url,
-            &request.vm_image_sha256,
-        )
-        .await
-        {
+    /// Fetches and verifies the image without holding the operation lock.
+    /// Stops at once when the workload is stopped, and when its lease ends.
+    async fn fetch_image(
+        &self,
+        request: &VmDeployRequest,
+        claim: &DownloadClaim<'_>,
+    ) -> Result<PathBuf, ExecutorError> {
+        // A lease that had already ended before the download began is not
+        // cut off here: enforce_lease_expiry handles it as before. Only a
+        // lease that ends during the download cancels it.
+        let live_at_start = request.lease_end > now_unix();
+        let lease_timer = async {
+            if live_at_start {
+                let remaining = u64::try_from(request.lease_end - now_unix()).unwrap_or(0);
+                tokio::time::sleep(Duration::from_secs(remaining)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut cancel = claim.cancel.subscribe();
+        let download = async {
+            let _slot = self.download_slots.acquire().await.map_err(|_| {
+                ExecutorError::Engine("image download slots are closed".to_string())
+            })?;
+            image::fetch_and_verify_image(
+                self.image_fetcher.as_ref(),
+                &self.settings.vm_image_cache_dir,
+                &request.vm_image_url,
+                &request.vm_image_sha256,
+            )
+            .await
+        };
+        tokio::select! {
+            // A stop cancels first, so a download that is ready at the same
+            // moment does not outlive its workload's stop.
+            biased;
+            _ = cancel.wait_for(|stopped| *stopped) => Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was stopped while its image was downloading",
+                request.workload_id
+            ))),
+            _ = lease_timer => Err(ExecutorError::InvalidRequest(format!(
+                "the lease of workload {} ended while its image was downloading",
+                request.workload_id
+            ))),
+            result = download => result,
+        }
+    }
+
+    /// Registers this deploy's download. A second deploy of the same
+    /// workload while one is in progress is refused.
+    fn claim_download(&self, workload_id: &str) -> Result<DownloadClaim<'_>, ExecutorError> {
+        let mut map = self
+            .downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.contains_key(workload_id) {
+            return Err(ExecutorError::Engine(format!(
+                "workload {workload_id} is already being deployed; try again"
+            )));
+        }
+        let cancel = Arc::new(watch::channel(false).0);
+        map.insert(workload_id.to_string(), Arc::clone(&cancel));
+        Ok(DownloadClaim {
+            downloads: &self.downloads,
+            workload_id: workload_id.to_string(),
+            cancel,
+        })
+    }
+
+    /// Fires a stop's cancel for this workload's download, if one is running.
+    /// Called before the stop takes the operation lock, so a download never
+    /// delays a stop.
+    fn cancel_download(&self, workload_id: &str) {
+        let map = self
+            .downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cancel) = map.get(workload_id) {
+            let _ = cancel.send_replace(true);
+        }
+    }
+
+    pub async fn deploy(&self, request: VmDeployRequest) -> Result<String, ExecutorError> {
+        self.check_vm_workloads_enabled()?;
+        let live_at_start = request.lease_end > now_unix();
+        let (already_running, claim) = {
+            let _guard = self.operation_lock.lock().await;
+            let claim = self.claim_download(&request.workload_id)?;
+            (self.plan_deploy(&request).await?, claim)
+        };
+        if let Some(handle) = already_running {
+            return Ok(handle);
+        }
+        // ADR-033 §4: fetched and digest-verified before any engine call.
+        // The download runs without the operation lock: a slow image must
+        // not hold up stops of other workloads, and a stop of this one
+        // cancels it.
+        let image_path = match self.fetch_image(&request, &claim).await {
             Ok(image_path) => image_path,
             Err(error) => {
-                if record.vm_handle.is_none() {
-                    record.phase = WorkloadPhase::Failed;
-                    self.state.store_workload(&record)?;
+                let _guard = self.operation_lock.lock().await;
+                drop(claim);
+                if let Ok(mut current) = self.state.workload(&request.workload_id) {
+                    if current.vm_handle.is_none() && current.phase != WorkloadPhase::Stopped {
+                        current.phase = WorkloadPhase::Failed;
+                        if let Err(store_error) = self.state.store_workload(&current) {
+                            warn!(%store_error, "could not record the failed VM deploy");
+                        }
+                    }
                 }
                 return Err(error);
             }
         };
+        let _guard = self.operation_lock.lock().await;
+        // A stop may have fired after the download finished, and a record that
+        // is Failed but still has a VM does not show it: the cancel is read here.
+        if *claim.cancel.borrow() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was stopped while its image was downloading",
+                request.workload_id
+            )));
+        }
+        drop(claim);
+        let record = self.state.workload(&request.workload_id)?;
+        if live_at_start && request.lease_end <= now_unix() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the lease of workload {} ended while its image was downloading",
+                request.workload_id
+            )));
+        }
+        if record.phase == WorkloadPhase::Stopped {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was stopped while its image was downloading",
+                request.workload_id
+            )));
+        }
+        self.finish_deploy(&request, record, image_path).await
+    }
 
+    /// Creates, starts and confirms the VM, once its image is in the cache.
+    /// Runs under the operation lock, on a record read again after the download.
+    async fn finish_deploy(
+        &self,
+        request: &VmDeployRequest,
+        mut record: WorkloadRecord,
+        image_path: PathBuf,
+    ) -> Result<String, ExecutorError> {
         let handle = match record.vm_handle.clone() {
             Some(handle) => handle,
             None => {
@@ -456,6 +636,7 @@ impl VmExecutor {
     }
 
     pub async fn stop(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        self.cancel_download(workload_id);
         let _guard = self.operation_lock.lock().await;
         let mut record = match self.state.workload(workload_id) {
             Ok(record) => record,
@@ -1106,6 +1287,188 @@ mod tests {
             Arc::new(FakeImageFetcher { bytes: image_bytes }),
         )
         .expect("executor")
+    }
+
+    /// An image fetcher that announces its start and then waits until
+    /// released -- or until its download is dropped by a cancel.
+    struct BlockingFetcher {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        bytes: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl ImageFetcher for BlockingFetcher {
+        async fn fetch(&self, _url: &str) -> Result<Vec<u8>, ExecutorError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(self.bytes.clone())
+        }
+    }
+
+    fn blocking_executor(
+        engine: Arc<FakeVmEngine>,
+        path: &std::path::Path,
+        fetcher: BlockingFetcher,
+        cache_dir: PathBuf,
+    ) -> VmExecutor {
+        let settings = ExecutorSettings {
+            max_vm_workloads: 4,
+            vm_image_cache_dir: cache_dir,
+            ..Default::default()
+        };
+        VmExecutor::with_engine(
+            engine,
+            crate::tests::open_local_state(path),
+            settings,
+            Arc::new(fetcher),
+        )
+        .expect("executor")
+    }
+
+    /// While one workload's image downloads, a stop of another workload
+    /// completes at once: the download holds no lock.
+    #[tokio::test]
+    async fn a_download_does_not_delay_another_workloads_stop() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = Arc::new(blocking_executor(
+            engine.clone(),
+            directory.path(),
+            BlockingFetcher {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                bytes,
+            },
+            cache,
+        ));
+        let deploying = Uuid::new_v4();
+        let deploy_request = request(deploying, Uuid::new_v4(), &digest);
+        let deploy = tokio::spawn({
+            let vm_executor = Arc::clone(&vm_executor);
+            async move { vm_executor.deploy(deploy_request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the download starts");
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            vm_executor.stop(&Uuid::new_v4().to_string()),
+        )
+        .await
+        .expect("another workload's stop is not held by the download")
+        .expect("stop");
+
+        release.notify_one();
+        deploy.await.expect("join").expect("the deploy finishes");
+        assert_eq!(engine.created.lock().expect("created lock").len(), 1);
+        let _ = deploying;
+    }
+
+    /// A stop of the workload whose image is downloading cancels the
+    /// download: no VM is created and the image is not cached.
+    #[tokio::test]
+    async fn a_stop_cancels_the_download_of_its_own_workload() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = Arc::new(blocking_executor(
+            engine.clone(),
+            directory.path(),
+            BlockingFetcher {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                bytes,
+            },
+            cache.clone(),
+        ));
+        let workload = Uuid::new_v4();
+        let deploy_request = request(workload, Uuid::new_v4(), &digest);
+        let deploy = tokio::spawn({
+            let vm_executor = Arc::clone(&vm_executor);
+            async move { vm_executor.deploy(deploy_request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the download starts");
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            vm_executor.stop(&workload.to_string()),
+        )
+        .await
+        .expect("the stop is not held by the download")
+        .expect("stop");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), deploy)
+            .await
+            .expect("the cancelled deploy ends")
+            .expect("join");
+        assert!(outcome.is_err(), "the cancelled deploy fails");
+        assert!(engine.created.lock().expect("created lock").is_empty());
+        assert!(!cache.join(format!("{digest}.qcow2")).exists());
+        let record = vm_executor
+            .state
+            .workload(&workload.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+        drop(release);
+    }
+
+    /// A second deploy of a workload whose image is downloading is refused,
+    /// and the first deploy still finishes.
+    #[tokio::test]
+    async fn a_second_deploy_of_a_downloading_workload_is_refused() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = Arc::new(blocking_executor(
+            engine.clone(),
+            directory.path(),
+            BlockingFetcher {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                bytes,
+            },
+            cache,
+        ));
+        let workload = Uuid::new_v4();
+        let first_request = request(workload, Uuid::new_v4(), &digest);
+        let first = tokio::spawn({
+            let vm_executor = Arc::clone(&vm_executor);
+            async move { vm_executor.deploy(first_request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the download starts");
+
+        let second = vm_executor
+            .deploy(request(workload, Uuid::new_v4(), &digest))
+            .await;
+        match second {
+            Err(ExecutorError::Engine(message)) => {
+                assert!(message.contains("try again"), "{message}")
+            }
+            other => panic!("expected a try-again answer, got {other:?}"),
+        }
+
+        release.notify_one();
+        first
+            .await
+            .expect("join")
+            .expect("the first deploy finishes");
+        assert_eq!(engine.created.lock().expect("created lock").len(), 1);
     }
 
     #[tokio::test]
