@@ -325,6 +325,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: None,
+                    first_lease_end: None,
                     gpu_devices: Vec::new(),
                     volume_mounts: Vec::new(),
                     volume_uuid: None,

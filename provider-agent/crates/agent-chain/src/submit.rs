@@ -1152,6 +1152,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(17_000_003_600),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
