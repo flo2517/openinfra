@@ -125,7 +125,9 @@ impl VmmTransport for UnixSocketTransport {
         body: Option<Vec<u8>>,
     ) -> Result<(u16, Vec<u8>), ExecutorError> {
         let client: Client<hyperlocal::UnixConnector> = Client::unix();
-        let uri: hyper::Uri = hyperlocal::Uri::new(&self.socket_path, path).into();
+        // cloud-hypervisor serves its API under /api/v1; the paths the engine names are relative to it.
+        let api_path = format!("/api/v1{path}");
+        let uri: hyper::Uri = hyperlocal::Uri::new(&self.socket_path, &api_path).into();
         let body_bytes = body.unwrap_or_default();
         let has_body = !body_bytes.is_empty();
         let mut builder = Request::builder().method(method).uri(uri);
@@ -2052,7 +2054,7 @@ mod tests {
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<HyperBody>| {
                     let _ = &socket_path;
                     async move {
-                        assert_eq!(req.uri().path(), "/vm.info");
+                        assert_eq!(req.uri().path(), "/api/v1/vm.info");
                         Ok::<_, hyper::Error>(
                             Response::builder()
                                 .status(200)
