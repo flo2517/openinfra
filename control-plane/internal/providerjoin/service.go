@@ -14,16 +14,20 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -108,6 +112,9 @@ type Repository interface {
 	// CountPendingChallenges counts the unconsumed, unexpired challenges: all of them,
 	// and those for publicKey.
 	CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (total, forKey int, err error)
+	// ChallengeByBeginRequest returns the challenge an earlier BeginJoin with this request id
+	// stored, if there is one, whatever its state.
+	ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error)
 	GetChallenge(context.Context, string) (Challenge, error)
 	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
 	// nothing, for a revoked provider.
@@ -167,6 +174,15 @@ type EventExporter interface {
 
 type Service struct {
 	controlplanev1.UnimplementedControlPlaneServiceServer
+	// trustedProxies decides which caller address a per-source limit counts (see clientaddr).
+	trustedProxies clientaddr.Trusted
+	// allowInternalEndpoints lets an agent_endpoint name a private or loopback address. Off in
+	// production; only the dev stack turns it on.
+	allowInternalEndpoints bool
+	// sourceMu guards openBySource: expiry times of the open challenges each source started.
+	// It is per process, so each Control Plane counts its own callers.
+	sourceMu           sync.Mutex
+	openBySource       map[string][]time.Time
 	repository         Repository
 	heartbeats         HeartbeatStore
 	registrar          ProviderRegistrar
@@ -255,6 +271,17 @@ func NewService(repository Repository, heartbeats HeartbeatStore, registrar Prov
 	}
 }
 
+// maxPendingChallengesPerSource caps the open challenges one caller address may hold. An IPv6
+// caller is counted by its /64, so one host cannot multiply it.
+const maxPendingChallengesPerSource = 16
+
+// SetTrustedProxies sets the proxies whose X-Forwarded-For lines name the caller (see clientaddr).
+func (s *Service) SetTrustedProxies(trusted clientaddr.Trusted) { s.trustedProxies = trusted }
+
+// SetAllowInternalAgentEndpoints lets agent endpoints name private or loopback addresses.
+// Leave it off outside the dev stack.
+func (s *Service) SetAllowInternalAgentEndpoints(allowed bool) { s.allowInternalEndpoints = allowed }
+
 // Caps on the join challenges that are still open. A legitimate join needs one
 // challenge at a time, so these are far above normal use.
 const (
@@ -263,7 +290,7 @@ const (
 )
 
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
-	if err := validateBeginJoin(request); err != nil {
+	if err := validateBeginJoin(request, s.allowInternalEndpoints); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
@@ -275,15 +302,27 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 	// Each challenge a caller starts is stored until it expires: without these caps, one caller
 	// (or a few keys) could fill the table with challenges nobody completes.
 	now := s.now().UTC()
-	if err := s.repository.PruneExpiredChallenges(ctx, now); err != nil {
-		return nil, repositoryError(err)
-	}
-	total, forKey, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
+	// A repeat of a request that already has a challenge gets that challenge back, even when the
+	// caps are full: it adds nothing to the open set.
+	_, replay, err := s.repository.ChallengeByBeginRequest(ctx, request.RequestId)
 	if err != nil {
 		return nil, repositoryError(err)
 	}
-	if forKey >= maxPendingChallengesPerKey || total >= maxPendingChallenges {
-		return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges, retry after they expire")
+	source := s.sourceKey(ctx)
+	if !replay {
+		if err := s.repository.PruneExpiredChallenges(ctx, now); err != nil {
+			return nil, repositoryError(err)
+		}
+		total, forKey, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
+		if err != nil {
+			return nil, repositoryError(err)
+		}
+		if forKey >= maxPendingChallengesPerKey || total >= maxPendingChallenges {
+			return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges, retry after they expire")
+		}
+		if !s.sourceHasRoom(source, now) {
+			return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges from this address, retry after they expire")
+		}
 	}
 	challenge := Challenge{
 		ChallengeID:     uuid.NewString(),
@@ -302,6 +341,9 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 	if err != nil {
 		return nil, repositoryError(err)
 	}
+	if stored.ChallengeID == challenge.ChallengeID {
+		s.noteOpenChallenge(source, stored.ExpiresAt)
+	}
 	return &controlplanev1.BeginJoinResponse{
 		ChallengeId:    stored.ChallengeID,
 		ChallengeNonce: bytes.Clone(stored.Nonce),
@@ -310,6 +352,56 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		// i.e. when CompleteJoin could verify a bound signature on it.
 		TlsChannelBindingSupported: s.hasChannelBinding(ctx),
 	}, nil
+}
+
+// sourceKey is the caller address a per-source limit counts, read through the trusted-proxy
+// rule. Empty when the call has no peer (in-process calls), which the per-source limit skips.
+func (s *Service) sourceKey(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.Addr == nil {
+		return ""
+	}
+	var forwarded []string
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		forwarded = md.Get("x-forwarded-for")
+	}
+	ip := s.trustedProxies.IPFor(p.Addr.String(), forwarded)
+	return s.trustedProxies.KeyFor(ip)
+}
+
+// sourceHasRoom reports whether source may open another challenge at now, and drops the expired
+// entries it looks at. An empty source is not limited.
+func (s *Service) sourceHasRoom(source string, now time.Time) bool {
+	if source == "" {
+		return true
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	open := s.openBySource[source][:0]
+	for _, expiry := range s.openBySource[source] {
+		if expiry.After(now) {
+			open = append(open, expiry)
+		}
+	}
+	if len(open) == 0 {
+		delete(s.openBySource, source)
+	} else {
+		s.openBySource[source] = open
+	}
+	return len(open) < maxPendingChallengesPerSource
+}
+
+// noteOpenChallenge records a new challenge for source until it expires.
+func (s *Service) noteOpenChallenge(source string, expiry time.Time) {
+	if source == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.openBySource == nil {
+		s.openBySource = make(map[string][]time.Time)
+	}
+	s.openBySource[source] = append(s.openBySource[source], expiry)
 }
 
 // hasChannelBinding reports whether the connection ctx arrived on can supply an
@@ -673,7 +765,7 @@ func validateHeartbeat(request *controlplanev1.ReportHeartbeatRequest, now time.
 	return nil
 }
 
-func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
+func validateBeginJoin(request *controlplanev1.BeginJoinRequest, allowInternal bool) error {
 	if request == nil {
 		return errors.New("request is required")
 	}
@@ -703,7 +795,7 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		// An address literal must be a public one: a provider must not steer the
 		// Control Plane or its validators at this host's own private or loopback services.
 		// Host names are not resolved here; that is a known limit.
-		if ip := net.ParseIP(endpoint.Hostname()); ip != nil && internalAddress(ip) {
+		if ip := net.ParseIP(endpoint.Hostname()); ip != nil && !allowInternal && internalAddress(ip) {
 			return errors.New("agent_endpoint must not be a private, loopback or link-local address")
 		}
 	}

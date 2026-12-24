@@ -136,6 +136,11 @@ func (r *memoryRepository) CountPendingChallenges(_ context.Context, publicKey [
 	return total, forKey, nil
 }
 
+func (r *memoryRepository) ChallengeByBeginRequest(_ context.Context, requestID string) (Challenge, bool, error) {
+	challenge, ok := r.byBeginID[requestID]
+	return challenge, ok, nil
+}
+
 func (r *memoryRepository) CreateOrGetChallenge(_ context.Context, candidate Challenge) (Challenge, error) {
 	if stored, ok := r.byBeginID[candidate.BeginRequestID]; ok {
 		if stored.RequestHash != candidate.RequestHash {

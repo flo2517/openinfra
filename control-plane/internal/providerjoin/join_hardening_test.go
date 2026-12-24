@@ -1,14 +1,20 @@
 package providerjoin
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/clientaddr"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
@@ -107,5 +113,119 @@ func TestBeginJoinCapsOpenChallengesInTotal(t *testing.T) {
 	}
 	if err := joinBegin(t, service, newFreshKey(t), ""); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("a new key with the table full: want ResourceExhausted, got %v", err)
+	}
+}
+
+// joinFrom begins a join as a caller at remote, with forwarded lines in the gRPC metadata.
+func joinFrom(t *testing.T, service *Service, remote string, forwarded []string, publicKey []byte, requestID string) (*controlplanev1.BeginJoinResponse, error) {
+	t.Helper()
+	addr, err := net.ResolveTCPAddr("tcp", remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := peer.NewContext(context.Background(), &peer.Peer{Addr: addr})
+	if len(forwarded) > 0 {
+		ctx = metadata.NewIncomingContext(ctx, metadata.MD{"x-forwarded-for": forwarded})
+	}
+	return service.BeginJoin(ctx, &controlplanev1.BeginJoinRequest{
+		RequestId: requestID, PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+	})
+}
+
+// A caller address may hold at most maxPendingChallengesPerSource open challenges.
+func TestBeginJoinCapsOpenChallengesPerSourceAddress(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	for i := 0; i < maxPendingChallengesPerSource; i++ {
+		if _, err := joinFrom(t, service, "203.0.113.7:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
+			t.Fatalf("begin %d from one address: %v", i+1, err)
+		}
+	}
+	if _, err := joinFrom(t, service, "203.0.113.7:4001", nil, newFreshKey(t), uuid.NewString()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("one more from the same address: want ResourceExhausted, got %v", err)
+	}
+	if _, err := joinFrom(t, service, "203.0.113.8:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
+		t.Fatalf("another address must still join: %v", err)
+	}
+}
+
+// An IPv6 caller is counted by its /64: changing the low bits does not get a new allowance.
+func TestBeginJoinCountsIPv6SourcesByPrefix(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	for i := 0; i < maxPendingChallengesPerSource; i++ {
+		remote := fmt.Sprintf("[2001:db8:1:2::%x]:4000", i+1)
+		if _, err := joinFrom(t, service, remote, nil, newFreshKey(t), uuid.NewString()); err != nil {
+			t.Fatalf("begin %d from one /64: %v", i+1, err)
+		}
+	}
+	if _, err := joinFrom(t, service, "[2001:db8:1:2::ffff]:4000", nil, newFreshKey(t), uuid.NewString()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("another address in the same /64: want ResourceExhausted, got %v", err)
+	}
+	if _, err := joinFrom(t, service, "[2001:db8:1:3::1]:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
+		t.Fatalf("another /64 must still join: %v", err)
+	}
+}
+
+// The forwarded address counts only behind a trusted proxy; a direct caller cannot pick its own.
+func TestBeginJoinReadsTheSourceThroughTheTrustedProxyRule(t *testing.T) {
+	trusted, err := clientaddr.Parse("10.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	service.SetTrustedProxies(trusted)
+	for i := 0; i < maxPendingChallengesPerSource; i++ {
+		if _, err := joinFrom(t, service, "10.0.0.1:4000", []string{"198.51.100.9"}, newFreshKey(t), uuid.NewString()); err != nil {
+			t.Fatalf("begin %d behind the proxy: %v", i+1, err)
+		}
+	}
+	if _, err := joinFrom(t, service, "10.0.0.1:4001", []string{"198.51.100.9"}, newFreshKey(t), uuid.NewString()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("the forwarded client is capped: want ResourceExhausted, got %v", err)
+	}
+	// The same header from a caller that is not a trusted proxy is ignored: the caller is its own address.
+	if _, err := joinFrom(t, service, "203.0.113.20:4000", []string{"198.51.100.9"}, newFreshKey(t), uuid.NewString()); err != nil {
+		t.Fatalf("an untrusted caller's header must not count against the forwarded client: %v", err)
+	}
+}
+
+// A repeat of a request that already has a challenge returns it even when the caps are full.
+var replayRequestID = uuid.NewString()
+
+func TestBeginJoinReplayReturnsTheFirstAnswerWhenFull(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	key := newFreshKey(t)
+	first, err := joinFrom(t, service, "203.0.113.30:4000", nil, key, replayRequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < maxPendingChallengesPerKey; i++ {
+		if _, err := joinFrom(t, service, "203.0.113.31:4000", nil, key, uuid.NewString()); err != nil {
+			t.Fatalf("filling the key's cap: %v", err)
+		}
+	}
+	if _, err := joinFrom(t, service, "203.0.113.32:4000", nil, key, uuid.NewString()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("the key is full: want ResourceExhausted, got %v", err)
+	}
+	again, err := joinFrom(t, service, "203.0.113.30:4000", nil, key, replayRequestID)
+	if err != nil {
+		t.Fatalf("a repeat of an earlier request must not be refused: %v", err)
+	}
+	if again.ChallengeId != first.ChallengeId || !bytes.Equal(again.ChallengeNonce, first.ChallengeNonce) {
+		t.Fatal("a repeat must return the first challenge, not a new one")
+	}
+}
+
+// Private agent endpoints are refused by default and accepted only when the dev stack allows them.
+func TestInternalAgentEndpointIsAllowedOnlyWhenEnabled(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	if err := joinBegin(t, service, newFreshKey(t), "https://10.0.0.5:443"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("default: a private endpoint must be refused, got %v", err)
+	}
+	service.SetAllowInternalAgentEndpoints(true)
+	if err := joinBegin(t, service, newFreshKey(t), "https://10.0.0.5:443"); err != nil {
+		t.Fatalf("enabled: a private endpoint must be accepted: %v", err)
 	}
 }

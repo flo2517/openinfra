@@ -55,6 +55,18 @@ func (r *PostgresRepository) CountPendingChallenges(ctx context.Context, publicK
 	return total, forKey, nil
 }
 
+// ChallengeByBeginRequest returns the challenge stored for a BeginJoin request id, if any.
+func (r *PostgresRepository) ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error) {
+	challenge, err := r.challengeByBeginRequestID(ctx, requestID)
+	if errors.Is(err, ErrChallengeNotFound) {
+		return Challenge{}, false, nil
+	}
+	if err != nil {
+		return Challenge{}, false, err
+	}
+	return challenge, true, nil
+}
+
 func (r *PostgresRepository) CreateOrGetChallenge(ctx context.Context, candidate Challenge) (Challenge, error) {
 	command, err := r.pool.Exec(ctx, `
 		INSERT INTO provider_join_challenges (
