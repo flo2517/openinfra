@@ -11,6 +11,7 @@ import (
 
 	"github.com/openinfra/network/internal/gateway"
 	"github.com/openinfra/network/internal/gatewaychain"
+	"github.com/openinfra/network/internal/ownname"
 )
 
 // chainReads is what the command reads from the chain: the lease reads of gatewaychain
@@ -28,6 +29,14 @@ type settings struct {
 	dev                                     bool
 	intakeAddr, routeAddr, sniAddr, sniName string
 	revisionsFile                           string
+	// Own-domain intake (ADR-082 Amendment 1). Off by default: nothing listens for it and no
+	// name opens. ownRecordCheck and ownCNAMECheck are the DNS lookups; nil opens nothing.
+	ownDomain      bool
+	ownAddr        string
+	ownSuffix      string
+	ownStateFile   string
+	ownRecordCheck gateway.OwnRecordCheck
+	ownCNAMECheck  gateway.OwnCNAMECheck
 }
 
 // app is one running gateway: the intake, the route, the builder and the optional SNI listener.
@@ -38,6 +47,9 @@ type app struct {
 	builder   *gateway.RouteBuilder
 	sni       *gateway.SNIListener
 	revisions *gateway.RevisionStore
+	own       *gateway.OwnIntake
+	ownLn     net.Listener
+	ownTable  *ownname.Table
 }
 
 // proberFor builds the endpoint prober for a route. The command uses gateway.NewProberFor;
@@ -90,7 +102,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	if err != nil {
 		return nil, err
 	}
-	head, err := gateway.NewSharedHead(func(ctx context.Context) (string, uint64, error) {
+	readHead := func(ctx context.Context) (string, uint64, error) {
 		hash, err := chain.ReadHead(ctx)
 		if err != nil {
 			return "", 0, err
@@ -100,11 +112,40 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			return "", 0, err
 		}
 		return hash, number, nil
-	})
+	}
+	head, err := gateway.NewSharedHead(readHead)
 	if err != nil {
 		return nil, err
 	}
 	builder.WithHead(head)
+	var own *gateway.OwnIntake
+	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix, func(uint64) bool { return false }, func(string) {})
+	if s.ownDomain {
+		if s.ownAddr == "" {
+			return nil, errors.New("--own-domain needs --own-addr")
+		}
+		own, err = gateway.NewOwnIntake(gateway.OwnIntakeConfig{
+			Enabled:     true,
+			Gateway:     s.account,
+			OwnGenesis:  s.genesis,
+			Leases:      gatewaychain.Leases{Chain: chain},
+			Head:        readHead,
+			PresentKey:  gatewaychain.OwnPresentKey(chain),
+			RecordCheck: s.ownRecordCheck,
+			CNAMECheck:  s.ownCNAMECheck,
+			// No live check is wired yet, so the table serves nothing (fail closed).
+			Table: ownTable,
+			// A clear answer that the lease is over drops the route and closes its names (DN29).
+			LeaseOver: builder.LeaseOver,
+			LeasePort: gatewaychain.LeasePorts{Chain: chain, Records: records, Genesis: s.genesis, Now: now, AllowLoopback: s.dev}.Port,
+			StatePath: s.ownStateFile,
+			Now:       now,
+		})
+		if err != nil {
+			return nil, err
+		}
+		builder.WithLeaseEnd(func(lease uint64) { own.LeaseEnded(lease) })
+	}
 	revisions, err := gateway.OpenRevisionStore(s.revisionsFile, now)
 	if err != nil {
 		return nil, err
@@ -126,7 +167,16 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		_ = revisions.Close()
 		return nil, err
 	}
-	a := &app{intake: intake, intakeLn: ln, gw: gw, builder: builder, revisions: revisions}
+	a := &app{intake: intake, intakeLn: ln, gw: gw, builder: builder, revisions: revisions, own: own, ownTable: ownTable}
+	if own != nil {
+		oln, err := net.Listen("tcp", s.ownAddr)
+		if err != nil {
+			_ = revisions.Close()
+			_ = ln.Close()
+			return nil, err
+		}
+		a.ownLn = oln
+	}
 	if s.sniAddr != "" {
 		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr})
 		if err != nil {
@@ -153,6 +203,10 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	go func() { errs <- a.intake.Serve(ctx, a.intakeLn) }()
 	go func() { errs <- a.gw.Serve(ctx) }()
 	go func() { errs <- a.builder.Run(ctx, gateway.DefaultRefreshInterval, randFloat) }()
+	if a.own != nil {
+		go func() { errs <- http.Serve(a.ownLn, a.own.Handler()) }()
+		go a.own.Run(ctx)
+	}
 	if a.sni != nil {
 		go func() { errs <- a.sni.Serve(ctx) }()
 	}
