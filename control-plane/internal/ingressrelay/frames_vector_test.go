@@ -2,11 +2,14 @@ package ingressrelay
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"os"
 	"testing"
+	"time"
 )
 
 // The frame vector (RW4): the Agent's set, remove and check frames as the relay reads them, with
@@ -94,5 +97,40 @@ func TestTheCommittedFramesVectorIsReproduced(t *testing.T) {
 	}
 	if l.Container != v.Container || l.Expires != 1798003600 || l.ContainerPort != 8080 {
 		t.Fatalf("set frame reads as %+v", l)
+	}
+}
+
+// RL2: a check whose write cannot finish closes the link, so no later frame is misread.
+func TestAFailedCheckWriteClosesTheLink(t *testing.T) {
+	gwSide, agentSide := net.Pipe()
+	defer agentSide.Close()
+	l := &link{conn: gwSide, waiting: map[uint64]chan bool{}}
+	l.relay = New(Limits{CheckTimeout: 50 * time.Millisecond}, l)
+	agentSide.Close() // the write cannot finish
+	if _, err := l.Check(context.Background(), 9, "c-9", "10.88.0.5:8080"); err == nil {
+		t.Fatal("a check over a dead link answered")
+	}
+	if _, err := gwSide.Write([]byte{1}); err == nil {
+		t.Fatal("the link stayed open after a failed check write")
+	}
+}
+
+// RL1: a refused set drops the old line of its gateway.
+func TestARefusedSetDropsTheOldLine(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	if err := h.relay.SetLine(h.line(8)); err != nil {
+		t.Fatal(err)
+	}
+	expired := h.line(8)
+	expired.Expires = time.Now().Unix() - 1
+	if err := h.relay.SetLine(expired); err != ErrRefused {
+		t.Fatalf("an expired set = %v, want ErrRefused", err)
+	}
+	h.relay.RemoveGateway(8, expired.Gateway) // what the link does on a refused set (RL1)
+	h.relay.mu.Lock()
+	_, still := h.relay.entries[lineKey{lease: 8, gateway: expired.Gateway}]
+	h.relay.mu.Unlock()
+	if still {
+		t.Fatal("the old line survived a refused set")
 	}
 }
