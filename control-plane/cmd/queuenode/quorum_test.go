@@ -378,6 +378,11 @@ func TestOneForkDoesNotStopTheQueue(t *testing.T) {
 	if _, err := env.send(t, 1, "one"); err != nil {
 		t.Fatal(err)
 	}
+	// The send returns at W, while the other replicas may still be storing sequence 1. Wait for them
+	// before writing sequence 2 straight to replica 0: a replica that lacks sequence 1 refuses a gap.
+	if !env.sp.Drain(5 * time.Second) {
+		t.Fatal("the calls for sequence 1 did not finish in time")
+	}
 	// Give replica 0 a different entry at sequence 2, signed by the same producer.
 	var liarPrev [32]byte
 	liarEntry := queueentry.Entry{QueueID: env.queueID[:], ProducerKey: compositesig.ShortID(env.producer.PublicKey()), Sequence: 2,
