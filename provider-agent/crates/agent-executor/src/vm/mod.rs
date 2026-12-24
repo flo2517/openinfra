@@ -626,6 +626,7 @@ impl VmExecutor {
         if record.phase == WorkloadPhase::Stopped {
             return Ok(());
         }
+        self.disown_stale_handle(&mut record)?;
         // VH12: a VM record without a handle may still have a VMM (an Agent killed between spawn and
         // record), so the VM is removed by its key, which the workload id gives without the record.
         let Some(handle) = record.vm_handle.clone() else {
@@ -673,6 +674,10 @@ impl VmExecutor {
     /// VH21: the name the key's name file holds, if any. A file that cannot be read is an error,
     /// not "nothing here": a VMM may still run under that key.
     fn name_held_by(&self, key: &str) -> Result<Option<String>, ExecutorError> {
+        // Only a VM key has a name record; any other handle (a test double's path) holds nothing.
+        if !cloud_hypervisor::is_vm_key(key) {
+            return Ok(None);
+        }
         match std::fs::read_to_string(cloud_hypervisor::name_file(
             &self.settings.vm_sockets_dir,
             key,
@@ -683,6 +688,24 @@ impl VmExecutor {
                 "cannot read the name of VM {key}: {error}"
             ))),
         }
+    }
+
+    /// VH24: a recorded handle is this workload's only while the name its key holds is this
+    /// workload's, or none is held. Another name means the key is another VM's now, so the record
+    /// drops the handle and stores that, and the path goes on as for a record without one. This runs
+    /// before any shutdown, so no other workload's VM is shut down through a stale handle.
+    fn disown_stale_handle(&self, record: &mut WorkloadRecord) -> Result<(), ExecutorError> {
+        let Some(handle) = record.vm_handle.clone() else {
+            return Ok(());
+        };
+        if let Some(held) = self.name_held_by(&handle)? {
+            if held != format!("openinfra-{}", record.workload_id) {
+                warn!(workload_id = %record.workload_id, %handle, "the recorded VM key holds another workload's name; the handle is dropped");
+                record.vm_handle = None;
+                self.state.store_workload(&*record)?;
+            }
+        }
+        Ok(())
     }
 
     /// VH21: the one check before a recorded handle is removed, for every path that removes one. A
@@ -705,6 +728,7 @@ impl VmExecutor {
             Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
+        self.disown_stale_handle(&mut record)?;
         match record.phase {
             WorkloadPhase::Stopped => {
                 self.state.retire_workload(workload_id)?;
@@ -751,6 +775,7 @@ impl VmExecutor {
     ) -> Result<bool, ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
+        self.disown_stale_handle(&mut record)?;
         let stops = record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost;
         if let (true, Some(handle)) = (stops, record.vm_handle.as_deref()) {
             match self.shut_down(handle).await {
@@ -783,6 +808,7 @@ impl VmExecutor {
     async fn remove_kept(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
+        self.disown_stale_handle(&mut record)?;
         if let Some(handle) = record.vm_handle.take() {
             match self.remove_recorded(workload_id, &handle).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
@@ -814,6 +840,7 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
             }
+            self.disown_stale_handle(&mut record)?;
             let Some(handle) = record.vm_handle.clone() else {
                 // An Agent killed between spawn and record can leave a VMM with no handle. Its VM is
                 // removed by the name its key holds (VH19), so it does not run past its lease.
@@ -1767,6 +1794,67 @@ mod tests {
             .await
             .expect("A's recorded handle");
         assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
+    }
+
+    // VH24: a stop whose recorded key now holds another workload's VM shuts nothing down, and removes
+    // nothing. Before the fix the shutdown ran first, through the stale handle.
+    #[tokio::test]
+    async fn stop_does_not_shut_down_a_vm_its_recorded_key_no_longer_holds() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            4,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        // The record's key is now a key that holds another workload's name.
+        let stale_key = handle_for_workload(&Uuid::new_v4().to_string());
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &stale_key),
+            "openinfra-someone-else",
+        )
+        .expect("name record");
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        // The engine knows that VM as running, so a shutdown through the stale key would be recorded.
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .insert(
+                stale_key.clone(),
+                VmObservation {
+                    running: true,
+                    status: "running".to_string(),
+                },
+            );
+        record.vm_handle = Some(stale_key);
+        vm_executor.state.store_workload(&record).expect("store");
+        engine.stopped.lock().expect("stopped").clear();
+        engine.removed.lock().expect("removed").clear();
+
+        vm_executor.stop(&request.workload_id).await.expect("stop");
+
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Stopped
+        );
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
