@@ -20,6 +20,8 @@ type RouteChain interface {
 	LeaseChain
 	PresentKeyAt(ctx context.Context, head string, account [32]byte) ([32]byte, error)
 	HeaderNumberAt(ctx context.Context, head string) (uint64, error)
+	// ChainTimeAt reads the chain's clock at the head.
+	ChainTimeAt(ctx context.Context, head string) (time.Time, error)
 }
 
 // RecordFetcher reads a lease's signed endpoint record at a block (gateway.LeaseRecordClient).
@@ -84,6 +86,11 @@ func (s *RouteSource) FinalizedView(ctx context.Context, consumer, commitment [3
 		return gateway.FinalizedView{}, false, err
 	}
 	view := gateway.FinalizedView{Number: number, Hash: hash, Targets: map[uint64]gateway.Target{}}
+	chainTime, err := s.Chain.ChainTimeAt(ctx, head)
+	if err != nil {
+		return gateway.FinalizedView{}, false, err
+	}
+	view.ChainTime = chainTime
 	now := time.Now
 	if s.Now != nil {
 		now = s.Now
@@ -154,7 +161,11 @@ func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provide
 	if err == nil {
 		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
 		if err == nil {
-			t := gateway.Target{Endpoint: rec.HostPort, Port: rec.Port, Account: provider, Genesis: s.Genesis, Key: append([]byte(nil), present[:]...)}
+			// The address is the record's: host_port, P (port) and C (container_port). The key
+			// comes from the chain, never from the record (GP4).
+			t := gateway.TargetOf(rec)
+			t.Key = append([]byte(nil), present[:]...)
+			t.Fingerprint = rec.KeyFingerprint
 			// GC17: a record older than the one kept under the same key does not replace it,
 			// and the newer kept address is the one served.
 			s.mu.Lock()

@@ -25,6 +25,7 @@ deployments/local/certs/
 deployments/local/chain/
 deployments/local/sudo/
 deployments/local/validators/
+deployments/local/agent/
 **/postgres-data/
 **/redis-data/
 **/chains/
@@ -53,3 +54,8 @@ deployments/testnet/material/
 # Local go build output of the admin command (never commit)
 /control-plane/controlplane
 /control-plane/controlplane-admin
+
+# Logs of a two-machine mesh test run (tests/two-host/k8.sh)
+two-host-logs-*/
+__pycache__/
+*.pyc

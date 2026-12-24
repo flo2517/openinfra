@@ -1,6 +1,8 @@
 //! Blobs on disk (ADR-068 §2): `<root>/blobs/<tenant key>/<blob id>`, both in
 //! hex. The file system is the index; there is no database. `<blob id>.leaves`
 //! beside a blob caches its leaf hashes and is rebuilt from the blob.
+//! `<blob id>.challenge` caches the hashes of its 4 KiB challenge leaves
+//! (ADR-080), for a blob above 1 MiB that was committed.
 //!
 //! A write goes to a temporary file, is checked against the declared size and
 //! identifier, is synced, then renamed. Anything else leaves nothing behind.
@@ -16,6 +18,7 @@ use thiserror::Error;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use crate::challenge;
 use crate::merkle::{self, Hash, LEAF_BYTES};
 
 /// A tenant's storage client key: the Ed25519 public key of its TLS client
@@ -37,10 +40,11 @@ fn journal_bytes(length: u64) -> u64 {
 }
 
 /// The disk a blob of `size` bytes takes, which is what quotas count: its
-/// content and its leaf cache, each in whole blocks.
+/// content, its leaf cache and its challenge leaf cache, each in whole blocks.
 pub(crate) fn disk_bytes(size: u64) -> u64 {
-    size.div_ceil(DISK_BLOCK) * DISK_BLOCK
-        + (merkle::leaf_count(size) * 32).div_ceil(DISK_BLOCK) * DISK_BLOCK
+    let blocks = |bytes: u64| bytes.div_ceil(DISK_BLOCK) * DISK_BLOCK;
+    let challenge = blocks(size.div_ceil(challenge::LEAF_BYTES as u64) * 32);
+    blocks(size) + blocks(merkle::leaf_count(size) * 32) + challenge
 }
 
 /// What the operator allows.
@@ -274,7 +278,8 @@ impl Store {
             |tenant, size| *usage.held.entry(tenant).or_default() += disk_bytes(size),
             |path, name| {
                 // A cache whose blob is gone is a leftover too.
-                let orphan = name.ends_with(".leaves") && !path.with_extension("").exists();
+                let orphan = (name.ends_with(".leaves") || name.ends_with(".challenge"))
+                    && !path.with_extension("").exists();
                 if name.ends_with(".tmp") || orphan {
                     leftovers.push(path.to_path_buf());
                 }
@@ -333,6 +338,11 @@ impl Store {
     fn leaves_path(&self, tenant: &TenantKey, id: &Hash) -> PathBuf {
         self.directory(tenant)
             .join(format!("{}.leaves", hex::encode(id)))
+    }
+
+    fn challenge_path(&self, tenant: &TenantKey, id: &Hash) -> PathBuf {
+        self.directory(tenant)
+            .join(format!("{}.challenge", hex::encode(id)))
     }
 
     fn temporary_path(&self, tenant: &TenantKey) -> PathBuf {
@@ -508,6 +518,68 @@ impl Store {
         Ok((leaf, path))
     }
 
+    /// The hashes of the 4 KiB challenge leaves of a blob (ADR-080). With the
+    /// root of an accepted commitment, a cache that still gives it is used;
+    /// otherwise the blob is read whole and checked against its identifier.
+    pub async fn challenge_leaves(
+        &self,
+        tenant: &TenantKey,
+        id: &Hash,
+        root: Option<&Hash>,
+    ) -> Result<Vec<Hash>, StoreError> {
+        let mut file = self.open_file(tenant, id).await?;
+        let size = file.metadata().await?.len();
+        if let Some(root) = root {
+            if let Ok(cached) = tokio::fs::read(self.challenge_path(tenant, id)).await {
+                if cached.len() as u64 == size.div_ceil(challenge::LEAF_BYTES as u64) * 32 {
+                    let leaves: Vec<Hash> = cached.as_chunks::<32>().0.to_vec();
+                    if merkle::root(&leaves).as_ref() == Some(root) {
+                        return Ok(leaves);
+                    }
+                }
+            }
+        }
+        let (mut blob, mut leaves) = (Vec::new(), Vec::new());
+        for index in 0..merkle::leaf_count(size) {
+            let chunk = read_leaf(&mut file, size, index).await?;
+            blob.push(merkle::leaf_hash(&chunk));
+            leaves.extend(chunk.chunks(challenge::LEAF_BYTES).map(merkle::leaf_hash));
+        }
+        if merkle::root(&blob).as_ref() != Some(id)
+            || root.is_some_and(|root| merkle::root(&leaves).as_ref() != Some(root))
+        {
+            return Err(StoreError::Corrupt);
+        }
+        // Under the lock, so that a delete cannot leave the cache behind.
+        let _usage = self.usage();
+        if self.blob_path(tenant, id).exists() {
+            if let Err(error) = write_cache(&self.challenge_path(tenant, id), &leaves.concat()) {
+                tracing::warn!(%error, "could not write a challenge leaf cache");
+            }
+        }
+        Ok(leaves)
+    }
+
+    /// The bytes of one challenge leaf of a blob.
+    pub async fn read_challenge_leaf(
+        &self,
+        tenant: &TenantKey,
+        id: &Hash,
+        index: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut file = self.open_file(tenant, id).await?;
+        let size = file.metadata().await?.len();
+        let leaf = challenge::LEAF_BYTES as u64;
+        let start = index
+            .checked_mul(leaf)
+            .filter(|start| *start < size)
+            .ok_or(StoreError::NoSuchLeaf)?;
+        let mut out = vec![0; (size - start).min(leaf) as usize];
+        file.seek(SeekFrom::Start(start)).await?;
+        file.read_exact(&mut out).await?;
+        Ok(out)
+    }
+
     /// Removes a blob. `false` if it was not held.
     pub fn delete(&self, tenant: &TenantKey, id: &Hash) -> Result<bool, StoreError> {
         if !self.allows(tenant) {
@@ -523,6 +595,10 @@ impl Store {
         fs::remove_file(&path)?;
         let held = usage.held.entry(*tenant).or_default();
         *held = held.saturating_sub(size);
+        match fs::remove_file(self.challenge_path(tenant, id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         match fs::remove_file(self.leaves_path(tenant, id)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(true),
@@ -680,8 +756,8 @@ mod tests {
 
     const ALICE: TenantKey = [1; 32];
     const BOB: TenantKey = [2; 32];
-    /// The disk a blob of one leaf and at most one block takes.
-    const C: u64 = 2 * DISK_BLOCK;
+    /// The disk a blob of at most one block takes: it, and its two caches.
+    const C: u64 = 3 * DISK_BLOCK;
 
     fn limits(node: u64, alice: u64, bob: u64) -> Limits {
         Limits {
@@ -726,6 +802,68 @@ mod tests {
         }
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn challenge_leaves_are_cached_checked_and_removed_with_the_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), limits(1 << 30, 1 << 30, 1 << 30)).unwrap();
+        let (data, id) = blob(LEAF_BYTES + 5000, 3);
+        put(&store, ALICE, &data, id).await.unwrap();
+        let cache = format!("{}.challenge", hex::encode(id));
+
+        let leaves = store.challenge_leaves(&ALICE, &id, None).await.unwrap();
+        let tree = challenge::Blob::new(id, &data).unwrap();
+        assert_eq!(merkle::root(&leaves), Some(tree.root()));
+        assert!(files(dir.path()).contains(&cache));
+        let second = store.read_challenge_leaf(&ALICE, &id, 1).await.unwrap();
+        assert_eq!(second, data[4096..8192]);
+        assert_eq!(
+            store.read_challenge_leaf(&ALICE, &id, 257).await.unwrap(),
+            data[257 * 4096..]
+        );
+        assert!(matches!(
+            store.read_challenge_leaf(&ALICE, &id, 258).await,
+            Err(StoreError::NoSuchLeaf)
+        ));
+
+        // A cache that no longer gives the root is rebuilt from the blob.
+        let path = store.challenge_path(&ALICE, &id);
+        fs::write(&path, vec![0; leaves.len() * 32]).unwrap();
+        let root = tree.root();
+        assert_eq!(
+            store
+                .challenge_leaves(&ALICE, &id, Some(&root))
+                .await
+                .unwrap(),
+            leaves
+        );
+        assert_eq!(fs::read(&path).unwrap(), leaves.concat());
+
+        // A blob whose bytes changed is not given a new root.
+        let mut spoiled = data.clone();
+        spoiled[0] ^= 1;
+        fs::write(store.blob_path(&ALICE, &id), &spoiled).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            store.challenge_leaves(&ALICE, &id, Some(&root)).await,
+            Err(StoreError::Corrupt)
+        ));
+
+        fs::write(store.blob_path(&ALICE, &id), &data).unwrap();
+        store.challenge_leaves(&ALICE, &id, None).await.unwrap();
+        assert!(store.delete(&ALICE, &id).unwrap());
+        assert!(files(dir.path()).is_empty());
+        assert_eq!(store.held_total(), 0);
+
+        // A blob of one leaf of the blob tree is cached too: a round samples
+        // many of them, once for each validator.
+        let (small, id) = blob(9000, 4);
+        put(&store, ALICE, &small, id).await.unwrap();
+        let leaves = store.challenge_leaves(&ALICE, &id, None).await.unwrap();
+        let cache = store.challenge_path(&ALICE, &id);
+        assert_eq!(fs::read(&cache).unwrap(), leaves.concat());
+        assert_eq!(held_bytes(dir.path()).unwrap(), disk_bytes(9000));
     }
 
     #[tokio::test]

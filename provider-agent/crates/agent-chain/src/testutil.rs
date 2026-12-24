@@ -12,7 +12,7 @@
 //! enumeration surface (watch).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -30,6 +30,10 @@ pub(crate) struct TestChain {
     /// The finalized block number every read targets (the mock's "chain").
     pub finalized_number: AtomicU64,
     pub fail_reads: AtomicBool,
+    /// Every key read with `read_storage_finalized`, in order (ADR-065 §8 test).
+    pub reads: Mutex<Vec<Vec<u8>>>,
+    /// Calls to `read_storage_keys_paged`, which the mesh never makes.
+    pub paged_reads: AtomicUsize,
     /// When set, report a best head 99 blocks ahead of the finalized head.
     pub not_ready: AtomicBool,
     pub spec_version: u32,
@@ -44,6 +48,8 @@ impl TestChain {
             submissions: Mutex::new(Vec::new()),
             finalized_number: AtomicU64::new(100),
             fail_reads: AtomicBool::new(false),
+            reads: Mutex::new(Vec::new()),
+            paged_reads: AtomicUsize::new(0),
             not_ready: AtomicBool::new(false),
             // The chain this mock models: the pair the signature-
             // reconstruction tests (submit.rs, abandon.rs) hard-code -- a
@@ -184,6 +190,7 @@ impl ChainVerifier for TestChain {
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(ChainError::NotSynced("mock: reads disabled".into()));
         }
+        self.reads.lock().unwrap().push(key.to_vec());
         Ok(self.storage.lock().unwrap().get(key).cloned())
     }
 
@@ -193,6 +200,7 @@ impl ChainVerifier for TestChain {
         count: u32,
         start_key: Option<&[u8]>,
     ) -> Result<Vec<Vec<u8>>, ChainError> {
+        self.paged_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(ChainError::NotSynced("mock: reads disabled".into()));
         }

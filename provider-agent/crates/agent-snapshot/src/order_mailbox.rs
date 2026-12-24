@@ -20,7 +20,9 @@
 //!
 //! A skipped order can still run later, if no sequence above it has run: an order can run at
 //! any time up to the expiry the tenant signed. The expiry cap is enforced by the tenant's
-//! client when it signs, not here.
+//! client when it signs. The Agent also refuses an order whose expiry is more than the cap past
+//! the finalized head at the time of the check. Such an order is skipped, and it can run once
+//! its expiry is within the cap, as long as no higher sequence has run.
 //!
 //! A hostile mailbox costs at most a timeout and a body cap per fetch, and at most
 //! [`MAX_FETCHES_PER_ROUND`] fetches per round.
@@ -31,9 +33,13 @@
 //! again. Showing an old entry again, or writing a new one at a used sequence, would lose the
 //! new order; the tenant takes the next sequence instead.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::time::Instant;
+
+#[cfg(test)]
+use std::net::SocketAddr;
+#[cfg(test)]
+use std::time::Duration;
 
 use agent_chain::hybridkem::PrivateKey;
 
@@ -59,131 +65,207 @@ pub const MAX_FETCHES_PER_ROUND: usize = 16;
 pub enum MailboxError {
     /// The connection, the write, the read or the timeout failed.
     Transport,
-    /// The read's overall deadline passed before the reply was complete (SO6).
+    /// The read's overall deadline passed before the reply was complete.
     DeadlineExceeded,
     /// The reply is not a 200 or 404 with an exact, bounded body.
     BadReply,
 }
 
-/// One mailbox endpoint: the address, the Host header, the path prefix and a timeout.
-pub struct OrderMailbox {
-    addr: SocketAddr,
-    host_header: String,
-    path_prefix: String,
-    timeout: Duration,
-}
-
-impl OrderMailbox {
-    pub fn new(addr: SocketAddr, host_header: &str, path_prefix: &str, timeout: Duration) -> Self {
-        Self {
-            addr,
-            host_header: host_header.to_string(),
-            path_prefix: path_prefix.trim_end_matches('/').to_string(),
-            timeout,
-        }
-    }
-
-    /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none. The whole
-    /// read, connect included, must finish by `deadline` (SO6): a slow reply cannot hold the
-    /// call past it, however it trickles.
-    pub fn fetch(
+/// Where a lease's sealed orders are read from. The production source is the agent-chain order
+/// channel, which goes through the Agent's mailbox channel; the fixed-address reader is for tests.
+pub trait OrderFetch: Sync {
+    /// The sealed envelopes held at `lease_id`/`sequence`, one per mailbox that holds one, and
+    /// whether some mailbox did not answer. The read must finish by `deadline`.
+    fn fetch(
         &self,
         lease_id: u64,
         sequence: u64,
         deadline: Instant,
-    ) -> Result<Option<Vec<u8>>, MailboxError> {
-        self.get(&format!("/snapshot-orders/{lease_id}/{sequence}"), deadline)
-    }
+    ) -> impl Future<Output = Result<agent_chain::order_channel::Replies, MailboxError>> + Send;
+}
 
-    /// The lowest sequence the mailbox holds for `lease_id`, or `None` when it holds none.
-    /// The mailbox is not trusted for this: the caller uses it only as a scan start.
-    pub fn lowest(&self, lease_id: u64, deadline: Instant) -> Result<Option<u64>, MailboxError> {
-        let Some(body) = self.get(&format!("/snapshot-orders/{lease_id}"), deadline)? else {
-            return Ok(None);
-        };
-        let text = std::str::from_utf8(&body).map_err(|_| MailboxError::BadReply)?;
-        text.parse::<u64>()
-            .map(Some)
-            .map_err(|_| MailboxError::BadReply)
-    }
-
-    /// One GET of `path` under the mailbox's prefix, within `deadline`; a 404 is `None`.
-    fn get(&self, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>, MailboxError> {
-        let remaining = |now: Instant| -> Result<Duration, MailboxError> {
-            deadline
-                .checked_duration_since(now)
-                .filter(|d| !d.is_zero())
-                .map(|d| d.min(self.timeout))
-                .ok_or(MailboxError::DeadlineExceeded)
-        };
-        let mut stream = TcpStream::connect_timeout(&self.addr, remaining(Instant::now())?)
-            .map_err(|_| MailboxError::Transport)?;
-        stream
-            .set_write_timeout(Some(remaining(Instant::now())?))
-            .map_err(|_| MailboxError::Transport)?;
-        let request = format!(
-            "GET {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.path_prefix, self.host_header
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|_| MailboxError::Transport)?;
-        let limit = MAX_HEAD + MAX_ENVELOPE + 1;
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while raw.len() < limit {
-            stream
-                .set_read_timeout(Some(remaining(Instant::now())?))
-                .map_err(|_| MailboxError::Transport)?;
-            let want = chunk.len().min(limit - raw.len());
-            match stream.read(&mut chunk[..want]) {
-                Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Err(MailboxError::DeadlineExceeded)
-                }
-                Err(_) => return Err(MailboxError::Transport),
+impl OrderFetch for agent_chain::order_channel::OrderChannel {
+    async fn fetch(
+        &self,
+        lease_id: u64,
+        sequence: u64,
+        deadline: Instant,
+    ) -> Result<agent_chain::order_channel::Replies, MailboxError> {
+        agent_chain::order_channel::OrderChannel::fetch(
+            self,
+            lease_id,
+            sequence,
+            MAX_ENVELOPE,
+            deadline,
+        )
+        .await
+        .map_err(|error| match error {
+            agent_chain::order_channel::OrderChannelError::DeadlineExceeded => {
+                MailboxError::DeadlineExceeded
             }
-        }
-        parse_reply(&raw)
+            agent_chain::order_channel::OrderChannelError::Transport => MailboxError::Transport,
+        })
     }
 }
 
-/// Parses a reply: 404 is `None`; 200 needs a Content-Length equal to the body, within the cap.
-pub fn parse_reply(raw: &[u8]) -> Result<Option<Vec<u8>>, MailboxError> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or(MailboxError::BadReply)?;
-    if split > MAX_HEAD {
-        return Err(MailboxError::BadReply);
+#[cfg(test)]
+pub use fixed_address::{parse_reply, OrderMailbox};
+
+/// The fixed-address reader: one TCP endpoint, plain HTTP. Tests only. The production reader is
+/// the agent-chain order channel, so this type is not reachable from a production path.
+#[cfg(test)]
+mod fixed_address {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use super::{MailboxError, OrderFetch, MAX_ENVELOPE, MAX_HEAD};
+
+    /// One mailbox endpoint: the address, the Host header, the path prefix and a timeout.
+    pub struct OrderMailbox {
+        addr: SocketAddr,
+        host_header: String,
+        path_prefix: String,
+        timeout: Duration,
     }
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| MailboxError::BadReply)?;
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let code = lines
-        .next()
-        .and_then(|status| status.split_whitespace().nth(1))
-        .ok_or(MailboxError::BadReply)?;
-    match code {
-        "404" => return Ok(None),
-        "200" => {}
-        _ => return Err(MailboxError::BadReply),
-    }
-    let mut content_length = None;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
+
+    impl OrderMailbox {
+        pub fn new(
+            addr: SocketAddr,
+            host_header: &str,
+            path_prefix: &str,
+            timeout: Duration,
+        ) -> Self {
+            Self {
+                addr,
+                host_header: host_header.to_string(),
+                path_prefix: path_prefix.trim_end_matches('/').to_string(),
+                timeout,
             }
         }
+
+        /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none. The whole
+        /// read, connect included, must finish by `deadline`: a slow reply cannot hold the
+        /// call past it, however it trickles.
+        pub fn fetch(
+            &self,
+            lease_id: u64,
+            sequence: u64,
+            deadline: Instant,
+        ) -> Result<Option<Vec<u8>>, MailboxError> {
+            self.get(&format!("/snapshot-orders/{lease_id}/{sequence}"), deadline)
+        }
+
+        /// The lowest sequence the mailbox holds for `lease_id`, or `None` when it holds none.
+        /// The mailbox is not trusted for this: the caller uses it only as a scan start.
+        pub fn lowest(
+            &self,
+            lease_id: u64,
+            deadline: Instant,
+        ) -> Result<Option<u64>, MailboxError> {
+            let Some(body) = self.get(&format!("/snapshot-orders/{lease_id}"), deadline)? else {
+                return Ok(None);
+            };
+            let text = std::str::from_utf8(&body).map_err(|_| MailboxError::BadReply)?;
+            text.parse::<u64>()
+                .map(Some)
+                .map_err(|_| MailboxError::BadReply)
+        }
+
+        /// One GET of `path` under the mailbox's prefix, within `deadline`; a 404 is `None`.
+        fn get(&self, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>, MailboxError> {
+            let remaining = |now: Instant| -> Result<Duration, MailboxError> {
+                deadline
+                    .checked_duration_since(now)
+                    .filter(|d| !d.is_zero())
+                    .map(|d| d.min(self.timeout))
+                    .ok_or(MailboxError::DeadlineExceeded)
+            };
+            let mut stream = TcpStream::connect_timeout(&self.addr, remaining(Instant::now())?)
+                .map_err(|_| MailboxError::Transport)?;
+            stream
+                .set_write_timeout(Some(remaining(Instant::now())?))
+                .map_err(|_| MailboxError::Transport)?;
+            let request = format!(
+                "GET {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                self.path_prefix, self.host_header
+            );
+            stream
+                .write_all(request.as_bytes())
+                .map_err(|_| MailboxError::Transport)?;
+            let limit = MAX_HEAD + MAX_ENVELOPE + 1;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while raw.len() < limit {
+                stream
+                    .set_read_timeout(Some(remaining(Instant::now())?))
+                    .map_err(|_| MailboxError::Transport)?;
+                let want = chunk.len().min(limit - raw.len());
+                match stream.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        return Err(MailboxError::DeadlineExceeded)
+                    }
+                    Err(_) => return Err(MailboxError::Transport),
+                }
+            }
+            parse_reply(&raw)
+        }
     }
-    match content_length {
-        Some(len) if len == body.len() && len <= MAX_ENVELOPE => Ok(Some(body.to_vec())),
-        _ => Err(MailboxError::BadReply),
+
+    /// Parses a reply: 404 is `None`; 200 needs a Content-Length equal to the body, within the cap.
+    pub fn parse_reply(raw: &[u8]) -> Result<Option<Vec<u8>>, MailboxError> {
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or(MailboxError::BadReply)?;
+        if split > MAX_HEAD {
+            return Err(MailboxError::BadReply);
+        }
+        let head = std::str::from_utf8(&raw[..split]).map_err(|_| MailboxError::BadReply)?;
+        let body = &raw[split + 4..];
+        let mut lines = head.split("\r\n");
+        let code = lines
+            .next()
+            .and_then(|status| status.split_whitespace().nth(1))
+            .ok_or(MailboxError::BadReply)?;
+        match code {
+            "404" => return Ok(None),
+            "200" => {}
+            _ => return Err(MailboxError::BadReply),
+        }
+        let mut content_length = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse::<usize>().ok();
+                }
+            }
+        }
+        match content_length {
+            Some(len) if len == body.len() && len <= MAX_ENVELOPE => Ok(Some(body.to_vec())),
+            _ => Err(MailboxError::BadReply),
+        }
+    }
+
+    impl OrderFetch for OrderMailbox {
+        async fn fetch(
+            &self,
+            lease_id: u64,
+            sequence: u64,
+            deadline: Instant,
+        ) -> Result<agent_chain::order_channel::Replies, MailboxError> {
+            Ok(agent_chain::order_channel::Replies {
+                bodies: OrderMailbox::fetch(self, lease_id, sequence, deadline)?
+                    .into_iter()
+                    .collect(),
+                silent: false,
+            })
+        }
     }
 }
 
@@ -204,7 +286,7 @@ pub struct Target<'a> {
     pub lowest_held: Option<u64>,
 }
 
-/// What one position of the mailbox holds, as far as the reader can tell (SO3).
+/// What one position of the mailbox holds, as far as the reader can tell.
 #[derive(Debug, PartialEq, Eq)]
 enum Position {
     /// A valid order the caller will accept on its order checks.
@@ -227,27 +309,61 @@ pub struct Scan {
     pub advance_to: Option<u64>,
 }
 
-/// One position and its checks. A read that fails is an error (SO1); anything else is a
+/// One position and its checks. A read that fails is an error; anything else is a
 /// `Position`.
-fn check_position(
-    mailbox: &OrderMailbox,
+/// Judges every envelope the mailboxes hold at a position. A valid order wins. A position that
+/// holds only expired signed orders is dead. Anything else that a mailbox holds there is skipped,
+/// so one damaged reply never hides another mailbox's good one. No envelope at all is absent.
+/// A mailbox that did not answer may hold the order, so without a valid or expired signed order
+/// the position is a transport error: the scan stops rather than passing it.
+async fn check_position<F: OrderFetch>(
+    mailbox: &F,
     key: &PrivateKey,
     t: &Target<'_>,
     sequence: u64,
     deadline: Instant,
 ) -> Result<Position, MailboxError> {
-    let Some(envelope_bytes) = mailbox.fetch(t.lease_id, sequence, deadline)? else {
-        return Ok(Position::Absent);
-    };
+    let replies = mailbox.fetch(t.lease_id, sequence, deadline).await?;
+    if replies.bodies.is_empty() {
+        // A mailbox that did not answer may hold the order, so the position is not absent.
+        return if replies.silent {
+            Err(MailboxError::Transport)
+        } else {
+            Ok(Position::Absent)
+        };
+    }
+    let mut dead = false;
+    for envelope in &replies.bodies {
+        match judge(key, t, sequence, envelope) {
+            Position::Order(order) => return Ok(Position::Order(order)),
+            Position::Dead => dead = true,
+            Position::Absent | Position::Skip => {}
+        }
+    }
+    // A signed, expired order is dead whatever a silent mailbox holds. Without one, a silent
+    // mailbox may hold a valid order here, so the lease's scan stops instead of passing this
+    // position (the ledger does not move).
+    if dead {
+        return Ok(Position::Dead);
+    }
+    if replies.silent {
+        return Err(MailboxError::Transport);
+    }
+    Ok(Position::Skip)
+}
+
+/// Judges one envelope a mailbox held at a position: an order the caller accepts, a signed
+/// order that has expired, or something to skip.
+fn judge(key: &PrivateKey, t: &Target<'_>, sequence: u64, envelope_bytes: &[u8]) -> Position {
     let info = envelope::info(&t.identity.chain_genesis, t.lease_id, sequence);
-    let Ok(plain) = envelope::open(key, &info, &envelope_bytes) else {
-        return Ok(Position::Skip);
+    let Ok(plain) = envelope::open(key, &info, envelope_bytes) else {
+        return Position::Skip;
     };
     let Ok(decoded) = order::decode(&plain) else {
-        return Ok(Position::Skip);
+        return Position::Skip;
     };
     if decoded.sequence != sequence || decoded.lease_id != t.lease_id {
-        return Ok(Position::Skip);
+        return Position::Skip;
     }
     let expected = Expected {
         chain_genesis: t.identity.chain_genesis,
@@ -262,34 +378,34 @@ fn check_position(
         // Expiry is checked after the tenant, target and consistency checks, so an expired
         // order here already passed them; its signature decides whether it is dead.
         Err(OrderError::Expired { .. }) => {
-            return Ok(if order::signature_is_valid(&decoded, t.tenant_key) {
+            return if order::signature_is_valid(&decoded, t.tenant_key) {
                 Position::Dead
             } else {
                 Position::Skip
-            });
+            };
         }
-        Err(_) => return Ok(Position::Skip),
+        Err(_) => return Position::Skip,
     }
     // The pass refuses any mode but CRASH_CONSISTENT (run.rs) before it records a sequence.
     if decoded.consistency != order::CONSISTENCY_CRASH {
-        return Ok(Position::Skip);
+        return Position::Skip;
     }
-    // SO4: the pass opens the wrapper after the interval is spent; an order whose wrapper the
+    // the pass opens the wrapper after the interval is spent; an order whose wrapper the
     // provider cannot open is skipped here instead.
     // SR4: the DEK opened for this check is wiped at once; the pass opens its own copy later.
     match run::unwrap_dek(key, &decoded) {
         Ok(mut dek) => zeroize::Zeroize::zeroize(&mut dek),
-        Err(_) => return Ok(Position::Skip),
+        Err(_) => return Position::Skip,
     }
-    Ok(Position::Order(Box::new(decoded)))
+    Position::Order(Box::new(decoded))
 }
 
 /// Scans one lease from its next sequence, spending at most `budget` fetches. Absent and
 /// skipped positions count against [`MAX_LOOKAHEAD`]; dead positions do not, so a run of
 /// expired orders can be passed, but the fetch budget still bounds them. A read that fails
-/// stops the scan with an error (SO1).
-fn scan(
-    mailbox: &OrderMailbox,
+/// stops the scan with an error.
+async fn scan<F: OrderFetch>(
+    mailbox: &F,
     key: &PrivateKey,
     t: &Target<'_>,
     budget: usize,
@@ -323,7 +439,7 @@ fn scan(
     let mut dead = 0u64;
     while used < budget && stepped < MAX_LOOKAHEAD && dead < MAX_DEAD_PER_PASS {
         used += 1;
-        match check_position(mailbox, key, t, sequence, deadline) {
+        match check_position(mailbox, key, t, sequence, deadline).await {
             Err(e) => return (Err(e), used),
             Ok(Position::Order(order)) => {
                 return (
@@ -360,21 +476,21 @@ fn scan(
 }
 
 /// The next order of one lease (and the sequence the ledger may advance to first).
-pub fn read_next_order(
-    mailbox: &OrderMailbox,
+pub async fn read_next_order<F: OrderFetch>(
+    mailbox: &F,
     key: &PrivateKey,
     t: &Target<'_>,
     deadline: Instant,
 ) -> Result<Scan, MailboxError> {
-    scan(mailbox, key, t, usize::MAX, deadline).0
+    scan(mailbox, key, t, usize::MAX, deadline).await.0
 }
 
 /// One round over several leases, at most [`MAX_FETCHES_PER_ROUND`] fetches in all, and one
-/// deadline for the round (SO6). The round starts at `start` and wraps (SO5): the caller
+/// deadline for the round. The round starts at `start` and wraps: the caller
 /// advances `start` each round, so no lease is always the last one read. Each lease's result
 /// is its own; a lease that does not fit in the budget is not read this round.
-pub fn read_round(
-    mailbox: &OrderMailbox,
+pub async fn read_round<F: OrderFetch>(
+    mailbox: &F,
     key: &PrivateKey,
     targets: &[Target<'_>],
     start: usize,
@@ -390,7 +506,7 @@ pub fn read_round(
             break;
         }
         let t = &targets[(start + i) % targets.len()];
-        let (result, used) = scan(mailbox, key, t, budget, deadline);
+        let (result, used) = scan(mailbox, key, t, budget, deadline).await;
         budget -= used;
         out.push((t.lease_id, result));
     }
@@ -399,6 +515,38 @@ pub fn read_round(
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::io::{Read, Write};
+
+    /// Runs one async read to completion, for the tests of the reader's logic.
+    fn block<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// The reader's next order, blocking. The tests call the reader through these shims.
+    fn read_next_order(
+        mailbox: &OrderMailbox,
+        key: &PrivateKey,
+        t: &Target<'_>,
+        deadline: Instant,
+    ) -> Result<Scan, MailboxError> {
+        block(super::read_next_order(mailbox, key, t, deadline))
+    }
+
+    /// One round, blocking.
+    fn read_round(
+        mailbox: &OrderMailbox,
+        key: &PrivateKey,
+        targets: &[Target<'_>],
+        start: usize,
+        deadline: Instant,
+    ) -> Vec<(u64, Result<Scan, MailboxError>)> {
+        block(super::read_round(mailbox, key, targets, start, deadline))
+    }
     use super::*;
     use crate::ledger::{FileLedger, ReplayLedger};
     use crate::order::{check_replay, OrderError, ORDER_CONTEXT};
@@ -522,7 +670,7 @@ mod tests {
         k: &PrivateKey,
         t: &Target<'_>,
     ) -> Result<Option<SnapshotOrder>, MailboxError> {
-        super::read_next_order(m, k, t, Instant::now() + Duration::from_secs(10)).map(|s| s.order)
+        read_next_order(m, k, t, Instant::now() + Duration::from_secs(10)).map(|s| s.order)
     }
 
     fn target(key: &[u8], last: Option<u64>) -> Target<'_> {
@@ -665,7 +813,7 @@ mod tests {
         let mut round_one = vec![ok(&sealed_order(&public, &expired))];
         round_one.extend(vec![not_found(); MAX_LOOKAHEAD as usize]);
         let (addr, _r) = server(round_one);
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -703,6 +851,118 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
+    }
+
+    /// The envelopes the mailboxes hold at the position, and whether one of them did not answer,
+    /// as the channel reports them.
+    struct Held {
+        bodies: Vec<Vec<u8>>,
+        silent: bool,
+    }
+
+    impl Held {
+        fn answered(bodies: Vec<Vec<u8>>) -> Self {
+            Held {
+                bodies,
+                silent: false,
+            }
+        }
+    }
+
+    impl OrderFetch for Held {
+        async fn fetch(
+            &self,
+            _lease_id: u64,
+            _sequence: u64,
+            _deadline: Instant,
+        ) -> Result<agent_chain::order_channel::Replies, MailboxError> {
+            Ok(agent_chain::order_channel::Replies {
+                bodies: self.bodies.clone(),
+                silent: self.silent,
+            })
+        }
+    }
+
+    #[test]
+    fn a_damaged_envelope_from_one_mailbox_does_not_hide_the_order_from_another() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let valid = live_order(&tenant, 7, 1);
+        let held = Held::answered(vec![
+            b"damaged envelope".to_vec(),
+            sealed_order(&public, &valid),
+        ]);
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ))
+        .unwrap()
+        .order
+        .unwrap();
+        assert_eq!(got.sequence, 1);
+    }
+
+    #[test]
+    fn a_silent_mailbox_beside_a_damaged_reply_stops_the_scan_instead_of_passing_the_position() {
+        // The silent mailbox may hold the order at sequence 1. Passing that position for the
+        // damaged reply would let a later sequence run ahead of it.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (_public, private) = provider();
+        let held = Held {
+            bodies: vec![b"damaged envelope".to_vec()],
+            silent: true,
+        };
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ));
+        assert!(matches!(got, Err(MailboxError::Transport)), "got {got:?}");
+    }
+
+    #[test]
+    fn a_silent_mailbox_alone_stops_the_scan() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (_public, private) = provider();
+        let held = Held {
+            bodies: Vec::new(),
+            silent: true,
+        };
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ));
+        assert!(matches!(got, Err(MailboxError::Transport)), "got {got:?}");
+    }
+
+    #[test]
+    fn a_valid_order_beside_a_silent_mailbox_is_still_read() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let valid = live_order(&tenant, 7, 1);
+        let held = Held {
+            bodies: vec![sealed_order(&public, &valid)],
+            silent: true,
+        };
+        let key = tenant.public_key();
+        let got = block(super::read_next_order(
+            &held,
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        ))
+        .unwrap()
+        .order
+        .unwrap();
+        assert_eq!(got.sequence, 1);
     }
 
     #[test]
@@ -874,7 +1134,7 @@ mod tests {
 
     #[test]
     fn a_reply_that_trickles_in_cannot_hold_the_read_past_its_deadline() {
-        // SO6: one byte every 150 ms never times out a per-read timeout, but the deadline binds.
+        // one byte every 150 ms never times out a per-read timeout, but the deadline binds.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
@@ -892,7 +1152,7 @@ mod tests {
         let key = [0u8; 1984];
         let started = std::time::Instant::now();
         let deadline = Instant::now() + Duration::from_millis(400);
-        let out = super::read_next_order(&mailbox(addr), &private, &target(&key, None), deadline);
+        let out = read_next_order(&mailbox(addr), &private, &target(&key, None), deadline);
         assert_eq!(out, Err(MailboxError::DeadlineExceeded));
         assert!(started.elapsed() < Duration::from_millis(1500));
     }
@@ -906,7 +1166,7 @@ mod tests {
             .local_addr()
             .unwrap();
         let past = Instant::now() - Duration::from_millis(1);
-        let out = super::read_next_order(&mailbox(addr), &private, &target(&key, None), past);
+        let out = read_next_order(&mailbox(addr), &private, &target(&key, None), past);
         assert_eq!(out, Err(MailboxError::DeadlineExceeded));
     }
 
@@ -937,7 +1197,7 @@ mod tests {
 
     #[test]
     fn an_order_whose_wrapper_the_provider_cannot_open_is_skipped() {
-        // SO4: the wrapper is sealed to another key, so the pass could not open it. The reader
+        // the wrapper is sealed to another key, so the pass could not open it. The reader
         // skips it, and the next sequence is read.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
@@ -994,7 +1254,7 @@ mod tests {
 
     #[test]
     fn a_run_of_expired_orders_from_the_start_advances_the_ledger_past_them() {
-        // SO3: positions 1 and 2 are validly signed and expired, 3 is live.
+        // positions 1 and 2 are validly signed and expired, 3 is live.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
         let (addr, _r) = server(vec![
@@ -1003,7 +1263,7 @@ mod tests {
             ok_reply(&public, &live_order(&tenant, 7, 3)),
         ]);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1026,7 +1286,7 @@ mod tests {
         replies.push(ok_reply(&public, &live_order(&tenant, 7, dead + 1)));
         let (addr, _r) = server(replies);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1049,7 +1309,7 @@ mod tests {
             .collect();
         let (addr, requests) = server(replies);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1086,7 +1346,7 @@ mod tests {
             not_found(),
         ]);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1114,7 +1374,7 @@ mod tests {
             ok_reply(&public, &live_order(&tenant, 7, 2)),
         ]);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1134,7 +1394,7 @@ mod tests {
             ok_reply(&public, &live_order(&tenant, 7, 2)),
         ]);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1157,7 +1417,7 @@ mod tests {
         ));
         let (addr, requests) = server(replies);
         let key = tenant.public_key();
-        let got = super::read_next_order(
+        let got = read_next_order(
             &mailbox(addr),
             &private,
             &target(&key, None),
@@ -1181,7 +1441,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_position_stops_the_lease_and_advances_nothing() {
-        // SO1 with SO3: a bad reply at 1 stops the scan; a dead entry above it is not reached.
+        // a bad reply at 1 stops the scan; a dead entry above it is not reached.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
         let (addr, requests) = server(vec![
@@ -1190,7 +1450,7 @@ mod tests {
         ]);
         let key = tenant.public_key();
         assert_eq!(
-            super::read_next_order(
+            read_next_order(
                 &mailbox(addr),
                 &private,
                 &target(&key, None),

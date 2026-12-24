@@ -19,7 +19,7 @@ Docker receives `NanoCpus`, memory and equal memory-swap limits, the PID limit, 
 
 If the image isn't already present locally, `create()` pulls it once (bounded by a 3-minute timeout) on the first `404` and retries `create()` exactly once -- issue #154, confirmed live: a workload with a valid, correctly digest-pinned image reference got stuck retrying forever because nothing ever pulled it. A second `404` after a successful pull, or a pull failure/timeout, is surfaced as-is and not retried again here.
 
-`cap-drop=ALL` + `no-new-privileges` means any image whose entrypoint needs root-level filesystem setup on first boot (the official `postgres`, `mysql`, `mongo` images all `chown`/`chmod` their data directory before dropping privileges) will fail to start under this policy -- confirmed live with `postgres`. Use an image built to run as its final non-root user from the start (e.g. Bitnami's variants), or one with no such setup step (e.g. `registry.k8s.io/pause`), for anything beyond a quick platform smoke test.
+`cap-drop=ALL` + `no-new-privileges` means any image whose entrypoint needs root-level filesystem setup on first boot (the official `postgres`, `mysql`, `mongo` images all `chown`/`chmod` their data directory before dropping privileges) will fail to start under this policy -- confirmed live with `postgres`. Use an image built to run as its final non-root user from the start (e.g. Bitnami's variants), or one with no such setup step (e.g. `registry.k8s.io/pause`), for anything beyond a quick platform smoke test. The stock `nginx` image is one of them: its entrypoint `chown`s `/var/cache/nginx` at start and exits with `Operation not permitted`; `nginxinc/nginx-unprivileged` runs without that step and listens on port 8080.
 
 ## Persistence and Recovery
 
@@ -39,9 +39,9 @@ workloads of another chain that are not over, it stops nothing, takes no new wor
 ANOTHER CHAIN` every ten minutes with the genesis it is on.
 
 While the question is open the Agent does not publish or renew its offer. An offer already on that chain
-stays there, because withdrawing one (`remove_offer`) is not among the calls the Agent may sign: leases may
-still be scheduled to it, are not started, and time out, which costs this provider some of its score. So
-answer soon.
+stays there: leases may still be scheduled to it, are not started, and time out, which costs this provider
+some of its score. So answer soon, or run `agent-cli pause` to withdraw the offer meanwhile (see
+[Pause a provider](#pause-a-provider)).
 
 - **The chain spec is wrong.** Put the right file back and restart the Agent. The workloads never stopped.
 - **The chain really changed.** With the Agent running, name the new chain:
@@ -114,6 +114,25 @@ bridge that namespace's `eth0` happens to be attached to.
 the Agent to create/inspect this network through the proxy; `CONTAINERS`/`POST` alone are not
 enough (each resource category is an independent allow-list in tecnativa's proxy).
 
+### What a socket proxy has to allow
+
+An operator who runs their own socket proxy allows the same calls:
+
+| Flag | What the Agent does with it |
+| --- | --- |
+| `CONTAINERS`, `POST` | create, start, read, stop and remove workload containers; `POST` covers every call that changes something |
+| `IMAGES` | pull, read and remove images |
+| `NETWORKS` | create, read and remove the workload networks |
+| `VOLUMES` | list, read, create and delete workload volumes |
+| `INFO`, `VERSION`, `PING`, `EVENTS` | check the host, and notice a container that stops |
+
+`VOLUMES` is what lets a tenant's data be deleted. Without it a stop still stops and removes the
+container, but the Agent answers that the data is still on the host, and the stop is asked again until
+the volumes are gone. The Agent also logs an error when it starts. The flag opens every `/volumes`
+call, `prune` included, which the Agent does not use: tecnativa's proxy has no finer setting. A proxy
+that has one only needs `GET /volumes`, `GET /volumes/{name}`, `POST /volumes/create` and
+`DELETE /volumes/{name}`.
+
 For `OPENINFRA_TEST_DOCKER_IMAGE` above: use an image whose *own default command* keeps running
 (e.g. `registry.k8s.io/pause`) for `docker_integration_applies_mandatory_controls` and
 `docker_integration_veth_resolution_survives_the_isolated_network`, which go through the real
@@ -122,3 +141,23 @@ from_each_other` is different: it sets an explicit `Cmd` on two disposable probe
 bollard (not through `deploy()`), so it instead needs an image with BusyBox's `nc` applet, via its
 own `OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE` var -- one image cannot satisfy both requirements at
 once.
+
+## Pause a provider
+
+To take no new work, for example before maintenance or before leaving:
+
+```bash
+agent-cli pause    # withdraws the offer
+agent-cli resume   # offers again
+```
+
+- Workloads already placed here run on until their lease ends. Wait for them before you stop the host.
+- The pause outlives a restart of the Agent and a new `join`. Only `resume` ends it.
+- Both commands work while the Agent runs, from the directory of its `config.yaml`. In Compose:
+  `docker compose exec provider-agent openinfra-agent pause`.
+- `pause` says when the finalized chain no longer carries the offer. If there was none, it looks again after a
+  minute, for an offer that was being sent. If it fails to reach the chain, the pause is
+  saved all the same, and an Agent running in `verify` or `pull` withdraws the offer by itself. In `off`, run it again.
+- A lease can still be placed here in the moments before the withdrawal is final. It is served.
+- While paused, the Control Plane's dashboard shows no free CPU, memory or storage for this provider.
+- Withdrawing and offering again cost transaction fees.

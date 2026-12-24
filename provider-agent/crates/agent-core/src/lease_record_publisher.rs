@@ -213,6 +213,8 @@ fn sign_record(record: &LeaseRecord, present_seed: &[u8; 32]) -> Vec<u8> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Published {
     pub wire: Vec<u8>,
+    /// The container port the held record carries (zero for version 1).
+    pub container_port: u16,
     pub signed_at: u64,
     pub lifetime: u32,
     pub key: [u8; 32],
@@ -254,7 +256,10 @@ pub fn due(current: Option<&Published>, key: [u8; 32], spec: &LeaseSpec, now: u6
     if p.host_port != spec.host_port {
         return Some(Due::AddressChanged);
     }
-    if p.port != spec.port || p.key_fingerprint != spec.key_fingerprint {
+    if p.port != spec.port
+        || p.container_port != spec.container_port
+        || p.key_fingerprint != spec.key_fingerprint
+    {
         return Some(Due::RecordChanged);
     }
     let end = p.signed_at + u64::from(p.lifetime);
@@ -309,6 +314,7 @@ mod tests {
             lease_id: num("lease_id"),
             provider: arr32(&field("provider_hex")),
             port: num("port") as u16,
+            container_port: 0,
             key_fingerprint: arr32(&field("key_fingerprint_hex")),
             signed_at: num("signed_at"),
             lifetime: num("lifetime") as u32,
@@ -363,6 +369,7 @@ mod tests {
 
     fn held(key: [u8; 32], host_port: &str, signed_at: u64, sent_at: u64) -> Published {
         Published {
+            container_port: 0,
             wire: vec![],
             signed_at,
             lifetime: 3600,
@@ -377,6 +384,7 @@ mod tests {
 
     fn lease_at(host_port: &str) -> LeaseSpec {
         LeaseSpec {
+            container_port: 0,
             lease_id: 1,
             provider: [0x40; 32],
             genesis: [0x6e; 32],
@@ -597,6 +605,7 @@ mod publish_tests {
             lease_id: lease,
             provider: [0x40; 32],
             port: 8443,
+            container_port: 0,
             key_fingerprint: [0x80; 32],
             signed_at: 0,
             lifetime: 3600,
@@ -622,6 +631,8 @@ mod publish_tests {
 /// One lease the Agent serves and publishes a record for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseSpec {
+    /// The container port C of the lease's accepted declaration; zero publishes version 1.
+    pub container_port: u16,
     pub lease_id: u64,
     pub provider: [u8; 32],
     pub genesis: [u8; 32],
@@ -731,6 +742,7 @@ impl LeaseRecordPublisher {
                 lease_id: spec.lease_id,
                 provider: spec.provider,
                 port: spec.port,
+                container_port: spec.container_port,
                 key_fingerprint: spec.key_fingerprint,
                 signed_at: 0,
                 lifetime: spec.lifetime,
@@ -745,6 +757,7 @@ impl LeaseRecordPublisher {
                         lease: spec.lease_id,
                         published: Published {
                             wire,
+                            container_port: spec.container_port,
                             signed_at,
                             lifetime: spec.lifetime,
                             key,
@@ -841,6 +854,7 @@ mod loop_tests {
 
     fn spec(lease: u64) -> LeaseSpec {
         LeaseSpec {
+            container_port: 0,
             lease_id: lease,
             provider: [0x40; 32],
             genesis: [0x6e; 32],
@@ -1063,5 +1077,74 @@ mod loop_tests {
             Ok(0),
             "a value this run never held is erased too"
         );
+    }
+}
+
+#[cfg(test)]
+mod container_port_tests {
+    use super::*;
+    use crate::lease_endpoint_record::{DOMAIN, VERSION_2};
+
+    fn spec(container_port: u16) -> LeaseSpec {
+        LeaseSpec {
+            container_port,
+            lease_id: 7,
+            provider: [1; 32],
+            genesis: [2; 32],
+            port: 20443,
+            key_fingerprint: [3; 32],
+            lifetime: 3600,
+            host_port: "203.0.113.7:20443".into(),
+        }
+    }
+
+    fn held(container_port: u16) -> Published {
+        Published {
+            container_port,
+            wire: Vec::new(),
+            signed_at: 1_000,
+            lifetime: 3600,
+            key: [4; 32],
+            host_port: "203.0.113.7:20443".into(),
+            port: 20443,
+            key_fingerprint: [3; 32],
+            next_try: u64::MAX,
+            failures: 0,
+        }
+    }
+
+    #[test]
+    fn a_version_one_record_is_replaced_once_a_declared_port_exists() {
+        assert_eq!(
+            due(Some(&held(0)), [4; 32], &spec(8080), 1_100),
+            Some(Due::RecordChanged),
+            "the record changes from version 1 to version 2"
+        );
+        assert_eq!(
+            due(Some(&held(8080)), [4; 32], &spec(0), 1_100),
+            Some(Due::RecordChanged),
+            "after a withdrawal the record goes back to version 1"
+        );
+        assert_eq!(due(Some(&held(8080)), [4; 32], &spec(8080), 1_100), None);
+    }
+
+    #[test]
+    fn a_version_two_spec_signs_a_version_two_record() {
+        let path = std::env::temp_dir().join(format!("lrp-v2-{}.json", std::process::id()));
+        let store = SignedAtStore::new(path.clone());
+        let record = LeaseRecord {
+            genesis: [2; 32],
+            lease_id: 7,
+            provider: [1; 32],
+            port: 20443,
+            container_port: 8080,
+            key_fingerprint: [3; 32],
+            signed_at: 0,
+            lifetime: 3600,
+            host_port: "203.0.113.7:20443".into(),
+        };
+        let wire = prepare_record(&store, record, &[5; 32], 1_000).unwrap();
+        assert_eq!(wire[DOMAIN.len()], VERSION_2, "the record is version 2");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -158,6 +158,7 @@ fund_output="$("$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:
 grep -q "chain spec guard passed" <<<"$fund_output" || fail "the funding script did not pass its own chain-spec guard: $fund_output"
 grep -q "funded" <<<"$fund_output" || fail "the funding script did not report funding: $fund_output"
 log "Row 2a passed: the funding script funded $account against the live dev chain"
+register_cleanup "withdraw_agent_offer \"$work_dir\""
 
 # ADR-049 Amendment 3: the Control Plane verifies nothing. The Agent registers
 # with its OWN key, then the validators verify the provider through a governance

@@ -435,8 +435,8 @@ mod tests {
     use crate::store::Limits;
 
     const TENANT: TenantKey = [1; 32];
-    /// The disk a write of up to 4 KiB takes: its bytes and its leaf cache.
-    const C: u64 = 8192;
+    /// The disk a write of up to 4 KiB takes: its bytes and its two leaf caches.
+    const C: u64 = 12288;
     /// A journal of up to 4 KiB.
     const J: u64 = 4096;
     const LIMITS: (u64, u64) = (2 * C - 1, 3 * C);

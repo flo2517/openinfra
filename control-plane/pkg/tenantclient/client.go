@@ -152,6 +152,9 @@ type Client struct {
 	account    [32]byte
 	// pinned, when set, is the one chain genesis this client signs for (see PinGenesis).
 	pinned *[32]byte
+	// extrinsicOutcome, when set, replaces blockchainbridge.ExtrinsicOutcome
+	// (tests only: the fake chain has no block that holds an extrinsic).
+	extrinsicOutcome func(ctx context.Context, hash [32]byte, sinceBlock uint64) (string, error)
 }
 
 // NewClient builds the client from a chain endpoint and the tenant's 32-byte

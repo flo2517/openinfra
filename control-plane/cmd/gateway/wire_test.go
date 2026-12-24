@@ -31,6 +31,11 @@ func (f *fakeChain) ReadHead(context.Context) (string, error) { return f.head, n
 func (f *fakeChain) HeaderNumberAt(context.Context, string) (uint64, error) {
 	return f.number, nil
 }
+
+// ChainTimeAt is the chain's clock for these tests: a fixed instant, so a view is not stale by the clock.
+func (f *fakeChain) ChainTimeAt(context.Context, string) (time.Time, error) {
+	return time.Now(), nil
+}
 func (f *fakeChain) ReplicaLeasesAt(context.Context, string, [32]byte, [32]byte) ([]uint64, bool, error) {
 	return []uint64{7}, true, nil
 }
@@ -69,7 +74,7 @@ func newFixture(t *testing.T) *fixture {
 	provider[0], genesis[0], gwAccount[0] = 0x40, 0x6e, 0x0a
 	now := time.Now()
 	signed, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
-		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443,
+		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443, ContainerPort: 443,
 		KeyFingerprint: [32]byte{0x0f}, SignedAt: uint64(now.Unix()) - 10, Lifetime: 3600,
 		HostPort: "127.0.0.1:443",
 	})

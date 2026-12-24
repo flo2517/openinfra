@@ -41,6 +41,11 @@ func (f *fakeRouteChain) HeaderNumberAt(context.Context, string) (uint64, error)
 	return f.number, f.headNumErr
 }
 
+// ChainTimeAt is the chain's clock for these tests: the test clock's now, so a view is never stale.
+func (f *fakeRouteChain) ChainTimeAt(context.Context, string) (time.Time, error) {
+	return time.Unix(1_700_000_000, 0), nil
+}
+
 type fakeRecords struct {
 	wire map[uint64][]byte
 }
@@ -249,5 +254,39 @@ func TestAfterARotationOnlyTheNewKeysRecordRoutes(t *testing.T) {
 	}
 	if _, ok := view.Targets[8]; ok {
 		t.Fatalf("a record signed by the replaced key routed after the rotation")
+	}
+}
+
+// A version 2 record carries the container port; the route target takes P and C from it.
+func TestTheTargetTakesTheContainerPortFromAVersion2Record(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{
+		number: 1000, found: true, leases: []uint64{7},
+		facts:   map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Active: true, End: 2000}},
+		present: map[[32]byte][32]byte{provider: present},
+	}
+	wire, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
+		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 8443, ContainerPort: 443,
+		KeyFingerprint: [32]byte{0x0F}, SignedAt: 1_798_000_000, Lifetime: 3600, HostPort: "8.8.8.8:8443",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := RouteSource{Chain: chain, Records: fakeRecords{wire: map[uint64][]byte{7: wire}}, Genesis: genesis, Now: func() time.Time { return now }}
+	view, _, err := src.FinalizedView(pinnedHead(), [32]byte{6}, [32]byte{5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := view.Targets[7]
+	if !ok {
+		t.Fatal("no target for lease 7")
+	}
+	if got.Port != 8443 || got.ContainerPort != 443 || got.Endpoint != "8.8.8.8:8443" {
+		t.Fatalf("target %+v: want P 8443, C 443", got)
 	}
 }

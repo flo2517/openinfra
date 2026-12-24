@@ -1,9 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand"
 	"net"
 	"net/netip"
@@ -19,9 +22,16 @@ type Prober struct {
 	now           func() time.Time
 	allowLoopback bool
 	own           OwnSet
-	state         map[string]*backoff
-	lastOK        map[string]time.Time // last successful probe, kept across back-off
-	timeout       time.Duration
+	transport     Transport
+	// pins holds each provider's verified composite key. Set by SetStatementPin; without
+	// it a probe with only an Ed25519 key is refused, not guessed at.
+	pins *pinStore
+	// onReplace is called after a pin is replaced, with the provider account, so every lease of that
+	// provider is closed and reopened only on its next proof.
+	onReplace func(account [32]byte)
+	state     map[string]*backoff
+	lastOK    map[string]time.Time // last successful probe, kept across back-off
+	timeout   time.Duration
 	// GE4: a host that fails backs off on every port, and a provider account has
 	// a budget of failed probes per window, so one provider cannot make the
 	// gateway dial its hosts over and over through many endpoints.
@@ -89,10 +99,133 @@ func backoffFor(failures int) time.Duration {
 	return d
 }
 
+// HasTransport reports whether the prober has the identity it signs challenges with. A prober
+// without one refuses every probe.
+func (p *Prober) HasTransport() bool {
+	return p.transport.Key != nil
+}
+
+// SetTransport sets the identity the prober signs its challenges with. A prober without one refuses
+// to probe: an unsigned challenge is not sent.
+func (p *Prober) SetTransport(t Transport) {
+	p.transport = t
+}
+
+// SetStatementPin sets the file where each provider's verified composite key is pinned.
+func (p *Prober) SetStatementPin(path string) {
+	p.pins = newPinStore(path, p.now)
+}
+
+// SetOnReplace sets the hook run after a pinned key is replaced.
+func (p *Prober) SetOnReplace(fn func(account [32]byte)) {
+	p.onReplace = fn
+}
+
+// ErrNoStatementPin is returned when a probe has an Ed25519 key but no pin file to resolve the composite key.
+var ErrNoStatementPin = errors.New("gateway: no statement pin is configured, so the composite key cannot be resolved")
+
+// ErrReplaceRefused is returned when a probe proved a changed key but the pin may not be replaced yet.
+var ErrReplaceRefused = ErrReplaceLimited
+
+// fetchVerified asks the endpoint for the statement on its own connection and verifies it. It pins nothing.
+func (p *Prober) fetchVerified(ctx context.Context, endpoint string, chainKey []byte, fp [32]byte, c Challenge) ([]byte, error) {
+	var chain [32]byte
+	copy(chain[:], chainKey)
+	dialer := net.Dialer{Timeout: p.timeout, Control: dialControl(p.allowLoopback, p.own)}
+	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: statement dial: %w", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(p.timeout))
+	return FetchStatement(conn, p.transport, c.Lease, p.now(), c.Genesis, chain, fp)
+}
+
+// proveComposite resolves the provider's composite key and proves the endpoint with it. A key is pinned only
+// after the proof succeeds. A pinned key that fails is rechecked against a fresh statement: the
+// same key means the failed answer stands; a different key that proves replaces the pin.
+func (p *Prober) proveComposite(ctx context.Context, endpoint string, chainKey []byte, fp *[32]byte, c Challenge) error {
+	if fp == nil || *fp == ([32]byte{}) {
+		return fmt.Errorf("%w: the signed lease record names no key fingerprint", ErrProofRefused)
+	}
+	if p.pins == nil {
+		return ErrNoStatementPin
+	}
+	pinned, pinChain, have, err := p.pins.Pinned(c.Genesis, c.Account)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrProofRefused, err)
+	}
+	// The record's fingerprint must name the pinned key too; a record that names another key goes
+	// straight to a fresh statement, and the pin is used only when both agree.
+	if have && bytes.Equal(pinChain, chainKey) && Fingerprint(pinned) == *fp {
+		perr := p.probeOnce(ctx, endpoint, pinned, c)
+		if perr == nil {
+			return nil
+		}
+		if !errors.Is(perr, ErrBadSignature) {
+			return perr
+		}
+		fresh, ferr := p.fetchVerified(ctx, endpoint, chainKey, *fp, c)
+		if ferr != nil {
+			return fmt.Errorf("%w: %w", ErrProofRefused, ferr)
+		}
+		if bytes.Equal(fresh, pinned) {
+			return perr
+		}
+		return p.adopt(ctx, endpoint, fresh, chainKey, c)
+	}
+	// No pin, or the chain's key rotated: the statement must verify under the chain's current key.
+	fresh, ferr := p.fetchVerified(ctx, endpoint, chainKey, *fp, c)
+	if ferr != nil {
+		return fmt.Errorf("%w: %w", ErrProofRefused, ferr)
+	}
+	return p.adopt(ctx, endpoint, fresh, chainKey, c)
+}
+
+// adopt proves the endpoint with a verified key, then pins it. The pin is replaced only when the proof passes,
+// at most once per window; a replacement is logged with both fingerprints and closes the account's leases.
+func (p *Prober) adopt(ctx context.Context, endpoint string, pub []byte, chainKey []byte, c Challenge) error {
+	if err := p.probeOnce(ctx, endpoint, pub, c); err != nil {
+		return err
+	}
+	var chain [32]byte
+	copy(chain[:], chainKey)
+	out, err := p.pins.Commit(c.Genesis, c.Account, chain[:], pub)
+	if errors.Is(err, ErrReplaceLimited) {
+		log.Printf("gateway: ALERT: a changed statement key for provider %x was proved, but its pin was replaced within the last %v; the lease stays closed", c.Account[:4], ReplaceWindow)
+		return fmt.Errorf("%w", ErrReplaceLimited)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrProofRefused, err)
+	}
+	if !out.Replaced {
+		fp := Fingerprint(pub)
+		log.Printf("gateway: statement key pinned for provider %x fingerprint %x", c.Account[:4], fp[:])
+	}
+	if out.Replaced {
+		log.Printf("gateway: statement pin replaced for provider %x: old fingerprint %x, new fingerprint %x", c.Account[:4], out.OldFP[:], out.NewFP[:])
+		if p.onReplace != nil {
+			p.onReplace(c.Account)
+		}
+	}
+	return nil
+}
+
 // Probe checks endpoint against the policy, honours its back-off, dials the
 // literal address with the dial-time check, and runs the ownership exchange on
 // that one connection.
 func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Challenge) error {
+	return p.probe(ctx, endpoint, key, nil, c)
+}
+
+// ProbeTarget probes a route target: its Ed25519 key is the chain's current key, and its fingerprint is
+// the key_fingerprint of the signed lease record .
+func (p *Prober) ProbeTarget(ctx context.Context, t Target, c Challenge) error {
+	fp := t.Fingerprint
+	return p.probe(ctx, t.Endpoint, t.Key, &fp, c)
+}
+
+func (p *Prober) probe(ctx context.Context, endpoint string, key []byte, fp *[32]byte, c Challenge) error {
 	// GP1: the challenge must name the endpoint it is sent to. The caller is not
 	// trusted to pass the same string twice.
 	if c.Address != endpoint {
@@ -127,7 +260,13 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	}
 	p.mu.Unlock()
 
-	err := p.probeOnce(ctx, endpoint, key, c)
+	// A failed statement counts as a failed probe below, so it backs off like any other failure.
+	var err error
+	if len(key) == ed25519.PublicKeySize {
+		err = p.proveComposite(ctx, endpoint, key, fp, c)
+	} else {
+		err = p.probeOnce(ctx, endpoint, key, c)
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -199,7 +338,7 @@ func (p *Prober) probeOnce(ctx context.Context, endpoint string, key []byte, c C
 		return fmt.Errorf("gateway: probe dial: %w", err)
 	}
 	defer conn.Close()
-	return Probe(ctx, conn, key, c, p.timeout)
+	return Probe(ctx, conn, key, c, p.transport, p.timeout)
 }
 
 // Failures reports consecutive probe failures for an endpoint.

@@ -56,6 +56,7 @@ tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-service = "0.3"
 tokio-stream = "0.1"
+socket2 = "0.5"
 # authz.rs: ends a response stream when its caller loses access. The version
 # tonic 0.12 already uses.
 http-body = "1"

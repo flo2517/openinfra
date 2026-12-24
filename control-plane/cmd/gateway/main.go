@@ -64,6 +64,7 @@ func run() error {
 	sniAddr := flags.String("sni-listen", "", "an optional SNI listen address (loopback only)")
 	sniName := flags.String("sni-name", "", "with --sni-listen: the one host name routed to this gateway's route")
 	revisionsFile := flags.String("revisions", "gateway-revisions.log", "the revision store file")
+	statementPins := flags.String("statement-pins", "gateway-statement-pins.json", "the file pinning each provider's composite key, written atomically (ADR-069)")
 	dev := flags.Bool("dev-loopback", false, "dev only: allow loopback endpoints and plain http signed reads to loopback")
 	var mailboxes multi
 	flags.Var(&mailboxes, "mailbox", "a mailbox's public base URL for the signed reads (repeatable; https unless --dev-loopback)")
@@ -137,10 +138,26 @@ func run() error {
 		sniName:       *sniName,
 		revisionsFile: *revisionsFile,
 	}, reg, func(gw *gateway.Gateway) (gateway.EndpointProber, error) {
-		return gateway.NewProberFor(gw, now, *dev)
+		p, err := newProber(gw, now, *dev, gateway.Transport{Account: acct, Key: ed25519.NewKeyFromSeed(seed[:])}, *statementPins)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
 	}, now)
 	if err != nil {
 		return err
 	}
 	return a.serve(ctx, logger)
+}
+
+// newProber builds the endpoint prober and gives it the gateway's transport identity. A prober
+// without one refuses every probe, so the gateway would route nothing (ADR-069 Amendment 1).
+func newProber(gw *gateway.Gateway, now func() time.Time, dev bool, transport gateway.Transport, statementPin string) (*gateway.Prober, error) {
+	p, err := gateway.NewProberFor(gw, now, dev)
+	if err != nil {
+		return nil, err
+	}
+	p.SetTransport(transport)
+	p.SetStatementPin(statementPin)
+	return p, nil
 }

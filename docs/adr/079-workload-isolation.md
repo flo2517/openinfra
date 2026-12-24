@@ -83,7 +83,8 @@ On the tenant-signed path a confirmed lease is not deployed again, and a mailbox
 finalized lease is confirmed and running and matches the workload's own record of the verified
 deploy: the same commitment and the same tenant. It goes through the checks of a first start, passes
 the same escrow check as a first start (ADR-029), sends no second confirmation, and waits longer
-after each attempt, up to an hour. A stop is final: it erases that record of the commitment before
+after each attempt, up to an hour. Once it has run for ten minutes, the waits start again from the
+shortest. A stop is final: it erases that record of the commitment before
 anything else, so a container whose removal fails is not started again. A workload with secrets has
 no such record, since they cannot be written again without the spec: it stays stopped, with its
 data, until the stop or the lease's end. A workload deployed before commitments were recorded is not
@@ -91,8 +92,10 @@ restarted either. A container that exited with status 0 since the host booted is
 so a job that finished before a reboot runs again after it. Rules that were never installed for a
 start, because the Agent stopped in between, are installed when it returns as on a first start: if
 that fails, the workload is stopped and marked failed (ADR-035 §3 covers the reapplication of rules
-already installed). On a paid lease, the Agent closes the escrow of a workload that stayed failed
-(ADR-029 Amendment 1): it first marks the workload closed, which no restart undoes, and removes its
+already installed). A workload that keeps failing keeps its data: on a paid lease, the Agent closes
+the escrow of a failed workload only after the lease ended, by its term or by the tenant's stop
+(ADR-029 Amendment 1). A dispute of the lease does not end it: a workload that ran is stopped for
+good and keeps its data in the same way (ADR-044 Amendment 6). It first marks the workload closed, which no restart undoes, and removes its
 container and data only once the closing is final on chain. If the closing fails, the data stays
 until the stop or the lease's end.
 A closing the Agent gave up on is still watched: if the escrow closes by another path, the container
@@ -192,3 +195,104 @@ fails. It is not moved to the shared network, where the tenant's application wou
 - **Docker `internal` networks.** They remove internet access too.
 - **Rules inside each workload's namespace.** Leaves a window at start and needs a privileged helper
   per workload.
+
+## Amendment 1: VM addresses and isolation (Accepted)
+
+Status: Accepted, decided by the coordinator under the owner's delegation for technical ADRs, after the security read.
+
+Virtual machines (ADR-033) get network access too, so they follow the same isolation as containers,
+with their own addressing.
+
+1. **Subnet.** The operator sets `OPENINFRA_AGENT_VM_SUBNET` to one IPv4 network, for example
+   `10.200.0.0/24`. There is no default: the VM backend refuses to start without it. The prefix is
+   `/16` to `/28`, the network address must be given, and the subnet must hold one `/30` per VM slot
+   the Agent may run (`max_vm_workloads`). A subnet that overlaps a network the host already has
+   (its interfaces, its containers' bridges included) is refused at start.
+2. **Per VM.** Each VM takes the `/30` of its slot. Its tap is its own, with no bridge, so guests share
+   no network segment. The Agent's end of the pair is the guest's gateway, and the guest's end is its
+   address.
+3. **Firewall.** The same isolation rules containers have apply to each tap: no connection to the
+   host or to its private, link-local (cloud metadata), reserved or documentation ranges, and no
+   connection to another guest. The rules also check the source: a tap may only send from its own
+   guest address (anti-spoofing). The rules are loaded before the VM starts. If they cannot be
+   loaded, the VM does not start.
+   The policy also refuses IP traffic sent by the VMMs' uids: the output chain, built from the same
+   `OPENINFRA_AGENT_VM_ID_RANGE`, refuses `meta skuid` in that range (VH16). The table is loaded by
+   `network-policy apply` with that variable set; without it there is no such rule. The Agent refuses to start with the VM backend on unless the loaded table holds its own range's rule (VH23).
+4. **Tests.** CI checks that a guest cannot reach the host's own services or a second guest.
+5. **Taps.** A VM's tap takes the container bridge prefix (`oinfra` plus eight hex digits), so the
+   shared isolation table (section 1) already applies to it.
+6. **Folders (VH2, VH9).** Each VM has its own folder under `/var/lib/openinfra-vm`, outside the
+   Agent's state directory (`.openinfra-state`, root-only). The folder holds the VM's socket, copy,
+   seed and guard file. It is named by the VM's tap name, not its workload id, because a Unix
+   socket path is limited to 108 bytes. It is mode 0700 and owned by the VM's own uid (item 10), and
+   the file handover is by descriptor. The slot record sits in the sockets root, which no VMM can write. A
+   folder under the state directory is refused.
+7. **Confinement (VH9).** The VMM runs under Landlock: `--landlock --landlock-rules` grants read and
+   write only on its own folder, and read only on its firmware. `/dev/kvm` and `/dev/net/tun` are
+   read and write. The Agent refuses the VM backend unless the binary lists `--landlock` and the
+   kernel's LSM list includes `landlock`. There is no unconfined fallback. Landlock is the second
+   layer: it does not restrict `connect()` to a pathname unix socket, so item 10 is what stops a VMM
+   from reaching another VM's socket.
+8. **Files (VH10).** The copy, the seed and the folder are created without following a link, and
+   their owner and mode are set through the open descriptor, never by path. The API socket is mode
+   0600. The VMM listens on a socket the Agent has made owner-only; passing the socket as a
+   descriptor (`--api-socket fd=N`, which cloud-hypervisor v55 accepts) is a later hardening, not
+   part of this amendment.
+10. **Per-VM ids.** Every slot runs as its own numeric uid and gid, which are START+slot from a range
+    the operator reserves: `OPENINFRA_AGENT_VM_ID_RANGE=START-END`. There is no default. The Agent
+    refuses to start the VM backend when the range starts below 1000, includes the nobody ids, holds
+    fewer ids than the slots, or overlaps a user, a group, or a subordinate range in `/etc/passwd`,
+    `/etc/group`, `/etc/subuid` or `/etc/subgid`. A uid is used again only after its VMM is dead and its
+    folder is gone; the slot record is removed last, so the slot is not reused before then. Because
+    no two VMs share a uid, one VMM cannot signal, read, or connect to another, even though every
+    VMM is started by the root Agent.
+    The uid is exclusive to its slot, so every process running as it is that slot's VM: a remove stops
+    them all before the slot is freed, and a process that will not stop keeps the slot record (VH12).
+    A VM key is a hash of the workload name, so the slot record also names its workload, and a key held
+    by another name is refused (VH13). A create that finds an old record of its own name stops every
+    process of that uid first, and so does a failed create, before its tap and slot are released (VH12). A stop or a remove without a recorded handle removes a VM only when the name recorded for its key is this workload's (VH19). A restarted Agent removes a VM of a record without a handle by the name rule too, so an orphan VMM does not
+   run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap. A recovery that cannot remove one orphan VM logs it, leaves it Stopping and goes on with the other records (VH22).
+   run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap. The same name rule applies to a recorded handle (VH21): a key whose name file holds another name is left alone, and a name file that cannot be read is an error, not an empty answer. A recorded handle whose key holds another name is dropped before any shutdown, on stop, retire, keep-data stop, and recovery (VH24). A repeated deploy and a status read treat such a handle as no VM, so a lease is never confirmed for another workload's VM (VH25). Whenever a handle is dropped or a new one is recorded, the record's rate limit flag is cleared, so the new VM is limited (VH26). After an Agent restart a running VM's limit is set again, and its tap is found by its name, which is its key (VH27). A stop an Agent restart interrupted stays a stop, and each lease pass finishes it, as for containers (VH28). A remove whose slot record is gone while its name stays is an error (low), unless its folder is gone too, when the teardown stopped after the slot and the name goes now (VH31). A record whose handle cannot be checked at recovery keeps its VM: a running or starting one is Lost until its lease ends, and nothing is stopped (VH29). A repeated deploy of a record being stopped is refused (VH30). Creation refuses a name or slot record it cannot read, and does not treat it as absent. Slot and name records are synced when written (VH31).
+11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
+    `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
+    without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
+12. **Proof.** On the boot-proof runner: (a) a Landlock probe, run confined and unconfined, shows the
+    rules refuse a write to the firmware and any open of another VM's copy, seed or folder, and the
+    same attempts succeed without Landlock; (b) a uid probe shows that with distinct uids a VM cannot
+    connect to, read from, or signal another VM, with or without Landlock, and that all three work when
+    the uids are shared.
+9. **Start, stop and restart.** The guard is loaded before the VMM starts; a failed load, or any later failed
+   step, removes what was done. A restarted Agent does not refuse its own VM taps as an overlap: a tap
+   that lies inside the VM subnet and carries a VM key is the Agent's own (VH12). Removing a VM does not
+   depend on the Agent's memory of it. The VMM may be one an earlier Agent started, so the remove kills
+   every process running as the slot's uid, waits until none is left, and only then frees the slot.
+   If one will not go, the slot record is kept (VH12). The tap is detached by its name, which is the VM
+   key, whether or not this Agent holds its map entry (VH12).
+   A VM key is 32 bits of a hash, so two workload names can share one. The name is recorded beside the
+   slot, and a create whose key holds another name is refused; the live VM's records are not touched
+   (VH13). Every request to a VMM has a time limit. A VMM that does not answer, or answers an error to
+   vm.delete, is killed anyway, and the remove completes (VH14). The stop path still asks the VMM to shut
+   down first, so a graceful stop stays graceful. A stop goes on to the remove when the VMM does not
+   answer or refuses the shutdown (VH14). Remove deletes the guard tables, the seed, the guard file, the serial
+   log, the copy, the API socket and its lock (cloud-hypervisor writes `<socket>.lock`, which a killed
+   VMM does not remove), the slot record and the folder. A folder that still holds a file keeps its
+   slot record, so the uid is not reused.
+13. **VM config on the command line (cloud-hypervisor v55).** The VMM is started with its CPU, memory,
+    disk, seed, network, serial and firmware settings as command-line arguments. The Agent sends no
+    `vm.create`: v55 creates the VM at start-up from the command line, and a later `vm.create` is refused
+    with "VM is already created". The Agent then sends `vm.boot` only when the VM is not running. The
+    firmware is `OPENINFRA_AGENT_VM_FIRMWARE`, a file the Agent checks at start; v55 requires `--firmware`
+    or `--kernel` on the command line. The API is served under `/api/v1/`. The serial output goes to
+    `api.serial.log` in the VM's folder only when the operator sets `OPENINFRA_AGENT_VM_SERIAL_LOG=1`
+    (VH11): the file has no size limit, so it is a debug setting, not the default. Otherwise the serial
+    console is discarded. The handle the Agent hands out for a VM is its VM key, never a host path, so the
+    workload id has the same form as every other id (WK10).
+14. **Agent-path proof.** On the boot-proof runner, the Agent itself deploys a guest image (cloud-init on,
+    an HTTP server on port 8080 and an isolation probe). The proof checks that the guest answers HTTP,
+    that stop leaves nothing behind (no VMM, tap, guard table, folder or slot record), that a second start
+    reuses the freed slot and answers again, and that the isolation probe reports the host's port 9099
+    blocked and no other guest reachable on port 8080. The image copy must keep cloud-init on: a base
+    image with cloud-init disabled gives a guest with no address.
+    The `--api-socket` option of cloud-hypervisor takes `path=` or `fd=`; this amendment uses `path=`
+    (item 8).

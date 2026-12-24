@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	storagev1 "github.com/openinfra/network/protocol/generated/go/storage/v1"
 	"google.golang.org/grpc/codes"
@@ -28,6 +29,10 @@ func (n *fakeNode) ListNamedBlobs(_ context.Context, request *storagev1.ListName
 	if n.pages > 0 && len(n.asked) == n.pages {
 		return nil, status.Error(codes.ResourceExhausted, "too many listings")
 	}
+	if n.perWindow > 0 && n.inWindow >= n.perWindow {
+		return nil, status.Error(codes.ResourceExhausted, "too many listings a minute")
+	}
+	n.inWindow++
 	n.asked = append(n.asked, request.StartAfter)
 	answer := &storagev1.ListNamedBlobsResponse{FinalizedHeight: 9}
 	for _, name := range slices.Sorted(maps.Keys(n.names)) {
@@ -164,5 +169,51 @@ func TestCheckNamedIDsRefusesOtherBytes(t *testing.T) {
 	}
 	if err := store.CheckNamedIDs(ctx, node.address, map[string]Hash{"observation/7/stdout/a/9": {2}}); err != nil {
 		t.Fatalf("a name the node does not list is the deletion's to report, not a refusal here: %v", err)
+	}
+}
+
+// SG28b: the check lists every segment, and each page is a listing. The node serves ten listings a
+// minute, so a check over more segments must wait a minute between windows: it must not fail for
+// the segments past the tenth, and nothing may be deleted by a check that did not finish.
+func TestCheckNamedIDsPacesItsListingsBeyondTenSegments(t *testing.T) {
+	node := startNode(t, 1)
+	node.names = map[string]Hash{}
+	want := map[string]Hash{}
+	for segment := 1; segment <= 30; segment++ {
+		name := fmt.Sprintf("observation/7/stdout/%x/9", segment)
+		node.names[name] = Hash{byte(segment)}
+		node.blobs[Hash{byte(segment)}] = []byte("x")
+		want[name] = Hash{byte(segment)}
+	}
+	node.perWindow = 10
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(Config{Key: key, Keys: namedNodeKeys{node}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	refuseToWait := func(time.Duration) error { return errors.New("no wait allowed") }
+	if err := store.CheckNamedIDsPaced(ctx, node.address, want, refuseToWait); err == nil {
+		t.Fatal("a check with no wait passed beyond the node's listings a minute")
+	}
+	waits := 0
+	wait := func(time.Duration) error {
+		waits++
+		node.mu.Lock()
+		node.inWindow = 0
+		node.mu.Unlock()
+		return nil
+	}
+	node.mu.Lock()
+	node.inWindow = 0 // a fresh minute: the refused run above used the first one
+	node.mu.Unlock()
+	if err := store.CheckNamedIDsPaced(ctx, node.address, want, wait); err != nil {
+		t.Fatalf("a paced check over thirty segments failed: %v", err)
+	}
+	if waits == 0 {
+		t.Fatal("the paced check never waited for a new window")
 	}
 }

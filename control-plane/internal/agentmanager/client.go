@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/dialtarget"
 	"net/url"
 	"os"
 	"time"
@@ -24,7 +25,13 @@ import (
 type Client struct {
 	tlsConfig   *tls.Config
 	dialTimeout time.Duration
+	// allowInternal lets a provider's Agent endpoint resolve to a private or loopback address. Only
+	// the dev stack sets it (OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS).
+	allowInternal bool
 }
+
+// SetAllowInternal sets whether provider Agent endpoints may resolve to internal addresses.
+func (c *Client) SetAllowInternal(allowed bool) { c.allowInternal = allowed }
 
 // GetRunningWorkload reconciles an ambiguous Deploy result against the
 // authoritative Agent before the idempotent Deploy request is replayed.
@@ -80,7 +87,13 @@ func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvide
 	configuration.ServerName = endpoint.Hostname()
 	dialCtx, cancel := context.WithTimeout(ctx, c.dialTimeout)
 	defer cancel()
-	connection, err := grpc.DialContext(dialCtx, endpoint.Host, grpc.WithTransportCredentials(credentials.NewTLS(configuration)), grpc.WithBlock())
+	// The address is checked now, at dial time, and the connection goes to exactly that address.
+	// The name stays as the TLS server name, so the certificate is still checked for the name.
+	target, err := dialtarget.Resolve(dialCtx, endpoint.Host, c.allowInternal)
+	if err != nil {
+		return nil, nil, fmt.Errorf("provider Agent endpoint: %w", err)
+	}
+	connection, err := grpc.DialContext(dialCtx, target, grpc.WithTransportCredentials(credentials.NewTLS(configuration)), grpc.WithBlock())
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect provider Agent: %w", err)
 	}
@@ -216,6 +229,60 @@ func (c *Client) FetchUsageSummary(ctx context.Context, provider RegisteredProvi
 		return nil, errors.New("Agent returned a usage summary response with no summary")
 	}
 	return response, nil
+}
+
+// ErrStopKeepingDataUnknown: the Agent is too old for StopKeepingData. It
+// changed nothing, and will answer the same again.
+var ErrStopKeepingDataUnknown = errors.New("the Agent does not know the stop that keeps the data")
+
+// StopKeepingData stops a workload for good and leaves its volumes on the
+// provider. It is safe to send twice. A workload the Agent does not know is
+// stopped.
+func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+	connection, client, err := c.ConnectVerified(ctx, provider)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID})
+	return stopKeepingDataResult(response, err)
+}
+
+// StopAndDelete stops a workload for good, and the Agent deletes its volumes:
+// only for a stop its tenant asked for. It is safe to send twice, and a workload
+// the Agent does not know is stopped.
+func (c *Client) StopAndDelete(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+	connection, client, err := c.ConnectVerified(ctx, provider)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	response, err := client.Stop(ctx, &agentv1.StopRequest{WorkloadId: workloadID})
+	if err != nil {
+		return fmt.Errorf("stop workload on Agent: %w", err)
+	}
+	if !response.Success {
+		return fmt.Errorf("Agent rejected stop: %s", response.Error)
+	}
+	return nil
+}
+
+// stopKeepingDataResult reads the answer to the call itself. The same Agent has
+// just answered GetAgentInfo to this caller, so a refusal is about the method.
+func stopKeepingDataResult(response *agentv1.StopKeepingDataResponse, err error) error {
+	switch status.Code(err) {
+	case codes.OK:
+	case codes.NotFound:
+		return nil
+	case codes.PermissionDenied, codes.Unimplemented:
+		return fmt.Errorf("%w: %w", ErrStopKeepingDataUnknown, err)
+	default:
+		return fmt.Errorf("stop workload on Agent and keep its data: %w", err)
+	}
+	if !response.Success {
+		return fmt.Errorf("Agent rejected the stop that keeps the data: %s", response.Error)
+	}
+	return nil
 }
 
 // StopAndConfirm is idempotent at the Agent boundary and returns only after
