@@ -90,7 +90,7 @@ func TestCachingValidatorReusesLeaseFacts(t *testing.T) {
 func TestSweepReadsEachLeaseOnce(t *testing.T) {
 	server, validator, _, _ := testServer(t)
 	validator.withLease(5, LeaseStateActive, false)
-	server.EnableSnapshotOrders(4)
+	server.enableSnapshotOrdersInMemory(4)
 	if rec := put(server, 5, validEnvelope()); rec.Code != http.StatusOK {
 		t.Fatalf("envelope: status = %d", rec.Code)
 	}
@@ -101,7 +101,7 @@ func TestSweepReadsEachLeaseOnce(t *testing.T) {
 	if err := server.logGrants.Put(5, []byte("frame"), ^uint64(0), testConsumerAccount()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.orders.Put(5, 1, []byte("order"), 0); err != nil {
+	if _, err := server.orders.Put(5, testConsumerAccount(), 1, []byte("order"), 0); err != nil {
 		t.Fatal(err)
 	}
 	validator.stateReads = 0
@@ -230,5 +230,29 @@ func TestPutLimitCountsAnIPv6SiteAsWell(t *testing.T) {
 	}
 	if !l.allow("2001:db8:2::") || !l.allow("192.0.2.1") {
 		t.Fatal("a source outside that /48 was refused")
+	}
+}
+
+// Whoever holds a whole IPv6 /32 has 65,536 /48s. They get a tenth of the table
+// at most, and the others stay counted each on its own.
+func TestPutLimitCountsAnIPv6Slash32AsWell(t *testing.T) {
+	l := &putLimit{max: 2}
+	accepted := 0
+	for i := 0; i < 3*maxPutSources; i++ {
+		if l.allow(fmt.Sprintf("2001:db8:%x:%x::", i/8, i%8)) {
+			accepted++
+		}
+	}
+	// The counted entries, then one budget for the rest of the /32.
+	if want := maxSourcesPer32 + l.max; accepted != want {
+		t.Fatalf("accepted = %d, want %d", accepted, want)
+	}
+	if len(l.counts) != maxSourcesPer32+1 || l.overflow != 0 {
+		t.Fatalf("entries = %d, overflow = %d", len(l.counts), l.overflow)
+	}
+	for _, other := range []string{"2001:db9::", "192.0.2.1"} {
+		if !l.allow(other) {
+			t.Fatalf("%s was refused", other)
+		}
 	}
 }

@@ -11,13 +11,16 @@
 //! - [`grant`]: the read grant of another reader (ADR-068 Amendment 1);
 //! - [`write`]: the write grant of an Agent that stores a lease's logs
 //!   (ADR-068 Amendment 2);
-//! - [`server`]: the listener and its TLS policy.
+//! - [`server`]: the listener and its TLS policy;
+//! - [`challenge`] and [`attend`]: the proofs a validator asks for (ADR-080).
 //!
 //! The node **promises no retention**. It takes no payment and serves only the
 //! tenant keys its operator lists, and the readers and writers those tenants
 //! grant.
 
+pub mod attend;
 mod books;
+pub mod challenge;
 pub mod client;
 pub mod grant;
 pub mod lease;

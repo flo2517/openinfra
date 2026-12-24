@@ -1,0 +1,73 @@
+name: SDK release
+
+# ADR-062 Stage D (issue #346): packages the tenant SDKs and checks the packages.
+# Dry run only until the owner arms the publish job. Nothing publishes on push,
+# pull request or schedule: the only trigger is a manual dispatch.
+#
+# To arm the publish job, the owner must, in one reviewed change:
+#   1. set "private" to false in sdk/typescript/package.json (npm refuses to
+#      publish a private package);
+#   2. create the GitHub environment "sdk-release" with a required reviewer, and
+#      add the publish permissions and registry credentials in that same change
+#      (PyPI trusted publishing or npm trusted publishing preferred over tokens);
+#   3. remove the "if: false" line from the publish job and replace its
+#      placeholder step with the publish commands.
+# Until then the publish job is skipped on every run.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    name: Build and check the SDK packages (dry run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '22'
+      - name: Build the TypeScript SDK and list what npm would pack
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm run build
+          npm pack --dry-run
+          mkdir -p "$RUNNER_TEMP/sdk-dist"
+          npm pack --pack-destination "$RUNNER_TEMP/sdk-dist"
+      - name: Build the Python SDK and check its metadata
+        working-directory: sdk/python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py-build"
+          "$RUNNER_TEMP/py-build/bin/pip" install --quiet build twine
+          "$RUNNER_TEMP/py-build/bin/python" -m build --outdir "$RUNNER_TEMP/sdk-dist" .
+          "$RUNNER_TEMP/py-build/bin/twine" check "$RUNNER_TEMP/sdk-dist"/*
+      - name: Record checksums of the packages
+        run: |
+          cd "$RUNNER_TEMP/sdk-dist"
+          sha256sum * | tee SHA256SUMS
+      - name: Keep the packages for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sdk-packages-dry-run
+          path: ${{ runner.temp }}/sdk-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish the SDKs (disarmed)
+    needs: pack
+    # Disarmed: see the header. Remove this line only in the reviewed arming change.
+    if: ${{ false }}
+    runs-on: ubuntu-24.04
+    environment: sdk-release
+    permissions:
+      contents: read
+    steps:
+      - name: Not implemented while disarmed
+        run: echo "The publish job is disarmed; nothing is published." && exit 1

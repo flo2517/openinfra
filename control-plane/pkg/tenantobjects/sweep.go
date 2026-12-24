@@ -141,6 +141,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 	if clock == nil {
 		clock = time.Now
 	}
+	w.Store.looks.newPass()
 	seen := map[string]shortObject{}
 	// A node that could not be reached is not dialled again for the audits of
 	// this pass: each attempt may take a minute.
@@ -168,7 +169,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		entry, id, err := w.Store.entry(object.Name)
+		entry, err := w.Store.entry(object.Name)
 		if errors.Is(err, ErrNoSuchObject) {
 			continue // Removed since the list was read.
 		}
@@ -177,17 +178,18 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			continue
 		}
 		report.Checked++
-		key := object.Name + "\x00" + string(id[:])
+		key := object.Name + "\x00" + string(entry.version())
 		accounts := map[[32]byte]bool{}
 		// gone: the holders that answered that their copy is gone or wrong.
 		var gone []string
 		// astray are the looks at a new address that came to nothing.
 		var astray []NodeFailure
-		for _, holder := range entry.Holders {
+		for i, holder := range entry.Holders {
 			address, err := ParseNodeAddress(holder)
 			if err != nil {
 				continue
 			}
+			id := entry.blobID(i)
 			if err = unreachable[holder]; err == nil {
 				err = w.Store.challenge(ctx, holder, id, entry.Size)
 			}

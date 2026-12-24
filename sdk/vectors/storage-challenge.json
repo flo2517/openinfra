@@ -1,0 +1,1032 @@
+{
+  "leaf_bytes": 4096,
+  "commitments": [
+    {
+      "blobs": [
+        {
+          "id": "6400000000000000000000000000000000000000000000000000000000000000",
+          "first": 0,
+          "size": 1,
+          "challenge_root": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
+        }
+      ],
+      "root": "c7d62a3f0d55ea541c8647bfab4ccb40b83bbdf98078eead74a8c5f9e3029611",
+      "leaves": 1,
+      "answers": [
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": []
+        },
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": []
+        },
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": []
+        }
+      ]
+    },
+    {
+      "blobs": [
+        {
+          "id": "6202000000000000000000000000000000000000000000000000000000000000",
+          "first": 2,
+          "size": 9,
+          "challenge_root": "3171ef09ef2fdc316b1654ff9b6307dea8fbfa79f155a46a661ca931d48571e8"
+        },
+        {
+          "id": "6301000000000000000000000000000000000000000000000000000000000000",
+          "first": 1,
+          "size": 8197,
+          "challenge_root": "23bc139dd8c51450a2623aa77be8e79a240042c1980df2bfd9f3441f208356e2"
+        },
+        {
+          "id": "6400000000000000000000000000000000000000000000000000000000000000",
+          "first": 0,
+          "size": 4096,
+          "challenge_root": "c46b7e9f32bd7ac69139854bf809012fd58ea09765b26f84425175557b080a31"
+        }
+      ],
+      "root": "6517c77ccdd150f859b5076147853ef889b2939bfaa0f9989ae8bb38f16c48a8",
+      "leaves": 5,
+      "answers": [
+        {
+          "index": 0,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": [
+            {
+              "hash": "9a49b164a6241133f159a951ac120218fa853fc2d1eb8432c4583e2e66d17fa0",
+              "leaves": 3,
+              "left": false
+            },
+            {
+              "hash": "224c03a04e110e3b1cbc9b1d8230e1e7ae3b6f5d1c4ab3374df2c4236aeaddf6",
+              "leaves": 1,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "blob_path": [
+            "a16560d668b843fb3be99ace41dbd18471f342bd3255a1d21204b35e43f74436",
+            "4c08d57b1609fa47792a52396073a02af86b775b8d99ecccf2734703087f9b2e"
+          ],
+          "blob_leaves": 3,
+          "path": [
+            {
+              "hash": "e8f2290b1f19c80016df4c46772c716a869a006db9817186305e7c8de628da3c",
+              "leaves": 1,
+              "left": true
+            },
+            {
+              "hash": "224c03a04e110e3b1cbc9b1d8230e1e7ae3b6f5d1c4ab3374df2c4236aeaddf6",
+              "leaves": 1,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 4,
+          "blob_path": [],
+          "blob_leaves": 1,
+          "path": [
+            {
+              "hash": "d4446a87bd70ba5f4615991d0d9582814ceee9db75d12e6dd3e12e631318c2c7",
+              "leaves": 4,
+              "left": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "blobs": [
+        {
+          "id": "6004000000000000000000000000000000000000000000000000000000000000",
+          "first": 4,
+          "size": 20480,
+          "challenge_root": "e7cce2e22da1118d79dfeab3610e26c61323f4934c4b2b593e74ed48639a653c"
+        },
+        {
+          "id": "6103000000000000000000000000000000000000000000000000000000000000",
+          "first": 3,
+          "size": 1,
+          "challenge_root": "583c7dfb7b3055d99465544032a571e10a134b1b6f769422bbb71fd7fa167a5d"
+        },
+        {
+          "id": "6202000000000000000000000000000000000000000000000000000000000000",
+          "first": 2,
+          "size": 4097,
+          "challenge_root": "d0808f2e7136e851168778135bbc426e62d00608455658c423ec44120137321c"
+        },
+        {
+          "id": "6301000000000000000000000000000000000000000000000000000000000000",
+          "first": 1,
+          "size": 7,
+          "challenge_root": "8a851ff82ee7048ad09ec3847f1ddf44944104d2cbd17ef4e3db22c6785a0d45"
+        },
+        {
+          "id": "6400000000000000000000000000000000000000000000000000000000000000",
+          "first": 0,
+          "size": 12289,
+          "challenge_root": "936e03679cee9fd55b940d6c12ea1ce93b8412e97c58dd64e9d5c5807d91bc77"
+        }
+      ],
+      "root": "a1516e03065d3aebd83c99dd7b50584d899e7e6e0eb22596956537eaa9e33206",
+      "leaves": 13,
+      "answers": [
+        {
+          "index": 0,
+          "blob_path": [
+            "6ae8c3d4e182bdc569cbc9acab239b60d6cd60fb265bc7e18ceb54ec111963d2",
+            "6e00cfef17d04e2c694f231a9a55f344b30ed077b61334cc0b68648ec1fa6715",
+            "393f25050ab580fb9e55ebfb6f4a97cb76e27c8b62ae29cff5ec9a43477856a5"
+          ],
+          "blob_leaves": 5,
+          "path": [
+            {
+              "hash": "17eb599e47f37e47f857cf9448f61927046611525f30a10c97767900a4bca7b0",
+              "leaves": 1,
+              "left": false
+            },
+            {
+              "hash": "772b6ecab4fe31d0b5503c9e9a75e090e796358623a7a61bb00216d36d56345b",
+              "leaves": 3,
+              "left": false
+            },
+            {
+              "hash": "a00091a63df52fe99e1bde3c67faf6ad6a7891b6e1a2f958060d24e106850308",
+              "leaves": 4,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 6,
+          "blob_path": [
+            "20d8479229ae2132eded30fff7493c8e438ab05dd2ff722c59fdf7ea2a00ec3b"
+          ],
+          "blob_leaves": 2,
+          "path": [
+            {
+              "hash": "f08f2b441e2a63c21a1646d5585fd9386dd262f444b611946655cc55b77a1bc1",
+              "leaves": 1,
+              "left": false
+            },
+            {
+              "hash": "35228951a9f3b33cb83e3a9f166af3ebf357df01342894430f0ddded4300a072",
+              "leaves": 6,
+              "left": true
+            },
+            {
+              "hash": "a00091a63df52fe99e1bde3c67faf6ad6a7891b6e1a2f958060d24e106850308",
+              "leaves": 4,
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 12,
+          "blob_path": [
+            "2fcb46684c58139843eb3a8b0ac2ed8c3ec0e808ede6e506bedab5708c239573",
+            "4199f3315bb6cef8ee8ff505ca35574761bab4cf7750c701ee452985e0bcc4c8"
+          ],
+          "blob_leaves": 4,
+          "path": [
+            {
+              "hash": "c320c74b207036f474ae32f2418e695a410211a53d6fbefc4fdeb63206390315",
+              "leaves": 9,
+              "left": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "challenge": {
+    "genesis": "0100000000000000000000000000000000000000000000000000000000000000",
+    "seed": "0200000000000000000000000000000000000000000000000000000000000000",
+    "node": "0300000000000000000000000000000000000000000000000000000000000000",
+    "validator": "0400000000000000000000000000000000000000000000000000000000000000",
+    "nonce": "0500000000000000000000000000000000000000000000000000000000000000",
+    "samples": [
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 4
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 5
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 5
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 11
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 0
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 8
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 1
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 4
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 9
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 2
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 6
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      },
+      {
+        "commitment": 2,
+        "leaf": 11
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 1
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 2
+      },
+      {
+        "commitment": 2,
+        "leaf": 7
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 12
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 3
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 3
+      },
+      {
+        "commitment": 2,
+        "leaf": 10
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 0
+      },
+      {
+        "commitment": 2,
+        "leaf": 5
+      },
+      {
+        "commitment": 0,
+        "leaf": 0
+      },
+      {
+        "commitment": 1,
+        "leaf": 4
+      }
+    ]
+  },
+  "statements": {
+    "round": 9,
+    "time_unix": 1700000000,
+    "expires_unix": 1700003600,
+    "challenge": "6f70656e696e6672612d73746f726167652d76616c696461746f722d6368616c6c656e67652d76310100000000000000000000000000000000000000000000000000000000000000090000000000000003000000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000050000000000000000000000000000000000000000000000000000000000000000f1536500000000",
+    "answer": "6f70656e696e6672612d73746f726167652d6e6f64652d616e737765722d7631af3251ad84322551ab5941bef164e446c0f49f06a70ab57aa62a61976de1dfa20700000000000000000000000000000000000000000000000000000000000000",
+    "tls": "6f70656e696e6672612d76616c696461746f722d746c732d763101000000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000010ff536500000000"
+  }
+}

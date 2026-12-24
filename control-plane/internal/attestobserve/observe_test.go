@@ -487,3 +487,66 @@ func TestADisputedLeaseIsNotFinal(t *testing.T) {
 		t.Fatalf("a disputed lease is not final: %+v", got)
 	}
 }
+
+// snapshotOver signs a SNAPSHOT over the entry it follows, as the Agent does: it
+// covers that entry and reuses its anchor.
+func snapshotOver(signer eventlog.Signer, prev eventlog.Entry) eventlog.Entry {
+	payload, _ := eventlog.EncodeProviderSnapshotPayload(eventlog.ProviderSnapshotPayload{
+		CoveredSequence: prev.Sequence,
+		CoveredEventID:  hex.EncodeToString(prev.EventID[:]),
+		AnchorSequence:  prev.Sequence,
+	})
+	return eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(testSubject),
+		prev.Sequence+1, prev.EventID, snapshotEventType, payload, prev.ChainAnchor)
+}
+
+// SN10: a snapshot in the middle of a chain is checked and does not change the state.
+func TestASnapshotInTheMiddleIsCheckedAndKeepsTheState(t *testing.T) {
+	p := newSigner(t)
+	running := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON})[0]
+	snap := snapshotOver(p, running)
+	stopped := eventlog.Sign(p, eventlog.SubjectProviderAttested, []byte(testSubject),
+		3, snap.EventID, "STOPPED", []byte(stoppedJSON), &eventlog.ChainAnchor{LeaseID: testLease, BlockHash: anchorHash})
+	entries := []eventlog.Entry{running, snap, stopped}
+	got, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey()))
+	if err != nil {
+		t.Fatalf("a chain with a valid snapshot in the middle must read: %v", err)
+	}
+	if got.State != "STOPPED" || got.StopReason != "LEASE_COMPLETED" || got.Verdict != VerdictVerified {
+		t.Fatalf("the snapshot must not change the state: %+v", got)
+	}
+}
+
+// SN10: a snapshot last is checked, and the state is the last state entry's.
+func TestASnapshotLastIsCheckedAndTheStateIsTheLastStateEntrys(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	entries = append(entries, snapshotOver(p, entries[1]))
+	got, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey()))
+	if err != nil {
+		t.Fatalf("a chain with a valid snapshot last must read: %v", err)
+	}
+	if got.State != "STOPPED" || got.StopReason != "LEASE_COMPLETED" || got.Verdict != VerdictVerified {
+		t.Fatalf("the state must be the STOPPED entry's, not the snapshot's: %+v", got)
+	}
+	if got.LastSequence != 3 {
+		t.Fatalf("last sequence = %d, want the snapshot's 3", got.LastSequence)
+	}
+}
+
+// SN10: a snapshot that names the wrong entry is refused, not shown.
+func TestASnapshotThatNamesTheWrongEntryIsRefused(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON})
+	payload, _ := eventlog.EncodeProviderSnapshotPayload(eventlog.ProviderSnapshotPayload{
+		CoveredSequence: 1,
+		CoveredEventID:  strings.Repeat("ab", 32),
+		AnchorSequence:  1,
+	})
+	bad := eventlog.Sign(p, eventlog.SubjectProviderAttested, []byte(testSubject),
+		2, entries[0].EventID, snapshotEventType, payload, entries[0].ChainAnchor)
+	entries = append(entries, bad)
+	if _, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey())); err == nil {
+		t.Fatal("a snapshot that does not name the entry it covers must be refused")
+	}
+}

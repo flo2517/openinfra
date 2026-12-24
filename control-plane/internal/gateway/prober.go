@@ -19,6 +19,7 @@ type Prober struct {
 	now           func() time.Time
 	allowLoopback bool
 	own           OwnSet
+	transport     Transport
 	state         map[string]*backoff
 	lastOK        map[string]time.Time // last successful probe, kept across back-off
 	timeout       time.Duration
@@ -87,6 +88,18 @@ func backoffFor(failures int) time.Duration {
 		d = 10 * time.Minute
 	}
 	return d
+}
+
+// HasTransport reports whether the prober has the identity it signs challenges with. A prober
+// without one refuses every probe.
+func (p *Prober) HasTransport() bool {
+	return p.transport.Key != nil
+}
+
+// SetTransport sets the identity the prober signs its challenges with. A prober without one refuses
+// to probe: an unsigned challenge is not sent.
+func (p *Prober) SetTransport(t Transport) {
+	p.transport = t
 }
 
 // Probe checks endpoint against the policy, honours its back-off, dials the
@@ -199,7 +212,7 @@ func (p *Prober) probeOnce(ctx context.Context, endpoint string, key []byte, c C
 		return fmt.Errorf("gateway: probe dial: %w", err)
 	}
 	defer conn.Close()
-	return Probe(ctx, conn, key, c, p.timeout)
+	return Probe(ctx, conn, key, c, p.transport, p.timeout)
 }
 
 // Failures reports consecutive probe failures for an endpoint.

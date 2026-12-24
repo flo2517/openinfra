@@ -1,0 +1,83 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/openinfra/network/internal/tenantdbkeys"
+)
+
+// `tenantctl database create` makes a managed database (ADR-058): it writes the tenant's keys into a new
+// directory first, then submits the spec with those files. The keys are on disk before anything is sent, so
+// a database is never created whose keys the tenant does not hold. If the submit fails, the keys are kept and
+// the command prints how to retry with them.
+const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]`
+
+func runDatabase(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] != "create" {
+		fmt.Fprintln(stderr, databaseUsage)
+		return errors.New("a `database` subcommand is required (`create`)")
+	}
+	rest := args[1:]
+	dir, rest, err := takeValue(rest, "--dir")
+	if err != nil {
+		return err
+	}
+	workload, _, err := takeValue(rest, "--workload-id")
+	if err != nil {
+		return err
+	}
+	if dir == "" || workload == "" {
+		fmt.Fprintln(stderr, databaseUsage)
+		return errors.New("--dir and --workload-id are required: the keys are named for the workload")
+	}
+	if !tenantdbkeys.ValidWorkloadID(workload) {
+		return fmt.Errorf("--workload-id must be a lower-case UUID")
+	}
+	material, err := tenantdbkeys.Generate(workload, time.Now())
+	if err != nil {
+		return err
+	}
+	groupID, err := tenantdbkeys.NewGroupID()
+	if err != nil {
+		return err
+	}
+	if err := tenantdbkeys.WriteAll(dir, material, groupID); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "database keys written to %s (the tenant password is in %s, mode 0600; it is never printed)\n",
+		dir, tenantdbkeys.PasswordFile)
+
+	submit := append(append([]string{"submit"}, rest...), "--workload-id", workload, "--database-dir", dir)
+	if err := run(submit); err != nil {
+		fmt.Fprintf(stderr, "the submit failed; the keys in %s are kept. Retry with the same keys: tenantctl %s\n",
+			dir, strings.Join(submit, " "))
+		return err
+	}
+	return nil
+}
+
+// takeValue removes `flag value` (or `flag=value`) from args and returns the value and the rest.
+func takeValue(args []string, flag string) (string, []string, error) {
+	var out []string
+	value := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == flag:
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s needs a value", flag)
+			}
+			value = args[i+1]
+			i++
+		case strings.HasPrefix(a, flag+"="):
+			value = strings.TrimPrefix(a, flag+"=")
+		default:
+			out = append(out, a)
+		}
+	}
+	return value, out, nil
+}

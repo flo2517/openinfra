@@ -13,6 +13,7 @@ import (
 	"fmt"
 	mathrand "math/rand/v2"
 	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -38,10 +39,71 @@ type Move struct {
 const (
 	// followTimeout bounds one look at a new address.
 	followTimeout = 30 * time.Second
-	// unansweredFor is how long an address that did not answer is left alone:
-	// a record lasts no longer. A provider can sign anyone's address.
+	// unansweredFor is how long an address that did not answer for an account
+	// is not tried again for it: a record lasts no longer.
 	unansweredFor = 24 * time.Hour
+	// silentPerPass bounds the looks at one address that come to nothing in one
+	// pass, whatever accounts name it: a provider can sign anyone's address.
+	// A process that repairs without passes starts over after silentFor.
+	silentPerPass = 8
+	silentFor     = time.Hour
 )
+
+// look is one account's node looked for at one address.
+type look struct {
+	account [32]byte
+	target  string
+}
+
+// looks remembers the looks that came to nothing. It is per account: a
+// provider signs what address it likes, and its failure there says nothing of
+// the node that another account has at it.
+type looks struct {
+	mu     sync.Mutex
+	until  map[look]time.Time
+	inPass map[string]silences
+}
+
+// silences are the looks at one address that came to nothing, since the first.
+type silences struct {
+	count int
+	since time.Time
+}
+
+func newLooks() *looks {
+	return &looks{until: map[look]time.Time{}, inPass: map[string]silences{}}
+}
+
+// refuse says why a look is not to be made, or nil.
+func (l *looks) refuse(at look, now time.Time) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Before(l.until[at]) {
+		return fmt.Errorf("%s did not answer before and is not tried again yet", at.target)
+	}
+	if s := l.inPass[at.target]; s.count >= silentPerPass && now.Sub(s.since) < silentFor {
+		return fmt.Errorf("%s did not answer too often", at.target)
+	}
+	return nil
+}
+
+func (l *looks) failed(at look, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.until[at] = now.Add(unansweredFor)
+	s := l.inPass[at.target]
+	if s.count == 0 || now.Sub(s.since) >= silentFor {
+		s = silences{since: now}
+	}
+	s.count++
+	l.inPass[at.target] = s
+}
+
+func (l *looks) newPass() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	clear(l.inPass)
+}
 
 // silent reports an error that says nothing came back from the address.
 func silent(err error) bool {
@@ -90,8 +152,9 @@ func (s *Store) prove(ctx context.Context, to NodeAddress, id Hash, size uint64)
 	if err != nil {
 		return err
 	}
-	if until, ok := s.unanswered.Load(target); ok && time.Now().Before(until.(time.Time)) {
-		return fmt.Errorf("%s did not answer before and is not tried again yet", target)
+	at := look{to.Account, target}
+	if err := s.looks.refuse(at, time.Now()); err != nil {
+		return err
 	}
 	key, err := s.dialer.keys.NodeKey(ctx, to.Account)
 	if err != nil {
@@ -105,7 +168,7 @@ func (s *Store) prove(ctx context.Context, to NodeAddress, id Hash, size uint64)
 	count := (blobSize(size) + LeafSize - 1) / LeafSize
 	err = n.challenge(ctx, id, mathrand.Uint64N(count), count)
 	if silent(err) {
-		s.unanswered.Store(target, time.Now().Add(unansweredFor))
+		s.looks.failed(at, time.Now())
 	}
 	return err
 }
@@ -124,27 +187,41 @@ func (s *Store) recordMove(ctx context.Context, name string, id Hash, from, to s
 		return nil, err
 	}
 	e, ok := loaded.Objects[name]
-	if !ok || !bytes.Equal(e.BlobID, id[:]) {
+	// The object must still have, at from, the blob the new node proved.
+	at := -1
+	if ok && e.wellFormed() {
+		for i, holder := range e.Holders {
+			if e.blobID(i) == id && (holder == from || at < 0 && !e.perHolder()) {
+				at = i
+			}
+		}
+	}
+	if at < 0 {
 		return nil, ErrNoSuchObject
 	}
 	if err := checkEntry(s.root, name, e); err != nil {
 		return nil, err
 	}
 	move := &Move{From: from, To: to, Unmoved: digestOf(loaded.Objects)}
-	found := false
-	holders := make([]string, 0, len(e.Holders))
-	for _, holder := range e.Holders {
-		if holder == from {
-			found, holder = true, to
-		}
-		if !slices.Contains(holders, holder) {
-			holders = append(holders, holder)
-		}
-	}
-	if !found {
+	if e.Holders[at] != from {
 		return nil, nil
 	}
-	e.Holders = holders
+	if e.perHolder() {
+		// One account holds one copy, so to is not already a holder.
+		e.Holders = slices.Clone(e.Holders)
+		e.Holders[at] = to
+	} else {
+		holders := make([]string, 0, len(e.Holders))
+		for _, holder := range e.Holders {
+			if holder == from {
+				holder = to
+			}
+			if !slices.Contains(holders, holder) {
+				holders = append(holders, holder)
+			}
+		}
+		e.Holders = holders
+	}
 	loaded.Objects[name] = e
 	move.Moved = digestOf(loaded.Objects)
 	if loaded.RecordDates == nil {

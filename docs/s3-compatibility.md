@@ -59,7 +59,7 @@ hours is removed. Nothing there needs backing up. Run one gateway per `--buckets
 
 ## Where it differs from S3
 
-- **ETag** is the identifier of the ciphertext (a Merkle root), not an MD5 of your data. A client that compares it with an MD5 fails.
+- **ETag** identifies the ciphertext (a Merkle root, or a hash of it for an object with a ciphertext per holder, ADR-080), not an MD5 of your data. A client that compares it with an MD5 fails.
 - **Content type** is not kept: every object is `application/octet-stream`.
 - **Buckets** need no creation. A name that is valid for S3 exists, empty until something is put in it. Bucket names are local to your `--buckets` directory.
 - **Durability** is that of [the storage layer](../deployments/object-storage.md): three copies, two needed for a success, **no retention promise**.

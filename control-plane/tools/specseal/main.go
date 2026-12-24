@@ -87,6 +87,11 @@ func runSeal(args []string) error {
 	cpus := flags.Float64("cpus", 0.5, "the spec's CPU cores")
 	ramMB := flags.Int64("ram-mb", 128, "the spec's RAM MB")
 	outPath := flags.String("out", "", "also write the envelope (raw bytes) to this file (the suite PUTs it with curl --data-binary @file)")
+	// Test-only: seal to a public key the caller gives, not the chain's current
+	// one. The suite uses it to seal to a key that has been replaced on chain
+	// (ADR-045 test 9: an envelope to the old key must be refused once the old
+	// seed is erased).
+	encryptionKeyHex := flags.String("encryption-key-hex", "", "test only: seal to this X-Wing public key (hex, as published on chain) instead of the chain's current key")
 	flags.Usage = usage
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -114,14 +119,26 @@ func runSeal(args []string) error {
 		return err
 	}
 
-	// The provider's published encryption key (the tenant client's read).
-	encryptionKey, found, err := readEncryptionKey(ctx, rpc, provider)
-	if err != nil {
-		return err
-	}
-	if !found {
-		fmt.Fprintln(os.Stderr, "specseal: the provider has no published encryption key")
-		os.Exit(exitMalformed)
+	// The provider's published encryption key (the tenant client's read), unless
+	// the caller names one.
+	var encryptionKey []byte
+	if *encryptionKeyHex != "" {
+		decodedKey, err := hex.DecodeString(trimPrefix(*encryptionKeyHex))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "specseal: --encryption-key-hex is not hex")
+			os.Exit(exitMalformed)
+		}
+		encryptionKey = decodedKey
+	} else {
+		readKey, found, err := readEncryptionKey(ctx, rpc, provider)
+		if err != nil {
+			return err
+		}
+		if !found {
+			fmt.Fprintln(os.Stderr, "specseal: the provider has no published encryption key")
+			os.Exit(exitMalformed)
+		}
+		encryptionKey = readKey
 	}
 	publicKey, err := hybridkem.NewPublicKey(encryptionKey)
 	if err != nil {

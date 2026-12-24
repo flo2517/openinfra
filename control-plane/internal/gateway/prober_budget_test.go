@@ -33,6 +33,7 @@ func failingChallenge(endpoint string, account byte) Challenge {
 func TestAFailingHostBacksOffOnEveryPort(t *testing.T) {
 	cur := time.Unix(1000, 0)
 	p := NewProber(func() time.Time { return cur }, true, ownOf("10.9.9.9"))
+	p.SetTransport(testTransport(t))
 	ep := closedEndpoint(t)
 	other := closedEndpoint(t) // same host, another port
 	if other == ep {
@@ -52,6 +53,7 @@ func TestAFailingHostBacksOffOnEveryPort(t *testing.T) {
 func TestAProviderAccountHasAFailedProbeBudget(t *testing.T) {
 	cur := time.Unix(1000, 0)
 	p := NewProber(func() time.Time { return cur }, true, ownOf("10.9.9.9"))
+	p.SetTransport(testTransport(t))
 	ctx := context.Background()
 	key := make([]byte, 32)
 	for i := 0; i < ProviderFailureBudget; i++ {
@@ -81,6 +83,7 @@ func TestAProviderAccountHasAFailedProbeBudget(t *testing.T) {
 func TestSpellingsOfOneAddressShareOneBackOff(t *testing.T) {
 	cur := time.Unix(1000, 0)
 	p := NewProber(func() time.Time { return cur }, true, ownOf("10.9.9.9"))
+	p.SetTransport(testTransport(t))
 	ep := closedEndpoint(t)
 	_, port, _ := net.SplitHostPort(ep)
 	key := make([]byte, 32)
@@ -100,6 +103,7 @@ func TestSpellingsOfOneAddressShareOneBackOff(t *testing.T) {
 func TestAnExhaustedBudgetKeepsHealthyEndpointsProbed(t *testing.T) {
 	cur := time.Unix(1000, 0)
 	p := NewProber(func() time.Time { return cur }, true, ownOf("10.9.9.9"))
+	p.SetTransport(testTransport(t))
 	ctx := context.Background()
 	key := make([]byte, 32)
 	healthy := closedEndpointOn(t, "127.0.5.1")

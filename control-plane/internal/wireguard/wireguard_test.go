@@ -11,7 +11,7 @@ import (
 
 type fakeBackend struct {
 	configured, attached, detached, revoked []PeerConfig
-	failAttach                              bool
+	failAttach, failDetach, failRevoke      bool
 }
 
 func (f *fakeBackend) Configure(_ context.Context, p PeerConfig) error {
@@ -27,9 +27,15 @@ func (f *fakeBackend) AttachNamespace(_ context.Context, p PeerConfig) error {
 }
 func (f *fakeBackend) DetachNamespace(_ context.Context, p PeerConfig) error {
 	f.detached = append(f.detached, p)
+	if f.failDetach {
+		return errors.New("no such container")
+	}
 	return nil
 }
 func (f *fakeBackend) Revoke(_ context.Context, p PeerConfig) error {
+	if f.failRevoke {
+		return errors.New("interface busy")
+	}
 	f.revoked = append(f.revoked, p)
 	return nil
 }
@@ -252,5 +258,61 @@ func TestAttachWithAllowedIPsFallsBackToThePlaceholderWhenEmpty(t *testing.T) {
 
 	if got := b.configured[0].AllowedIPs; len(got) != 1 || got[0] != overlayAddress(0) {
 		t.Fatalf("an empty override must fall back to overlayAddress(0), got %v", got)
+	}
+}
+
+// A workload that runs again has a new network namespace, and sometimes a new
+// container: the orchestrator attaches it before RUNNING, whatever the manager
+// still holds from before.
+func TestAttachReplacesThePeerOfAWorkloadThatRunsAgain(t *testing.T) {
+	ctx := context.Background()
+	until := time.Unix(200, 0)
+	for name, step := range map[string]struct {
+		container  string
+		failDetach bool
+	}{
+		"the same container, started again":   {container: "container-1"},
+		"another container, the old one gone": {container: "container-2", failDetach: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := &fakeBackend{}
+			m := manager(t, b)
+			if err := m.Attach(ctx, "workload-1", "42", "container-1", until); err != nil {
+				t.Fatal(err)
+			}
+			b.failDetach = step.failDetach
+			if err := m.AttachWithAllowedIPs(ctx, "workload-1", "42", step.container, until, []string{"10.61.0.9/32"}); err != nil {
+				t.Fatal(err)
+			}
+			if len(b.attached) != 2 || b.attached[1].ContainerID != step.container || b.attached[1].AllowedIPs[0] != "10.61.0.9/32" {
+				t.Fatalf("attached = %+v, want a second attachment, to %s", b.attached, step.container)
+			}
+			if len(b.revoked) != 1 || b.revoked[0].PublicKey != b.attached[0].PublicKey || b.attached[1].PublicKey == b.attached[0].PublicKey {
+				t.Fatal("the old peer must be removed, and the new one has its own key")
+			}
+			if len(m.peers) != 1 {
+				t.Fatalf("peers = %d, want 1", len(m.peers))
+			}
+		})
+	}
+}
+
+func TestAttachKeepsThePeerItCannotRemoveAndAnotherLeasesPeer(t *testing.T) {
+	ctx := context.Background()
+	until := time.Unix(200, 0)
+	b := &fakeBackend{}
+	m := manager(t, b)
+	if err := m.Attach(ctx, "workload-1", "42", "container-1", until); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Attach(ctx, "workload-1", "43", "container-2", until); err == nil || len(b.revoked) != 0 {
+		t.Fatalf("another lease: err = %v, revoked = %d", err, len(b.revoked))
+	}
+	b.failRevoke = true
+	if err := m.Attach(ctx, "workload-1", "42", "container-2", until); err == nil {
+		t.Fatal("a peer that stays must fail the attachment")
+	}
+	if len(b.attached) != 1 || len(m.peers) != 1 {
+		t.Fatal("the peer that stays must stay known, so that it is removed later")
 	}
 }

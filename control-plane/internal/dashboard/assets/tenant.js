@@ -18,7 +18,11 @@ const { row, warn } = window.openinfraDashboard;
 
 // Terminal or already-in-flight states: the stop button is disabled, not
 // removed, so the row's layout doesn't jump as a workload progresses.
-const NON_STOPPABLE_STATES = new Set(['STOPPING', 'STOPPED', 'COMPLETED', 'FAILED']);
+// FAILED is not here: a failed workload keeps its lease, and so its place in
+// the quota, until the lease ends or the tenant stops it (LJ9).
+const NON_STOPPABLE_STATES = new Set(['STOPPING', 'STOPPED', 'COMPLETED']);
+const QUOTA_STILL_COUNTED_NOTE = 'Ce workload compte encore dans votre quota tant que vous ne l\'arrêtez pas.';
+const FAILED_STOP_DELETES_NOTE = 'Arrêter un workload échoué supprime les données conservées pour lui.';
 
 function authedFetch(path, options = {}) {
   const key = window.openinfraSession.key();
@@ -70,12 +74,26 @@ function renderWorkloads(data) {
       storageCell(workload),
       workload.error_code ? `${workload.error_code} : ${workload.last_error || ''}` : '—',
     ]);
+    if (workload.state === 'FAILED') {
+      const note = document.createElement('small');
+      note.textContent = ' ' + QUOTA_STILL_COUNTED_NOTE + ' ' + FAILED_STOP_DELETES_NOTE;
+      tr.children[1].append(note);
+    }
     const actionCell = document.createElement('td');
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = 'Arrêter';
     button.disabled = NON_STOPPABLE_STATES.has(workload.state);
-    button.addEventListener('click', () => stopWorkload(workload.workload_id, button));
+    // A stop on a FAILED workload deletes its kept data, so it takes a second
+    // click: the first only asks for confirmation.
+    button.addEventListener('click', () => {
+      if (workload.state === 'FAILED' && !button.dataset.confirmed) {
+        button.dataset.confirmed = 'yes';
+        button.textContent = 'Confirmer la suppression';
+        return;
+      }
+      stopWorkload(workload.workload_id, button);
+    });
     actionCell.append(button);
     tr.append(actionCell);
     body.append(tr);

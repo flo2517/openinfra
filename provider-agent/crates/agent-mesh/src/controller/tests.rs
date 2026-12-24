@@ -33,6 +33,8 @@ struct State {
     hung: Option<u64>,
     /// The next read of this kind, for this lease, is answered too late.
     late: Option<(&'static str, u64)>,
+    /// Every read of the chain asked for, but the head.
+    asked: Vec<(&'static str, u64)>,
 }
 
 /// One fake for the chain, the mailboxes and the helper.
@@ -102,6 +104,7 @@ impl Fake {
     }
 
     async fn late(&self, kind: &'static str, lease_id: u64) {
+        self.with(|s| s.asked.push((kind, lease_id)));
         if self.with(|s| s.late.take_if(|late| *late == (kind, lease_id)).is_some()) {
             tokio::time::sleep(READ_LIMIT * 2).await;
         }
@@ -1096,6 +1099,31 @@ async fn one_lease_that_cannot_be_read_does_not_hold_up_another() {
         matches!(reports[&OTHER], Report::Meshed { .. }),
         "{reports:?}"
     );
+}
+
+/// However many of this provider's leases are in a network, a pass reads each
+/// of its values once.
+#[tokio::test]
+async fn a_network_is_read_once_a_pass() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    world.fake.join(OTHER, 1);
+    world.fake.join(3, 2);
+    let leases = [local(OWN), local(OTHER)];
+    world.fake.with(|s| s.asked.clear());
+    controller.reconcile(&leases, world.at(0)).await;
+    let mut asked = world.fake.with(|s| std::mem::take(&mut s.asked));
+    asked.sort_unstable();
+    let expected = [
+        ("lease", OWN),
+        ("lease", OTHER),
+        ("lease", 3),
+        ("membership", OWN),
+        ("membership", OTHER),
+        ("membership", 3),
+        ("slots", 0),
+    ];
+    assert_eq!(asked, expected);
 }
 
 /// One read over the limit, whichever it is, takes no peer off: only a view

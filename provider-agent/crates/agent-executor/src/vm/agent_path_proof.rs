@@ -1,0 +1,352 @@
+//! ADR-079 amendment 1, the Agent path on a real host. `VmExecutor::connect` (every start-up
+//! check included) deploys a VM, the guest answers HTTP on its port, stop leaves nothing behind,
+//! a second start works on the freed slot, and a guest is isolated from the host and from another
+//! guest.
+//!
+//! Ignored by default: it needs root, KVM, cloud-hypervisor, the firmware, an isolation table,
+//! and an image that serves HTTP and runs the isolation probe (`.github/workflows/vm-boot-proof.yml`
+//! builds that image and runs this test).
+
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use super::cloud_hypervisor::{vm_key, API_SOCKET_FILE};
+use super::*;
+
+/// The port the guest's HTTP server listens on (the image's `openinfra-serve` unit).
+const GUEST_PORT: u16 = 8080;
+/// The host port the isolation probe tries on the host (a listener this test keeps open).
+const HOST_PORT: u16 = 9099;
+const SERVED: &str = "OPENINFRA-GUEST-OK";
+const ISOLATION_MARKER: &str = "OPENINFRA-ISOLATION";
+const BOOT_TIMEOUT: Duration = Duration::from_secs(420);
+
+/// The folder and tap key of the VM for workload `id`: the executor names the VM
+/// `openinfra-<id>`, and keys its folder by that name's tap name.
+fn key_of(id: &str) -> String {
+    vm_key(&format!("openinfra-{id}"))
+}
+
+fn required(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+/// Hands the executor the prepared image instead of a download. The image is copied to the
+/// VM's own folder as the executor would copy a download, and its hash is the one it is given.
+struct LocalImage {
+    path: PathBuf,
+    sha256: String,
+}
+
+#[async_trait::async_trait]
+impl image::ImageFetcher for LocalImage {
+    async fn fetch_to_file(&self, _url: &str, dest: &Path) -> Result<String, ExecutorError> {
+        std::fs::copy(&self.path, dest)
+            .map_err(|error| ExecutorError::Engine(format!("copying the proof image: {error}")))?;
+        Ok(self.sha256.clone())
+    }
+}
+
+fn request(workload_id: &str, sha256: &str) -> VmDeployRequest {
+    let lease_end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        + 3600;
+    VmDeployRequest {
+        workload_id: workload_id.to_string(),
+        lease_id: workload_id.to_string(),
+        vcpus: 1,
+        memory_mb: 512,
+        vm_image_url: "https://images.invalid/proof.qcow2".to_string(),
+        vm_image_sha256: sha256.to_string(),
+        lease_end,
+        egress_mbps: 0,
+    }
+}
+
+/// One HTTP GET to the guest. None while nothing answers.
+fn http_get(address: SocketAddr) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .write_all(b"GET / HTTP/1.0\r\nHost: guest\r\n\r\n")
+        .ok()?;
+    let mut body = String::new();
+    let _ = stream.read_to_string(&mut body);
+    Some(body)
+}
+
+fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// On a timeout, the host's side of the guest: the tap's link state and counters, its neighbour
+/// entry, and the guard's counters. A drop counter that rises means the rules, not the guest.
+fn host_diagnostics(sockets: &Path, id: &str) -> String {
+    let key = key_of(id);
+    let tap = key.clone();
+    let slot = std::fs::read_to_string(sockets.join(format!("{key}.slot")))
+        .unwrap_or_else(|_| "?".to_string());
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .map(|out| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+            .unwrap_or_else(|error| format!("{program} failed: {error}"))
+    };
+    let slot_number: String = slot.trim().to_string();
+    let guard_table = if slot_number.parse::<u32>().is_ok() {
+        super::firewall::guard_tables(slot_number.parse().unwrap()).0
+    } else {
+        "?".to_string()
+    };
+    format!(
+        "tap {tap} (slot {slot_number}):\n{}\nneighbours on the tap:\n{}\nguard table {guard_table}:\n{}\nisolation table counters:\n{}",
+        run("ip", &["-s", "link", "show", &tap]),
+        run("ip", &["neigh", "show", "dev", &tap]),
+        run("nft", &["list", "table", "inet", &guard_table]),
+        run("nft", &["list", "table", "inet", "openinfra_isolation"]),
+    ) + &format!(
+        "\ncloud-hypervisor processes and their tun descriptors:\n{}",
+        run("sh", &["-c", "for p in $(pgrep -x cloud-hypervisor); do echo pid $p; ls -l /proc/$p/fd 2>/dev/null | grep -i tun || echo no tun fd; done; pgrep -x cloud-hypervisor >/dev/null || echo no cloud-hypervisor process"]),
+    )
+}
+
+/// On a timeout, the guest's own boot output, so a failure says what the guest did: the lines
+/// about cloud-init, the network and the proof's own units, then the end of the log.
+fn serial_tail(sockets: &Path, id: &str) -> String {
+    let log = sockets.join(key_of(id)).join("api.serial.log");
+    match std::fs::read_to_string(&log) {
+        Ok(text) => {
+            let plain: String = text.chars().filter(|c| *c != '\u{1b}').collect();
+            let lines: Vec<&str> = plain.lines().collect();
+            let about = |line: &&str| {
+                [
+                    "cloud-init",
+                    "openinfra",
+                    "ens",
+                    "enp",
+                    "eth",
+                    "network",
+                    "Failed",
+                    "failed",
+                    "error",
+                ]
+                .iter()
+                .any(|word| line.contains(word))
+            };
+            let relevant: Vec<&str> = lines.iter().copied().filter(about).collect();
+            let from = lines.len().saturating_sub(60);
+            format!(
+                "serial log ({} lines). Relevant lines ({}):\n{}\nLast 60 lines:\n{}",
+                lines.len(),
+                relevant.len(),
+                relevant.join("\n"),
+                lines[from..].join("\n")
+            )
+        }
+        Err(error) => format!("no serial log at {}: {error}", log.display()),
+    }
+}
+
+/// The slot the executor recorded for `name` (its uid is START+slot).
+fn slot_of(sockets: &Path, name: &str) -> u32 {
+    std::fs::read_to_string(sockets.join(format!("{}.slot", key_of(name))))
+        .expect("the slot record")
+        .trim()
+        .parse()
+        .expect("a slot number")
+}
+
+fn guest_address(subnet: &network::VmSubnet, slot: u32) -> Ipv4Addr {
+    subnet.addresses_for(slot).expect("addresses").guest
+}
+
+fn succeeds(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Everything a stopped VM must no longer have: its process, folder, slot record, tap and the
+/// firewall tables of its slot. An empty list is the required answer.
+fn traces_left(sockets: &Path, name: &str, slot: u32, tap: &str) -> Vec<String> {
+    let mut left = Vec::new();
+    let key = key_of(name);
+    let socket = sockets.join(&key).join(API_SOCKET_FILE);
+    if succeeds("pgrep", &["-f", &socket.to_string_lossy()]) {
+        left.push(format!("a cloud-hypervisor process still runs for {name}"));
+    }
+    if sockets.join(&key).exists() {
+        // List what is still inside, with its owner, so a folder that will not go says why.
+        let entries: Vec<String> = std::fs::read_dir(sockets.join(&key))
+            .map(|dir| {
+                dir.flatten()
+                    .map(|entry| {
+                        let meta = entry.metadata().ok();
+                        format!(
+                            "{} (uid {}, {} bytes)",
+                            entry.file_name().to_string_lossy(),
+                            meta.as_ref()
+                                .map(std::os::unix::fs::MetadataExt::uid)
+                                .unwrap_or(0),
+                            meta.map(|m| m.len()).unwrap_or(0)
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        left.push(format!(
+            "the folder {} still exists with {entries:?}",
+            sockets.join(&key).display()
+        ));
+    }
+    if sockets.join(format!("{key}.slot")).exists() {
+        left.push(format!("the slot record of {name} still exists"));
+    }
+    if succeeds("ip", &["link", "show", tap]) {
+        left.push(format!("tap {tap} still exists"));
+    }
+    let (filter, nat) = super::firewall::guard_tables(slot);
+    if succeeds("nft", &["list", "table", "inet", &filter]) {
+        left.push(format!("firewall table {filter} still exists"));
+    }
+    if succeeds("nft", &["list", "table", "ip", &nat]) {
+        left.push(format!("firewall table {nat} still exists"));
+    }
+    left
+}
+
+/// The isolation probe's result line in a guest's serial log, once it has run.
+fn isolation_line(serial_log: &Path) -> Option<String> {
+    std::fs::read_to_string(serial_log)
+        .ok()?
+        .lines()
+        .find(|line| line.contains(ISOLATION_MARKER))
+        .map(str::to_string)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn deploy_serve_stop_restart_and_isolation() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
+    let settings = ExecutorSettings {
+        vm_enabled: true,
+        max_vm_workloads: 2,
+        vm_sockets_dir: sockets.clone(),
+        cloud_hypervisor_binary: PathBuf::from(required("OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR")),
+        vm_subnet: Some(subnet_text.clone()),
+        vm_id_range: Some(required("OPENINFRA_AGENT_VM_ID_RANGE")),
+        vm_firmware: Some(PathBuf::from(required("OPENINFRA_AGENT_VM_FIRMWARE"))),
+        vm_disk_limit_bytes: 10 << 30,
+        ..ExecutorSettings::default()
+    };
+    // The real start-up path: every check `connect` makes runs here too.
+    let mut executor = VmExecutor::connect(state, settings)
+        .await
+        .expect("the VM backend starts");
+    executor.image_fetcher = Arc::new(LocalImage {
+        path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+        sha256: sha256.clone(),
+    });
+
+    // Host-side listener for the isolation probe: a guest must not reach it.
+    let _host_listener = TcpListener::bind(("0.0.0.0", HOST_PORT)).expect("host listener");
+
+    // 1. Deploy. The guest answers HTTP on its port.
+    let first = "5f0c2a10-0000-4000-8000-00000000000a";
+    executor
+        .deploy(request(first, &sha256))
+        .await
+        .expect("deploy");
+    let first_slot = slot_of(&sockets, first);
+    let first_guest = SocketAddr::from((guest_address(&subnet, first_slot), GUEST_PORT));
+    let answered = || http_get(first_guest).is_some_and(|body| body.contains(SERVED));
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    while !answered() {
+        if Instant::now() >= deadline {
+            panic!(
+                "the guest at {first_guest} never answered HTTP\n{}\n{}",
+                host_diagnostics(&sockets, first),
+                serial_tail(&sockets, first)
+            );
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    eprintln!("proof: {first} served on slot {first_slot} at {first_guest}");
+
+    // 2. Stop. Nothing is left behind.
+    let first_tap = key_of(first);
+    executor.stop(first).await.expect("stop");
+    let left = traces_left(&sockets, first, first_slot, &first_tap);
+    assert!(left.is_empty(), "after stop: {left:?}");
+    eprintln!("proof: nothing left after stop of {first}");
+
+    // 3. Second start: the freed slot (and its uid) comes back, and the guest serves again.
+    let second = "5f0c2a10-0000-4000-8000-00000000000b";
+    executor
+        .deploy(request(second, &sha256))
+        .await
+        .expect("second deploy");
+    let second_slot = slot_of(&sockets, second);
+    assert_eq!(second_slot, first_slot, "the freed slot is reused");
+    let second_guest = SocketAddr::from((guest_address(&subnet, second_slot), GUEST_PORT));
+    wait_until("the second start's HTTP answer", BOOT_TIMEOUT, || {
+        http_get(second_guest).is_some_and(|body| body.contains(SERVED))
+    });
+    eprintln!("proof: {second} served again on slot {second_slot}");
+
+    // 4. Isolation: a third guest runs beside it. Its probe must reach neither the host's
+    // listener nor the second guest's port.
+    let third = "5f0c2a10-0000-4000-8000-00000000000c";
+    executor
+        .deploy(request(third, &sha256))
+        .await
+        .expect("third deploy");
+    let third_slot = slot_of(&sockets, third);
+    let serial = sockets.join(key_of(third)).join("api.serial.log");
+    wait_until("the isolation probe's result", BOOT_TIMEOUT, || {
+        isolation_line(&serial).is_some()
+    });
+    let line = isolation_line(&serial).expect("the probe line");
+    eprintln!("proof: {line}");
+    assert!(
+        line.contains(&format!("host_{HOST_PORT}=blocked")),
+        "a guest reached the host's own service: {line}"
+    );
+    assert!(
+        line.contains("peers_8080=none"),
+        "a guest reached another guest: {line}"
+    );
+
+    // 5. Stop the rest. Nothing is left behind by any of them.
+    let mut traces = Vec::new();
+    for (name, slot) in [(second, second_slot), (third, third_slot)] {
+        executor.stop(name).await.expect("stop");
+        traces.extend(traces_left(&sockets, name, slot, &key_of(name)));
+    }
+    assert!(traces.is_empty(), "after stopping all: {traces:?}");
+    eprintln!("proof: nothing left after stopping all three");
+}

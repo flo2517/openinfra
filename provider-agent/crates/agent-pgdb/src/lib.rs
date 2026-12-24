@@ -280,94 +280,6 @@ fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
 }
 
-/// The init script (DP16 revision 3): creates the tenant's role with the verified SCRAM verifier, and
-/// its database owned by that role. The role is not a superuser and cannot create roles or databases.
-/// The identifiers are validated plain names, quoted; the verifier is validated and contains no quote.
-pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, PgError> {
-    // Reuses the identifier rule of hba_conf, so one check covers both.
-    hba_conf(database, role)?;
-    // The tenant's role is never the superuser, never a built-in pg_ role, never the Agent's own.
-    if role == "postgres" || role.starts_with("pg_") || role == ADMIN_USER {
-        return Err(PgError::Refused(
-            "the tenant's role cannot be postgres, a pg_ role, or the Agent's own superuser".into(),
-        ));
-    }
-    validate_scram_verifier(verifier)?;
-    Ok(format!(
-        "CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}';\n\
-         CREATE DATABASE \"{database}\" OWNER \"{role}\";\n\
-         REVOKE CONNECT ON DATABASE \"{database}\" FROM PUBLIC;\n\
-         GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\";\n\
-         ALTER ROLE {ADMIN_USER} NOLOGIN;\n"
-    ))
-}
-
-/// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
-/// database over TLS with SCRAM and nothing else; every other connection is rejected.
-pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
-    let identifier = |name: &str| {
-        !name.is_empty()
-            && name.len() <= 63
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    if !identifier(database) || !identifier(role) {
-        return Err(PgError::Refused(
-            "the database and role names must be plain identifiers".into(),
-        ));
-    }
-    Ok(format!(
-        "# Written by the Agent (DP16 revision 3). Applied with -c hba_file=.\n\
-         local all openinfra_admin scram-sha-256\n\
-         hostssl {database} {role} 0.0.0.0/0 scram-sha-256\n\
-         hostssl {database} {role} ::/0 scram-sha-256\n\
-         host all all all reject\n\
-         local all all reject\n"
-    ))
-}
-
-/// The server's arguments (DP16 revision 3). The entrypoint passes them to its temporary init server
-/// too, so the file and TLS apply in the init phase as well.
-pub fn server_command() -> Vec<String> {
-    let dir = SECRETS_MOUNT_PATH;
-    vec![
-        "postgres".to_string(),
-        "-c".to_string(),
-        format!("hba_file={dir}/{HBA_FILE_NAME}"),
-        "-c".to_string(),
-        "ssl=on".to_string(),
-        "-c".to_string(),
-        format!("ssl_cert_file={dir}/{SERVER_CERT_NAME}"),
-        "-c".to_string(),
-        format!("ssl_key_file={dir}/{SERVER_KEY_NAME}"),
-        "-c".to_string(),
-        "ssl_groups=X25519".to_string(),
-        "-c".to_string(),
-        "ssl_min_protocol_version=TLSv1.3".to_string(),
-        "-c".to_string(),
-        // A failing init statement must not put its text, with the verifier, in the server log (DL13).
-        "log_min_error_statement=panic".to_string(),
-    ]
-}
-
-/// The files the database needs in its secret mount before it may start (DP16 revision 3). A missing
-/// file refuses the start; the database is not started without its access file and TLS material.
-pub fn check_start_files(secrets_dir: &std::path::Path) -> Result<(), PgError> {
-    for name in [
-        PASSWORD_SECRET_NAME,
-        HBA_FILE_NAME,
-        SERVER_CERT_NAME,
-        SERVER_KEY_NAME,
-    ] {
-        if !secrets_dir.join(name).is_file() {
-            return Err(PgError::Refused(format!(
-                "the database does not start: {name} is missing from its secret mount"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Error)]
 pub enum PgError {
     /// The same spec for the same lease was already placed (DP14): nothing new is created.
@@ -541,10 +453,52 @@ pub async fn provision(
     password: &str,
     placement: &Placement,
 ) -> Result<PgInstance, PgError> {
+    provision_with_material(engine, store, spec, password, placement, &[]).await
+}
+
+/// `provision` with the tenant's own files: the server certificate, its key and the SCRAM verifier, from
+/// the sealed spec. Exactly those three names are taken, each once; the key is 0400 and owned by the
+/// user the image's server runs as (BR15), read from the image.
+pub async fn provision_with_material(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    spec: &PgSpec,
+    password: &str,
+    placement: &Placement,
+    material: &[SecretFile],
+) -> Result<PgInstance, PgError> {
     validate_image(&spec.image)?;
     validate_ident("username", &spec.username)?;
     validate_ident("database", &spec.database)?;
-    create_database(engine, store, spec, password, placement).await
+    create_database(engine, store, spec, password, placement, material).await
+}
+
+/// The image's user that runs the database server; the key files are owned by it.
+pub const DATABASE_SERVER_USER: &str = "postgres";
+
+/// The tenant's files, checked: exactly the three database names, each once, nothing else.
+fn database_material(material: &[SecretFile]) -> Result<Vec<SecretFile>, PgError> {
+    const NAMES: [&str; 3] = [SERVER_CERT_NAME, SERVER_KEY_NAME, SCRAM_VERIFIER_NAME];
+    if let Some(other) = material.iter().find(|s| !NAMES.contains(&s.name.as_str())) {
+        return Err(PgError::Refused(format!(
+            "the spec's secret {:?} is not a database file: nothing is created",
+            other.name
+        )));
+    }
+    for name in NAMES {
+        if material.iter().filter(|s| s.name == name).count() != 1 {
+            return Err(PgError::Refused(format!(
+                "the spec must carry exactly one {name:?}: nothing is created"
+            )));
+        }
+    }
+    Ok(material
+        .iter()
+        .map(|s| SecretFile {
+            name: s.name.clone(),
+            value: s.value.clone(),
+        })
+        .collect())
 }
 
 /// The container step of `provision`.
@@ -554,6 +508,7 @@ async fn create_database(
     spec: &PgSpec,
     password: &str,
     placement: &Placement,
+    material: &[SecretFile],
 ) -> Result<PgInstance, PgError> {
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
@@ -564,14 +519,51 @@ async fn create_database(
     // ADR-079: the same checks as a workload deploy, before anything is written.
     engine.verify_isolation().await?;
     engine.verify_disk_quota().await?;
+    // BR15: the owner of the server key is the user the image's server runs as, read from the image. An
+    // image without that user is refused; the owner is never assumed.
+    let server_uid = engine
+        .image_user_uid(&spec.image, DATABASE_SERVER_USER)
+        .await?
+        .ok_or_else(|| {
+            PgError::Refused("the image has no postgres user: nothing is created".into())
+        })?;
+    let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
+    // ADR-058 amendment 4 (BR12, BR14): the CA lives on the Agent's own mount, under its own key. The
+    // database's mount receives only the CA certificate, for `ssl_ca_file`.
+    let ca_cert = ca::ensure_ca_on_mount(
+        store,
+        &ca::database_ca_secret_key(spec.workload_id),
+        time::OffsetDateTime::now_utc(),
+    )?;
+    let mut secrets = vec![
+        SecretFile {
+            name: PASSWORD_SECRET_NAME.to_string(),
+            value: password.as_bytes().to_vec(),
+        },
+        SecretFile {
+            name: rules::DATABASE_CA_NAME.to_string(),
+            value: ca_cert.into_bytes(),
+        },
+    ];
+    secrets.extend(tenant_files);
+    // DP52: the access file is written at create, as the start check requires it. Without it no database
+    // starts, so it is part of what create makes.
+    secrets.push(SecretFile {
+        name: HBA_FILE_NAME.to_string(),
+        value: rules::hba_conf(&spec.database, &spec.username)?.into_bytes(),
+    });
     let secrets_dir = store
-        .materialize(
+        .materialize_with(
             &database_secret_key(spec.workload_id),
-            &[SecretFile {
-                name: PASSWORD_SECRET_NAME.to_string(),
-                value: password.as_bytes().to_vec(),
-            }],
+            &secrets,
+            &[(
+                SERVER_KEY_NAME,
+                agent_executor::secret_store::FileMode {
+                    mode: 0o400,
+                    owner: Some(server_uid),
+                },
+            )],
         )
         .map_err(PgError::Engine)?;
     let outcome: Result<String, PgError> = async {
@@ -592,6 +584,7 @@ async fn create_database(
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
             let _ = store.erase(&database_secret_key(spec.workload_id));
+            let _ = store.erase(&ca::database_ca_secret_key(spec.workload_id));
             Err(error)
         }
     }
@@ -627,6 +620,10 @@ pub async fn stop(
     store
         .erase(&database_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
+    // BR17: the CA key leaves the memory mount with the container; a start makes a new CA (BR14).
+    store
+        .erase(&ca::database_ca_secret_key(instance.workload_id))
+        .map_err(PgError::Engine)?;
     Ok(())
 }
 
@@ -642,6 +639,11 @@ pub mod caller;
 pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
+pub mod started;
+/// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
+pub use rules::{check_start_files, hba_conf, init_sql, server_command};
+
+pub mod ca;
 
 #[cfg(test)]
 mod tests;
@@ -656,7 +658,12 @@ mod access_tests {
         // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
-        assert!(conf.contains("hostssl tenantdb tenant_app 0.0.0.0/0 scram-sha-256"));
+        // The tenant's line is samenet only, and the backup role takes its own certificate line (ADR-058 amendment 4).
+        assert!(conf.contains("hostssl \"tenantdb\" \"tenant_app\" samenet scram-sha-256"));
+        assert!(!conf.contains("0.0.0.0/0"));
+        assert!(conf.contains(
+            "hostssl replication \"openinfra_backup\" samenet cert clientcert=verify-full"
+        ));
         assert!(!conf
             .lines()
             .any(|l| l.starts_with("host ") && !l.ends_with("reject")));
@@ -682,24 +689,6 @@ mod access_tests {
             .any(|a| a == &format!("hba_file={SECRETS_MOUNT_PATH}/pg_hba.conf")));
         assert!(cmd.iter().any(|a| a == "ssl=on"));
     }
-
-    #[test]
-    fn a_missing_file_refuses_the_start() {
-        let dir = std::env::temp_dir().join(format!("pgdb-start-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        assert!(check_start_files(&dir).is_err());
-        for name in [
-            PASSWORD_SECRET_NAME,
-            HBA_FILE_NAME,
-            SERVER_CERT_NAME,
-            SERVER_KEY_NAME,
-        ] {
-            std::fs::write(dir.join(name), b"x").expect("write");
-        }
-        assert!(check_start_files(&dir).is_ok());
-        std::fs::remove_file(dir.join(SERVER_KEY_NAME)).expect("remove");
-        assert!(check_start_files(&dir).is_err());
-    }
 }
 
 #[cfg(test)]
@@ -712,7 +701,7 @@ mod tenant_material_tests {
             "SCRAM-SHA-256$4096:{}${}:{}",
             "c2FsdHNhbHRzYWx0c2FsdA==",
             "A".repeat(43) + "=",
-            "B".repeat(43) + "="
+            "A".repeat(43) + "="
         )
     }
 
@@ -873,7 +862,7 @@ mod revision_four_tests {
             "SCRAM-SHA-256$4096:{}${}:{}",
             "c2FsdHNhbHRzYWx0c2FsdA==",
             "A".repeat(43) + "=",
-            "B".repeat(43) + "="
+            "A".repeat(43) + "="
         );
         let sql = init_sql("tenantdb", "tenant_app", &verifier).expect("sql");
         let last = sql.trim_end().lines().last().expect("a line");
@@ -962,5 +951,32 @@ mod restart_tests {
     fn an_interrupted_start_is_wiped_only_if_the_tenant_never_had_the_port() {
         assert_eq!(interrupted_action(false), InterruptedAction::WipeAndRestart);
         assert_eq!(interrupted_action(true), InterruptedAction::KeepAndRefuse);
+    }
+}
+
+#[cfg(test)]
+mod reserved_names_tests {
+    /// DP45: the database's own names and the names the Agent reserves must be the same three.
+    #[test]
+    fn the_database_names_are_the_reserved_ones() {
+        let mut ours = [
+            super::SERVER_CERT_NAME,
+            super::SERVER_KEY_NAME,
+            super::SCRAM_VERIFIER_NAME,
+        ];
+        let mut reserved = agent_core::DATABASE_ONLY_SECRET_NAMES;
+        ours.sort_unstable();
+        reserved.sort_unstable();
+        assert_eq!(ours, reserved);
+    }
+
+    /// DP44: the executor erases the CA folder by the same name the database uses for it.
+    #[test]
+    fn the_ca_folder_name_is_the_one_the_executor_erases() {
+        let uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(
+            crate::ca::database_ca_secret_key(uuid),
+            agent_core::local_state::database_ca_folder(&uuid.to_string())
+        );
     }
 }

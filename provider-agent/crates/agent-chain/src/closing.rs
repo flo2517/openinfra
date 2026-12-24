@@ -174,7 +174,10 @@ pub async fn close_once(
     }
     let runs = match verifier.read_lease(lease_id).await? {
         Some(lease) if lease.state != LeaseState::Created => {
-            lease.state == LeaseState::Active && head < u64::from(lease.end)
+            // A dispute holds the lease: only its term, the tenant's stop or a
+            // ruling ends it.
+            matches!(lease.state, LeaseState::Active | LeaseState::Disputed)
+                && head < u64::from(lease.end)
         }
         // Not started yet, and it still may.
         Some(lease) if head < u64::from(lease.end) => return Ok(CloseOutcome::NotStarted),
@@ -577,6 +580,35 @@ mod tests {
                 CloseOutcome::Unconfirmed
             );
             assert!(agent.state.is_retired("workload-7").unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dispute_does_not_close_a_failed_workload_before_its_term() {
+        for phase in [WorkloadPhase::Failed, WorkloadPhase::Lost] {
+            let chain = TestChain::new();
+            let agent = agent(phase);
+            escrow(&chain, &agent.account, 0);
+            chain.with_lease(7, &chain.lease(agent.account, LeaseState::Disputed));
+            let retirer = Retirer::new(&agent, &chain);
+            let end = u64::from(chain.lease(agent.account, LeaseState::Disputed).end);
+            for head in [100, 100 + wait_blocks(3600), end - 1] {
+                assert_eq!(
+                    close_with(&chain, &agent, &retirer, 10, head).await,
+                    CloseOutcome::Kept
+                );
+            }
+            assert!(!agent.state.is_retired("workload-7").unwrap());
+            assert!(retirer.removed.lock().unwrap().is_empty());
+            assert_eq!(chain.submission_count(), 0);
+
+            // The tenant's stop ends the dispute, or the term is over.
+            if phase == WorkloadPhase::Failed {
+                lease_ended(&chain, &agent);
+                assert_eq!(close(&chain, &agent, end - 1).await, CloseOutcome::Waiting);
+            } else {
+                assert_eq!(close(&chain, &agent, end).await, CloseOutcome::Waiting);
+            }
         }
     }
 

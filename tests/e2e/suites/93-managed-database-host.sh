@@ -43,8 +43,27 @@ bash "$repo_root/tests/e2e/checks/pg18-hybrid-check-v2.sh" "$MDB_PG18_IMAGE" || 
 
 log "3. Placement refusals, then the real create, attach and remove path"
 (cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >/dev/null || fail "placement refusals"
-(cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
-  cargo test --workspace -- --ignored real_path) >/dev/null || fail "real path create, attach, remove"
+# The real path hands the database's server key to the image's user (chown), which needs CAP_CHOWN. The
+# documented Agent install does not have it (deployments/provider-agent.md), and the Agent refuses a
+# managed database at start without it (agent-cli missing_chown_right). This runner is throwaway: only
+# the agent-pgdb test binary gets CAP_CHOWN, as a file capability, and nothing else does.
+pgdb_bin="$(cd "$repo_root/provider-agent" && cargo test -p agent-pgdb --lib --no-run --message-format=json 2>/dev/null \
+  | python3 -c 'import json,sys
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except ValueError: continue
+    if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable"):
+        print(m["executable"]); break')"
+[ -n "$pgdb_bin" ] && [ -x "$pgdb_bin" ] || fail "agent-pgdb test binary not found"
+sudo setcap cap_chown+ep "$pgdb_bin" || fail "could not give the test binary CAP_CHOWN"
+real_log="$(mktemp)"
+echo "[93] real path: uid $(id -u), capabilities of the test binary: $(getcap "$pgdb_bin" 2>&1)"
+if ! (cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
+  "$pgdb_bin" --ignored real_path) >"$real_log" 2>&1; then
+  # The test's own output, last lines only; the test prints secret values as <redacted>.
+  tail -n 60 "$real_log" >&2
+  fail "real path create, attach, remove"
+fi
 
 log "4. Source database on the tenant network, then a consistent base backup"
 docker network create "$net" >/dev/null
