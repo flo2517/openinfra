@@ -4868,6 +4868,8 @@ impl DockerExecutor {
             || record.phase != WorkloadPhase::Failed
             || record.verified_deploy.is_none()
             || record.tenant != Some(consumer)
+            // A database restarts only through the write gate and its epoch, never here.
+            || agent_core::local_state::is_database_record_id(workload_id)
             // Closed with its lease (ADR-029): it never runs again.
             || self.state.is_retired(workload_id)?
             || self.state.is_given_up(workload_id)?
@@ -9416,6 +9418,41 @@ mod tests {
         executor.recover().await.expect("recover");
         assert_eq!(phase(executor, &workload_id), WorkloadPhase::Failed);
         (workload_id, id)
+    }
+
+    /// A failed database record, named as a database, is refused by the executor's restart even though
+    /// the same record under an ordinary name is restarted.
+    #[tokio::test]
+    async fn a_failed_database_record_is_not_restarted_by_the_executor() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, _id) = a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
+        engine.ruled.lock().expect("ruled").clear();
+        engine.limited.lock().expect("limited").clear();
+        let owner = tenant(1).account();
+
+        let mut database = executor.state.workload(&workload_id).expect("record");
+        let database_id = format!("pgdb-{workload_id}");
+        database.workload_id = database_id.clone();
+        executor
+            .state
+            .reserve_workload(&database, executor.settings.max_workloads)
+            .expect("reserved");
+        executor.state.store_workload(&database).expect("stored");
+        let created = engine.created.lock().expect("created").len();
+
+        assert!(!executor
+            .restart_kept(&database_id, owner)
+            .await
+            .expect("refused"));
+        assert_eq!(engine.created.lock().expect("created").len(), created);
+
+        assert!(executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect("restart"));
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Running);
     }
 
     #[tokio::test]
