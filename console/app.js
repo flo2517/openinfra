@@ -463,13 +463,13 @@ function wireProviderView(connection, gate) {
       put('provider-bond-status', view.bond ? (view.bond.status === 'active' ? 'active' : 'en sortie') : '—');
       put('provider-bond-available', view.bond && view.bond.availableAt !== null ? String(view.bond.availableAt) : '—');
       const rep = view.reputation;
-      put('provider-rep-compute', rep ? String(rep.compute) : '(aucune)');
-      put('provider-rep-storage', rep ? String(rep.storage) : '(aucune)');
-      put('provider-rep-network', rep ? String(rep.network) : '(aucune)');
-      put('provider-rep-availability', rep ? String(rep.availability) : '(aucune)');
-      put('provider-rep-reliability', rep ? String(rep.reliability) : '(aucune)');
-      put('provider-rep-global', rep ? String(rep.global) : '(aucune)');
-      put('provider-rewards', view.rewards === null ? '(aucun)' : view.rewards.toString());
+      put('provider-rep-compute', rep ? String(rep.compute) : '(aucune encore)');
+      put('provider-rep-storage', rep ? String(rep.storage) : '(aucune encore)');
+      put('provider-rep-network', rep ? String(rep.network) : '(aucune encore)');
+      put('provider-rep-availability', rep ? String(rep.availability) : '(aucune encore)');
+      put('provider-rep-reliability', rep ? String(rep.reliability) : '(aucune encore)');
+      put('provider-rep-global', rep ? String(rep.global) : '(aucune encore)');
+      put('provider-rewards', view.rewards === null ? '(aucun encore)' : view.rewards.toString());
       detail.hidden = false;
       status.textContent = 'Fournisseur lu au bloc finalisé.';
     } catch (error) {
