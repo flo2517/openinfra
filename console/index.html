@@ -79,7 +79,7 @@
     <h2>Files d’attente (lecture)</h2>
     <form id="queue-form">
       <label>Compte du propriétaire (hex, 32 octets) <input name="owner" required autocomplete="off"></label>
-      <label>Identifiant de la file (hex, 32 octets) <input name="queue" required autocomplete="off"></label>
+      <label>Identifiant de la file (hex, tel que donné à tenantctl queue create, 1 à 64 octets) <input name="queue" required autocomplete="off"></label>
       <button type="submit" disabled>Lire la file</button>
     </form>
     <p id="queue-status" role="status"></p>

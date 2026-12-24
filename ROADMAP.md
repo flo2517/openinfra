@@ -96,6 +96,33 @@ Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a
 
 Issues #53 (P2P mesh), #54 (gateway nodes), #55 (decentralized DNS) — all gated by ADR-020.
 
+**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb`, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
+
+1. A workload in no network has no mesh interface.
+2. K8: two workloads of one tenant network, on two providers, reach each other by content in both directions, never in clear, with no Control Plane.
+3. A workload in no network and another tenant's workload get no answer.
+4. A restarted Agent reconciles to the same tunnel.
+5. A cut path is reported unreachable, never connected.
+6. A removed machine is cut off, and a stopped Agent's interface is removed.
+7. A member that leaves is cut off within the bound.
+8. A lease that ends while connected is cut off.
+9. With the mesh off there is no interface and no traffic.
+10. A record whose key the chain does not show, an expired one and a replayed one are refused.
+11. A private address is refused and a public one is taken.
+12. With the chain stopped, every peer is dropped.
+
+The suite took 2522 s (42 min) of the 3600 s the CI workflow gives it; `run.sh`'s default of 1800 s is not enough (`E2E_SUITE_TIMEOUT_SECONDS`).
+
+Limits of this proof and of what is built:
+
+- The two providers are two `docker:dind` containers on one runner host, joined only by an isolated link. No run on two physical hosts over the Internet, and none through NAT.
+- At least one provider of each pair must be reachable on its UDP port: there is no relay or NAT traversal (ADR-065 §7).
+- A network has at most 16 leases, and membership is its only rule.
+- The mailbox of the run is plain http on loopback.
+- ADR-065 Amendment 1's 15 s between reconciliations is not guaranteed while the chain source is slow.
+- A peer learns the other provider's address.
+- The Control Plane's `internal/wireguard` overlay stays for one release.
+
 ## v5.0 — Geo-Distributed Economy & Storage
 
 Geo-discovery, Proof of Resource (PoR), and decentralized S3/block storage. Stage 3 of ADR-012 §5: remove the Control Plane from discovery and make storage a first-class verified resource.

@@ -43,6 +43,47 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
 
+## Repair without being there
+
+Nothing repairs itself on a node, and only you can: the index and the keys are yours. `repair --all` checks every object of an index and restores the copies that were lost. Leave it running on a machine that stays on:
+
+```bash
+tenantctl object repair --all $base --root root.seed --nodes $nodes --every 1h
+# a published bucket: publish the list again after copies moved
+tenantctl object repair --all $base --root root.seed --nodes $nodes --every 1h --bucket photos --wallet wallet.key
+```
+
+- It runs only where you start it. Without `--every` it makes one pass and ends, with an error if an object is still short of copies, so a scheduler of your own can call it instead.
+- `--nodes` are the nodes that may take a new copy. Give more than three: with exactly three, a node that is gone for good has nothing to replace it.
+- Each pass asks every holder for one random part of every object, as `audit` does, so a partly damaged copy is found only by chance. An object that needs repair has every copy read in full.
+- While a node does not answer, an object that still answers from two accounts is left alone for `--grace` (24h) before it is copied again, so that a restart costs nothing. Below two, or when a node says a copy is gone or damaged, it is repaired at once. The grace starts again when the command does.
+- A repair that fails for an object with two copies is tried again after `--grace`, not at the next pass: each attempt reads every copy.
+- It deletes nothing: a node that is gone stays listed for the object, so that `rm` still asks it to delete.
+- A node that says a copy is gone and then serves it whole costs nothing but the reading: nothing is written or published, the command says which node it was, and the object is not read again before `--grace` is over, unless another node says it lost its copy.
+- After three passes in which a node no longer had a copy this command wrote to it, or lied about one in that way, the node is sent nothing more and its copies are no longer counted until the command starts again: another of `--nodes` takes a copy instead.
+- With `--every`, a bucket is published again at most every 6 hours. Repairs made since the last publication are recorded in your index meanwhile.
+- While it runs, it holds your storage key and secrets root in memory, and the wallet's key if you give `--wallet`. Publishing pays a fee each time copies moved. A bucket with changes you have not published is not published for you. Give it a wallet of its own with a small balance.
+- One command looks after one index. The S3 gateway keeps one per bucket (`<buckets>/<bucket>.json`).
+
+## Finding nodes
+
+A provider may publish where its storage node is ([ADR-068 Amendment 3](../docs/adr/068-storage-nodes-and-encrypted-objects.md)). `object nodes` asks mailboxes for those addresses and prints the nodes that take your storage key, as `--nodes` expects them:
+
+```bash
+tenantctl object nodes --key storage.key --chain $chain --chain-spec chain-spec.json
+# or your own mailboxes
+tenantctl object nodes --key storage.key --chain $chain --mailboxes https://mailbox.example --mailbox-ca mailbox-ca.pem
+```
+
+- It tells you which nodes exist and admit you, not which to trust or how far apart they are. Choosing them stays yours.
+- Every node it asks learns your IP address and your storage public key. It asks each address once, 256 at most, and says when it stops there.
+- A mailbox cannot forge a record, but it can withhold one. When mailboxes do not answer or disagree, the command says so: the list may not be every node.
+- Only public addresses are contacted.
+
+**A node that moved.** Give `repair` the same `--chain-spec` or `--mailboxes`: a holder that does not answer is looked up by its account, and the index takes the new address once the node there has the account's key and still holds the copy. Nothing is copied. A move by itself does not publish your bucket again; the next publication carries the new address. `repair` and `repair --all` do this.
+
+`--allow-private-addresses` and `--allow-http-mailboxes` are for a test network on one machine.
+
 ## Named objects
 
 An Agent that stores a lease's logs under a write grant ([ADR-068 Amendment 2](../docs/adr/068-storage-nodes-and-encrypted-objects.md), proposed) names them `observation/<lease>/...`. They are not in your index; ask the nodes, with your storage key alone:

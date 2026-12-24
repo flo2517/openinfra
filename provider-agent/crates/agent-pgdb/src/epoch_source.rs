@@ -1,0 +1,547 @@
+//! The write gate's epoch source in production (ADR-076, ADR-044 Amendment 3).
+//!
+//! The gate's `EpochReader` is synchronous, but the chain read is async. The Agent's
+//! timer reads the finalized epoch record (agent-chain `epoch_reader`) and stores the
+//! result here; the gate reads the stored value. A missing or failed read is stored too,
+//! so the gate sees "no answer" and refuses to write on it. The gate never reads the
+//! chain itself.
+
+use std::sync::Mutex;
+
+use agent_core::epoch_fence::Observation;
+
+use crate::caller::EpochReader;
+use crate::PgError;
+
+#[derive(Default)]
+pub struct EpochSnapshot {
+    latest: Mutex<Option<Result<Observation<String>, String>>>,
+}
+
+impl EpochSnapshot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stores a finalized read: the epoch, its writer as the gate formats accounts, and the
+    /// height of the finalized block it was served at.
+    pub fn record_finalized(&self, epoch: u32, writer: String, finalized_height: u64) {
+        *self.latest.lock().expect("epoch snapshot") = Some(Ok(Observation {
+            epoch,
+            writer,
+            finalized_height,
+        }));
+    }
+
+    /// Stores a read that failed or found no record. The gate refuses to write on it.
+    pub fn record_failed(&self, reason: String) {
+        *self.latest.lock().expect("epoch snapshot") = Some(Err(reason));
+    }
+}
+
+impl EpochReader for EpochSnapshot {
+    fn finalized(&self) -> Result<Observation<String>, PgError> {
+        match self.latest.lock().expect("epoch snapshot").as_ref() {
+            Some(Ok(observed)) => Ok(observed.clone()),
+            Some(Err(reason)) => Err(PgError::Refused(format!("the epoch is not read: {reason}"))),
+            None => Err(PgError::Refused(
+                "the epoch has not been read from the finalized chain yet".into(),
+            )),
+        }
+    }
+}
+
+/// DP28: one epoch snapshot per database, keyed by its workload id. Each database's write fence reads
+/// the epoch of its own resource, so one tenant's record never decides for another database.
+#[derive(Default)]
+pub struct EpochBoard {
+    per_workload: Mutex<std::collections::HashMap<String, std::sync::Arc<EpochSnapshot>>>,
+}
+
+impl EpochBoard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The snapshot of `workload_id`, created on first use.
+    pub fn snapshot_for(&self, workload_id: &str) -> std::sync::Arc<EpochSnapshot> {
+        self.per_workload
+            .lock()
+            .expect("epoch board")
+            .entry(workload_id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(EpochSnapshot::new()))
+            .clone()
+    }
+
+    /// The finalized read the gate uses for `workload_id`. A database the board does not know has no read.
+    pub fn finalized_for(&self, workload_id: &str) -> Result<Observation<String>, PgError> {
+        let snapshot = self
+            .per_workload
+            .lock()
+            .expect("epoch board")
+            .get(workload_id)
+            .cloned();
+        match snapshot {
+            Some(snapshot) => snapshot.finalized(),
+            None => Err(PgError::Refused(
+                "no finalized epoch has been read for this database".into(),
+            )),
+        }
+    }
+}
+
+/// The epoch timer's pass (ADR-075 Amendment 2, DP28, DP29): for every database this Agent holds, reads the
+/// finalized epoch record of its resource into that database's snapshot. The resource id is derived from
+/// the chain's genesis and the database's group id. Returns how many databases were read.
+pub async fn read_epochs_once<S>(
+    storage: &S,
+    genesis: &[u8; 32],
+    board: &EpochBoard,
+    state: &agent_core::local_state::LocalState,
+) -> Result<usize, String>
+where
+    S: agent_chain::epoch_reader::FinalizedStorage + FinalizedHeight + ?Sized,
+{
+    let claims = state.database_group_claims().map_err(|e| e.to_string())?;
+    let count = claims.len();
+    for (tenant, group, workload_id) in claims {
+        let resource = agent_chain::epoch_reader::database_resource_id(genesis, &group);
+        let snapshot = board.snapshot_for(&workload_id);
+        refresh_epoch(&snapshot, storage, &tenant, &resource).await;
+    }
+    Ok(count)
+}
+
+/// Admission refuses to create a database when no epoch source is configured (DP16/DL-gate):
+/// without the gate running, a database could start and keep writing after another writer took
+/// over. Every admission calls this first.
+pub fn require_epoch_source(source: Option<&EpochSnapshot>) -> Result<(), PgError> {
+    match source {
+        Some(_) => Ok(()),
+        None => Err(PgError::Refused(
+            "no epoch source is configured; a database is not admitted without the write gate"
+                .into(),
+        )),
+    }
+}
+
+/// The finalized head's number, read from the same chain as the storage. Every `ChainVerifier` provides it.
+#[async_trait::async_trait]
+pub trait FinalizedHeight: Send + Sync {
+    async fn finalized_number(&self) -> Result<u64, String>;
+}
+
+#[async_trait::async_trait]
+impl<T: agent_chain::verifier::ChainVerifier + ?Sized> FinalizedHeight for T {
+    async fn finalized_number(&self) -> Result<u64, String> {
+        agent_chain::verifier::ChainVerifier::finalized_head(self)
+            .await
+            .map(|head| head.number)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Reads the finalized epoch record of `(account, resource)` into `snapshot`. DP29: the record and its
+/// height come from one head. The head is read before and after the record; only when both are the same
+/// block is the record stored with that height. Otherwise the read is stored as a failure, so the gate
+/// refuses on it and the next pass retries. A missing record or a failed read is also stored as a failure.
+pub async fn refresh_epoch<S>(
+    snapshot: &EpochSnapshot,
+    storage: &S,
+    account: &[u8; 32],
+    resource: &[u8; 32],
+) where
+    S: agent_chain::epoch_reader::FinalizedStorage + FinalizedHeight + ?Sized,
+{
+    let before = storage.finalized_number().await;
+    let read = agent_chain::epoch_reader::read_epoch_entry(storage, account, resource).await;
+    let after = storage.finalized_number().await;
+    match (before, after) {
+        (Ok(head), Ok(head_after)) if head == head_after => match read {
+            Ok(Some(entry)) => snapshot.record_finalized(
+                entry.epoch,
+                format!("0x{}", hex_lower(&entry.writer)),
+                head,
+            ),
+            Ok(None) => snapshot.record_failed("no epoch record for this resource".into()),
+            Err(error) => snapshot.record_failed(error.to_string()),
+        },
+        _ => snapshot.record_failed(
+            "the finalized head could not be read at one block; the next pass retries".into(),
+        ),
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the admission needs from the chain: finalized storage and the finalized head number.
+pub trait EpochChain:
+    agent_chain::epoch_reader::FinalizedStorage + FinalizedHeight + Send + Sync
+{
+}
+
+impl<T> EpochChain for T where
+    T: agent_chain::epoch_reader::FinalizedStorage + FinalizedHeight + Send + Sync + ?Sized
+{
+}
+
+/// The production database admission (ADR-075, Amendments 1 and 2). It creates a database through
+/// `place` and removes it through `withdraw`. It refuses without an epoch source, and it creates
+/// nothing while `enabled` is false: `place` refuses a block when the flag is off (ADR-058).
+pub struct PgDatabaseAdmission {
+    pub engine: std::sync::Arc<dyn agent_executor::ContainerEngine>,
+    pub store: agent_executor::SecretStore,
+    /// DP35: the chain the placement reads the record of this (tenant, group) from. A placement never
+    /// uses a snapshot shared with other databases. `None` refuses every admission.
+    pub chain: Option<std::sync::Arc<dyn EpochChain>>,
+    /// The chain's genesis hash; the resource id of a group is derived from it.
+    pub genesis: [u8; 32],
+    /// DP28: the per-database epochs the gate pass reads.
+    pub board: std::sync::Arc<EpochBoard>,
+    /// DP27: the executor's operation lock, from `DockerExecutor::operation_lock`.
+    pub operations: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub me: String,
+    pub enabled: bool,
+    pub container_bytes: i64,
+    pub max_staleness_ms: u64,
+    pub policy: std::sync::Arc<agent_executor::TenantNetworkPolicy>,
+    pub state: std::sync::Arc<agent_core::local_state::LocalState>,
+    pub max_workloads: usize,
+    pub disk_capacity_bytes: i64,
+}
+
+impl PgDatabaseAdmission {
+    fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
+        crate::caller::DatabasePath {
+            me: self.me.clone(),
+            enabled: self.enabled,
+            container_bytes: self.container_bytes,
+            max_staleness_ms: self.max_staleness_ms,
+            wall_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            epochs,
+            board: Some(self.board.as_ref()),
+            operations: Some(self.operations.as_ref()),
+            policy: self.policy.as_ref(),
+            state: self.state.as_ref(),
+            max_workloads: self.max_workloads,
+            disk_capacity_bytes: self.disk_capacity_bytes,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
+    async fn admit(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<bool, String> {
+        let Some(chain) = self.chain.as_ref() else {
+            return Err(require_epoch_source(None)
+                .map_err(|e| e.to_string())
+                .unwrap_err());
+        };
+        // DP35: this group's own record, read now; nothing else's.
+        let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
+            .map_err(|reason| format!("the database group id: {reason}"))?;
+        let resource = agent_chain::epoch_reader::database_resource_id(&self.genesis, &group);
+        let own = EpochSnapshot::new();
+        refresh_epoch(&own, chain.as_ref(), &lease.tenant.account(), &resource).await;
+        // DP32: the fence reads a monotonic clock; wall time is only for dates (see `path`).
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_ms = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        let path = self.path(&own);
+        match crate::caller::place(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            Some(block),
+            &lease.lease_id,
+            lease.lease_end_unix,
+            lease.tenant,
+            now_ms,
+        )
+        .await
+        {
+            // Created by this call.
+            Ok(Some(_)) => Ok(true),
+            // Nothing to place: the block is absent (not reached from a database spec).
+            Ok(None) => Ok(false),
+            // DP14/DP19: the same spec for the same lease was placed by an earlier delivery.
+            Err(crate::PgError::AlreadyPlaced) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn withdraw(
+        &self,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        let none = EpochSnapshot::new();
+        let path = self.path(&none);
+        crate::caller::withdraw(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            &lease.tenant,
+            &lease.lease_id,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod gate_wiring_tests {
+    use super::FinalizedHeight;
+    use super::*;
+    use agent_chain::epoch_reader::{epochs_storage_key, FinalizedStorage};
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct Mem {
+        map: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl FinalizedStorage for Mem {
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            if self.fail {
+                return Err("node down".into());
+            }
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+    }
+
+    fn record(epoch: u32, writer: [u8; 32]) -> Vec<u8> {
+        let mut out = epoch.to_le_bytes().to_vec();
+        out.extend_from_slice(&writer);
+        out.extend_from_slice(&[9u8; 32]);
+        out.extend_from_slice(&5u64.to_le_bytes());
+        out
+    }
+
+    #[async_trait]
+    impl FinalizedHeight for Mem {
+        async fn finalized_number(&self) -> Result<u64, String> {
+            if self.fail {
+                return Err("node down".into());
+            }
+            Ok(12)
+        }
+    }
+
+    /// DP28: two databases of two tenants read their own epochs; one tenant's record does not decide for the other.
+    #[tokio::test]
+    async fn each_database_reads_its_own_resource_epoch() {
+        let dir = std::env::temp_dir().join(format!("pgdb-epochs-{}", uuid::Uuid::new_v4()));
+        let state = agent_core::local_state::LocalState::open(&dir).expect("state");
+        let genesis = [0x44u8; 32];
+        let (ta, ga) = ([1u8; 32], [0x10u8; 32]);
+        let (tb, gb) = ([2u8; 32], [0x20u8; 32]);
+        assert!(state.claim_database_group(&ta, &ga, "w1").expect("claim"));
+        assert!(state.claim_database_group(&tb, &gb, "w2").expect("claim"));
+        let ra = agent_chain::epoch_reader::database_resource_id(&genesis, &ga);
+        let rb = agent_chain::epoch_reader::database_resource_id(&genesis, &gb);
+        let mem = Mem {
+            map: Mutex::new(HashMap::from([
+                (epochs_storage_key(&ta, &ra), record(1, [3u8; 32])),
+                (epochs_storage_key(&tb, &rb), record(5, [4u8; 32])),
+            ])),
+            fail: false,
+        };
+        let board = EpochBoard::new();
+        assert_eq!(
+            read_epochs_once(&mem, &genesis, &board, &state)
+                .await
+                .expect("pass"),
+            2
+        );
+        assert_eq!(board.finalized_for("w1").expect("w1").epoch, 1);
+        assert_eq!(board.finalized_for("w2").expect("w2").epoch, 5);
+        assert!(
+            board.finalized_for("w3").is_err(),
+            "an unknown database has no read"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_stores_the_finalized_writer_and_a_failure_stores_a_refusal() {
+        let account = [1u8; 32];
+        let resource = [2u8; 32];
+        let snap = EpochSnapshot::new();
+        let mem = Mem {
+            map: Mutex::new(HashMap::from([(
+                epochs_storage_key(&account, &resource),
+                record(4, [3u8; 32]),
+            )])),
+            fail: false,
+        };
+        refresh_epoch(&snap, &mem, &account, &resource).await;
+        let o = snap.finalized().expect("stored");
+        assert_eq!((o.epoch, o.finalized_height), (4, 12));
+        assert_eq!(o.writer, format!("0x{}", "03".repeat(32)));
+        let down = Mem {
+            map: Mutex::new(HashMap::new()),
+            fail: true,
+        };
+        refresh_epoch(&snap, &down, &account, &resource).await;
+        assert!(snap.finalized().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_read_yet_is_a_refusal_not_a_writer() {
+        let s = EpochSnapshot::new();
+        assert!(s.finalized().is_err());
+    }
+
+    #[test]
+    fn a_stored_finalized_read_is_what_the_gate_sees() {
+        let s = EpochSnapshot::new();
+        s.record_finalized(4, "agent-a".into(), 12);
+        let o = s.finalized().expect("read");
+        assert_eq!(
+            (o.epoch, o.writer.as_str(), o.finalized_height),
+            (4, "agent-a", 12)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_overwrites_an_earlier_good_one() {
+        let s = EpochSnapshot::new();
+        s.record_finalized(4, "agent-a".into(), 12);
+        s.record_failed("node down".into());
+        assert!(s.finalized().is_err());
+    }
+
+    #[test]
+    fn admission_without_a_source_is_refused() {
+        assert!(require_epoch_source(None).is_err());
+        let s = EpochSnapshot::new();
+        assert!(require_epoch_source(Some(&s)).is_ok());
+    }
+}
+
+/// The switch of the managed database path (ADR-058): off unless the Agent is started with
+/// `OPENINFRA_AGENT_MANAGED_DATABASES=1`. Off, nothing is read, placed or gated.
+pub const MANAGED_DATABASES_ENV: &str = "OPENINFRA_AGENT_MANAGED_DATABASES";
+
+/// Reads the switch from its value; anything but `1` or `true` is off.
+pub fn managed_databases_switch(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("true"))
+}
+
+/// The epoch timer (ADR-075 Amendment 2, DP28, DP29). Behind the switch: with the switch off it is never
+/// started, and the function returns `None` without reading anything. With it on, it reads every held
+/// database's epoch once per `period`; a failed pass is logged and the next pass retries.
+pub fn start_epoch_timer<S>(
+    switch: bool,
+    storage: std::sync::Arc<S>,
+    genesis: [u8; 32],
+    board: std::sync::Arc<EpochBoard>,
+    state: std::sync::Arc<agent_core::local_state::LocalState>,
+    period: std::time::Duration,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    S: agent_chain::epoch_reader::FinalizedStorage
+        + FinalizedHeight
+        + Send
+        + Sync
+        + 'static
+        + ?Sized,
+{
+    if !switch {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = read_epochs_once(storage.as_ref(), &genesis, &board, &state).await {
+                tracing::warn!(%error, "the epoch read pass failed; the next pass retries");
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+mod timer_switch_tests {
+    use super::*;
+    use agent_chain::epoch_reader::FinalizedStorage;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting {
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FinalizedStorage for Counting {
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl FinalizedHeight for Counting {
+        async fn finalized_number(&self) -> Result<u64, String> {
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_it_says_one_or_true() {
+        assert!(!managed_databases_switch(None));
+        assert!(!managed_databases_switch(Some("")));
+        assert!(!managed_databases_switch(Some("0")));
+        assert!(!managed_databases_switch(Some("yes")));
+        assert!(managed_databases_switch(Some("1")));
+        assert!(managed_databases_switch(Some(" true ")));
+    }
+
+    /// With the switch off the timer never starts: no task, and no read of the chain.
+    #[tokio::test]
+    async fn the_timer_does_not_start_when_the_switch_is_off() {
+        let dir = std::env::temp_dir().join(format!("pgdb-timer-{}", uuid::Uuid::new_v4()));
+        let state =
+            std::sync::Arc::new(agent_core::local_state::LocalState::open(&dir).expect("state"));
+        let storage = std::sync::Arc::new(Counting {
+            reads: AtomicUsize::new(0),
+        });
+        let board = std::sync::Arc::new(EpochBoard::new());
+        let handle = start_epoch_timer(
+            false,
+            storage.clone(),
+            [0u8; 32],
+            board,
+            state,
+            std::time::Duration::from_millis(5),
+        );
+        assert!(handle.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            storage.reads.load(Ordering::SeqCst),
+            0,
+            "nothing is read while off"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

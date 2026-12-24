@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -86,5 +87,53 @@ func TestObjectLsSaysWhenTheIndexIsNotVerified(t *testing.T) {
 	}
 	if warnings.Len() != 0 {
 		t.Fatalf("with --root: stderr %q", warnings.String())
+	}
+}
+
+func TestRepairTakesOneObjectOrAll(t *testing.T) {
+	base := []string{"repair", "--index", "i", "--root", "r", "--key", "k", "--chain", "c", "--nodes", "n"}
+	for _, extra := range [][]string{
+		{},
+		{"--all", "--name", "a"},
+		{"--name", "a", "--every", "1h"},
+		{"--name", "a", "--bucket", "b"},
+		{"--all", "--every", "1s"},
+		{"--all", "--grace", "1h"},
+		{"--all", "--every", "1h", "--grace", "-1h"},
+		{"--all", "--bucket", "b"},
+		{"--all", "--wallet", "w"},
+	} {
+		err := runObject(append(append([]string{}, base...), extra...), io.Discard, io.Discard)
+		// None of them gets as far as reading the files, which do not exist.
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%q: %v", extra, err)
+		}
+	}
+}
+
+func TestObjectMailboxFlagsGoWhereAddressesAreFollowed(t *testing.T) {
+	common := []string{"--index", "i", "--root", "r", "--key", "k", "--chain", "c"}
+	for _, args := range [][]string{
+		{"nodes", "--key", "k", "--chain", "c"},
+		{"get", "--name", "a", "--out", "o", "--mailboxes", "https://m.example"},
+		{"repair", "--name", "a", "--nodes", "n", "--mailbox-ca", "ca.pem"},
+	} {
+		if args[0] != "nodes" {
+			args = append(args, common...)
+		}
+		err := runObject(args, io.Discard, io.Discard)
+		if err == nil || errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "--mailbox") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	for _, c := range []struct{ mailboxes, ca, want string }{
+		{"http://127.0.0.1:1", "", "--allow-http-mailboxes"},
+		{"https://m.example", "", "--mailbox-ca is required"},
+		{"https://a.example,https://b.example,https://c.example", "x,y", "--mailbox-ca names 2 files"},
+	} {
+		_, err := tenantMailboxes(objectFlags{mailboxes: c.mailboxes, mailboxCA: c.ca})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: %v", c, err)
+		}
 	}
 }

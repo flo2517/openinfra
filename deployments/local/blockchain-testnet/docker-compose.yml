@@ -12,9 +12,9 @@ x-node: &node
   tmpfs:
     - /tmp:size=16m,mode=1777
   environment:
-    OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra/bridge-public.hex
+    OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra/sudo-public.hex
   volumes:
-    - ../chain/bridge-public.hex:/run/openinfra/bridge-public.hex:ro
+    - ../chain/sudo-public.hex:/run/openinfra/sudo-public.hex:ro
   networks: [testnet]
   healthcheck:
     test: [CMD, curl, --fail, --silent, --header, "content-type: application/json", --data, '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}', http://127.0.0.1:9944/]
@@ -28,7 +28,7 @@ services:
     <<: *node
     entrypoint: [/usr/local/bin/openinfra-authority-entrypoint]
     environment:
-      OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra/bridge-public.hex
+      OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra/sudo-public.hex
       OPENINFRA_DEV_AUTHORITY_SEED: //Alice
     command:
       - --chain=openinfra-local
@@ -43,14 +43,14 @@ services:
     ports:
       - 127.0.0.1:9954:9944
     volumes:
-      - ../chain/bridge-public.hex:/run/openinfra/bridge-public.hex:ro
+      - ../chain/sudo-public.hex:/run/openinfra/sudo-public.hex:ro
       - alice-data:/var/lib/openinfra
 
   bob:
     <<: *node
     entrypoint: [/usr/local/bin/openinfra-authority-entrypoint]
     environment:
-      OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra/bridge-public.hex
+      OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra/sudo-public.hex
       OPENINFRA_DEV_AUTHORITY_SEED: //Bob
     depends_on:
       alice:
@@ -69,7 +69,7 @@ services:
     ports:
       - 127.0.0.1:9955:9944
     volumes:
-      - ../chain/bridge-public.hex:/run/openinfra/bridge-public.hex:ro
+      - ../chain/sudo-public.hex:/run/openinfra/sudo-public.hex:ro
       - bob-data:/var/lib/openinfra
 
   observer:
@@ -89,7 +89,7 @@ services:
     ports:
       - 127.0.0.1:9956:9944
     volumes:
-      - ../chain/bridge-public.hex:/run/openinfra/bridge-public.hex:ro
+      - ../chain/sudo-public.hex:/run/openinfra/sudo-public.hex:ro
       - observer-data:/var/lib/openinfra
 
 networks:

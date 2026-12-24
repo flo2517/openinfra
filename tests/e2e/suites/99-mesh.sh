@@ -6,7 +6,10 @@
 # tenant's own transactions (tenantctl mesh), and the real openinfra-mesh-helper
 # with kernel WireGuard.
 #
-# Never run yet with kernel WireGuard.
+# First passed with kernel WireGuard in CI run 51451725613 (2026-12-23): all 12
+# rows, 2522 s. Rollback's other half (ADR-065 §9, the Control Plane's overlay
+# stays usable) is not a row here: TestOverlayStaysUsableBesideTheMesh and the
+# agent-mesh test turning_the_mesh_off_removes_only_what_the_mesh_made cover it.
 # Acceptance criteria: notes/k8-acceptance-2026-12-23.md (C1 to C13).
 #
 # E2E_MESH_ROWS=k8 stops after row 3: the kill test's K8 row in suite 90.
@@ -93,11 +96,71 @@ STALE_BOUND=150
 REFUSED_WAIT=40
 network="e2e-k8"
 
+# --- a time limit per step, and the logs kept ---------------------------------
+# Each step below says how long it may take. Past that the suite stops, saying
+# which step, and what the Agents, the machines and the mailbox logged is saved:
+# a hang does not sit silently until the runner's own limit. The limits are well
+# above what a step takes; run.sh's limit on the whole suite still applies.
+log_dir="${E2E_LOG_DIR:-${TMPDIR:-/tmp}/openinfra-e2e-logs/$E2E_RUN_ID}"
+declare -a machine=() agent_dirs=()
+watchdog_pid=""
+kill_tree() { # pid: it and everything below it
+  local child
+  for child in $(pgrep -P "$1" || true); do kill_tree "$child"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+step_done() {
+  [[ -n "$watchdog_pid" ]] || return 0
+  kill_tree "$watchdog_pid"
+  wait "$watchdog_pid" 2>/dev/null || true
+  watchdog_pid=""
+}
+step() { # seconds name
+  step_done
+  log "step: $2 (at most ${1}s)"
+  (
+    sleep "$1"
+    log "TIMEOUT: step '$2' is still running after ${1}s; stopping the suite"
+    for child in $(pgrep -P $$ || true); do
+      [[ "$child" == "$BASHPID" ]] || kill_tree "$child"
+    done
+    kill -TERM $$
+  ) &
+  watchdog_pid=$!
+}
+# Logs only, never a configuration or a key: the folder is published.
+save_logs() {
+  local n file
+  mkdir -p "$log_dir" || return 0
+  for file in "${mailbox_log:-}" "${fake_log:-}" "${test_dir:-/nonexistent}"/submit-*.out; do
+    [[ -f "$file" ]] || continue
+    n="$(basename "$file")"
+    cp "$file" "$log_dir/99-${n%.*}.log" || true
+  done
+  for n in "${!agent_dirs[@]}"; do
+    cp "${agent_dirs[$n]}/start.log" "$log_dir/99-agent-$n.log" 2>/dev/null || true
+  done
+  for n in "${!machine[@]}"; do
+    timeout 30 docker logs --tail 200 "${machine[$n]}" >"$log_dir/99-machine-$n.log" 2>&1 || true
+    timeout 30 docker -H "unix://$(docker_socket "$n")" logs --tail 200 "$helper" >"$log_dir/99-helper-$n.log" 2>&1 || true
+  done
+  log "logs saved in $log_dir"
+}
+on_exit() {
+  # The watchdog's signal, or the runner's, may still arrive: finish the cleanup.
+  trap '' TERM
+  step_done
+  save_logs
+  run_cleanups
+}
+trap on_exit EXIT
+
 if [[ -z "${E2E_BIN_DIR:-}" ]]; then
   E2E_BIN_DIR="$(mktemp -d)"
   export E2E_BIN_DIR
   register_cleanup "rm -rf \"$E2E_BIN_DIR\""
 fi
+step 1500 "the tools and the helper image"
 log "building the mailbox and tenantctl"
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
@@ -129,6 +192,7 @@ log "building the mesh helper image"
 DOCKER_BUILDKIT=1 docker build -q -f "$repo_root/tests/e2e/fixtures/mesh-helper.Dockerfile" \
   -t "$helper_image" "$repo_root" >/dev/null || fail "the mesh helper image did not build"
 
+step 900 "the two machines"
 link_net="openinfra-e2e-link"
 link_address() { echo "11.99.0.$((2 + $1))"; } # machine index
 declare -a machine=(openinfra-e2e-machine-a openinfra-e2e-machine-b)
@@ -195,9 +259,10 @@ start_machine() { # index
 for m in 0 1; do start_machine "$m"; done
 
 # --- the stack's own providers stop: the suite's Agents are the candidates ----
+step 600 "the stack's providers stop, the chain spec, the mailbox"
 declare -a stopped_services=()
 for svc in provider-agent provider-agent-2 provider-agent-3; do
-  "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  grep -qx "$svc" <<<"$("${compose[@]}" ps --status running --services 2>/dev/null)" || continue
   "${compose[@]}" stop "$svc" >/dev/null || fail "could not stop $svc"
   svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
   if [[ "$svc_provider_id" =~ ^[0-9a-f]{64}$ ]]; then
@@ -235,7 +300,7 @@ stop_mailbox() { # whichever holds the port
 start_mailbox
 
 # --- two providers ------------------------------------------------------------
-declare -a agent_dirs=()
+step 900 "two providers"
 # Offers outlive their Agents on chain: zones of this run only, so that no
 # workload goes to a dead Agent of an earlier one.
 zone_suffix="$(date +%s)-$$"
@@ -277,6 +342,7 @@ register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
 log "control-plane STOPPED for the rest of the suite"
 
 # --- tenants and workloads ----------------------------------------------------
+step 900 "tenants and workloads"
 new_tenant() { # name
   head -c 32 /dev/urandom >"$test_dir/$1.key"
   chmod 600 "$test_dir/$1.key"
@@ -291,7 +357,7 @@ new_tenant other
 
 declare -A lease=() cont=() address=() on=()
 network_tag=""
-running_container() { dm "$1" ps -q --filter "name=openinfra-$2" | grep -q .; }
+running_container() { [[ -n "$(dm "$1" ps -q --filter "name=openinfra-$2")" ]]; }
 in_container() { # name command...
   local name="$1"
   shift
@@ -345,7 +411,9 @@ join() { # name tenant
 }
 leave() { mesh remove --wallet "$test_dir/tenant.key" --lease-id "${lease[$1]}" >/dev/null || fail "mesh remove failed for $1"; }
 status_of() { (cd "${agent_dirs[$1]}" && "$E2E_BIN_DIR/agent-cli" status); } # agent index
-shows() { status_of "$1" | grep -q "peer lease ${lease[$2]}: $3"; }
+# Read whole first: under pipefail a `grep -q` that stops early fails the
+# pipeline, and row 5 asserts that this is false.
+shows() { grep -q "peer lease ${lease[$2]}: $3" <<<"$(status_of "$1")"; }
 dump_and_fail() {
   for m in 0 1; do
     dm "$m" logs "$helper" 2>&1 | tail -20 >&2 || true
@@ -362,6 +430,7 @@ submit b tenant "${zones[1]}"
 submit n tenant "${zones[0]}" # joins nothing
 submit o other "${zones[0]}"  # another tenant, a network of the same name
 
+step 700 "rows 1 to 3"
 # --- row 1 ----------------------------------------------------------------------
 for w in a b n o; do
   is interfaces "$w" 0 || fail "row 1: workload $w has a mesh interface before any network"
@@ -405,10 +474,12 @@ capture_stop
 for w in a b; do
   ! grep -aqF "$(nonce_of "$w")" "$captures/overlay.pcap" || fail "row 2: $w's nonce crossed the host in clear"
 done
-dm 0 run --rm --network none -v /e2e/cap:/cap --entrypoint tcpdump "$helper_image" \
-  -Z root -r /cap/overlay.pcap -n 'udp portrange 51900-51939' 2>/dev/null | grep -q . \
+datagrams="$(dm 0 run --rm --network none -v /e2e/cap:/cap --entrypoint tcpdump "$helper_image" \
+  -Z root -r /cap/overlay.pcap -n 'udp portrange 51900-51939' 2>/dev/null)" || datagrams=""
+[[ -n "$datagrams" ]] \
   || fail "row 2: no WireGuard datagram in the capture"
-! "${compose[@]}" ps --status running --services | grep -qx control-plane \
+running="$("${compose[@]}" ps --status running --services)" || fail "row 2: cannot list the services"
+! grep -qx control-plane <<<"$running" \
   || fail "row 2: the control plane is running"
 log "row 2  K8: two providers, content both ways, never in clear, no Control Plane: PASS"
 
@@ -427,6 +498,7 @@ if [[ "${E2E_MESH_ROWS:-}" == "k8" ]]; then
   exit 0
 fi
 
+step 400 "row 4"
 # --- row 4 (C11) --------------------------------------------------------------------
 keys_before="$(wg_in b wg show all peers)"
 stop_agent 1
@@ -437,6 +509,7 @@ is interfaces b 1 || fail "row 4: B does not have exactly one mesh interface"
 [[ "$(wg_in b wg show all peers)" == "$keys_before" ]] || fail "row 4: B's peers changed"
 log "row 4  a restarted Agent reconciles to the same tunnel: PASS"
 
+step 600 "row 5"
 # --- row 5 (C7) -----------------------------------------------------------------------
 # What machine b receives from the tunnel: the only path between the two.
 cut() { dm 1 exec "$helper" iptables "$1" INPUT -p udp --dport 51900:51939 -j DROP; }
@@ -450,6 +523,7 @@ cut -D
 wait_until 180 5 "A to report B connected again" shows 0 b connected || dump_and_fail "row 5: B never came back"
 log "row 5  a cut path is reported unreachable, never connected: PASS"
 
+step 400 "row 6"
 # --- row 6 (C3, C5: the removed machine) ------------------------------------------------
 stop_agent 1
 stopped_at=$SECONDS
@@ -463,6 +537,7 @@ wait_until "$((remaining > 0 ? remaining : 1))" 3 "B's interface to go" is inter
   || dump_and_fail "row 6: the helper left a stopped Agent's interface"
 log "row 6  a removed machine is cut off, its stopped Agent's interface removed: PASS"
 
+step 500 "row 7"
 # --- row 7 (C3, C5: a live Agent) ---------------------------------------------------------
 agent_env 1
 restart_agent 1 || fail "row 7: B's Agent did not restart"
@@ -474,6 +549,7 @@ cut_off a b || fail "row 7: A still reads B's nonce"
 wait_until "$REVOKE_BOUND" 1 "B's interface to go" is interfaces b 0 || dump_and_fail "row 7: B keeps its interface"
 log "row 7  a member that leaves is cut off within the bound: PASS"
 
+step 1400 "row 8"
 # --- row 8 (C4) -----------------------------------------------------------------------------
 submit e tenant "${zones[1]}" 300 # about 15 minutes
 join e tenant
@@ -482,6 +558,7 @@ wait_until 960 10 "A to drop E at its end block" is peers a 0 || dump_and_fail "
 cut_off a e || fail "row 8: A still reads an ended lease's nonce"
 log "row 8  a lease that ends while connected is cut off: PASS"
 
+step 500 "row 9"
 # --- row 9 (C13) -------------------------------------------------------------------------------
 join b tenant
 wait_until 180 3 "A to fetch B's nonce" fetches a b || dump_and_fail "row 9: B did not rejoin"
@@ -495,6 +572,7 @@ cut_off a b || fail "row 9: traffic still passes with the mesh off"
 cut_off b a || fail "row 9: B still reads A's nonce with A's mesh off"
 log "row 9  mesh off leaves no interface and no traffic: PASS"
 
+step 900 "rows 10 and 11"
 # --- row 10 (C6, C9): a mailbox that lies -----------------------------------------------------
 genesis="$(node_genesis_hash)"
 [[ -n "$genesis" ]] || fail "row 10: cannot read the genesis hash"
@@ -509,8 +587,8 @@ finalized() {
   rpc_result chain_getHeader "[$head]" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["number"], 16))'
 }
 wg_key() { wg_in "$1" wg show all public-key | awk '{print $2}' | base64 -d | od -An -tx1 | tr -d ' \n'; }
-says() { status_of "$1" | grep -q "peer lease ${lease[$2]}: [a-z]* ($3)"; } # agent index, workload, state
-has_endpoint() { wg_in a wg show all endpoints | grep -qF "$1"; }
+says() { grep -q "peer lease ${lease[$2]}: [a-z]* ($3)" <<<"$(status_of "$1")"; } # agent index, workload, state
+has_endpoint() { grep -qF "$1" <<<"$(wg_in a wg show all endpoints)"; }
 rejoin_both() { # A in the lower slot: B's records then carry no encapsulation
   leave a
   leave b
@@ -583,6 +661,7 @@ stop_mailbox
 log "row 10 a key the chain does not show, an expired and a replayed record are refused: PASS"
 log "row 11 a private address is refused, the same record with a public one taken: PASS"
 
+step 700 "row 12"
 # The real mailbox and a fresh membership again, for row 12 to have a tunnel to lose.
 stop_agent 0
 start_mailbox
@@ -600,3 +679,4 @@ wait_until "$STALE_BOUND" 3 "every peer to be dropped" no_peers \
 cut_off a b || fail "row 12: A still reads B's nonce"
 cut_off b a || fail "row 12: B still reads A's nonce"
 log "row 12 the chain stopped, every peer is dropped: PASS"
+step_done

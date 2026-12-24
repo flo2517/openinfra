@@ -124,11 +124,17 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "queue" {
 		return runQueue(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "ingress" {
+		return runIngress(args[1:])
+	}
 	if len(args) > 0 && args[0] == "snapshot" {
 		return runSnapshot(args[1:], os.Stdout, os.Stderr)
 	}
 	if len(args) > 0 && args[0] == "escrow" {
 		return runEscrow(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
+	if len(args) > 0 && args[0] == "function" {
+		return runFunction(args[1:], os.Stdout)
 	}
 	if len(args) > 0 && args[0] == "functions" {
 		return runFunctions(args[1:], os.Stdout)
@@ -252,6 +258,15 @@ func run(args []string) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
 	}
+	// FC2: the lease covers every slot the function may run at once. The Agent refuses a function
+	// whose slots its lease does not cover, so the tenant is told here, before anything is sent.
+	if function != nil {
+		need := uint64(tenantclient.FunctionSlots) * uint64(*functionMemoryMB)
+		if *ramMB < need {
+			return fmt.Errorf("--ram-mb must cover the function's %d slots: %d x --function-memory-mb %d = %d MB, got %d (the Agent refuses a function whose slots its lease does not cover)",
+				tenantclient.FunctionSlots, tenantclient.FunctionSlots, *functionMemoryMB, need, *ramMB)
+		}
+	}
 
 	// #319: --workload-id must be a UUID, checked before the wallet is read
 	// and anything is dialled -- the system-wide contract (internal/
@@ -269,7 +284,7 @@ func run(args []string) error {
 	// ADR-052 Stage 0: the Agent refuses a tag-only image, because a tag can
 	// move after the spec is signed. Refuse it here too, before the wallet is
 	// read, with the same shape internal/workloadapi enforces (digestImage).
-	if !pinnedImage.MatchString(*image) {
+	if function == nil && !pinnedImage.MatchString(*image) {
 		return errors.New("--image must be pinned as name@sha256:<64 lowercase hex>, not a tag (resolve it with: docker inspect --format '{{index .RepoDigests 0}}' <ref>)")
 	}
 

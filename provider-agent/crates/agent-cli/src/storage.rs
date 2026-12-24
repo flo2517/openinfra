@@ -304,6 +304,8 @@ mod tests {
         let without = yaml.split("\nstorage:").next().unwrap();
         let config: AgentConfig = serde_yaml::from_str(without).unwrap();
         assert!(!config.storage.enabled);
+        // Nothing is published by default (ADR-068 Amendment 3).
+        assert!(config.storage.advertised_address.is_none());
     }
 
     #[test]

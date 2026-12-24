@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
 use agent_mesh::controller::{
@@ -17,6 +18,8 @@ use agent_mesh::controller::{
     BLOCK_TIME,
 };
 use agent_mesh::secret::Key;
+use tokio::sync::Semaphore;
+use tracing::warn;
 
 use crate::hybridkem::PublicKey;
 use crate::mesh_exchange::{PeerDirectory, Provider};
@@ -26,6 +29,11 @@ use crate::submit::sign_and_submit;
 use crate::verifier::{ChainError, ChainVerifier};
 
 const PALLET: &str = "Mesh";
+/// How long a pass waits for a submission of a key.
+const PUBLISH_WAIT: Duration = Duration::from_millis(500);
+/// Reads in flight at once: a pass asks for every member of every network side
+/// by side.
+const READS_AT_ONCE: usize = 32;
 /// `pallet-mesh`'s index in `construct_runtime!`.
 pub const MESH_PALLET_INDEX: u8 = 22;
 pub const PUBLISH_MESH_KEY_CALL_INDEX: u8 = 2;
@@ -119,6 +127,8 @@ pub struct ChainMesh {
     /// The highest finalized block seen. A source behind it (a lagging node
     /// behind a balancer) still shows members that have left.
     highest: Arc<AtomicU64>,
+    /// Places for [`READS_AT_ONCE`], handed out in the order asked.
+    reads: Arc<Semaphore>,
 }
 
 impl ChainMesh {
@@ -132,6 +142,7 @@ impl ChainMesh {
             identity,
             account,
             highest: Arc::default(),
+            reads: Arc::new(Semaphore::new(READS_AT_ONCE)),
         }
     }
 
@@ -153,7 +164,13 @@ impl ChainMesh {
     }
 
     async fn value(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, ChainError> {
+        let _place = self.reads.acquire().await;
         self.verifier.read_storage_finalized(&key).await
+    }
+
+    async fn read_lease(&self, lease_id: u64) -> Result<Option<codec::Lease>, ChainError> {
+        let _place = self.reads.acquire().await;
+        self.verifier.read_lease(lease_id).await
     }
 
     /// The key that signs for `account` now (ADR-049 Amendment 6):
@@ -228,7 +245,7 @@ impl MeshChain for ChainMesh {
     }
 
     async fn lease(&self, _: BlockHash, lease_id: u64) -> Result<Option<MeshLease>, String> {
-        let lease = self.verifier.read_lease(lease_id).await.map_err(text)?;
+        let lease = self.read_lease(lease_id).await.map_err(text)?;
         let Some(lease) = lease else {
             return Ok(None);
         };
@@ -239,22 +256,31 @@ impl MeshChain for ChainMesh {
         }))
     }
 
+    /// A pass does not wait for a slow source: past [`PUBLISH_WAIT`] the
+    /// submission goes on by itself and counts as sent. Finalized state shows
+    /// whether it was, and the controller submits again when it does not.
     async fn publish_mesh_key(&self, lease_id: u64, public_key: Key) -> Result<(), String> {
-        self.check_version().await.map_err(text)?;
-        sign_and_submit(
-            self.verifier.as_ref(),
-            self.identity.as_ref(),
-            &self.account,
-            &publish_mesh_key_call(lease_id, &public_key.0),
-        )
-        .await
-        .map_err(text)
+        let chain = self.clone();
+        let submission = tokio::spawn(async move {
+            chain.check_version().await?;
+            let call = publish_mesh_key_call(lease_id, &public_key.0);
+            let (verifier, identity) = (chain.verifier.as_ref(), chain.identity.as_ref());
+            let sent = sign_and_submit(verifier, identity, &chain.account, &call).await;
+            if let Err(error) = &sent {
+                warn!(lease_id, %error, "cannot publish the mesh key");
+            }
+            sent
+        });
+        match tokio::time::timeout(PUBLISH_WAIT, submission).await {
+            Ok(done) => done.map_err(text)?.map_err(text),
+            Err(_) => Ok(()),
+        }
     }
 }
 
 impl PeerDirectory for ChainMesh {
     async fn provider(&self, _: BlockHash, lease_id: u64) -> Result<Option<Provider>, String> {
-        let Some(lease) = self.verifier.read_lease(lease_id).await.map_err(text)? else {
+        let Some(lease) = self.read_lease(lease_id).await.map_err(text)? else {
             return Ok(None);
         };
         let key = self

@@ -67,7 +67,10 @@ flip_config() {
       return 1
     fi
   else
-    # Every field but these three takes its agent-core default (lag gate 20
+    # stop_other_chain_workloads: `make dev-clean` starts a new chain and keeps
+    # the Agent's state, so this stack does not ask before it stops what ran on
+    # the old one. A real provider leaves it out.
+    # Every other field takes its agent-core default (lag gate 20
     # blocks / 60 s, verification timeout 10 s; the expected runtime versions
     # are NOT config fields -- they are build constants in agent-chain, issue
     # #276 item 1).
@@ -76,6 +79,7 @@ chain:
   chain_mode: ${mode}
   source: light_client
   chain_spec_path: ${spec_path}
+  stop_other_chain_workloads: true
 EOF
   fi
   grep -q "^  chain_mode: ${mode}\$" "$config_file" \

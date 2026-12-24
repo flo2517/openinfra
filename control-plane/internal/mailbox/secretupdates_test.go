@@ -17,7 +17,7 @@ func sec(b byte) [32]byte {
 func TestSecretUpdatePutAndGet(t *testing.T) {
 	st := NewSecretUpdateStore()
 	body := []byte("sealed-update")
-	if err := st.Put(7, sec(1), 1, 1000, tsiStub(), body); err != nil {
+	if err := st.Put(7, owner(7), sec(1), 1, 1000, tsiStub(), body); err != nil {
 		t.Fatal(err)
 	}
 	pending, ok := st.Get(7, sec(1))
@@ -32,16 +32,16 @@ func TestSecretUpdatePutAndGet(t *testing.T) {
 func TestSecretUpdateRefusesStaleAndEqualVersions(t *testing.T) {
 	st := NewSecretUpdateStore()
 	body := []byte("v2")
-	if err := st.Put(7, sec(1), 2, 1000, tsiStub(), body); err != nil {
+	if err := st.Put(7, owner(7), sec(1), 2, 1000, tsiStub(), body); err != nil {
 		t.Fatal(err)
 	}
 	body[0] = 'X'
 	for _, v := range []uint64{1, 2} {
-		if err := st.Put(7, sec(1), v, 1000, tsiStub(), []byte("older")); !errors.Is(err, ErrUpdateStale) {
+		if err := st.Put(7, owner(7), sec(1), v, 1000, tsiStub(), []byte("older")); !errors.Is(err, ErrUpdateStale) {
 			t.Errorf("version %d: err = %v, want ErrUpdateStale", v, err)
 		}
 	}
-	if err := st.Put(7, sec(1), 3, 1000, tsiStub(), []byte("v3")); err != nil {
+	if err := st.Put(7, owner(7), sec(1), 3, 1000, tsiStub(), []byte("v3")); err != nil {
 		t.Fatalf("newer version refused: %v", err)
 	}
 	pending, _ := st.Get(7, sec(1))
@@ -52,10 +52,10 @@ func TestSecretUpdateRefusesStaleAndEqualVersions(t *testing.T) {
 
 func TestSecretUpdateSizeBound(t *testing.T) {
 	st := NewSecretUpdateStore()
-	if err := st.Put(1, sec(1), 1, 1000, tsiStub(), make([]byte, MaxSecretUpdateBytes+1)); !errors.Is(err, ErrUpdateTooLarge) {
+	if err := st.Put(1, owner(1), sec(1), 1, 1000, tsiStub(), make([]byte, MaxSecretUpdateBytes+1)); !errors.Is(err, ErrUpdateTooLarge) {
 		t.Fatalf("err = %v, want ErrUpdateTooLarge", err)
 	}
-	if err := st.Put(1, sec(1), 1, 1000, tsiStub(), make([]byte, MaxSecretUpdateBytes)); err != nil {
+	if err := st.Put(1, owner(1), sec(1), 1, 1000, tsiStub(), make([]byte, MaxSecretUpdateBytes)); err != nil {
 		t.Fatalf("update at the bound refused: %v", err)
 	}
 }
@@ -65,27 +65,27 @@ func TestSecretUpdateSizeBound(t *testing.T) {
 func TestSecretUpdateCountLimitPerLease(t *testing.T) {
 	st := NewSecretUpdateStore()
 	for i := 0; i < MaxSecretsPerLease; i++ {
-		if err := st.Put(9, sec(byte(i)), 1, 1000, tsiStub(), []byte("x")); err != nil {
+		if err := st.Put(9, owner(9), sec(byte(i)), 1, 1000, tsiStub(), []byte("x")); err != nil {
 			t.Fatalf("secret %d refused: %v", i, err)
 		}
 	}
-	if err := st.Put(9, sec(200), 1, 1000, tsiStub(), []byte("x")); !errors.Is(err, ErrTooManySecrets) {
+	if err := st.Put(9, owner(9), sec(200), 1, 1000, tsiStub(), []byte("x")); !errors.Is(err, ErrTooManySecrets) {
 		t.Fatalf("17th secret: err = %v, want ErrTooManySecrets", err)
 	}
-	if err := st.Put(9, sec(0), 2, 1000, tsiStub(), []byte("x")); err != nil {
+	if err := st.Put(9, owner(9), sec(0), 2, 1000, tsiStub(), []byte("x")); err != nil {
 		t.Fatalf("new version of a held secret refused: %v", err)
 	}
 	// Another lease has its own budget.
-	if err := st.Put(10, sec(200), 1, 1000, tsiStub(), []byte("x")); err != nil {
+	if err := st.Put(10, owner(10), sec(200), 1, 1000, tsiStub(), []byte("x")); err != nil {
 		t.Fatalf("other lease refused: %v", err)
 	}
 }
 
 func TestSecretUpdateDeleteLeaseIsIdempotent(t *testing.T) {
 	st := NewSecretUpdateStore()
-	_ = st.Put(3, sec(1), 1, 1000, tsiStub(), []byte("a"))
-	_ = st.Put(3, sec(2), 1, 1000, tsiStub(), []byte("b"))
-	_ = st.Put(4, sec(1), 1, 1000, tsiStub(), []byte("c"))
+	_ = st.Put(3, owner(3), sec(1), 1, 1000, tsiStub(), []byte("a"))
+	_ = st.Put(3, owner(3), sec(2), 1, 1000, tsiStub(), []byte("b"))
+	_ = st.Put(4, owner(4), sec(1), 1, 1000, tsiStub(), []byte("c"))
 	st.DeleteLease(3)
 	st.DeleteLease(3)
 	if _, ok := st.Get(3, sec(1)); ok {
