@@ -299,8 +299,11 @@ jobs:
         env:
           WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
           FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+          FAST_CHALLENGES: ${{ steps.plan.outputs.fast_challenges }}
         run: |
-          if [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+          if [[ "$FAST_CHALLENGES" == "true" ]]; then
+            echo "Node cache: suite 105's node (fast-challenges) has none, building it, about an hour and a half." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
             echo "Node cache: found for this blockchain/ tree ($WANTED_NODE_KEY)." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Node cache: no node cache for this content (key $WANTED_NODE_KEY), building it, about an hour more." >> "$GITHUB_STEP_SUMMARY"
@@ -364,7 +367,8 @@ jobs:
 
       - name: Bring up the dev stack
         # A cold node build takes about 50 minutes; the cap only stops a real hang.
-        timeout-minutes: 90
+        # Suite 105's node is never cached: that step took 82 minutes (run 51678482799).
+        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || 90 }}
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
@@ -691,8 +695,11 @@ jobs:
         env:
           WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
           FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+          FAST_CHALLENGES: ${{ steps.plan.outputs.fast_challenges }}
         run: |
-          if [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+          if [[ "$FAST_CHALLENGES" == "true" ]]; then
+            echo "Node cache: suite 105's node (fast-challenges) has none, building it, about an hour and a half." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
             echo "Node cache: found for this blockchain/ tree ($WANTED_NODE_KEY)." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Node cache: no node cache for this content (key $WANTED_NODE_KEY), building it, about an hour more." >> "$GITHUB_STEP_SUMMARY"
@@ -727,7 +734,8 @@ jobs:
 
       - name: Bring up the dev stack
         # A cold node build takes about 50 minutes; the cap only stops a real hang.
-        timeout-minutes: 90
+        # Suite 105's node is never cached: that step took 82 minutes (run 51678482799).
+        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || 90 }}
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
