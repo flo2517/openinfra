@@ -131,7 +131,6 @@ func newFakeValidator() *fakeValidator {
 		consumers: map[uint64][32]byte{},
 		exists:    map[uint64]bool{},
 		confirmed: map[uint64]bool{},
-		ends:      map[uint64]uint32{},
 		genesis:   testGenesis,
 	}
 }
