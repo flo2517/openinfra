@@ -7,6 +7,7 @@ type Reply struct {
 	Answered bool
 	Servfail bool // a validating resolver says SERVFAIL for a bad signature
 	AD       bool // the authenticated-data flag, from a validating resolver
+	CNAME    bool // the record name is a CNAME here: it counts as absent (DN14)
 	Records  [][]string
 }
 
@@ -33,7 +34,7 @@ func Agree(replies [Resolvers]Reply, want [32]byte) Outcome {
 		if !r.Answered || r.Servfail {
 			continue
 		}
-		if HasRecord(r.Records, want) {
+		if !r.CNAME && HasRecord(r.Records, want) {
 			present++
 		} else {
 			absent++

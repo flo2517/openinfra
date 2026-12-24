@@ -284,8 +284,41 @@ func TestQuotaUsedUpCloses(t *testing.T) {
 func TestAClockSetBackCloses(t *testing.T) {
 	sh := hashOf(28)
 	p := decls(three(present(sh), present(sh), silent()), three(silent(), silent(), silent()), sh, hashOf(29))
+	// The clock went back: the state is reset, and the present string opens again in
+	// the same round, so the route is not cut for a whole round.
 	st := DecideName(NameState{Routed: "seller", LastAgreed: t0.Add(time.Hour)}, t0, p)
+	if st.Routed != "seller" || !st.LastAgreed.Equal(t0) {
+		t.Fatalf("after a clock set back: routed %q, last agreed %v; want seller reopened at %v", st.Routed, st.LastAgreed, t0)
+	}
+}
+
+func TestDN16EndedRouteClosesAtOnce(t *testing.T) {
+	// The routed declaration is no longer in the list (ended, withdrawn, lease closed).
+	// Its route closes at once, and the buyer whose string is present opens in the same round.
+	bh := hashOf(30)
+	buyerOnly := decls(three(silent(), silent(), silent()), three(present(bh), present(bh), silent()), hashOf(31), bh)
+	buyerOnly = buyerOnly[1:] // the seller is no longer declared
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), buyerOnly)
+	if st.Routed != "buyer" {
+		t.Fatalf("routed %q, want buyer in the same round (the ended route must not wait 24 hours)", st.Routed)
+	}
+}
+
+func TestDN16EndedRouteWithNoOneElseCloses(t *testing.T) {
+	none := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(32), hashOf(33))
+	none = none[:0]
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), none)
 	if st.Routed != "" {
-		t.Fatal("a time later than now kept the route")
+		t.Fatalf("routed %q after its declaration ended, want closed at once", st.Routed)
+	}
+}
+
+func TestAClockSetBackOpensAPresentStringInTheSameRound(t *testing.T) {
+	bh := hashOf(34)
+	p := decls(three(silent(), silent(), silent()), three(present(bh), present(bh), silent()), hashOf(35), bh)
+	p = p[1:]
+	st := DecideName(NameState{Routed: "buyer", LastAgreed: t0.Add(time.Hour)}, t0, p)
+	if st.Routed != "buyer" {
+		t.Fatalf("routed %q after a clock set back, want buyer opened in the same round", st.Routed)
 	}
 }
