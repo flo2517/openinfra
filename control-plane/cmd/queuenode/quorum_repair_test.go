@@ -118,6 +118,7 @@ func repairSetup(t *testing.T, n int) (*fiveEnv, *queuestore.Store, *queuenode.R
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.callerKey = callerPriv
 	var peers []*grpcRepairPeer
 	var repPeers []queuenode.RepairPeer
 	for i := 1; i < len(env.nodes); i++ {
@@ -278,4 +279,26 @@ func TestFiveRepairKeepsBothEntriesOnAFork(t *testing.T) {
 
 func producerShortOf(env *fiveEnv) [32]byte {
 	return compositesig.ShortID(env.producer.PublicKey())
+}
+
+// The real client (queuenode.DialGRPCPeer) repairs a fresh replica over the five real nodes.
+func TestFiveRepairOverTheRealPeerClient(t *testing.T) {
+	env, store, r, _ := repairSetup(t, 3)
+	var real []queuenode.RepairPeer
+	for _, nd := range env.nodes[1:] {
+		p, err := queuenode.DialGRPCPeer(nd.addr, nd.provider, env.callerKey, env.genesis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		real = append(real, p)
+	}
+	r.Peers = real
+	pk := producerShortOf(env)
+	if _, err := r.Repair(context.Background(), env.queueID[:], pk, 1, 3); err != nil {
+		t.Fatalf("Repair over the real client: %v", err)
+	}
+	if store.Tip(env.queueID[:], pk) != 3 {
+		t.Fatalf("tip %d, want 3", store.Tip(env.queueID[:], pk))
+	}
 }
