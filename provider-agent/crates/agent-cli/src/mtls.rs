@@ -457,6 +457,13 @@ pub fn build_server_config(
 // in this repository.
 pub use agent_tls::install_default_crypto_provider;
 
+/// HTTP/2 keepalive for the Agent's gRPC server. A ping that is not
+/// answered within the timeout closes the connection, so a peer that has
+/// vanished gives its place in the connection count back. tonic 0.12 sends
+/// these pings only while a call is open on the connection.
+pub const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+pub const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// How long a client may take to finish the TLS handshake before its
 /// connection is dropped.
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -960,6 +967,155 @@ mod tests {
             .connect("agent.local".try_into().unwrap(), tcp)
             .await
             .unwrap()
+    }
+
+    /// A call that never answers. Its only job is to keep one request open.
+    #[derive(Clone)]
+    struct HeldCall;
+
+    impl tonic::server::NamedService for HeldCall {
+        const NAME: &'static str = "openinfra.test.v1.Held";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for HeldCall {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(tonic::codegen::http::Response::new(tonic::body::boxed(
+                    http_body_util::Empty::new(),
+                )))
+            })
+        }
+    }
+
+    /// Writes one HPACK header as a literal without indexing.
+    fn push_literal_header(out: &mut Vec<u8>, name: &str, value: &str) {
+        out.push(0x00);
+        for part in [name, value] {
+            assert!(
+                part.len() < 127,
+                "header parts this short need no length prefix"
+            );
+            out.push(part.len() as u8);
+            out.extend_from_slice(part.as_bytes());
+        }
+    }
+
+    /// The HTTP/2 preface, empty settings, and one request's headers, with
+    /// no END_STREAM: the call stays open for the server until it gives up.
+    fn open_call_bytes() -> Vec<u8> {
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        out.extend_from_slice(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]);
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":path", "/openinfra.test.v1.Held/Call"),
+            (":authority", "agent.local"),
+            ("content-type", "application/grpc"),
+            ("te", "trailers"),
+        ] {
+            push_literal_header(&mut headers, name, value);
+        }
+        let len = headers.len();
+        out.extend_from_slice(&[
+            (len >> 16) as u8,
+            (len >> 8) as u8,
+            len as u8,
+            0x1,
+            0x4,
+            0,
+            0,
+            0,
+            1,
+        ]);
+        out.extend_from_slice(&headers);
+        out
+    }
+
+    /// A peer that opens a call and then goes silent, without closing its
+    /// socket, gives its place back once the server's keepalive gives up.
+    #[tokio::test]
+    async fn a_silent_peer_mid_call_gives_its_place_back() {
+        use tokio::io::AsyncWriteExt;
+
+        let fixture = build_fixture();
+        let portals =
+            LivePortalKeys::from(PortalKeys::from_iter([fixture.ca_issued_client_raw_key]));
+        let config = build_server_config(
+            &fixture.server_cert_pem,
+            &fixture.server_key_pem,
+            portals.clone(),
+            ValidatorAllowlist::new(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = ConnectionLimits::new(1, 0, 1);
+        let incoming = incoming_with_limits(
+            listener,
+            acceptor,
+            portals,
+            std::time::Duration::from_secs(5),
+            8,
+            limits.clone(),
+        );
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .http2_keepalive_interval(Some(std::time::Duration::from_millis(100)))
+                .http2_keepalive_timeout(Some(std::time::Duration::from_millis(300)))
+                .add_service(HeldCall)
+                .serve_with_incoming(incoming)
+                .await
+        });
+
+        let mut peer = connect_as(
+            addr,
+            &fixture.server_cert_pem,
+            fixture.ca_issued_client_der.clone(),
+            &fixture.ca_issued_client_key_pem,
+        )
+        .await;
+        peer.write_all(&open_call_bytes()).await.unwrap();
+
+        // The server admits the peer once its handshake is done: wait until
+        // the only place is taken (a probe that gets it drops it at once).
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if limits.admit([7; 32], false).is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer is admitted");
+
+        // The peer never reads again, so its keepalive answers never come.
+        // The server must close the connection and give the place back.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(slot) = limits.admit([7; 32], false) {
+                    drop(slot);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the place comes back after the peer goes silent");
+
+        server.abort();
+        drop(peer);
     }
 
     /// A client that never starts its handshake must not hold a pending
