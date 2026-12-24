@@ -23,8 +23,12 @@ explicit namespace helper commands and keeps a generated key in a mode-0600
 temporary file only for the configure operation.
 
 The orchestrator calls Attach only after finalized on-chain lease confirmation
-and Agent Docker RUNNING confirmation. If attachment fails, the workload is
-stopped and retried; RUNNING is never persisted with a partial overlay. Stop
+and Agent Docker RUNNING confirmation. If attachment fails, the peer is removed
+and the attachment is retried on the same container; the workload is reported as
+failed after the last attempt. The container is not stopped for it: a stop is
+final for the Agent and deletes the workload's volumes. RUNNING is never
+persisted with a partial overlay, so with an overlay configured only the
+orchestrator sets it, never an Agent's heartbeat. Stop
 revokes the namespace attachment and peer before the Lease is completed.
 Revoke is idempotent, and Rotate always generates a new key and port.
 
