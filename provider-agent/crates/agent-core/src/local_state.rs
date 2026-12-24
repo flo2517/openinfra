@@ -449,6 +449,9 @@ impl WorkloadRecord {
     pub fn holds_slot(&self) -> bool {
         self.phase.consumes_capacity()
             || (self.phase == WorkloadPhase::Failed && self.container_id.is_some())
+            // VH34: a Lost VM still has a handle until its lease ends; its VMM may run and its
+            // disk is still on the host, so it keeps its slot and its disk reservation.
+            || (self.phase == WorkloadPhase::Lost && self.vm_handle.is_some())
     }
 }
 
@@ -2864,6 +2867,56 @@ mod tests {
         assert_eq!(
             state.workload("w1").expect("w1").phase,
             WorkloadPhase::Provisioning
+        );
+    }
+
+    #[test]
+    fn a_lost_vm_with_a_handle_keeps_its_capacity_slot() {
+        // VH34: a Lost VM whose handle is still recorded may still run, so it holds the VM
+        // ceiling. A Lost VM with no handle holds nothing.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let vm = |id: &str, handle: Option<&str>| WorkloadRecord {
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: "lease".to_string(),
+            image: "https://example.com/image.qcow2".to_string(),
+            spec_hash: [2; 32],
+            container_id: None,
+            vm_handle: handle.map(str::to_string),
+            runtime: WorkloadRuntime::Vm,
+            phase: WorkloadPhase::Lost,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        };
+        assert_eq!(
+            state
+                .reserve_workload(&vm("lost-with-handle", Some("oinfra00000001")), 1)
+                .expect("reserve"),
+            Reservation::New
+        );
+        assert!(matches!(
+            state.reserve_workload(&vm("new", None), 1),
+            Err(LocalStateError::WorkloadCapacity(1))
+        ));
+        state
+            .store_workload(&vm("lost-with-handle", None))
+            .expect("store");
+        assert_eq!(
+            state
+                .reserve_workload(&vm("new", None), 1)
+                .expect("reserve"),
+            Reservation::New
         );
     }
 

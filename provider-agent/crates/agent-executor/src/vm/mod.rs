@@ -416,9 +416,8 @@ impl VmExecutor {
             .state
             .workloads()?
             .iter()
-            .filter(|record| {
-                record.runtime == WorkloadRuntime::Vm && record.phase.consumes_capacity()
-            })
+            // VH34: a Lost VM with a handle still holds its disk, as holds_slot says.
+            .filter(|record| record.runtime == WorkloadRuntime::Vm && record.holds_slot())
             .count() as u64;
         let limit = self.settings.vm_disk_limit_bytes;
         let needed = active.saturating_mul(limit);
@@ -898,7 +897,51 @@ impl VmExecutor {
     /// of `ContainerEngine::inspect`/`container_id`, and scoped to
     /// `runtime == Vm` records only so a Docker-workload record recovered
     /// by `DockerExecutor::recover` is never touched twice.
+    /// VH35: a slot record with no name record and no VM folder is left by a create that stopped
+    /// before it named the VM (the slot is written first). No guard or VMM can use that slot, so
+    /// a restart frees it instead of keeping it taken forever. A record whose name or folder is
+    /// there is left alone.
+    fn free_orphan_slots(&self) -> Result<(), ExecutorError> {
+        let root = self.settings.vm_sockets_dir.as_path();
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(ExecutorError::Engine(format!(
+                    "reading the VM sockets dir for orphan slots: {error}"
+                )))
+            }
+        };
+        for entry in entries {
+            let path = entry
+                .map_err(|error| {
+                    ExecutorError::Engine(format!("reading a VM sockets entry: {error}"))
+                })?
+                .path();
+            if path.extension().and_then(|e| e.to_str()) != Some("slot") {
+                continue;
+            }
+            let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !cloud_hypervisor::is_vm_key(key)
+                || cloud_hypervisor::name_file(root, key).exists()
+                || root.join(key).exists()
+            {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => info!(%key, "freed the slot of a VM that was never named"),
+                Err(error) => {
+                    warn!(%key, %error, "could not free the slot of a VM that was never named")
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn recover(&self) -> Result<(), ExecutorError> {
+        self.free_orphan_slots()?;
         for mut record in self.state.workloads()? {
             if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
@@ -2477,6 +2520,39 @@ mod tests {
                 .phase,
             WorkloadPhase::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn recover_frees_the_slot_of_a_vm_that_was_never_named() {
+        // VH35: a slot with no name and no folder is freed at restart; a slot whose name is
+        // there, or whose folder is, is left alone.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, _digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        let orphan = "oinfra00000aaa";
+        let named = "oinfra00000bbb";
+        let with_folder = "oinfra00000ccc";
+        std::fs::write(network::slot_file(&root, orphan), "0").expect("orphan slot");
+        std::fs::write(network::slot_file(&root, named), "1").expect("named slot");
+        std::fs::write(cloud_hypervisor::name_file(&root, named), "openinfra-x").expect("name");
+        std::fs::write(network::slot_file(&root, with_folder), "2").expect("folder slot");
+        std::fs::create_dir_all(root.join(with_folder)).expect("folder");
+
+        vm_executor.recover().await.expect("recover");
+
+        assert!(!network::slot_file(&root, orphan).exists());
+        assert!(network::slot_file(&root, named).exists());
+        assert!(network::slot_file(&root, with_folder).exists());
     }
 
     #[tokio::test]
