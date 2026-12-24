@@ -54,12 +54,12 @@ pub struct Gate {
 struct Held {
     containers: BTreeSet<String>,
     volumes: BTreeSet<String>,
-    /// Starts past their check and not yet answered by Docker, per volume (PZ12).
+    /// Starts past their check and not yet answered by Docker, per volume.
     starting: BTreeMap<String, usize>,
 }
 
 /// Counts a start as in flight on its volumes until it is dropped. The start path
-/// holds it from the gate check until Docker has answered (PZ12).
+/// holds it from the gate check until Docker has answered.
 pub struct StartGuard {
     held: Arc<Mutex<Held>>,
     volumes: Vec<String>,
@@ -111,7 +111,7 @@ impl Gate {
 
     /// Checks the container and its volumes, and when they pass, counts the start as in
     /// flight on each volume until the guard drops. A pass cannot take one of those
-    /// volumes while the guard is alive (PZ12).
+    /// volumes while the guard is alive.
     pub fn begin_start(
         &self,
         container: &str,
@@ -135,7 +135,7 @@ impl Gate {
 
     /// Holds one volume for a pass, before the pass lists its writers. Refused while a
     /// start is in flight on it, because that start may create a writer the list does
-    /// not show yet (PZ12).
+    /// not show yet.
     pub fn hold_volume(&self, volume: &str) -> Result<(), StartInFlight> {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         if held.starting.get(volume).is_some_and(|n| *n > 0) {
