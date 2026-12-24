@@ -726,6 +726,7 @@ fn commitment_key(record: &WorkloadRecord) -> String {
 }
 
 impl LocalState {
+    /// Waits a short time for the directory's lock: see [`open_database`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
         // The store holds the Agent's TLS private key (ADR-027 §5).
         crate::keyfile::ensure_private_directory(path.as_ref()).map_err(|error| {
@@ -734,7 +735,7 @@ impl LocalState {
                 error: error.to_string(),
             }
         })?;
-        let database = sled::open(path)?;
+        let database = open_database(path.as_ref())?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
@@ -2525,56 +2526,51 @@ impl LocalState {
     }
 }
 
-/// Longest `LocalState::open_bounded` waits for sled's asynchronous release
-/// of the database-file lock before it returns the contention error (#283).
+/// Longest [`open_database`] waits for the database-file lock (#283).
 const LOCK_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Pause between retries while the database-file lock is still held.
 const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
-impl LocalState {
-    /// Opens the store like [`LocalState::open`], but waits a bounded time for
-    /// sled's asynchronous release of the database-file lock (#283).
-    ///
-    /// sled releases its exclusive lock on the db file only after a queued
-    /// write task finishes, so a drop-then-reopen in the same process can see
-    /// `WouldBlock` for a moment. Only that contention error is retried, and
-    /// only until [`LOCK_RELEASE_WAIT`]. Every other error, and a lock that is
-    /// never released, is returned at once. One handle per process remains
-    /// the real fix; this is the safety net for the paths that still reopen.
-    ///
-    /// The retry blocks the calling thread, so keep it off busy async paths.
-    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
-        let path = path.as_ref();
-        let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
-        loop {
-            match Self::open(path) {
-                Ok(state) => return Ok(state),
-                Err(err)
-                    if is_sled_db_lock_contention(&err) && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(LOCK_RETRY_PAUSE);
-                }
-                Err(err) => return Err(err),
+/// Opens a sled database. Every store of the Agent is opened here.
+///
+/// sled frees its exclusive lock on the db file only after a queued write task
+/// finishes, so a store that was just dropped can still look open for a moment
+/// (#283). Only that refusal is retried, and only until [`LOCK_RELEASE_WAIT`].
+///
+/// The retry blocks the calling thread, so keep it off busy async paths.
+pub(crate) fn open_database(path: &Path) -> Result<sled::Db, sled::Error> {
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
+    loop {
+        match sled::open(path) {
+            Err(err) if is_lock_refusal(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY_PAUSE);
             }
+            result => return result,
         }
     }
 }
 
-/// The contention signal sled surfaces through `LocalStateError`: its failed
-/// `try_lock_exclusive` reads `could not acquire lock on "<path>": ... WouldBlock`,
-/// wrapped as `local state storage failed: ...`. The inner `io::Error` has no
-/// discriminating kind, so the text is the only precise signal. If sled rewords
-/// it, the retry never engages and the open fails as before; it cannot fail silently.
-fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-    matches!(err, LocalStateError::Storage(_)) && err.to_string().contains("could not acquire lock")
+impl LocalState {
+    /// The same as [`LocalState::open`], which waits too.
+    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        Self::open(path)
+    }
+}
+
+/// sled's failed `try_lock_exclusive` reads `could not acquire lock on "<path>":
+/// ... WouldBlock`. The inner `io::Error` has no discriminating kind, so the text
+/// is the only precise signal. If sled rewords it, the retry never engages and the
+/// open fails as before; it cannot fail silently.
+fn is_lock_refusal(err: &sled::Error) -> bool {
+    err.to_string().contains("could not acquire lock")
 }
 
 /// Whether `err` means another process holds the state directory's lock. The
 /// running Agent holds it for its whole life, so a bond step that finds it held
 /// knows the Agent is there to record the marker on its next tick.
 pub fn is_lock_held_elsewhere(err: &LocalStateError) -> bool {
-    is_sled_db_lock_contention(err)
+    matches!(err, LocalStateError::Storage(error) if is_lock_refusal(error))
 }
 
 #[cfg(test)]
