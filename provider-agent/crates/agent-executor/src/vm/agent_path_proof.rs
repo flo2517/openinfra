@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use super::cloud_hypervisor::{vm_key, API_SOCKET_FILE};
 use super::*;
 
 /// The port the guest's HTTP server listens on (the image's `openinfra-serve` unit).
@@ -83,7 +84,7 @@ fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
 
 /// The slot the executor recorded for `name` (its uid is START+slot).
 fn slot_of(sockets: &Path, name: &str) -> u32 {
-    std::fs::read_to_string(sockets.join(format!("{name}.slot")))
+    std::fs::read_to_string(sockets.join(format!("{}.slot", vm_key(name))))
         .expect("the slot record")
         .trim()
         .parse()
@@ -106,17 +107,18 @@ fn succeeds(program: &str, args: &[&str]) -> bool {
 /// firewall tables of its slot. An empty list is the required answer.
 fn traces_left(sockets: &Path, name: &str, slot: u32, tap: &str) -> Vec<String> {
     let mut left = Vec::new();
-    let socket = sockets.join(name).join(format!("{name}.sock"));
+    let key = vm_key(name);
+    let socket = sockets.join(&key).join(API_SOCKET_FILE);
     if succeeds("pgrep", &["-f", &socket.to_string_lossy()]) {
         left.push(format!("a cloud-hypervisor process still runs for {name}"));
     }
-    if sockets.join(name).exists() {
+    if sockets.join(&key).exists() {
         left.push(format!(
             "the folder {} still exists",
-            sockets.join(name).display()
+            sockets.join(&key).display()
         ));
     }
-    if sockets.join(format!("{name}.slot")).exists() {
+    if sockets.join(format!("{key}.slot")).exists() {
         left.push(format!("the slot record of {name} still exists"));
     }
     if succeeds("ip", &["link", "show", tap]) {
@@ -216,7 +218,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
         .await
         .expect("third deploy");
     let third_slot = slot_of(&sockets, third);
-    let serial = sockets.join(third).join(format!("{third}.serial.log"));
+    let serial = sockets.join(vm_key(third)).join("api.serial.log");
     wait_until("the isolation probe's result", BOOT_TIMEOUT, || {
         isolation_line(&serial).is_some()
     });

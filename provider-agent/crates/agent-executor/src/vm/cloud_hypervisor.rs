@@ -668,8 +668,12 @@ impl CloudHypervisorEngine {
 
     /// Each VM has its own folder under the sockets root (VH9): its socket, copy, seed, slot
     /// and guard files all sit there, and the VMM is confined to it by Landlock.
+    ///
+    /// The folder and the slot record are keyed by the VM's tap name (`oinfra` plus eight hex
+    /// digits), not by the workload id: a Unix socket path is limited to 108 bytes, and a
+    /// workload id is a UUID.
     fn socket_path(&self, name: &str) -> PathBuf {
-        self.sockets_dir.join(name).join(format!("{name}.sock"))
+        self.sockets_dir.join(vm_key(name)).join(API_SOCKET_FILE)
     }
 
     /// ADR-079 amendment 1: the uid and gid of the VM in `slot`, or none without a network
@@ -698,7 +702,7 @@ impl CloudHypervisorEngine {
         let folder = socket_path.parent().unwrap_or(Path::new("/"));
         let root = folder.parent().unwrap_or(Path::new("/"));
         // A slot file a crashed create left for this name holds nothing the VM uses.
-        let slot_path = super::network::slot_file(root, &spec.name);
+        let slot_path = super::network::slot_file(root, &vm_key(&spec.name));
         let _ = std::fs::remove_file(&slot_path);
         let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
         use std::io::Write as _;
@@ -726,7 +730,7 @@ impl CloudHypervisorEngine {
     ) -> Result<GuestPlan, ExecutorError> {
         let folder = socket_path.parent().unwrap_or(Path::new("/"));
         let root = folder.parent().unwrap_or(Path::new("/"));
-        let slot_path = super::network::slot_file(root, &spec.name);
+        let slot_path = super::network::slot_file(root, &vm_key(&spec.name));
         let addresses = network.subnet.addresses_for(slot)?;
         self.tap_backend.assign(
             tap_name,
@@ -760,10 +764,15 @@ impl CloudHypervisorEngine {
     /// record, and then its folder if nothing else is left in it. Best effort, idempotent.
     /// ADR-079 amendment 1: the slot record goes last and only once the folder is gone, so a
     /// slot, and with it a uid, is never reused while its old VM's files remain.
-    async fn teardown_guest(&self, name: &str, socket_path: &Path) {
+    async fn teardown_guest(&self, socket_path: &Path) {
         let folder = socket_path.parent().unwrap_or(Path::new("/"));
         let root = folder.parent().unwrap_or(Path::new("/"));
-        let slot_path = super::network::slot_file(root, name);
+        let name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let slot_path = super::network::slot_file(root, &name);
         if let Some(network) = &self.network {
             if let Ok(text) = std::fs::read_to_string(&slot_path) {
                 if let Ok(slot) = text.trim().parse::<u32>() {
@@ -1002,6 +1011,15 @@ fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
     }
 }
 
+/// The API socket's file name inside a VM's folder.
+pub(crate) const API_SOCKET_FILE: &str = "api.sock";
+
+/// The name a VM's folder and slot record go by: its tap name. Short enough for the 108-byte
+/// limit on a Unix socket path, and unique per workload.
+pub(crate) fn vm_key(name: &str) -> String {
+    super::tap::tap_device_name(name)
+}
+
 /// The VM's own copy of its image, beside its API socket (`<name>.sock`
 /// becomes `<name>.disk.qcow2`).
 fn disk_copy_path(socket_path: &Path) -> PathBuf {
@@ -1040,13 +1058,13 @@ impl VmEngine for CloudHypervisorEngine {
         let owner = match self.owner_for(slot) {
             Ok(owner) => owner,
             Err(error) => {
-                self.teardown_guest(&spec.name, &socket_path).await;
+                self.teardown_guest(&socket_path).await;
                 return Err(error);
             }
         };
         let attached = self.tap_backend.attach(&tap_name, owner);
         if let Err(error) = attached {
-            self.teardown_guest(&spec.name, &socket_path).await;
+            self.teardown_guest(&socket_path).await;
             return Err(error);
         }
         let result = self
@@ -1056,7 +1074,7 @@ impl VmEngine for CloudHypervisorEngine {
             if let Err(cleanup_error) = self.tap_backend.detach(&tap_name) {
                 warn!(%tap_name, %cleanup_error, "failed to remove tap device after a failed VM create");
             }
-            self.teardown_guest(&spec.name, &socket_path).await;
+            self.teardown_guest(&socket_path).await;
             remove_disk_copy(&socket_path);
         }
         result
@@ -1150,10 +1168,7 @@ impl VmEngine for CloudHypervisorEngine {
         remove_disk_copy(Path::new(handle));
         // ADR-079 amendment 1: the guard, seed, slot and folder go with the VMM. The slot,
         // and with it the uid, is freed only once the folder is gone.
-        if let Some(name) = Path::new(handle).file_stem().and_then(|stem| stem.to_str()) {
-            let name = name.to_string();
-            self.teardown_guest(&name, Path::new(handle)).await;
-        }
+        self.teardown_guest(Path::new(handle)).await;
         // ADR-033 §5: tap teardown happens last, only after the VM itself
         // is confirmed gone -- mirrors vm.delete's own idempotency, since
         // a retried remove() for an already-torn-down VM must not error
@@ -1631,7 +1646,7 @@ mod tests {
     async fn create_sends_the_documented_vm_create_request_and_returns_the_socket_handle() {
         let (engine, transport) = engine_with_fake_transport();
         let handle = engine.create(&spec()).await.expect("create");
-        assert!(handle.ends_with("wl-1.sock"));
+        assert!(handle.ends_with(API_SOCKET_FILE));
 
         let calls = transport.calls.lock().expect("calls");
         assert_eq!(calls.len(), 1);
@@ -1778,7 +1793,7 @@ mod tests {
         let calls = spawner.calls.lock().expect("calls");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, PathBuf::from("cloud-hypervisor"));
-        assert!(calls[0].1.ends_with("wl-1.sock"));
+        assert!(calls[0].1.ends_with(API_SOCKET_FILE));
     }
 
     // --- ADR-033 §5 / issue #176 point 1: tap-device networking wiring

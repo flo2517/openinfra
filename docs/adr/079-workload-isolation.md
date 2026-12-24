@@ -218,8 +218,9 @@ with their own addressing.
    shared isolation table (section 1) already applies to it.
 6. **Folders (VH2, VH9).** Each VM has its own folder under `/var/lib/openinfra-vm`, outside the
    Agent's state directory (`.openinfra-state`, root-only). The folder holds the VM's socket, copy,
-   seed and guard file. It is mode 0700 and owned by the VM's own uid (item 10), and the file
-   handover is by descriptor. The slot record sits in the sockets root, which no VMM can write. A
+   seed and guard file. It is named by the VM's tap name, not its workload id, because a Unix
+   socket path is limited to 108 bytes. It is mode 0700 and owned by the VM's own uid (item 10), and
+   the file handover is by descriptor. The slot record sits in the sockets root, which no VMM can write. A
    folder under the state directory is refused.
 7. **Confinement (VH9).** The VMM runs under Landlock: `--landlock --landlock-rules` grants read and
    write only on its own folder, and read only on its firmware. `/dev/kvm` and `/dev/net/tun` are
