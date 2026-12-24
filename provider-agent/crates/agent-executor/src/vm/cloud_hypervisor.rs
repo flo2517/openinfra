@@ -464,8 +464,9 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         // A recorded VM outlives the Agent process object: a clean stop or a restart of the Agent
         // leaves it running, as a container keeps running. So the child is not killed on drop. A
         // failed start kills its own VMM below (and create's failure path kills the uid's processes).
-        // VH41: the VMM gets a process group of its own, so a signal to the Agent's group (Ctrl-C on a
-        // foreground Agent, or systemd's control group) does not end a running VM.
+        // VH41: the VMM gets a process group of its own, so a Ctrl-C to a foreground Agent does not end
+        // a running VM. It does not protect it from systemd: the default KillMode stops the whole
+        // control group, so the operator's unit sets KillMode=process.
         command.process_group(0);
         let mut child = command.spawn().map_err(|error| {
             ExecutorError::Engine(format!(

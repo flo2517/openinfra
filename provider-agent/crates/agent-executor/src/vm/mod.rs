@@ -1052,11 +1052,17 @@ impl VmExecutor {
             }
             // VH39: a workload the Agent has closed (retired, or given up) is stopped, whatever its
             // phase: its lease is over. The lease pass completes the stop, as for a Stopping record.
-            if self.state.is_retired(&record.workload_id)?
-                || self.state.is_given_up(&record.workload_id)?
-            {
+            if self.state.is_retired(&record.workload_id)? {
                 record.phase = WorkloadPhase::Stopping;
                 self.state.store_workload(&record)?;
+                continue;
+            }
+            // VH42: a given-up workload keeps its disk until its term, so it is never set to Stopping
+            // (that removes the disk). A VM still running is shut down with its disk kept.
+            if self.state.is_given_up(&record.workload_id)? {
+                if record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost {
+                    self.stop_keeping_volumes(&record.workload_id).await?;
+                }
                 continue;
             }
             // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
@@ -2701,6 +2707,45 @@ mod tests {
             .workload(&request.workload_id)
             .expect("record");
         assert_eq!(record.phase, WorkloadPhase::Stopping);
+    }
+
+    #[tokio::test]
+    async fn a_given_up_workload_keeps_its_disk_across_a_restart() {
+        // VH42: give up with the disk kept, restart, and a lease pass: the record stays Failed and
+        // is not taken to Stopping, so its disk is not removed.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        vm_executor
+            .state
+            .give_up_workload(&request.workload_id)
+            .expect("give up");
+        vm_executor
+            .stop_keeping_volumes(&request.workload_id)
+            .await
+            .expect("stop, keeping the disk");
+
+        vm_executor.recover().await.expect("recover");
+        vm_executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("lease pass");
+
+        let record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("the record is kept");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
     }
 
     #[test]
