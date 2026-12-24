@@ -258,6 +258,23 @@ mod tests {
             .is_ok());
     }
 
+    /// ADR-079 amendment 1: a restarted Agent finds the slots its VMs still hold (their slot
+    /// records survive the restart), so it never hands one of them to a second VM.
+    #[test]
+    fn a_restarted_agent_skips_the_slots_its_running_vms_still_hold() {
+        let directory = tempfile::tempdir().expect("dir");
+        std::fs::write(directory.path().join("vm-a.slot"), "0").expect("slot 0");
+        std::fs::write(directory.path().join("vm-b.slot"), "1").expect("slot 1");
+        assert_eq!(lowest_free_slot(directory.path(), 4).expect("free"), 2);
+        // A VM removed frees its slot, and the lowest free slot is taken again.
+        std::fs::remove_file(directory.path().join("vm-a.slot")).expect("remove");
+        assert_eq!(lowest_free_slot(directory.path(), 4).expect("free"), 0);
+        // Every slot in use is refused, never reused.
+        std::fs::write(directory.path().join("vm-c.slot"), "2").expect("slot 2");
+        std::fs::write(directory.path().join("vm-d.slot"), "3").expect("slot 3");
+        assert!(lowest_free_slot(directory.path(), 4).is_err());
+    }
+
     #[test]
     fn the_host_networks_include_the_loopback() {
         let networks = host_ipv4_networks().expect("interfaces");

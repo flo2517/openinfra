@@ -175,6 +175,18 @@ impl VmExecutor {
         let ids = ids::IdRange::parse(id_text)?;
         ids.check_holds(subnet.slot_capacity())?;
         ids::check_free_on_host(&ids)?;
+        // The firmware every VM boots: required, and it must be a file.
+        let firmware = settings.vm_firmware.clone().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_FIRMWARE is not set".to_string(),
+            )
+        })?;
+        if !firmware.is_file() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the VM backend is refused: the firmware {} is not a file",
+                firmware.display()
+            )));
+        }
         let forwarding =
             std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
         if !firewall::ip_forwarding_enabled(&forwarding) {
@@ -190,7 +202,7 @@ impl VmExecutor {
         let engine = Arc::new(cloud_hypervisor::CloudHypervisorEngine::connect(
             settings.cloud_hypervisor_binary.clone(),
             settings.vm_sockets_dir.clone(),
-            PathBuf::new(),
+            firmware,
             cloud_hypervisor::VmmSecurityPolicy {
                 setpriv_binary: settings.setpriv_binary.clone(),
                 kvm_group: settings.vmm_kvm_group.clone(),
@@ -1030,6 +1042,9 @@ impl Executor for VmExecutor {
         })
     }
 }
+
+#[cfg(test)]
+mod agent_path_proof;
 
 #[cfg(test)]
 mod tests {

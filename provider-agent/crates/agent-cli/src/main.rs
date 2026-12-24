@@ -3969,6 +3969,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
         config.executor.vm_id_range = Some(value);
     }
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_FIRMWARE") {
+        config.executor.vm_firmware = Some(std::path::PathBuf::from(value));
+    }
     Ok(())
 }
 

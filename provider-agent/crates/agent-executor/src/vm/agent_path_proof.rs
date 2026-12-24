@@ -1,0 +1,247 @@
+//! ADR-079 amendment 1, the Agent path on a real host. `VmExecutor::connect` (every start-up
+//! check included) deploys a VM, the guest answers HTTP on its port, stop leaves nothing behind,
+//! a second start works on the freed slot, and a guest is isolated from the host and from another
+//! guest.
+//!
+//! Ignored by default: it needs root, KVM, cloud-hypervisor, the firmware, an isolation table,
+//! and an image that serves HTTP and runs the isolation probe (`.github/workflows/vm-boot-proof.yml`
+//! builds that image and runs this test).
+
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// The port the guest's HTTP server listens on (the image's `openinfra-serve` unit).
+const GUEST_PORT: u16 = 8080;
+/// The host port the isolation probe tries on the host (a listener this test keeps open).
+const HOST_PORT: u16 = 9099;
+const SERVED: &str = "OPENINFRA-GUEST-OK";
+const ISOLATION_MARKER: &str = "OPENINFRA-ISOLATION";
+const BOOT_TIMEOUT: Duration = Duration::from_secs(420);
+
+fn required(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+/// Hands the executor the prepared image instead of a download. The image is copied to the
+/// VM's own folder as the executor would copy a download, and its hash is the one it is given.
+struct LocalImage {
+    path: PathBuf,
+    sha256: String,
+}
+
+#[async_trait::async_trait]
+impl image::ImageFetcher for LocalImage {
+    async fn fetch_to_file(&self, _url: &str, dest: &Path) -> Result<String, ExecutorError> {
+        std::fs::copy(&self.path, dest)
+            .map_err(|error| ExecutorError::Engine(format!("copying the proof image: {error}")))?;
+        Ok(self.sha256.clone())
+    }
+}
+
+fn request(workload_id: &str, sha256: &str) -> VmDeployRequest {
+    let lease_end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        + 3600;
+    VmDeployRequest {
+        workload_id: workload_id.to_string(),
+        lease_id: format!("lease-{workload_id}"),
+        vcpus: 1,
+        memory_mb: 512,
+        vm_image_url: "https://images.invalid/proof.qcow2".to_string(),
+        vm_image_sha256: sha256.to_string(),
+        lease_end,
+        egress_mbps: 0,
+    }
+}
+
+/// One HTTP GET to the guest. None while nothing answers.
+fn http_get(address: SocketAddr) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .write_all(b"GET / HTTP/1.0\r\nHost: guest\r\n\r\n")
+        .ok()?;
+    let mut body = String::new();
+    let _ = stream.read_to_string(&mut body);
+    Some(body)
+}
+
+fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// The slot the executor recorded for `name` (its uid is START+slot).
+fn slot_of(sockets: &Path, name: &str) -> u32 {
+    std::fs::read_to_string(sockets.join(format!("{name}.slot")))
+        .expect("the slot record")
+        .trim()
+        .parse()
+        .expect("a slot number")
+}
+
+fn guest_address(subnet: &network::VmSubnet, slot: u32) -> Ipv4Addr {
+    subnet.addresses_for(slot).expect("addresses").guest
+}
+
+fn succeeds(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Everything a stopped VM must no longer have: its process, folder, slot record, tap and the
+/// firewall tables of its slot. An empty list is the required answer.
+fn traces_left(sockets: &Path, name: &str, slot: u32, tap: &str) -> Vec<String> {
+    let mut left = Vec::new();
+    let socket = sockets.join(name).join(format!("{name}.sock"));
+    if succeeds("pgrep", &["-f", &socket.to_string_lossy()]) {
+        left.push(format!("a cloud-hypervisor process still runs for {name}"));
+    }
+    if sockets.join(name).exists() {
+        left.push(format!(
+            "the folder {} still exists",
+            sockets.join(name).display()
+        ));
+    }
+    if sockets.join(format!("{name}.slot")).exists() {
+        left.push(format!("the slot record of {name} still exists"));
+    }
+    if succeeds("ip", &["link", "show", tap]) {
+        left.push(format!("tap {tap} still exists"));
+    }
+    let (filter, nat) = super::firewall::guard_tables(slot);
+    if succeeds("nft", &["list", "table", "inet", &filter]) {
+        left.push(format!("firewall table {filter} still exists"));
+    }
+    if succeeds("nft", &["list", "table", "ip", &nat]) {
+        left.push(format!("firewall table {nat} still exists"));
+    }
+    left
+}
+
+/// The isolation probe's result line in a guest's serial log, once it has run.
+fn isolation_line(serial_log: &Path) -> Option<String> {
+    std::fs::read_to_string(serial_log)
+        .ok()?
+        .lines()
+        .find(|line| line.contains(ISOLATION_MARKER))
+        .map(str::to_string)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn deploy_serve_stop_restart_and_isolation() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
+    let settings = ExecutorSettings {
+        vm_enabled: true,
+        max_vm_workloads: 2,
+        vm_sockets_dir: sockets.clone(),
+        cloud_hypervisor_binary: PathBuf::from(required("OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR")),
+        vm_subnet: Some(subnet_text.clone()),
+        vm_id_range: Some(required("OPENINFRA_AGENT_VM_ID_RANGE")),
+        vm_firmware: Some(PathBuf::from(required("OPENINFRA_AGENT_VM_FIRMWARE"))),
+        vm_disk_limit_bytes: 10 << 30,
+        ..ExecutorSettings::default()
+    };
+    // The real start-up path: every check `connect` makes runs here too.
+    let mut executor = VmExecutor::connect(state, settings)
+        .await
+        .expect("the VM backend starts");
+    executor.image_fetcher = Arc::new(LocalImage {
+        path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+        sha256: sha256.clone(),
+    });
+
+    // Host-side listener for the isolation probe: a guest must not reach it.
+    let _host_listener = TcpListener::bind(("0.0.0.0", HOST_PORT)).expect("host listener");
+
+    // 1. Deploy. The guest answers HTTP on its port.
+    let first = "proof-a";
+    executor
+        .deploy(request(first, &sha256))
+        .await
+        .expect("deploy");
+    let first_slot = slot_of(&sockets, first);
+    let first_guest = SocketAddr::from((guest_address(&subnet, first_slot), GUEST_PORT));
+    wait_until("the guest's HTTP answer", BOOT_TIMEOUT, || {
+        http_get(first_guest).is_some_and(|body| body.contains(SERVED))
+    });
+    eprintln!("proof: {first} served on slot {first_slot} at {first_guest}");
+
+    // 2. Stop. Nothing is left behind.
+    let first_tap = super::tap::tap_device_name(first);
+    executor.stop(first).await.expect("stop");
+    let left = traces_left(&sockets, first, first_slot, &first_tap);
+    assert!(left.is_empty(), "after stop: {left:?}");
+    eprintln!("proof: nothing left after stop of {first}");
+
+    // 3. Second start: the freed slot (and its uid) comes back, and the guest serves again.
+    let second = "proof-b";
+    executor
+        .deploy(request(second, &sha256))
+        .await
+        .expect("second deploy");
+    let second_slot = slot_of(&sockets, second);
+    assert_eq!(second_slot, first_slot, "the freed slot is reused");
+    let second_guest = SocketAddr::from((guest_address(&subnet, second_slot), GUEST_PORT));
+    wait_until("the second start's HTTP answer", BOOT_TIMEOUT, || {
+        http_get(second_guest).is_some_and(|body| body.contains(SERVED))
+    });
+    eprintln!("proof: {second} served again on slot {second_slot}");
+
+    // 4. Isolation: a third guest runs beside it. Its probe must reach neither the host's
+    // listener nor the second guest's port.
+    let third = "proof-c";
+    executor
+        .deploy(request(third, &sha256))
+        .await
+        .expect("third deploy");
+    let third_slot = slot_of(&sockets, third);
+    let serial = sockets.join(third).join(format!("{third}.serial.log"));
+    wait_until("the isolation probe's result", BOOT_TIMEOUT, || {
+        isolation_line(&serial).is_some()
+    });
+    let line = isolation_line(&serial).expect("the probe line");
+    eprintln!("proof: {line}");
+    assert!(
+        line.contains(&format!("host_{HOST_PORT}=blocked")),
+        "a guest reached the host's own service: {line}"
+    );
+    assert!(
+        line.contains("peers_8080=none"),
+        "a guest reached another guest: {line}"
+    );
+
+    // 5. Stop the rest. Nothing is left behind by any of them.
+    let mut traces = Vec::new();
+    for (name, slot) in [(second, second_slot), (third, third_slot)] {
+        executor.stop(name).await.expect("stop");
+        traces.extend(traces_left(
+            &sockets,
+            name,
+            slot,
+            &super::tap::tap_device_name(name),
+        ));
+    }
+    assert!(traces.is_empty(), "after stopping all: {traces:?}");
+    eprintln!("proof: nothing left after stopping all three");
+}

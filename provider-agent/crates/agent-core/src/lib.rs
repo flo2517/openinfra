@@ -1096,6 +1096,10 @@ pub struct ExecutorSettings {
     /// range must not overlap an existing user, group, or subordinate range.
     #[serde(default)]
     pub vm_id_range: Option<String>,
+    /// The firmware every VM boots (hypervisor-fw or CLOUDHV.fd). No default: the VM backend
+    /// refuses to start unless the operator names a file that exists.
+    #[serde(default)]
+    pub vm_firmware: Option<PathBuf>,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules).
     #[serde(default = "default_vmm_kvm_group")]
@@ -1181,6 +1185,7 @@ impl Default for ExecutorSettings {
             vm_enabled: false,
             setpriv_binary: default_setpriv_binary(),
             vm_id_range: None,
+            vm_firmware: None,
             vmm_kvm_group: default_vmm_kvm_group(),
         }
     }

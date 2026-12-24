@@ -795,6 +795,7 @@ impl CloudHypervisorEngine {
             socket_path.to_path_buf(),
             socket_path.with_extension("guard.nft"),
             socket_path.with_extension("seed.iso"),
+            socket_path.with_extension("serial.log"),
             disk_copy_path(socket_path),
         ] {
             let _ = std::fs::remove_file(path);
@@ -929,12 +930,17 @@ impl CloudHypervisorEngine {
                 "backing_files": false
             }));
         }
+        // The serial console goes to a file in the VM's own folder, so a guest's boot
+        // output can be read by the Agent (and removed with the VM); the console is off.
+        let serial_log = socket_path.with_extension("serial.log");
         let body = serde_json::json!({
             "cpus": {"boot_vcpus": spec.vcpus, "max_vcpus": spec.vcpus},
             "memory": {"size": memory_bytes},
             "payload": {"firmware": firmware.to_string_lossy()},
             "disks": disks,
             "net": [{"tap": tap_name}],
+            "serial": {"mode": "File", "file": serial_log.to_string_lossy()},
+            "console": {"mode": "Off"},
         });
         let body_bytes = serde_json::to_vec(&body).map_err(|error| {
             ExecutorError::Engine(format!("encoding cloud-hypervisor VmConfig: {error}"))
