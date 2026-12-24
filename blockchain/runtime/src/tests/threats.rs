@@ -10,21 +10,21 @@ use super::*;
 use frame_support::{assert_noop, assert_ok, traits::Hooks};
 use pallet_network_validator::{ScoreDimension, ValidatorStatus};
 
-const DIMENSION: ScoreDimension = ScoreDimension::Compute;
+pub(super) const DIMENSION: ScoreDimension = ScoreDimension::Compute;
 
-fn id(n: u8) -> interface::AccountId {
+pub(super) fn id(n: u8) -> interface::AccountId {
     interface::AccountId::from([n; 32])
 }
 
-fn signed(who: &interface::AccountId) -> RuntimeOrigin {
+pub(super) fn signed(who: &interface::AccountId) -> RuntimeOrigin {
     RuntimeOrigin::signed(who.clone())
 }
 
-fn chain(accounts: &[interface::AccountId]) -> sp_io::TestExternalities {
+pub(super) fn chain(accounts: &[interface::AccountId]) -> sp_io::TestExternalities {
     rotation_ext(&accounts.iter().collect::<Vec<_>>())
 }
 
-fn register(who: &interface::AccountId) {
+pub(super) fn register(who: &interface::AccountId) {
     assert_ok!(NetworkValidator::register_validator(
         signed(who),
         MinValidatorStake::get()
@@ -40,7 +40,7 @@ fn admit(who: &interface::AccountId) {
 }
 
 /// A provider must be on the registry before a round can score it.
-fn register_provider(who: &interface::AccountId) {
+pub(super) fn register_provider(who: &interface::AccountId) {
     assert_ok!(ProviderRegistry::register_provider(
         signed(who),
         <[u8; 32]>::from(who.clone())
@@ -89,7 +89,7 @@ fn execute(proposal: u32) {
     )));
 }
 
-fn start_round(round: u64) {
+pub(super) fn start_round(round: u64) {
     let block = u32::try_from(round * ValidatorRoundLength::get()).unwrap();
     System::set_block_number(block);
     <NetworkValidator as Hooks<u32>>::on_initialize(block);

@@ -9576,5 +9576,6 @@ mod tests {
         }
     }
 
+    mod duties;
     mod threats;
 }
