@@ -1482,6 +1482,23 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // ADR-053 OW1b: the tenant log switch is off by default. With it on, a missing setting refuses the
+    // start, and the message names each one (log_wiring).
+    let log_switch = log_wiring::enabled_from_env();
+    log_wiring::check_at_start(&log_wiring::LogInputs {
+        enabled: log_switch,
+        chain_source: chain_verifier.is_some(),
+        storage_mailboxes: config.chain.mailboxes.len(),
+        base_dir: config
+            .executor
+            .state_path
+            .parent()
+            .map(|dir| dir.to_path_buf()),
+    })
+    .map_err(|reason| anyhow::anyhow!(reason))?;
+    // The observer the executor is given now; its real sources are installed later in the start, once
+    // the delivery exists. With the switch off it is not given at all.
+    let log_late = Arc::new(log_wiring::LateObserver::default());
     // ADR-057 Amendment 8: the snapshot loop is off unless the owner turns it on. When it is on and a
     // piece it needs is missing, the Agent refuses to start, and the error names each missing piece.
     agent_snapshot::wiring::preflight(
@@ -2025,6 +2042,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
         ));
+        // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
+        let executor = if log_switch {
+            executor
+                .with_observer(Arc::clone(&log_late) as Arc<dyn agent_executor::WorkloadObserver>)
+        } else {
+            executor
+        };
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
         let executor = match image_layers.as_ref() {

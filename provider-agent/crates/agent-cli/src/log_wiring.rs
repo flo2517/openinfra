@@ -2,11 +2,48 @@
 //! exactly what it was. With it on, every setting the log path needs must be present at start, or the
 //! Agent refuses to start with the list of what is missing. A log fault never stops or delays a container.
 
-// Wired into the Agent's start path in a later change of this work; until then nothing calls it.
-#![allow(dead_code)]
+use std::sync::{Arc, OnceLock};
+
+use agent_executor::WorkloadObserver;
 
 /// The environment variable that turns tenant log capture on.
 pub const SWITCH_VAR: &str = "OPENINFRA_TENANT_LOGS_ENABLED";
+
+/// An observer the executor is given before the log sources exist. The executor takes its observer at
+/// construction, but the sources need the delivery, which is built later in the start. Until `set` is
+/// called, every call is a no-op, so a switch that is off changes nothing (ADR-053 OW1b).
+#[derive(Default)]
+pub struct LateObserver {
+    inner: OnceLock<Arc<dyn WorkloadObserver>>,
+}
+
+impl LateObserver {
+    /// Installs the real observer. Called once, when the log sources are built.
+    // The sources are built in the next step of this work; until then nothing calls it.
+    #[allow(dead_code)]
+    pub fn set(&self, observer: Arc<dyn WorkloadObserver>) -> bool {
+        self.inner.set(observer).is_ok()
+    }
+}
+
+impl WorkloadObserver for LateObserver {
+    fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
+        if let Some(inner) = self.inner.get() {
+            inner.running(workload_id, lease_id, container_id);
+        }
+    }
+
+    fn ended(&self, workload_id: &str) {
+        if let Some(inner) = self.inner.get() {
+            inner.ended(workload_id);
+        }
+    }
+}
+
+/// Whether the switch variable is on in this process's environment.
+pub fn enabled_from_env() -> bool {
+    switch_on(std::env::var(SWITCH_VAR).ok().as_deref())
+}
 
 /// What the log path needs from this Agent's start, as the start path finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +97,34 @@ pub fn check_at_start(inputs: &LogInputs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts what the executor tells it.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl WorkloadObserver for Counting {
+        fn running(&self, _workload_id: &str, _lease_id: u64, _container_id: &str) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn ended(&self, _workload_id: &str) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_late_observer_does_nothing_until_its_sources_are_set() {
+        let late = LateObserver::default();
+        late.running("w", 1, "c");
+        late.ended("w");
+        let real = Arc::new(Counting::default());
+        assert!(late.set(Arc::clone(&real) as Arc<dyn WorkloadObserver>));
+        late.running("w", 1, "c");
+        assert_eq!(
+            real.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the call after set"
+        );
+    }
 
     fn full() -> LogInputs {
         LogInputs {
