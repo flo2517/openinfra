@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /control-plane
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /provider-agent
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /blockchain
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
