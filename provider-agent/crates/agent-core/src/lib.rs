@@ -1061,6 +1061,12 @@ pub struct ExecutorSettings {
     /// socket -- one file per VM, named after its workload_id.
     #[serde(default = "default_vm_sockets_dir")]
     pub vm_sockets_dir: PathBuf,
+    /// VH4: the largest virtual disk a VM may have, in bytes. Each VM is reserved this
+    /// much against the free disk before its image is fetched, since a running copy can
+    /// grow up to its virtual size. Default 20 GiB; the VM executor refuses a value above
+    /// its own hard ceiling.
+    #[serde(default = "default_vm_disk_limit_bytes")]
+    pub vm_disk_limit_bytes: u64,
     /// ADR-033 §7 / issue #168 point 4: the operator's explicit opt-in to
     /// running the VM execution backend at all, distinct from
     /// `max_vm_workloads`. The ADR is explicit that hardware capability
@@ -1113,6 +1119,10 @@ fn default_vm_sockets_dir() -> PathBuf {
     PathBuf::from(".openinfra-state/vm-sockets")
 }
 
+fn default_vm_disk_limit_bytes() -> u64 {
+    20 * 1024 * 1024 * 1024
+}
+
 fn default_setpriv_binary() -> PathBuf {
     PathBuf::from("setpriv")
 }
@@ -1163,6 +1173,7 @@ impl Default for ExecutorSettings {
             vm_image_cache_dir: default_vm_image_cache_dir(),
             cloud_hypervisor_binary: default_cloud_hypervisor_binary(),
             vm_sockets_dir: default_vm_sockets_dir(),
+            vm_disk_limit_bytes: default_vm_disk_limit_bytes(),
             // ADR-033 §7: off by default even on KVM-capable hardware --
             // see this field's own doc comment.
             vm_enabled: false,

@@ -3960,6 +3960,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_VM_WORKLOADS")? {
         config.executor.max_vm_workloads = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES")? {
+        config.executor.vm_disk_limit_bytes = value;
+    }
     Ok(())
 }
 
