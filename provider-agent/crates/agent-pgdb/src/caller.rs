@@ -539,6 +539,22 @@ pub async fn recheck_write_gate(
                 }
                 pass.restarted.push(record.workload_id.clone());
             }
+            // DP36: a paused database whose container may still run (the Agent stopped between starting
+            // the container and writing its phase, or the write failed). The stop is repeated on every
+            // pass while this node is not the writer; the engine's stop is idempotent.
+            (WorkloadPhase::Fenced, false) => {
+                if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
+                    continue;
+                }
+                if let Some(container) = record.container_id.clone() {
+                    if let Err(error) = engine.stop(&container).await {
+                        failures.push(format!(
+                            "{}: the paused container could not be stopped: {error}",
+                            record.workload_id
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
     }
