@@ -62,11 +62,13 @@ version = "0.1.0"
 dependencies = [
  "agent-core",
  "agent-mesh",
+ "agent-storage",
  "agent-tls",
  "anyhow",
  "async-trait",
  "blake2-rfc",
  "ed25519-dalek",
+ "fs2",
  "hex",
  "hpke",
  "prost",
@@ -76,6 +78,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-pemfile",
+ "schnorrkel",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -84,9 +87,11 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
+ "tonic",
  "tonic-build",
  "tracing",
  "twox-hash",
+ "zeroize",
 ]
 
 [[package]]

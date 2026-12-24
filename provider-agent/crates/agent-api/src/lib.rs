@@ -200,6 +200,16 @@ pub trait Executor: Send + Sync {
     ) -> anyhow::Result<String> {
         self.deploy(req).await
     }
+    /// The executor's own request checks, run before any layer is fetched for the request (IL11).
+    /// The default accepts it.
+    async fn check_deploy(&self, _req: &DeployRequest) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Whether a deploy error is a refusal of the request itself, which another try will not
+    /// change (IL11). The default says no.
+    fn refused_for_good(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
     /// Starts again the kept container of a failed workload whose tenant is
     /// `consumer`. The caller has checked the finalized lease. Returns whether
     /// it started one.

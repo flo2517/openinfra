@@ -127,7 +127,7 @@ const SCAN_MAX_PAGES: usize = 16;
 /// so this mirror only decides WHEN the Agent starts trying. A runtime bump
 /// changes it with the exact-match version gate (the Agent refuses the new
 /// runtime until its config moves), never silently.
-const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
+pub const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
 
 /// Abandon enqueues per lease per process lifetime. The submitter's own
 /// bounded attempts (3 per enqueue) already bound submissions; this bounds
@@ -710,6 +710,9 @@ impl PullWatcher {
         };
         if !matches!(lease_state, LeaseState::Created | LeaseState::Active) {
             if self.mark_once(&WatcherSetsRef::NonAbandonable, lease_id) {
+                // IL7b: a lease that ended any other way than the Agent's own abandonment gives
+                // back what the delivery kept aside for it (the handler checks for a record).
+                self.release_kept_layers(lease_id);
                 info!(
                     lease_id,
                     state = ?lease_state,
@@ -967,6 +970,13 @@ impl PullWatcher {
         }
     }
 
+    /// IL7/IL7b: a lease that will not be deployed gives back what the delivery kept for it.
+    fn release_kept_layers(&self, lease_id: u64) {
+        if let Some(delivery) = self.delivery.clone() {
+            tokio::spawn(async move { delivery.abandoned(lease_id).await });
+        }
+    }
+
     /// The fail-closed enqueue (ADR-044 §4): bounded per lease per process
     /// lifetime (module doc's [`ABANDON_ENQUEUE_LIMIT`]); recovery is a
     /// restart's re-discovery.
@@ -990,6 +1000,11 @@ impl PullWatcher {
         if self.abandon.enqueue(lease_id) {
             *attempts += 1;
             outcome.abandon_enqueued += 1;
+            // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
+            // is given back now (the handler checks that no workload record holds it).
+            if let Some(delivery) = self.delivery.clone() {
+                tokio::spawn(async move { delivery.abandoned(lease_id).await });
+            }
             info!(
                 lease_id,
                 attempt = *attempts,

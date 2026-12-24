@@ -103,7 +103,7 @@ fn stream_index(stream: Stream) -> usize {
 /// error is returned, and lines already pushed stay in the buffer.
 pub async fn pump_container_logs<S, F>(
     buffer: &mut LeaseBuffer,
-    mut frames: S,
+    frames: S,
     max_line_bytes: usize,
     now_ms: F,
 ) -> Result<PumpSummary, LogCaptureError>
@@ -111,7 +111,33 @@ where
     S: futures_util::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
     F: Fn() -> u64,
 {
-    if max_line_bytes == 0 || max_line_bytes > buffer.byte_cap() {
+    let byte_cap = buffer.byte_cap();
+    pump_container_logs_into(
+        |stream, at, line| buffer.push(stream, at, line),
+        byte_cap,
+        frames,
+        max_line_bytes,
+        now_ms,
+    )
+    .await
+}
+
+/// The same pump, pushing each line through `push` instead of a buffer it owns, so a caller can
+/// drain the records while the pump runs (the live log session locks a shared buffer per line).
+/// `byte_cap` is the buffer's cap, checked against the line limit as the buffer version does.
+pub async fn pump_container_logs_into<S, F, P>(
+    mut push: P,
+    byte_cap: usize,
+    mut frames: S,
+    max_line_bytes: usize,
+    now_ms: F,
+) -> Result<PumpSummary, LogCaptureError>
+where
+    S: futures_util::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
+    F: Fn() -> u64,
+    P: FnMut(Stream, u64, Vec<u8>) -> Result<u64, ObservationError>,
+{
+    if max_line_bytes == 0 || max_line_bytes > byte_cap {
         return Err(LogCaptureError::InvalidLineLimit);
     }
     let mut splitters = [
@@ -125,7 +151,7 @@ where
         let frame = frame?;
         let mut lines = Vec::new();
         splitters[stream_index(frame.stream)].feed(&frame.bytes, &mut lines);
-        if push_lines(buffer, frame.stream, lines, &now_ms, &mut summary)? {
+        if push_lines(&mut push, frame.stream, lines, &now_ms, &mut summary)? {
             return Ok(summary);
         }
     }
@@ -133,7 +159,7 @@ where
     for stream in [Stream::Stdout, Stream::Stderr] {
         let mut lines = Vec::new();
         splitters[stream_index(stream)].finish(&mut lines);
-        if push_lines(buffer, stream, lines, &now_ms, &mut summary)? {
+        if push_lines(&mut push, stream, lines, &now_ms, &mut summary)? {
             return Ok(summary);
         }
     }
@@ -141,15 +167,18 @@ where
 }
 
 /// Returns `Ok(true)` when the lease terminated and the pump must stop.
-fn push_lines<F: Fn() -> u64>(
-    buffer: &mut LeaseBuffer,
+fn push_lines<F: Fn() -> u64, P>(
+    push: &mut P,
     stream: Stream,
     lines: Vec<Vec<u8>>,
     now_ms: &F,
     summary: &mut PumpSummary,
-) -> Result<bool, LogCaptureError> {
+) -> Result<bool, LogCaptureError>
+where
+    P: FnMut(Stream, u64, Vec<u8>) -> Result<u64, ObservationError>,
+{
     for line in lines {
-        match buffer.push(stream, now_ms(), line) {
+        match push(stream, now_ms(), line) {
             Ok(_) => summary.lines_pushed += 1,
             Err(ObservationError::RecordTooLarge { .. }) => summary.lines_refused += 1,
             Err(ObservationError::Terminated) => {
