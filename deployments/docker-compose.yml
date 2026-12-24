@@ -54,8 +54,8 @@ services:
   # developer, not just this one chaos scenario) to: a profile-gated,
   # nothing-else-touches-it proxy that only
   # tests/e2e/suites/20-chaos-injection.sh's own disposable extra
-  # control-plane worker (lib/common.sh's start_extra_controlplane_worker,
-  # given this proxy's host-mapped port as its DATABASE_URL) ever talks
+  # control-plane worker (lib/common.sh's start_compose_controlplane_worker,
+  # given this proxy as its DATABASE_URL) ever talks
   # through -- see that suite for the full scenario. Preloads its one
   # proxy from local/toxiproxy/config.json (committed, no secrets, mirrors
   # local/blockchain-testnet/'s precedent for a committed static config
