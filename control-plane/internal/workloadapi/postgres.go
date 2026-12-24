@@ -374,7 +374,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -424,7 +424,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -949,6 +949,54 @@ func (r *PostgresRepository) MarkLeaseChecked(ctx context.Context, workloadID st
 	return err
 }
 
+// KeepDataStop is a workload given up on whose Agent has not confirmed yet that
+// its container is stopped.
+type KeepDataStop struct {
+	WorkloadID string
+	ProviderID string
+	// TenantAsked: the tenant asked for the stop, before or after the failure,
+	// so its data goes with it.
+	TenantAsked bool
+}
+
+// ListKeepDataStops returns those providers' stops, at most perProvider of each,
+// the least recently tried first.
+func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs []string, perProvider int) ([]KeepDataStop, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, provider_id, tenant_asked FROM (
+			SELECT workload_id, provider_id, keep_data_stop_due_at, stop_request_id IS NOT NULL AS tenant_asked,
+			       row_number() OVER (PARTITION BY provider_id ORDER BY keep_data_stop_due_at) AS place
+			FROM workloads
+			WHERE keep_data_stop_due_at IS NOT NULL AND provider_id = ANY($1)
+		) due
+		WHERE place <= $2
+		ORDER BY keep_data_stop_due_at`, providerIDs, perProvider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var stops []KeepDataStop
+	for rows.Next() {
+		var stop KeepDataStop
+		if err := rows.Scan(&stop.WorkloadID, &stop.ProviderID, &stop.TenantAsked); err != nil {
+			return nil, err
+		}
+		stops = append(stops, stop)
+	}
+	return stops, rows.Err()
+}
+
+// MarkKeepDataStop records a try: finished, or to be made again after the others.
+// A tenant's stop that arrived during a try that kept the data is still to be
+// sent, so that try does not finish it.
+func (r *PostgresRepository) MarkKeepDataStop(ctx context.Context, stop KeepDataStop, finished bool) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET keep_data_stop_due_at = CASE WHEN $2 THEN NULL ELSE now() END
+		WHERE workload_id = $1 AND keep_data_stop_due_at IS NOT NULL AND (stop_request_id IS NOT NULL) = $3`,
+		stop.WorkloadID, finished, stop.TenantAsked)
+	return err
+}
+
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent
@@ -1058,7 +1106,11 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 // same optimistic-concurrency WHERE clause (version/worker_id/lease) as
 // every other Mark* method so a worker that lost its claim never
 // terminates a workload another worker has since picked back up.
-const markFailedSQL = `UPDATE workloads SET state='FAILED', attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
+//
+// Once a deployment was sent, its container may run whatever the error says: the
+// answer can be lost, the overlay can fail. The same write records that the Agent
+// has to stop it (ListKeepDataStops).
+const markFailedSQL = `UPDATE workloads SET state='FAILED', keep_data_stop_due_at=CASE WHEN state IN ('DEPLOYING','STOPPING') THEN now() END, attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkFailed(ctx context.Context, item Workload, code, message string) error {
 	message = storedText(message)

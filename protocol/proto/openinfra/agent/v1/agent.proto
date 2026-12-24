@@ -14,6 +14,12 @@ service ProviderAgentService {
   rpc SolveChallenge(SolveChallengeRequest) returns (SolveChallengeResponse);
   rpc Deploy(DeployRequest) returns (DeployResponse);
   rpc Stop(StopRequest) returns (StopResponse);
+  // Stops a workload for good and keeps its container and its volumes until a
+  // Stop or the lease's end. Stop deletes them. This is an RPC of its own, not
+  // a field of StopRequest: an Agent that does not know a field ignores it and
+  // would delete the data, while one that does not know this RPC refuses the
+  // call and changes nothing.
+  rpc StopKeepingData(StopKeepingDataRequest) returns (StopKeepingDataResponse);
   rpc GetWorkloadStatus(GetWorkloadStatusRequest) returns (GetWorkloadStatusResponse);
   rpc StreamMetrics(StreamMetricsRequest) returns (stream StreamMetricsResponse);
   // ADR-015: independent bandwidth throughput measurement. A dedicated RPC,
@@ -410,6 +416,15 @@ message StopRequest {
 }
 
 message StopResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message StopKeepingDataRequest {
+  string workload_id = 1;
+}
+
+message StopKeepingDataResponse {
   bool success = 1;
   string error = 2;
 }

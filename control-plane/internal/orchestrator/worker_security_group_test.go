@@ -241,3 +241,53 @@ func TestDeployingUsesPlainAttachWhenTheOverlayDoesNotSupportAllowedIPs(t *testi
 		t.Fatal("Deploy must still be dispatched")
 	}
 }
+
+// failingOverlay refuses the first attachments.
+type failingOverlay struct{ failures int }
+
+func (o *failingOverlay) Attach(context.Context, string, string, string, time.Time) error {
+	if o.failures == 0 {
+		return nil
+	}
+	o.failures--
+	return errors.New("attach workload namespace")
+}
+func (o *failingOverlay) Revoke(context.Context, string) error { return nil }
+
+type stopCountingDispatcher struct {
+	reconcilingDispatcher
+	stops int
+}
+
+func (d *stopCountingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+	d.stops++
+	return nil
+}
+
+// A stop makes the Agent delete the volumes, and nobody asked for one.
+func TestAFailedOverlayAttachmentIsRetriedAndNeverStopsTheWorkload(t *testing.T) {
+	item := containerDeployItem()
+	store := &recordingStore{item: item}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	dispatcher := &stopCountingDispatcher{}
+	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
+	worker.SetOverlay(&failingOverlay{failures: 2})
+
+	if err := worker.processOne(context.Background()); err == nil {
+		t.Fatal("the failure must be reported")
+	}
+	if store.action != "retry" || store.retryCode != "OVERLAY_ATTACH_FAILED" {
+		t.Fatalf("got %s (%s), want a retry", store.action, store.retryCode)
+	}
+	store.item.AttemptCount = worker.retryPolicy.MaxAttempts - 1
+	if err := worker.processOne(context.Background()); err == nil || store.action != "mark-failed" {
+		t.Fatalf("got %s (%v), want the failure after the last attempt", store.action, err)
+	}
+	store.item.AttemptCount = 1
+	if err := worker.processOne(context.Background()); err != nil || store.action != "mark-running" {
+		t.Fatalf("got %s (%v), want RUNNING once attached", store.action, err)
+	}
+	if dispatcher.stops != 0 {
+		t.Fatalf("the workload was stopped %d times", dispatcher.stops)
+	}
+}

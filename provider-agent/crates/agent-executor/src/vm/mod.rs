@@ -475,9 +475,7 @@ impl VmExecutor {
             self.state.store_workload(&record)?;
             return Ok(());
         };
-        if record.phase == WorkloadPhase::Failed {
-            return Ok(());
-        }
+        // A failed VM too: its disk goes with the stop.
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
         match self.shut_down(&handle).await {
@@ -568,11 +566,37 @@ impl VmExecutor {
         Ok(stops)
     }
 
-    /// What [`Self::stop_keeping_data`] left goes.
+    /// The VM form of `DockerExecutor::stop_keeping_volumes_locked`.
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool, ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = self.state.workload(workload_id)?;
+        let ran = record.phase.consumes_capacity();
+        if record.phase.is_over() || record.phase == WorkloadPhase::Stopping {
+            return Ok(false);
+        }
+        if let Some(handle) = record.vm_handle.as_deref() {
+            match self.shut_down(handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        record.phase = WorkloadPhase::Failed;
+        self.state.store_workload(&record)?;
+        if ran {
+            info!(%workload_id, "stopped a VM for good; its disk is kept");
+        }
+        Ok(ran)
+    }
+
+    /// What a stop that kept the data, or a failure, left goes.
     async fn remove_kept(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
         if let Some(handle) = record.vm_handle.take() {
+            match self.shut_down(&handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
             match self.engine.remove(&handle).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -639,6 +663,56 @@ impl VmExecutor {
         Ok(())
     }
 
+    /// The VM form of `DockerExecutor::recheck_lost`.
+    pub async fn recheck_lost(&self) -> Result<Vec<String>, ExecutorError> {
+        fn lost_vm(record: &WorkloadRecord) -> Option<&str> {
+            if record.runtime != WorkloadRuntime::Vm || record.phase != WorkloadPhase::Lost {
+                return None;
+            }
+            record.vm_handle.as_deref()
+        }
+        let mut found = Vec::new();
+        for seen in self.state.workloads()? {
+            let Some(handle) = lost_vm(&seen) else {
+                continue;
+            };
+            if self.engine.inspect(handle).await.is_err() {
+                continue;
+            }
+            // Read again under the lock: a stop may have been under way.
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) => record,
+                Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            // Stopped for good: whoever stops it asks again until it is done.
+            if self.state.is_given_up(&record.workload_id)?
+                || self.state.is_retired(&record.workload_id)?
+            {
+                continue;
+            }
+            let Some(handle) = lost_vm(&record).map(str::to_string) else {
+                continue;
+            };
+            let Ok(observation) = self.engine.inspect(&handle).await else {
+                continue;
+            };
+            if observation.running {
+                // Its tap device may be a new one.
+                record.rate_limited = false;
+                self.apply_rate_limit_if_needed(&mut record, &handle).await;
+                record.phase = WorkloadPhase::Running;
+            } else {
+                record.phase = WorkloadPhase::Failed;
+            }
+            self.state.store_workload(&record)?;
+            info!(workload_id = %record.workload_id, phase = ?record.phase, "a lost VM answered again");
+            found.push(record.workload_id);
+        }
+        Ok(found)
+    }
+
     /// The VM analog of `DockerExecutor::enforce_lease_expiry` -- same
     /// algorithm and clock-skew tolerance, reused verbatim per ADR-033
     /// §3 ("already operates purely against WorkloadPhase/lease_end with
@@ -660,8 +734,9 @@ impl VmExecutor {
                 continue;
             }
             let foreign = self.state.stop_is_confirmed(&record)?;
+            // A failed VM still has its disk on the host.
             if record.phase == WorkloadPhase::Stopped
-                || (record.phase == WorkloadPhase::Failed && !foreign)
+                || (record.phase == WorkloadPhase::Failed && !foreign && record.vm_handle.is_none())
             {
                 continue;
             }
@@ -839,6 +914,12 @@ impl Executor for VmExecutor {
 
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()> {
         self.stop(workload_id).await.map_err(Into::into)
+    }
+
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<bool> {
+        self.stop_keeping_volumes(workload_id)
+            .await
+            .map_err(Into::into)
     }
 
     async fn retire(&self, workload_id: &str) -> anyhow::Result<bool> {
@@ -1354,6 +1435,129 @@ mod tests {
 
         assert_eq!(stopped, vec![request.workload_id.clone()]);
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_vm_that_answers_again_is_taken_back() {
+        for (running, given_up, expected) in [
+            (Some(true), false, WorkloadPhase::Running),
+            (Some(false), false, WorkloadPhase::Failed),
+            (None, false, WorkloadPhase::Lost),
+            (Some(true), true, WorkloadPhase::Lost),
+        ] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let state = &vm_executor.state;
+            let mut record = state.workload(&request.workload_id).expect("record");
+            record.phase = WorkloadPhase::Lost;
+            record.egress_mbps = 10;
+            record.rate_limited = true;
+            state.store_workload(&record).expect("store");
+            if given_up {
+                state.give_up_workload(&request.workload_id).expect("mark");
+            }
+            engine.rate_limit_calls.lock().expect("calls").clear();
+            {
+                let mut observations = engine.observations.lock().expect("observations");
+                match running {
+                    Some(running) => {
+                        observations.get_mut(&handle).expect("observed").running = running;
+                    }
+                    None => {
+                        observations.remove(&handle);
+                    }
+                }
+            }
+
+            let found = vm_executor.recheck_lost().await.expect("recheck");
+
+            let phase = state.workload(&request.workload_id).expect("record").phase;
+            assert_eq!(phase, expected, "{running:?} {given_up}");
+            assert_eq!(found.is_empty(), phase == WorkloadPhase::Lost);
+            let limited = engine.rate_limit_calls.lock().expect("calls").clone();
+            assert_eq!(limited == [(handle, 10)], phase == WorkloadPhase::Running);
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_or_failed_vm_that_runs_is_stopped_and_keeps_its_disk() {
+        for phase in [WorkloadPhase::Lost, WorkloadPhase::Failed] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let mut record = vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            record.phase = phase;
+            vm_executor.state.store_workload(&record).expect("record");
+
+            vm_executor
+                .stop_keeping_volumes(&request.workload_id)
+                .await
+                .expect("stop");
+
+            assert!(
+                !engine.inspect(&handle).await.expect("kept").running,
+                "{phase:?}"
+            );
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vm_stopped_for_good_keeps_its_disk_until_a_stop_or_its_leases_end() {
+        for tenant_stops in [true, false] {
+            let directory = tempfile::tempdir().expect("dir");
+            let cache = directory.path().join("cache");
+            let (bytes, digest) = image_fixture();
+            let engine = Arc::new(FakeVmEngine::default());
+            let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            request.lease_end = 1_700_000_000;
+            let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+            let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let removed = || engine.removed.lock().expect("removed lock").clone();
+
+            vm_executor
+                .stop_keeping_volumes(&request.workload_id)
+                .await
+                .expect("stopped");
+            vm_executor
+                .enforce_lease_expiry(at(1_699_999_999))
+                .await
+                .expect("expiry");
+            assert!(!engine.inspect(&handle).await.expect("kept").running);
+            assert!(removed().is_empty());
+
+            if tenant_stops {
+                vm_executor.stop(&request.workload_id).await.expect("stop");
+            } else {
+                vm_executor
+                    .enforce_lease_expiry(at(1_700_001_000))
+                    .await
+                    .expect("expiry");
+            }
+            assert_eq!(removed(), [handle]);
+            assert_eq!(
+                vm_executor
+                    .state
+                    .workload(&request.workload_id)
+                    .expect("record")
+                    .phase,
+                WorkloadPhase::Stopped
+            );
+        }
     }
 
     #[tokio::test]

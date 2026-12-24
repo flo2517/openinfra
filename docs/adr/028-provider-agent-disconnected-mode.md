@@ -227,6 +227,21 @@ construction, not by a race-prone ordering convention layered on top.
   something that is already stopped, or that never existed from this Agent's point of view, is not
   a failure condition. This closes the "duplicate command" test case the issue names for the `Stop`
   side, which today has no explicit idempotency contract stated anywhere.
+- **`StopKeepingData` stops a workload for good and keeps its container and volumes** (added
+  2026-12-24). They go with a later `Stop` or at the lease's end. The Control Plane sends it when it
+  gives up on a deployment nobody asked to stop. It is a separate RPC because an Agent ignores a field
+  it does not know, and would run a plain `Stop`, which deletes the data. An Agent that does not know
+  the RPC refuses the call and changes nothing. While an earlier stop has not finished, the answer is a
+  failure, so the Control Plane asks again; `STOPPED` is attested only by the call that stopped it.
+  The Agent records the workload id before it answers, known or not, and refuses every later deployment
+  of it, including one that was still waiting.
+- **A `Lost` workload is looked at again** (added 2026-12-24), every 20 seconds for a container and 15
+  for a VM, not only when the Agent starts. If it runs it is taken back as `recover()` does, if it is
+  stopped it becomes `Failed`, and with no answer it stays `Lost`.
+- **A tenant's stop of a failed workload deletes what was kept** (added 2026-12-24). The Control Plane
+  records it and sends a plain `Stop` at each sweep until the Agent answers, also to an Agent that was
+  away. `Stop` fails while the container or one of its volumes could not be removed, so that it is sent
+  again. It also refuses every later deployment of that workload id, as `StopKeepingData` does.
 
 ### 5. Partition vs. genuine death: explicitly not distinguishable, and this ADR does not pretend otherwise
 

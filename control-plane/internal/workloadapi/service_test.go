@@ -446,6 +446,36 @@ func TestReconcileWorkloadStatusAdvancesDeployingToRunning(t *testing.T) {
 	}
 }
 
+// ADR-010: RUNNING is never persisted before the overlay is attached, and an
+// Agent only knows that the container runs.
+func TestReconcileLeavesRunningToTheOrchestratorWithAnOverlay(t *testing.T) {
+	repository := newMemoryRepository()
+	service := NewService(repository).WithLeaseActiveChecker(&scriptedLeaseChecker{active: true})
+	service.RequireOverlay()
+	workloadID := uuid.NewString()
+	seedWorkload(t, repository, workloadID, "provider-1", "DEPLOYING")
+	seeded := repository.byID[workloadID]
+	seeded.LeaseID = "42"
+	repository.byID[workloadID] = seeded
+
+	for _, step := range []struct {
+		phase controlplanev1.AgentWorkloadPhase
+		want  string
+	}{
+		{controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_RUNNING, "DEPLOYING"},
+		{controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_FAILED, "FAILED"},
+	} {
+		if err := service.ReconcileWorkloadStatus(context.Background(), "provider-1", []*controlplanev1.WorkloadStatusSummary{
+			{WorkloadId: workloadID, Phase: step.phase, ContainerId: "container-1"},
+		}); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if got := repository.byID[workloadID].State; got != step.want {
+			t.Fatalf("Agent reports %s: state = %s, want %s", step.phase, got, step.want)
+		}
+	}
+}
+
 // TestReconcileWorkloadStatusConflictHandling is the acceptance
 // criterion's "conflict handling" case, verified against ADR-028 §4's own
 // specified resolution (agent-reported state wins, since it already

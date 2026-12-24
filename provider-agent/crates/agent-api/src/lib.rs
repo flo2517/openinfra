@@ -70,6 +70,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
+/// The Control Plane takes "not found" for a workload that is stopped, so only a
+/// record that does not exist is answered that way.
+fn record_read_error(error: LocalStateError) -> Status {
+    match error {
+        LocalStateError::WorkloadNotFound(_) => Status::not_found("workload not found"),
+        error => Status::internal(error.to_string()),
+    }
+}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
@@ -242,6 +251,13 @@ pub trait Executor: Send + Sync {
     /// overrides this for real.
     async fn delete_volume(&self, _volume_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor does not support Cinder volumes")
+    }
+    /// Stops a workload for good and keeps its container and its volumes: they
+    /// go at the lease's end or the tenant's stop. For a disputed lease, and
+    /// for a deployment the Control Plane gave up on. Returns whether it was
+    /// stopped now: not when it was over already, nor when a stop is under way.
+    async fn stop_keeping_volumes(&self, _workload_id: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("this executor cannot stop a workload and keep its data")
     }
     /// Makes a stopped, failed or lost workload final, before its lease is
     /// closed (ADR-029 Amendment 1): nothing may run it again. `true` once it
@@ -1177,6 +1193,15 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             req.workload_id
         );
 
+        if req.workload_id.is_empty() || req.workload_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid workload id"));
+        }
+        // As for `stop_keeping_data`: no deployment that comes later, or that
+        // was still waiting, starts it.
+        self.local_state
+            .give_up_workload(&req.workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+
         let (tx, rx) = oneshot::channel();
 
         let attested_workload_id = req.workload_id.clone();
@@ -1225,6 +1250,61 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             )),
             Err(_) => Err(Status::deadline_exceeded("Stop operation timed out")),
         }
+    }
+
+    /// A workload that no longer runs is left as it is. No deployment that
+    /// comes later, or that was still waiting, starts it.
+    async fn stop_keeping_data(
+        &self,
+        request: Request<StopKeepingDataRequest>,
+    ) -> Result<Response<StopKeepingDataResponse>, Status> {
+        let workload_id = request.into_inner().workload_id;
+        if workload_id.is_empty() || workload_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid workload id"));
+        }
+        // Before the record is read: from here on, one that is missing stays so.
+        self.local_state
+            .give_up_workload(&workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let before = self
+            .local_state
+            .workload(&workload_id)
+            .map_err(record_read_error)?;
+        info!("gRPC: StopKeepingData received for workload {workload_id}");
+        let refused = |error: String| {
+            Ok(Response::new(StopKeepingDataResponse {
+                success: false,
+                error,
+            }))
+        };
+        let stopped_now = match self.executor.stop_keeping_volumes(&workload_id).await {
+            Ok(stopped_now) => stopped_now,
+            Err(error) => return refused(error.to_string()),
+        };
+        // An earlier stop has not finished, so the container may still run: the
+        // caller has to ask again.
+        if self
+            .local_state
+            .workload(&workload_id)
+            .is_ok_and(|record| record.phase == agent_core::local_state::WorkloadPhase::Stopping)
+        {
+            return refused("an earlier stop of this workload has not finished".to_string());
+        }
+        if let (Some(emitter), Ok(lease_id), true) = (
+            self.provider_events.as_ref(),
+            before.lease_id.parse::<u64>(),
+            stopped_now,
+        ) {
+            // As for `stop`: the container stopped because the Control Plane asked.
+            let payload = crate::attestation_payload::stopped(
+                crate::attestation_payload::StopReason::ControlPlaneRequested,
+            );
+            emitter.record(&workload_id, lease_id, "STOPPED", payload);
+        }
+        Ok(Response::new(StopKeepingDataResponse {
+            success: true,
+            error: String::new(),
+        }))
     }
 
     async fn get_workload_status(
@@ -1817,6 +1897,14 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_cannot_be_read_is_not_an_unknown_workload() {
+        let unknown = record_read_error(LocalStateError::WorkloadNotFound("w1".to_string()));
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        let unreadable = record_read_error(LocalStateError::LockPoisoned);
+        assert_eq!(unreadable.code(), tonic::Code::Internal);
+    }
+
+    #[test]
     fn other_executor_errors_remain_internal() {
         let status = executor_status_error(anyhow::anyhow!("Docker unavailable"));
 
@@ -1832,6 +1920,10 @@ mod tests {
         }
         async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
             unimplemented!("not exercised by MeasureBandwidth tests")
+        }
+        async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<bool> {
+            anyhow::ensure!(workload_id != "refused", "refused by the test executor");
+            Ok(workload_id == "w1")
         }
         async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
             unimplemented!("not exercised by MeasureBandwidth tests")
@@ -2193,6 +2285,99 @@ mod tests {
         assert_eq!(sent[0].subject_type, "PROVIDER_ATTESTED");
         assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
         assert_eq!(sent[0].sequence, 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_keeps_the_data_is_attested_once() {
+        let events = Arc::new(RecordingEvents::default());
+        // Nothing reads the event bus: it never becomes a `Stop`.
+        let (event_bus, _receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        for (workload_id, lease_id, phase) in [
+            ("w1", "9", WorkloadPhase::Running),
+            ("refused", "10", WorkloadPhase::Running),
+            ("w2", "11", WorkloadPhase::Failed),
+            ("stopping", "12", WorkloadPhase::Stopping),
+        ] {
+            server
+                .local_state
+                .reserve_workload(&workload_record(workload_id, lease_id, phase), 8)
+                .expect("reserve workload");
+        }
+        let stop = |workload_id: &str| {
+            provider_agent_service_server::ProviderAgentService::stop_keeping_data(
+                &server,
+                Request::new(StopKeepingDataRequest {
+                    workload_id: workload_id.to_string(),
+                }),
+            )
+        };
+
+        assert!(!stop("refused").await.expect("answer").into_inner().success);
+        // Its container may still run, so the caller has to ask again.
+        let under_way = stop("stopping").await.expect("answer").into_inner();
+        assert!(!under_way.success && !under_way.error.is_empty());
+        assert!(stop("w2").await.expect("answer").into_inner().success);
+        assert!(stop("w1").await.expect("answer").into_inner().success);
+        let unknown = stop("unknown").await.expect_err("unknown workload");
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        // A deployment that was still waiting, with a record or without one,
+        // starts nothing after the answer.
+        for (workload_id, lease_id) in [("w1", "9"), ("w2", "11"), ("unknown", "13")] {
+            let waiting = workload_record(workload_id, lease_id, WorkloadPhase::Provisioning);
+            assert!(matches!(
+                server.local_state.reserve_workload(&waiting, 8),
+                Err(LocalStateError::WorkloadGivenUp(_))
+            ));
+        }
+
+        settle(&events, 1).await;
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "only what ran and was stopped");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
+    }
+
+    #[tokio::test]
+    async fn no_deployment_starts_after_a_stop() {
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(
+            Arc::new(NoopExecutor),
+            event_bus,
+            Arc::new(RecordingEvents::default()),
+        );
+        let local_state = server.local_state.clone();
+        let waiting = |id: &str| workload_record(id, "9", WorkloadPhase::Provisioning);
+        // Refused from before the stop runs, so none slips in behind it.
+        let refused = {
+            let local_state = local_state.clone();
+            let waiting = waiting("unknown");
+            tokio::spawn(async move {
+                let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await else {
+                    panic!("expected a stop");
+                };
+                let reserved = local_state.reserve_workload(&waiting, 8);
+                let _ = responder.send(Ok(()));
+                matches!(reserved, Err(LocalStateError::WorkloadGivenUp(_)))
+            })
+        };
+        let stop = |workload_id: String| {
+            provider_agent_service_server::ProviderAgentService::stop(
+                &server,
+                Request::new(StopRequest { workload_id }),
+            )
+        };
+
+        for bad in [String::new(), "w".repeat(65)] {
+            let error = stop(bad).await.expect_err("invalid id");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
+        let answer = stop("unknown".to_string()).await.expect("answer");
+        assert!(answer.into_inner().success);
+        assert!(refused.await.expect("joined"));
+        local_state
+            .reserve_workload(&waiting("another"), 8)
+            .expect("another workload");
     }
 
     #[tokio::test]
