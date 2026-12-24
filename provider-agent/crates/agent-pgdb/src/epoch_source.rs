@@ -211,7 +211,7 @@ impl FinalizedHeight for VerifierChain {
 
 /// DP64: the last start attempt of a database has failed. Its record and its tenant record (the same
 /// container) become Failed, so the heartbeat does not report a database that is down as running.
-fn fail_after_last_attempt(
+pub(crate) fn fail_after_last_attempt(
     state: &agent_core::local_state::LocalState,
     database_id: &str,
 ) -> Result<(), String> {
@@ -219,6 +219,13 @@ fn fail_after_last_attempt(
     let database = state
         .workload(database_id)
         .map_err(|error| format!("the record is not read: {error}"))?;
+    // A pause is the gate's, a stop is final: only a database that should be up is failed.
+    if !matches!(
+        database.phase,
+        WorkloadPhase::Starting | WorkloadPhase::Running
+    ) {
+        return Ok(());
+    }
     let mut records = vec![database.clone()];
     if let Some(container) = database.container_id.as_deref() {
         records.extend(
@@ -394,7 +401,12 @@ impl PgDatabaseAdmission {
                 up_since = None;
             }
             memory.insert(id.clone(), (attempts, next_ms, up_since));
-            if attempts >= START_ATTEMPTS {
+            // A container that no longer exists cannot be started again: no attempt will ever be made.
+            let gone = matches!(
+                &answer,
+                None | Some(Err(agent_executor::ExecutorError::NotFound(_)))
+            );
+            if attempts >= START_ATTEMPTS || gone {
                 // DP69 / DP64: at the limit, a database that is down or gone is Failed, so the heartbeat does not
                 // report it running. One that answers and runs is left alone; no answer means look again.
                 let down = match &answer {
