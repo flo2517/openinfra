@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Suite 95: decentralized object storage (ADR-068 slices 1 to 3 and ADR-074,
-# issue #58).
+# Suite 95: decentralized object storage (ADR-068 slices 1 to 3, its Amendment 3
+# and ADR-074, issue #58).
 #
 # Three disposable Provider Agents join the real chain with their storage node
 # on. A tenant drives `tenantctl object` against them: the client learns each
@@ -20,7 +20,9 @@
 # write grant (ADR-068 Amendment 2), is refused outside the grant, and the
 # tenant lists it and removes it by name; `repair --all` restores a node's lost
 # copies and publishes the bucket again, and left running it waits for a node
-# that comes back; `rm` leaves no blob on any node.
+# that comes back; the nodes are found through a mailbox they publish to, and
+# one that is started on another port is followed there with nothing copied;
+# `rm` leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -54,6 +56,17 @@ grant_key_id="$("$tenantctl" object grant-key --key "$work/storage.key")"
 # Who reads under a grant: the Agent of a lease, and a key that is not it.
 (umask 077 && head -c 32 /dev/urandom >"$work/stranger.key")
 
+# A mailbox of the suite's own, where the nodes publish their addresses. They
+# are on loopback, which only the development switches accept.
+mailbox=http://127.0.0.1:50195
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen 127.0.0.1:50195 --storage-records \
+  --endpoint-warmup 0 >"$work/mailbox.log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+export AGENT_ENDPOINT_MAILBOXES="$mailbox" AGENT_ALLOW_HTTP_MAILBOXES=true
+follow=(--mailboxes "$mailbox" --allow-http-mailboxes --allow-private-addresses)
+
 nodes=()
 accounts=()
 for i in 1 2 3; do
@@ -61,6 +74,8 @@ for i in 1 2 3; do
 storage:
   enabled: true
   listen_address: 127.0.0.1:$((50180 + i))
+  advertised_address: 127.0.0.1:$((50180 + i))
+  allow_private_address: true
   write_grants: true
   quota_bytes: 1000000000
   tenants:
@@ -68,7 +83,8 @@ storage:
       quota_bytes: 500000000
       grant_key_id: "$grant_key_id"
 YAML
-  # A node checks a grant's lease on the chain: it must read it.
+  # The nodes read the chain: to publish their address, and to check a grant's
+  # lease.
   provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
     || fail "storage node $i did not join: $provider_id"
   account="$(cd "$work/node-$i" && "$E2E_BIN_DIR/agent-cli" account)"
@@ -359,6 +375,41 @@ pass_is 3 "3 object(s) checked: 3 repaired, 0 waiting, 0 not repaired"
 kill "$loop_pid"
 wait "$loop_pid" || fail "repair --every did not stop cleanly: $(cat "$work/loop.log")"
 log "repair left running waited for a node that came back, and restored a lost copy"
+
+# A node that moved (ADR-068 Amendment 3). The tenant finds the nodes by what
+# they published, then node 1 is started on another port and `repair`, still
+# given the old address, follows it: the node has its copy, so nothing is sent.
+listed() {
+  # listed <account@host:port>... -- `object nodes` prints each of them.
+  local out
+  out="$("$tenantctl" object nodes --key "$work/storage.key" --chain "$chain" "${follow[@]}" 2>"$work/nodes.log")" \
+    || return 1
+  local node
+  for node in "$@"; do grep -qx "$node" <<<"$out" || return 1; done
+}
+wait_until 80 5 "the three storage records" listed "${nodes[@]}" \
+  || fail "the nodes were not found: $(cat "$work/nodes.log" "$work/mailbox.log" | tail -n 20)"
+log "the three nodes are found by their records"
+
+kill "$(cat "$work/node-1/agent.pid")"
+wait_until 30 1 "node 1 to stop" stopped "$(cat "$work/node-1/agent.pid")" || fail "node 1 did not stop"
+sed -i 's/127\.0\.0\.1:50181$/127.0.0.1:50187/' "$work/node-1/config.yaml"
+[[ "$(grep -c '127\.0\.0\.1:50187$' "$work/node-1/config.yaml")" == 2 ]] || fail "node 1 was not moved"
+restart_node_1
+moved="${accounts[0]}@127.0.0.1:50187"
+wait_until 80 5 "node 1's new record" listed "$moved" \
+  || fail "node 1's new address was not published: $(tail -n 20 "$work/node-1/start.log")"
+before="$(written 1) $(written 2) $(written 3)"
+output="$(object repair --name big --nodes "$node_list" "${follow[@]}" 2>&1)" || fail "repair after a move: $output"
+grep -q "^moved.*${nodes[0]} -> $moved$" <<<"$output" || fail "repair did not follow node 1: $output"
+grep -q '"big": 3 good copies' <<<"$output" || fail "repair after a move: $output"
+output="$(object repair --all --nodes "$node_list" "${follow[@]}" 2>&1)" || fail "repair --all after a move: $output"
+grep -q "3 object(s) checked: 0 repaired, 0 waiting, 0 not repaired" <<<"$output" || fail "repair --all after a move: $output"
+[[ "$(grep -c "^moved.*-> $moved$" <<<"$output")" == 2 ]] || fail "repair --all did not follow node 1: $output"
+[[ "$(written 1) $(written 2) $(written 3)" == "$before" ]] || fail "something was copied after a move"
+object audit --name big --allow-private-addresses >"$work/audit.log" 2>&1 || fail "audit at the new address: $(cat "$work/audit.log")"
+grep -q "^ok.*$moved$" "$work/audit.log" || fail "node 1 is not audited at its new address: $(cat "$work/audit.log")"
+log "a node started on another port was found, and nothing was copied"
 
 kill "$(cat "$work/node-1/agent.pid")"
 round_trip big
