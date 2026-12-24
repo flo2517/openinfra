@@ -2825,7 +2825,7 @@ const DISK_FLOOR_HARD_MIN: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The free space a disk of `total` bytes keeps: the provider's OPENINFRA_AGENT_DISK_FLOOR when set (bytes, never
 /// under DISK_FLOOR_HARD_MIN), otherwise the default of `disk_floor`.
-fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
+pub fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
     match setting {
         Some(bytes) => bytes.max(DISK_FLOOR_HARD_MIN),
         None => disk_floor(total),
@@ -2833,7 +2833,7 @@ fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
 }
 
 /// A positive number of bytes from OPENINFRA_AGENT_DISK_FLOOR; anything else keeps the default.
-fn disk_floor_setting() -> Option<u64> {
+pub fn disk_floor_setting() -> Option<u64> {
     std::env::var("OPENINFRA_AGENT_DISK_FLOOR")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())

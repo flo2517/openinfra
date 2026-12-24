@@ -986,6 +986,25 @@ fn image_layers_switch_for_start(
 
 /// The image-wide entry limit (ADR-077, archive limits), from
 /// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
+/// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
+/// (10 GiB by default). A zero or unreadable value keeps the default.
+fn image_layers_unpacked_bytes() -> u64 {
+    env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES)
+}
+
+/// ADR-077: the disk floor the image must leave above its room, from the executor's floor setting
+/// for the disk that holds the layer folder.
+fn image_layers_disk_floor(dir: &std::path::Path) -> u64 {
+    let total = agent_core::layer_fetch::filesystem_space(dir)
+        .map(|(_, total)| total)
+        .unwrap_or(0);
+    agent_executor::disk_floor_for(agent_executor::disk_floor_setting(), total)
+}
+
 fn image_layers_max_entries() -> Option<u64> {
     env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES")
         .ok()
@@ -1157,6 +1176,8 @@ fn function_image_fetch(
 ) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
     let limits = agent_core::layer_fetch::ImageLimits {
         disk_bytes: records.disk_limit_bytes,
+        unpacked_bytes: image_layers_unpacked_bytes(),
+        disk_floor_bytes: image_layers_disk_floor(&records.blob_dir),
         max_entries: image_layers_max_entries()
             .unwrap_or(agent_core::layer_fetch::ImageLimits::default().max_entries),
         ..Default::default()
@@ -2143,6 +2164,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         })?;
                         let limits = agent_core::layer_fetch::ImageLimits {
                             disk_bytes: records.disk_limit_bytes,
+                            unpacked_bytes: image_layers_unpacked_bytes(),
+                            disk_floor_bytes: image_layers_disk_floor(&records.blob_dir),
                             max_entries: image_layers_max_entries().unwrap_or(
                                 agent_core::layer_fetch::ImageLimits::default().max_entries,
                             ),
@@ -6077,4 +6100,17 @@ async fn managed_database_admission(
         }
     });
     Ok(admission)
+}
+
+#[cfg(test)]
+mod image_layers_room_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_unpacked_cap_is_ten_gib_unless_the_provider_sets_it() {
+        // The variable is read on each call; the test only asserts the default when it is unset.
+        if std::env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES").is_err() {
+            assert_eq!(image_layers_unpacked_bytes(), 10 * 1024 * 1024 * 1024);
+        }
+    }
 }

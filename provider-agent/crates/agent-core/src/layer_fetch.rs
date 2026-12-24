@@ -398,8 +398,56 @@ pub const MANIFEST_CAP_BYTES: u64 = 4 * 1024 * 1024;
 
 /// FN13: the most bytes one image may unpack to, summed over its layers (the config is not a layer).
 /// A small compressed layer can unpack to fill the disk when it is pulled, so the unpacked size is
-/// bounded as well as the stored one.
-pub const DEFAULT_UNPACKED_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// bounded as well as the stored one. 10 GiB by default; the provider sets it with
+/// OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES. A manifest does not declare the unpacked size, so this cap
+/// is the bound the room check counts before a download.
+pub const DEFAULT_UNPACKED_CAP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// The free space the room check (see [`check_unpacked_room`]) must leave above the image: the disk
+/// floor of the provider's setting. The caller sets it from the executor's floor; 0 means none.
+pub const NO_DISK_FLOOR: u64 = 0;
+
+/// Free and total bytes of the filesystem holding `path`.
+pub fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has a NUL byte")
+    })?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a valid NUL-terminated string and stat is a valid out pointer.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let block = stat.f_frsize as u64;
+    Ok((
+        (stat.f_bavail as u64).saturating_mul(block),
+        (stat.f_blocks as u64).saturating_mul(block),
+    ))
+}
+
+/// The room check before a download (ID2, FN13): the free space must hold what the downloads
+/// already reserved, this image's compressed bytes, its unpacked cap, and the disk floor. The
+/// unpacked size is not declared, so the cap stands for it. Refused with the numbers.
+pub fn check_unpacked_room(
+    free: u64,
+    floor: u64,
+    downloading: u64,
+    compressed: u64,
+    unpacked_cap: u64,
+) -> Result<(), String> {
+    let need = downloading
+        .checked_add(compressed)
+        .and_then(|sum| sum.checked_add(unpacked_cap))
+        .and_then(|sum| sum.checked_add(floor))
+        .ok_or_else(|| "the image's room total overflows".to_string())?;
+    if free < need {
+        return Err(format!(
+            "the free space of {free} bytes does not hold the image: {need} bytes are needed (downloads in progress {downloading}, compressed {compressed}, unpacked up to {unpacked_cap}, disk floor {floor})"
+        ));
+    }
+    Ok(())
+}
 
 /// Bounds for one lease's image (ADR-077). Every value is checked before the blobs are
 /// fetched (counts and declared sizes), and the time limit applies while streaming.
@@ -416,6 +464,8 @@ pub struct ImageLimits {
     pub disk_bytes: u64,
     /// The most bytes the image's layers may unpack to, summed (FN13).
     pub unpacked_bytes: u64,
+    /// The free space the image must leave above what it needs: the provider's disk floor.
+    pub disk_floor_bytes: u64,
     /// The most tar entries the image's layers may hold, summed over all of them.
     pub max_entries: u64,
     /// Time allowed for the whole fetch of one image.
@@ -433,6 +483,7 @@ impl Default for ImageLimits {
             image_bytes: DEFAULT_LAYER_CAP_BYTES,
             disk_bytes: u64::MAX,
             unpacked_bytes: DEFAULT_UNPACKED_CAP_BYTES,
+            disk_floor_bytes: NO_DISK_FLOOR,
             max_entries: MAX_TAR_ENTRIES,
             deadline: Duration::from_secs(30 * 60),
             read_stall: READ_STALL_LIMIT,
@@ -798,6 +849,19 @@ fn fetch_image_blobs_into(
     let mut guard = registry
         .write()
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
+    // Room above the disk floor for this image before any byte is downloaded: the free space must
+    // hold the downloads already reserved, this image's compressed bytes, its unpacked cap and the
+    // floor. The folder's own bytes are already out of the free space.
+    let (free, _) =
+        filesystem_space(dest_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
+    check_unpacked_room(
+        free,
+        limits.disk_floor_bytes,
+        guard.downloading_bytes(),
+        needed,
+        limits.unpacked_bytes,
+    )
+    .map_err(LeaseImageError::DiskFull)?;
     let stored = stored_bytes(dest_dir);
     let mut attempt = guard.reserve_download(needed, stored, limit);
     if attempt.is_err() {
@@ -989,6 +1053,11 @@ fn unpacked_layer_of(
 }
 
 /// The bytes one layer writes, for the tests.
+/// Tests run on the host's own disk, so a fixture sets a small unpacked cap: the room check then
+/// does not depend on how much the host has free.
+#[cfg(test)]
+const TEST_UNPACKED_BYTES: u64 = 1 << 20;
+
 #[cfg(test)]
 fn unpacked_bytes_of(
     path: &Path,
@@ -1877,6 +1946,7 @@ mod lease_image_tests {
 
     pub(super) fn limits() -> ImageLimits {
         ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             blob_bytes: 1024,
             image_bytes: 4096,
             ..ImageLimits::default()
@@ -1949,6 +2019,7 @@ mod lease_image_tests {
         let first = dirs(&[b"a/", b"b/"]);
         let second = dirs(&[b"c/", b"d/"]);
         let limits = |max_entries: u64| ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             max_entries,
             ..limits()
         };
@@ -2147,6 +2218,7 @@ mod lease_image_tests {
         let source = src(store);
         let layers = Arc::new(RwLock::new(LeaseLayers::new()));
         let tight = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             max_blobs: 1,
             ..limits()
         };
@@ -2172,6 +2244,7 @@ mod lease_image_tests {
         let source = src(store);
         let layers = Arc::new(RwLock::new(LeaseLayers::new()));
         let tight = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             image_bytes: 3,
             ..limits()
         };
@@ -2223,6 +2296,7 @@ mod lease_image_tests {
         let source = src(store);
         let layers = Arc::new(RwLock::new(LeaseLayers::new()));
         let no_time = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             deadline: Duration::ZERO,
             ..limits()
         };
@@ -2438,6 +2512,7 @@ mod lease_image_tests {
             sources: fixed_sources(vec![src(store.clone())]),
             dest_dir: dir.path().to_path_buf(),
             limits: ImageLimits {
+                unpacked_bytes: TEST_UNPACKED_BYTES,
                 disk_bytes,
                 ..limits()
             },
@@ -3071,6 +3146,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let tight = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             disk_bytes: 10,
             ..limits()
         };
@@ -3103,6 +3179,7 @@ mod lease_image_tests {
             .reserve_download(95, 0, 100)
             .unwrap();
         let limit = ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             disk_bytes: 100,
             ..limits()
         };
@@ -4190,6 +4267,7 @@ mod il23_26_tests {
 
     fn lim(disk: u64) -> ImageLimits {
         ImageLimits {
+            unpacked_bytes: TEST_UNPACKED_BYTES,
             blob_bytes: 1 << 20,
             image_bytes: 4 << 20,
             disk_bytes: disk,
@@ -4488,5 +4566,47 @@ mod il23_26_tests {
             3,
             "only the oldest kept set was given back"
         );
+    }
+}
+
+#[cfg(test)]
+mod unpacked_room_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_default_unpacked_cap_is_ten_gib() {
+        assert_eq!(DEFAULT_UNPACKED_CAP_BYTES, 10 * GIB);
+        assert_eq!(ImageLimits::default().unpacked_bytes, 10 * GIB);
+        assert_eq!(ImageLimits::default().disk_floor_bytes, NO_DISK_FLOOR);
+    }
+
+    #[test]
+    fn an_image_with_room_for_its_unpacked_cap_and_the_floor_passes() {
+        assert!(check_unpacked_room(30 * GIB, 2 * GIB, 0, GIB, 10 * GIB).is_ok());
+    }
+
+    #[test]
+    fn one_byte_short_is_refused_with_the_numbers() {
+        let need = 2 * GIB + GIB + 10 * GIB + 3;
+        let error =
+            check_unpacked_room(need - 1, 2 * GIB, 3, GIB, 10 * GIB).expect_err("one byte short");
+        assert!(error.contains(&need.to_string()), "{error}");
+        assert!(error.contains("disk floor"), "{error}");
+    }
+
+    #[test]
+    fn downloads_already_reserved_are_counted_against_the_room() {
+        // Free space that would pass alone fails once another pull has reserved 5 GiB.
+        assert!(check_unpacked_room(14 * GIB, 0, 0, 0, 10 * GIB).is_ok());
+        assert!(check_unpacked_room(14 * GIB, 0, 5 * GIB, 0, 10 * GIB).is_err());
+    }
+
+    #[test]
+    fn the_free_space_of_a_folder_is_read_and_is_not_more_than_its_total() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (free, total) = filesystem_space(dir.path()).expect("statvfs");
+        assert!(total > 0 && free <= total, "free {free} total {total}");
     }
 }
