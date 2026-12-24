@@ -274,14 +274,17 @@ pub struct PgDatabaseAdmission {
 
 impl PgDatabaseAdmission {
     /// The start loop (after an Agent restart, or a container that stopped on its own while its record
-    /// still says running). It starts a database only when: the record still says running (a tenant's
-    /// stop or a lease end wins), the container is down, the lease is Active on the finalized chain with
-    /// its end block ahead of the finalized head, and the material is still in the mount. Failures back
-    /// off, and after `START_ATTEMPTS` the database is left alone. DP37: the clock and the record are read
-    /// after the operation lock is taken.
+    /// still says running). A database is started only when: the write fence allows writes (DP49: the
+    /// gate's own state, read in the same cycle); the record still says running (a tenant's stop or a
+    /// lease end wins); the container is down; the lease is Active on the finalized chain with its end
+    /// block ahead of the finalized head; and the material is still in the mount. DP50: the chain is read
+    /// before the operation lock is taken, and a refusal waits a minute. DP51: every start counts as an
+    /// attempt, whether or not the container stays up; after `START_ATTEMPTS` the database is left alone.
+    /// DP37: the clock and the record are read after the lock is taken.
     pub async fn start_pass(
         &self,
         memory: &mut StartMemory,
+        gate: &crate::caller::GateMemory,
         started: std::time::Instant,
     ) -> StartPass {
         let mut pass = StartPass::default();
@@ -305,8 +308,34 @@ impl PgDatabaseAdmission {
             }
         };
         for id in listed {
+            // DP50: the chain is read outside the lock; a slow read holds no database.
+            let Ok(record) = self.state.workload(&id) else {
+                continue;
+            };
+            let lease_id = match record.lease_id.parse::<u64>() {
+                Ok(lease_id) => lease_id,
+                Err(_) => {
+                    pass.refused
+                        .push((id.clone(), "the lease id is not a number".to_string()));
+                    continue;
+                }
+            };
+            let read = agent_chain::callerauth_leases::read_finalized_lease_window(
+                chain.as_ref(),
+                lease_id,
+            )
+            .await
+            .map_err(|error| format!("the lease could not be read: {error}"));
+            let lease_ok = lease_allows_start(read);
+
+            // DP37: the lock, then the clock and the record.
             let _operation = self.operations.lock().await;
             let now_ms = started.elapsed().as_millis() as u64;
+            if let Some((attempts, next_ms)) = memory.get(&id) {
+                if *attempts >= START_ATTEMPTS || now_ms < *next_ms {
+                    continue;
+                }
+            }
             let Ok(record) = self.state.workload(&id) else {
                 continue;
             };
@@ -320,35 +349,26 @@ impl PgDatabaseAdmission {
             let Some(container) = record.container_id.clone() else {
                 continue;
             };
-            if let Some((attempts, next_ms)) = memory.get(&id) {
-                if *attempts >= START_ATTEMPTS {
-                    continue;
-                }
-                if now_ms < *next_ms {
-                    continue;
-                }
-            }
             match self.engine.inspect(&container).await {
                 Ok(observation) if observation.running => continue,
                 Ok(_) => {}
                 Err(_) => continue,
             }
-            let lease_id = match record.lease_id.parse::<u64>() {
-                Ok(id) => id,
-                Err(_) => {
-                    pass.refused
-                        .push((id.clone(), "the lease id is not a number".to_string()));
-                    continue;
-                }
-            };
-            let read = agent_chain::callerauth_leases::read_finalized_lease_window(
-                chain.as_ref(),
-                lease_id,
-            )
-            .await
-            .map_err(|error| format!("the lease could not be read: {error}"));
-            if let Err(reason) = lease_allows_start(read) {
-                pass.refused.push((id.clone(), reason));
+            // DP49: the write fence must allow writes now.
+            if !crate::caller::gate_allows_writes(gate, &id, now_ms) {
+                pass.refused.push((
+                    id.clone(),
+                    "the write fence does not allow writes yet".to_string(),
+                ));
+                continue;
+            }
+            if let Err(reason) = &lease_ok {
+                // DP50: a refusal waits a minute before the next look.
+                memory.insert(
+                    id.clone(),
+                    (memory.get(&id).map_or(0, |(a, _)| *a), now_ms + 60_000),
+                );
+                pass.refused.push((id.clone(), reason.clone()));
                 continue;
             }
             if let Err(error) = crate::rules::check_start_files(&self.store.dir_for(&id)) {
@@ -366,6 +386,10 @@ impl PgDatabaseAdmission {
                     agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
                 )
                 .await;
+            // DP51: every start is an attempt, and the next one waits longer.
+            let attempts = memory.get(&id).map_or(0, |(a, _)| *a) + 1;
+            let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
+            memory.insert(id.clone(), (attempts, now_ms + delay_ms));
             // A tenant's stop or a lease end during the start wins: the container is taken down again.
             let still_wanted = self
                 .state
@@ -378,22 +402,14 @@ impl PgDatabaseAdmission {
                     )
                 })
                 .unwrap_or(false);
-            if outcome.is_ok() && !still_wanted {
-                let _ = self.engine.stop(&container).await;
-                continue;
-            }
             match outcome {
-                Ok(()) => {
-                    memory.remove(&id);
-                    pass.started.push(id);
+                Ok(()) if !still_wanted => {
+                    let _ = self.engine.stop(&container).await;
                 }
-                Err(error) => {
-                    let attempts = memory.get(&id).map_or(0, |(a, _)| *a) + 1;
-                    let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
-                    memory.insert(id.clone(), (attempts, now_ms + delay_ms));
-                    pass.refused
-                        .push((id, format!("the start failed ({attempts}): {error}")));
-                }
+                Ok(()) => pass.started.push(id),
+                Err(error) => pass
+                    .refused
+                    .push((id, format!("the start failed ({attempts}): {error}"))),
             }
         }
         pass

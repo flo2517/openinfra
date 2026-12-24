@@ -424,6 +424,13 @@ pub fn database_volume_name(workload_id: &str) -> String {
     format!("openinfra-pgdata-{workload_id}")
 }
 
+/// DP49: whether the write fence of this database allows writes now, from the gate's own state.
+pub fn gate_allows_writes(memory: &GateMemory, workload_id: &str, now_ms: u64) -> bool {
+    memory
+        .get(workload_id)
+        .is_some_and(|state| state.fence.check_write(now_ms).is_ok())
+}
+
 /// DP15: the write gate, per database. A read that fails is retried, not treated as a stop; a
 /// database stops only when its fence refuses writes: a finalized read that says another writer, an
 /// epoch that went back, or the last observation older than the staleness bound. A stop is
