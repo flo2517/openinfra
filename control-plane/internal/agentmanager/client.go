@@ -118,6 +118,19 @@ func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvide
 	return connection, client, nil
 }
 
+// ErrAgentGaveUp reports that the Agent gave the image pull of this deployment up for good on this provider. The
+// deployment is not tried again here.
+var ErrAgentGaveUp = errors.New("the Agent gave the image pull up for this provider")
+
+// deployRefusal turns an Agent's refusal into the error the Control Plane acts on. CP28 (c): an Agent that gave
+// the image pull up for good sets GaveUp; that refusal is ErrAgentGaveUp and ends the attempt there.
+func deployRefusal(response *agentv1.DeployResponse) error {
+	if response.GaveUp {
+		return fmt.Errorf("%w: %s", ErrAgentGaveUp, response.Error)
+	}
+	return fmt.Errorf("Agent rejected deployment: %s", response.Error)
+}
+
 func (c *Client) DeployAndConfirm(ctx context.Context, provider RegisteredProvider, request *agentv1.DeployRequest) (string, error) {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
@@ -131,7 +144,7 @@ func (c *Client) DeployAndConfirm(ctx context.Context, provider RegisteredProvid
 		return "", fmt.Errorf("deploy workload on Agent: %w", err)
 	}
 	if !response.Success {
-		return "", fmt.Errorf("Agent rejected deployment: %s", response.Error)
+		return "", deployRefusal(response)
 	}
 	if response.ContainerId == "" {
 		return "", errors.New("Agent reported deployment success without container id")

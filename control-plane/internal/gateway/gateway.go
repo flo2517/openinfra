@@ -557,7 +557,7 @@ func (g *Gateway) handle(client net.Conn) {
 	// byte of the visitor's is forwarded (Amendment 5, section 3).
 	if target.ContainerPort != 0 {
 		if err := performOpening(backend, g.cfg.TransportKey, g.cfg.GatewayAccount, target.Genesis, lease, target); err != nil {
-			log.Printf("gateway: lease %d: the opening to the Agent failed: %v", lease, err)
+			g.refusals.Logf("opening-failed", "gateway: lease %d: the opening to the Agent failed: %v", lease, err)
 			return
 		}
 	}

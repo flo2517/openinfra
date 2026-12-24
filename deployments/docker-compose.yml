@@ -385,6 +385,9 @@ services:
     environment:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent:50052
+      OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
+      OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
       # has no chain spec at its first start, so it asks for the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
@@ -417,6 +420,9 @@ services:
       - "127.0.0.1:${PROVIDER_AGENT_PORT:-50052}:50052"
     volumes:
       - ./local/agent${OPENINFRA_AGENT_STATE_SUFFIX:-}:/var/lib/openinfra-agent
+      # IL43: an empty named volume, on Docker's own disk, that the Agent measures for the image-layer
+      # room (OPENINFRA_AGENT_DOCKER_DISK_PROBE). It keeps no data and no customer volume is mounted here.
+      - openinfra-docker-probe:/var/lib/openinfra-docker-probe
       - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
@@ -497,6 +503,9 @@ services:
     environment:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-2:50052
+      OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
+      OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
       # has no chain spec at its first start, so it asks for the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
@@ -527,6 +536,9 @@ services:
       - "127.0.0.1:${PROVIDER_AGENT_2_PORT:-50053}:50052"
     volumes:
       - ./local/agent-2${OPENINFRA_AGENT_STATE_SUFFIX:-}:/var/lib/openinfra-agent
+      # IL43: an empty named volume, on Docker's own disk, that the Agent measures for the image-layer
+      # room (OPENINFRA_AGENT_DOCKER_DISK_PROBE). It keeps no data and no customer volume is mounted here.
+      - openinfra-docker-probe:/var/lib/openinfra-docker-probe
       - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
@@ -566,6 +578,9 @@ services:
     environment:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-3:50052
+      OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
+      OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
       # has no chain spec at its first start, so it asks for the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
@@ -596,6 +611,9 @@ services:
       - "127.0.0.1:${PROVIDER_AGENT_3_PORT:-50054}:50052"
     volumes:
       - ./local/agent-3${OPENINFRA_AGENT_STATE_SUFFIX:-}:/var/lib/openinfra-agent
+      # IL43: an empty named volume, on Docker's own disk, that the Agent measures for the image-layer
+      # room (OPENINFRA_AGENT_DOCKER_DISK_PROBE). It keeps no data and no customer volume is mounted here.
+      - openinfra-docker-probe:/var/lib/openinfra-docker-probe
       - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
@@ -813,6 +831,7 @@ networks:
     internal: true
 
 volumes:
+  openinfra-docker-probe:
   postgres-data:
   redis-data:
   substrate-data:
