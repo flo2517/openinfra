@@ -948,4 +948,18 @@ pub(crate) mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_gateway_holding_the_frame_cannot_open_the_declaration() {
+        let (d, frame, private) = sealed_frame(4_000_000_000);
+        let slot = frame[65];
+        let checked = verify_frame(&frame, &d.account, &d.genesis, d.lease, slot)
+            .expect("the frame is valid for its lease and slot");
+        // The tenant's key opens it; a gateway's own key (not the recipient's) does not.
+        let opened = open_declaration(&private, &d.genesis, d.lease, slot, &checked.sealed);
+        assert!(opened.is_ok(), "the recipient opens the declaration");
+        let (_, gateway_key) = hybridkem::generate_keypair().expect("keypair");
+        let refused = open_declaration(&gateway_key, &d.genesis, d.lease, slot, &checked.sealed);
+        assert!(matches!(refused, Err(SlotError::Open)), "{refused:?}");
+    }
 }
