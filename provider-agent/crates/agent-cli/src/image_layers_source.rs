@@ -18,6 +18,8 @@ use agent_storage::reader::{
 
 /// The storage source for one Agent. Built once at start-up when the storage switch is on.
 pub struct StorageLayerFactory {
+    /// `chain.allow_non_public_locators_dev`: lets a dev or E2E stack name a loopback storage node.
+    allow_non_public: bool,
     /// `None` when this Agent has no delivery component (no encryption key): every deployment
     /// is then refused, with that reason.
     delivery: Option<Arc<SpecDelivery>>,
@@ -35,8 +37,10 @@ impl StorageLayerFactory {
         provider: Option<[u8; 32]>,
         seed: [u8; 32],
         runtime: tokio::runtime::Handle,
+        allow_non_public: bool,
     ) -> Self {
         Self {
+            allow_non_public,
             delivery,
             verifier,
             provider,
@@ -92,8 +96,11 @@ impl StorageLayerFactory {
         let grant = decode_read_grant(&part.grant).map_err(SourceError::Refuse)?;
         let mut nodes = Vec::with_capacity(part.nodes.len());
         for node in &part.nodes {
-            let address = agent_chain::storage_node_key::check_node_address(&node.address)
-                .map_err(SourceError::Refuse)?;
+            let address = agent_chain::storage_node_key::check_node_address_with(
+                &node.address,
+                self.allow_non_public,
+            )
+            .map_err(SourceError::Refuse)?;
             let public_key = match agent_chain::storage_node_key::storage_node_key(
                 verifier.as_ref(),
                 &node.account,
@@ -195,6 +202,29 @@ pub struct OrdinaryImagePrepare {
     blob_dir: std::path::PathBuf,
     /// Failed pulls per lease (IL12): the same limit the functions use.
     failed_pulls: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
+    /// Fetches refused for a storage node address that is not public, per lease. Bounded: an
+    /// address can change with a new signed record, so it is tried again, then refused for good.
+    address_refusals: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
+}
+
+/// Tries for a storage node address that is not public before the deployment is refused.
+pub const MAX_ADDRESS_TRIES: u32 = 5;
+
+/// The outcome of a fetch that was refused for a non-public storage node address: `tries` counts
+/// the refusals of this lease so far, this one included. Below the bound it is a retry; at the
+/// bound it is a final refusal that names the address.
+pub fn address_refusal_outcome(
+    tries: u32,
+    reason: String,
+) -> agent_core::function_tie::FunctionFetchError {
+    use agent_core::function_tie::FunctionFetchError as E;
+    if tries >= MAX_ADDRESS_TRIES {
+        E::Refused(format!(
+            "a storage node address stayed non-public after {tries} tries: {reason}"
+        ))
+    } else {
+        E::NotYet(reason)
+    }
 }
 
 impl OrdinaryImagePrepare {
@@ -212,6 +242,7 @@ impl OrdinaryImagePrepare {
             mirror,
             blob_dir,
             failed_pulls: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            address_refusals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -264,10 +295,12 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                 let pull = Arc::clone(&self.pull);
                 let records = Arc::clone(&self.records);
                 let failed_pulls = Arc::clone(&self.failed_pulls);
+                let address_refusals = Arc::clone(&self.address_refusals);
                 let digest = manifest_digest.to_string();
                 let blob_dir = self.blob_dir.clone();
                 let mirror = self.mirror.clone();
                 tokio::spawn(async move {
+                    tracing::info!(lease_id, digest = %digest, "image layers: fetch started");
                     let fetched = {
                         let flag = Arc::clone(&flag);
                         let digest = digest.clone();
@@ -276,6 +309,12 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                         })
                         .await
                     };
+                    let fetch_outcome = match &fetched {
+                        Ok(Ok(())) => "ok".to_string(),
+                        Ok(Err(error)) => format!("{error:?}"),
+                        Err(error) => format!("join: {error}"),
+                    };
+                    tracing::info!(lease_id, outcome = %fetch_outcome, "image layers: fetch returned");
                     let result = match fetched {
                         Ok(Ok(())) => match pull.pull_reference(tenant, lease_id, &digest).await {
                             Ok(reference) => {
@@ -313,11 +352,29 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                                 }
                             }
                         },
+                        Ok(Err(agent_core::function_tie::FunctionFetchError::Refused(reason)))
+                            if reason.starts_with("the node address is not public") =>
+                        {
+                            let tries = address_refusals
+                                .lock()
+                                .map(|mut m| {
+                                    let entry = m.entry(lease_id).or_insert(0);
+                                    *entry += 1;
+                                    *entry
+                                })
+                                .unwrap_or(1);
+                            Err(address_refusal_outcome(tries, reason))
+                        }
                         Ok(Err(error)) => Err(error),
                         Err(_) => Err(agent_core::function_tie::FunctionFetchError::NotYet(
                             "the image layers fetch stopped".to_string(),
                         )),
                     };
+                    tracing::info!(
+                        lease_id,
+                        ok = result.is_ok(),
+                        "image layers: fetch and pull settled"
+                    );
                     let refused = matches!(
                         result,
                         Err(agent_core::function_tie::FunctionFetchError::Refused(_))
@@ -591,5 +648,28 @@ mod start_sweep_tests {
         }
         let files = unused_blob_files(dir.path(), &[], "127.0.0.1:5055", 2).expect("readable");
         assert_eq!(files.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod address_refusal_tests {
+    use super::*;
+    use agent_core::function_tie::FunctionFetchError as E;
+
+    #[test]
+    fn a_non_public_storage_address_is_tried_again_then_refused_for_good() {
+        for tries in 1..MAX_ADDRESS_TRIES {
+            assert!(matches!(
+                address_refusal_outcome(tries, "the node address is not public: loopback".into()),
+                E::NotYet(_)
+            ));
+        }
+        match address_refusal_outcome(
+            MAX_ADDRESS_TRIES,
+            "the node address is not public: loopback".into(),
+        ) {
+            E::Refused(reason) => assert!(reason.contains("stayed non-public after 5 tries")),
+            other => panic!("expected a final refusal, got {other:?}"),
+        }
     }
 }

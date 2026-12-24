@@ -201,6 +201,9 @@ struct WatcherState {
     /// On-chain leases logged once as delivery-refused (named refusal:
     /// hash mismatch, terminal lease, hook refusal).
     delivery_refused: HashSet<u64>,
+    /// The last refusal reason logged per lease. A new reason is logged when it changes, so a
+    /// lease that moves from one refusal to another is not hidden behind the first.
+    last_refusal: HashMap<u64, String>,
     /// On-chain leases logged once as delivery-attempt-failed (a chain read
     /// or decode error inside the delivery component: transient-looking,
     /// retried every cycle, logged once per lease per process lifetime).
@@ -763,6 +766,18 @@ impl PullWatcher {
                 }
                 Ok(DeliveryOutcome::Refused(reason)) => {
                     outcome.delivery_refused += 1;
+                    // Logged again only when the reason changes: the warning below
+                    // prints once per lease, so a later, different reason would
+                    // otherwise stay hidden.
+                    let changed = self
+                        .lock_state()
+                        .last_refusal
+                        .insert(lease_id, reason.to_string())
+                        .as_deref()
+                        != Some(reason.as_ref());
+                    if changed {
+                        info!(lease_id, %reason, "pull watcher: spec delivery refusal changed");
+                    }
                     if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
                         warn!(
                             lease_id,

@@ -1352,7 +1352,13 @@ pub fn fetch_for_function_cancellable(
     match read_live() {
         LiveRead::Live => {}
         LiveRead::Ended => return Err(FunctionFetch::LeaseEnded),
-        LiveRead::Unknown => return Err(FunctionFetch::NotYet),
+        LiveRead::Unknown => {
+            tracing::info!(
+                lease = key.lease,
+                "image layers: the finalized lease read is unknown; trying again"
+            );
+            return Err(FunctionFetch::NotYet);
+        }
     }
     let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
     if guard.ended_since(key.lease, since) {
@@ -2854,7 +2860,10 @@ impl LayerFunctionFetch {
             .sources
             .sources_for(tenant, lease)
             .map_err(|error| match error {
-                SourceError::Retry(reason) => E::NotYet(reason),
+                    SourceError::Retry(reason) => {
+                    tracing::info!(lease, %reason, "image layers: the sources are not ready; trying again");
+                    E::NotYet(reason)
+                }
                 SourceError::Refuse(reason) => E::Refused(reason),
             })?;
         let live = || (self.live)(tenant, lease);
@@ -2869,7 +2878,13 @@ impl LayerFunctionFetch {
             cancel,
         )
         .map_err(|outcome| match outcome {
-            FunctionFetch::NotYet => E::NotYet("the layer copy is not there yet".to_string()),
+            FunctionFetch::NotYet => {
+                tracing::info!(
+                    lease,
+                    "image layers: the layer copy is not there yet; trying again"
+                );
+                E::NotYet("the layer copy is not there yet".to_string())
+            }
             FunctionFetch::LeaseEnded => E::LeaseEnded,
             FunctionFetch::Refused(reason) => E::Refused(reason),
         })
