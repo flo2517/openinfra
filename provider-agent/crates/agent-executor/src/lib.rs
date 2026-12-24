@@ -1563,17 +1563,28 @@ impl ContainerEngine for BollardEngine {
         // policy covers at that moment. Nothing has started yet, so a caller that
         // gives up here releases nothing a container could still use.
         self.verify_network_of(container_id).await?;
-        // The guard moves into its own task, so a caller that gives up (a timeout,
-        // a dropped request) does not release the volumes before Docker answers.
+        // The start call runs in its own task, which owns the guard. The caller
+        // gets Docker's answer to the start call at once, so it can release what it
+        // holds (an operation lock, for one). A start that errored settles in the
+        // background, and the volumes stay held until Docker says whether the
+        // container runs. A caller that gives up does not release them either.
         let docker = self.docker.clone();
         let id = container_id.to_owned();
+        let (answer, received) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _starting = starting;
-            start_and_settle(&docker, &id).await
-        })
-        .await
-        .map_err(|error| {
-            ExecutorError::Engine(format!("the start task ended without an answer: {error}"))
+            match docker.start_container::<String>(&id, None).await {
+                Ok(()) => {
+                    let _ = answer.send(Ok(()));
+                }
+                Err(error) => {
+                    let _ = answer.send(Err(ExecutorError::Engine(error.to_string())));
+                    settle_state(&docker, &id).await;
+                }
+            }
+        });
+        received.await.map_err(|_| {
+            ExecutorError::Engine("the start task ended without an answer".to_string())
         })?
     }
 
@@ -1987,19 +1998,6 @@ fn state_settles(running: Option<bool>, status: Option<&ContainerStateStatusEnum
                     | ContainerStateStatusEnum::DEAD
             )
         )
-}
-
-/// Starts a container the caller has checked and whose volumes it holds. Any
-/// failure leaves open what Docker did, so the state is read until Docker says
-/// whether the container runs before the caller lets go of the volumes.
-async fn start_and_settle(docker: &Docker, container_id: &str) -> Result<(), ExecutorError> {
-    match docker.start_container::<String>(container_id, None).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            settle_state(docker, container_id).await;
-            Err(ExecutorError::Engine(error.to_string()))
-        }
-    }
 }
 
 /// Reads the container's state until it settles. A container that no longer exists
@@ -9185,7 +9183,11 @@ mod tests {
     /// state. The first inspect is the network check, which finds the container on no
     /// network; each later inspect answers the next of `states`, and the last one
     /// repeats.
-    async fn docker_start_server(start_fails: bool, states: Vec<&'static str>) -> BollardEngine {
+    async fn docker_start_server(
+        start_fails: bool,
+        start_delay: Duration,
+        states: Vec<&'static str>,
+    ) -> BollardEngine {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         assert!(!states.is_empty());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -9206,6 +9208,7 @@ mod tests {
                 let request = String::from_utf8_lossy(&request).into_owned();
                 let line = request.lines().next().unwrap_or_default().to_owned();
                 let answer = if line.starts_with("POST") && line.contains("/start") {
+                    tokio::time::sleep(start_delay).await;
                     if start_fails {
                         let body = "{\"message\":\"boom\"}";
                         format!("HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
@@ -9240,35 +9243,56 @@ mod tests {
         engine
     }
 
-    /// A start that Docker refuses keeps its volumes held while Docker still reports
-    /// the container restarting, and releases them once Docker says it stopped.
-    #[tokio::test]
-    async fn a_start_that_errors_holds_its_volumes_until_docker_says_it_stopped() {
-        let engine = docker_start_server(true, vec!["restarting", "restarting", "exited"]).await;
-        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
-        let probe = async {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            engine.gate.hold_volume("data").is_err()
-        };
-        let (started, held_while_pending) = tokio::join!(engine.start("c1", mounts), probe);
-        assert!(started.is_err(), "Docker refused the start");
-        assert!(
-            held_while_pending,
-            "the volume must stay held while Docker still reports the container restarting"
-        );
-        assert!(
-            engine.gate.hold_volume("data").is_ok(),
-            "the volume is released once Docker says the container stopped"
-        );
+    /// Waits until the volume can be held again, which is when the start that held it
+    /// has settled. Fails when that does not happen in time.
+    async fn wait_until_released(engine: &BollardEngine, volume: &str) {
+        for _ in 0..50 {
+            if engine.gate.hold_volume(volume).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("the volume was not released after Docker said the container stopped");
     }
 
-    /// A caller that gives up before Docker answers does not release the volumes:
-    /// the start finishes in its own task, and the volumes are held until Docker
-    /// settles.
+    /// A refused start returns at once, so the caller's locks are free, and its volumes
+    /// stay held while Docker still reports the container restarting.
     #[tokio::test]
-    async fn a_caller_that_gives_up_leaves_the_volumes_held_until_docker_answers() {
+    async fn a_refused_start_returns_at_once_and_holds_its_volumes_until_docker_settles() {
         let engine = docker_start_server(
             true,
+            Duration::ZERO,
+            vec!["restarting", "restarting", "exited"],
+        )
+        .await;
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        let began = std::time::Instant::now();
+        let started = engine.start("c1", mounts).await;
+        assert!(started.is_err(), "Docker refused the start");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "the refusal returns before Docker settles"
+        );
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "the volume stays held while Docker reports the container restarting"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "still held at 1.5 s, while the container is restarting"
+        );
+        wait_until_released(&engine, "data").await;
+    }
+
+    /// A caller that gives up while Docker has not answered the start does not release
+    /// the volumes: the start task holds them until Docker settles.
+    #[tokio::test]
+    async fn a_caller_that_gives_up_during_the_start_leaves_the_volumes_held_until_docker_answers()
+    {
+        let engine = docker_start_server(
+            true,
+            Duration::from_secs(2),
             vec!["restarting", "restarting", "restarting", "exited"],
         )
         .await;
@@ -9277,20 +9301,14 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(300), engine.start("c1", mounts)).await;
         assert!(
             gave_up.is_err(),
-            "the caller gave up before Docker answered"
+            "the caller gave up before Docker answered the start"
         );
         tokio::time::sleep(Duration::from_millis(1000)).await;
         assert!(
             engine.gate.hold_volume("data").is_err(),
-            "the volume stays held after the caller gave up, while Docker reports restarting"
+            "the volume stays held while the start call is still open"
         );
-        for _ in 0..50 {
-            if engine.gate.hold_volume("data").is_ok() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        panic!("the volume was not released after Docker said the container stopped");
+        wait_until_released(&engine, "data").await;
     }
 
     #[tokio::test]
