@@ -700,6 +700,22 @@ async fn handle_rotate_key() -> Result<()> {
     );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    // RA14 (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
+    // a second paid one. A rotation that can no longer land is replaced by a new one below.
+    if agent_chain::rotation::finish_unfinished(
+        verifier.as_ref(),
+        &config.security.key_path,
+        &config.chain.encryption_key_path,
+        agent_chain::rotation::FINISH_POLL,
+    )
+    .await?
+    {
+        println!(
+            "A key rotation that was stopped part way is finished: the Agent signs with its new key. \
+             Start the Agent again. No new rotation was made."
+        );
+        return Ok(());
+    }
     agent_chain::rotation::rotate_once(
         verifier.as_ref(),
         &identity,
@@ -1374,6 +1390,37 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
+    // RA8, RA13, RA15 (#793): a rotation stopped part way is finished before the identity is loaded, so the
+    // Agent signs with the key in force and goes on in this run. A rotation that can no longer land starts
+    // the Agent with the key in force; while it may still land, the start waits for the chain.
+    {
+        let probe = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+        let pending = probe.next_key_path().exists()
+            || agent_chain::rotation::marker_exists(&config.security.key_path);
+        if pending {
+            let Some(verifier) = chain_verifier.as_ref() else {
+                anyhow::bail!(
+                    "a key rotation was stopped part way, and it needs the chain to finish: \
+                     configure the chain, then start the Agent again"
+                );
+            };
+            let finished = agent_chain::rotation::finish_unfinished(
+                verifier.as_ref(),
+                &config.security.key_path,
+                &config.chain.encryption_key_path,
+                agent_chain::rotation::FINISH_POLL,
+            )
+            .await?;
+            if finished {
+                info!("a key rotation that was stopped part way is finished: the Agent signs with its new key");
+            } else if probe.next_key_path().exists() {
+                warn!(
+                    "a key rotation did not land before its deadline and was not finished: the Agent starts \
+                     with the key in force. Run `rotate-key` to rotate again"
+                );
+            }
+        }
+    }
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
@@ -1414,29 +1461,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
     // exists.
-    // RA8 (#793): a rotation stopped part way is finished here, before the Agent signs anything with its old key.
-    // While the chain does not show the new key, the start is refused.
-    if identity_manager.next_key_path().exists()
-        || agent_chain::rotation::marker_exists(&config.security.key_path)
-    {
-        let Some(verifier) = chain_verifier.as_ref() else {
-            anyhow::bail!(
-                "a key rotation was stopped part way, and it needs the chain to finish: \
-                 configure the chain, then start the Agent again"
-            );
-        };
-        if agent_chain::rotation::finish_unfinished(
-            verifier.as_ref(),
-            &config.security.key_path,
-            &config.chain.encryption_key_path,
-        )
-        .await?
-        {
-            anyhow::bail!(
-                "the key rotation that was stopped part way is finished: start the Agent again"
-            );
-        }
-    }
     let chain_account: Option<[u8; 32]> = if chain_verifier.is_some() {
         Some(identity_manager.account().await?)
     } else {

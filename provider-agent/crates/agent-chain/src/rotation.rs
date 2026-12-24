@@ -45,7 +45,8 @@ pub enum RotationError {
     NotFinalized,
     #[error(
         "a key rotation was stopped part way, and the chain does not show its new key yet: run \
-         rotate-key again, and start the Agent once it has finished"
+         rotate-key again to submit it, and start the Agent once it has finished. Once its \
+         deadline has passed, the next start drops it and runs on the current key"
     )]
     NotShownYet,
     #[error("the rotation marker could not be written or removed: {0}")]
@@ -88,32 +89,71 @@ pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     }
 }
 
-/// RA8 (#793): finishes a rotation that was stopped part way, before the Agent starts. Until the chain shows the next
-/// identity key as present, the Agent would sign with a key the chain no longer accepts, so the start is refused.
-/// Once it shows it, the key is adopted (with the marker written first) and the encryption key is replaced, then
-/// the marker is removed. Returns whether anything was finished, so the caller can ask for a fresh start.
+/// How often a start re-reads the chain while a rotation may still land.
+pub const FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Finishes a rotation stopped part way (RA8, RA13, RA14, #793). Returns `Ok(true)` when it finished one
+/// (the Agent's key or encryption key was replaced), `Ok(false)` when there was nothing to finish or the
+/// rotation can no longer land and the Agent goes on with the key in force.
+///
+/// The chain is read head first, then the present key, so the deadline is judged at a head no later than
+/// the key shown. A rotation the chain shows is finished. While this Agent's own key is shown and the
+/// deadline has not passed, the call polls until the key lands or the deadline passes. Once it has passed,
+/// nothing signed with the next key can land, and the files stay (rotate-key makes a new key). A chain that
+/// shows neither key is refused.
 pub async fn finish_unfinished<V: ChainVerifier + ?Sized>(
     verifier: &V,
     key_path: &std::path::Path,
     encryption_key_path: &std::path::Path,
+    poll: std::time::Duration,
 ) -> Result<bool, RotationError> {
     let identity = Ed25519IdentityManager::new(key_path.to_path_buf())?;
-    let next = identity.next_key()?;
-    if next.is_none() && !marker_exists(key_path) {
-        return Ok(false);
-    }
-    if let Some(next) = next {
+    loop {
+        let Some(next) = identity.next_key()? else {
+            if !marker_exists(key_path) {
+                return Ok(false);
+            }
+            finish_encryption(encryption_key_path, key_path)?;
+            return Ok(true);
+        };
+        let head = verifier.finalized_head().await?;
         let account = identity.account().await?;
-        if present_key(verifier, &account).await? != next.public_key() {
-            return Err(RotationError::NotShownYet);
+        let present = present_key(verifier, &account).await?;
+        if present == next.public_key() {
+            write_marker(key_path)?;
+            identity.adopt_next_key()?;
+            finish_encryption(encryption_key_path, key_path)?;
+            return Ok(true);
         }
-        write_marker(key_path)?;
-        identity.adopt_next_key()?;
+        if present != own_key(&identity).await? {
+            return Err(RotationError::NotPresentKey);
+        }
+        let lapsed = match identity.next_key_deadline()? {
+            Some(deadline) => head.number >= u64::from(deadline),
+            None => true,
+        };
+        if lapsed {
+            return Ok(false);
+        }
+        tokio::time::sleep(poll).await;
     }
+}
+
+/// This Agent's current identity key, as bytes.
+async fn own_key(identity: &Ed25519IdentityManager) -> Result<[u8; 32], RotationError> {
+    let mut own = [0; 32];
+    hex::decode_to_slice(identity.get_public_key().await?, &mut own)
+        .map_err(|_| IdentityError::InvalidKey)?;
+    Ok(own)
+}
+
+fn finish_encryption(
+    encryption_key_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<(), RotationError> {
     crate::encryption::replace_key_pair(encryption_key_path)
         .map_err(|error| RotationError::Encryption(error.to_string()))?;
-    clear_marker(key_path)?;
-    Ok(true)
+    clear_marker(key_path)
 }
 
 /// Moves the provider to a new key: writes it to disk, submits the rotation
@@ -418,23 +458,123 @@ mod tests {
             next.to_vec(),
         );
 
-        assert!(finish_unfinished(&chain, &key_path, &encryption)
-            .await
-            .expect("finished"));
+        assert!(finish_unfinished(
+            &chain,
+            &key_path,
+            &encryption,
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("finished"));
         let adopted = Ed25519IdentityManager::new(key_path.clone()).expect("reload");
         assert_eq!(
             adopted.get_public_key().await.expect("key"),
             hex::encode(next)
         );
         assert!(!marker_exists(&key_path));
-        assert!(!finish_unfinished(&chain, &key_path, &encryption)
-            .await
-            .expect("nothing left"));
+        assert!(!finish_unfinished(
+            &chain,
+            &key_path,
+            &encryption,
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("nothing left"));
     }
 
-    /// RA8 (#793): while the chain does not show the next key, the start is refused and nothing is adopted.
+    /// #793 (RA13): a rotation that never reached the chain does not keep the Agent stopped. Once its
+    /// deadline has passed at the finalized head, the start goes on with the key in force, and the files stay.
     #[tokio::test]
-    async fn a_start_is_refused_while_the_chain_does_not_show_the_interrupted_key() {
+    async fn a_rotation_that_never_landed_starts_with_the_key_in_force_after_its_deadline() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let before = identity.get_public_key().await.expect("key");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let deadline = identity
+            .next_key_deadline()
+            .expect("deadline")
+            .expect("set");
+
+        // Past the deadline at the finalized head: the start does not wait and goes on.
+        chain
+            .finalized_number
+            .store(u64::from(deadline), std::sync::atomic::Ordering::SeqCst);
+        assert!(!finish_unfinished(
+            &chain,
+            &key_path,
+            &encryption,
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("nothing to finish: the key in force is used"));
+        assert!(
+            identity.next_key().expect("next").is_some(),
+            "the files stay"
+        );
+        assert!(identity.next_key_deadline().expect("deadline").is_some());
+        assert!(!marker_exists(&key_path));
+        assert_eq!(
+            Ed25519IdentityManager::new(key_path.clone())
+                .expect("reload")
+                .get_public_key()
+                .await
+                .expect("key"),
+            before
+        );
+    }
+
+    /// #793 (RA13): a next key with no deadline on disk does not keep the Agent stopped either.
+    #[tokio::test]
+    async fn a_rotation_without_a_deadline_on_disk_starts_with_the_key_in_force() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let mut deadline_file = key_path.clone().into_os_string();
+        deadline_file.push(".next.deadline");
+        std::fs::remove_file(std::path::PathBuf::from(deadline_file)).expect("remove");
+
+        assert!(!finish_unfinished(
+            &chain,
+            &key_path,
+            &encryption,
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("starts with the key in force"));
+        assert!(
+            identity.next_key().expect("next").is_some(),
+            "the files stay"
+        );
+    }
+
+    /// RA8 (#793): a chain that shows neither this Agent's key nor the next one refuses the start, and
+    /// nothing is adopted.
+    #[tokio::test]
+    async fn a_start_is_refused_while_the_chain_shows_neither_key() {
         let directory = tempfile::tempdir().expect("tempdir");
         let key_path = directory.path().join("identity.key");
         let encryption = directory.path().join("encryption.key");
@@ -451,10 +591,20 @@ mod tests {
             Err(RotationError::NotFinalized)
         ));
         let before = identity.get_public_key().await.expect("key");
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            [0x99; 32].to_vec(),
+        );
 
         assert!(matches!(
-            finish_unfinished(&chain, &key_path, &encryption).await,
-            Err(RotationError::NotShownYet)
+            finish_unfinished(
+                &chain,
+                &key_path,
+                &encryption,
+                std::time::Duration::from_millis(5)
+            )
+            .await,
+            Err(RotationError::NotPresentKey)
         ));
         assert!(
             identity.next_key().expect("next").is_some(),
@@ -469,6 +619,55 @@ mod tests {
                 .expect("key"),
             before
         );
+    }
+
+    /// RA13 (#793): while this Agent's key is shown and the deadline has not passed, the start waits, and
+    /// goes on with the new key once the chain shows it.
+    #[tokio::test]
+    async fn a_start_waits_for_the_key_to_land_before_the_deadline() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let next = identity.next_key().expect("next").expect("present");
+        let next_public = next.public_key();
+        let landing = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            chain.storage.lock().unwrap().insert(
+                map_storage_key("Keys", "CurrentKey", &account),
+                next_public.to_vec(),
+            );
+        };
+        let (finished, ()) = tokio::join!(
+            finish_unfinished(
+                &chain,
+                &key_path,
+                &encryption,
+                std::time::Duration::from_millis(5)
+            ),
+            landing
+        );
+        assert!(finished.expect("finished"), "the rotation is finished");
+        assert_eq!(
+            Ed25519IdentityManager::new(key_path.clone())
+                .expect("reload")
+                .get_public_key()
+                .await
+                .expect("key"),
+            hex::encode(next_public)
+        );
+        assert!(!marker_exists(&key_path));
     }
 
     /// RA8 (#793): a stop between the adoption and the replacement of the encryption key leaves the marker; the next
@@ -503,9 +702,14 @@ mod tests {
         write_marker(&key_path).expect("marker");
         identity.adopt_next_key().expect("adopted");
 
-        assert!(finish_unfinished(&chain, &key_path, &encryption)
-            .await
-            .expect("finished"));
+        assert!(finish_unfinished(
+            &chain,
+            &key_path,
+            &encryption,
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("finished"));
         assert!(!marker_exists(&key_path));
         assert_eq!(
             chain.submission_count(),
