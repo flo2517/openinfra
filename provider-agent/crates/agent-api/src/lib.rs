@@ -92,6 +92,21 @@ impl std::fmt::Display for BusyRefusal {
 
 impl std::error::Error for BusyRefusal {}
 
+/// The marker of a counted give-up in the Agent's texts (`protocol/testvectors/pull_given_up.json`). A busy
+/// answer never carries it.
+const GIVE_UP_MARKER: &str = "given up";
+
+/// The answer to a deployment that the Agent refused for a reason other than busy. CP28 (c): a counted give-up
+/// sets `gave_up`, so the Control Plane ends the attempt here; any other refusal keeps the retry it had.
+fn refusal_response(error: &anyhow::Error) -> DeployResponse {
+    DeployResponse {
+        success: false,
+        container_id: "".to_string(),
+        error: error.to_string(),
+        gave_up: format!("{error:#}").contains(GIVE_UP_MARKER),
+    }
+}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
@@ -969,12 +984,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 if let Some(BusyRefusal(reason)) = e.downcast_ref::<BusyRefusal>() {
                     return Err(Status::resource_exhausted(reason.clone()));
                 }
-                Ok(Response::new(DeployResponse {
-                    success: false,
-                    container_id: "".to_string(),
-                    error: e.to_string(),
-                    gave_up: false,
-                }))
+                Ok(Response::new(refusal_response(&e)))
             }
             Ok(Err(_)) => Err(Status::internal(
                 "Responder dropped without sending response",
@@ -1938,6 +1948,32 @@ mod tests {
     use super::*;
     use agent_core::identity::Ed25519IdentityManager;
     use proto::provider_agent_service_server::ProviderAgentService;
+
+    #[test]
+    fn a_counted_give_up_sets_gave_up_and_other_refusals_do_not() {
+        let counted = anyhow::anyhow!(
+            "the image pull of workload w made no progress for 30s; the place is given up"
+        );
+        let response = refusal_response(&counted);
+        assert!(!response.success && response.gave_up);
+        assert_eq!(response.error, counted.to_string());
+        // A busy answer is a ResourceExhausted before this point; its text never carries the marker either.
+        let busy = anyhow::anyhow!(
+            "the image pull of workload w has run for 600s while others waited; try again"
+        );
+        assert!(!refusal_response(&busy).gave_up);
+        let other = anyhow::anyhow!("lease 7 is not open");
+        assert!(!refusal_response(&other).gave_up);
+    }
+
+    #[test]
+    fn the_give_up_marker_is_the_shared_vectors_marker() {
+        let vector = include_str!("../../../../protocol/testvectors/pull_given_up.json");
+        assert!(
+            vector.contains(&format!("\"marker\": \"{GIVE_UP_MARKER}\"")),
+            "marker changed"
+        );
+    }
 
     #[test]
     fn missing_workload_maps_to_grpc_not_found() {
