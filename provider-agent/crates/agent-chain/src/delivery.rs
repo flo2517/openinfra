@@ -102,8 +102,9 @@
 //! bounds its own steps). Nothing here is durable state: a restart
 //! re-discovers from the chain (the watcher's J5 discipline).
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -189,11 +190,15 @@ pub trait VerifiedSpecHandler: Send + Sync {
 /// for the watcher's logging; none is silent.
 #[derive(Debug)]
 pub enum DeliveryOutcome {
-    /// The hook ran (its own success/failure is the hook's to report).
-    Handled,
     /// No envelope at any locator yet (404s / unreachable mailboxes): keep
     /// awaiting -- the timeout remains the fail-closed path's owner.
     Nothing,
+    /// The verified spec was handed to a deploy task (PQ4): the deploy runs there, whole, and the
+    /// lease is retried on a later cycle if that task ends in a refusal.
+    Handed,
+    /// A deploy of this lease is already in a task, or every task slot is taken: nothing is
+    /// fetched or handed off this cycle.
+    InFlight,
     /// A named refusal: NO candidate delivered a matching spec and at least
     /// one produced a mismatching envelope (the reason lists every
     /// candidate's failure), the lease's chain state is terminal/disputed,
@@ -446,7 +451,16 @@ pub struct SpecDelivery {
     previous_keys: PreviousKeys,
     channel: Mailboxes,
     handler: Arc<dyn VerifiedSpecHandler>,
+    /// PQ4: the leases whose deploy runs in a task, from the hand-off until the task ends. A lease is
+    /// in here at most once, so it is never deployed twice at a time.
+    deploying: Arc<StdMutex<HashSet<u64>>>,
+    /// PQ4: the deploy tasks at once. A hand-off without a free slot waits for a later cycle.
+    slots: Arc<tokio::sync::Semaphore>,
 }
+
+/// PQ4: deploy tasks the watcher runs at once. The Agent's own pull limit (4 pulls) bounds the
+/// pulls inside them; this bounds the tasks themselves.
+pub const DELIVERY_TASKS: usize = 4;
 
 /// What one sealed-part fetch found: a valid part, none held, or held parts that do not open or
 /// parse for this lease.
@@ -527,7 +541,17 @@ impl SpecDelivery {
             private_key: Arc::new(private_key),
             previous_keys: PreviousKeys::default(),
             handler,
+            deploying: Arc::new(StdMutex::new(HashSet::new())),
+            slots: Arc::new(tokio::sync::Semaphore::new(DELIVERY_TASKS)),
         })
+    }
+
+    /// Whether a deploy of `lease_id` runs in a task now (PQ4).
+    pub fn is_deploying(&self, lease_id: u64) -> bool {
+        self.deploying
+            .lock()
+            .expect("deploying lock")
+            .contains(&lease_id)
     }
 
     /// One delivery attempt for `lease_id` (the watcher's awaiting-spec
@@ -535,9 +559,16 @@ impl SpecDelivery {
     /// targets the verified finalized head; every mailbox answer is
     /// untrusted input (bounded, hash-verified).
     pub async fn try_deliver(&self, lease_id: u64) -> Result<DeliveryOutcome, ChainError> {
+        // PQ4: a lease whose deploy is in a task is not looked at again until that task ends.
+        if self.is_deploying(lease_id) {
+            return Ok(DeliveryOutcome::InFlight);
+        }
+        let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
+            return Ok(DeliveryOutcome::InFlight);
+        };
         // The bound covers finding the spec only. The deploy hook runs
-        // outside it: an image pull takes longer, and dropping a deploy
-        // half way would leave it unfinished.
+        // outside it, in its own task (PQ4): an image pull takes longer, and
+        // the watcher's pass must not wait for it.
         let fetch =
             tokio::time::timeout(DELIVERY_ATTEMPT_TIMEOUT, self.fetch_verified_spec(lease_id))
                 .await;
@@ -555,12 +586,32 @@ impl SpecDelivery {
                 return Ok(DeliveryOutcome::Nothing);
             }
         };
-        match self.handler.on_verified_spec(verified).await {
-            Ok(()) => Ok(DeliveryOutcome::Handled),
-            Err(reason) => Ok(DeliveryOutcome::Refused(format!(
-                "deploy hook refused: {reason}"
-            ))),
-        }
+        // PQ4: the whole deploy runs in a task, unchanged. The lease counts as settled when the task
+        // has ended: a refusal is logged there and the lease is tried again on a later cycle, which
+        // the executor's record makes a no-op when the deploy already succeeded.
+        self.deploying
+            .lock()
+            .expect("deploying lock")
+            .insert(lease_id);
+        let handler = Arc::clone(&self.handler);
+        let deploying = Arc::clone(&self.deploying);
+        tokio::spawn(async move {
+            let result = handler.on_verified_spec(verified).await;
+            // The slot is free before the lease is no longer in flight, so a lease that is settled
+            // can always take one.
+            drop(permit);
+            deploying.lock().expect("deploying lock").remove(&lease_id);
+            match result {
+                Ok(()) => info!(lease_id, "pull watcher: deploy task ended"),
+                Err(reason) => warn!(
+                    lease_id,
+                    %reason,
+                    "pull watcher: deploy hook refused; the lease stays tracked and is tried again \
+                     on a later cycle"
+                ),
+            }
+        });
+        Ok(DeliveryOutcome::Handed)
     }
 
     /// The layers part of a lease, read by the same loop as every other sealed part. `Found` is
@@ -2098,7 +2149,15 @@ mod tests {
         .expect("delivery builds");
 
         let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
-        assert!(matches!(outcome, DeliveryOutcome::Handled), "{outcome:?}");
+        assert!(matches!(outcome, DeliveryOutcome::Handed), "{outcome:?}");
+        // PQ4: the hook runs in the lease's task; wait for that task to end (paused clock: the
+        // hook's own sleep advances it, so the bound is in iterations, not seconds).
+        for _ in 0..5000 {
+            if handler.finished.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(handler.finished.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -2157,6 +2216,13 @@ mod tests {
         .expect("delivery builds");
 
         delivery.try_deliver(lease_id).await.expect("attempt");
+        // PQ4: the hook runs in the lease's task.
+        for _ in 0..500 {
+            if !handler.specs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let specs = handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
@@ -2274,9 +2340,16 @@ mod tests {
 
         let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
         assert!(
-            matches!(outcome, DeliveryOutcome::Handled),
+            matches!(outcome, DeliveryOutcome::Handed),
             "the operator mailbox must deliver despite the refused on-chain locator: {outcome:?}"
         );
+        // PQ4: the hook runs in the lease's task; wait for its record.
+        for _ in 0..500 {
+            if !handler.specs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let specs = handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1, "exactly one verified delivery");
         assert_eq!(specs[0].spec_bytes, spec, "the exact committed bytes");
