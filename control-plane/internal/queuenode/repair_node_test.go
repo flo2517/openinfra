@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -170,4 +171,22 @@ func TestRepairReadReturnsTheRunWithItsLimits(t *testing.T) {
 func producerShort(f *fixture) []byte {
 	id := f.producer.ShortID()
 	return id[:]
+}
+
+// QG85: once the certificate has ended, the node answers nothing.
+func TestRepairAnswerStopsWhenTheCertificateEnds(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	var challenge [32]byte
+	var before queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &before, f.caller, 7); err != nil || !before.Found {
+		t.Fatalf("before expiry: found=%v err=%v", before.Found, err)
+	}
+	f.now = f.now.Add(2 * time.Hour)
+	var after queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &after, f.caller, 7); err != nil {
+		t.Fatalf("after expiry: %v", err)
+	}
+	if after.Found {
+		t.Fatal("an expired certificate still answered")
+	}
 }

@@ -113,8 +113,10 @@ Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl
 A replica that missed entries refuses the next send (its store has a hole), and stays behind until repaired. The repair replays
 the missing entries from healthy replicas, in order, and each replayed entry is checked before it is stored.
 
-- Who asks: the queue's producer, or a provider of the queue's replica set, with a request signed under the caller rules (ADR-084 §3).
-  A healthy replica answers only those callers, and only within a limit on entries and bytes per answer.
+- Who asks: only a provider of the queue's replica set. The request is signed by that provider's account key (the caller
+  account on the chain), and the replica checks that the account is in the admitted replica set. The producer does not ask
+  and is not named here. A healthy replica answers only those callers, and only within a limit on entries and bytes per answer.
+  No lease is checked: membership of the set replaces it.
 - Entries: the behind replica sends a challenge (random nonce, its own provider account, the queue id, the range [from, to]).
   Each healthy replica answers with its present key: "I hold entry N with body hash H", the block height it read at (within a
   fixed window of the finalized head), the challenge and the range in the signed bytes. The answer does not carry the body.
