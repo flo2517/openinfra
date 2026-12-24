@@ -353,11 +353,21 @@ fn lost(error: StoreError) -> AttendError {
     }
 }
 
+/// What a validator says goes to the node's log: cut, and with nothing but
+/// printable ASCII.
+fn said(message: &str) -> String {
+    message
+        .chars()
+        .flat_map(char::escape_default)
+        .take(200)
+        .collect()
+}
+
 fn status_error(status: tonic::Status) -> AttendError {
     match status.code() {
         // The validator judged the answer.
-        Code::InvalidArgument => AttendError::Refused(status.message().to_string()),
-        _ => unreached(status.message()),
+        Code::InvalidArgument => AttendError::Refused(said(status.message())),
+        _ => unreached(said(status.message())),
     }
 }
 
@@ -670,5 +680,18 @@ mod tests {
         assert!(timeout(Duration::from_millis(100), listener.accept())
             .await
             .is_err());
+    }
+
+    #[test]
+    fn a_validators_words_are_cut_and_escaped() {
+        let error = status_error(tonic::Status::invalid_argument(format!(
+            "no\n\u{1b}[2Jforged line {}",
+            "x".repeat(1000)
+        )));
+        let text = error.to_string();
+        assert!(matches!(error, AttendError::Refused(_)));
+        assert_eq!(text.len(), 200);
+        assert!(text.starts_with("no\\n\\u{1b}[2Jforged line "));
+        assert!(text.chars().all(|c| c.is_ascii_graphic() || c == ' '));
     }
 }

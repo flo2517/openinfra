@@ -39,19 +39,11 @@ fn journal_bytes(length: u64) -> u64 {
     length.div_ceil(DISK_BLOCK) * DISK_BLOCK
 }
 
-/// A smaller blob is hashed again for each challenge rather than cached.
-const CHALLENGE_CACHE_ABOVE: u64 = LEAF_BYTES as u64;
-
 /// The disk a blob of `size` bytes takes, which is what quotas count: its
-/// content, its leaf cache and, if it may have one, its challenge leaf cache,
-/// each in whole blocks.
+/// content, its leaf cache and its challenge leaf cache, each in whole blocks.
 pub(crate) fn disk_bytes(size: u64) -> u64 {
     let blocks = |bytes: u64| bytes.div_ceil(DISK_BLOCK) * DISK_BLOCK;
-    let challenge = if size > CHALLENGE_CACHE_ABOVE {
-        blocks(size.div_ceil(challenge::LEAF_BYTES as u64) * 32)
-    } else {
-        0
-    };
+    let challenge = blocks(size.div_ceil(challenge::LEAF_BYTES as u64) * 32);
     blocks(size) + blocks(merkle::leaf_count(size) * 32) + challenge
 }
 
@@ -558,14 +550,11 @@ impl Store {
         {
             return Err(StoreError::Corrupt);
         }
-        if size > CHALLENGE_CACHE_ABOVE {
-            // Under the lock, so that a delete cannot leave the cache behind.
-            let _usage = self.usage();
-            if self.blob_path(tenant, id).exists() {
-                if let Err(error) = write_cache(&self.challenge_path(tenant, id), &leaves.concat())
-                {
-                    tracing::warn!(%error, "could not write a challenge leaf cache");
-                }
+        // Under the lock, so that a delete cannot leave the cache behind.
+        let _usage = self.usage();
+        if self.blob_path(tenant, id).exists() {
+            if let Err(error) = write_cache(&self.challenge_path(tenant, id), &leaves.concat()) {
+                tracing::warn!(%error, "could not write a challenge leaf cache");
             }
         }
         Ok(leaves)
@@ -767,8 +756,8 @@ mod tests {
 
     const ALICE: TenantKey = [1; 32];
     const BOB: TenantKey = [2; 32];
-    /// The disk a blob of one leaf and at most one block takes.
-    const C: u64 = 2 * DISK_BLOCK;
+    /// The disk a blob of at most one block takes: it, and its two caches.
+    const C: u64 = 3 * DISK_BLOCK;
 
     fn limits(node: u64, alice: u64, bob: u64) -> Limits {
         Limits {
@@ -867,13 +856,14 @@ mod tests {
         assert!(files(dir.path()).is_empty());
         assert_eq!(store.held_total(), 0);
 
-        // A blob of one leaf or less of the blob tree has no cache.
+        // A blob of one leaf of the blob tree is cached too: a round samples
+        // many of them, once for each validator.
         let (small, id) = blob(9000, 4);
         put(&store, ALICE, &small, id).await.unwrap();
-        store.challenge_leaves(&ALICE, &id, None).await.unwrap();
-        assert!(!files(dir.path())
-            .iter()
-            .any(|name| name.ends_with(".challenge")));
+        let leaves = store.challenge_leaves(&ALICE, &id, None).await.unwrap();
+        let cache = store.challenge_path(&ALICE, &id);
+        assert_eq!(fs::read(&cache).unwrap(), leaves.concat());
+        assert_eq!(held_bytes(dir.path()).unwrap(), disk_bytes(9000));
     }
 
     #[tokio::test]
