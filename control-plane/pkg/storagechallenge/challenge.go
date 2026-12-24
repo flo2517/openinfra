@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/merkletree"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 const (
@@ -53,14 +55,26 @@ type Blob struct {
 
 // NewBlob is the tree of the sealed bytes of the blob named id.
 func NewBlob(id Hash, data []byte) (Blob, error) {
-	if len(data) == 0 {
+	return BlobFromLeaves(id, LeafHashes(data))
+}
+
+// LeafHashes are the challenge leaves of the bytes that come next in a blob.
+// Every call but a blob's last must pass a multiple of LeafSize.
+func LeafHashes(data []byte) []Hash {
+	var leaves []Hash
+	for leaf := range slices.Chunk(data, LeafSize) {
+		leaves = append(leaves, merkletree.Leaf(leaf))
+	}
+	return leaves
+}
+
+// BlobFromLeaves is the tree of the blob named id, from all its challenge
+// leaves in order.
+func BlobFromLeaves(id Hash, leaves []Hash) (Blob, error) {
+	if len(leaves) == 0 {
 		return Blob{}, errors.New("storagechallenge: an empty blob")
 	}
-	blob := Blob{ID: id}
-	for leaf := range slices.Chunk(data, LeafSize) {
-		blob.leaves = append(blob.leaves, merkletree.Leaf(leaf))
-	}
-	return blob, nil
+	return Blob{ID: id, leaves: leaves}, nil
 }
 
 // Root is the blob's challenge root.
@@ -271,4 +285,24 @@ func (c Challenge) Samples(commitments []Commitment) ([]Sample, error) {
 // of leaves asked, a part counting whole.
 func Deadline(n int) time.Duration {
 	return deadlinePerMiB * time.Duration((n+leavesPerMiB-1)/leavesPerMiB)
+}
+
+// A window is WindowRounds rounds, and a node with a commitment is challenged
+// in one window out of ChallengeOneIn, on average (ADR-080 §3). Both are
+// pallet-storage's.
+const (
+	WindowRounds   = 3
+	ChallengeOneIn = 12
+)
+
+// drawLabel is the 27 bytes the pallet hashes first.
+const drawLabel = "openinfra-storage-window-v1"
+
+// Drawn reports whether node is challenged in window, from the seed of the
+// window's first round. It is pallet-storage's is_drawn.
+func Drawn(node Hash, window uint64, seed Hash) bool {
+	input := append([]byte(drawLabel), node[:]...)
+	input = binary.LittleEndian.AppendUint64(input, window)
+	digest := blake2b.Sum256(append(input, seed[:]...))
+	return binary.LittleEndian.Uint64(digest[:8])%ChallengeOneIn == 0
 }

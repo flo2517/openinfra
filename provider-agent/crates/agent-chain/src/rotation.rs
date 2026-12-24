@@ -73,9 +73,13 @@ pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     let path = marker_path(key_path);
     std::fs::write(&path, b"rotation in progress\n")
         .and_then(|()| std::fs::File::open(&path)?.sync_all())
-        .and_then(|()| match path.parent() {
-            Some(dir) => std::fs::File::open(dir)?.sync_all(),
-            None => Ok(()),
+        .and_then(|()| {
+            // A bare file name has an empty parent, which opens as ENOENT: the current directory is the parent.
+            let dir = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => std::path::Path::new("."),
+            };
+            std::fs::File::open(dir)?.sync_all()
         })
         .map_err(|error| RotationError::Marker(error.to_string()))
 }
@@ -310,6 +314,26 @@ mod tests {
             poll_interval: Duration::from_millis(5),
             ..SubmitTiming::default()
         }
+    }
+
+    /// The default key path is `identity.key`, with no directory part, so the marker's parent is empty. The
+    /// directory sync must then use the current directory. It opened "" and failed with "No such file or
+    /// directory" after the rotation had landed, which left the Agent between two keys.
+    #[test]
+    fn a_marker_for_a_key_path_with_no_directory_part_is_written_and_cleared() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let key_path =
+            std::path::PathBuf::from(format!("marker-bare-key-{}.key", std::process::id()));
+        let _cleanup = Removed(marker_path(&key_path));
+        write_marker(&key_path).expect("the marker is written for a bare key path");
+        assert!(marker_exists(&key_path));
+        clear_marker(&key_path).expect("the marker is cleared");
+        assert!(!marker_exists(&key_path));
     }
 
     #[tokio::test]

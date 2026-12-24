@@ -450,6 +450,11 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	fmt.Printf("networkvalidator: starting challenge loop (account=%x, round_length=%d blocks from %s, poll_interval=%s)\n", registrar.Account(), roundLength, roundSource, pollInterval)
 	fmt.Println("networkvalidator: round derivation (round = finalized_block_number / round_length_blocks) is enforced by pallet-network-validator (ADR-047 §1, issue #240) -- see internal/networkvalidator/round.go")
 
+	storage, err := startStorageChallenge(ctx, chain, registrar)
+	if err != nil {
+		return err
+	}
+
 	err = networkvalidator.Run(ctx, networkvalidator.LoopConfig{
 		Chain:        chain,
 		Registrar:    registrar,
@@ -457,6 +462,7 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		RoundLength:  roundLength,
 		MinQuorum:    minQuorum,
 		PollInterval: pollInterval,
+		Storage:      storage,
 	})
 	if errors.Is(err, context.Canceled) {
 		fmt.Println("networkvalidator: shutting down")

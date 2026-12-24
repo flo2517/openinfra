@@ -57,6 +57,9 @@ this includes a day on which no window fell (about 1 day in 4000), a day on whic
 answered, and a day on which validators abstained because their listener had no room for the node (such a
 round is neither passed nor failed). The node bears that risk.
 
+The owner decided on 2026-12-24 (ADR-080): a node has **90 days** to claim a day, after which the money
+returns to the tenant, and nothing is paid before **at least 5 validators run by 5 different people**.
+
 ### 3. Terms (Proposed)
 
 - **What is billed is reserved space**, not bytes used: "20 GB on this node". Constant small writes, such as
