@@ -8,14 +8,14 @@ import (
 )
 
 // AW12: the Agent's directory is 0710 with the relay's group, so the relay accepts it; a directory
-// open to others, or writable by its group, is refused.
+// the group can read or write, or others can reach, is refused.
 func TestTheAgentsSocketDirectoryModeDecidesTheConnect(t *testing.T) {
 	cases := []struct {
 		mode os.FileMode
 		ok   bool
 	}{
 		{0o710, true},
-		{0o750, true},
+		{0o750, false},
 		{0o700, true},
 		{0o770, false},
 		{0o755, false},
