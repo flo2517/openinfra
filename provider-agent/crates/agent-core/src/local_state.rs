@@ -1335,6 +1335,13 @@ impl LocalState {
         Ok(())
     }
 
+    /// Test seam: every later write to this tree fails, as on a bad disk.
+    /// Production code never calls this.
+    #[doc(hidden)]
+    pub fn drop_tree_for_tests(&self, name: &str) {
+        assert!(self.database.drop_tree(name).expect("drop the tree"));
+    }
+
     /// ADR-039 Amendment 7: this running workload is about to be stopped because
     /// its term is over. Nothing is marked when no entry would be written, nor
     /// before the finalized chain has shown the end of its lease: the Agent's
