@@ -15,7 +15,7 @@ type activationWaiter struct {
 	end blockchainbridge.LeaseEnd
 }
 
-func (a *activationWaiter) EndStoppedLease(_ context.Context, leaseID uint64) (blockchainbridge.LeaseEnd, error) {
+func (a *activationWaiter) EndStoppedLease(_ context.Context, leaseID uint64, _ bool) (blockchainbridge.LeaseEnd, error) {
 	a.ended = append(a.ended, leaseID)
 	return a.end, nil
 }

@@ -26,6 +26,9 @@ const (
 	// it stays open until its end has passed, and a late activation is
 	// completed by a later sweep.
 	LeaseWaitsForEnd
+	// LeaseKept: the workload failed and nobody asked for its stop. The Agent
+	// keeps its volumes while the lease runs, and may start it again.
+	LeaseKept
 )
 
 func (e LeaseEnd) String() string {
@@ -38,6 +41,8 @@ func (e LeaseEnd) String() string {
 		return "left-to-its-term"
 	case LeaseWaitsForEnd:
 		return "waits-for-end"
+	case LeaseKept:
+		return "kept"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(e))
 	}
@@ -46,7 +51,10 @@ func (e LeaseEnd) String() string {
 // EndStoppedLease completes the lease of a workload that no longer runs. It
 // never touches a lease with an escrow: what a provider may still charge, and
 // when a payer may take the rest back, both count from the lease's end.
-func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64) (LeaseEnd, error) {
+//
+// Ending a lease makes its Agent delete the workload's volumes. With
+// keepToTerm, a lease whose term is not over is left alone.
+func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64, keepToTerm bool) (LeaseEnd, error) {
 	head, err := r.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return 0, err
@@ -70,6 +78,9 @@ func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64) (LeaseE
 	}
 	if funded {
 		return LeaseHasEscrow, nil
+	}
+	if keepToTerm && lease.FinalizedBlockNumber < uint64(lease.End) {
+		return LeaseKept, nil
 	}
 	if _, err := r.EnsureLeaseCompleted(ctx, leaseID); err != nil {
 		return 0, err

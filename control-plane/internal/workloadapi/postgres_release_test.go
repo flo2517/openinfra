@@ -6,6 +6,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"maps"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/workloadapi"
@@ -119,5 +120,42 @@ func TestACheckedLeaseGoesBehindTheOthers(t *testing.T) {
 		if err := repository.MarkLeaseChecked(ctx, ids[i%3]); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The lease of a failed workload is kept to its term until the tenant asks for
+// the stop: ending it deletes the tenant's volumes.
+func TestAFailedWorkloadsLeaseIsKeptUntilTheTenantStopsIt(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	failed := insertWorkloadWithLease(t, ctx, pool, "FAILED", 70)
+	stopped := insertWorkloadWithLease(t, ctx, pool, "STOPPED", 71)
+	kept := func() map[string]bool {
+		t.Helper()
+		leases, err := repository.ListOpenLeases(ctx, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, lease := range leases {
+			got[lease.WorkloadID] = lease.KeepToTerm
+		}
+		return got
+	}
+	if got, want := kept(), map[string]bool{failed: true, stopped: false}; !maps.Equal(got, want) {
+		t.Fatalf("kept = %v, want %v", got, want)
+	}
+	owner := uuid.NewString()
+	if _, err := pool.Exec(ctx, `INSERT INTO users (user_id, display_name) VALUES ($1, 'tenant')`, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET owner_id=$2 WHERE workload_id=$1`, failed, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.RequestStop(ctx, failed, uuid.NewString(), owner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := kept(), map[string]bool{failed: false, stopped: false}; !maps.Equal(got, want) {
+		t.Fatalf("after the stop: kept = %v, want %v", got, want)
 	}
 }

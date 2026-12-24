@@ -31,7 +31,7 @@ func TestEndStoppedPlainCreatedLeaseWaitsUntilItsEnd(t *testing.T) {
 			chain := &fakeScheduleChain{storage: map[string][]byte{}, head: tc.head}
 			registrar := newLeaseTestRegistrar(t, chain)
 			chain.put(leaseStorageKey(leaseID), leaseStorageRecord(providerAccount(0x11), registrar.account, [32]byte{4}, leaseStateCreated))
-			got, err := registrar.EndStoppedLease(context.Background(), leaseID)
+			got, err := registrar.EndStoppedLease(context.Background(), leaseID, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,12 +53,12 @@ func TestEndStoppedPlainLeaseActivatedLateIsCompleted(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if got, err := registrar.EndStoppedLease(ctx, leaseID); err != nil || got != LeaseWaitsForEnd {
+	if got, err := registrar.EndStoppedLease(ctx, leaseID, false); err != nil || got != LeaseWaitsForEnd {
 		t.Fatalf("before the activation: got %s, err %v; want %s", got, err, LeaseWaitsForEnd)
 	}
 
 	activateAsProvider(chain, leaseID)
-	got, err := registrar.EndStoppedLease(ctx, leaseID)
+	got, err := registrar.EndStoppedLease(ctx, leaseID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,18 +76,18 @@ func TestEndStoppedScheduledCreatedLeaseEndsWithItsRecord(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if got, err := registrar.EndStoppedLease(ctx, releaseLease); err != nil || got != LeaseNothingToEnd {
+	if got, err := registrar.EndStoppedLease(ctx, releaseLease, false); err != nil || got != LeaseNothingToEnd {
 		t.Fatalf("record gone: got %s, err %v; want %s", got, err, LeaseNothingToEnd)
 	}
 
 	installSchedulingRecord(chain, releaseLease, 100)
 	confirmDeployment(chain, releaseLease, 101)
-	if got, err := registrar.EndStoppedLease(ctx, releaseLease); err != nil || got != LeaseWaitsForEnd {
+	if got, err := registrar.EndStoppedLease(ctx, releaseLease, false); err != nil || got != LeaseWaitsForEnd {
 		t.Fatalf("confirmed before its end: got %s, err %v; want %s", got, err, LeaseWaitsForEnd)
 	}
 
 	chain.head = createdEnd
-	if got, err := registrar.EndStoppedLease(ctx, releaseLease); err != nil || got != LeaseNothingToEnd {
+	if got, err := registrar.EndStoppedLease(ctx, releaseLease, false); err != nil || got != LeaseNothingToEnd {
 		t.Fatalf("confirmed at its end: got %s, err %v; want %s", got, err, LeaseNothingToEnd)
 	}
 	if len(chain.submitted) != 0 {

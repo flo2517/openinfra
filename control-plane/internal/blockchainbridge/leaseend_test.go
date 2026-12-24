@@ -14,10 +14,15 @@ func TestEndStoppedLease(t *testing.T) {
 		missing   bool
 		foreign   bool
 		escrow    bool
+		keep      bool
+		head      uint64
 		want      LeaseEnd
 		submitted int
 	}{
 		"active":                        {state: leaseStateActive, want: LeaseEnded, submitted: 1},
+		"failed, term running":          {state: leaseStateActive, keep: true, head: 119, want: LeaseKept},
+		"failed, term over":             {state: leaseStateActive, keep: true, head: 120, want: LeaseEnded, submitted: 1},
+		"failed, ended by another":      {state: leaseStateCompleted, keep: true, want: LeaseNothingToEnd},
 		"active with an escrow":         {state: leaseStateActive, escrow: true, want: LeaseHasEscrow},
 		"another consumer's":            {state: leaseStateActive, foreign: true, want: LeaseNothingToEnd},
 		"never started, before its end": {state: leaseStateCreated, want: LeaseWaitsForEnd},
@@ -28,7 +33,7 @@ func TestEndStoppedLease(t *testing.T) {
 		"completed with an escrow":      {state: leaseStateCompleted, escrow: true, want: LeaseNothingToEnd},
 	} {
 		t.Run(name, func(t *testing.T) {
-			chain := &fakeScheduleChain{storage: map[string][]byte{}}
+			chain := &fakeScheduleChain{storage: map[string][]byte{}, head: tc.head}
 			registrar := newLeaseTestRegistrar(t, chain)
 			consumer := registrar.account
 			if tc.foreign {
@@ -43,7 +48,7 @@ func TestEndStoppedLease(t *testing.T) {
 			chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			got, err := registrar.EndStoppedLease(ctx, leaseID)
+			got, err := registrar.EndStoppedLease(ctx, leaseID, tc.keep)
 			if err != nil {
 				t.Fatal(err)
 			}
