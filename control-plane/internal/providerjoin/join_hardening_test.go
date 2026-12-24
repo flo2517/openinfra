@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
+	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 )
 
 func joinBegin(t *testing.T, service *Service, publicKey []byte, endpoint string) error {
@@ -67,7 +69,7 @@ func TestAgentEndpointRefusesInternalAddressLiterals(t *testing.T) {
 }
 
 // Open challenges expire: after the TTL, the same caller may begin again and the expired ones are
-// deleted. The key itself is not limited (JN1): many callers may ask for one key.
+// deleted. The key itself is not limited: many callers may ask for one key.
 func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	repository := newMemoryRepository()
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
@@ -93,18 +95,60 @@ func TestBeginJoinCapsOpenChallengesAndClearsExpired(t *testing.T) {
 	}
 }
 
-// The total cap refuses a new key when the table is full of open challenges.
-func TestBeginJoinCapsOpenChallengesInTotal(t *testing.T) {
+// a full table makes room instead of refusing. The newcomer is admitted and the table stays at
+// its cap; the evicted challenges belong to the callers that hold the most.
+func TestFullTableEvictsFromTheLargestCallerAndAdmitsANewcomer(t *testing.T) {
 	repository := newMemoryRepository()
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
-	for i := 0; i < maxPendingChallenges; i++ {
-		if err := joinBegin(t, service, newFreshKey(t), ""); err != nil {
-			t.Fatalf("begin %d: %v", i+1, err)
+	for i := 0; i < maxPendingChallenges/maxPendingChallengesPerSource; i++ {
+		for j := 0; j < maxPendingChallengesPerSource; j++ {
+			if _, err := joinFrom(t, service, fmt.Sprintf("203.0.113.%d:4000", i+1), nil, newFreshKey(t), uuid.NewString()); err != nil {
+				t.Fatalf("filling the table: %v", err)
+			}
 		}
 	}
-	if err := joinBegin(t, service, newFreshKey(t), ""); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("a new key with the table full: want ResourceExhausted, got %v", err)
+	if _, err := joinFrom(t, service, "198.51.100.200:4000", nil, newFreshKey(t), uuid.NewString()); err != nil {
+		t.Fatalf("a newcomer into a full table must be admitted: %v", err)
+	}
+	total, _, err := repository.CountPendingChallenges(context.Background(), nil, service.now())
+	if err != nil || total != maxPendingChallenges {
+		t.Fatalf("the table must stay at its cap: total=%d err=%v", total, err)
+	}
+}
+
+// A flood from 64 addresses does not push out a real provider that holds one open challenge: the
+// flood's largest caller loses its own challenges first. The provider begins, waits, and its
+// challenge is still there to complete.
+func TestFloodDoesNotEvictARealProviderWithOneChallenge(t *testing.T) {
+	repository := newMemoryRepository()
+	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	clock := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return clock }
+
+	realPublic, realPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err := joinFrom(t, service, "198.51.100.50:4000", nil, realPublic, uuid.NewString())
+	if err != nil {
+		t.Fatalf("the provider begins: %v", err)
+	}
+	clock = clock.Add(2 * time.Second)
+	for round := 0; round < 3; round++ {
+		for i := 0; i < 64; i++ {
+			for j := 0; j < maxPendingChallengesPerSource; j++ {
+				_, _ = joinFrom(t, service, fmt.Sprintf("203.0.113.%d:4000", i+1), nil, newFreshKey(t), uuid.NewString())
+			}
+		}
+	}
+	// The provider completes its join with the challenge it began before the flood.
+	signature := ed25519.Sign(realPrivate, append([]byte(joinDomain), real.ChallengeNonce...))
+	if _, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+		RequestId: uuid.NewString(), ChallengeId: real.ChallengeId, ChallengeSignature: signature,
+		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	}); err != nil {
+		t.Fatalf("the provider's join must complete after the flood: %v", err)
 	}
 }
 
@@ -224,7 +268,7 @@ func TestInternalAgentEndpointIsAllowedOnlyWhenEnabled(t *testing.T) {
 }
 
 // A third party that knows a provider's public key cannot use up the provider's joins: its
-// requests from another address do not count against the owner (JN1).
+// requests from another address do not count against the owner.
 func TestThirdPartyBeginsDoNotBlockTheKeyOwner(t *testing.T) {
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
@@ -236,5 +280,96 @@ func TestThirdPartyBeginsDoNotBlockTheKeyOwner(t *testing.T) {
 	}
 	if _, err := joinFrom(t, service, "198.51.100.7:4000", nil, owner, uuid.NewString()); err != nil {
 		t.Fatalf("the owner must still be able to join from its own address: %v", err)
+	}
+}
+
+// slowCountRepository widens the window between the caller's room check and the stored challenge:
+// the count is slow, and the fake repository is not safe for concurrent use, so calls are serialized.
+type slowCountRepository struct {
+	*memoryRepository
+	mu sync.Mutex
+}
+
+func (r *slowCountRepository) CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (int, int, error) {
+	time.Sleep(5 * time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.CountPendingChallenges(ctx, publicKey, now)
+}
+
+func (r *slowCountRepository) CreateOrGetChallenge(ctx context.Context, candidate Challenge) (Challenge, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.CreateOrGetChallenge(ctx, candidate)
+}
+
+func (r *slowCountRepository) PruneExpiredChallenges(ctx context.Context, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.PruneExpiredChallenges(ctx, now)
+}
+
+func (r *slowCountRepository) ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.ChallengeByBeginRequest(ctx, requestID)
+}
+
+func (r *slowCountRepository) DeleteChallenge(ctx context.Context, challengeID string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.DeleteChallenge(ctx, challengeID)
+}
+
+func (r *slowCountRepository) EvictOldestChallenges(ctx context.Context, now time.Time, n int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memoryRepository.EvictOldestChallenges(ctx, now, n)
+}
+
+// Parallel begins from one address must not pass the per-source cap together: the slot is taken
+// under the lock that checks the room, not after a slow count.
+func TestParallelBeginsFromOneAddressRespectTheSourceCap(t *testing.T) {
+	repo := &slowCountRepository{memoryRepository: newMemoryRepository()}
+	service := NewService(repo, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	const attempts = 80
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	accepted := 0
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := joinFrom(t, service, "203.0.113.9:4000", nil, newFreshKey(t), uuid.NewString())
+			if err == nil {
+				mu.Lock()
+				accepted++
+				mu.Unlock()
+			} else if status.Code(err) != codes.ResourceExhausted {
+				t.Errorf("begin %d: want success or ResourceExhausted, got %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if accepted != maxPendingChallengesPerSource {
+		t.Fatalf("accepted %d parallel begins from one address, want exactly %d", accepted, maxPendingChallengesPerSource)
+	}
+}
+
+// JN6: a reservation that is not stored yet is never picked as an eviction victim, because its
+// delete would find nothing and the begin would be stored untracked.
+func TestUnstoredReservationIsNeverAnEvictionVictim(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	if !service.reserveSource("203.0.113.20", "reserved-not-stored", now.Add(time.Minute), now) {
+		t.Fatal("reservation refused on an empty source")
+	}
+	if _, id := service.pickVictim(now, ""); id != "" {
+		t.Fatalf("an unstored reservation was picked as victim: %q", id)
+	}
+	service.markStored("203.0.113.20", "reserved-not-stored")
+	if _, id := service.pickVictim(now, ""); id != "reserved-not-stored" {
+		t.Fatalf("a stored reservation must be evictable, got %q", id)
 	}
 }
