@@ -79,7 +79,8 @@ fn fake_server_uid() -> u32 {
 impl ContainerEngine for FakeEngine {
     /// A container this fake never started (no start call) surely never ran.
     async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
-        Ok(!self.calls.lock().unwrap().contains(&"start".to_string()))
+        // Only a start that succeeded counts: a refused start leaves the container never started.
+        Ok(!self.calls.lock().unwrap().contains(&"start_ok".to_string()))
     }
 
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
@@ -124,6 +125,7 @@ impl ContainerEngine for FakeEngine {
                 "the groups could not be applied".into(),
             ));
         }
+        self.calls.lock().unwrap().push("start_ok".into());
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -456,7 +458,14 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let calls = engine.calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec!["ensure_tenant_network", "create", "start", "stop", "remove"]
+        vec![
+            "ensure_tenant_network",
+            "create",
+            "start",
+            "start_ok",
+            "stop",
+            "remove"
+        ]
     );
     let dir = engine.created.lock().unwrap()[0]
         .secrets_dir
