@@ -239,8 +239,11 @@ impl LeaseMailboxes for Boxes {
 }
 
 /// The Agent's spool of sent copies, in memory.
+/// Sent copies by (lease, sequence), each with the time it was sent.
+type SentCopies = BTreeMap<(u64, u64), (u64, Vec<u8>)>;
+
 #[derive(Default)]
-struct Spool(Mutex<BTreeMap<(u64, u64), (u64, Vec<u8>)>>);
+struct Spool(Mutex<SentCopies>);
 
 impl ReturnSpool for Spool {
     fn sent(&self) -> Result<Vec<(u64, u64, u64)>, String> {
