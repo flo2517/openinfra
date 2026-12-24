@@ -429,7 +429,8 @@ link-local), unless `storage.allow_private_address`, for a test network, is set.
   many accounts name it, and at most 256 addresses in all. It says when it stops at that limit. An
   address looked up for a moved holder that does not answer is not tried again for that holder for a
   day, which is as long as a record lasts; it can still be tried for another holder. In one pass, one
-  `ip:port` is tried at most 8 times without an answer.
+  `ip:port` is tried at most 8 times without an answer; a process that makes no passes starts over after an
+  hour.
 - When mailboxes disagree, do not answer or say their list is incomplete, the command says so. It never
   shows a short list as a whole one.
 - A holder that does not answer at its indexed address is looked up by account. The index takes the new

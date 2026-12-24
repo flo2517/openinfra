@@ -153,6 +153,9 @@ func TestAnAddressIsNotTriedForEveryAccountThatNamesItInOnePass(t *testing.T) {
 	if l.refuse(at(silentPerPass), now) == nil {
 		t.Fatal("one address was tried past the bound")
 	}
+	if err := l.refuse(at(silentPerPass), now.Add(silentFor)); err != nil {
+		t.Fatalf("an hour later, without a pass: %v", err)
+	}
 	l.newPass()
 	if err := l.refuse(at(silentPerPass), now); err != nil {
 		t.Fatalf("the next pass: %v", err)

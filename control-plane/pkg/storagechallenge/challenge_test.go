@@ -128,24 +128,29 @@ func TestABlobListedTwiceOrAnEmptyOneIsRefused(t *testing.T) {
 
 func TestEveryCommitmentIsSampled(t *testing.T) {
 	c := Challenge{Nonce: Hash{1}}
-	for _, n := range []int{1, 3, MinSamples, 40, MaxCommitments} {
+	for _, n := range []int{1, 3, 15, 16, MaxCommitments} {
 		commitments := make([]Commitment, n)
 		for i := range commitments {
 			commitments[i].Leaves = uint64(i + 1)
 		}
 		samples, err := c.Samples(commitments)
-		if err != nil || len(samples) != max(MinSamples, n) {
+		if err != nil || len(samples) != max(MinSamples, SamplesEach*n) {
 			t.Fatalf("%d commitments: %d samples, %v", n, len(samples), err)
 		}
-		seen := map[int]bool{}
+		seen := map[int]int{}
 		for _, s := range samples {
-			seen[s.Commitment] = true
+			seen[s.Commitment]++
 			if s.Leaf >= commitments[s.Commitment].Leaves {
 				t.Fatalf("%d commitments: leaf %d out of range", n, s.Leaf)
 			}
 		}
 		if len(seen) != n {
 			t.Fatalf("%d commitments, %d sampled", n, len(seen))
+		}
+		for c, asked := range seen {
+			if asked < SamplesEach {
+				t.Fatalf("%d commitments: %d leaves of the %dth", n, asked, c)
+			}
 		}
 	}
 	if _, err := c.Samples(make([]Commitment, MaxCommitments+1)); err == nil {
@@ -154,7 +159,7 @@ func TestEveryCommitmentIsSampled(t *testing.T) {
 	if _, err := c.Samples([]Commitment{{}}); err == nil {
 		t.Fatal("an empty commitment")
 	}
-	if Deadline(16) != 10*time.Second || Deadline(17) != 20*time.Second || Deadline(256) != 160*time.Second {
+	if Deadline(200) != 10*time.Second || Deadline(257) != 20*time.Second || Deadline(3328) != 130*time.Second {
 		t.Fatal("deadline")
 	}
 }
