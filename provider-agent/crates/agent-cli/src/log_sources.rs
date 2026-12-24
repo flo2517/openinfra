@@ -2,8 +2,8 @@
 //! blocking call on the starter's own thread (never the executor's): the start runs on a plain thread,
 //! so the reads use the runtime's handle.
 //!
-//! The storage node list is not read yet: the storage directory is not on main. Until it is, `storage_nodes`
-//! refuses with that reason, so no log session starts (the write quorum is never reached).
+//! The storage nodes are listed from the finalized chain and the operator's mailboxes, and dialled with the
+//! key each node holds at the finalized head (the storage directory on main).
 
 // Wired by the observation switch, after security confirms the gates.
 #![allow(dead_code)]
@@ -11,8 +11,10 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_chain::delivery::SpecDelivery;
+use agent_chain::delivery::{DeliveryOptions, SpecDelivery};
 use agent_chain::log_grant_part::LogGrantPart;
+use agent_chain::storage_directory::dial_targets;
+use agent_chain::storage_mailboxes::list_storage_nodes;
 use agent_chain::verifier::ChainVerifier;
 
 use crate::log_starter::{LogSources, StorageNode};
@@ -22,6 +24,9 @@ pub struct ChainLogSources {
     delivery: Arc<SpecDelivery>,
     provider: [u8; 32],
     runtime: tokio::runtime::Handle,
+    /// The operator's storage mailboxes and the delivery options the directory reads with.
+    operator: Vec<String>,
+    options: DeliveryOptions,
 }
 
 impl ChainLogSources {
@@ -30,12 +35,16 @@ impl ChainLogSources {
         delivery: Arc<SpecDelivery>,
         provider: [u8; 32],
         runtime: tokio::runtime::Handle,
+        operator: Vec<String>,
+        options: DeliveryOptions,
     ) -> Self {
         Self {
             verifier,
             delivery,
             provider,
             runtime,
+            operator,
+            options,
         }
     }
 }
@@ -48,7 +57,29 @@ impl LogSources for ChainLogSources {
     }
 
     fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
-        Err("the storage node directory is not on main yet: no log session can reach a write quorum".to_string())
+        let genesis = self.genesis()?;
+        let listing = self.runtime.block_on(list_storage_nodes(
+            Arc::clone(&self.verifier),
+            &self.operator,
+            self.options.clone(),
+            genesis,
+            self.now_unix(),
+        ))?;
+        let (targets, problems) = dial_targets(&listing);
+        if !problems.is_empty() {
+            tracing::warn!(
+                refused = problems.len(),
+                "tenant logs: some storage nodes were not listed"
+            );
+        }
+        Ok(targets
+            .into_iter()
+            .map(|target| StorageNode {
+                account: target.account,
+                key: target.key,
+                address: target.address.to_string(),
+            })
+            .collect())
     }
 
     fn finalized(&self) -> Option<(u64, [u8; 32])> {
