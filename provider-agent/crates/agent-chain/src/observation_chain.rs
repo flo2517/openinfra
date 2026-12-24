@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use agent_core::composite::CompositeKeyPair;
-use agent_core::observation::{GapRecord, Record, Stream};
+use agent_core::observation::{DockerTime, GapRecord, Record, Stream};
 use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
@@ -598,6 +598,20 @@ impl<S: BatchStore> BatchWriter<S> {
         records: &[Record],
         gaps: &[GapRecord],
     ) -> Result<WrittenBatch, ChainError> {
+        self.write_stamped(header, records, gaps, &[])
+    }
+
+    /// As [`BatchWriter::write`], with the Docker time of each record (SG52). `stamps` is empty or
+    /// has one entry per record. The times are carried here for the position of the last sealed
+    /// line; the sealed bytes do not change.
+    pub fn write_stamped(
+        &mut self,
+        header: BatchHeader,
+        records: &[Record],
+        gaps: &[GapRecord],
+        stamps: &[Option<DockerTime>],
+    ) -> Result<WrittenBatch, ChainError> {
+        debug_assert!(stamps.is_empty() || stamps.len() == records.len());
         if !self.enabled {
             return Err(ChainError::Disabled);
         }

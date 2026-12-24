@@ -22,9 +22,9 @@ use agent_chain::log_session::{
 use agent_chain::observation_chain::{create_stream, BatchWriter};
 use agent_chain::observation_pipeline::{PipelineConfig, PipelineSlots};
 use agent_core::composite::CompositeKeyPair;
-use agent_core::observation::Stream;
+use agent_core::observation::{DockerTime, Stream};
 use agent_executor::observation_logs::{
-    container_log_frames, pump_container_logs_into, DockerTime, LogCaptureError, LogFrame,
+    container_log_frames, pump_container_logs_into, LogCaptureError, LogFrame,
 };
 use agent_storage::client::NodeTarget;
 use agent_storage::reader::ed25519_client_identity;
@@ -347,9 +347,9 @@ fn run_pump(
     runtime.block_on(async {
         let frames = container_log_frames(&docker, &container);
         // The session numbers the lines, across containers (SG52). Metrics are not logs and are refused.
-        let push = |stream: Stream, received_at: u64, _stamp: Option<DockerTime>, payload: Vec<u8>| {
+        let push = |stream: Stream, received_at: u64, stamp: Option<DockerTime>, payload: Vec<u8>| {
             session
-                .offer_line(stream, received_at, payload)
+                .offer_line(stream, received_at, stamp, payload)
                 .ok_or(agent_core::observation::ObservationError::Terminated)
         };
         if let Err(error) = pump_lines(frames, push, stop).await {
