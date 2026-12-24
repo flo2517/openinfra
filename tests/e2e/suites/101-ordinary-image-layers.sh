@@ -130,8 +130,13 @@ for layer in "$image_dir/layer-1.tgz" "$image_dir/layer-2.tgz"; do
   cp "$layer" "$layers/$(sha256sum "$layer" | cut -d' ' -f1)"
 done
 config="$work/config.json"
-cat >"$config" <<'JSON'
-{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/busybox","httpd","-f","-p","8080","-h","/www"]}}
+# rootfs.diff_ids: the sha256 of each layer's UNCOMPRESSED tar, in layer order. Docker checks the
+# count against the manifest's layers ("number of layers and diffIDs don't match"), so the config
+# must carry them.
+diff_1="$(gzip -dc "$image_dir/layer-1.tgz" | sha256sum | cut -d' ' -f1)"
+diff_2="$(gzip -dc "$image_dir/layer-2.tgz" | sha256sum | cut -d' ' -f1)"
+cat >"$config" <<JSON
+{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/busybox","httpd","-f","-p","8080","-h","/www"]},"rootfs":{"type":"layers","diff_ids":["sha256:$diff_1","sha256:$diff_2"]}}
 JSON
 
 manifest="$work/manifest.json"
