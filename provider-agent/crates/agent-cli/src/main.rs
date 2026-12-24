@@ -10,6 +10,7 @@ mod float;
 mod image_layers_source;
 mod ingress_glue;
 mod lease_records;
+mod log_observer;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
