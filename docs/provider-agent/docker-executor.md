@@ -151,6 +151,7 @@ agent-cli pause    # withdraws the offer
 agent-cli resume   # offers again
 ```
 
+- With `chain_mode: off` there is nothing to resume to: the Agent offers nothing in that mode.
 - Workloads already placed here run on until their lease ends. Wait for them before you stop the host.
 - The pause outlives a restart of the Agent and a new `join`. Only `resume` ends it.
 - Both commands work while the Agent runs, from the directory of its `config.yaml`. In Compose:
