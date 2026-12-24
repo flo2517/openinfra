@@ -159,3 +159,13 @@ func TestLeaseReadFailureIsRefused(t *testing.T) {
 		t.Fatal("a lease record of the wrong length must be refused")
 	}
 }
+
+// The node signs only with both the key and the certificate: one without the other refuses.
+func TestNodeKeyAndCertificateGoTogether(t *testing.T) {
+	args := []string{"--enable", "--chain-rpc", "http://127.0.0.1:1", "--store-dir", t.TempDir(), "--replay-dir", t.TempDir(),
+		"--genesis-hex", strings.Repeat("00", 32), "--provider-hex", strings.Repeat("00", 32), "--node-key-file", "/nonexistent"}
+	err := run(args, &bytes.Buffer{}, make(chan struct{}))
+	if err == nil || !strings.Contains(err.Error(), "go together") {
+		t.Fatalf("want the both-or-neither refusal, got %v", err)
+	}
+}
