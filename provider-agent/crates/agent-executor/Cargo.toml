@@ -50,6 +50,9 @@ test-support = []
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3"
+# The proof of step 2 talks to its own Agent process over gRPC (agent_path_proof.rs).
+tonic = "0.12"
+agent-inventory = { path = "../agent-inventory" }
 # ADR-028 §3: only tests build DeployRequest.lease_end literals directly;
 # production code reads the field through the value the caller already
 # supplied on the generated agent_api::proto::DeployRequest type.

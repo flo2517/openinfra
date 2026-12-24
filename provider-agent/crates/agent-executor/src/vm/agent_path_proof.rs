@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use super::cloud_hypervisor::{vm_key, API_SOCKET_FILE};
 use super::*;
+use agent_api::{AgentEvent, AgentGrpcServer};
+use agent_core::AgentConfig;
 
 /// The port the guest's HTTP server listens on (the image's `openinfra-serve` unit).
 const GUEST_PORT: u16 = 8080;
@@ -506,4 +508,326 @@ async fn the_vmm_is_confined_and_survives_an_agent_restart() {
     let left = traces_left(&sockets, id, slot, &key_of(id));
     assert!(left.is_empty(), "after stop: {left:?}");
     eprintln!("proof: nothing left after stop of {id}");
+}
+
+/// The address of the proof's Agent process. Only the proof's own test sets it (see
+/// `agent_process_for_the_proof`): the shipped agent-cli reads no such variable.
+const AGENT_ADDR_ENV: &str = "OPENINFRA_VM_PROOF_AGENT_ADDR";
+const AGENT_STATE_ENV: &str = "OPENINFRA_VM_PROOF_STATE_DIR";
+
+fn proof_settings(sockets: &Path) -> ExecutorSettings {
+    ExecutorSettings {
+        vm_enabled: true,
+        max_vm_workloads: 2,
+        vm_sockets_dir: sockets.to_path_buf(),
+        cloud_hypervisor_binary: PathBuf::from(required("OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR")),
+        vm_subnet: Some(required("OPENINFRA_AGENT_VM_SUBNET")),
+        vm_id_range: Some(required("OPENINFRA_AGENT_VM_ID_RANGE")),
+        vm_firmware: Some(PathBuf::from(required("OPENINFRA_AGENT_VM_FIRMWARE"))),
+        vm_serial_log: true,
+        vm_disk_limit_bytes: 10 << 30,
+        ..ExecutorSettings::default()
+    }
+}
+
+/// The Agent process of the proof. It is this test binary, started by
+/// `the_agent_process_serves_a_vm_over_grpc_through_kill_and_term`, and it does nothing unless that
+/// test sets the address. It starts the real executor (`VmExecutor::connect`, with its recovery),
+/// serves the real gRPC handler (`AgentGrpcServer`) on loopback plaintext, and runs the same
+/// event dispatch as agent-cli's main (a copy: see the proof's report). On SIGTERM it stops
+/// serving and returns, leaving its VMs running.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "an Agent process for the proof above: started by that test, not by hand"]
+async fn agent_process_for_the_proof() {
+    let Ok(address) = std::env::var(AGENT_ADDR_ENV) else {
+        return;
+    };
+    let address: SocketAddr = address.parse().expect("the proof's address");
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let state_dir = PathBuf::from(required(AGENT_STATE_ENV));
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let state = Arc::new(LocalState::open(&state_dir).expect("state"));
+
+    let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets))
+        .await
+        .expect("the VM backend starts");
+    // Test code only: the image comes from the runner, not from a URL (VH5 is not loosened).
+    executor.image_fetcher = Arc::new(LocalImage {
+        path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+        sha256,
+    });
+    let executor: Arc<dyn Executor> = Arc::new(executor);
+
+    let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
+    let loop_executor = Arc::clone(&executor);
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            match event {
+                AgentEvent::CmdDeploy { request, responder } => {
+                    let finish = Arc::clone(&loop_executor).begin_deploy(request).await;
+                    tokio::spawn(async move {
+                        let _ = responder.send(finish.await);
+                    });
+                }
+                AgentEvent::CmdStop {
+                    workload_id,
+                    responder,
+                } => {
+                    let result = loop_executor
+                        .stop(&workload_id)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = responder.send(result);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let identity_dir = tempfile::tempdir().expect("identity dir");
+    let identity = agent_core::identity::Ed25519IdentityManager::generate(
+        identity_dir.path().join("identity.key"),
+    )
+    .expect("identity");
+    let server = AgentGrpcServer {
+        config: AgentConfig::default(),
+        event_bus,
+        identity_manager: Arc::new(identity),
+        inventory_manager: Arc::new(agent_inventory::InventoryManager::new()),
+        executor,
+        bandwidth_rate_limiter: agent_api::BandwidthRateLimiter::new(),
+        disconnect_state: agent_core::disconnect::DisconnectState::new(),
+        chain: None,
+        confirmations: None,
+        local_state: state,
+        provider_events: None,
+    };
+    let service =
+        agent_api::proto::provider_agent_service_server::ProviderAgentServiceServer::new(server);
+    let terminate = async {
+        let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        signal.recv().await;
+    };
+    tonic::transport::Server::builder()
+        .add_service(service)
+        .serve_with_shutdown(address, terminate)
+        .await
+        .expect("serve");
+    // Returning drops the executor. A VM it recorded keeps running: its child is not killed on drop.
+}
+
+/// The Agent process started for the proof, stopped and reaped when the proof ends (also on a
+/// failed assertion). A SIGKILL the proof sends bypasses this, as it should.
+struct AgentProcess(Option<std::process::Child>);
+
+impl AgentProcess {
+    fn start(address: SocketAddr, state_dir: &Path) -> Self {
+        let child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "vm::agent_path_proof::agent_process_for_the_proof",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(AGENT_ADDR_ENV, address.to_string())
+            .env(AGENT_STATE_ENV, state_dir)
+            .spawn()
+            .expect("start an Agent process");
+        Self(Some(child))
+    }
+
+    fn kill(&mut self) {
+        let mut child = self.0.take().expect("a running Agent");
+        child.kill().expect("SIGKILL the Agent");
+        child.wait().expect("reap the Agent");
+    }
+
+    /// SIGTERM: a clean stop of the Agent. Waits for its exit and fails if it does not come.
+    fn terminate(&mut self) {
+        let mut child = self.0.take().expect("a running Agent");
+        // SAFETY: plain kill(2) on a child this test started.
+        let sent = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        assert_eq!(sent, 0, "SIGTERM the Agent");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait().expect("the Agent's status") {
+                assert!(status.success(), "the Agent exited with {status}");
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the Agent did not exit on SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A gRPC client to the proof's Agent, once it listens.
+async fn agent_client(
+    address: SocketAddr,
+) -> agent_api::proto::provider_agent_service_client::ProviderAgentServiceClient<
+    tonic::transport::Channel,
+> {
+    let url = format!("http://{address}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match agent_api::proto::provider_agent_service_client::ProviderAgentServiceClient::connect(
+            url.clone(),
+        )
+        .await
+        {
+            Ok(client) => return client,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the Agent never listened: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
+fn free_loopback_address() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .expect("its address")
+}
+
+/// Step 2 of the VM proof, on the Agent path: the Agent is a real process that serves gRPC. A VM
+/// is deployed through gRPC and reached. The Agent is killed with SIGKILL and started again: the
+/// same VMM serves. The Agent gets SIGTERM while the VM runs, and the VM still serves. A new
+/// Agent finds the VM. StopWorkload then leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn the_agent_process_serves_a_vm_over_grpc_through_kill_and_term() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let id_range = required("OPENINFRA_AGENT_VM_ID_RANGE");
+    let uid_start: u32 = id_range
+        .split('-')
+        .next()
+        .and_then(|start| start.parse().ok())
+        .expect("the uid range start");
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let address = free_loopback_address();
+    let id = "5f0c2a10-0000-4000-8000-00000000000e";
+
+    // 1. Start the Agent and deploy through gRPC.
+    let mut first = AgentProcess::start(address, state_dir.path());
+    let mut client = agent_client(address).await;
+    let lease_end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        + 3600;
+    let response = client
+        .deploy(agent_api::proto::DeployRequest {
+            workload_id: id.to_string(),
+            lease_id: id.to_string(),
+            limits: Some(agent_api::proto::ResourceLimits {
+                cpu_cores: 1.0,
+                memory_mb: 512,
+                ..Default::default()
+            }),
+            lease_end: Some(prost_types::Timestamp {
+                seconds: lease_end,
+                nanos: 0,
+            }),
+            runtime: agent_api::proto::Runtime::Vm as i32,
+            vm: Some(agent_api::proto::VmSpec {
+                vm_image_url: "https://images.invalid/proof.qcow2".to_string(),
+                vm_image_sha256: sha256.clone(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("the deploy RPC")
+        .into_inner();
+    assert!(
+        response.success,
+        "the deploy was refused: {}",
+        response.error
+    );
+    let slot = slot_of(&sockets, id);
+    let guest = SocketAddr::from((guest_address(&subnet, slot), GUEST_PORT));
+    wait_until("the guest's HTTP answer", BOOT_TIMEOUT, || {
+        http_get(guest).is_some_and(|body| body.contains(SERVED))
+    });
+    let vmm = vmm_pid(&sockets, id).expect("the VMM process");
+    let problems = vmm_proc_problems(vmm, uid_start + slot);
+    assert!(problems.is_empty(), "the VMM is not confined: {problems:?}");
+    eprintln!("proof: deployed through gRPC; VMM {vmm} confined; guest serves");
+
+    // 2. SIGKILL the Agent. The VM keeps running and still serves.
+    first.kill();
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(vmm),
+        "the VM survives a SIGKILL of the Agent"
+    );
+    assert!(http_get(guest).is_some_and(|body| body.contains(SERVED)));
+    eprintln!("proof: after SIGKILL the same VMM {vmm} still serves");
+
+    // 3. A new Agent starts and finds the VM. It serves, and it is the same process.
+    let mut second = AgentProcess::start(address, state_dir.path());
+    // Waits until the new Agent listens; the VM itself is checked by its process and its guest.
+    agent_client(address).await;
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(vmm),
+        "the new Agent keeps the same VM"
+    );
+    wait_until("the guest after the new Agent starts", BOOT_TIMEOUT, || {
+        http_get(guest).is_some_and(|body| body.contains(SERVED))
+    });
+    eprintln!("proof: a new Agent found VMM {vmm} and it serves");
+
+    // 4. SIGTERM the Agent while the VM runs. The VM keeps serving after the Agent exits.
+    second.terminate();
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(vmm),
+        "the VM survives a clean stop of the Agent"
+    );
+    assert!(http_get(guest).is_some_and(|body| body.contains(SERVED)));
+    eprintln!("proof: after SIGTERM the VM {vmm} still serves");
+
+    // 5. A third Agent finds the VM again, then StopWorkload stops it and leaves nothing behind.
+    let mut third = AgentProcess::start(address, state_dir.path());
+    let mut client2 = agent_client(address).await;
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(vmm),
+        "the third Agent finds the same VM"
+    );
+    let stop = client2
+        .stop(agent_api::proto::StopRequest {
+            workload_id: id.to_string(),
+        })
+        .await
+        .expect("the stop RPC")
+        .into_inner();
+    assert!(stop.success, "the stop was refused: {}", stop.error);
+    let left = traces_left(&sockets, id, slot, &key_of(id));
+    assert!(left.is_empty(), "after StopWorkload: {left:?}");
+    eprintln!("proof: StopWorkload left nothing behind");
+    third.terminate();
+    drop(client);
+    drop(client2);
 }
