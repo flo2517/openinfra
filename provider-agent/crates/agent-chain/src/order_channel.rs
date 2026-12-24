@@ -4,9 +4,12 @@
 //! the same as every other mailbox read.
 //!
 //! Each reply body is bounded while it streams, so a mailbox cannot make the read hold more than
-//! the caller's limit. A mailbox that does not answer is skipped; a 404 from a mailbox is "it
-//! holds no order at this sequence". The order's own checks (signature, tenant, lease, expiry)
-//! are the caller's: the mailbox is believed about nothing here.
+//! the caller's limit. Every mailbox that answers with a body contributes it, so a damaged reply
+//! cannot hide a good one from another mailbox. A 404 is "this mailbox holds no order at this
+//! sequence", and only when every mailbox answered 404 is the sequence absent: a mailbox that did
+//! not answer may still hold it. Each mailbox gets an equal share of what is left of the deadline,
+//! so one silent mailbox cannot use up the others' time. The order's own checks (signature,
+//! tenant, lease, expiry) are the caller's: the mailbox is believed about nothing here.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -66,32 +69,45 @@ impl OrderChannel {
             .collect()
     }
 
-    /// The sealed order at `lease_id`/`sequence`, from the first mailbox that holds it. `Ok(None)`
-    /// when every mailbox that answered holds none at that sequence. Each reply body is bounded by
-    /// `limit` while it streams. The whole read finishes by `deadline`.
+    /// The sealed bodies at `lease_id`/`sequence`, one per mailbox that holds a body there, in
+    /// mailbox order. An empty list means every mailbox answered 404. When no body came back and
+    /// some mailbox did not answer, the result is `Transport`, not absence. Each reply body is
+    /// bounded by `limit` while it streams. The whole read finishes by `deadline`.
     pub async fn fetch(
         &self,
         lease_id: u64,
         sequence: u64,
         limit: usize,
         deadline: Instant,
-    ) -> Result<Option<Vec<u8>>, OrderChannelError> {
-        let until = tokio::time::Instant::from_std(deadline);
+    ) -> Result<Vec<Vec<u8>>, OrderChannelError> {
+        let overall = tokio::time::Instant::from_std(deadline);
         let path = format!("/snapshot-orders/{lease_id}/{sequence}");
-        let mut answered = false;
-        for candidate in &self.candidates {
-            match tokio::time::timeout_at(until, self.one(candidate, &path, limit)).await {
-                Err(_) => return Err(OrderChannelError::DeadlineExceeded),
-                Ok(Err(_)) => continue,
-                Ok(Ok(Reply::Body(bytes))) => return Ok(Some(bytes)),
-                Ok(Ok(Reply::Absent)) => answered = true,
+        let count = self.candidates.len();
+        let mut bodies = Vec::new();
+        let mut silent = false;
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= overall {
+                return Err(OrderChannelError::DeadlineExceeded);
+            }
+            // An equal share of what is left for this mailbox and those after it.
+            let share = overall.saturating_duration_since(now) / (count - index) as u32;
+            match tokio::time::timeout_at(now + share, self.one(candidate, &path, limit)).await {
+                Err(_) | Ok(Err(_)) => silent = true,
+                Ok(Ok(Reply::Body(bytes))) => bodies.push(bytes),
+                Ok(Ok(Reply::Absent)) => {}
             }
         }
-        if answered {
-            Ok(None)
-        } else {
-            Err(OrderChannelError::Transport)
+        if !bodies.is_empty() {
+            return Ok(bodies);
         }
+        if silent {
+            if tokio::time::Instant::now() >= overall {
+                return Err(OrderChannelError::DeadlineExceeded);
+            }
+            return Err(OrderChannelError::Transport);
+        }
+        Ok(Vec::new())
     }
 
     async fn one(&self, candidate: &Candidate, path: &str, limit: usize) -> Result<Reply, String> {
@@ -265,7 +281,69 @@ mod tests {
         )]));
         let order_channel = channel(&[empty, holds]);
         let got = order_channel.fetch(7, 3, 64, far_deadline()).await.unwrap();
-        assert_eq!(got, Some(b"sealed".to_vec()));
+        assert_eq!(got, vec![b"sealed".to_vec()]);
+    }
+
+    /// A mailbox that accepts the connection and never answers.
+    fn silent() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                held.push(stream);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_silent_mailbox_is_not_read_as_holding_nothing() {
+        // The other mailbox says 404, but the silent one may hold the order.
+        let quiet = serve(BTreeMap::new());
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        for bases in [[quiet.clone(), silent()], [silent(), quiet]] {
+            let order_channel = channel(&bases);
+            // Either error: the read ran out of time or the mailbox did not answer. Never absence.
+            let got = order_channel.fetch(7, 3, 64, deadline).await;
+            assert!(
+                got.is_err(),
+                "a silent mailbox must not read as absent: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_body_does_not_hide_a_good_one_from_another_mailbox() {
+        let damaged = serve(BTreeMap::from([(
+            "/snapshot-orders/7/3".to_owned(),
+            (200, b"damaged".to_vec()),
+        )]));
+        let good = serve(BTreeMap::from([(
+            "/snapshot-orders/7/3".to_owned(),
+            (200, b"sealed".to_vec()),
+        )]));
+        let order_channel = channel(&[damaged, good]);
+        let got = order_channel.fetch(7, 3, 64, far_deadline()).await.unwrap();
+        assert_eq!(got, vec![b"damaged".to_vec(), b"sealed".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_silent_mailbox_takes_only_its_share_of_the_deadline() {
+        let holds = serve(BTreeMap::from([(
+            "/snapshot-orders/7/3".to_owned(),
+            (200, b"sealed".to_vec()),
+        )]));
+        let order_channel = channel(&[silent(), holds]);
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_secs(3);
+        let got = order_channel.fetch(7, 3, 64, deadline).await.unwrap();
+        assert_eq!(got, vec![b"sealed".to_vec()]);
+        assert!(
+            Instant::now() < deadline,
+            "the second mailbox answered in time"
+        );
     }
 
     #[tokio::test]
@@ -273,7 +351,7 @@ mod tests {
         let order_channel = channel(&[serve(BTreeMap::new())]);
         assert_eq!(
             order_channel.fetch(7, 3, 64, far_deadline()).await.unwrap(),
-            None
+            Vec::<Vec<u8>>::new()
         );
     }
 
