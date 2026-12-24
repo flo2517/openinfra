@@ -360,3 +360,13 @@ copy only, with that copy's key, would prevent it, at the cost of reading from o
 
 **Migration changes the object's id and data key** (`object repair --reencrypt`), so a key given out before
 opens none of the new copies.
+
+## Note (2026-12-24, confirmed by the coordinator): the node keeps the whole challenge tree
+
+§3 first said a node keeps the leaf hashes beside its blobs (32 bytes for 4 KiB, 0.8 % of the disk). It now
+keeps every level of the tree (under 64 bytes for 4 KiB, 1.6 %), so that answering a sample reads and hashes
+one path. Rebuilding the tree for each challenge left too little margin under the deadline.
+
+Measured on 2 CPUs, five validators at once, 200 samples each: under 0.25 s for one 256 MiB object and for
+eight of them, with and without SHA instructions, against a deadline of 7.8 s. **Not tested on spinning
+disks**: there the random reads alone may come near the deadline.
