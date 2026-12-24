@@ -4211,9 +4211,34 @@ fn spawn_secret_sync(
     Ok(())
 }
 
+/// Whether the log output gets colour codes. Colour only on a terminal: a log
+/// redirected to a file keeps each `field=value` pair whole, which the end-to-end
+/// suites grep for. `NO_COLOR` (no-color.org) turns colour off as well.
+fn log_colour_enabled(stdout_is_terminal: bool, no_color_set: bool) -> bool {
+    stdout_is_terminal && !no_color_set
+}
+
+#[cfg(test)]
+mod log_colour_tests {
+    use super::log_colour_enabled;
+
+    #[test]
+    fn colour_only_on_a_terminal_and_without_no_color() {
+        assert!(log_colour_enabled(true, false));
+        assert!(!log_colour_enabled(false, false));
+        assert!(!log_colour_enabled(true, true));
+        assert!(!log_colour_enabled(false, true));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let colour = log_colour_enabled(
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        no_color,
+    );
+    tracing_subscriber::fmt().with_ansi(colour).init();
     // Must run before any TLS config is built (mtls::build_server_config,
     // or handle_join/handle_heartbeat's ClientTlsConfig) -- see
     // mtls::install_default_crypto_provider's doc comment for why this
