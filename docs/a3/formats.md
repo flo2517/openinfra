@@ -40,7 +40,9 @@ Domain: `openinfra-endpoint-record-v2\0` (v1 keeps its own domain, so the two ne
 Reader rules:
 - provider_public_key and rotations must equal the chain's key in force and counter for the account at the finalized head.
 - sha256(account) must equal the provider id the record is filed under.
-- a v1 record is accepted only for an account that has never rotated. For a rotated account it is refused with the update message.
+- a v1 record is refused for every account, with the update message. There is no switch date: no public network exists yet, so
+  no Agent outside this release needs the old format, and a second accepted format would leave a way back to the old one.
+- a v1 record already stored is not trusted after the upgrade. The Agent republishes its record in version 2 by itself at start.
 
 Readers to change in the same change:
 - Go: internal/endpointrecord/record.go, internal/networkvalidator/records.go, internal/mailbox/endpointrecords.go.
@@ -68,8 +70,9 @@ Refusals (applied in BeginJoin, and again in CompleteJoin's transaction):
 - every refusal is a FailedPrecondition with a message that names the cause. A 23505 from the database is answered as a clear refusal,
   never as an internal error.
 
-Older Agents (join_version absent or 1): refused with "update the Agent to join version 2" once the account has rotated. For an
-account that has not rotated, the question of keeping v1 joins open until a switch date is a decision for the coordinator.
+Join version 1 (or no join_version) is refused for every account, with the message "update the Agent to join version 2". The
+Agent and the Control Plane ship together, so no outside Agent needs the old format. Accepting a provider with no composite key
+yet (ADR-050) is unchanged: this section changes only the message formats.
 
 ## 4. Test vectors
 
