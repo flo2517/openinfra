@@ -28,6 +28,7 @@ func newJoinTestService(repository Repository, heartbeats HeartbeatStore, regist
 	service := NewService(repository, heartbeats, registrar)
 	service.SetChainGenesis(testChainGenesis)
 	service.SetJoinChain(&fixedJoinChain{state: blockchainbridge.JoinChainState{Block: 7}})
+	service.SetCertificateAuthority(joinFixtureCA())
 	return service
 }
 

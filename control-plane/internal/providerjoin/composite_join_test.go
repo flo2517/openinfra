@@ -66,6 +66,7 @@ func completeRequest(begin *controlplanev1.BeginJoinResponse, legacy, composite 
 		ChallengeId:        begin.ChallengeId,
 		ChallengeSignature: legacy,
 		CompositeSignature: composite,
+		TlsPublicKey:       joinTLSKey(),
 		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
 	}
 }
@@ -76,7 +77,7 @@ func signedBytes(k agentKeys, begin *controlplanev1.BeginJoinResponse) []byte {
 	if stored, ok := beginComposites.Load(begin.ChallengeId); ok {
 		compositePub, _ = stored.([]byte)
 	}
-	return joinSigned(begin, k.identity(), compositePub, "", nil)
+	return joinSigned(begin, k.identity(), compositePub, "", joinTLSKey())
 }
 
 func newCompositeService() (*Service, *memoryRepository) {

@@ -145,9 +145,9 @@ func TestFloodDoesNotEvictARealProviderWithOneChallenge(t *testing.T) {
 		}
 	}
 	// The provider completes its join with the challenge it began before the flood.
-	signature := ed25519.Sign(realPrivate, joinSigned(real, realPublic, nil, "", nil))
+	signature := ed25519.Sign(realPrivate, joinSigned(real, realPublic, nil, "", joinTLSKey()))
 	if _, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
-		RequestId: uuid.NewString(), ChallengeId: real.ChallengeId, ChallengeSignature: signature,
+		RequestId: uuid.NewString(), ChallengeId: real.ChallengeId, ChallengeSignature: signature, TlsPublicKey: joinTLSKey(),
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
 	}); err != nil {
 		t.Fatalf("the provider's join must complete after the flood: %v", err)

@@ -49,11 +49,12 @@ func join(t *testing.T, ctx context.Context, service *providerjoin.Service, edKe
 	msg := providerjoin.JoinMessage(externalChainGenesis, providerjoin.Challenge{
 		Nonce: begin.ChallengeNonce, Account: edKey.Public().(ed25519.PublicKey), PublicKey: edKey.Public().(ed25519.PublicKey),
 		JoinVersion: 2, CompositePublicKey: compositePub,
-	}, nil)
+	}, externalTLSKey)
 	request := &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
 		ChallengeSignature: ed25519.Sign(edKey, msg),
+		TlsPublicKey:       externalTLSKey,
 		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
 	}
 	if sign {

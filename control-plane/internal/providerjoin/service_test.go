@@ -258,12 +258,13 @@ func TestJoinCompletesOnlyWithValidSignature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", nil))
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", joinTLSKey()))
 	completeRequest := &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
 		ChallengeSignature: signature,
 		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+		TlsPublicKey:       joinTLSKey(),
 	}
 	completed, err := service.CompleteJoin(context.Background(), completeRequest)
 	if err != nil {
@@ -312,6 +313,7 @@ func TestCompleteJoinRejectsInvalidSignature(t *testing.T) {
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
 		ChallengeSignature: make([]byte, ed25519.SignatureSize),
+		TlsPublicKey:       joinTLSKey(),
 		Capabilities: &sharedv1.ResourceCapability{
 			CpuTotal:       1,
 			CpuAvailable:   1,
@@ -345,12 +347,13 @@ func newSignedCompleteJoinRequest(t *testing.T, service *Service) (*controlplane
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", nil))
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", joinTLSKey()))
 	return &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
 		ChallengeSignature: signature,
 		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+		TlsPublicKey:       joinTLSKey(),
 	}, publicKey
 }
 

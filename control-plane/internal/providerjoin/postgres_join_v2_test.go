@@ -30,6 +30,7 @@ func (c *stateChain) FinalizedJoinState(context.Context, [32]byte, [32]byte) (bl
 
 func newStateService(repo providerjoin.Repository, chain providerjoin.JoinChain) *providerjoin.Service {
 	service := providerjoin.NewService(repo, noHeartbeats{}, okRegistrar{})
+	service.SetCertificateAuthority(providerjoin.ExportJoinFixtureCA())
 	service.SetChainGenesis(externalChainGenesis)
 	service.SetJoinChain(chain)
 	return service
@@ -77,11 +78,12 @@ func joinAs(t *testing.T, ctx context.Context, service *providerjoin.Service, ac
 	message := providerjoin.JoinMessage(externalChainGenesis, providerjoin.Challenge{
 		Nonce: begin.ChallengeNonce, Account: account, PublicKey: signingKey, Rotations: rotations,
 		JoinVersion: 2, CompositePublicKey: compositePub,
-	}, nil)
+	}, externalTLSKey)
 	request := &controlplanev1.CompleteJoinRequest{
 		RequestId:          uuid.NewString(),
 		ChallengeId:        begin.ChallengeId,
 		ChallengeSignature: ed25519.Sign(signing, message),
+		TlsPublicKey:       externalTLSKey,
 		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
 	}
 	if composite != nil {

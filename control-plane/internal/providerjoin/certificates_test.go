@@ -184,6 +184,7 @@ func TestCompleteJoinFailsLoudlyWhenTLSPublicKeyProvidedButNoCA(t *testing.T) {
 		t.Fatalf("generate identity: %v", err)
 	}
 	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.SetCertificateAuthority(nil)
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
 		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})

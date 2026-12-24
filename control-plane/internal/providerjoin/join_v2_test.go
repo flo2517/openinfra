@@ -1,6 +1,7 @@
 package providerjoin
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -32,6 +33,7 @@ func chainedService(chain JoinChain) (*Service, *memoryRepository) {
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetChainGenesis(testChainGenesis)
 	service.SetJoinChain(chain)
+	service.SetCertificateAuthority(joinFixtureCA())
 	return service, repository
 }
 
@@ -49,7 +51,13 @@ func beginJoinV2(t *testing.T, service *Service, account, signingKey []byte, rot
 }
 
 // signJoinV2 is the complete request of a join, signed by private for genesis and the TLS key.
+// joinTLSKey is the TLS public key every test join sends and signs over: a join always sends one.
+func joinTLSKey() []byte { return bytes.Repeat([]byte{0x6b}, 32) }
+
 func signJoinV2(begin *controlplanev1.BeginJoinResponse, requestID string, private ed25519.PrivateKey, account, signingKey []byte, rotations uint64, genesis [32]byte, tls []byte) *controlplanev1.CompleteJoinRequest {
+	if tls == nil {
+		tls = joinTLSKey()
+	}
 	message := JoinMessage(genesis, Challenge{
 		Nonce: begin.ChallengeNonce, Account: account, PublicKey: signingKey, Rotations: rotations, JoinVersion: joinVersion,
 	}, tls)

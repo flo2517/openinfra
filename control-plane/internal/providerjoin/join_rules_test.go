@@ -131,8 +131,6 @@ func TestCompleteJoinIssuesACertificateWhenRegistrationOutlastsTheChallenge(t *t
 func TestCompleteJoinRetryMustCarryTheSameTLSKey(t *testing.T) {
 	for name, change := range map[string]struct{ first, second []byte }{
 		"another key": {mustEd25519Public(t), mustEd25519Public(t)},
-		"added key":   {nil, mustEd25519Public(t)},
-		"removed key": {mustEd25519Public(t), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, _, _ := newCertificateJoinService(t, &memoryRegistrar{})

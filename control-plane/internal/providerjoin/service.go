@@ -723,8 +723,10 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	if challenge.JoinVersion != joinVersion || len(challenge.Account) != ed25519.PublicKeySize || len(challenge.Nonce) != 32 {
 		return nil, status.Error(codes.FailedPrecondition, "the challenge was begun without join version 2: update the Agent to join version 2")
 	}
-	if len(request.TlsPublicKey) != 0 && len(request.TlsPublicKey) != 32 {
-		return nil, status.Error(codes.InvalidArgument, "tls_public_key must be 32 bytes or empty")
+	// Every join sends its TLS key: a join without one is refused. The signed bytes are the same for a key and for the
+	// zeros of the old placeholder, so no signature changes with this rule.
+	if len(request.TlsPublicKey) != 32 {
+		return nil, status.Error(codes.InvalidArgument, "tls_public_key must be 32 bytes: every join sends its TLS key")
 	}
 	if len(request.TlsPublicKey) == 32 && bytes.Equal(request.TlsPublicKey, make([]byte, 32)) {
 		// 32 zero bytes sign the same message as "no TLS key", and that key is a point of small order.
