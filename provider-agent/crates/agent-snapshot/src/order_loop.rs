@@ -20,6 +20,7 @@ use crate::seal::{ChunkInfo, ChunkSink};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
+use std::ops::Bound;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,14 +108,14 @@ impl HeadTracker {
 /// last, in tenant id order and wrapping around, and serves that tenant's lowest ready lease.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TenantQueue {
-    last: Option<u64>,
+    last: Option<[u8; 32]>,
 }
 
 impl TenantQueue {
-    /// `ready` holds (tenant, lease) pairs that can be read now. Returns the lease to serve,
-    /// or `None` when nothing is ready.
-    pub fn next(&mut self, ready: &[(u64, u64)]) -> Option<u64> {
-        let mut lowest: BTreeMap<u64, u64> = BTreeMap::new();
+    /// `ready` holds (tenant account, lease) pairs that can be read now. A tenant is a 32-byte
+    /// account. Returns the lease to serve, or `None` when nothing is ready.
+    pub fn next(&mut self, ready: &[([u8; 32], u64)]) -> Option<u64> {
+        let mut lowest: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         for &(tenant, lease) in ready {
             lowest
                 .entry(tenant)
@@ -123,7 +124,7 @@ impl TenantQueue {
         }
         let (tenant, lease) = match self.last {
             Some(last) => lowest
-                .range(last.saturating_add(1)..)
+                .range((Bound::Excluded(last), Bound::Unbounded))
                 .next()
                 .or_else(|| lowest.iter().next()),
             None => lowest.iter().next(),
@@ -397,19 +398,20 @@ mod tests {
 
     #[test]
     fn turns_go_between_tenants_not_leases() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
         let mut q = TenantQueue::default();
         assert_eq!(q.next(&[]), None);
-        // Tenant 1 has leases 10 and 11; tenant 2 has lease 20.
-        let ready = [(1, 11), (1, 10), (2, 20)];
-        assert_eq!(q.next(&ready), Some(10), "tenant 1's lowest ready lease");
+        // Tenant a has leases 10 and 11; tenant b has lease 20.
+        let ready = [(a, 11), (a, 10), (b, 20)];
+        assert_eq!(q.next(&ready), Some(10), "tenant a's lowest ready lease");
         assert_eq!(
             q.next(&ready),
             Some(20),
-            "then tenant 2, not tenant 1's second lease"
+            "then tenant b, not tenant a's second lease"
         );
-        assert_eq!(q.next(&ready), Some(10), "wraps to tenant 1");
+        assert_eq!(q.next(&ready), Some(10), "wraps to tenant a");
         assert_eq!(
-            q.next(&[(2, 20)]),
+            q.next(&[(b, 20)]),
             Some(20),
             "a tenant with nothing ready is skipped"
         );

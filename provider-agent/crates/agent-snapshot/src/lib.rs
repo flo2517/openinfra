@@ -12,6 +12,7 @@
 
 pub mod archive;
 pub mod caller;
+pub mod discovery;
 pub mod docker;
 pub mod envelope;
 pub mod hash;
