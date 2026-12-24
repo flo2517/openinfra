@@ -9,7 +9,8 @@
 //!
 //! A final statement ends the lease, so it is signed only once the workload
 //! can never run again: a stopped, failed or lost workload is made final first
-//! ([`Retire`]), after the same wait.
+//! ([`Retire`]), after the same wait. Closing removes the workload's data, so
+//! one that failed or was lost is closed only once its lease has ended.
 //!
 //! An open dispute freezes the escrow. Once it has lapsed, the closing
 //! statement applies the lapse (ADR-029 Amendment 2).
@@ -77,6 +78,8 @@ pub enum CloseOutcome {
     NothingToClose,
     /// The lease's workload is running, or could not be made final.
     NotStopped,
+    /// The workload failed while its lease runs: its data stays for the tenant.
+    Kept,
     /// The chain takes no statement for a lease that never started.
     NotStarted,
     Disputed,
@@ -169,12 +172,14 @@ pub async fn close_once(
     if !standing.takes_statements {
         return Ok(CloseOutcome::NothingToClose);
     }
-    match verifier.read_lease(lease_id).await? {
-        Some(lease) if lease.state != LeaseState::Created => {}
+    let runs = match verifier.read_lease(lease_id).await? {
+        Some(lease) if lease.state != LeaseState::Created => {
+            lease.state == LeaseState::Active && head < u64::from(lease.end)
+        }
         // Not started yet, and it still may.
         Some(lease) if head < u64::from(lease.end) => return Ok(CloseOutcome::NotStarted),
         _ => return Ok(CloseOutcome::NothingToClose),
-    }
+    };
     let paused = verifier
         .read_storage_finalized(&escrow_paused_storage_key())
         .await?
@@ -183,6 +188,16 @@ pub async fn close_once(
         return Ok(CloseOutcome::Paused);
     }
     let genesis = verifier.signing_genesis_hash().await?;
+    if runs {
+        for record in &records {
+            if matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost)
+                && !local_state.is_retired(&record.workload_id)?
+            {
+                local_state.clear_pending_close(&genesis, lease_id)?;
+                return Ok(CloseOutcome::Kept);
+            }
+        }
+    }
     let Some(previous) = local_state.closing_attempt(&genesis, lease_id)? else {
         local_state.put_closing_attempt(
             &genesis,
@@ -530,11 +545,79 @@ mod tests {
         }
     }
 
+    /// The lease's own end, or the tenant's stop.
+    fn lease_ended(chain: &TestChain, agent: &Agent) {
+        chain.with_lease(7, &chain.lease(agent.account, LeaseState::Completed));
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_keeps_failing_is_not_closed_while_its_lease_runs() {
+        for phase in [WorkloadPhase::Failed, WorkloadPhase::Lost] {
+            let chain = TestChain::new();
+            let agent = agent(phase);
+            escrow(&chain, &agent.account, 0);
+            let retirer = Retirer::new(&agent, &chain);
+            let end = u64::from(chain.lease(agent.account, LeaseState::Active).end);
+            for head in [100, 100 + wait_blocks(3600), end - 1] {
+                assert_eq!(
+                    close_with(&chain, &agent, &retirer, 10, head).await,
+                    CloseOutcome::Kept
+                );
+            }
+            assert!(!agent.state.is_retired("workload-7").unwrap());
+            assert_eq!(chain.submission_count(), 0);
+
+            // Its term over, the wait begins, and the escrow is closed after it.
+            assert_eq!(
+                close_with(&chain, &agent, &retirer, 10, end).await,
+                CloseOutcome::Waiting
+            );
+            assert_eq!(
+                close_with(&chain, &agent, &retirer, 10, end + 10).await,
+                CloseOutcome::Unconfirmed
+            );
+            assert!(agent.state.is_retired("workload-7").unwrap());
+        }
+    }
+
+    /// A wait begun by an earlier version does not count.
+    #[tokio::test]
+    async fn a_wait_already_begun_starts_again_at_the_leases_end() {
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Failed);
+        escrow(&chain, &agent.account, 0);
+        let genesis = chain.signing_genesis_hash().await.unwrap();
+        let begun = ClosingAttempt {
+            since_block: 0,
+            attempts: 0,
+        };
+        agent
+            .state
+            .put_closing_attempt(&genesis, 7, &begun)
+            .unwrap();
+        assert_eq!(close(&chain, &agent, 4000).await, CloseOutcome::Kept);
+        lease_ended(&chain, &agent);
+        assert_eq!(close(&chain, &agent, 4001).await, CloseOutcome::Waiting);
+        assert_eq!(chain.submission_count(), 0);
+    }
+
+    /// Made final by an earlier version: nothing can run it again, so its
+    /// closing goes on.
+    #[tokio::test]
+    async fn a_workload_already_made_final_is_still_closed() {
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Failed);
+        escrow(&chain, &agent.account, 0);
+        agent.state.retire_workload("workload-7").unwrap();
+        assert_eq!(close(&chain, &agent, 100).await, CloseOutcome::Waiting);
+    }
+
     #[tokio::test]
     async fn a_closing_that_fails_removes_nothing() {
         let chain = TestChain::new();
         let agent = agent(WorkloadPhase::Failed);
         escrow(&chain, &agent.account, 0);
+        lease_ended(&chain, &agent);
         let retirer = Retirer::new(&agent, &chain);
 
         assert_eq!(
@@ -839,6 +922,7 @@ mod tests {
             let chain = TestChain::new();
             let agent = agent(phase);
             escrow(&chain, &agent.account, 0);
+            lease_ended(&chain, &agent);
             agent
                 .state
                 .add_metering_usage(
@@ -882,6 +966,7 @@ mod tests {
         let chain = TestChain::new();
         let agent = agent(WorkloadPhase::Lost);
         escrow(&chain, &agent.account, 0);
+        lease_ended(&chain, &agent);
         let retirer = Retirer {
             runs: true,
             ..Retirer::new(&agent, &chain)
@@ -902,6 +987,7 @@ mod tests {
         let chain = TestChain::new();
         let agent = agent(WorkloadPhase::Failed);
         escrow(&chain, &agent.account, 0);
+        lease_ended(&chain, &agent);
         assert_eq!(close(&chain, &agent, 100).await, CloseOutcome::Waiting);
 
         let mut record = agent.state.workload("workload-7").unwrap();
