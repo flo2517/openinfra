@@ -59,6 +59,8 @@ const (
 	PathAck                = "/" + ServiceName + "/Ack"
 	PathDeadLetters        = "/" + ServiceName + "/DeadLetters"
 	PathDeadLetterRead     = "/" + ServiceName + "/DeadLetterRead"
+	PathRepairAnswer       = "/" + ServiceName + "/RepairAnswer"
+	PathRepairRead         = "/" + ServiceName + "/RepairRead"
 	appendContext          = "openinfra-queue-entry-v1"
 	maxMessageBytes        = 1 << 20
 	frameHeaderBytes       = 5
@@ -332,6 +334,8 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
+			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
+			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
 		},
 	}
 }
