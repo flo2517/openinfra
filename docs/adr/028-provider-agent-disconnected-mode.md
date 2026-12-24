@@ -337,9 +337,9 @@ discipline precedent), ADR-025 §2/§3 (heartbeat-extension and `#[serde(default
 ADR-027 (mTLS PKI hardening — an unrenewed expired certificate is one path into the disconnected
 state this ADR governs; the two proposals compose but are independently mergeable).
 
-## Amendment 1 — the end of a lease is estimated again while the chain can be read (Proposed, 2026-12-24)
+## Amendment 1 — the end of a lease is estimated again while the chain can be read (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical decisions)
 
-Status: Proposed. Changes §3 for a workload whose lease is on the chain. An Agent that cannot read the chain keeps §3 as it is.
+Status: Accepted, decided by the coordinator under the repository owner's delegation for technical decisions, 2026-12-24. Changes §3 for a workload whose lease is on the chain. An Agent that cannot read the chain keeps §3 as it is.
 
 Context. The end of a lease is a block. §3 stops the workload on the Agent's clock, at a time estimated once, when the workload starts, with 3 seconds for each remaining block, plus 2 minutes. When blocks come slower, that time comes before the end block, and the tenant loses the last part of its term. A test shows it: with blocks of 4 seconds, a lease of 1200 blocks is stopped at block 930. On a lease of 90 days, blocks 1% slower than planned cost about 21 hours.
 

@@ -993,7 +993,7 @@ This section adds no rule. It records what was measured, says what makes each de
 The default wait of one hour was not measured.
 
 **What makes each delay.**
-- `LEASE_END`. The notice is written when the workload starts, so the delay is what is left of the term at that moment. The Agent stops the container at its own estimate of the end block's time plus 2 minutes (ADR-028 §3), and looks every 15 seconds. The estimate is made once, at the start, with 3 seconds for each remaining block.
+- `LEASE_END`. The notice is written when the workload starts, so the delay is what is left of the term at that moment. The Agent stops the container at its own estimate of the end block's time plus 2 minutes (ADR-028 §3), and looks every 15 seconds. The estimate counts 3 seconds for each remaining block. When this was measured it was made once, at the start; since ADR-028 Amendment 1 it is made again every minute while the chain can be read.
 - `ESCROW_EXHAUSTED`. The Agent looks at each running workload's escrow, then waits 60 seconds before the next look. The notice is written at the first look that finds the escrow exhausted, so up to about a minute after that happens. The planned time, on the Agent's clock, is that moment plus `chain.exhausted_stop_secs` (one hour by default). The stop comes at the first look after the wait, so up to about a minute after the planned time, plus the time the reads and the stop take.
 - For both, the entry must also be signed and accepted by a Control Plane before the tenant can read it. The Agent reads the chain to sign it, and retries a Control Plane that does not answer, at most 30 seconds apart. An outage of either takes its whole length off the tenant's delay.
 
@@ -1003,7 +1003,7 @@ The default wait of one hour was not measured.
 
 **What a tenant cannot count on.**
 - A minimum delay for an exhausted escrow. The wait is the provider's own setting. No rule sets its lowest value, and nothing shows it to the tenant before the notice. With `0` the Agent neither warns nor stops for this cause.
-- The end block as the earliest stop. When blocks take longer than 3 seconds, the Agent's estimate comes too early. Once the lateness adds up to more than the 2 minutes of tolerance, the container stops before the block that the notice names. For a term of one day, that is blocks about 0.14% slower than planned.
+- The end block as the earliest stop, in every case. Slow blocks alone no longer bring the stop before it (ADR-028 Amendment 1). Three cases still can: the chain stands still or cannot be read near the end, its blocks take more than twice the planned 3 seconds on average, or the provider's own clock runs ahead of the chain's by more than 2 minutes.
 - A notice at all. It needs an Agent with attestation on, in `chain_mode` verify or pull for an escrow and on the pull path for a term (see "Not in this amendment"). Its absence proves nothing (point 3).
 - A notice of any other stop. A stop that the tenant, the Control Plane or a failure causes has no notice, and can come before a planned one.
 
