@@ -448,7 +448,15 @@ pub struct BatchWriter<S: BatchStore> {
 /// kernel releases it when the file closes, and when the process dies, so a crash leaves no lock
 /// behind. The file stays on disk; only the lock counts.
 struct StreamLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+/// Closing the file is not enough: a process this one is starting at that moment holds a copy of it
+/// until it runs its own program, and the lock with it. Unlocking frees every copy.
+impl Drop for StreamLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 impl<S: BatchStore> BatchWriter<S> {
@@ -488,7 +496,7 @@ impl<S: BatchStore> BatchWriter<S> {
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         let state = ChainState::from_json(&value)?;
         let mut writer = Self {
-            lock: StreamLock { _file: lock_file },
+            lock: StreamLock { file: lock_file },
             store,
             dir,
             enabled,
@@ -1191,6 +1199,17 @@ mod tests {
                 predecessor: None,
             }
         );
+    }
+
+    #[test]
+    fn a_closed_writer_frees_its_folder_even_while_a_copy_of_the_lock_file_is_open() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let run1 = open_writer(&f, MemoryStore::new(), true).unwrap();
+        // What a process holds between its start and its own program.
+        let _copy = run1.lock.file.try_clone().unwrap();
+        let store = run1.into_store();
+        open_writer(&f, store, true).unwrap();
     }
 
     #[test]
