@@ -61,6 +61,7 @@ Runtime: the pallet follows version 39, with the fee as a parameter (coordinator
 
 Public DNS for the name (ADR-069 §5, `docs/gateway-public-names.md`), payment, and autoscaling (on hold).
 
+
 ## Amendment 1: the customer's own domain (proposed; no code until accepted)
 
 Status: Proposed. Scope: v4.0 public names. A name the network provides stays a later version (above).
@@ -68,97 +69,113 @@ Nothing here opens a listener. The public listener needs its own security read a
 
 ### Decision
 
-1. A public site is named by its full name, `<label>.<domain>`, in a domain the customer controls. The label
-   and suffix rules of ADR-069 §5 are unchanged. The full name is in the customer's signed declaration
-   (ADR-069 Amendment 2), and is the only name the record may prove.
+1. Own-domain names use a new declaration version. It carries the full name and the salt in place of the
+   label and the suffix. ADR-069 §3 check 2 is replaced by the record check below, and the label and suffix
+   rules of ADR-069 §5 do not apply to these names.
+   A full name is lower case, in ASCII form (A-labels), without a final dot, at most 253 bytes, with labels of
+   at most 63 bytes. A name not in this form is refused, never corrected. The bare domain (`example.com`) is
+   allowed.
 2. The gateway routes on the name only. It never holds the customer's private key and never reads content.
    TLS ends in the workload (ADR-069 §2).
-3. Proof of control is one TXT record per full name, at `_openinfra.<full name>`:
+3. Proof of control is a TXT set at `_openinfra.<full name>`, for example:
 
-       _openinfra.shop.example.com.  TXT  "v=oi4 h=<hash>"
+       _openinfra.shop.example.com.  TXT  "v=oi4 h=<64 lower-case hex digits>"
 
-   `h` is BLAKE2b-256 over the full name, the customer's whole composite key fingerprint (ADR-050), the
-   network identifier, and a salt. The salt is in the declaration. The zone shows only `h`, so it does not
-   show which account holds the site.
-4. There is no signature and no expiry field. The record proves only that the zone's owner published it. The
-   declaration remains the customer's signed statement. A record that is removed stops counting when the
-   removal is seen (below). The zone owner is the only party that can write the record.
-5. Multiple A and AAAA records for a full name are permitted (several gateway addresses). A CNAME at the full
-   name or at the record name is refused, by the gateway and by the customer's tool.
+   `h` is BLAKE2b-256 over: the tag `openinfra/own-domain-record/v1`; the chain's genesis hash (32 bytes); the
+   full name, with its length first (u16); the BLAKE2b-256 of the customer's composite public key (both
+   halves); and a salt (32 bytes). The salt is random, one per name, made and kept by the customer's tool. It is
+   carried in the declaration. The zone shows only `h`.
+4. The TXT set may hold several strings. A record counts for a declaration when one string equals its `h`.
+   Other strings are ignored. A string not in the exact form above is ignored, never refused.
+5. Several A and AAAA addresses per full name are permitted. A CNAME at the full name or at the record name is
+   refused.
+6. There is no signature and no expiry field. Only the zone's owner can write the record, and the record is
+   read again at every check.
 
 ### How a gateway checks
 
-- The gateway asks three resolvers from its settings, on different networks, over an authenticated, encrypted
-  channel (DNS over TLS or DNS over HTTPS, with the resolver's certificate pinned in settings). The resolvers
-  validate DNSSEC themselves. The gateway accepts an answer only with the resolver's authenticated-data flag
-  set, or when the parent zone has no DS record, asked over the same channel. The gateway carries no DNSSEC
-  validation library.
-- A record counts when at least two of the three resolvers give the same `h`, which must match the
-  declaration's computed `h`.
-- A check runs at declaration, after a restart, and every five minutes per full name. A silent resolver
-  (timeout, SERVFAIL, refused) is neither a vote for the record nor for its removal.
-- DNS questions are limited per account: a settings value, with a proposed default of 200 questions an hour
-  across its names. Above it the account's checks wait, and its routes keep their last agreed state.
+- Three resolvers from the gateway's settings, on different networks, over DNS over TLS or DNS over HTTPS,
+   with each resolver's certificate pinned in settings. Each resolver validates DNSSEC. The gateway takes the
+   answer of a validating resolver; a bad signature is a SERVFAIL.
+- At start, each resolver is checked with a name whose signature is deliberately bad (must fail) and a
+  correctly signed name (must have the authenticated-data flag set). A resolver that fails this is not used.
+- An answer is agreed when two of the three give the same answer for the gateway's own string: present with the
+  same `h`, or absent.
+- A check runs at declaration, after a restart, and every five minutes per name.
+- Quotas: at most five names per lease; a limit per account and a limit for the gateway as a whole. Checks of
+  names already routed have their own share, which new names cannot use. A name is asked once per round,
+  however many declarations name it. A new name that fails is asked again after 30 seconds, then the wait
+  doubles up to five minutes. A check put off by a limit counts as no agreed answer.
 
-### Changes and removals
+### Routes
 
-- Removal: when at least two resolvers answer "no record" (NXDOMAIN or empty), a grace of one hour starts from
-  the first such agreed answer. The route is withdrawn when the grace ends. A valid agreed record during the
-  grace ends it.
-- Holder change: a full name with a current holder is declared for another account only when at least two of
-  the three resolvers show that the holder's record is gone. A silent resolver does not block the change, and
-  a single resolver cannot make a record look gone.
-- Any agreed record that names another account, or a different `h` than the declaration, withdraws the route
-  at the next check, without grace.
-- A sale: the buyer removes the seller's record. The buyer's zone is the only place to remove it from, so the
-  seller's route ends when the removal is seen by two resolvers, plus the grace. A seller whose record is still
-  there keeps the route until it is removed.
+The gateway decides each route from what it has agreed:
+
+| What the gateway knows | Route |
+|---|---|
+| its string is agreed present, and no other declaration is routed on the name | open |
+| its string is agreed present, and another declaration is routed on the name and its string is also present | the route in place stays |
+| the routed string is agreed absent, and another valid declaration's string is agreed present | the old route closes at once and the new one opens, with no grace |
+| the routed string is agreed absent, and no other declaration's string is present | closed one hour after the first such agreed answer |
+| no agreed answer | the last agreed state is kept, for 24 hours at most since the last agreed answer, then closed |
+
+The last agreed state and its time are kept on disk. A restart neither opens a route without a check nor
+starts a new period.
+
+A string that names another account is not a conflict. Each declaration counts only its own string.
+
+### Sale and account change
+
+- A buyer who takes over a site removes the seller's string from the zone. The seller's route then ends by the
+  table above, when the removal is agreed. There is no time limit: the zone's owner can remove the string at
+  any moment, and the gateway reads it again every five minutes.
+- The customer's tool lists every other `v=oi4` string it finds at the name, and advises removing it.
+- While both strings are present, the route in place stays until its string or its declaration goes.
 
 ### Certificates
 
 - The workload obtains and renews its own certificate. The private key and any DNS API token are secrets of the
   workload (ADR-051).
 - The gateway does not complete a certificate authority's validation on the customer's behalf. It refuses the
-  TLS-ALPN-01 protocol (`acme-tls/1`) and forwards no plain-text port 80 traffic for declared names, so an
-  honest gateway cannot be used to obtain a certificate by the TLS-ALPN or HTTP challenge. The gateway reads
-  the ALPN list from the ClientHello in the same parse that reads the server name.
-- The customer's tool shows a strong warning when the zone's CAA records do not restrict issuance to DNS-01 with
-  the customer's account. The gateway never cuts a route for CAA.
+  TLS-ALPN-01 protocol (`acme-tls/1`) and forwards no plain-text port 80 traffic for declared names. The
+  gateway reads the ALPN list from the ClientHello in the same parse that reads the server name.
+- The customer's tool looks up CAA records from the full name upwards (RFC 8659 §3), advises a record at the
+  name that restricts issuance to DNS-01 with the customer's account at the certificate authority, and refuses
+  to continue by default unless the customer sets an explicit flag. Certificate authorities must honour the two
+  parameters (`accounturi`, `validationmethods`, RFC 8657) only from 15 March 2027. The gateway never cuts a
+  route for CAA.
 
 ### What an attacker could do
 
 - Someone else's domain: needs control of the zone. Not a platform goal.
-- A lying resolver: cannot make a record count alone. Two agreeing resolvers are needed, and they must agree
-  with the declaration's `h`.
+- A lying resolver: cannot make a route on its own. Two of the three must agree, and the answer must match the
+  declaration's `h`.
 - Two resolvers lying together: the residual. Not covered by this design.
-- An old record: counts only while it is published. The seller cannot write the zone; a removed record stops
-  counting at the next agreed check and the grace.
-- A wildcard: a `*.<domain>` A record routes only declared full names. A wildcard TXT is not a record for any
-  declared name, and a declared name must not be a public suffix (a pinned public suffix list in the binary).
-- A dangling record: an address left at a gateway routes nothing without a declaration.
-- A gateway that keeps a route after withdrawal: the ADR-069 revocation bound; no new bound here.
-
-### Two customers claim one name
-
-Two accounts in one record, a record naming a third account, or a record that matches neither declaration are
-refused and the routes withdrawn. There is no first-come rule (ADR-069 §5).
+- A dishonest gateway ignores all these checks. The checks protect against a dishonest customer, not against the
+  gateway the zone points to.
+- A stale declaration: a route ends when its declaration ends, under ADR-069 §2 and field 9.
 
 ### Tests
 
-- Two agreeing records pass; one alone fails; disagreeing records fail.
-- A record for another account, a different `h`, and a wildcard or public-suffix name each fail.
+- Two agreeing answers pass; one answer alone does not; disagreeing answers give no agreed answer.
+- A string for another account is not a conflict; each declaration counts only its own string.
+- Several strings in one set: one match is enough.
+- Account change without a cut; buyer beside seller; a restart during the one-hour grace.
+- No agreed answer for 24 hours closes the route; a restart does not start a new period.
+- A quota used up holds the checks and keeps the last agreed state.
+- A name not in canonical form is refused.
+- A resolver that fails the start check is not used.
 - A CNAME at the full name or the record name is refused.
-- Removal: agreed removal starts the grace; a silent resolver does not start it; a holder change needs two
-  "gone" answers and is not blocked by one silent resolver.
-- A session that offers TLS-ALPN `acme-tls/1` is refused; plain-text port 80 for a declared name is refused.
-- The per-account question limit holds the checks and keeps the last agreed state.
+- The TLS-ALPN `acme-tls/1` protocol and plain-text port 80 for a declared name are refused. The ALPN parser has
+  a fuzz seed.
 
 ### Slices
 
-1. (no network) the check function, the quorum, and the holder-change rule, with fake resolvers and the tests
+1. (no network) the check function, the agreement rule, and the routes table, with fake resolvers and the tests
    above.
 2. (loopback) three DNS stubs on 127.0.0.1 behind the same channel interface. A route is refused with one stub
-   answering and accepted with two agreeing. Removal withdraws it after a short test grace.
-3. Real resolvers over an authenticated channel, one live test on a zone the team controls.
+   answering and accepted with two agreeing. Removal closes it after a short test grace.
+3. Real resolvers over an authenticated channel, with the start check, one live test on a zone the team
+   controls.
 4. The customer guide's checklist, run once.
 5. Rate limits with a load test, after these.
