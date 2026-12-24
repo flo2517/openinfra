@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 )
 
 // ObjectCapBytes is ADR-068's maximum object size (256 MiB). A larger layer is
@@ -83,6 +84,14 @@ func PushLayersWithCap(ctx context.Context, store ObjectStore, layers []Layer, n
 	}
 	return manifest, nil
 }
+
+// layerObject is the name pushLayer gives an object.
+var layerObject = regexp.MustCompile(`^layers/[0-9a-f]{64}(\.part-[0-9]{3,})?$`)
+
+// IsLayerObject reports whether name is that of a pushed image layer, which
+// keeps one ciphertext on its holders: the layer part names one blob and one
+// key a layer (ADR-080 Amendment 1).
+func IsLayerObject(name string) bool { return layerObject.MatchString(name) }
 
 func pushLayer(ctx context.Context, store ObjectStore, layer Layer, nodes []string, objectCap int64) (LayerEntry, error) {
 	hexPart, err := digestHex(layer.Digest)
