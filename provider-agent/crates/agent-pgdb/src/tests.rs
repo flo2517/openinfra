@@ -2480,6 +2480,7 @@ mod start_pass_tests {
             std::fs::write(secrets.join(name), b"x").unwrap();
         }
         let record = WorkloadRecord {
+            chain: None,
             tenant: None,
             tenant_network: false,
             volume_uuid: None,
