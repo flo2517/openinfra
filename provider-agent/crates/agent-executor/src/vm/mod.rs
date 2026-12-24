@@ -22,6 +22,7 @@
 //! the next PR's job is threading a real wire request through to it.
 
 pub mod cloud_hypervisor;
+pub mod disk;
 pub mod image;
 pub mod tap;
 

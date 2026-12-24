@@ -36,8 +36,10 @@ pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const IMAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 pub struct HttpsImageFetcher {
-    client: reqwest::Client,
     max_bytes: u64,
+    /// Whether an image may come from an address inside the host's own networks. Off in
+    /// production; only the loopback tests turn it on.
+    allow_internal: bool,
 }
 
 impl HttpsImageFetcher {
@@ -48,13 +50,78 @@ impl HttpsImageFetcher {
     }
 
     fn with_limits(max_bytes: u64) -> Self {
-        let client = reqwest::Client::builder()
+        Self {
+            max_bytes,
+            allow_internal: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_limits(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            allow_internal: true,
+        }
+    }
+
+    /// Resolves the image's host once, refuses an address inside the host's own networks
+    /// (unless allowed), and returns a client that dials exactly that address.
+    async fn pinned_client(&self, url: &str) -> Result<reqwest::Client, ExecutorError> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|error| ExecutorError::InvalidRequest(format!("vm_image_url: {error}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| ExecutorError::InvalidRequest("vm_image_url has no host".to_string()))?
+            .to_string();
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|error| ExecutorError::Engine(format!("resolving {host}: {error}")))?
+            .collect();
+        let chosen = addresses
+            .first()
+            .copied()
+            .ok_or_else(|| ExecutorError::Engine(format!("resolving {host}: no address")))?;
+        if !self.allow_internal && addresses.iter().any(|address| is_internal(address.ip())) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "vm_image_url {host} resolves to an address inside the host's own networks"
+            )));
+        }
+        reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(IMAGE_FETCH_TIMEOUT)
+            .resolve(&host, chosen)
             .build()
-            .expect("the image client builds with fixed settings");
-        Self { client, max_bytes }
+            .map_err(|error| ExecutorError::Engine(format!("building the image client: {error}")))
+    }
+}
+
+/// Addresses inside a host's own networks, which an image must not come from: loopback,
+/// private, link-local, shared (CGNAT), unspecified, multicast, broadcast, and IPv6 unique-local.
+pub fn is_internal(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_internal(std::net::IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -67,8 +134,9 @@ impl Default for HttpsImageFetcher {
 #[async_trait]
 impl ImageFetcher for HttpsImageFetcher {
     async fn fetch_to_file(&self, url: &str, dest: &Path) -> Result<String, ExecutorError> {
+        let client = self.pinned_client(url).await?;
         let mut response =
-            self.client.get(url).send().await.map_err(|error| {
+            client.get(url).send().await.map_err(|error| {
                 ExecutorError::Engine(format!("fetching VM image {url}: {error}"))
             })?;
         if !response.status().is_success() {
@@ -150,7 +218,7 @@ async fn stream_into(
 }
 
 /// The bytes available to a non-root user on the filesystem holding `path`.
-fn free_bytes(path: &Path) -> std::io::Result<u64> {
+pub(super) fn free_bytes(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt as _;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has a NUL"))?;
@@ -165,7 +233,7 @@ fn free_bytes(path: &Path) -> std::io::Result<u64> {
 }
 
 /// Refuses a download that would not fit in the free space.
-fn check_space(url: &str, free: u64, needed: u64) -> Result<(), ExecutorError> {
+pub(super) fn check_space(url: &str, free: u64, needed: u64) -> Result<(), ExecutorError> {
     if free < needed {
         return Err(ExecutorError::Engine(format!(
             "not enough free disk for VM image {url}: {needed} bytes needed, {free} free"
@@ -383,6 +451,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_image_from_an_internal_address_is_refused_before_any_connection() {
+        let directory = tempfile::tempdir().expect("dir");
+        let dest = directory.path().join("image.part");
+        let error = HttpsImageFetcher::new()
+            .fetch_to_file("https://127.0.0.1:9/image.qcow2", &dest)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("inside the host's own networks"),
+            "got: {error}"
+        );
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn internal_addresses_are_recognised() {
+        for text in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.9",
+            "172.16.5.5",
+            "169.254.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::5",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_internal(text.parse().unwrap()), "{text} is internal");
+        }
+        for text in ["93.184.216.34", "2606:4700::1111"] {
+            assert!(!is_internal(text.parse().unwrap()), "{text} is public");
+        }
+    }
+
+    #[tokio::test]
     async fn a_redirect_is_not_followed() {
         let directory = tempfile::tempdir().expect("dir");
         let dest = directory.path().join("image.part");
@@ -391,7 +496,7 @@ mod tests {
                 .to_vec(),
         )
         .await;
-        let error = HttpsImageFetcher::new()
+        let error = HttpsImageFetcher::with_test_limits(MAX_IMAGE_BYTES)
             .fetch_to_file(&url, &dest)
             .await
             .unwrap_err();
@@ -411,7 +516,7 @@ mod tests {
                 .collect(),
         )
         .await;
-        let error = HttpsImageFetcher::with_limits(10)
+        let error = HttpsImageFetcher::with_test_limits(10)
             .fetch_to_file(&url, &dest)
             .await
             .unwrap_err();
@@ -432,7 +537,7 @@ mod tests {
                 .collect(),
         )
         .await;
-        let error = HttpsImageFetcher::with_limits(10)
+        let error = HttpsImageFetcher::with_test_limits(10)
             .fetch_to_file(&url, &dest)
             .await
             .unwrap_err();
@@ -448,7 +553,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
         )
         .await;
-        let digest = HttpsImageFetcher::with_limits(10)
+        let digest = HttpsImageFetcher::with_test_limits(10)
             .fetch_to_file(&url, &dest)
             .await
             .unwrap();

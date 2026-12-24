@@ -434,6 +434,20 @@ impl CloudHypervisorEngine {
         }
     }
 
+    /// A socket folder no other test shares, so one test's VM copies never collide with
+    /// another's (a copy is created new, and a leftover is refused).
+    #[cfg(test)]
+    fn fresh_test_sockets_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "openinfra-vm-sockets-{}-{index}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     #[cfg(test)]
     fn for_test(spawner: Arc<dyn VmmProcessSpawner>, transport_factory: TransportFactory) -> Self {
         Self::for_test_full(
@@ -460,7 +474,7 @@ impl CloudHypervisorEngine {
     ) -> Self {
         Self::with_parts(
             PathBuf::from("cloud-hypervisor"),
-            std::env::temp_dir(),
+            Self::fresh_test_sockets_dir(),
             PathBuf::from("/usr/share/cloud-hypervisor/CLOUDHV.fd"),
             spawner,
             transport_factory,
@@ -487,9 +501,31 @@ impl CloudHypervisorEngine {
         // Each VM writes its own copy of the image. The cached image is
         // shared by every VM that boots it, so a guest that wrote to it
         // would change the image another tenant boots.
+        // VH3: the header is checked before anything is copied or booted.
+        super::disk::qcow2_virtual_size(&spec.image_path)?;
         let disk_path = disk_copy_path(socket_path);
-        tokio::fs::copy(&spec.image_path, &disk_path)
+        // VH1: the sockets folder is made here, before the copy, so a fresh host works.
+        if let Some(folder) = socket_path.parent() {
+            tokio::fs::create_dir_all(folder).await.map_err(|error| {
+                ExecutorError::Engine(format!("creating VM sockets dir: {error}"))
+            })?;
+        }
+        // VH4: the copy must fit the free space. A qcow2 copy never grows past the
+        // virtual size, which is already bounded above.
+        let needed = std::fs::metadata(&spec.image_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let folder = socket_path.parent().unwrap_or(Path::new("/"));
+        let free = super::image::free_bytes(folder).map_err(|error| {
+            ExecutorError::Engine(format!("checking free disk for VM {}: {error}", spec.name))
+        })?;
+        super::image::check_space(&spec.name, free, needed)?;
+        // VH6: the copy is new; a leftover or a planted link is refused.
+        let copy_source = spec.image_path.clone();
+        let copy_target = disk_path.clone();
+        tokio::task::spawn_blocking(move || super::disk::copy_new(&copy_source, &copy_target))
             .await
+            .map_err(|error| ExecutorError::Engine(format!("copy task failed: {error}")))?
             .map_err(|error| {
                 ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
             })?;
@@ -515,7 +551,12 @@ impl CloudHypervisorEngine {
             "cpus": {"boot_vcpus": spec.vcpus, "max_vcpus": spec.vcpus},
             "memory": {"size": memory_bytes},
             "payload": {"firmware": firmware.to_string_lossy()},
-            "disks": [{"path": disk_path.to_string_lossy(), "readonly": false}],
+            "disks": [{
+                "path": disk_path.to_string_lossy(),
+                "readonly": false,
+                "image_type": "Qcow2",
+                "backing_files": false
+            }],
             "net": [{"tap": tap_name}],
         });
         let body_bytes = serde_json::to_vec(&body).map_err(|error| {
@@ -1109,7 +1150,13 @@ mod tests {
             "openinfra-vm-image-{}-{index}.qcow2",
             std::process::id()
         ));
-        std::fs::write(&path, contents).expect("write the test image");
+        // A minimal qcow2 v3 header (1 GiB virtual size, no backing file), then the contents.
+        let mut bytes = vec![0u8; 80];
+        bytes[0..4].copy_from_slice(b"QFI\xfb");
+        bytes[4..8].copy_from_slice(&3u32.to_be_bytes());
+        bytes[24..32].copy_from_slice(&(1u64 << 30).to_be_bytes());
+        bytes.extend_from_slice(contents);
+        std::fs::write(&path, bytes).expect("write the test image");
         path
     }
 
@@ -1170,7 +1217,8 @@ mod tests {
         let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
         assert_eq!(
             std::fs::read(&copy).expect("the copy exists"),
-            b"image bytes"
+            std::fs::read(&spec.image_path).expect("the image"),
+            "the copy is the image, byte for byte"
         );
         assert_ne!(copy, spec.image_path);
 
