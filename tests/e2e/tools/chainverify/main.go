@@ -101,6 +101,8 @@ func main() {
 	switch os.Args[1] {
 	case "deploy-push":
 		err = runDeployPush(os.Args[2:])
+	case "tcp-proxy":
+		err = runTCPProxy(os.Args[2:])
 	case "portal-call":
 		err = runPortalCall(os.Args[2:])
 	case "confirmation":
@@ -126,9 +128,10 @@ func usage() {
   chainverify deploy-push --agent HOST:PORT --workload-id ID --lease-id ID
                           [--image DIGEST] [--tls-cert F] [--tls-key F]
                           [--tls-ca F] [--tls-server-name N] [--timeout D]
-  chainverify portal-call --call status|stop|stop-keeping-data --agent HOST:PORT
-                          --workload-id ID [--lease-id ID]
+  chainverify portal-call --call status|stop|stop-keeping-data|usage|delete-volume --agent HOST:PORT
+                          [--workload-id ID] [--lease-id ID] [--volume-id ID]
                           [--tls-cert F] [--tls-key F] [--tls-ca F] [--tls-server-name N] [--timeout D]
+  chainverify tcp-proxy --listen HOST:PORT --to HOST:PORT
   chainverify confirmation --lease-id ID [--rpc URL] [--timeout D]
   chainverify offer --account HEX64 [--rpc URL] [--timeout D]
   chainverify agent-active --provider HEX64 < heartbeat-payload

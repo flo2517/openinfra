@@ -18,16 +18,26 @@ import (
 
 func runPortalCall(args []string) error {
 	fs := flag.NewFlagSet("portal-call", flag.ContinueOnError)
-	call := fs.String("call", "", "status, stop or stop-keeping-data")
+	call := fs.String("call", "", "status, stop, stop-keeping-data, usage or delete-volume")
 	workloadID := fs.String("workload-id", "", "the workload the command names")
+	volumeID := fs.String("volume-id", "", "the volume delete-volume names")
 	leaseID := fs.String("lease-id", "", "the lease a stop names (may be empty)")
 	endpoint := agentFlags(fs)
 	timeout := fs.Duration("timeout", defaultPushBudget, "RPC deadline")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *workloadID == "" || (*call != "status" && *call != "stop" && *call != "stop-keeping-data") {
-		return fmt.Errorf("portal-call requires --call status|stop|stop-keeping-data and --workload-id")
+	switch *call {
+	case "status", "stop", "stop-keeping-data", "usage":
+		if *workloadID == "" {
+			return fmt.Errorf("portal-call --call %s requires --workload-id", *call)
+		}
+	case "delete-volume":
+		if *volumeID == "" {
+			return fmt.Errorf("portal-call --call delete-volume requires --volume-id")
+		}
+	default:
+		return fmt.Errorf("portal-call requires --call status|stop|stop-keeping-data|usage|delete-volume")
 	}
 	conn, err := endpoint.dial()
 	if err != nil {
@@ -55,6 +65,16 @@ func runPortalCall(args []string) error {
 		var response *agentv1.StopKeepingDataResponse
 		request := &agentv1.StopKeepingDataRequest{WorkloadId: *workloadID, LeaseId: *leaseID}
 		if response, err = client.StopKeepingData(ctx, request); err == nil {
+			answer = fmt.Sprintf("success=%t error=%s", response.GetSuccess(), response.GetError())
+		}
+	case "usage":
+		var response *agentv1.GetUsageSummaryResponse
+		if response, err = client.GetUsageSummary(ctx, &agentv1.GetUsageSummaryRequest{WorkloadId: *workloadID}); err == nil {
+			answer = fmt.Sprintf("lease=%s", response.GetSummary().GetLeaseId())
+		}
+	case "delete-volume":
+		var response *agentv1.DeleteVolumeResponse
+		if response, err = client.DeleteVolume(ctx, &agentv1.DeleteVolumeRequest{VolumeId: *volumeID}); err == nil {
 			answer = fmt.Sprintf("success=%t error=%s", response.GetSuccess(), response.GetError())
 		}
 	}
