@@ -507,6 +507,16 @@ for w in a b; do
     || fail "row 2: $w's container has IP forwarding on after the attach"
 done
 log "row 2  K8: two providers, content both ways, never in clear, no Control Plane: PASS"
+# Source address (DP103 tenant line): what a's container sees as the address of a fetch from b over the mesh.
+# Its nginx access log holds the peer address; the tenant line is written from this value, and it is only printed.
+fetches b a || fail "source line: b cannot fetch from a"
+source_addr="$(in_container a sh -c "awk 'END{print \$1}' /var/log/nginx/access.log")" || source_addr=""
+[[ -n "$source_addr" ]] || fail "source line: a's log names no source address"
+log "source address of b's fetch as a sees it: $source_addr"
+# Docker read-back (DP103): the subnet of a real container and network, read back from the daemon.
+(cd "$repo_root/provider-agent" && cargo test -p agent-executor a_containers_subnet_is_read_back_from_docker -- --ignored) \
+  || fail "docker read-back: the subnet of a container was not read back"
+log "docker read-back: PASS"
 
 # --- row 3 (C2, C8) ---------------------------------------------------------------
 for from in n o; do
