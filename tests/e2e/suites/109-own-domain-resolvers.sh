@@ -455,8 +455,15 @@ else
   r8_txt="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$r8_1" | head -1)"
   if [[ "$r8_rc1" == 8 || "$r8_rc1" == 0 ]] && grep -q 'gateway answered 202' <<<"$r8_1" && [[ -n "$r8_txt" ]]; then
     own_publish_txt "_openinfra.$r8_name." "$r8_txt" || row_result 8 "suffix refusal" "FAIL: could not publish the record of $r8_name"
-    sleep 5
-    r8_2="$(r8_declare)" && r8_rc2=0 || r8_rc2=$?
+    # The gateway answers 202 until it has the record of lease $lease3 (its endpoint record, then the name
+    # record on the resolvers). Retry like row 1 until it is not 202; the answer must then be a 409.
+    r8_tries=0
+    while (( r8_tries < 10 )); do
+      r8_tries=$((r8_tries + 1))
+      r8_2="$(r8_declare)" && r8_rc2=0 || r8_rc2=$?
+      if ! grep -q 'gateway answered 202' <<<"$r8_2"; then break; fi
+      sleep 10
+    done
     if [[ "$r8_rc2" != 0 ]] && grep -q 'did not accept the declaration (409)' <<<"$r8_2" \
         && grep -q "refused for lease $lease3: the name table refused the declaration: ownname: the name is under the gateway's own suffix" "$gw9_log"; then
       row_result 8 "suffix refusal" "PASS: $r8_name under the gateway's own suffix is 202, then 409 with the suffix reason in the gateway log"
@@ -473,5 +480,10 @@ if [[ "${suite_rows_failed:-0}" == 1 ]]; then
   grep -iE 'refus|pair|409|floor|not served|does not exist|version 1|lease' "$gw9_log" | tail -n 60 >&2 || true
   echo "=== ingress state of row 1 (own-ingress.json) ==="
   cat "$own_ingress9" >&2 2>/dev/null || echo "(no state file)" >&2
+  # Row 5 and row 8 wait (202, unlogged) until the Agent's endpoint record of their lease verifies.
+  echo "=== mailbox lines for the second and third lease (mailbox.log) ===" >&2
+  grep -E "$lease2|$lease3" "$stack_dir/mailbox.log" | tail -n 30 >&2 2>/dev/null || echo "(none)" >&2
+  echo "=== Agent lease-record lines (agent-start.log) ===" >&2
+  grep -iE 'lease.?record|endpoint' "$stack_dir/agent-start.log" | tail -n 40 >&2 2>/dev/null || echo "(none)" >&2
   fail "one or more rows failed (see the ROW lines above)"
 fi
