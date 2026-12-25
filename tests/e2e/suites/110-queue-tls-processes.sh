@@ -150,6 +150,22 @@ row providers "PASS: five pull-mode Agents joined, each in its own zone, with it
 
 # Row: leases. One tiny workload per zone, from the owner's wallet, with its escrow funded. The lease id printed by
 # submit is the lease the replicas file names. Each lease must be on its own provider and be running there.
+# diagnose_inactive <provider index> <workload id>: what the Agent logged, what Docker holds, and what the heartbeat
+# payload lists. Prints no secrets: only log lines that name the workload or a warning or an error, and counts.
+diagnose_inactive() {
+  local i="$1" wid="$2" dir="$work/provider-$1"
+  echo "--- provider $i start.log (lines about $wid, warnings, errors, and the last 30 lines)"
+  { grep -aE "$wid|WARN|ERROR|warn|error" "$dir/start.log" 2>/dev/null | tail -n 60; tail -n 30 "$dir/start.log" 2>/dev/null; } || true
+  echo "--- provider $i containers named for $wid (with exit state)"
+  docker ps -a --filter "name=openinfra-$wid" --format '{{.Names}} | {{.Status}}' 2>/dev/null || true
+  echo "--- provider $i heartbeat payload: bytes, and how often the workload id appears in it"
+  local payload
+  payload="$(redis_exec --raw HGET "openinfra:heartbeat:${provider_ids[$i]}" payload 2>/dev/null | head -c -1 || true)"
+  echo "payload bytes: ${#payload}"
+  echo "workload id occurrences: $(printf '%s' "$payload" | grep -ac "$wid" || true)"
+  echo "active workloads read by agent-active: $(agent_active_workloads "${provider_ids[$i]}" 2>&1 | tr '\n' ' ' || true)"
+}
+
 submit_lease() { # provider index, workload id, output file
   local i="$1" wid="$2" out="$3"
   "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" --mailboxes "http://127.0.0.1:${mailbox_port}" \
@@ -173,9 +189,11 @@ for i in $(seq 1 "$replicas"); do
   wait_until 240 3 "provider $i: workload $wid deployed from its sealed spec" \
     bash -c "grep 'pull-path deploy succeeded from a verified tenant-signed spec' '$dir/start.log' | grep -qF '$wid'" \
     || fail "provider $i: workload $wid did not deploy (lease ${leases[$i]}, provider ${accounts[$i]}; see $dir/start.log)"
-  wait_until 120 3 "provider $i: workload $wid active on its Agent" \
-    bash -c "agent_active_workloads '${provider_ids[$i]}' 2>/dev/null | grep -qxF '$wid'" \
-    || fail "provider $i: workload $wid is not active on its Agent (lease ${leases[$i]})"
+  if ! wait_until 120 3 "provider $i: workload $wid active on its Agent" \
+      bash -c "agent_active_workloads '${provider_ids[$i]}' 2>/dev/null | grep -qxF '$wid'"; then
+    diagnose_inactive "$i" "$wid"
+    fail "provider $i: workload $wid is not active on its Agent (lease ${leases[$i]})"
+  fi
 done
 for i in $(seq 1 "$replicas"); do
   printf 'provider %s zone %s lease %s\n' "${accounts[$i]}" "${zones[$i]}" "${leases[$i]}"
