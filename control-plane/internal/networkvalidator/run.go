@@ -222,7 +222,8 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	// (SourceNotLive). RR8: a failed read keeps the last good set, so a single
 	// failed RPC does not refuse every provider for a tick. Before any good read
 	// the set is empty, and nothing is attempted.
-	liveRead, _, err := cfg.Chain.FinalizedLiveProviders(ctx)
+	liveList, err := cfg.Chain.FinalizedLiveList(ctx)
+	liveRead := liveList.Live
 	if err != nil {
 		cfg.Logger.Warn("networkvalidator: could not read live providers; keeping the last good set", "error", err, "live_providers", len(ls.set))
 	}
@@ -235,7 +236,7 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		ls.noteKeys(liveRead, time.Now())
 	}
 	if err == nil && cfg.Challenger != nil && cfg.Challenger.config.Records != nil {
-		cfg.Challenger.config.Records.SetSigningKeys(liveRead)
+		cfg.Challenger.config.Records.SetSigningKeys(liveList)
 	}
 
 	// A validator that asked to leave, or was removed, is still a candidate of
