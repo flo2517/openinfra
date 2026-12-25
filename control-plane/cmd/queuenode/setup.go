@@ -23,6 +23,9 @@ import (
 // its flags and the chain; the tests fill it from files and a fake registry. Both go
 // through openNode, so a test exercises the same start-up as the program.
 type nodeSetup struct {
+	// MaxQueueBytes and MaxTotalBytes are the node's own size settings (see queuenode.Config).
+	MaxQueueBytes int64
+	MaxTotalBytes int64
 	// TLS is the listener's TLS 1.3 configuration (ADR-084 Amendment 3). Required off loopback.
 	TLS *tls.Config
 	// PublicListen is the --listen-public option (QG123): off by default.
@@ -126,6 +129,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	}
 	node, err := queuenode.New(queuenode.Config{
 		Enabled: true, ListenAddr: s.ListenAddr, TLS: s.TLS, PublicListen: s.PublicListen, Store: store, Leases: s.Leases,
+		MaxQueueBytes: s.MaxQueueBytes, MaxTotalBytes: s.MaxTotalBytes,
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
 		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
 		PresentKey: s.PresentKey,
