@@ -133,7 +133,7 @@ func (r *PostgresRegistry) GetProvider(ctx context.Context, providerID string) (
 }
 
 func (r *PostgresRegistry) ListActive(ctx context.Context) ([]RegisteredProvider, error) {
-	rows, err := r.pool.Query(ctx, `SELECT provider_id, public_key, COALESCE(present_public_key, public_key), key_checked_at, protocol_version, agent_version, COALESCE(agent_endpoint, '') FROM providers WHERE status = $1 AND composite_key_pending = false AND key_in_force_unknown = false AND NOT (present_public_key IS NOT NULL AND present_public_key <> public_key) ORDER BY provider_id`, int16(sharedv1.NodeStatus_NODE_STATUS_ACTIVE))
+	rows, err := r.pool.Query(ctx, `SELECT provider_id, public_key, COALESCE(present_public_key, public_key), key_checked_at, protocol_version, agent_version, COALESCE(agent_endpoint, '') FROM providers WHERE status = $1 AND composite_key_pending = false AND key_in_force_unknown = false ORDER BY provider_id`, int16(sharedv1.NodeStatus_NODE_STATUS_ACTIVE))
 	if err != nil {
 		return nil, err
 	}

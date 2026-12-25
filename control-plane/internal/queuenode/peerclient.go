@@ -139,5 +139,45 @@ func (p *GRPCPeer) Read(ctx context.Context, q RepairQuery) ([]RepairBody, error
 	return out, nil
 }
 
+// Settled asks the peer for the states of a range (ADR-084 Amendment 5). The answer is decoded here and checked
+// by the asker, never trusted as it comes.
+func (p *GRPCPeer) Settled(ctx context.Context, q SettledQuery) (SettledAnswer, error) {
+	req := &queuev1.SettledStateRequest{QueueId: q.QueueID, ProducerKey: q.Producer[:], FromSequence: q.From,
+		Count: uint32(q.Count), Challenge: q.Challenge[:], ReplicaSet: q.ReplicaSet, ReplicaCertificate: q.Certificate}
+	sctx, err := p.sign(ctx, PathSettledState, req)
+	if err != nil {
+		return SettledAnswer{}, err
+	}
+	resp, err := p.client.SettledState(sctx, req)
+	if err != nil {
+		return SettledAnswer{}, err
+	}
+	var a SettledAnswer
+	copy(a.Key[:], resp.ReplicaKey)
+	copy(a.Provider[:], resp.Provider)
+	a.Height = resp.Height
+	a.First = resp.FirstRetained
+	a.Certificate = resp.ReplicaCertificate
+	a.Signature = resp.Signature
+	for _, e := range resp.Entries {
+		l := queuestore.SettledLine{Sequence: e.Sequence, Held: e.Held}
+		if e.Held && len(e.EntryHash) == 32 {
+			copy(l.Hash[:], e.EntryHash)
+		}
+		for _, c := range e.Consumers {
+			l.States = append(l.States, byte(c.State))
+		}
+		a.Lines = append(a.Lines, l)
+	}
+	if len(resp.Entries) > 0 {
+		for _, c := range resp.Entries[0].Consumers {
+			var acc [32]byte
+			copy(acc[:], c.Consumer)
+			a.Consumers = append(a.Consumers, acc)
+		}
+	}
+	return a, nil
+}
+
 // Provider is the provider account the peer was dialed for.
 func (p *GRPCPeer) Provider() [32]byte { return p.provider }
