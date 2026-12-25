@@ -173,9 +173,18 @@ for _ in $(seq 1 40); do
   sleep 6
 done
 [[ "$lease_a" =~ ^[0-9]+$ ]] || fail "row A: the signed policy lease was never accepted (see $test_dir/submit-A.out)"
+workload_a="$(sed -n 's/^workload_id: *//p' "$test_dir/submit-A.out" | head -1 | tr -d '[:space:]')"
 if grep -q "did not answer" "$test_dir/submit-A.out"; then fail "row A: a mailbox was named as not answering with all three up"; fi
 fund_lease "$lease_a" "$agent_account" A
-log "1. row A: the signed policy lease $lease_a was accepted with all three mailboxes up"
+# The order is accepted; the row passes only when the signed image really runs (RUNNING means a container id is set).
+if [[ -n "$workload_a" ]]; then
+  wait_until 300 5 "row A: the signed workload to be RUNNING" \
+    bash -c "[ \"\$(psql_exec \"SELECT state FROM workloads WHERE workload_id='$workload_a';\" | tr -d '[:space:]')\" = RUNNING ]" \
+    || fail "row A: the signed workload did not reach RUNNING (see $agent_dir/start.log)"
+else
+  fail "row A: could not read the workload id from the submit output"
+fi
+log "1. row A: the signed policy lease $lease_a was accepted with all three mailboxes up, and its container is RUNNING"
 
 # Row B: stop one mailbox; the policy is still accepted on two of three, and the stopped one is named.
 kill "$mailbox_pid_a" >/dev/null 2>&1 || true
@@ -202,4 +211,23 @@ if lease_d="$(submit_policy D "$tenant_key_id" "$unknown_account" "$mailbox_csv"
 fi
 log "4. row D: a policy for an unregistered provider was refused before payment"
 
-log "suite 116-image-signer-policy passed (rows A, B, C, D; the stop refund is not covered here)"
+# Row E: the provider turns enforcement off and restarts. Its last statement is taken back, so a new order
+# with the policy is refused before payment, whether the statement is withdrawn or says "no".
+kill "$(cat "$agent_dir/agent.pid")" >/dev/null 2>&1 || true
+sleep 3
+unset OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE
+off_pid_before="$(wc -l <"$agent_dir/start.log")"
+start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "$mailbox_csv" >/dev/null \
+  || fail "row E: the Agent did not restart with enforcement off"
+wait_until 240 5 "row E: the withdrawal to be published" \
+  bash -c "tail -n +$off_pid_before '$agent_dir/start.log' | grep -q 'the last statement is taken back'" \
+  || fail "row E: the Agent did not take its statement back after the restart"
+sleep 30
+if lease_e="$(submit_policy E "$tenant_key_id" "$agent_account" "$mailbox_csv")"; then
+  fail "row E: an order with the policy was accepted after enforcement was switched off (lease $lease_e)"
+fi
+grep -qE 'does not enforce|newest valid statement|no mailbox returned a valid statement' "$test_dir/submit-E.out" \
+  || fail "row E: refused, but not for the enforcement reason (see $test_dir/submit-E.out)"
+log "5. row E: after the switch went off and the Agent restarted, the order with the policy was refused before payment"
+
+log "suite 116-image-signer-policy passed: rows A (RUNNING), B, C, D, E; the stop refund is proven in its own suite and not repeated here"
