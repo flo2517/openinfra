@@ -1266,7 +1266,12 @@ mod caller_tests {
     /// stopped server is removed, so a failure shows why it stopped.
     fn server_report(id: &str) -> String {
         let state = std::process::Command::new("docker")
-            .args(["inspect", "-f", "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}", id])
+            .args([
+                "inspect",
+                "-f",
+                "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}",
+                id,
+            ])
             .output()
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .unwrap_or_else(|error| format!("(inspect failed: {error})"));
@@ -1300,11 +1305,17 @@ mod caller_tests {
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
                 .unwrap_or(false);
             if !running {
-                panic!("the server stopped before it answered: {}", server_report(id));
+                panic!(
+                    "the server stopped before it answered: {}",
+                    server_report(id)
+                );
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        panic!("the server did not answer within a minute: {}", server_report(id));
+        panic!(
+            "the server did not answer within a minute: {}",
+            server_report(id)
+        );
     }
 
     /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
@@ -1317,7 +1328,9 @@ mod caller_tests {
         let state = real_state();
         // Its own tenant: the network name follows the tenant, so tests must not share one.
         let tenant = TenantAccount::from_committed_lease([11u8; 32]);
-        let _ = engine.remove_tenant_network(TenantAccount::from_committed_lease([11u8; 32])).await;
+        let _ = engine
+            .remove_tenant_network(TenantAccount::from_committed_lease([11u8; 32]))
+            .await;
         let (e, a) = (live_epoch(), policy_on());
         let st = store("real-restart");
         let (inst, fence) = place_real(
@@ -1335,8 +1348,10 @@ mod caller_tests {
         .expect("placed")
         .expect("a database");
         // The Agent starts a database through its start, not at placement: placement only creates it.
-        start(&engine, &st, &fence, &inst, 1).await.expect("the server starts");
-        
+        start(&engine, &st, &fence, &inst, 1)
+            .await
+            .expect("the server starts");
+
         wait_server_ready(&inst.container_id);
         assert_server_is_unprivileged(&inst.container_id);
         let restarted = std::process::Command::new("docker")
@@ -1359,7 +1374,9 @@ mod caller_tests {
         let state = real_state();
         // Its own tenant, cleared first (see the restart test).
         let tenant = TenantAccount::from_committed_lease([12u8; 32]);
-        let _ = engine.remove_tenant_network(TenantAccount::from_committed_lease([12u8; 32])).await;
+        let _ = engine
+            .remove_tenant_network(TenantAccount::from_committed_lease([12u8; 32]))
+            .await;
         let (e, a) = (live_epoch(), policy_on());
         let setup_name = format!(
             "openinfra-pgsetup-{}",
@@ -1419,8 +1436,10 @@ mod caller_tests {
         .expect("the killed setup is set up again")
         .expect("a database");
         // The Agent starts a database through its start, not at placement: placement only creates it.
-        start(&engine, &st, &fence, &inst, 1).await.expect("the server starts");
-        
+        start(&engine, &st, &fence, &inst, 1)
+            .await
+            .expect("the server starts");
+
         wait_server_ready(&inst.container_id);
         assert_server_is_unprivileged(&inst.container_id);
         engine.remove(&inst.container_id).await.unwrap();
@@ -6257,4 +6276,3 @@ fn serving_login_over_tls_through_the_access_file() {
     );
     let _ = std::fs::remove_dir_all(&pki);
 }
-

@@ -452,7 +452,11 @@ pub async fn run_setup(
 
 /// The owner, group and mode of the setup's secret and init files, and the user it runs as, read inside a
 /// container with the same mounts and user. Only names and modes are listed, never file contents.
-async fn setup_listing(engine: &dyn ContainerEngine, setup: &ContainerSpec, volume: &str) -> String {
+async fn setup_listing(
+    engine: &dyn ContainerEngine,
+    setup: &ContainerSpec,
+    volume: &str,
+) -> String {
     let mut diag = setup.clone();
     diag.name = format!(
         "openinfra-pgdiag-{}",
@@ -473,7 +477,9 @@ async fn setup_listing(engine: &dyn ContainerEngine, setup: &ContainerSpec, volu
         .await
         .is_ok()
     {
-        let _ = engine.wait_exit(&id, std::time::Duration::from_secs(30)).await;
+        let _ = engine
+            .wait_exit(&id, std::time::Duration::from_secs(30))
+            .await;
         out = engine
             .log_tail(&id, 80)
             .await
@@ -1403,7 +1409,8 @@ mod setup_failure_tests {
         let tail = masked_tail("initdb ok\nPASSWORD_FILE=/run/x\nsecond line");
         assert_eq!(tail, "initdb ok\nPASSWORD [value masked]\nsecond line");
         // A path and a reason stay readable, even when they name the secrets folder or a certificate.
-        let reason = "FATAL:  could not load server certificate file \"/run/openinfra/secrets/server.crt\"";
+        let reason =
+            "FATAL:  could not load server certificate file \"/run/openinfra/secrets/server.crt\"";
         assert_eq!(masked_tail(reason), reason);
         // Every label that can carry a value hides the value, wherever it sits on the line.
         assert_eq!(masked_tail("secret: abc123"), "secret [value masked]");
