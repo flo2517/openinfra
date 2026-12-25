@@ -216,8 +216,13 @@ func runLogs(args []string) error {
 
 // logReport is what the reader knows about a stream after reading it.
 type logReport struct {
-	// SilentNodes are the nodes that did not serve their heads in this read (SG113, option a).
+	// SilentNodes are the nodes that did not serve their heads in this read (SG113): unanswered, or listed
+	// a head and did not give it.
 	SilentNodes []string
+	// NodeHeight is the highest head of this stream each node served and the chain confirms in this read (SG115).
+	NodeHeight map[string]uint64
+	// HeadExplained is set by the progress check when the head regression is explained by silent holders.
+	HeadExplained bool
 	// Gaps are the ranges every verified batch declared as not recorded, in order.
 	Gaps []observationbatch.Gap
 	// Spans are the verified batches, with their links, for the progress check.
@@ -492,10 +497,6 @@ const maxHeadFileBytes = 64 * 1024
 
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
 
-// headTriesPerSegment bounds how many head files of one segment the reader opens, so that junk
-// names cannot make it read the whole folder (SG19).
-const headTriesPerSegment = 12
-
 // headsKept is how many heads per segment the reader fetches and verifies: the newest few. Older
 // heads stay in the store (SG17); the reader does not download or verify all of them.
 const headsKept = 3
@@ -544,8 +545,10 @@ func readHeadsKeyed(dir string, leaseID uint64, stream observationbatch.Stream, 
 		// first, until headsKept heads verify, with a bound on the tries.
 		sort.Slice(list, func(i, j int) bool { return list[i].height > list[j].height })
 		kept := 0
-		for tries, c := range list {
-			if kept == headsKept || tries == headTriesPerSegment {
+		// No bound on the tries: the download is bounded per node by selectHeadCopies (SG117), and a name
+		// that does not verify does not use up the heads after it. Only the heads kept are capped.
+		for _, c := range list {
+			if kept == headsKept {
 				break
 			}
 			head, ok, err := readVerifiedHead(dir, c.name, signer, genesis, leaseID, stream)

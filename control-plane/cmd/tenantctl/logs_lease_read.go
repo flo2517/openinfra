@@ -225,19 +225,21 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 // bound the batch reader uses when it goes down the names until enough heads verify.
 const headReadLimit = 12
 
-// selectHeadCopies keeps the copies of the newest head names of each stream and segment, across the nodes,
-// and drops the older ones before any download (SG112). Batches are not touched.
+// selectHeadCopies keeps, for each node, the newest head names of each stream and segment, and drops the
+// older ones before any download (SG112, SG117). The limit is per node: one node that lists junk names
+// cannot push the other nodes' heads out. Batches are not touched.
 func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
-	names := map[string][]string{}
+	names := map[string][]string{} // group + node -> head names
 	for _, c := range copies {
 		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
 			continue
 		}
 		group := c.Name[:strings.LastIndex(c.Name, "/")]
-		names[group] = append(names[group], c.Name)
+		key := group + "\x00" + c.Node
+		names[key] = append(names[key], c.Name)
 	}
 	keep := map[string]bool{}
-	for _, list := range names {
+	for key, list := range names {
 		sort.Sort(sort.Reverse(sort.StringSlice(list)))
 		seen := map[string]bool{}
 		for _, n := range list {
@@ -248,16 +250,55 @@ func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
 				break
 			}
 			seen[n] = true
-			keep[n] = true
+			keep[key+"\x00"+n] = true
 		}
 	}
 	var out []leaseCopy
 	for _, c := range copies {
-		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) || keep[c.Name] {
+		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
+			out = append(out, c)
+			continue
+		}
+		group := c.Name[:strings.LastIndex(c.Name, "/")]
+		if keep[group+"\x00"+c.Node+"\x00"+c.Name] {
 			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// serverHeights is the highest head of a stream each node served in this read, counting only heads that verify
+// under the key in force, name the stream and lease, and are on the chain (SG115). Heads above the finalized
+// height are not counted: their block cannot be checked yet.
+func serverHeights(contents leaseContents, label string, signer []byte, genesis [32]byte, leaseID uint64, stream observationbatch.Stream, finalized uint64, rpc queueregistry.RPC) (map[string]uint64, error) {
+	out := map[string]uint64{}
+	for _, named := range contents.Names {
+		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) || strings.Split(named.Name, "/")[2] != label {
+			continue
+		}
+		for _, v := range named.Versions {
+			h, err := observationbatch.DecodeHead(v.Data)
+			if err != nil || observationbatch.VerifyHead(signer, h) != nil || h.Genesis != genesis || h.LeaseID != leaseID || h.Stream != stream {
+				continue
+			}
+			if !headNameMatches(named.Name, h, stream) || h.Height > finalized {
+				continue
+			}
+			ok, err := headOnChain(rpc, h)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			for _, node := range v.Nodes {
+				if h.Height > out[node] {
+					out[node] = h.Height
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // headGapNodes names the nodes that did not serve a head this run: the nodes that did not answer the
@@ -272,8 +313,11 @@ func headGapNodes(contents leaseContents, unanswered []string) []string {
 		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
 			continue
 		}
-		for _, n := range named.Unserved {
-			set[n] = true
+		// A copy that was too large, or failed its check, is not a head the node gave (SG115).
+		for _, list := range [][]string{named.Unserved, named.TooLarge, named.Rejected} {
+			for _, n := range list {
+				set[n] = true
+			}
 		}
 	}
 	var out []string
@@ -350,7 +394,17 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []strin
 			incomplete = append(incomplete, fmt.Sprintf("%s: the nodes did not serve their heads: %s; progress is saved with the others' heads and the nodes are named", label, strings.Join(headGaps, ", ")))
 		}
 		report.SilentNodes = headGaps
-		if err := applyProgress(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr); err != nil {
+		nodeHeight, err := serverHeights(contents, label, sig.signers[0].composite, sig.genesis, sig.leaseID, stream, finalized, rpc)
+		if err != nil {
+			hard = keepFirst(hard, err)
+			continue
+		}
+		report.NodeHeight = nodeHeight
+		notes, err := applyProgressNotes(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr)
+		for _, note := range notes {
+			incomplete = append(incomplete, label+": "+note)
+		}
+		if err != nil {
 			hard = keepFirst(hard, err)
 		}
 	}
