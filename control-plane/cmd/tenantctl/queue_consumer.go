@@ -69,8 +69,10 @@ func (r consumerRecord) holdsNothing() bool {
 
 // requireRecordAfterRotation refuses a read or an ack with a keystore that a rotation made when that keystore has no
 // read record: a new record would forget what was acknowledged and the quorum. The refusal names the missing file.
-// --first-read says this queue has never been read with this keystore (QG243).
-func requireRecordAfterRotation(walletPath, recPath string, firstRead bool) error {
+// The rotation marker beside the keystore is the first answer; when it is missing (a keystore copied without it), the
+// chain's answer is asked, before any node is (QG245). --first-read says this queue has never been read by this
+// account, with any earlier key (QG243, QG246).
+func requireRecordAfterRotation(walletPath, recPath string, firstRead bool, rotatedOnChain func() (bool, error)) error {
 	if firstRead {
 		return nil
 	}
@@ -85,10 +87,16 @@ func requireRecordAfterRotation(walletPath, recPath string, firstRead bool) erro
 	if err != nil {
 		return err
 	}
-	if marker == nil {
+	rotated := marker != nil
+	if !rotated && rotatedOnChain != nil {
+		if rotated, err = rotatedOnChain(); err != nil {
+			return fmt.Errorf("refused: cannot tell whether this keystore came from a rotation, so the read record cannot be checked: %w", err)
+		}
+	}
+	if !rotated {
 		return nil
 	}
-	return fmt.Errorf("refused: there is no read record for this queue at %s, and this keystore came from a rotation. Move the record from the old keystore (keys rotate names it), or pass --first-read if this queue has never been read with this keystore", recPath)
+	return fmt.Errorf("refused: there is no read record for this queue at %s, and this keystore came from a rotation. Move the record from the old keystore (keys rotate names it), or pass --first-read if this queue has never been read by this account, with any earlier key", recPath)
 }
 
 // consumerRecordPath names the record beside the wallet, per queue, as the

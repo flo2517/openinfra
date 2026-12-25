@@ -370,7 +370,7 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		return fmt.Errorf("refusing: %w", err)
 	}
 	recPath := consumerRecordPath(f.wallet, queueBytes)
-	if err := requireRecordAfterRotation(f.wallet, recPath, f.firstRead); err != nil {
+	if err := requireRecordAfterRotation(f.wallet, recPath, f.firstRead, rotatedOnChainCheck(f)); err != nil {
 		return err
 	}
 	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
