@@ -229,6 +229,11 @@ row5_key_rotation() {
   local rotate_out
   cp "$test_dir/statement" "$test_dir/statement-old" || return 1
   stop_log_agent || { log "row 5: the log Agent did not stop before the rotation"; return 1; }
+  # The rotation is signed by the provider account, so the account needs fees (as suite 112 does).
+  local log_account
+  log_account="$(cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$log_account:suite107-rotation" >/dev/null || { log "row 5: could not top up the log Agent's account"; return 1; }
   rotate_out="$(cd "$log_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_BIN_DIR/agent-cli" rotate-key 2>&1)" \
     || { echo "$rotate_out" >&2; log "row 5: rotate-key failed"; return 1; }
   grep -q "^Rotated: the provider account" <<<"$rotate_out" \
