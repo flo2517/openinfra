@@ -146,14 +146,20 @@ submit_workload() {
     --yes >"$out.escrow" 2>&1 || { cat "$out.escrow" >&2; fail "the escrow of $wid could not be funded"; }
 }
 
-# Waits until the Agent's own log shows the workload deployed from its sealed spec, and the workload is RUNNING.
+# A chain-submitted workload has no row in the Control Plane's workloads table, so its state is read
+# from this Agent's own heartbeat: the workloads it counts against its maximum (as suite 10 does).
+runs_on_agent() {
+  agent_active_workloads "$provider_id" 2>/dev/null | grep -qxF "$1"
+}
+
+# Waits until the Agent's own log shows the workload deployed from its sealed spec, and the Agent counts it.
 wait_running() {
   local wid="$1" log_file="$2"
   wait_until 240 3 "workload $wid to deploy from its sealed spec" \
     bash -c "grep 'pull-path deploy succeeded from a verified tenant-signed spec' '$log_file' | grep -qF '$wid'" \
     || fail "workload $wid did not deploy (see $log_file)"
-  wait_until 120 3 "workload $wid to be RUNNING" workload_state_is "$wid" RUNNING \
-    || fail "workload $wid is $(workload_state "$wid"), not RUNNING"
+  wait_until 120 3 "workload $wid to be held by this Agent as RUNNING" runs_on_agent "$wid" \
+    || fail "workload $wid is not held by this Agent (heartbeat: $(agent_active_workloads "$provider_id" 2>&1 | tr '\n' ' '))"
 }
 
 seed_a="$test_dir/tenant-a.key"
@@ -193,7 +199,7 @@ log "the rotated Agent joined again by itself and its heartbeat is accepted"
 
 # -- 5. the lease from before the rotation is still followed ------------------------
 
-workload_state_is "$wid_a" RUNNING || fail "workload $wid_a left RUNNING after the rotation: $(workload_state "$wid_a")"
+runs_on_agent "$wid_a" || fail "workload $wid_a is no longer held by this Agent after the rotation"
 log "workload $wid_a is still RUNNING on lease $lease_a after the rotation"
 
 # -- 6. a new deploy after the rotation ---------------------------------------------
