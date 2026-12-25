@@ -12,6 +12,9 @@ func (s *Store) WindowSettled(queueID []byte, producer [32]byte, consumers [][32
 		if c == nil || seq < c.firstSeq || seq > c.tipSeq {
 			continue
 		}
+		if s.freedElsewhere[freedKey{queue: qh, producer: producer, seq: seq}] {
+			continue // rule 4: freed elsewhere counts as settled for the free, so the window needs no asking
+		}
 		for _, con := range consumers {
 			st := s.leases[leaseKey{queue: qh, producer: producer, consumer: con, seq: seq}]
 			if st == nil || (!st.acked && !st.dead) {

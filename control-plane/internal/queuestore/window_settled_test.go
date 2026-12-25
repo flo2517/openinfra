@@ -75,3 +75,30 @@ func TestSkipSettledWindowsCrossesSettledWindowsAndStopsAtAHole(t *testing.T) {
 		t.Fatalf("the cursor must stay within the chain after wrapping: %d", cursor)
 	}
 }
+
+// Rule 4 entries count as settled for the window: a window whose held entries are all freed elsewhere needs no asking.
+func TestWindowSettledCountsFreedElsewhereEntries(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	cf := cfg(dir, c)
+	cf.MaxSegmentBytes = 200
+	cf.Retention = 24 * time.Hour
+	a := [32]byte{21}
+	cf.Consumers = func([]byte) [][32]byte { return [][32]byte{a} }
+	cf.BlockHeight = func() uint64 { return 100 }
+	s, _ := Open(cf)
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 4, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	consumers := [][32]byte{a}
+	if s.WindowSettled(queueID, producer(), consumers, 1, 4) {
+		t.Fatal("nothing is settled or freed yet: the window must be asked")
+	}
+	for n := uint64(1); n <= 4; n++ {
+		if _, err := s.MarkFreedElsewhere(queueID, producer(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !s.WindowSettled(queueID, producer(), consumers, 1, 4) {
+		t.Fatal("every held entry is freed elsewhere: the window needs no asking")
+	}
+}
