@@ -542,4 +542,66 @@ set -e
 [[ "$stop3b_rc" == "0" ]] || { cat "$test_dir/tenant-stop-3b.out" >&2; fail "row 3b: the stop of lease $lease2 did not complete"; }
 wait_until 300 10 "no VMM is left after lease $lease2" vmm_gone || fail "row 3b: a VMM is still running after the stop"
 
+# --- row 2e (ADR-078 Amendment 3): the disk is billed at the image's virtual size, never the order ---
+# Runs last and alone: the VM of row 3b is stopped, so one VM runs at a time on this Agent. The Agent
+# bills the qcow2 virtual size (min with the order). The order is set six GiB above that size, storage
+# is the only priced item (1 per GiB-second), and the charge must match the virtual size times the time
+# the VM ran, within 90 s on each side (the usage sampling interval). Billing the order instead turns red.
+vsize_bytes="$(python3 -c 'import struct,sys; print(struct.unpack(">Q", open(sys.argv[1],"rb").read(32)[24:32])[0])' "$image_dir/www/ubuntu.qcow2")" \
+  || fail "row 2e: cannot read the qcow2 virtual size of the image"
+GIB_BYTES=1073741824
+order_gb=$(( (vsize_bytes + GIB_BYTES - 1) / GIB_BYTES + 6 ))
+disk_workload="$(uuidgen)"
+disk_out="$test_dir/tenant-disk-submit.out"
+set +e
+"$tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --vm-image-url "$vm_url" --vm-image-sha256 "$vm_sha" --requires-vm \
+  --workload-id "$disk_workload" \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb "$order_gb" \
+  --duration-blocks 20000 \
+  --wait-secs 300 >"$disk_out" 2>&1
+disk_rc=$?
+set -e
+[[ "$disk_rc" == "0" ]] || { cat "$disk_out" >&2; fail "row 2e: tenantctl submit failed (rc=$disk_rc)"; }
+disk_lease="$(sed -n 's/^lease: *//p' "$disk_out" | head -1)"
+[[ "$disk_lease" =~ ^[0-9]+$ ]] || fail "row 2e: tenantctl did not report a lease id (see $disk_out)"
+"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-disk-escrow" >"$test_dir/fund-disk.out" 2>&1 \
+  || { cat "$test_dir/fund-disk.out" >&2; fail "row 2e: could not fund the tenant for the escrow"; }
+"$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$disk_lease" --provider "$agent_account" \
+  --max-charge 10000000 --price-cpu 0 --price-ram 0 --price-storage 1 --price-network 0 --schema 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb "$order_gb" --network-mb-per-second 0 --yes >"$test_dir/escrow-disk.out" 2>&1 \
+  || { cat "$test_dir/escrow-disk.out" >&2; fail "row 2e: the escrow of lease $disk_lease could not be funded"; }
+wait_until 240 10 "the VM of lease $disk_lease runs" vm_running \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the VM of lease $disk_lease did not start"; }
+disk_t0="$(date +%s)"
+sleep 240
+set +e
+"$E2E_BIN_DIR/tenantctl" stop --wallet "$tenant_seed" --chain "$chain_rpc" --lease-id "$disk_lease" --wait-secs 300 >"$test_dir/tenant-stop-2e.out" 2>&1
+stop2e_rc=$?
+set -e
+[[ "$stop2e_rc" == "0" ]] || { cat "$test_dir/tenant-stop-2e.out" >&2; fail "row 2e: the stop of lease $disk_lease did not complete"; }
+disk_t1="$(date +%s)"
+disk_window=$(( disk_t1 - disk_t0 ))
+disk_charged=0
+disk_charge_known() {
+  local st ch
+  read -r st ch < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$disk_lease" 2>/dev/null) || return 1
+  disk_charged="${ch:-0}"
+  [[ "$disk_charged" -gt 0 ]]
+}
+wait_until 300 10 "lease $disk_lease is charged on chain" disk_charge_known \
+  || fail "row 2e: lease $disk_lease was never charged for its disk"
+log "row 2e: virtual=${vsize_bytes} bytes order=${order_gb} GiB window=${disk_window} s charged=${disk_charged}"
+awk -v c="$disk_charged" -v v="$vsize_bytes" -v g="$GIB_BYTES" -v w="$disk_window" -v o="$order_gb" \
+  'BEGIN {
+     vgib = v / g; lo = vgib * (w - 90); hi = vgib * (w + 90); ordered_lo = o * (w - 90);
+     if (hi >= ordered_lo) { print "row 2e: bounds overlap the order" > "/dev/stderr"; exit 2 }
+     exit !(c >= lo && c <= hi)
+   }' \
+  || fail "row 2e: the disk charge $disk_charged is not the virtual size times the window (order $order_gb GiB)"
+log "row 2e: the disk is billed at the virtual size, not at the order"
+
 row4_vms_off
