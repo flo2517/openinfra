@@ -24,7 +24,7 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 
 FEE_BUDGET_UNITS="${FEE_BUDGET_UNITS:-10000000}"
-MAX_CHARGE=300
+MAX_CHARGE=100000000  # far above any fee, so a lost escrow cannot pass as a fee
 
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane
@@ -66,6 +66,28 @@ balances() {
 }
 free_of() { balances | sed -n 's/^free: //p'; }
 reserved_of() { balances | sed -n 's/^reserved: //p'; }
+
+# refund_accounts_balance: the tenant's accounts after the stop, against what was held.
+#   args: deposit escrow reserved_before_stop reserved_after_stop reserved_at_start free_before_stop free_after_stop fee_budget
+# Passes only if the stop released exactly the deposit plus the escrow, the reserved balance is back to
+# where it was before the submit, and the stop's own fee (what the free balance lost beyond the
+# release) is within the budget. Returns 1 with a reason otherwise.
+refund_accounts_balance() {
+  local deposit="$1" escrow="$2" reserved_before_stop="$3" reserved_after_stop="$4" reserved_at_start="$5"
+  local free_before_stop="$6" free_after_stop="$7" budget="$8"
+  local released=$(( reserved_before_stop - reserved_after_stop ))
+  if (( released != deposit + escrow )); then
+    echo "the stop released $released, not the deposit $deposit plus the escrow $escrow"; return 1
+  fi
+  if (( reserved_after_stop != reserved_at_start )); then
+    echo "the reserved balance is $reserved_after_stop, not back to $reserved_at_start"; return 1
+  fi
+  local fee=$(( released - (free_after_stop - free_before_stop) ))
+  if (( fee < 0 || fee > budget )); then
+    echo "the stop's fee is $fee, outside 0..$budget"; return 1
+  fi
+  return 0
+}
 
 # --- the mailbox and the chain spec -------------------------------------------------------------
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
@@ -164,6 +186,7 @@ wait_until 900 15 "the finalized head to reach block $free_block" \
 # --- 4. run the stop exactly as status printed it -------------------------------------------------
 free_before_stop="$(free_of)"
 reserved_before_stop="$(reserved_of)"
+provider_before="$("$tenantctl" account balance --account "$provider_on_lease" --chain "$chain_rpc" | sed -n 's/^free: //p')"
 read -r -a stop_words <<< "${stop_cmd//<seed>/$tenant_seed}"
 stop_out="$test_dir/stop.out"
 "$tenantctl" stop "${stop_words[@]}" >"$stop_out" 2>&1 || { cat "$stop_out" >&2; fail "the advised stop failed"; }
@@ -173,16 +196,13 @@ log "3. the advised stop cancelled lease $lease"
 # --- 5. the accounts balance exactly ----------------------------------------------------------------
 free_after_stop="$(free_of)"
 reserved_after_stop="$(reserved_of)"
-released=$(( reserved_before_stop - reserved_after_stop ))
-(( released == deposit + escrow_held )) \
-  || fail "the stop released $released, not the deposit $deposit plus the escrow $escrow_held"
-(( reserved_after_stop == reserved_before )) \
-  || fail "the reserved balance is $reserved_after_stop, not back to $reserved_before"
-stop_fee=$(( deposit + escrow_held - (free_after_stop - free_before_stop) ))
-(( stop_fee >= 0 && stop_fee <= FEE_BUDGET_UNITS )) \
-  || fail "the stop's fee is $stop_fee, outside 0..$FEE_BUDGET_UNITS (free $free_before_stop -> $free_after_stop)"
+provider_after="$("$tenantctl" account balance --account "$provider_on_lease" --chain "$chain_rpc" | sed -n 's/^free: //p')"
+check_out="$(refund_accounts_balance "$deposit" "$escrow_held" "$reserved_before_stop" "$reserved_after_stop" "$reserved_before" \
+  "$free_before_stop" "$free_after_stop" "$FEE_BUDGET_UNITS")" || fail "the accounts do not balance: $check_out"
+[[ "$provider_after" == "$provider_before" ]] \
+  || fail "the provider's free balance moved on the stop: $provider_before -> $provider_after"
 escrow_state="$("$tenantctl" escrow status --chain "$chain_rpc" --lease "$lease")"
 printf '%s\n' "$escrow_state" | grep -q 'escrow Refunded' \
   || { printf '%s\n' "$escrow_state" >&2; fail "the escrow of lease $lease is not Refunded"; }
-log "4. reserved back to $reserved_before; released $released = deposit $deposit + escrow $escrow_held; the stop's fee $stop_fee; the escrow is Refunded"
+log "4. the stop released the deposit $deposit and the escrow $escrow_held exactly; the reserved balance is back to $reserved_before; the provider's balance did not move; the escrow is Refunded"
 log "suite 114 passed"

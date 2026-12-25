@@ -96,21 +96,31 @@ func runAccountBalance(args []string, stdout io.Writer) error {
 	walletPath := fs.String("wallet", "", "the tenant's wallet seed file or keystore")
 	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
+	accountHex := fs.String("account", "", "read this account (64 hex digits) instead of a wallet's; no key is needed")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *chainRPC == "" {
-		return errors.New("usage: tenantctl account balance --wallet <file> --chain <json-rpc>")
+	if (*walletPath == "") == (*accountHex == "") || *chainRPC == "" {
+		return errors.New("usage: tenantctl account balance (--wallet <file> | --account <hex32>) --chain <json-rpc>")
 	}
-	seed, err := loadWalletSeed(*walletPath)
-	if err != nil {
-		return err
-	}
-	defer zeroBytes(seed)
-	account, err := tenantclient.AccountFromSeed(seed)
-	if err != nil {
-		return err
+	var account [32]byte
+	if *accountHex != "" {
+		raw, err := hex.DecodeString(*accountHex)
+		if err != nil || len(raw) != 32 {
+			return fmt.Errorf("--account %q is not 32 bytes of hex", *accountHex)
+		}
+		copy(account[:], raw)
+	} else {
+		seed, err := loadWalletSeed(*walletPath)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(seed)
+		account, err = tenantclient.AccountFromSeed(seed)
+		if err != nil {
+			return err
+		}
 	}
 	reader, err := chainReader(*chainRPC, *trustRPC)
 	if err != nil {
