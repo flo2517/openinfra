@@ -386,6 +386,11 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent:50052
       OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # ADR-077: the test stack runs with image layers on, for all its providers. A real provider turns them on
+      # itself (deployments/provider-agent.md). Set OPENINFRA_TEST_IMAGE_LAYERS=false to run this stack with them off.
+      OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR: "${OPENINFRA_TEST_IMAGE_LAYERS:-true}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE: "${OPENINFRA_TEST_IMAGE_LAYERS:-true}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES: "2147483648"
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
@@ -508,6 +513,11 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-2:50052
       OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # ADR-077: the test stack runs with image layers on, for all its providers. A real provider turns them on
+      # itself (deployments/provider-agent.md). Set OPENINFRA_TEST_IMAGE_LAYERS=false to run this stack with them off.
+      OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR: "${OPENINFRA_TEST_IMAGE_LAYERS:-true}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE: "${OPENINFRA_TEST_IMAGE_LAYERS:-true}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES: "2147483648"
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
@@ -585,6 +595,11 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-3:50052
       OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # ADR-077: the test stack runs with image layers on, for all its providers. A real provider turns them on
+      # itself (deployments/provider-agent.md). Set OPENINFRA_TEST_IMAGE_LAYERS=false to run this stack with them off.
+      OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR: "${OPENINFRA_TEST_IMAGE_LAYERS:-true}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE: "${OPENINFRA_TEST_IMAGE_LAYERS:-true}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES: "2147483648"
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
