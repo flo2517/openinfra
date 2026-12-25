@@ -41,6 +41,26 @@ type chainLeases struct {
 	provider [32]byte
 }
 
+// accountKeyInForce reads Keys::CurrentKey at the finalized head: the key that signs for an account after a
+// rotation, or the account itself when it has never rotated. A value that is not 32 bytes is an error.
+func accountKeyInForce(reader *queueregistry.ChainReader) func(account [32]byte) ([32]byte, error) {
+	return func(account [32]byte) ([32]byte, error) {
+		raw, found, err := reader.StorageAtFinalized(blockchainbridge.MapStorageKey("Keys", "CurrentKey", account[:]))
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if !found {
+			return account, nil
+		}
+		if len(raw) != 32 {
+			return [32]byte{}, fmt.Errorf("Keys.CurrentKey is %d bytes, want 32", len(raw))
+		}
+		var key [32]byte
+		copy(key[:], raw)
+		return key, nil
+	}
+}
+
 func (l chainLeases) Consumer(id uint64) ([32]byte, bool) {
 	var out [32]byte
 	raw, found, err := l.reader.StorageAtFinalized(blockchainbridge.LeaseStorageKey(id))
@@ -198,7 +218,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		}
 	}
 	node, store, err := openNode(nodeSetup{
-		PresentKey: presentKey, TLS: tlsServer, PublicListen: *listenPublic,
+		PresentKey: presentKey, AccountKey: accountKeyInForce(reader), TLS: tlsServer, PublicListen: *listenPublic,
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
@@ -213,7 +233,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	// A queue that does not fit is not served, and the others are: it is named in the log and left out of the
 	// repair and the behind check. A queue this node already holds entries for stays open for reads and
 	// acknowledgements, and refuses new entries, when the settings were lowered.
-	for qhex, b := range bundleByQueue {
+	for _, qhex := range startOrder(bundleByQueue, store.QueueBytes) {
+		b := bundleByQueue[qhex]
 		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
 		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
 		if err != nil {

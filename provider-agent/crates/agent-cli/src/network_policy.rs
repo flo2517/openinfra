@@ -61,7 +61,7 @@ fn save_list_warning(path: &std::path::Path, allow: &[Cidr]) {
 fn script(allow: &[Cidr]) -> Result<String> {
     // A host without a readable resolv.conf gets no DNS opening.
     let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    // VH16: the VMs' uid range, the same setting the Agent reads, so its VMMs are refused by uid.
+    // the VMs' uid range, the same setting the Agent reads, so its VMMs are refused by uid.
     let vm_uids = match std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
         // Compose passes the variable empty when no VM backend is set up: that is no range.
         Ok(text) if !text.trim().is_empty() => {

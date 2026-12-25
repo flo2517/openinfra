@@ -1330,6 +1330,53 @@ async fn an_agent_writes_under_a_grant_and_the_tenant_lists_and_reads_it() {
 }
 
 #[tokio::test]
+async fn a_granted_write_is_read_back_by_its_tenant_and_by_no_other_tenant() {
+    // The granted bytes are stored under the tenant the write grant names: that tenant reads the same
+    // bytes with no read grant, and another tenant of the same node reads nothing.
+    let (tenant, composite) = granting_tenant(43);
+    let other = Tenant::new();
+    let agent = Tenant::new();
+    let chain = writable(&agent);
+    let keys = HashMap::from([(tenant.public_key(), composite.short_id())]);
+    let node = node_with_grant_keys(
+        &[&tenant, &other],
+        keys,
+        8,
+        reader_timeouts(),
+        Some(chain.clone()),
+    )
+    .await;
+    let grant = write_grant(
+        &composite,
+        node.public_key,
+        agent.public_key(),
+        (100 * C, 100 * C, 9_000),
+    );
+    let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+    assert_eq!(
+        put_granted(&mut writer, &grant, &batch(1), b"sealed bytes")
+            .await
+            .unwrap(),
+        100
+    );
+    chain.finalized.store(101, Ordering::Relaxed);
+
+    let id = merkle::root(&[merkle::leaf_hash(b"sealed bytes")]).unwrap();
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut owner, id).await.unwrap().1, b"sealed bytes");
+
+    let mut stranger = connect(&node, Some(identity(&other.key))).await.unwrap();
+    match get(&mut stranger, id).await {
+        Err(_) => {}
+        Ok((_, bytes)) => assert!(
+            bytes.is_empty(),
+            "another tenant read {} bytes",
+            bytes.len()
+        ),
+    }
+}
+
+#[tokio::test]
 async fn a_write_grant_holds_only_within_its_terms() {
     let (tenant, composite) = granting_tenant(43);
     let agent = Tenant::new();

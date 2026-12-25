@@ -4,7 +4,8 @@
 //! its holder has, so the Agent never infers a Portal from a CA.
 
 use crate::trusted_file::{read_trusted, TrustedFileError};
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Upper bound on pinned keys, so the set stays small: the ADR-064 endpoint
@@ -22,15 +23,47 @@ pub enum PortalKeyError {
     File(#[source] TrustedFileError),
     #[error("{count} Portal keys configured; the maximum is {MAX_PORTAL_KEYS}")]
     TooMany { count: usize },
+    #[error("control_plane.portals: {0}")]
+    Groups(&'static str),
+}
+
+/// ADR-064 Amendment 2: one Portal, by its pinned keys and the chain account
+/// that signs its leases.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortalGroup {
+    /// The account as 64 hexadecimal characters.
+    pub account: String,
+    pub keys: Vec<String>,
+    /// This Portal's addresses among `control_plane.endpoints`. The Agent sends
+    /// an address only what concerns its account's workloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+}
+
+pub(crate) fn parse_account(value: &str) -> Option<[u8; 32]> {
+    hex::decode(value.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+}
+
+/// On which workloads and volumes a pinned key may act (ADR-064 Amendment 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalRight {
+    /// No account is named: one Portal, as before the amendment.
+    Any,
+    /// Only those of leases whose consumer is this account.
+    Account([u8; 32]),
+    /// None: the key is not pinned.
+    Nobody,
 }
 
 /// The pinned Portal public keys. Empty means no Portal may command the Agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PortalKeys(HashSet<[u8; 32]>);
+pub struct PortalKeys(HashMap<[u8; 32], Option<[u8; 32]>>);
 
 impl PortalKeys {
     pub fn contains(&self, key: &[u8; 32]) -> bool {
-        self.0.contains(key)
+        self.0.contains_key(key)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -42,12 +75,26 @@ impl PortalKeys {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[u8; 32]> {
-        self.0.iter()
+        self.0.keys()
     }
 
     /// The keys of this set that `other` does not hold.
     pub fn not_in<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a [u8; 32]> {
-        self.0.difference(&other.0)
+        self.0.keys().filter(|key| !other.0.contains_key(*key))
+    }
+
+    /// Whether the keys are grouped by the account each Portal signs with.
+    pub fn is_grouped(&self) -> bool {
+        self.0.values().any(Option::is_some)
+    }
+
+    pub fn right_of(&self, key: &[u8; 32]) -> PortalRight {
+        match self.0.get(key) {
+            Some(Some(account)) => PortalRight::Account(*account),
+            Some(None) => PortalRight::Any,
+            None if self.is_empty() || self.is_grouped() => PortalRight::Nobody,
+            None => PortalRight::Any,
+        }
     }
 
     /// The union of the inline list and the optional file. The file holds one
@@ -73,13 +120,53 @@ impl PortalKeys {
         if keys.len() > MAX_PORTAL_KEYS {
             return Err(PortalKeyError::TooMany { count: keys.len() });
         }
+        Ok(Self(keys.into_iter().map(|key| (key, None)).collect()))
+    }
+
+    /// [`Self::load`], or the groups when some are configured. The two forms
+    /// are not mixed: a key outside a group would have no account.
+    pub fn load_with_groups(
+        inline: &[String],
+        file: Option<&Path>,
+        groups: &[PortalGroup],
+    ) -> Result<Self, PortalKeyError> {
+        if groups.is_empty() {
+            return Self::load(inline, file);
+        }
+        if !inline.is_empty() || file.is_some() {
+            return Err(PortalKeyError::Groups(
+                "portal_keys and portal_keys_file cannot be set beside portals",
+            ));
+        }
+        let mut keys = HashMap::new();
+        let mut accounts = HashSet::new();
+        for group in groups {
+            let account = parse_account(&group.account).ok_or(PortalKeyError::Groups(
+                "an account must be 64 hexadecimal characters",
+            ))?;
+            if !accounts.insert(account) {
+                return Err(PortalKeyError::Groups("an account is in two groups"));
+            }
+            if group.keys.is_empty() {
+                return Err(PortalKeyError::Groups("a group has no key"));
+            }
+            for value in &group.keys {
+                let key = parse_key("control_plane.portals", value)?;
+                if keys.insert(key, Some(account)).is_some() {
+                    return Err(PortalKeyError::Groups("a key is listed twice"));
+                }
+            }
+        }
+        if keys.len() > MAX_PORTAL_KEYS {
+            return Err(PortalKeyError::TooMany { count: keys.len() });
+        }
         Ok(Self(keys))
     }
 }
 
 impl FromIterator<[u8; 32]> for PortalKeys {
     fn from_iter<I: IntoIterator<Item = [u8; 32]>>(keys: I) -> Self {
-        Self(keys.into_iter().collect())
+        Self(keys.into_iter().map(|key| (key, None)).collect())
     }
 }
 
@@ -97,6 +184,49 @@ fn parse_key(source_name: &str, value: &str) -> Result<[u8; 32], PortalKeyError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group(account: u8, keys: &[u8]) -> PortalGroup {
+        PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: keys.iter().map(|key| hex::encode([*key; 32])).collect(),
+            endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn groups_give_each_key_its_account() {
+        let keys = PortalKeys::load_with_groups(&[], None, &[group(1, &[10, 11]), group(2, &[20])])
+            .unwrap();
+        assert!(keys.is_grouped());
+        assert_eq!(keys.right_of(&[11; 32]), PortalRight::Account([1; 32]));
+        assert_eq!(keys.right_of(&[20; 32]), PortalRight::Account([2; 32]));
+        assert_eq!(keys.right_of(&[30; 32]), PortalRight::Nobody);
+
+        let flat = PortalKeys::load_with_groups(&[hex::encode([10; 32])], None, &[]).unwrap();
+        assert!(!flat.is_grouped());
+        assert_eq!(flat.right_of(&[10; 32]), PortalRight::Any);
+        assert_eq!(
+            PortalKeys::default().right_of(&[10; 32]),
+            PortalRight::Nobody
+        );
+    }
+
+    #[test]
+    fn ambiguous_groups_are_refused() {
+        for groups in [
+            vec![group(1, &[10]), group(1, &[20])],
+            vec![group(1, &[10]), group(2, &[10])],
+            vec![group(1, &[10, 10])],
+            vec![group(1, &[])],
+        ] {
+            assert!(
+                PortalKeys::load_with_groups(&[], None, &groups).is_err(),
+                "{groups:?}"
+            );
+        }
+        let flat = [hex::encode([10; 32])];
+        assert!(PortalKeys::load_with_groups(&flat, None, &[group(1, &[20])]).is_err());
+    }
 
     fn write_file(path: &Path, contents: &str) {
         std::fs::write(path, contents).unwrap();

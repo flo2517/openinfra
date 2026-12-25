@@ -96,6 +96,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "images" {
 		return runImages(args[1:], os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "logs-grant" {
+		return runLogsGrant(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "object" {
 		return runObject(args[1:], os.Stdout, os.Stderr)
 	}
@@ -202,6 +205,11 @@ func run(args []string) error {
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	logsFlag := flags.Bool("logs", false, "give the workload's log objects a write grant at submit (refused until the log reader's checks are merged)")
+	logDayBytes := flags.Uint64("log-day-bytes", 0, "with --logs: the most bytes the logs may write per day (required, above zero; writing stops at the limit, the workload goes on)")
+	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
+	logKey := flags.String("log-key", "", "with --logs: the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
+	logCopy := flags.String("log-copy", "", "with --logs: where the grant copy is saved (default logs-grant-<lease>.json)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
 	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
@@ -211,6 +219,8 @@ func run(args []string) error {
 	connectAddress := flags.String("database-connect-address", "", "the database's private address, for --database-connect-dir")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
+	var volumeFlags repeatedFlag
+	flags.Var(&volumeFlags, "volume", "a volume to mount, <volume-uuid>:<mount-path> (repeatable): the provider's Agent creates it for your account, and only your leases there can mount it (a container only, not a VM, function or database)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]")
 		flags.PrintDefaults()
@@ -229,6 +239,35 @@ func run(args []string) error {
 	}
 	if *mailboxesRaw == "" {
 		missing = append(missing, "--mailboxes")
+	}
+	if err := logsRefusal(*logsFlag, os.Getenv(logsSwitchVar)); err != nil {
+		return err
+	}
+	if *logsFlag {
+		if err := logsGrantLimits(*logDayBytes, *logTotalBytes); err != nil {
+			return err
+		}
+		if *logKey == "" {
+			return errors.New("--logs needs --log-key (the storage client key seed file)")
+		}
+		if *noDeliver {
+			return errors.New("--logs cannot be combined with --no-deliver: the grant goes to the mailboxes after placement")
+		}
+		if *workloadID == "" || *saltHex == "" {
+			return errors.New("--logs needs --workload-id and --salt-hex: the record of the submit holds them, so a rerun is the same request")
+		}
+		fingerprint, err := logsFingerprint(map[string]any{
+			"image": *image, "vm_image_url": *vmImageURL, "image_layers": *imageLayers,
+			"duration_blocks": *durationBlocks, "cpu_millicores": *cpuMillicores, "ram_mb": *ramMB,
+			"storage_gb": *storageGB, "profile": *profile, "zone": *zone, "min_reputation_bps": *minReputation,
+			"requires_vm": *requiresVM, "egress_mbps": *egressMbps, "gpu_count": *gpuCount,
+		})
+		if err != nil {
+			return err
+		}
+		if err := recordLogsSubmit(logsRecordPath(*workloadID), logsRecord{WorkloadID: *workloadID, Salt: strings.ToLower(*saltHex), Fingerprint: fingerprint}); err != nil {
+			return err
+		}
 	}
 	var function *tenantclient.FunctionInputs
 	if *functionImage != "" || *functionMemoryMB != 0 || *functionMaxDurationMs != 0 {
@@ -363,6 +402,10 @@ func run(args []string) error {
 			return err
 		}
 		imageSignatures = append(imageSignatures, signature)
+	}
+	volumes, err := parseVolumeFlags(volumeFlags)
+	if err != nil {
+		return err
 	}
 	secrets, err := readSecretFlags(secretFlags)
 	if err != nil {
@@ -508,6 +551,7 @@ func run(args []string) error {
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:        workload,
 			Image:             *image,
+			Volumes:           volumes,
 			VM:                vm,
 			ImageLayersDigest: *imageLayers,
 			Function:          function,
@@ -545,6 +589,12 @@ func run(args []string) error {
 	if result.LeaseID != 0 {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
+		if *logsFlag {
+			// The lease goes into the record first, so a rerun never pays for a second lease.
+			if err := markLogsLease(logsRecordPath(*workloadID), result.LeaseID); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: the lease is not in the record: %v\n", err)
+			}
+		}
 	}
 	if result.LeaseID != 0 && *connectDir != "" {
 		if err := recordConnectedLease(*connectDir, result.LeaseID, *connectAddress); err != nil {
@@ -576,6 +626,24 @@ func run(args []string) error {
 	}
 	if !result.DeliveryComplete() {
 		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with the SAME --salt-hex to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)")
+	}
+	if *logsFlag {
+		// The grant goes after placement and after the envelope. A failure here leaves the workload
+		// running: the lease id is printed with the command that issues the grant again.
+		copyPath := *logCopy
+		if copyPath == "" {
+			copyPath = fmt.Sprintf("logs-grant-%d.json", result.LeaseID)
+		}
+		grant := logsGrantOptions{
+			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
+			lease: result.LeaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+		}
+		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", result.LeaseID, err)
+			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d\n",
+				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes)
+			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", result.LeaseID)}
+		}
 	}
 	fmt.Printf("delivered:    %d envelope(s), %d bytes each\n", len(result.Locators), len(result.Envelope))
 	return nil
@@ -766,6 +834,21 @@ func splitLocators(raw string) []string {
 		}
 	}
 	return locators
+}
+
+var volumeSpec = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(/[^:]+)$`)
+
+// parseVolumeFlags reads --volume <volume-uuid>:<mount-path>.
+func parseVolumeFlags(values []string) ([]*agentv1.VolumeAttachment, error) {
+	var volumes []*agentv1.VolumeAttachment
+	for _, value := range values {
+		parts := volumeSpec.FindStringSubmatch(value)
+		if parts == nil {
+			return nil, fmt.Errorf("--volume %q: want <volume-uuid>:</mount/path>, the uuid in lower case", value)
+		}
+		volumes = append(volumes, &agentv1.VolumeAttachment{VolumeId: parts[1], MountPath: parts[2]})
+	}
+	return volumes, nil
 }
 
 // newWorkloadID mints a uuid-v4-shaped workload id (no uuid dependency:

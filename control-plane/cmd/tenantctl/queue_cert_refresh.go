@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,7 +48,7 @@ func refreshReplicaCertificates(ctx context.Context, routes []replicaRoute, gene
 		r := &routes[i]
 		name := fmt.Sprintf("%x", r.entry.Provider[:4])
 		if replies[i].err != nil {
-			fmt.Fprintf(out, "replica %s: the node's certificate could not be read (%v); the file's is used\n", name, replies[i].err)
+			fmt.Fprintf(out, "replica %s: the node's certificate could not be read (%v)%s; the file's is used\n", name, replies[i].err, proxyHint(replies[i].err))
 			continue
 		}
 		c := replies[i].c
@@ -79,4 +81,25 @@ func certificateFromResponse(resp *queuev1.ReplicaCertificateResponse) (queuerep
 	c.IssuedAt = resp.IssuedAt
 	c.NotAfter = resp.NotAfter
 	return c, nil
+}
+
+// proxyHint names the proxy when a replica's TLS handshake may have been cut through one. A certificate our own check
+// refused also reads as a failed handshake, so an error that says it was refused or did not verify gets no hint.
+func proxyHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "authentication handshake failed") {
+		return ""
+	}
+	if strings.Contains(msg, "refused") || strings.Contains(msg, "verify") || strings.Contains(msg, "queuetls:") {
+		return ""
+	}
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		if os.Getenv(k) != "" {
+			return " (the dial goes through the proxy in " + k + "; if that proxy opens TLS, it must pass the replica's through)"
+		}
+	}
+	return ""
 }

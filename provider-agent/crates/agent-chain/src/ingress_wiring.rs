@@ -274,7 +274,7 @@ pub struct PassInput<'a> {
     pub now: u64,
     pub head_block: u64,
     pub private_key: &'a PrivateKey,
-    /// The encryption keys this Agent replaced, newest first (RA10).
+    /// The encryption keys this Agent replaced, newest first.
     pub previous: &'a [PrivateKey],
     pub floors: &'a mut SlotFloors,
     pub ports: &'a mut crate::published_ports::PublishedPorts,

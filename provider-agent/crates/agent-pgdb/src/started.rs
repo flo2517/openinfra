@@ -197,6 +197,10 @@ impl ContainerEngine for GuardedEngine {
         self.inner.ensure_volume(name, size_bytes).await
     }
 
+    async fn kept_volumes(&self) -> Result<Vec<String>, ExecutorError> {
+        self.inner.kept_volumes().await
+    }
+
     async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
         self.inner.remove_volume_securely(name).await
     }

@@ -411,7 +411,7 @@ fn envelope_position(envelope: &sharedv1::EventEnvelope) -> Result<(u64, [u8; 32
 }
 
 /// The signed fields of an envelope, in the form `verify_entry` checks.
-/// Whether the signature of an envelope verifies over its own fields (RA19, RA20).
+/// Whether the signature of an envelope verifies over its own fields.
 async fn entry_verifies(
     identity: &dyn IdentityManager,
     envelope: &sharedv1::EventEnvelope,
@@ -580,7 +580,7 @@ impl Signer {
         format!("{}:{}", self.provider_id, workload_id).into_bytes()
     }
 
-    /// Whether this Agent's outbox holds the entry at this position (RA20).
+    /// Whether this Agent's outbox holds the entry at this position.
     fn outbox_holds(
         &self,
         subject: &[u8],
@@ -598,7 +598,7 @@ impl Signer {
         Ok(envelope_position(&envelope).map_err(Failure::refused_from)? == (sequence, event_id))
     }
 
-    /// Whether a key is this Agent's: its current key, or one it held before a rotation (RA11).
+    /// Whether a key is this Agent's: its current key, or one it held before a rotation.
     async fn is_own_key(&self, key: &[u8; 32]) -> std::result::Result<bool, Failure> {
         let own = decode_own_key(&self.identity)
             .await
@@ -614,7 +614,7 @@ impl Signer {
         Ok(retired.contains(key))
     }
 
-    /// RA19 (#793): the Control Plane already holds this outbox entry: same sequence and id, with a valid
+    /// (#793): the Control Plane already holds this outbox entry: same sequence and id, with a valid
     /// signature under a key of this Agent. The entry is accepted (the head advances) and not sent again.
     async fn held_by_control_plane(
         &self,
@@ -676,7 +676,7 @@ impl Signer {
         }
     }
 
-    /// RA11: an entry signed by a key this Agent has since replaced, and not yet
+    /// an entry signed by a key this Agent has since replaced, and not yet
     /// accepted, is signed again with the key in force before it is sent. Its id
     /// covers neither the signature nor the signer, so its sequence and its chain
     /// position stay as they are.
@@ -702,7 +702,7 @@ impl Signer {
             .as_slice()
             .try_into()
             .map_err(|_| Failure::refused("outbox entry prev_event_hash is not 32 bytes"))?;
-        // RA22 (#793): the anchor must be one the key in force holds at its block; a snapshot keeps its own.
+        // (#793): the anchor must be one the key in force holds at its block; a snapshot keeps its own.
         let chain_anchor = match envelope_anchor(&envelope).map_err(Failure::refused_from)? {
             Some(anchor) if envelope.event_type != SNAPSHOT_JOB => Some(
                 self.anchor_of(&envelope.payload, anchor.lease_id)
@@ -764,7 +764,7 @@ impl Signer {
             .map_err(Failure::transient)?
         {
             let (outbox_job, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
-            // RA19 (#793): an entry the Control Plane already holds, whose answer was lost, is accepted
+            // (#793): an entry the Control Plane already holds, whose answer was lost, is accepted
             // without a second send. The head is read before anything is signed again.
             let signed = match self.held_by_control_plane(&subject, &envelope).await? {
                 Some(signed) => signed,
@@ -1149,7 +1149,7 @@ impl Signer {
         let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::Parked)?;
         let signed = signed_from_envelope(&envelope).map_err(Failure::Parked)?;
         // EA13: a failure to read this Agent's own key is local, so it retries.
-        // RA11: a key this Agent held before a rotation is its own too. The signature is verified below.
+        // a key this Agent held before a rotation is its own too. The signature is verified below.
         if !self.is_own_key(&signed.signer_public_key).await? {
             return Err(Failure::parked(
                 "control plane head is not signed by this Agent",
@@ -1188,7 +1188,7 @@ impl Signer {
             ));
         }
 
-        // RA20 (#793): a head signed by a replaced key is continued only when it is the local head or this
+        // (#793): a head signed by a replaced key is continued only when it is the local head or this
         // Agent's own outbox entry. Ahead of the local head, or with no local head, it parks: a stolen
         // replaced key must not make an entry this Agent never wrote the base of its next one.
         let own = decode_own_key(&self.identity)
@@ -2699,7 +2699,7 @@ mod tests {
         );
     }
 
-    /// The identity after a rotation: the key in force, and the keys it replaced (RA11).
+    /// The identity after a rotation: the key in force, and the keys it replaced.
     struct Rotated {
         current: SeedIdentity,
         retired: Vec<[u8; 32]>,
@@ -2753,13 +2753,13 @@ mod tests {
         )
     }
 
-    /// RA11 (#793): the Control Plane holds an entry signed by the key this Agent replaced. The next
+    /// (#793): the Control Plane holds an entry signed by the key this Agent replaced. The next
     /// entry is continued from it, and signed by the key in force.
     #[tokio::test]
     async fn an_entry_signed_by_a_replaced_key_is_continued_by_the_key_in_force() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let anchors = Arc::new(FixedAnchors { refuse: false });
-        // The rotated Agent keeps the local store it had: an empty one would park the head (RA20).
+        // The rotated Agent keeps the local store it had: an empty one would park the head.
         let heads = Arc::new(MemoryHeads::default());
         let before = emitter_signed_by(0x61, submitter.clone(), heads.clone(), anchors.clone());
         before.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
@@ -2785,7 +2785,7 @@ mod tests {
         );
     }
 
-    /// RA11 (#793): an entry that was signed by a replaced key and not yet accepted is signed again by the
+    /// (#793): an entry that was signed by a replaced key and not yet accepted is signed again by the
     /// key in force before it is sent. Its id, sequence and chain position stay the same.
     #[tokio::test]
     async fn an_unaccepted_entry_of_a_replaced_key_is_signed_again_before_it_is_sent() {
@@ -2837,7 +2837,7 @@ mod tests {
         );
     }
 
-    /// RA19 (#793): the Control Plane already holds an outbox entry, its answer having been lost. After a
+    /// (#793): the Control Plane already holds an outbox entry, its answer having been lost. After a
     /// rotation the entry is accepted and is not sent again.
     #[tokio::test]
     async fn an_entry_the_control_plane_holds_is_not_sent_again_after_a_rotation() {
@@ -2872,7 +2872,7 @@ mod tests {
         );
     }
 
-    /// RA20 (#793): a replaced key, stolen, signs entry 2 on the Control Plane. The rotated Agent, whose
+    /// (#793): a replaced key, stolen, signs entry 2 on the Control Plane. The rotated Agent, whose
     /// local head is 1, does not continue from it.
     #[tokio::test]
     async fn a_head_of_a_replaced_key_ahead_of_the_local_head_is_not_continued() {
@@ -2915,7 +2915,7 @@ mod tests {
         );
     }
 
-    /// RA22 (#793): an entry signed again takes a fresh anchor, not the one of before the rotation.
+    /// (#793): an entry signed again takes a fresh anchor, not the one of before the rotation.
     #[tokio::test]
     async fn an_entry_signed_again_takes_a_fresh_anchor() {
         let submitter = Arc::new(RecordingSubmitter::default());

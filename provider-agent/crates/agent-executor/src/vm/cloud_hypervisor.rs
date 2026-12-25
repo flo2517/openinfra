@@ -147,7 +147,7 @@ impl VmmTransport for UnixSocketTransport {
                 ))
             })?;
         let status = response.status().as_u16();
-        // VH18: the VMM's answer is read up to a limit, within the same time limit: a VMM taken over
+        // the VMM's answer is read up to a limit, within the same time limit: a VMM taken over
         // must not be able to fill the Agent's memory with its answer.
         let bytes = tokio::time::timeout(
             API_TIMEOUT,
@@ -221,7 +221,7 @@ impl VmmSecurityPolicy {
         vm_args: &[String],
         extra_paths: &[LandlockPath],
     ) -> Result<std::process::Command, ExecutorError> {
-        // VH9: Landlock confines the VMM to its own folder and the paths it needs. The
+        // Landlock confines the VMM to its own folder and the paths it needs. The
         // rules are the whole list of what it may open; there is no unconfined fallback.
         let folder = api_socket.parent().ok_or_else(|| {
             ExecutorError::InvalidRequest(
@@ -265,7 +265,7 @@ impl VmmSecurityPolicy {
     }
 }
 
-/// VH2/VH10: hands a folder this Agent created to the VMM account. The folder is opened
+/// hands a folder this Agent created to the VMM account. The folder is opened
 /// without following a link, and the owner and mode are set on that descriptor.
 fn hand_folder_to_vmm(path: &Path, owner: (u32, u32), mode: u32) -> Result<(), ExecutorError> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -302,7 +302,7 @@ fn hand_folder_to_vmm(path: &Path, owner: (u32, u32), mode: u32) -> Result<(), E
 #[async_trait]
 pub trait VmmProcessSpawner: Send + Sync {
     /// `extra_paths` are the host paths the VMM may open besides its own folder (its
-    /// firmware and devices), granted by Landlock (VH9).
+    /// firmware and devices), granted by Landlock.
     async fn spawn(
         &self,
         binary: &Path,
@@ -362,7 +362,7 @@ pub fn parse_cloud_hypervisor_version(text: &str) -> Option<(u32, u32)> {
 }
 
 /// Refuses a binary older than `MINIMUM_CLOUD_HYPERVISOR`, or one whose version cannot be read.
-/// VH9 (fail closed): the VMM is confined by Landlock or it does not start. Refused unless the
+/// (fail closed): the VMM is confined by Landlock or it does not start. Refused unless the
 /// binary lists `--landlock` and the kernel's LSM list includes `landlock`.
 pub async fn check_landlock_support(binary: &Path) -> Result<(), ExecutorError> {
     let output = tokio::process::Command::new(binary)
@@ -451,7 +451,7 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
             .policy
             .build(binary, api_socket, owner, vm_args, extra_paths)?
             .into();
-        // VH15: the umask of the VMM makes its API socket 0600 when cloud-hypervisor creates it, so
+        // the umask of the VMM makes its API socket 0600 when cloud-hypervisor creates it, so
         // the socket is never open to another uid, and the Agent needs no chmod by path afterwards
         // (a path can be a link by then).
         // SAFETY: the closure only calls umask(2), which is async-signal-safe, between fork and exec.
@@ -464,7 +464,7 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         // A recorded VM outlives the Agent process object: a clean stop or a restart of the Agent
         // leaves it running, as a container keeps running. So the child is not killed on drop. A
         // failed start kills its own VMM below (and create's failure path kills the uid's processes).
-        // VH41: the VMM gets a process group of its own, so a Ctrl-C to a foreground Agent does not end
+        // the VMM gets a process group of its own, so a Ctrl-C to a foreground Agent does not end
         // a running VM. It does not protect it from systemd: the default KillMode stops the whole
         // control group, so the operator's unit sets KillMode=process.
         command.process_group(0);
@@ -533,7 +533,7 @@ pub struct VmNetwork {
     pub ids: super::ids::IdRange,
 }
 
-/// A host path the VMM may open besides its own folder, and whether it may write it (VH9).
+/// A host path the VMM may open besides its own folder, and whether it may write it.
 #[derive(Debug, Clone)]
 pub struct LandlockPath {
     pub path: PathBuf,
@@ -575,7 +575,7 @@ pub struct CloudHypervisorEngine {
     /// `Path::new("/")` for the Docker path; a field here (not a
     /// constant) only because this engine's tests need to override it.
     sys_root: PathBuf,
-    /// VH11: the VMM writes the guest's serial console to a file only when the operator turns it on
+    /// the VMM writes the guest's serial console to a file only when the operator turns it on
     /// (the Agent-path proof does). Off, the console is discarded, so a guest cannot fill the disk.
     serial_log: bool,
 }
@@ -638,7 +638,7 @@ impl CloudHypervisorEngine {
         }
     }
 
-    /// Writes the guest's serial output to `api.serial.log` in its folder (VH11): an operator's
+    /// Writes the guest's serial output to `api.serial.log` in its folder: an operator's
     /// debug setting, not on by default, because the file has no size limit.
     pub fn with_serial_log(mut self, on: bool) -> Self {
         self.serial_log = on;
@@ -705,7 +705,7 @@ impl CloudHypervisorEngine {
         )
     }
 
-    /// Each VM has its own folder under the sockets root (VH9): its socket, copy, seed, slot
+    /// Each VM has its own folder under the sockets root: its socket, copy, seed, slot
     /// and guard files all sit there, and the VMM is confined to it by Landlock.
     ///
     /// The folder and the slot record are keyed by the VM's tap name (`oinfra` plus eight hex
@@ -743,9 +743,9 @@ impl CloudHypervisorEngine {
         let key = vm_key(&spec.name);
         let slot_path = super::network::slot_file(root, &key);
         let name_path = name_file(root, &key);
-        // VH13: the key is 32 bits of a hash, and a workload id is the tenant's choice, so another
+        // the key is 32 bits of a hash, and a workload id is the tenant's choice, so another
         // name can hash to a key a live VM holds. That VM's records are not ours to remove.
-        // VH29: a name or slot record that cannot be read is not a record that is absent: the create
+        // a name or slot record that cannot be read is not a record that is absent: the create
         // stops, and nothing held by the key is touched.
         match std::fs::read_to_string(&name_path) {
             Ok(held_by) if held_by != spec.name => {
@@ -761,7 +761,7 @@ impl CloudHypervisorEngine {
                 )))
             }
         }
-        // VH12: a record of this same name is an earlier create that did not finish (an Agent killed
+        // a record of this same name is an earlier create that did not finish (an Agent killed
         // between spawn and record). Its VMM may still run as the slot's uid, so as remove() does, the
         // processes of that uid are stopped and the tap detached before the slot is given out again.
         match std::fs::read_to_string(&slot_path) {
@@ -777,7 +777,7 @@ impl CloudHypervisorEngine {
                 if let Err(error) = self.tap_backend.detach(&key) {
                     warn!(%key, %error, "failed to detach the tap of an earlier create of this VM");
                 }
-                // VH35: the old slot is freed here, so its guard tables go with it.
+                // the old slot is freed here, so its guard tables go with it.
                 self.delete_guard_tables(old_slot, &key);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -788,11 +788,11 @@ impl CloudHypervisorEngine {
             }
         }
         // A slot or name file a crashed create left for this same name holds nothing the VM uses.
-        // VH31: the name goes before the slot, so no state has a slot with no name left by this path.
+        // the name goes before the slot, so no state has a slot with no name left by this path.
         let _ = std::fs::remove_file(&name_path);
         let _ = std::fs::remove_file(&slot_path);
         let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
-        // VH37 (uid): a VM left on disk by an Agent with other settings may still run under this
+        // (uid): a VM left on disk by an Agent with other settings may still run under this
         // slot's uid, whose state folder this Agent does not know. Nothing of this create is written
         // and nothing is touched: the create is refused until that process is gone.
         if let Some((uid, _)) = self.owner_for(Some(slot))? {
@@ -804,7 +804,7 @@ impl CloudHypervisorEngine {
             }
         }
         use std::io::Write as _;
-        // VH31: synced, so a power cut leaves a whole record or none.
+        // synced, so a power cut leaves a whole record or none.
         let recorded = super::disk::create_new_no_follow(&slot_path).and_then(|mut file| {
             file.write_all(slot.to_string().as_bytes())?;
             file.sync_all()
@@ -875,7 +875,7 @@ impl CloudHypervisorEngine {
     /// record, and then its folder if nothing else is left in it. Best effort, idempotent.
     /// ADR-079 amendment 1: the slot record goes last and only once the folder is gone, so a
     /// slot, and with it a uid, is never reused while its old VM's files remain.
-    /// VH35: deletes the guard tables of `slot`. A table already gone is the idempotent case.
+    /// deletes the guard tables of `slot`. A table already gone is the idempotent case.
     /// Used when a slot is freed, so no table of a freed slot outlives its VM.
     fn delete_guard_tables(&self, slot: u32, label: &str) {
         let Some(network) = &self.network else {
@@ -919,7 +919,7 @@ impl CloudHypervisorEngine {
             .unwrap_or_default()
             .to_string();
         let slot_path = super::network::slot_file(root, &name);
-        // VH36: a slot record the disk cannot answer for is not an absent one. Its guard tables
+        // a slot record the disk cannot answer for is not an absent one. Its guard tables
         // cannot be named, and the record itself is kept below, so the slot is not given out again.
         let slot_kept = match std::fs::read_to_string(&slot_path) {
             Ok(text) => {
@@ -977,21 +977,21 @@ impl CloudHypervisorEngine {
         // Each VM writes its own copy of the image. The cached image is
         // shared by every VM that boots it, so a guest that wrote to it
         // would change the image another tenant boots.
-        // VH3: the header is checked before anything is copied or booted.
+        // the header is checked before anything is copied or booted.
         super::disk::qcow2_virtual_size(&spec.image_path)?;
         let disk_path = disk_copy_path(socket_path);
-        // VH1: the sockets folder is made here, before the copy, so a fresh host works.
+        // the sockets folder is made here, before the copy, so a fresh host works.
         if let Some(folder) = socket_path.parent() {
             tokio::fs::create_dir_all(folder).await.map_err(|error| {
                 ExecutorError::Engine(format!("creating VM sockets dir: {error}"))
             })?;
         }
-        // VH2: the folder is the VMM's to write its sockets in, so it goes to the VMM account.
+        // the folder is the VMM's to write its sockets in, so it goes to the VMM account.
         // ADR-079 amendment 1: the folder is the VM's own, 0700, owned by its uid.
         if let (Some(owner), Some(folder)) = (owner, socket_path.parent()) {
             hand_folder_to_vmm(folder, owner, 0o700)?;
         }
-        // VH4: the copy must fit the free space. A qcow2 copy never grows past the
+        // the copy must fit the free space. A qcow2 copy never grows past the
         // virtual size, which is already bounded above.
         let needed = std::fs::metadata(&spec.image_path)
             .map(|metadata| metadata.len())
@@ -1001,7 +1001,7 @@ impl CloudHypervisorEngine {
             ExecutorError::Engine(format!("checking free disk for VM {}: {error}", spec.name))
         })?;
         super::image::check_space(&spec.name, free, needed)?;
-        // VH6: no handle was recorded for this VM, so no VMM owns a copy or a socket
+        // no handle was recorded for this VM, so no VMM owns a copy or a socket
         // left at its paths. A leftover from an Agent that stopped between the copy
         // and the record would block this VM for good, so it is removed first.
         remove_disk_copy(socket_path);
@@ -1009,7 +1009,7 @@ impl CloudHypervisorEngine {
         // The copy is new; a planted link is never followed (remove_file took it out).
         let copy_source = spec.image_path.clone();
         let copy_target = disk_path.clone();
-        // VH2/VH10: the copy is handed to the VMM account through its descriptor, before
+        // the copy is handed to the VMM account through its descriptor, before
         // any byte is written, so no path is ever changed after it is opened.
         tokio::task::spawn_blocking(move || {
             super::disk::copy_new_for(&copy_source, &copy_target, owner, 0o600)
@@ -1026,7 +1026,7 @@ impl CloudHypervisorEngine {
             ),
             _ => None,
         };
-        // The firmware is shared by every VM, so it is read-only to each VMM (VH9).
+        // The firmware is shared by every VM, so it is read-only to each VMM.
         let firmware = if spec.firmware_path.as_os_str().is_empty() {
             self.firmware_path.clone()
         } else {
@@ -1111,7 +1111,7 @@ impl CloudHypervisorEngine {
         if let Some(attachment) = self.taps.lock().await.get(handle).cloned() {
             return Ok(attachment);
         }
-        // VH27: after an Agent restart the map is empty, but the VM's tap is named by its key, which
+        // after an Agent restart the map is empty, but the VM's tap is named by its key, which
         // is the handle. A key that is not a VM key has no tap.
         if is_vm_key(handle) {
             return Ok(TapAttachment {
@@ -1142,10 +1142,10 @@ fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
     }
 }
 
-/// VH18: the most an API answer may be. Every answer the engine reads is a few hundred bytes.
+/// the most an API answer may be. Every answer the engine reads is a few hundred bytes.
 const API_BODY_LIMIT: usize = 1024 * 1024;
 
-/// VH18: reads a response body of at most `limit` bytes.
+/// reads a response body of at most `limit` bytes.
 async fn read_limited(mut body: hyper::Body, limit: usize) -> Result<Vec<u8>, ExecutorError> {
     use hyper::body::HttpBody as _;
     let mut bytes = Vec::new();
@@ -1163,7 +1163,7 @@ async fn read_limited(mut body: hyper::Body, limit: usize) -> Result<Vec<u8>, Ex
     Ok(bytes)
 }
 
-/// VH14: how long the VMM may take to answer one API request before it is treated as hung.
+/// how long the VMM may take to answer one API request before it is treated as hung.
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn timed_out(socket_path: &Path) -> ExecutorError {
@@ -1183,7 +1183,7 @@ pub(crate) fn vm_key(name: &str) -> String {
     super::tap::tap_device_name(name)
 }
 
-/// VH12: the processes that run as `uid`, the VM's own uid. A zombie is not running.
+/// the processes that run as `uid`, the VM's own uid. A zombie is not running.
 fn processes_running_as(uid: u32) -> Vec<i32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -1208,7 +1208,7 @@ fn processes_running_as(uid: u32) -> Vec<i32> {
         .collect()
 }
 
-/// VH12: SIGKILLs every process of `uid` and waits until none is left. One that will not go is an
+/// SIGKILLs every process of `uid` and waits until none is left. One that will not go is an
 /// error: the caller then keeps the slot record, so the uid is not handed to another VM.
 async fn kill_processes_of_uid(uid: u32) -> Result<(), ExecutorError> {
     for _ in 0..50 {
@@ -1241,7 +1241,7 @@ pub(crate) fn is_vm_key(handle: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// VH15: the guard script of a VM, in the sockets root rather than the VM's folder: the VMM writes
+/// the guard script of a VM, in the sockets root rather than the VM's folder: the VMM writes
 /// its folder, and the root `nft` reads this file.
 fn guard_file(socket_path: &Path) -> PathBuf {
     let folder = socket_path.parent().unwrap_or(Path::new("/"));
@@ -1253,7 +1253,7 @@ fn guard_file(socket_path: &Path) -> PathBuf {
     root.join(format!("{key}.guard.nft"))
 }
 
-/// VH13: the file that names the workload a VM key belongs to, in the sockets root.
+/// the file that names the workload a VM key belongs to, in the sockets root.
 pub(crate) fn name_file(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{key}.name"))
 }
@@ -1298,7 +1298,7 @@ impl VmEngine for CloudHypervisorEngine {
         let tap_name = super::tap::tap_device_name(&spec.name);
         // ADR-079 amendment 1: the slot comes first. It decides the VM's uid, and the tap is
         // owned by that uid, so the tap is attached with it.
-        // VH16: the isolation table is checked before a VM starts, as a container's rules are at its
+        // the isolation table is checked before a VM starts, as a container's rules are at its
         // start. Without the table the VM is not started.
         if let Some(network) = &self.network {
             let table = ["list", "table", "inet", crate::isolation::TABLE_NAME].map(str::to_string);
@@ -1331,7 +1331,7 @@ impl VmEngine for CloudHypervisorEngine {
             .create_after_tap(spec, &socket_path, &tap_name, slot, owner)
             .await;
         if result.is_err() {
-            // VH12: the VMM may have started before the failure. Its processes stop first; if one
+            // the VMM may have started before the failure. Its processes stop first; if one
             // will not stop, the tap, the slot and the folder are all kept.
             if let Some((uid, _)) = owner {
                 if let Err(error) = kill_processes_of_uid(uid).await {
@@ -1450,7 +1450,7 @@ impl VmEngine for CloudHypervisorEngine {
     async fn remove(&self, handle: &str) -> Result<(), ExecutorError> {
         let socket = self.socket_for_handle(handle)?;
         let transport = (self.transport_factory)(socket.clone());
-        // VH14: vm.delete is asked, but the VMM is then killed whatever it answers (a VMM that
+        // vm.delete is asked, but the VMM is then killed whatever it answers (a VMM that
         // hangs or answers an error would otherwise hold the slot and the lease for ever).
         match transport.request(Method::PUT, "/vm.delete", None).await {
             Ok((204 | 404, _)) => {}
@@ -1469,7 +1469,7 @@ impl VmEngine for CloudHypervisorEngine {
                 warn!(%handle, %error, "failed to kill cloud-hypervisor process after vm.delete");
             }
         }
-        // VH12: a restarted Agent has no record of the VMM it started, and a VMM can outlive the
+        // a restarted Agent has no record of the VMM it started, and a VMM can outlive the
         // Agent or its record. The slot's uid is exclusive to the slot, so every process running
         // as it is this VM's: stop them all before the slot, and so the uid, is given back.
         // Low (engine.remove): a missing or unreadable slot record is an error while the VM's name is
@@ -1484,7 +1484,7 @@ impl VmEngine for CloudHypervisorEngine {
                         kill_processes_of_uid(uid).await?;
                     }
                 }
-                // VH31: no slot record. With the folder still there, the VM's processes cannot be
+                // no slot record. With the folder still there, the VM's processes cannot be
                 // found, so nothing is removed. With the folder gone the teardown went as far as the
                 // slot, and the name is the last thing it left: it goes now.
                 Err(error)
@@ -1517,7 +1517,7 @@ impl VmEngine for CloudHypervisorEngine {
         // just because the tap (or the map entry recording it) is
         // already gone; a missing map entry here is not itself an error,
         // it just means there is nothing left to detach.
-        // VH12: the tap is detached by its name, which is the handle, so a tap whose map entry an
+        // the tap is detached by its name, which is the handle, so a tap whose map entry an
         // earlier Agent kept is removed too.
         self.taps.lock().await.remove(handle);
         if let Err(error) = self.tap_backend.detach(handle) {
@@ -2044,13 +2044,13 @@ mod tests {
             ))
         );
         assert_eq!(value_after("--console").as_deref(), Some("off"));
-        // VH11: the serial console is discarded unless the operator turns it on.
+        // the serial console is discarded unless the operator turns it on.
         assert_eq!(value_after("--serial").as_deref(), Some("off"));
     }
 
     /// Each VM boots its own copy of the image, so a guest cannot change
     /// the image another VM boots. Removing the VM removes its copy.
-    /// VH10: a folder is handed over through its descriptor, and a link to a folder is refused.
+    /// a folder is handed over through its descriptor, and a link to a folder is refused.
     #[test]
     fn a_folder_is_handed_over_by_descriptor_and_a_link_is_refused() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -2302,7 +2302,7 @@ mod tests {
             .await
             .expect("second remove must also succeed");
 
-        // VH12: every remove() detaches the tap by its name, which is the handle. A tap that is
+        // every remove() detaches the tap by its name, which is the handle. A tap that is
         // already gone is not an error for the backend, so the second call detaches the same name.
         let tap_name = crate::vm::tap::tap_device_name(&spec().name);
         let detached = tap_backend.detached.lock().expect("lock").clone();
@@ -2310,7 +2310,7 @@ mod tests {
     }
 
     // VH22b: a VM with no slot record cannot have its processes found, so the kill is an error.
-    // VH27: after a restart the tap map is empty, but the VM's tap is named by its handle, so the
+    // after a restart the tap map is empty, but the VM's tap is named by its handle, so the
     // limit can still be set.
     #[tokio::test]
     async fn a_rate_limit_after_a_restart_names_the_tap_by_the_handle() {
@@ -2323,7 +2323,7 @@ mod tests {
             .expect("limit after a restart");
     }
 
-    // VH31: a teardown that stopped after the slot, with the folder gone and the name left, finishes
+    // a teardown that stopped after the slot, with the folder gone and the name left, finishes
     // on a later remove: the name goes, and the answer is Ok.
     #[tokio::test]
     async fn a_remove_finishes_a_teardown_that_stopped_after_the_slot() {
@@ -2367,7 +2367,7 @@ mod tests {
     // VH-hung: kill stops the VMM and keeps the folder, the disk copy and the tap for the data that stays.
     #[tokio::test]
     async fn a_slot_record_the_disk_cannot_read_is_kept_by_teardown() {
-        // VH36: an unreadable slot record is not an absent one. The record stays, so its slot is
+        // an unreadable slot record is not an absent one. The record stays, so its slot is
         // not handed to another VM.
         let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
         let name = spec().name;
@@ -2583,7 +2583,7 @@ mod tests {
         panic!("no colliding names in the first two million");
     }
 
-    // VH13: a second workload whose key a live VM holds is refused, and the live VM's records stay.
+    // a second workload whose key a live VM holds is refused, and the live VM's records stay.
     // The reservation is tested alone: a full create hands the folder to the VM's uid, which needs root.
     #[tokio::test]
     async fn a_key_held_by_another_workload_is_refused_and_its_records_are_kept() {
@@ -2621,7 +2621,7 @@ mod tests {
         );
     }
 
-    // VH14: a VMM that will not delete (here it answers an error) is killed anyway, and the
+    // a VMM that will not delete (here it answers an error) is killed anyway, and the
     // remove still completes, so its slot and lease are not held for ever. The slot is reserved
     // alone, as above, so no folder is handed to the VM's uid.
     #[tokio::test]
