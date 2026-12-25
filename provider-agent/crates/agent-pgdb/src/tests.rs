@@ -7863,6 +7863,7 @@ async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
     )
     .await
     .unwrap();
+    start_serving_and_assert_running(&inst.container_id);
     let name = format!("{}.pgdb.openinfra.internal", s.workload_id);
     let own_net = {
         let out = std::process::Command::new("docker")
@@ -7961,6 +7962,33 @@ async fn real_path_erase_with_a_leftover_stopped_container() {
     assert!(!volume.status.success(), "the volume is still there");
 }
 
+/// Starts a serving container that setup left created and asserts it runs. A created container is
+/// not attached by name and an erase treats it as stopped, so a row that needs a running database
+/// must start it first. On failure: its state and its last log lines.
+fn start_serving_and_assert_running(container_id: &str) {
+    let start = std::process::Command::new("docker")
+        .args(["start", container_id])
+        .output()
+        .unwrap();
+    let state = std::process::Command::new("docker")
+        .args(["inspect", "--format", "{{.State.Status}}", container_id])
+        .output()
+        .unwrap();
+    let status = String::from_utf8_lossy(&state.stdout).trim().to_string();
+    if !start.status.success() || status != "running" {
+        let logs = std::process::Command::new("docker")
+            .args(["logs", "--tail", "50", container_id])
+            .output()
+            .unwrap();
+        panic!(
+            "the serving container is not running (state {status:?}); docker start: {}\nlogs:\n{}{}",
+            String::from_utf8_lossy(&start.stderr),
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        );
+    }
+}
+
 /// DP21, real daemon: a running container that mounts a database's volume keeps the volume and its
 /// data, and the erase refuses. Suite 93, row d (the refusal half).
 #[tokio::test]
@@ -7986,6 +8014,7 @@ async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
     )
     .await
     .unwrap();
+    start_serving_and_assert_running(&inst.container_id);
     let refused = engine.remove_volume_securely(&inst.volume_name).await;
     assert!(refused.is_err(), "a running database's volume was erased");
     let volume = std::process::Command::new("docker")
