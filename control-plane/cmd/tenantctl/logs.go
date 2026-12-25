@@ -39,6 +39,9 @@ import (
 // verifies them, and prints the records of one stream. It reports the verified
 // coverage and never claims the log is complete (ADR-053 Amendment 4).
 func runLogs(args []string) error {
+	if hasLeaseFlag(args) {
+		return runLogsLease(args)
+	}
 	flags := flag.NewFlagSet("tenantctl logs", flag.ContinueOnError)
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint, or a comma-separated list tried in order")
 	trustRPC := flags.Bool("trust-rpc", false, "accept an RPC endpoint that is not HTTPS (see checkChainTrust)")
