@@ -25,6 +25,7 @@ func TestTheListenAddressesAreCheckedAtStart(t *testing.T) {
 		{"a wildcard", "0.0.0.0:20500", ""},
 		{"a wildcard range", "", "0.0.0.0:20500-20501"},
 		{"a port that is not one", "127.0.0.1:70000", ""},
+		{"port zero", "127.0.0.1:0", ""},
 		{"a range without a hyphen", "", "127.0.0.1:20500"},
 		{"a zero port in a range", "", "127.0.0.1:0-3"},
 	}

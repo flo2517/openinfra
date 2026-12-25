@@ -684,7 +684,8 @@ Limits are counted at P, where the source is the gateway and not the visitor. Pe
 
 - Per lease: at most 64 connections in total, and at most 16 for any one gateway.
 - Per Agent: at most 256 connections in total.
-- Before the signature is checked: at most 32 pending openings in total and 4 per IPv6 /64 (or per IPv4 address).
+- Before the signature is checked: at most 32 pending openings in total and 4 per IPv6 /64 (or per IPv4 address). One relay
+  may serve several ports P: these two limits are counted per port, so the callers of one lease take no place of another's.
 - An opening must finish within 5 s and must not exceed 256 bytes.
 - Endpoint proofs (`0x01`) each cost the Agent a signature with its key, so: at most 4 per address per minute, at most 32
   in total per minute, and at most 8 in progress at a time. A small share of the Agent's work, never more.

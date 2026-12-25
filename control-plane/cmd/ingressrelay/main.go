@@ -34,8 +34,8 @@ func listenAddresses(listen, listenRange string) ([]string, error) {
 		if err := checkHost(host); err != nil {
 			return nil, err
 		}
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return nil, fmt.Errorf("--listen port: %w", err)
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, fmt.Errorf("--listen: %q is not a port", port)
 		}
 		return []string{listen}, nil
 	}

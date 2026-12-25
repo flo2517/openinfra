@@ -50,6 +50,7 @@ func newHarnessWith(t *testing.T, checker Checker, lim Limits) *harness {
 		t.Fatal(err)
 	}
 	h.addr = ln.Addr().String()
+	h.port = ln.Addr().(*net.TCPAddr).Port
 	go h.relay.Serve(context.Background(), ln)
 	t.Cleanup(func() { ln.Close(); h.relay.CloseAll() })
 	if err := h.relay.SetLine(h.line(1)); err != nil {

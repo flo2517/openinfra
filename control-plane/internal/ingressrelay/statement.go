@@ -16,8 +16,8 @@ type StatementAnswerer interface {
 }
 
 // answerStatement serves one statement request. Nothing is asked of the Agent until the request names
-// a line this relay holds, its gateway's signature verifies, and the statement budgets admit it.
-func (r *Relay) answerStatement(c net.Conn, prefix string) {
+// a line this relay holds on the port it came to, its gateway's signature verifies, and the statement budgets admit it.
+func (r *Relay) answerStatement(c net.Conn, prefix string, localPort int) {
 	_ = c.SetDeadline(time.Now().Add(r.lim.ChallengeTimeout))
 	req, err := challengeframe.ReadStatementRequestAfterKind(c)
 	if err != nil {
@@ -37,7 +37,7 @@ func (r *Relay) answerStatement(c net.Conn, prefix string) {
 	}
 	lost := r.lost
 	r.mu.Unlock()
-	if !ok || lost || (line.Expires != 0 && now.Unix() >= line.Expires) {
+	if !ok || lost || hostPortNumber(line.HostPort) != localPort || (line.Expires != 0 && now.Unix() >= line.Expires) {
 		c.Close()
 		return
 	}
