@@ -3229,25 +3229,27 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     {
                         let view_waiting = Arc::clone(&waiting);
                         let view_preparing = Arc::clone(&preparing);
+                        // IL55: both sets are read under both locks, in the sweep's order (waiting, then
+                        // preparing), so an entry moving between them is seen in one of the two.
                         tie_queue.set_sweep_view(Arc::new(move |lease| {
-                            let waiting_has = view_waiting
-                                .lock()
-                                .map(|queued| queued.contains_key(&lease))
-                                .unwrap_or(true);
-                            let preparing_has = view_preparing
-                                .lock()
-                                .map(|in_progress| in_progress.contains_key(&lease))
-                                .unwrap_or(true);
-                            waiting_has || preparing_has
+                            match (view_waiting.lock(), view_preparing.lock()) {
+                                (Ok(queued), Ok(in_progress)) => {
+                                    queued.contains_key(&lease) || in_progress.contains_key(&lease)
+                                }
+                                _ => true,
+                            }
                         }));
                     }
                     let mut last_housekeeping: u64 = 0;
                     // FN21: where the next refused-lease window starts, so every refusal is reached.
                     let mut refused_offset: usize = 0;
                     loop {
-                        let incoming = tie_queue.take();
-                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
+                        // IL55: the waiting lock is taken before the queue is emptied, so a delivery
+                        // is in the queue or in waiting at every moment a reader looks.
+                        let mut preparing_now = Default::default();
                         if let Ok(mut queued) = waiting.lock() {
+                            let incoming = tie_queue.take();
+                            preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                             agent_api::functionsweep::merge_delivery(
                                 &mut queued,
                                 &preparing_now,

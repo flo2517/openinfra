@@ -17,6 +17,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+/// IL52: a registry write lock held longer than this is logged when it is released. A disk that
+/// hangs under the lock blocks every reader of the registry, the tasks of the runtime included.
+pub const LOCK_HOLD_LOG_AFTER: Duration = Duration::from_secs(5);
+
+/// The registry's write lock, timed (IL52): dropping it logs a hold longer than
+/// [`LOCK_HOLD_LOG_AFTER`], with the place that took it.
+pub struct TimedWrite<'a> {
+    guard: std::sync::RwLockWriteGuard<'a, LeaseLayers>,
+    since: Instant,
+    place: &'static str,
+}
+
+impl std::ops::Deref for TimedWrite<'_> {
+    type Target = LeaseLayers;
+    fn deref(&self) -> &LeaseLayers {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TimedWrite<'_> {
+    fn deref_mut(&mut self) -> &mut LeaseLayers {
+        &mut self.guard
+    }
+}
+
+impl Drop for TimedWrite<'_> {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        if held > LOCK_HOLD_LOG_AFTER {
+            tracing::warn!(
+                place = self.place,
+                held_ms = held.as_millis() as u64,
+                "the layer registry's write lock was held a long time (a slow or hung disk under it)"
+            );
+        }
+    }
+}
+
+/// Takes the registry's write lock, timed (IL52). Fails when the lock is poisoned, as `write` does.
+pub fn write_timed<'a>(
+    registry: &'a RwLock<LeaseLayers>,
+    place: &'static str,
+) -> Result<TimedWrite<'a>, std::sync::PoisonError<std::sync::RwLockWriteGuard<'a, LeaseLayers>>> {
+    let guard = registry.write()?;
+    Ok(TimedWrite {
+        guard,
+        since: Instant::now(),
+        place,
+    })
+}
+
 /// ADR-077 §4 (Q6): the default cap on one image's layers, in bytes.
 pub const DEFAULT_LAYER_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -219,7 +270,7 @@ fn fetch_layer_bounded(
             // (stall, timeout, cancel, size, write error), is counted against the lease's account.
             if !helper.finished.load(Ordering::SeqCst) {
                 if let Some((registry, key)) = owner {
-                    if let Ok(mut records) = registry.write() {
+                    if let Ok(mut records) = write_timed(registry, "fetch owner ends") {
                         records
                             .fetches()
                             .note_stuck(key, Arc::clone(&helper.finished));
@@ -602,7 +653,7 @@ struct Reservation {
 
 impl Reservation {
     fn new(registry: Arc<RwLock<LeaseLayers>>, dir: PathBuf, digests: Vec<ImageDigest>) -> Self {
-        if let Ok(mut guard) = registry.write() {
+        if let Ok(mut guard) = write_timed(&registry, "fetch starts") {
             guard.register_fetch(&digests);
         }
         Self {
@@ -738,7 +789,7 @@ fn stored_bytes(dir: &Path) -> u64 {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Ok(mut guard) = self.registry.write() else {
+        let Ok(mut guard) = write_timed(&self.registry, "fetch ends") else {
             return;
         };
         if self.held_bytes > 0 {
@@ -954,8 +1005,7 @@ fn fetch_image_blobs_into(
     // IL28: the eviction plan, the give-back and the deletion of what no lease needs happen under
     // the one write lock that reads the in-use set (the rule of IW5 and IW7).
     let limit = limits.disk_bytes;
-    let mut guard = registry
-        .write()
+    let mut guard = write_timed(registry, "lease image reserve")
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
     // IL24: only the blobs this lease does not keep yet are reserved: the kept ones are already in
     // the folder, and `stored` counts them. IL30: worked out under this same guard as the eviction and
@@ -1087,8 +1137,7 @@ fn fetch_image_blobs_into(
     // out of the free space and no longer held; the room on Docker's disk is then taken and held
     // until the pull has ended.
     let need = unpacked.saturating_add(total);
-    let mut guard = registry
-        .write()
+    let mut guard = write_timed(registry, "lease image release")
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
     let written = std::mem::take(&mut reservation.held_bytes);
     guard.release_download(written);
@@ -1171,7 +1220,7 @@ fn accepted_pull_hold(
     // Owns nothing but the Docker bytes: accepted, so its drop removes no blob.
     let mut reservation = Reservation::new(registry.clone(), dest_dir.to_path_buf(), Vec::new());
     reservation.accepted.set(true);
-    let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
+    let mut guard = write_timed(registry, "function room").map_err(|_| FunctionFetch::NotYet)?;
     take_docker_room(&mut guard, Some(key), dest_dir, folder_floor, need).map_err(|error| {
         match error {
             LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
@@ -1961,7 +2010,8 @@ pub fn fetch_for_function_cancellable(
             return Err(FunctionFetch::NotYet);
         }
     }
-    let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
+    let mut guard =
+        write_timed(registry, "function ended check").map_err(|_| FunctionFetch::NotYet)?;
     if guard.ended_since(key.lease, since) {
         return Err(FunctionFetch::LeaseEnded);
     }
@@ -1994,8 +2044,7 @@ pub fn fetch_lease_image(
         &AtomicBool::new(false),
         Some(key),
     )?;
-    let mut guard = registry
-        .write()
+    let mut guard = write_timed(registry, "lease image accept")
         .map_err(|_| LeaseImageError::Read("the records are poisoned".to_string()))?;
     accept_fetched(key, &fetched, &mut guard, lease_live)
 }
