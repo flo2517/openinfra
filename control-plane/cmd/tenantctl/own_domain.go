@@ -215,6 +215,28 @@ func nextRevision(last uint64, now time.Time) uint64 {
 // txtOf is the exact string to publish for a record hash.
 func txtOf(h [32]byte) string { return ownTXTPrefix + hex.EncodeToString(h[:]) }
 
+// ownOtherStrings lists the other v=oi4 strings found at _openinfra.<name> in DNS: a
+// string of another seller in this zone is not this tool's to remove, so it is shown with the
+// advice to remove it. A lookup that fails is reported, and does not stop the declaration.
+func ownOtherStrings(ctx context.Context, dnsFlag, name, ours string, out io.Writer) {
+	server, err := ownDNSServer(dnsFlag)
+	if err != nil {
+		fmt.Fprintf(out, "DNS: %v\n", err)
+		return
+	}
+	txts, err := ownTXTLookup(ctx, server, name)
+	if err != nil {
+		fmt.Fprintf(out, "DNS: no answer for _openinfra.%s (%v); check for other strings by hand\n", name, err)
+		return
+	}
+	for _, t := range txts {
+		if !strings.HasPrefix(t, ownTXTPrefix) || t == ours {
+			continue
+		}
+		fmt.Fprintf(out, "other string at _openinfra.%s, not this declaration: %q. Remove it unless it is yours.\n", name, t)
+	}
+}
+
 // ownDeclaration builds and signs one declaration with this key and returns it sealed.
 func ownDeclaration(ck *compositesig.PrivateKey, name string, salt [32]byte, lease uint64, port uint16,
 	gateway, genesis [32]byte, revision, expiry uint64) ([]byte, [32]byte, error) {
@@ -454,6 +476,7 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "publish this TXT string at _openinfra.%s:\n  %s\n", *f.name, txtOf(h))
+	ownOtherStrings(ctx, *f.dns, *f.name, txtOf(h), out)
 	if *f.dryRun || *f.intake == "" {
 		fmt.Fprintln(out, "not sent (--dry-run or no --intake)")
 		return nil
