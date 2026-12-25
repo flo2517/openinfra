@@ -98,6 +98,8 @@ log "row 0: /dev/kvm, cloud-hypervisor and the firmware are in place"
 
 # --- the isolation table, loaded for this Agent's VM range (once, before it starts) -------------
 export OPENINFRA_AGENT_VM_ENABLED=true
+# the VM slots: the default is 0, which refuses every VM ("VM workloads are disabled on this Agent")
+export OPENINFRA_AGENT_MAX_VM_WORKLOADS=2
 export OPENINFRA_AGENT_VM_SUBNET=10.203.0.0/24
 export OPENINFRA_AGENT_VM_ID_RANGE=61000-61063
 export OPENINFRA_AGENT_VM_FIRMWARE=/usr/local/share/openinfra-vm/hypervisor-fw
@@ -126,7 +128,7 @@ mailbox_pid=$!
 register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
 
 # --- row 1: one host Agent, VM option on, joined like any provider ------------------------------
-export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE"
+export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_MAX_VM_WORKLOADS,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE"
 agent_dir="$test_dir/vm-agent"
 # Pull mode, as suite 110 runs its Agents and as the product defaults to: the Agent publishes its
 # offer on chain and takes its leases from the mailbox the tenant names. Its chain spec is the dev
