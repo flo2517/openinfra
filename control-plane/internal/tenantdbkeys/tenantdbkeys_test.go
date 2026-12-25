@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -239,5 +240,37 @@ func TestConnectionStringKeepsTheNameAndGivesTheAddressApart(t *testing.T) {
 	}
 	if strings.Contains(s, "@10.254.0.2") {
 		t.Fatalf("the address replaced the name: %s", s)
+	}
+}
+
+// The two settings go together: channel binding off is refused without the full check and the own root.
+func TestChannelBindingOffNeedsTheFullCheckAndTheOwnRoot(t *testing.T) {
+	if err := CheckClientSettings("verify-full", "disable", "/run/openinfra/secrets/db-root"); err != nil {
+		t.Fatalf("the pair is refused: %v", err)
+	}
+	if err := CheckClientSettings("require", "disable", "/run/openinfra/secrets/db-root"); err == nil {
+		t.Fatal("channel binding off accepted without verify-full")
+	}
+	if err := CheckClientSettings("verify-full", "disable", ""); err == nil {
+		t.Fatal("channel binding off accepted without the own root")
+	}
+	if err := CheckClientSettings("require", "prefer", ""); err != nil {
+		t.Fatalf("the default is refused: %v", err)
+	}
+}
+
+func TestCheckConnectionStringReadsTheStringItself(t *testing.T) {
+	root := "/run/openinfra/secrets/db-root"
+	good := ConnectionString("tenant", "db.example.net", "10.254.0.5", "app", root)
+	if err := CheckConnectionString(good); err != nil {
+		t.Fatalf("the string the customer gets is refused: %v", err)
+	}
+	weak := strings.Replace(good, "sslmode=verify-full", "sslmode=require", 1)
+	if err := CheckConnectionString(weak); err == nil {
+		t.Fatal("a string with sslmode=require and channel binding off was accepted")
+	}
+	system := strings.Replace(good, "sslrootcert="+url.QueryEscape(root), "sslrootcert=system", 1)
+	if err := CheckConnectionString(system); err == nil {
+		t.Fatal("sslrootcert=system was accepted")
 	}
 }

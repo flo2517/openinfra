@@ -287,7 +287,11 @@ func connectionLineFor(dir, address, rootPath string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	return tenantdbkeys.ConnectionString(databaseUser, name, address, databaseName, rootPath), password, nil
+	line := tenantdbkeys.ConnectionString(databaseUser, name, address, databaseName, rootPath)
+	if err := tenantdbkeys.CheckConnectionString(line); err != nil {
+		return "", "", err
+	}
+	return line, password, nil
 }
 
 // confirmUpdate records that a lease's container holds the current string, after its secret was updated: the
