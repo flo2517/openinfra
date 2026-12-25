@@ -277,6 +277,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	if *sequence == 0 {
 		return errors.New("--sequence is required")
 	}
+	if *deadLetter && src.replicasPath != "" {
+		return errors.New("--dead-letter cannot be used with --replicas-file: the quorum ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --replicas-file")
+	}
 	if err := checkDeadLetterAckFlags(*deadLetter, src.bundlePath, len(src.addresses)); err != nil {
 		return err
 	}

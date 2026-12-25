@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 
@@ -68,5 +69,43 @@ func TestReceiveAndAckRefuseLeaseOrReplicaWithTheFile(t *testing.T) {
 	withReplica := append(append([]string{}, base...), "--replica", strings.Repeat("11", 32)+"@127.0.0.1:1")
 	if err := runQueueReceive(withReplica, &out); err == nil || !strings.Contains(err.Error(), "--replica and --replicas-file") {
 		t.Fatalf("receive with --replica and the file: %v", err)
+	}
+}
+
+// The read and ack dial plaintext on loopback only. A file naming a remote address, or one address for two
+// replicas, is refused before anything is sent. The file needs the bundle that confirms it.
+func TestReplicasFileIsLoopbackOnlyAndNeedsItsBundle(t *testing.T) {
+	dir := t.TempDir()
+	write := func(addrs ...string) string {
+		p := dir + "/replicas.json"
+		var b bytes.Buffer
+		b.WriteString(`{"replicas":[`)
+		for i, a := range addrs {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			prov := strings.Repeat(string(rune('a'+i)), 64)
+			cert := `{"genesis":"` + strings.Repeat("00", 32) + `","provider":"` + prov + `","node_key":"` + strings.Repeat("00", 32) +
+				`","purpose":"queue replica","issued_at":1,"not_after":2,"signature":"` + strings.Repeat("00", 64) + `"}`
+			b.WriteString(`{"provider":"` + prov + `","url":"` + a + `","lease_id":1,"certificate":` + cert + `}`)
+		}
+		b.WriteString("]}")
+		if err := os.WriteFile(p, b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	src := quorumSource{replicasPath: write("192.0.2.2:1", "192.0.2.2:2", "192.0.2.2:3", "192.0.2.2:4", "192.0.2.2:5")}
+	if _, err := src.replicasFor([][32]byte{}); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("a remote address was accepted: %v", err)
+	}
+	dup := quorumSource{replicasPath: write("127.0.0.1:1", "127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5")}
+	if _, err := dup.replicasFor([][32]byte{}); err == nil || !strings.Contains(err.Error(), "listed twice") {
+		t.Fatalf("one address for two replicas was accepted: %v", err)
+	}
+	var f queueFlags
+	noBundle := quorumSource{replicasPath: "x.json"}
+	if err := noBundle.useReplicasFile(&f); err == nil || !strings.Contains(err.Error(), "needs --bundle") {
+		t.Fatalf("the file without a bundle was accepted: %v", err)
 	}
 }

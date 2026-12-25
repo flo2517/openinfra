@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/openinfra/network/internal/hybridkem"
@@ -42,6 +43,9 @@ func (src *quorumSource) useReplicasFile(f *queueFlags) error {
 	if len(src.addresses) > 0 {
 		return errors.New("--replica and --replicas-file cannot be combined: the file names each replica")
 	}
+	if src.bundlePath == "" {
+		return errors.New("--replicas-file needs --bundle: the replicas the file names are confirmed by the bundle")
+	}
 	f.perReplicaLease = true
 	return nil
 }
@@ -54,6 +58,21 @@ func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
 	routes, err := loadReplicasFile(src.replicasPath)
 	if err != nil {
 		return nil, err
+	}
+	// The tenant path has no TLS yet: every replica the read or ack dials is on loopback, as --replica requires.
+	seenAddr := map[string]bool{}
+	for _, r := range routes {
+		host, _, err := net.SplitHostPort(r.url)
+		if err != nil {
+			return nil, fmt.Errorf("--replicas-file: %w", err)
+		}
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("--replicas-file: replica %x address %s must be a loopback address: the tenant path has no TLS yet", r.entry.Provider[:4], r.url)
+		}
+		if seenAddr[r.url] {
+			return nil, fmt.Errorf("--replicas-file: address %s is listed twice", r.url)
+		}
+		seenAddr[r.url] = true
 	}
 	return bindRoutes(policy, routes)
 }
