@@ -306,10 +306,6 @@ pub struct IsolationWatch {
     runner: Arc<dyn crate::rate_limit::CommandRunner>,
     ids: ids::IdRange,
     subnet: network::VmSubnet,
-    /// The list the table was last applied with, saved by `network-policy apply`.
-    allow_file: PathBuf,
-    /// The owner the saved list must have (root in production; None in tests).
-    allow_owner: Option<u32>,
     missing_passes: std::sync::atomic::AtomicU32,
     unanswered_passes: std::sync::atomic::AtomicU32,
     /// Passes in a row on which one VM's guard could not be loaded again, by workload id.
@@ -322,9 +318,9 @@ const MISSING_PASSES_BEFORE_SHUTDOWN: u32 = 2;
 const UNANSWERED_PASSES_BEFORE_SHUTDOWN: u32 = 4;
 
 impl VmExecutor {
-    /// Looks at the isolation table again on a lease pass. A flushed table is loaded again from
-    /// the saved list, and the guard tables of each VM are loaded again in the same pass. A VM is
-    /// shut down, with its disk kept, only when that cannot be done on two passes in a row.
+    /// Looks at the isolation again on a lease pass. The Agent loads its own VM table again, with the
+    /// guard tables of each VM, in the same pass; the shared table is the watcher's to load. A VM is
+    /// shut down, with its disk kept, only when the isolation stays missing over the passes allowed.
     pub async fn watch_isolation(&self) -> Result<(), ExecutorError> {
         use std::sync::atomic::Ordering::SeqCst;
         let Some(watch) = self.isolation.as_ref() else {
@@ -340,7 +336,7 @@ impl VmExecutor {
                 match self.reload_table(watch) {
                     Ok(()) => match firewall::isolation_state(watch.runner.as_ref(), watch.ids) {
                         firewall::IsolationState::Loaded => {
-                            info!("the isolation table was loaded again from the saved list");
+                            info!("the isolation rules were loaded again");
                         }
                         _ => missing = Some(reason),
                     },
@@ -356,11 +352,13 @@ impl VmExecutor {
                 return self.shut_down_unconfined(&reason).await;
             }
         }
+        // The guards are this Agent's own tables, loaded again on every pass that got an answer, also
+        // while the watcher's shared table is missing (the countdown below still applies).
         let mut guard_failed = Vec::new();
-        if missing.is_none() {
-            match self.reload_guards(watch).await {
-                Ok(failed) => guard_failed = failed,
-                Err(error) => missing = Some(format!("a VM guard is not loaded again: {error}")),
+        match self.reload_guards(watch).await {
+            Ok(failed) => guard_failed = failed,
+            Err(error) => {
+                missing.get_or_insert(format!("a VM guard is not loaded again: {error}"));
             }
         }
         let table_result = match missing {
@@ -413,19 +411,15 @@ impl VmExecutor {
         Ok(())
     }
 
-    /// Loads the table again from the saved list, with the ruleset `network-policy apply` builds
-    /// from it. A list that cannot be read is no reload.
+    /// Loads this Agent's VM table again: the rule for its own range, in one nft run. The table
+    /// is this Agent's alone, so the container watcher never removes it.
     fn reload_table(&self, watch: &IsolationWatch) -> Result<(), String> {
-        let allow = crate::isolation::load_allow(&watch.allow_file, watch.allow_owner)?;
-        let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        let script = crate::isolation::ruleset_for_vms(
-            &allow,
-            &crate::isolation::resolvers(&resolv),
-            Some((watch.ids.start, watch.ids.end)),
-        );
-        let path = self.settings.vm_sockets_dir.join("isolation-reload.nft");
-        firewall::load_guard(watch.runner.as_ref(), &path, &script)
-            .map_err(|error| error.to_string())
+        firewall::load_vm_table(
+            watch.runner.as_ref(),
+            &self.settings.vm_sockets_dir,
+            watch.ids,
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Loads again the guard tables of each VM that holds one and has lost it. Every VM is tried:
@@ -573,6 +567,14 @@ impl VmExecutor {
                 settings.vm_sockets_dir.display()
             )));
         }
+        // VH86: a VM folder that already exists must be root's, closed to others, and not a link.
+        // A VM being stopped is not refused by it either: it is named, as the overlap is.
+        if let Err(error) = check_vm_folder(&settings.vm_sockets_dir) {
+            if !stop_only {
+                return Err(error);
+            }
+            warn!(%error, "the VM folder is not safe; the VMs left are stopped all the same");
+        }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
         // A VM being stopped is not refused by an overlap or a uid clash; it is named.
         let overlap = network::host_ipv4_networks_outside_own_taps(&subnet)
@@ -630,7 +632,8 @@ impl VmExecutor {
         let runner: Arc<dyn crate::rate_limit::CommandRunner> =
             Arc::new(crate::rate_limit::SystemCommandRunner);
         if !stop_only {
-            firewall::check_isolation_loaded(runner.as_ref(), ids)?;
+            // This Agent's VM table is loaded before the check that reads it (a fresh host has none).
+            firewall::prepare_start(runner.as_ref(), &settings.vm_sockets_dir, ids)?;
             cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         }
         let watch_runner = Arc::clone(&runner);
@@ -676,15 +679,19 @@ impl VmExecutor {
             runner: watch_runner,
             ids,
             subnet,
-            allow_file: crate::isolation::allow_file(),
-            allow_owner: Some(0),
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
             guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
+        // This Agent's VM table is loaded before any VM is recovered or started.
+        if let Some(watch) = executor.isolation.as_ref() {
+            executor.reload_table(watch).map_err(|error| {
+                ExecutorError::Engine(format!("the VM table cannot be loaded: {error}"))
+            })?;
+        }
         executor.recover().await?;
-        // The isolation table is looked at again on each lease pass, which loads it again from the
-        // saved list before any VM is shut down (a start is not a reason to shut down).
+        // The isolation is looked at again on each lease pass, which loads this Agent's VM table again
+        // before any VM is shut down (a start is not a reason to shut down).
         Ok(executor)
     }
 
@@ -880,7 +887,7 @@ impl VmExecutor {
 
     fn check_disk_reservation(&self) -> Result<(), ExecutorError> {
         let dir = self.settings.vm_sockets_dir.as_path();
-        std::fs::create_dir_all(dir)
+        make_vm_folder(dir)
             .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
         // The same count as the room (see vms_holding_capacity).
         let active = vms_holding_capacity(&self.state, dir)?.len() as u64;
@@ -3752,27 +3759,31 @@ mod tests {
         })
     }
 
-    fn table_listing_with_rule() -> std::io::Result<std::process::Output> {
+    fn shared_listing() -> std::io::Result<std::process::Output> {
         use std::os::unix::process::ExitStatusExt;
         Ok(std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
-            stdout: b"table inet openinfra_isolation {\n  meta skuid 61000-61007 reject\n}\n"
+            stdout: b"table inet openinfra_isolation {\n  chain forward {\n  }\n  chain input {\n  }\n}\n"
                 .to_vec(),
             stderr: Vec::new(),
         })
     }
 
-    /// A watch on `answers`, with a saved allow list in `dir` (owner not checked in tests).
+    fn table_listing_with_rule() -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"table inet openinfra_vm_61000_61007 {\n  meta skuid 61000-61007 reject\n}\n"
+                .to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    /// A watch on `answers`: the Agent's own VM range, with no saved list (the Agent reads none).
     fn test_watch(
         answers: Vec<std::io::Result<std::process::Output>>,
         executor: &VmExecutor,
-        dir: &std::path::Path,
     ) -> IsolationWatch {
-        let allow_file = dir.join("allow.json");
-        if !allow_file.exists() {
-            let allow: Vec<crate::isolation::Cidr> = vec!["10.1.0.0/16".parse().expect("cidr")];
-            crate::isolation::save_allow(&allow_file, &allow).expect("save the allow list");
-        }
         IsolationWatch {
             runner: Arc::new(NftAnswers(std::sync::Mutex::new(answers))),
             ids: ids::IdRange {
@@ -3781,8 +3792,6 @@ mod tests {
             },
             subnet: network::VmSubnet::parse("10.203.0.0/24", executor.settings.max_vm_workloads)
                 .expect("subnet"),
-            allow_file,
-            allow_owner: None,
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
             guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3831,8 +3840,8 @@ mod tests {
         );
     }
 
-    /// A flush of the table is loaded again from the saved list in the same pass: the VM keeps
-    /// running and nothing is shut down.
+    /// A flushed VM table is loaded again by the Agent in the same pass: the VM keeps running and
+    /// nothing is shut down. The shared table is the watcher's, so it stays missing in this pass.
     #[tokio::test]
     async fn a_flushed_table_is_loaded_again_in_the_same_pass() {
         let directory = tempfile::tempdir().expect("dir");
@@ -3858,11 +3867,11 @@ mod tests {
             vec![
                 nft_output(1),             // the table is listed: gone after the flush
                 nft_output(0),             // the tables are listed: nft answers
-                nft_output(0),             // the saved list is loaded again
+                nft_output(0),             // this Agent's VM table is loaded again
                 table_listing_with_rule(), // and the table is there, with this Agent's rule
+                shared_listing(),          // and the shared table has its forward and input chains
             ],
             &vm_executor,
-            directory.path(),
         ));
 
         vm_executor.watch_isolation().await.expect("pass");
@@ -3928,7 +3937,6 @@ mod tests {
         vm_executor.isolation = Some(test_watch(
             (0..8).map(|_| table_listing_with_rule()).collect(),
             &vm_executor,
-            directory.path(),
         ));
         // A deploy in progress, its download included, holds the operation lock.
         let operation = vm_executor.operation_lock.clone();
@@ -4296,7 +4304,7 @@ mod tests {
         let healthy = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
         vm_executor.deploy(broken.clone()).await.expect("deploy");
         vm_executor.deploy(healthy.clone()).await.expect("deploy");
-        vm_executor.isolation = Some(test_watch(vec![], &vm_executor, directory.path()));
+        vm_executor.isolation = Some(test_watch(vec![], &vm_executor));
         let watch = vm_executor.isolation.take().expect("watch");
 
         vm_executor
@@ -4361,7 +4369,6 @@ mod tests {
                 both
             },
             &vm_executor,
-            directory.path(),
         ));
 
         vm_executor.watch_isolation().await.expect("first pass");
@@ -4390,46 +4397,6 @@ mod tests {
         );
     }
 
-    /// A saved list that is not safe to use is no reload: the VM is shut down after two passes.
-    #[tokio::test]
-    async fn an_unsafe_saved_list_is_no_reload() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::tempdir().expect("dir");
-        let cache = directory.path().join("cache");
-        let (bytes, digest) = image_fixture();
-        let engine = Arc::new(FakeVmEngine::default());
-        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
-        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
-        vm_executor.deploy(request.clone()).await.expect("deploy");
-        let allow_file = directory.path().join("unsafe-allow.json");
-        crate::isolation::save_allow(&allow_file, &[]).expect("save");
-        std::fs::set_permissions(&allow_file, std::fs::Permissions::from_mode(0o666))
-            .expect("chmod");
-        let pass = || vec![nft_output(1), nft_output(0)];
-        let mut watch = test_watch(
-            {
-                let mut both = pass();
-                both.extend(pass());
-                both
-            },
-            &vm_executor,
-            directory.path(),
-        );
-        watch.allow_file = allow_file;
-        vm_executor.isolation = Some(watch);
-
-        vm_executor.watch_isolation().await.expect("first pass");
-        vm_executor.watch_isolation().await.expect("second pass");
-        assert_ne!(
-            vm_executor
-                .state
-                .workload(&request.workload_id)
-                .expect("record")
-                .phase,
-            WorkloadPhase::Running
-        );
-    }
-
     /// A table missing on two lease passes in a row shuts the running VM down, and the
     /// first missing pass does nothing on its own.
     #[tokio::test]
@@ -4445,7 +4412,6 @@ mod tests {
         vm_executor.isolation = Some(test_watch(
             vec![nft_output(1), nft_output(0), nft_output(1), nft_output(0)],
             &vm_executor,
-            directory.path(),
         ));
         let state = &vm_executor.state;
         assert_eq!(
@@ -4974,6 +4940,161 @@ fn unsafe_effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// VH86: the VM folder must be safe to hand VM files to. The path is walked from `/`:
+/// every part must be a real directory (no link anywhere, a trailing `/` included), owned by
+/// root, and writable by neither its group nor others. One exception: a sticky parent such as
+/// /tmp may hold the folder, but only when the folder already exists and is root's.
+/// A folder that does not exist yet is made by `make_vm_folder`, with an explicit 0755.
+pub(crate) fn check_vm_folder(folder: &std::path::Path) -> Result<(), ExecutorError> {
+    check_vm_folder_below(folder, std::path::Path::new("/"), 0)
+}
+
+/// The walk of `check_vm_folder`, starting at `from`: the parts above `from` are not checked.
+/// Only the tests start below `/`, because /tmp, where they keep their folders, is sticky.
+/// `owner` is the uid each checked part must belong to: root for the Agent, the test's own
+/// account for the tests, which run as an ordinary user on CI.
+fn check_vm_folder_below(
+    folder: &std::path::Path,
+    from: &std::path::Path,
+    owner: u32,
+) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Component, PathBuf};
+    let refuse = |why: String| {
+        Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: {why}"
+        )))
+    };
+    if !folder.is_absolute() {
+        return refuse(format!(
+            "the VM folder {} is not an absolute path",
+            folder.display()
+        ));
+    }
+    let parts: Vec<Component> = folder.components().collect();
+    // the path as lstat must see it: a trailing / would make lstat follow a link
+    let folder: PathBuf = parts.iter().collect();
+    let folder = folder.as_path();
+    let from_parts = from.components().count();
+    if parts
+        .iter()
+        .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return refuse(format!(
+            "the VM folder {} has a . or .. part",
+            folder.display()
+        ));
+    }
+    // symlink_metadata, not metadata: a link is refused as a link, never followed.
+    let lstat = |path: &std::path::Path| std::fs::symlink_metadata(path);
+    let (_, ancestors) = parts.split_last().expect("an absolute path has a root");
+    // the folder itself: absent (to be made), or a real root-owned directory closed to others
+    let folder_meta = match lstat(folder) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ExecutorError::Engine(format!(
+                "the VM folder {} cannot be checked: {error}",
+                folder.display()
+            )))
+        }
+    };
+    let folder_is_safe = match &folder_meta {
+        None => false,
+        Some(meta) => {
+            if meta.file_type().is_symlink() {
+                return refuse(format!(
+                    "the VM folder {} is a link; use a real folder",
+                    folder.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return refuse(format!(
+                    "the VM folder {} is not a directory",
+                    folder.display()
+                ));
+            }
+            if meta.uid() != owner {
+                return refuse(format!(
+                    "the VM folder {} is owned by uid {}, not uid {owner}",
+                    folder.display(),
+                    meta.uid()
+                ));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return refuse(format!(
+                    "the VM folder {} is writable by its group or others; use mode 0755",
+                    folder.display()
+                ));
+            }
+            true
+        }
+    };
+    // every part above the folder, from / down
+    let mut prefix = PathBuf::new();
+    for (index, part) in ancestors.iter().enumerate() {
+        prefix.push(part);
+        if index + 1 < from_parts {
+            continue;
+        }
+        let meta = match lstat(&prefix) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return refuse(format!(
+                    "the VM folder's parent {} does not exist",
+                    prefix.display()
+                ))
+            }
+            Err(error) => {
+                return Err(ExecutorError::Engine(format!(
+                    "the VM folder's parent {} cannot be checked: {error}",
+                    prefix.display()
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return refuse(format!(
+                "{} is a link on the path to the VM folder",
+                prefix.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return refuse(format!(
+                "{} on the path to the VM folder is not a directory",
+                prefix.display()
+            ));
+        }
+        if meta.uid() != owner {
+            return refuse(format!(
+                "{} on the path to the VM folder is owned by uid {}, not uid {owner}",
+                prefix.display(),
+                meta.uid()
+            ));
+        }
+        let sticky = meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !(sticky && folder_is_safe) {
+            return refuse(format!(
+                "{} on the path to the VM folder is writable by its group or others",
+                prefix.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// VH86: makes the VM folder with an explicit 0755 (not the umask). Its parent must exist:
+/// `check_vm_folder` refuses a missing parent, so none is made here.
+pub(crate) fn make_vm_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o755).create(folder) {
+        // a folder that is already there is kept as it is: connect checked it
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// the VM backend hands each VM's files to the VMM account, which only root can do.
 /// A non-root Agent refuses to start the backend and says which right is missing.
 pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
@@ -4985,6 +5106,172 @@ pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorEr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod vm_folder_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The test's own account: the folders it makes belong to it, root or not.
+    fn me() -> u32 {
+        unsafe_effective_uid()
+    }
+
+    /// A scratch base for one test, made 0755 and removed when the test ends. The walk starts
+    /// here, not at /tmp, which is sticky and writable by others.
+    struct Base(PathBuf);
+    impl Base {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vh86-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Base(dir)
+        }
+        fn folder(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn check(&self, folder: &std::path::Path) -> Result<(), ExecutorError> {
+            check_vm_folder_below(folder, &self.0, me())
+        }
+        fn refused(&self, folder: &std::path::Path, text: &str) {
+            let error = self.check(folder).expect_err("the folder must be refused");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn mode(path: &std::path::Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_under_a_closed_parent_is_allowed_and_made_at_0755() {
+        let base = Base::new("missing");
+        let folder = base.folder("vm-sockets");
+        assert!(base.check(&folder).is_ok());
+        make_vm_folder(&folder).unwrap();
+        let made = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        assert_eq!(made, 0o755);
+    }
+
+    #[test]
+    fn a_missing_parent_is_refused() {
+        let base = Base::new("no-parent");
+        base.refused(&base.folder("gone/vm-sockets"), "does not exist");
+    }
+
+    #[test]
+    fn a_parent_writable_by_others_is_refused() {
+        let base = Base::new("open-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o777);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
+    }
+
+    #[test]
+    fn a_parent_writable_by_its_group_is_refused() {
+        let base = Base::new("group-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o775);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
+    }
+
+    #[test]
+    fn a_folder_writable_by_its_group_is_refused() {
+        let base = Base::new("group-folder");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        mode(&folder, 0o775);
+        base.refused(&folder, "writable by its group or others");
+    }
+
+    #[test]
+    fn a_link_as_the_folder_is_refused_and_not_followed() {
+        let base = Base::new("link");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&link, "is a link");
+    }
+
+    #[test]
+    fn a_link_with_a_trailing_slash_is_refused() {
+        let base = Base::new("link-slash");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&PathBuf::from(format!("{}/", link.display())), "is a link");
+    }
+
+    #[test]
+    fn a_link_in_the_middle_of_the_path_is_refused() {
+        let base = Base::new("link-middle");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("hop");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&link.join("vm-sockets"), "is a link on the path");
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_folder_is_refused() {
+        let base = Base::new("file");
+        let file = base.folder("vm-sockets");
+        std::fs::write(&file, b"x").unwrap();
+        base.refused(&file, "not a directory");
+    }
+
+    #[test]
+    fn a_relative_path_or_a_dot_part_is_refused() {
+        let error = check_vm_folder(std::path::Path::new("vm-sockets")).expect_err("relative");
+        assert!(
+            error.to_string().contains("not an absolute path"),
+            "{error}"
+        );
+        let error = check_vm_folder(std::path::Path::new("/tmp/../etc/vm")).expect_err("dot part");
+        assert!(error.to_string().contains("a . or .. part"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_under_a_sticky_parent_is_allowed_only_when_it_exists_and_is_owned_by_the_owner() {
+        let base = Base::new("sticky");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o1777);
+        let folder = parent.join("vm-sockets");
+        // the parent is sticky: a folder that does not exist yet is refused
+        base.refused(&folder, "writable by its group or others");
+        std::fs::create_dir(&folder).unwrap();
+        mode(&folder, 0o755);
+        assert!(base.check(&folder).is_ok());
+    }
+
+    #[test]
+    fn a_folder_owned_by_another_account_is_refused() {
+        if unsafe_effective_uid() != 0 {
+            return; // handing a folder to another account needs root
+        }
+        let base = Base::new("other-account");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::chown(&folder, Some(1000), None).unwrap();
+        base.refused(&folder, "owned by uid 1000");
+    }
 }
 
 #[cfg(test)]

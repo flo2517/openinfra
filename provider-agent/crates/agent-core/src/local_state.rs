@@ -21,6 +21,15 @@ const RENEWAL_NONCE_KEY: &[u8] = b"renewal_nonce";
 // continuing on whatever certificate they authenticated with, not about
 // this Agent process needing to remember more than one.
 const LEAF_CERTIFICATE_KEY: &[u8] = b"leaf_certificate";
+
+fn leaf_key(portal: Option<[u8; 32]>) -> Vec<u8> {
+    let mut key = LEAF_CERTIFICATE_KEY.to_vec();
+    if let Some(account) = portal {
+        key.push(b':');
+        key.extend_from_slice(&account);
+    }
+    key
+}
 // Owner directive 2026-12-09 (ADR-044 Amendment 1, PR #306): the durable
 // "a bond satisfying MinProviderStake was observed at least once" marker.
 // Its PRESENCE is the fact (the value is a placeholder) -- see
@@ -66,6 +75,7 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
 const GIVEN_UP_LEASE_TREE: &str = "given-up-lease-workloads-v1";
 const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
+const VOLUME_LIFETIME_TREE: &str = "volume-lifetime-v1";
 const LEASE_CONSUMER_TREE: &str = "lease_consumers";
 /// the key of the VM settings record in the database.
 const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
@@ -799,6 +809,41 @@ pub fn docker_volume_name(volume_id: &str) -> String {
 /// What every name made by [`docker_volume_name`] starts with.
 pub const VOLUME_NAME_PREFIX: &str = "openinfra-volume-";
 
+/// ADR-034 Amendment 1: what the Agent keeps about a named volume's leases, to erase the volume once
+/// the last of them is long over.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeLifetime {
+    /// Every lease that mounted the volume since this is recorded.
+    #[serde(default)]
+    pub leases: Vec<VolumeLease>,
+    /// Set while every lease that mounted it is over.
+    #[serde(default)]
+    pub idle: Option<VolumeDeadline>,
+    /// Set, durably, before the first byte of an erasure goes, to the finalized chain time of the
+    /// decision. From then on the volume is never mounted again, and the erasure is taken up again
+    /// until it is done.
+    #[serde(default)]
+    pub erasing: Option<i64>,
+    /// The same time, once the volume is erased.
+    #[serde(default)]
+    pub erased: Option<i64>,
+}
+
+/// A lease that mounted a volume. A lease number says nothing without its chain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeLease {
+    /// The genesis of the chain the lease is on, when the Agent knew it.
+    pub chain: Option<[u8; 32]>,
+    pub lease_id: String,
+}
+
+/// When an idle volume may be erased: both clocks must have passed, the finalized chain's and the host's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeDeadline {
+    pub chain_until: i64,
+    pub wall_until: i64,
+}
+
 /// A stored account. One of another length is not one: it names nobody.
 fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
     Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
@@ -828,6 +873,7 @@ pub struct LocalState {
     given_up_leases: sled::Tree,
     /// Volume name to the consumer account of the lease it was created under.
     volume_consumers: sled::Tree,
+    volume_lifetimes: sled::Tree,
     /// Lease id to the consumer account a verification read from the chain.
     lease_consumers: sled::Tree,
     payouts: sled::Tree,
@@ -881,6 +927,7 @@ impl LocalState {
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
         let given_up_leases = database.open_tree(GIVEN_UP_LEASE_TREE)?;
         let volume_consumers = database.open_tree(VOLUME_CONSUMER_TREE)?;
+        let volume_lifetimes = database.open_tree(VOLUME_LIFETIME_TREE)?;
         let lease_consumers = database.open_tree(LEASE_CONSUMER_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
@@ -917,6 +964,7 @@ impl LocalState {
             given_up,
             given_up_leases,
             volume_consumers,
+            volume_lifetimes,
             lease_consumers,
             payouts,
             adopted,
@@ -1891,9 +1939,89 @@ impl LocalState {
 
     /// For a deleted volume.
     pub fn forget_volume(&self, volume_name: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.volume_lifetimes.remove(volume_name.as_bytes())?;
+        self.volume_lifetimes.flush()?;
         self.volume_consumers.remove(volume_name.as_bytes())?;
         self.volume_consumers.flush()?;
         Ok(())
+    }
+
+    /// Every volume that has an account, with it.
+    pub fn claimed_volumes(&self) -> Result<Vec<(String, [u8; 32])>, LocalStateError> {
+        let mut volumes = Vec::new();
+        for entry in self.volume_consumers.iter() {
+            let (name, account) = entry?;
+            if let Ok(account) = <[u8; 32]>::try_from(&account[..]) {
+                volumes.push((String::from_utf8_lossy(&name).into_owned(), account));
+            }
+        }
+        Ok(volumes)
+    }
+
+    /// What is kept about the volume's leases; empty for one nothing was recorded about.
+    pub fn volume_lifetime(&self, volume_name: &str) -> Result<VolumeLifetime, LocalStateError> {
+        match self.volume_lifetimes.get(volume_name.as_bytes())? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(VolumeLifetime::default()),
+        }
+    }
+
+    fn store_volume_lifetime(
+        &self,
+        volume_name: &str,
+        lifetime: &VolumeLifetime,
+    ) -> Result<(), LocalStateError> {
+        self.volume_lifetimes
+            .insert(volume_name.as_bytes(), serde_json::to_vec(lifetime)?)?;
+        self.volume_lifetimes.flush()?;
+        Ok(())
+    }
+
+    /// A deployment under `lease_id` is about to mount the volume: it is in use again, and its
+    /// deadline is dropped.
+    pub fn note_volume_lease(
+        &self,
+        volume_name: &str,
+        lease_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let lease = VolumeLease {
+            chain: self.genesis(),
+            lease_id: lease_id.to_string(),
+        };
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut lifetime = self.volume_lifetime(volume_name)?;
+        if !lifetime.leases.contains(&lease) {
+            lifetime.leases.push(lease);
+        }
+        lifetime.idle = None;
+        self.store_volume_lifetime(volume_name, &lifetime)
+    }
+
+    /// Stores `next` only when nothing changed since `seen` was read. Returns whether it did.
+    pub fn replace_volume_lifetime(
+        &self,
+        volume_name: &str,
+        seen: &VolumeLifetime,
+        next: &VolumeLifetime,
+    ) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        if self.volume_lifetime(volume_name)? != *seen {
+            return Ok(false);
+        }
+        if seen != next {
+            self.store_volume_lifetime(volume_name, next)?;
+        }
+        Ok(true)
     }
 
     /// The consumer account of a lease, as a verification read it from the chain.
@@ -1906,6 +2034,41 @@ impl LocalState {
             .insert(self.lease_key(lease_id.as_bytes())?, &consumer[..])?;
         self.lease_consumers.flush()?;
         Ok(())
+    }
+
+    /// The consumer account of a record of this chain, when it is known.
+    fn record_account(&self, record: &WorkloadRecord) -> Result<Option<[u8; 32]>, LocalStateError> {
+        if !self.is_named(record) {
+            return Ok(None);
+        }
+        match record.tenant {
+            Some(consumer) => Ok(Some(consumer)),
+            None => self.lease_consumer(&record.lease_id),
+        }
+    }
+
+    /// The account a workload is held for, when it is known.
+    pub fn workload_account(&self, workload_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        match self.workload(workload_id) {
+            Ok(record) => self.record_account(&record),
+            Err(LocalStateError::WorkloadNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The workloads of this chain held under leases of `account`. A record
+    /// with no known consumer belongs to no account.
+    pub fn workload_ids_of(
+        &self,
+        account: [u8; 32],
+    ) -> Result<std::collections::HashSet<String>, LocalStateError> {
+        let mut ids = std::collections::HashSet::new();
+        for record in self.workloads()? {
+            if self.record_account(&record)? == Some(account) {
+                ids.insert(record.workload_id);
+            }
+        }
+        Ok(ids)
     }
 
     pub fn lease_consumer(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
@@ -2110,8 +2273,18 @@ impl LocalState {
         &self,
         certificate: &LeafCertificate,
     ) -> Result<(), LocalStateError> {
+        self.store_leaf_certificate_of(None, certificate)
+    }
+
+    /// [`Self::store_leaf_certificate`] for the Portal of an account (ADR-064
+    /// Amendment 2): each Portal issues its own.
+    pub fn store_leaf_certificate_of(
+        &self,
+        portal: Option<[u8; 32]>,
+        certificate: &LeafCertificate,
+    ) -> Result<(), LocalStateError> {
         self.database.insert(
-            LEAF_CERTIFICATE_KEY,
+            leaf_key(portal),
             serde_json::to_vec(certificate)?.as_slice(),
         )?;
         self.database.flush()?;
@@ -2123,7 +2296,14 @@ impl LocalState {
     /// the pre-ADR-027 static-cert path, or one that hasn't run `join`
     /// with mTLS enrollment enabled yet).
     pub fn leaf_certificate(&self) -> Result<Option<LeafCertificate>, LocalStateError> {
-        match self.database.get(LEAF_CERTIFICATE_KEY)? {
+        self.leaf_certificate_of(None)
+    }
+
+    pub fn leaf_certificate_of(
+        &self,
+        portal: Option<[u8; 32]>,
+    ) -> Result<Option<LeafCertificate>, LocalStateError> {
+        match self.database.get(leaf_key(portal))? {
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             None => Ok(None),
         }
@@ -3355,6 +3535,31 @@ mod tests {
             .expect("read after reopen")
             .expect("leaf certificate persisted across reopen");
         assert_eq!(reloaded.serial, "123456789012345678901234567890");
+    }
+
+    #[test]
+    fn each_portal_keeps_its_own_leaf_certificate() {
+        let directory = tempfile::tempdir().expect("directory");
+        let state = LocalState::open(directory.path()).expect("state");
+        let leaf = |serial: &str| LeafCertificate {
+            private_key_pem: "key".to_string(),
+            certificate_pem: "cert".to_string(),
+            serial: serial.to_string(),
+            expires_at_unix: 1,
+        };
+        state.store_leaf_certificate(&leaf("1")).expect("store");
+        state
+            .store_leaf_certificate_of(Some([2; 32]), &leaf("2"))
+            .expect("store");
+        let serial = |portal| {
+            state
+                .leaf_certificate_of(portal)
+                .expect("read")
+                .map(|leaf| leaf.serial)
+        };
+        assert_eq!(serial(None).as_deref(), Some("1"));
+        assert_eq!(serial(Some([2; 32])).as_deref(), Some("2"));
+        assert_eq!(serial(Some([3; 32])), None);
     }
 
     #[test]

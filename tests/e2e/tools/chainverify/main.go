@@ -101,6 +101,10 @@ func main() {
 	switch os.Args[1] {
 	case "deploy-push":
 		err = runDeployPush(os.Args[2:])
+	case "tcp-proxy":
+		err = runTCPProxy(os.Args[2:])
+	case "portal-call":
+		err = runPortalCall(os.Args[2:])
 	case "confirmation":
 		err = runConfirmation(os.Args[2:])
 	case "offer":
@@ -124,6 +128,10 @@ func usage() {
   chainverify deploy-push --agent HOST:PORT --workload-id ID --lease-id ID
                           [--image DIGEST] [--tls-cert F] [--tls-key F]
                           [--tls-ca F] [--tls-server-name N] [--timeout D]
+  chainverify portal-call --call status|stop|stop-keeping-data|usage|delete-volume --agent HOST:PORT
+                          [--workload-id ID] [--lease-id ID] [--volume-id ID]
+                          [--tls-cert F] [--tls-key F] [--tls-ca F] [--tls-server-name N] [--timeout D]
+  chainverify tcp-proxy --listen HOST:PORT --to HOST:PORT
   chainverify confirmation --lease-id ID [--rpc URL] [--timeout D]
   chainverify offer --account HEX64 [--rpc URL] [--timeout D]
   chainverify agent-active --provider HEX64 < heartbeat-payload
@@ -132,39 +140,38 @@ func usage() {
 	os.Exit(exitUsage)
 }
 
-// ---------------------------------------------------------------------------
-// deploy-push
-// ---------------------------------------------------------------------------
+// agentEndpoint is how a subcommand reaches a Provider Agent: its address, and the client identity it calls as.
+type agentEndpoint struct {
+	agent, certFile, keyFile, caFile, serverName *string
+}
 
-func runDeployPush(args []string) error {
-	fs := flag.NewFlagSet("deploy-push", flag.ContinueOnError)
-	agent := fs.String("agent", "", "the Agent's gRPC endpoint (host:port)")
-	workloadID := fs.String("workload-id", "", "workload_id to push (free-form for a forged push)")
-	leaseID := fs.String("lease-id", "", "lease_id to push (the forged part: any value)")
-	image := fs.String("image", "", "image reference (optional; the refusal checks fire before the image is ever executed)")
-	certFile := fs.String("tls-cert", "", "client certificate PEM (the dev CA-chained client identity)")
-	keyFile := fs.String("tls-key", "", "client key PEM")
-	caFile := fs.String("tls-ca", "", "CA PEM the Agent's server trusts")
-	serverName := fs.String("tls-server-name", "localhost", "TLS server name (must match the Agent certificate's SAN)")
-	timeout := fs.Duration("timeout", defaultPushBudget, "RPC deadline")
-	if err := fs.Parse(args); err != nil {
-		return err
+func agentFlags(fs *flag.FlagSet) agentEndpoint {
+	return agentEndpoint{
+		agent:      fs.String("agent", "", "the Agent's gRPC endpoint (host:port)"),
+		certFile:   fs.String("tls-cert", "", "client certificate PEM (the dev CA-chained client identity)"),
+		keyFile:    fs.String("tls-key", "", "client key PEM"),
+		caFile:     fs.String("tls-ca", "", "CA PEM the Agent's server trusts"),
+		serverName: fs.String("tls-server-name", "localhost", "TLS server name (must match the Agent certificate's SAN)"),
 	}
-	if *agent == "" || *workloadID == "" || *leaseID == "" || *certFile == "" || *keyFile == "" || *caFile == "" {
-		return fmt.Errorf("deploy-push requires --agent, --workload-id, --lease-id, --tls-cert, --tls-key, --tls-ca")
-	}
+}
 
-	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
-	if err != nil {
-		return fmt.Errorf("load client identity: %w", err)
+// dial returns a connection to the Agent, which is made at the first call. A dial that cannot be set up ends the
+// process with the transport exit code.
+func (e agentEndpoint) dial() (*grpc.ClientConn, error) {
+	if *e.agent == "" || *e.certFile == "" || *e.keyFile == "" || *e.caFile == "" {
+		return nil, fmt.Errorf("--agent, --tls-cert, --tls-key and --tls-ca are required")
 	}
-	caPEM, err := os.ReadFile(*caFile)
+	cert, err := tls.LoadX509KeyPair(*e.certFile, *e.keyFile)
 	if err != nil {
-		return fmt.Errorf("read CA file: %w", err)
+		return nil, fmt.Errorf("load client identity: %w", err)
+	}
+	caPEM, err := os.ReadFile(*e.caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read CA file: %w", err)
 	}
 	caPool := x509.NewCertPool()
 	if !caPool.AppendCertsFromPEM(caPEM) {
-		return fmt.Errorf("CA file contains no certificate")
+		return nil, fmt.Errorf("CA file contains no certificate")
 	}
 	// ADR-048: no NIST-curve transport defaults -- the same key-exchange
 	// preference the Control Plane's internal/pki helper sets. The Agent's
@@ -174,14 +181,39 @@ func runDeployPush(args []string) error {
 		MinVersion:       tls.VersionTLS13,
 		Certificates:     []tls.Certificate{cert},
 		RootCAs:          caPool,
-		ServerName:       *serverName,
+		ServerName:       *e.serverName,
 		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
 	}
 
-	conn, err := grpc.NewClient(*agent, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
+	conn, err := grpc.NewClient(*e.agent, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	if err != nil {
-		fmt.Printf("DEPLOY_TRANSPORT_ERROR dial: %v\n", err)
+		fmt.Printf("AGENT_TRANSPORT_ERROR dial: %v\n", err)
 		os.Exit(exitTransport)
+	}
+	return conn, nil
+}
+
+// ---------------------------------------------------------------------------
+// deploy-push
+// ---------------------------------------------------------------------------
+
+func runDeployPush(args []string) error {
+	fs := flag.NewFlagSet("deploy-push", flag.ContinueOnError)
+	endpoint := agentFlags(fs)
+	workloadID := fs.String("workload-id", "", "workload_id to push (free-form for a forged push)")
+	leaseID := fs.String("lease-id", "", "lease_id to push (the forged part: any value)")
+	image := fs.String("image", "", "image reference (optional; the refusal checks fire before the image is ever executed)")
+	timeout := fs.Duration("timeout", defaultPushBudget, "RPC deadline")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *workloadID == "" || *leaseID == "" {
+		return fmt.Errorf("deploy-push requires --workload-id and --lease-id")
+	}
+
+	conn, err := endpoint.dial()
+	if err != nil {
+		return err
 	}
 	defer conn.Close() //nolint:errcheck // test tool; the process is ending
 

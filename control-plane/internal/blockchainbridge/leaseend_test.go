@@ -13,6 +13,7 @@ func TestEndStoppedLease(t *testing.T) {
 		state     byte
 		missing   bool
 		foreign   bool
+		otherHash bool
 		escrow    bool
 		keep      bool
 		head      uint64
@@ -25,6 +26,8 @@ func TestEndStoppedLease(t *testing.T) {
 		"failed, ended by another":      {state: leaseStateCompleted, keep: true, want: LeaseNothingToEnd},
 		"active with an escrow":         {state: leaseStateActive, escrow: true, want: LeaseHasEscrow},
 		"another consumer's":            {state: leaseStateActive, foreign: true, want: LeaseNothingToEnd},
+		"another workload's":            {state: leaseStateActive, otherHash: true, want: LeaseNothingToEnd},
+		"another workload's, unstarted": {state: leaseStateCreated, otherHash: true, want: LeaseNothingToEnd},
 		"never started, before its end": {state: leaseStateCreated, want: LeaseWaitsForEnd, submitted: 1},
 		"failed before it started":      {state: leaseStateCreated, keep: true, want: LeaseWaitsForEnd},
 		"disputed":                      {state: leaseStateDisputed, want: LeaseNothingToEnd},
@@ -40,8 +43,13 @@ func TestEndStoppedLease(t *testing.T) {
 			if tc.foreign {
 				consumer = providerAccount(0x77)
 			}
+			// The lease the chain holds may be of another workload than the record's.
+			recorded := hash
+			if tc.otherHash {
+				recorded = [32]byte{9}
+			}
 			if !tc.missing {
-				chain.put(leaseStorageKey(leaseID), leaseStorageRecord(provider, consumer, hash, tc.state))
+				chain.put(leaseStorageKey(leaseID), leaseStorageRecord(provider, consumer, recorded, tc.state))
 			}
 			if tc.escrow {
 				chain.put(escrowStorageKey(leaseID), []byte{1})
@@ -49,7 +57,7 @@ func TestEndStoppedLease(t *testing.T) {
 			chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			got, err := registrar.EndStoppedLease(ctx, leaseID, tc.keep)
+			got, err := registrar.EndStoppedLease(ctx, leaseID, hash, tc.keep)
 			if err != nil {
 				t.Fatal(err)
 			}

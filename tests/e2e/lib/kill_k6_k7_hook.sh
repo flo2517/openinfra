@@ -97,7 +97,7 @@ prove_payment() {
     k7_note="escrow-state failed: $(tr '\n' ' ' <"$work/state.err")"
     return
   fi
-  if ! "$kc" fetch-usage -agent "$E2E_HOOK_AGENT_ENDPOINT" -provider "$E2E_HOOK_PROVIDER" \
+  if ! "$kc" fetch-usage -rpc "$E2E_HOOK_CHAIN_RPC" -agent "$E2E_HOOK_AGENT_ENDPOINT" -provider "$E2E_HOOK_PROVIDER" \
       -workload "$E2E_HOOK_WORKLOAD" -cert "$certs/client.crt" -client-key "$certs/client.key" \
       -ca "$certs/ca.crt" -summary "$work/summary.json" >"$work/usage.out" 2>&1; then
     k7_note="could not fetch the signed usage summary from the Agent: $(tr '\n' ' ' <"$work/usage.out")"

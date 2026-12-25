@@ -262,6 +262,46 @@ fn a_colluding_committee_is_undone_by_one_honest_member() {
     });
 }
 
+/// A ruling waits out the timelock, and rounds go on meanwhile: once a newer
+/// one has closed, its score stays (ADR-018 Amendment 3). The submitters of the
+/// round are slashed all the same.
+#[test]
+fn a_ruling_leaves_the_score_of_a_round_closed_while_it_waited() {
+    let committee: Vec<_> = (1..=5).map(id).collect();
+    let members: Vec<_> = (61..=63).map(id).collect();
+    let provider = id(50);
+    let accounts = [&committee[..], &members, core::slice::from_ref(&provider)].concat();
+    chain(&accounts).execute_with(|| {
+        register_provider(&provider);
+        committee.iter().for_each(register);
+        start_round(1);
+        members.iter().for_each(admit);
+        let all = |seats: &[interface::AccountId], score| -> Vec<_> {
+            seats.iter().map(|v| (v.clone(), score)).collect()
+        };
+        submit(&provider, 1, &all(&committee, 10_000));
+        close(&provider, 1, &committee[0]);
+        assert_ok!(NetworkValidator::dispute_round(
+            signed(&provider),
+            provider.clone(),
+            1,
+            DIMENSION
+        ));
+        let proposal = propose(&members[0], &members, upheld(&provider, 1));
+
+        // The members are validators too, and may sit on this committee.
+        let seats = NetworkValidator::committee(&provider, 2);
+        submit(&provider, 2, &all(&seats, 7_000));
+        close(&provider, 2, &committee[0]);
+        assert_eq!(score(&provider), 7_000);
+
+        execute(proposal);
+        assert_eq!(score(&provider), 7_000);
+        let slashed = MinValidatorStake::get() - ValidatorSlashAmount::get();
+        assert!(committee.iter().all(|v| stake(v) == slashed));
+    });
+}
+
 /// Bribery. A provider pays four of a committee's five validators, and they ask
 /// to leave as soon as the round closes.
 ///
@@ -286,7 +326,6 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
             committee.iter().for_each(register);
             start_round(1);
             members.iter().for_each(admit);
-            let unrated = score(&provider);
             let mut paid: Vec<_> = bribed.iter().map(|v| (v.clone(), 10_000)).collect();
             paid.push((honest.clone(), 2_000));
             submit(&provider, 1, &paid);
@@ -315,7 +354,7 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
 
             let lost = if honest_members == 3 {
                 execute(proposal);
-                assert_eq!(score(&provider), unrated);
+                assert_eq!(score(&provider), 2_000);
                 ValidatorSlashAmount::get()
             } else {
                 // One approval of three: nothing to execute.

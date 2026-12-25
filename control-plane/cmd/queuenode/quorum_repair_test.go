@@ -85,6 +85,21 @@ func (p *grpcRepairPeer) Read(ctx context.Context, q queuenode.RepairQuery) ([]q
 
 // repairSetup sends n entries through the five real replicas. It returns the environment, a fresh
 // empty store for the behind replica (provider 0), and the repairer that fills it from nodes 1 to 4.
+// allStored waits until every replica holds the producer's entry seq. A send returns at W of the five while the
+// others are still storing, and the repairs below count on all of them.
+func allStored(t *testing.T, env *fiveEnv, seq uint64) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for i, nd := range env.nodes {
+		for nd.store.Tip(env.queueID[:], producerShortOf(env)) < seq {
+			if time.Now().After(deadline) {
+				t.Fatalf("replica %d never stored entry %d", i, seq)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
 func repairSetup(t *testing.T, n int) (*fiveEnv, *queuestore.Store, *queuenode.Repairer, []*grpcRepairPeer) {
 	t.Helper()
 	env := newFive(t, 1, -1)
@@ -93,6 +108,7 @@ func repairSetup(t *testing.T, n int) (*fiveEnv, *queuestore.Store, *queuenode.R
 			t.Fatalf("send %d: %v", seq, err)
 		}
 	}
+	allStored(t, env, uint64(n))
 	store, err := queuestore.Open(queuestore.Config{Enabled: true, Dir: t.TempDir(), Now: time.Now,
 		BlockHeight: func() uint64 { return 100 }})
 	if err != nil {
@@ -164,6 +180,7 @@ func TestFiveRepairWaitsForAQuorumThenFinishes(t *testing.T) {
 			t.Fatalf("send %d: %v", seq, err)
 		}
 	}
+	allStored(t, env, 6)
 	peers[0].down, peers[1].down = true, true
 	if _, err := r.Repair(context.Background(), env.queueID[:], pk, 4, 6); err == nil {
 		t.Fatal("repaired with two of four replicas reachable")

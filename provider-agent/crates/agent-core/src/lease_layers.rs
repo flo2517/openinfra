@@ -344,6 +344,9 @@ pub enum FetchAnswer {
 /// download whose read never returns cannot hold a slot for ever. It is the image deadline plus
 /// a margin (the deadline itself is checked between reads, which a hung read never reaches).
 pub const FETCH_HOLD_LIMIT: Duration = Duration::from_secs(40 * 60);
+
+/// RD7: while the stuck-read cap holds, the error is logged at most this often (not at every ask).
+pub const CAP_LOG_EVERY: Duration = Duration::from_secs(60);
 /// After a not-yet answer, a lease's fetch waits this long before it starts again.
 pub const FETCH_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -401,6 +404,8 @@ pub struct FetchSlots {
     /// RD3c: the reads abandoned for a lease, each with its helper's "finished" flag. While one
     /// is unfinished, its account starts no fetch, and the overall cap counts it.
     stuck: Vec<(LeaseKey, Arc<AtomicBool>)>,
+    /// RD7: when the stuck-read cap was last logged.
+    cap_logged: Option<Instant>,
 }
 
 impl FetchSlots {
@@ -435,10 +440,16 @@ impl FetchSlots {
             || self.stuck.len() >= STUCK_CAP
         {
             if self.stuck.len() >= STUCK_CAP {
-                tracing::error!(
-                    stuck = self.stuck.len(),
-                    "image fetches stopped: too many reads that never returned"
-                );
+                let due = self
+                    .cap_logged
+                    .is_none_or(|at| now.saturating_duration_since(at) >= CAP_LOG_EVERY);
+                if due {
+                    tracing::error!(
+                        stuck = self.stuck.len(),
+                        "image fetches stopped: too many reads that never returned"
+                    );
+                    self.cap_logged = Some(now);
+                }
             }
             return FetchAnswer::Retry;
         }
@@ -972,6 +983,18 @@ impl LeaseLayers {
         self.docker_root = Some((root, floor));
     }
 
+    /// Reads Docker's disk right now. Layers are admitted only while this answers: an Agent that
+    /// cannot read the free room must not take a new layer deploy it cannot measure. Read at each
+    /// call, so a disk that comes back is admitted again without a restart.
+    pub fn docker_disk_answers(&self) -> Result<(), String> {
+        let Some(root) = self.docker_root() else {
+            return Err("Docker's data root is not known to this Agent".to_string());
+        };
+        crate::layer_fetch::filesystem_space(root)
+            .map(|_| ())
+            .map_err(|error| format!("Docker's disk cannot be read right now ({error})"))
+    }
+
     /// Counts these digests as in use while a fetch needs them.
     pub fn register_fetch(&mut self, digests: &[Digest]) {
         for digest in digests {
@@ -1152,6 +1175,30 @@ pub fn has_exact_reference(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn docker_disk_is_read_at_each_call_so_a_broken_probe_refuses_and_a_recovered_one_admits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut layers = super::LeaseLayers::new();
+        assert!(layers.docker_disk_answers().is_err(), "no root known");
+        layers.set_docker_root(dir.path().to_path_buf(), 0);
+        assert!(
+            layers.docker_disk_answers().is_ok(),
+            "a readable root admits"
+        );
+        layers.set_docker_root(dir.path().join("gone"), 0);
+        assert!(
+            layers
+                .docker_disk_answers()
+                .is_err_and(|reason| reason.contains("cannot be read right now")),
+            "a root that stopped answering must refuse"
+        );
+        layers.set_docker_root(dir.path().to_path_buf(), 0);
+        assert!(
+            layers.docker_disk_answers().is_ok(),
+            "a recovered root admits again"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -1578,6 +1625,27 @@ mod fetch_slot_tests {
         // A read that returns frees its account and its share of the cap.
         first_stuck.store(true, Ordering::SeqCst);
         started(slots.ask(key(1, 2), now));
+    }
+
+    #[test]
+    fn rd7_the_cap_is_logged_once_a_minute_not_at_every_ask() {
+        let now = Instant::now();
+        let mut slots = FetchSlots::default();
+        for tenant in 1..=(STUCK_CAP as u8) {
+            slots.note_stuck(key(tenant, 1), Arc::new(AtomicBool::new(false)));
+        }
+        // The first ask at the cap logs; asks within the minute do not.
+        assert!(matches!(slots.ask(key(200, 1), now), FetchAnswer::Retry));
+        assert_eq!(slots.cap_logged, Some(now));
+        assert!(matches!(
+            slots.ask(key(201, 1), now + Duration::from_secs(30)),
+            FetchAnswer::Retry
+        ));
+        assert_eq!(slots.cap_logged, Some(now));
+        // A minute later it logs again.
+        let later = now + CAP_LOG_EVERY;
+        assert!(matches!(slots.ask(key(202, 1), later), FetchAnswer::Retry));
+        assert_eq!(slots.cap_logged, Some(later));
     }
 
     fn key(tenant: u8, lease: u64) -> LeaseKey {

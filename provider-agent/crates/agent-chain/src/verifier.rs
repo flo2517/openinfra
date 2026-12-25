@@ -224,8 +224,9 @@ impl FinalityTracker {
 /// 43/27 -> 44/28: storage commitments and the validators' service addresses
 /// (ADR-080); this Agent signs none of their calls yet. 44/28 -> 45/29: a
 /// dispute ruling names the score (ADR-018 Amendment 2) and an ended lease says
-/// why (ADR-045 Amendment 10); no call this Agent signs changes.
-pub const EXPECTED_SPEC_VERSION: u32 = 45;
+/// why (ADR-045 Amendment 10); no call this Agent signs changes. 45 -> 46: a
+/// ruling that upholds a dispute sets the score (ADR-018 Amendment 3).
+pub const EXPECTED_SPEC_VERSION: u32 = 46;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
 
 /// The runtime version pair an Agent build was compiled for (see
@@ -498,6 +499,14 @@ pub trait ChainVerifier: Send + Sync {
     /// `NotSynced` until the chain answers -- a signature is never computed
     /// over an unbound or zero genesis hash.
     async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError>;
+
+    /// Block 0's hash as the source answers it now. An operator's node can be
+    /// wiped and started on a new chain behind the same address while the Agent
+    /// runs, so that source asks again. A source tied to its chain spec keeps
+    /// this default.
+    async fn current_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        self.signing_genesis_hash().await
+    }
 
     /// The account's nonce at the finalized head (`system_accountNextIndex`,
     /// design §4.2): the sequential submission counter the confirmation

@@ -39,8 +39,10 @@ func behindCheck(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 		for _, pub := range b.Policy.Producers {
 			id := compositesig.ShortID(pub)
 			wg.Add(1)
+			consumers := b.Policy.Consumers
 			go func(queueID []byte) {
 				defer wg.Done()
+				var cursor uint64 // the settle walk's next sequence: it visits the whole chain, a window per round
 				offset := time.Duration(rand.Int63n(int64(every)))
 				select {
 				case <-stop:
@@ -60,6 +62,7 @@ func behindCheck(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 							return
 						}
 						probeBehind(auto, store, wiring, queueID, id, out)
+						settleWalk(store, wiring, queueID, id, consumers, &cursor, out)
 						<-sem
 					}
 				}
@@ -123,4 +126,61 @@ func behindEnabled(every time.Duration) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// settleWalkWindow bounds one settle round: the sequences asked of the peers at a time.
+const settleWalkWindow = 16
+
+// settleSkipLimit bounds how many settled windows one round crosses without asking anyone (QG211): at most this
+// many windows, so one round stays short even on a long chain.
+const settleSkipLimit = 2048
+
+// settleWalk settles the next window of this chain (ADR-084 Amendment 5, part 2). The cursor moves forward one
+// window per period and wraps to the start, so the walk covers the whole chain and not the same oldest
+// sequences each round. A round writes only what three providers agree on.
+func settleWalk(store *queuestore.Store, wiring *repairWiring, queueID []byte, producer [32]byte,
+	consumers [][32]byte, cursor *uint64, out io.Writer) {
+	if wiring == nil || len(consumers) == 0 {
+		return
+	}
+	tip := store.Tip(queueID, producer)
+	if tip == 0 {
+		return
+	}
+	first := store.FirstHeld(queueID, producer)
+	if first == 0 {
+		return
+	}
+	// QG211: cross every settled window in this round (bounded), so the walk does not spend one round per window.
+	store.SkipSettledWindows(queueID, producer, consumers, cursor, tip, first, settleWalkWindow, settleSkipLimit)
+	// QG211: the walk starts at the first sequence still held, not at 1, so erased sequences cost no probes.
+	if *cursor < first || *cursor > tip {
+		*cursor = first
+	}
+	from := *cursor
+	count := uint64(settleWalkWindow)
+	if tip-from+1 < count {
+		count = tip - from + 1
+	}
+	*cursor = from + count
+	// QG211: a window already settled here is not asked again; the cursor has moved on, so the walk still ends.
+	if store.WindowSettled(queueID, producer, consumers, from, int(count)) {
+		return
+	}
+	r, err := wiring.repairer(store, queueID, producer)
+	if err != nil {
+		return
+	}
+	r.Logf = func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
+	ctx, cancel := context.WithTimeout(context.Background(), queuenode.RepairPeerTimeout*2)
+	defer cancel()
+	written, err := r.SettleRound(ctx, queueID, producer, from, int(count), consumers)
+	if err != nil {
+		fmt.Fprintf(out, "queue settle: sequences %d..%d not settled: %v\n", from, from+count-1, err)
+		return
+	}
+	if written > 0 {
+		fmt.Fprintf(out, "queue settle: %d consumer state(s) written from peers' agreement (sequences %d..%d)\n",
+			written, from, from+count-1)
+	}
 }

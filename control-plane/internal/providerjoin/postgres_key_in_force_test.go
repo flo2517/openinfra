@@ -1,7 +1,7 @@
 package providerjoin_test
 
-// ADR-045 Amendment 9 §1 against a real Postgres: a rotated provider is refused by every reader of its key in
-// force, and with an age limit a provider the chain was never read for is refused.
+// ADR-045 Amendment 9 §1 against a real Postgres: a rotated provider is read under its key in force, and with an age
+// limit a provider the chain was never read for is refused.
 
 import (
 	"crypto/ed25519"
@@ -14,7 +14,7 @@ import (
 	"github.com/openinfra/network/internal/providerjoin"
 )
 
-func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
+func TestARotatedProviderIsAcceptedWithItsPresentKey(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
 	service := newExternalJoinService(repo, noHeartbeats{}, okRegistrar{})
@@ -37,8 +37,16 @@ func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE providers SET present_public_key = $1 WHERE provider_id = $2`, next, joined.ProviderId); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.ProviderIdentity(ctx, joined.ProviderId); !errors.Is(err, providerjoin.ErrKeyNotInForce) {
-		t.Fatalf("a rotated provider: %v, want ErrKeyNotInForce", err)
+	// A rotated provider is accepted under its present key: the key in force is the one the chain shows now.
+	identity, err := repo.ProviderIdentity(ctx, joined.ProviderId)
+	if err != nil {
+		t.Fatalf("a rotated provider is refused: %v", err)
+	}
+	if string(identity.PublicKey) != string(next) {
+		t.Fatalf("the key in force of a rotated provider is not its present key")
+	}
+	if string(identity.Account) == string(next) {
+		t.Fatal("the account of a rotated provider is its first key, not the present one")
 	}
 }
 

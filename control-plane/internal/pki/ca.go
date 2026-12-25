@@ -47,6 +47,24 @@ const (
 	leafClockSkewTolerance = 5 * time.Minute
 )
 
+// ParseLeafTTL reads the lifetime of the certificates this Control Plane issues, for a test stack that has to see
+// a renewal. Empty is DefaultLeafTTL. A value may only shorten the lifetime, and not below the Agent's renewal
+// window (RenewalThreshold of DefaultLeafTTL): under it every new certificate would be due at once.
+func ParseLeafTTL(value string) (time.Duration, error) {
+	if value == "" {
+		return DefaultLeafTTL, nil
+	}
+	ttl, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("pki: certificate lifetime %q: %w", value, err)
+	}
+	window := time.Duration(float64(DefaultLeafTTL) * RenewalThreshold)
+	if ttl < window || ttl > DefaultLeafTTL {
+		return 0, fmt.Errorf("pki: certificate lifetime %s is outside %s to %s", ttl, window, DefaultLeafTTL)
+	}
+	return ttl, nil
+}
+
 // ErrNotEd25519Key reports that a certificate's or request's public key
 // isn't the raw 32-byte Ed25519 key ADR-027 §2/§3 require.
 var ErrNotEd25519Key = errors.New("pki: public key is not a 32-byte Ed25519 key")

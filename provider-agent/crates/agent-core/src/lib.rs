@@ -573,8 +573,129 @@ impl ControlPlaneSettings {
         }
     }
 
+    /// What one of the endpoints may be told about.
+    pub fn endpoint_scope(&self, url: &str) -> EndpointScope {
+        if self.portals.is_empty() {
+            return EndpointScope::Everything;
+        }
+        self.portals
+            .iter()
+            .find(|group| group.endpoints.iter().any(|named| named == url))
+            .and_then(|group| portal_keys::parse_account(&group.account))
+            .map_or(EndpointScope::Nothing, EndpointScope::Account)
+    }
+
+    /// The Portals the Agent joins and heartbeats: each group with endpoints,
+    /// or `None` for the single Portal of a configuration without groups.
+    pub fn contacted_portals(&self) -> Vec<Option<[u8; 32]>> {
+        if self.portals.is_empty() {
+            return vec![None];
+        }
+        self.portals
+            .iter()
+            .filter(|group| !group.endpoints.is_empty())
+            .filter_map(|group| portal_keys::parse_account(&group.account))
+            .map(Some)
+            .collect()
+    }
+
+    /// These settings as one of [`Self::contacted_portals`] sees them: its
+    /// endpoints, its CA and name, and no other Portal's.
+    pub fn for_portal(&self, portal: Option<[u8; 32]>) -> Self {
+        let Some(account) = portal else {
+            return self.clone();
+        };
+        let group = self
+            .portals
+            .iter()
+            .find(|group| portal_keys::parse_account(&group.account) == Some(account))
+            .cloned();
+        Self {
+            endpoint: String::new(),
+            endpoints: group
+                .as_ref()
+                .map(|group| group.endpoints.clone())
+                .unwrap_or_default(),
+            portal_keys: self.portal_keys.clone(),
+            portal_keys_file: self.portal_keys_file.clone(),
+            portals: group.into_iter().collect(),
+        }
+    }
+
+    /// The account of the only group, as after [`Self::for_portal`]. It names
+    /// the certificate this connection presents.
+    pub fn sole_portal(&self) -> Option<[u8; 32]> {
+        match self.portals.as_slice() {
+            [group] => portal_keys::parse_account(&group.account),
+            _ => None,
+        }
+    }
+
+    /// The server name and CA file of the Portal an endpoint belongs to.
+    /// `None` without `portals`, or for an endpoint of none.
+    pub fn portal_trust(&self, url: &str) -> Option<(&str, Option<&std::path::Path>)> {
+        let group = self
+            .portals
+            .iter()
+            .find(|group| group.endpoints.iter().any(|named| named == url))?;
+        Some((group.server_name.as_deref()?, group.ca_file.as_deref()))
+    }
+
+    /// With `portals`, each endpoint belongs to exactly one of them, and each
+    /// Portal's certificate carries a name of its own: one that is valid for
+    /// its Portal is then refused on another's address.
+    fn validate_ties(&self) -> Result<(), String> {
+        if self.portals.is_empty() {
+            return Ok(());
+        }
+        let endpoints = self.endpoint_list();
+        let mut names: Vec<String> = Vec::new();
+        for group in self
+            .portals
+            .iter()
+            .filter(|group| !group.endpoints.is_empty())
+        {
+            let name = group.server_name.as_deref().unwrap_or_default().trim();
+            if name.is_empty() {
+                return Err(
+                    "control_plane.portals: a group with endpoints needs server_name".into(),
+                );
+            }
+            let name = name.to_ascii_lowercase();
+            if names.contains(&name) {
+                return Err(format!(
+                    "control_plane.portals: two groups have the server_name {name}"
+                ));
+            }
+            names.push(name);
+        }
+        let mut tied: Vec<&String> = Vec::new();
+        for url in self.portals.iter().flat_map(|group| &group.endpoints) {
+            if !endpoints.contains(url) {
+                return Err(format!(
+                    "control_plane.portals names {url}, which is not one of control_plane.endpoints"
+                ));
+            }
+            if tied.contains(&url) {
+                return Err(format!("control_plane.portals names {url} twice"));
+            }
+            tied.push(url);
+        }
+        match endpoints.iter().find(|url| !tied.contains(url)) {
+            Some(url) => Err(format!(
+                "name {url} under the endpoints of the Portal it belongs to in control_plane.portals"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Rejects an ambiguous or unbounded endpoint configuration at load time.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_list()?;
+        self.validate_ties()
+    }
+
+    fn validate_list(&self) -> Result<(), String> {
         if self.endpoints.is_empty() {
             if self.endpoint.trim().is_empty() {
                 return Err("control_plane.endpoint or control_plane.endpoints must be set".into());
@@ -606,6 +727,17 @@ impl ControlPlaneSettings {
         }
         Ok(())
     }
+}
+
+/// ADR-064 Amendment 2: what the Agent may tell one Control Plane endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointScope {
+    /// One Portal: everything, as before the amendment.
+    Everything,
+    /// Only the workloads of leases whose consumer is this account.
+    Account([u8; 32]),
+    /// No workload: the endpoint belongs to no Portal.
+    Nothing,
 }
 
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
@@ -1416,6 +1548,81 @@ mod control_plane_settings_tests {
         assert!(settings("", &["https://cp-a:50051", " "])
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn with_portals_each_endpoint_belongs_to_one() {
+        use super::{portal_keys::PortalGroup, EndpointScope};
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, endpoints: &[&str]| PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        let mut s = settings("", &[a, b]);
+        assert_eq!(s.endpoint_scope(a), EndpointScope::Everything);
+
+        s.portals = vec![group(1, &[a]), group(2, &[b])];
+        assert!(s.validate().is_ok());
+        assert_eq!(s.endpoint_scope(a), EndpointScope::Account([1; 32]));
+        assert_eq!(s.endpoint_scope(b), EndpointScope::Account([2; 32]));
+        assert_eq!(s.endpoint_scope("https://x:1"), EndpointScope::Nothing);
+
+        assert_eq!(s.portal_trust(a), Some(("cp-1", None)));
+        assert_eq!(s.portal_trust(b), Some(("cp-2", None)));
+        assert_eq!(s.portal_trust("https://x:1"), None);
+
+        // Each group with endpoints has a server name of its own.
+        let mut unnamed = group(2, &[b]);
+        unnamed.server_name = None;
+        let mut same = group(2, &[b]);
+        same.server_name = Some("CP-1".to_string());
+        for second in [unnamed, same] {
+            s.portals = vec![group(1, &[a]), second];
+            assert!(s.validate().is_err(), "{:?}", s.portals);
+        }
+
+        // A Portal the Agent never contacts names no endpoint.
+        s.portals = vec![group(1, &[a, b]), group(2, &[])];
+        assert!(s.validate().is_ok());
+
+        for portals in [
+            vec![group(1, &[a]), group(2, &[])],
+            vec![group(1, &[a]), group(2, &[a, b])],
+            vec![group(1, &[a, a, b])],
+            vec![group(1, &[a, b, "https://x:1"])],
+        ] {
+            s.portals = portals;
+            assert!(s.validate().is_err(), "{:?}", s.portals);
+        }
+    }
+
+    #[test]
+    fn each_contacted_portal_sees_its_own_settings() {
+        use super::portal_keys::PortalGroup;
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, endpoints: &[&str]| PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        let mut s = settings("", &[a, b]);
+        assert_eq!(s.contacted_portals(), vec![None]);
+        assert_eq!(s.for_portal(None).endpoint_list(), s.endpoint_list());
+        assert_eq!(s.sole_portal(), None);
+
+        s.portals = vec![group(1, &[a]), group(2, &[b]), group(3, &[])];
+        assert_eq!(s.contacted_portals(), vec![Some([1; 32]), Some([2; 32])]);
+        let second = s.for_portal(Some([2; 32]));
+        assert!(second.validate().is_ok());
+        assert_eq!(second.endpoint_list(), vec![b.to_string()]);
+        assert_eq!(second.sole_portal(), Some([2; 32]));
+        assert_eq!(second.portal_trust(b), Some(("cp-2", None)));
+        assert_eq!(second.portal_trust(a), None);
     }
 
     #[test]

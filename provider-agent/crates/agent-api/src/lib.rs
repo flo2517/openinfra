@@ -636,6 +636,21 @@ impl AgentGrpcServer {
         Ok(true)
     }
 
+    /// ADR-064 Amendment 2: a Portal reads only its account's workloads.
+    async fn check_portal_read(&self, right: PortalRight, workload_id: &str) -> Result<(), Status> {
+        match right {
+            PortalRight::Any => Ok(()),
+            PortalRight::Nobody => Err(not_pinned()),
+            PortalRight::Account(account) => {
+                if self.check_held_by(account, workload_id).await? {
+                    Ok(())
+                } else {
+                    Err(Status::not_found("no such workload"))
+                }
+            }
+        }
+    }
+
     /// Whether this caller may stop the workload. `false`: nothing of it is
     /// held, and there is nothing to stop.
     async fn check_portal_stop(
@@ -1059,15 +1074,18 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // returns `Some` for `Pull` or its error fails startup); the unit
         // test below builds that combination deliberately as a seam isolating
         // THIS gate, not as a production shape.
-        if self.config.chain.chain_mode != ChainMode::Pull
-            && self.disconnect_state.is_disconnected()
-        {
+        let right = self.portal_right(&request);
+        // With several Portals, the caller's own heartbeat decides.
+        let link = match right {
+            PortalRight::Account(account) => self.disconnect_state.portal(account),
+            PortalRight::Any | PortalRight::Nobody => self.disconnect_state.clone(),
+        };
+        if self.config.chain.chain_mode != ChainMode::Pull && link.is_disconnected() {
             return Err(Status::failed_precondition(
                 "agent is disconnected from the Control Plane, refusing new work",
             ));
         }
 
-        let right = self.portal_right(&request);
         match right {
             PortalRight::Nobody => return Err(not_pinned()),
             PortalRight::Account(_) if self.chain.is_none() => {
@@ -1432,10 +1450,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<GetUsageSummaryRequest>,
     ) -> Result<Response<GetUsageSummaryResponse>, Status> {
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         if req.workload_id.is_empty() || req.workload_id.len() > MAX_CHALLENGE_ID {
             return Err(Status::invalid_argument("workload_id is empty or too long"));
         }
+        // Before anything moves: a sample advances the sequence and the period.
+        self.check_portal_read(right, &req.workload_id).await?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -1714,8 +1735,10 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<GetWorkloadStatusRequest>,
     ) -> Result<Response<GetWorkloadStatusResponse>, Status> {
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         info!("gRPC: GetWorkloadStatus requested for {}", req.workload_id);
+        self.check_portal_read(right, &req.workload_id).await?;
 
         let status = self
             .executor
@@ -2887,6 +2910,9 @@ mod tests {
         let group = |account: [u8; 32], key: [u8; 32]| agent_core::PortalGroup {
             account: hex::encode(account),
             keys: vec![hex::encode(key)],
+            endpoints: Vec::new(),
+            server_name: None,
+            ca_file: None,
         };
         let keys = PortalKeys::load_with_groups(
             &[],
@@ -3000,6 +3026,33 @@ mod tests {
             .await
             .expect("answered");
         assert!(gone.into_inner().success);
+
+        // Status and usage are read by the workload's own Portal only.
+        for (workload_id, refusal) in [
+            ("theirs", tonic::Code::PermissionDenied),
+            ("absent", tonic::Code::NotFound),
+        ] {
+            let status = Service::get_workload_status(
+                &server,
+                Request::new(GetWorkloadStatusRequest {
+                    workload_id: workload_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(status.expect_err("refused").code(), refusal);
+            let usage = Service::get_usage_summary(
+                &server,
+                Request::new(GetUsageSummaryRequest {
+                    workload_id: workload_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(usage.expect_err("refused").code(), refusal);
+        }
+        server
+            .check_portal_read(PortalRight::Account(own), "mine")
+            .await
+            .expect("its own workload");
     }
 
     #[tokio::test]

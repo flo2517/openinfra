@@ -13,7 +13,7 @@ use agent_core::callerauth::{
     CallerVerifier, FailureLimiter, FinalizedLeases, PolicyError, SourceKey, NONCE_LEN,
 };
 use agent_core::invocation_service::VerifiedTenant;
-use agent_core::{AgentConfig, ChainMode, PortalKeys, PortalRight};
+use agent_core::{AgentConfig, ChainMode, EndpointScope, PortalKeys, PortalRight};
 use anyhow::{Context as _, Result};
 use http_body::{Body, Frame};
 #[cfg(test)]
@@ -57,6 +57,59 @@ const VALIDATOR_RPCS: [&str; 3] = [
     "/openinfra.agent.v1.ProviderAgentService/SolveChallenge",
 ];
 
+/// What the handlers are told about the pinned keys. `None` with `--dev`: its
+/// loopback plaintext listener identifies no caller, so no key decides there.
+pub fn keys_view(
+    dev: bool,
+    portals: &LivePortalKeys,
+) -> Option<Arc<dyn Fn() -> PortalKeys + Send + Sync>> {
+    (!dev).then(|| {
+        let portals = portals.clone();
+        Arc::new(move || portals.snapshot()) as Arc<dyn Fn() -> PortalKeys + Send + Sync>
+    })
+}
+
+/// What key groups need from the configuration the Agent runs with.
+fn check_portal_groups(config: &AgentConfig, portals: &PortalKeys) -> Result<()> {
+    if !portals.is_grouped() {
+        return Ok(());
+    }
+    if config.chain.chain_mode == ChainMode::Off {
+        anyhow::bail!(
+            "control_plane.portals needs chain.chain_mode verify or pull: the account of a \
+             lease is read from the chain"
+        );
+    }
+    if config.executor.vm_enabled {
+        anyhow::bail!(
+            "control_plane.portals cannot be used with VM workloads yet: turn \
+             executor.vm_enabled off"
+        );
+    }
+    Ok(())
+}
+
+/// The keys of a configuration read again, held to what the running Agent
+/// started with: the chain mode, the VM switch and the Portal of each endpoint
+/// apply only at a restart.
+pub fn reread_portal_keys(running: &AgentConfig, reread: &AgentConfig) -> Result<PortalKeys> {
+    let portals = reread
+        .control_plane
+        .load_portal_keys()
+        .context("load the pinned Portal keys")?;
+    if running.control_plane.portals.is_empty() == portals.is_grouped() {
+        anyhow::bail!("restart the Agent to change between portal_keys and portals");
+    }
+    check_portal_groups(running, &portals)?;
+    for url in running.control_plane.endpoint_list() {
+        let scope = reread.control_plane.endpoint_scope(&url);
+        if scope != EndpointScope::Nothing && scope != running.control_plane.endpoint_scope(&url) {
+            anyhow::bail!("restart the Agent to give {url} to another Portal");
+        }
+    }
+    Ok(portals)
+}
+
 /// Loads the pinned Portal keys at start-up, failing closed.
 ///
 /// Without a key no Portal can reach the Agent. In `off` and `verify` modes
@@ -78,20 +131,7 @@ pub fn startup_portal_keys(config: &AgentConfig) -> Result<PortalKeys> {
         }
         warn!("no Portal key is configured: every Portal RPC will be refused. To accept a Portal, {HOW}");
     }
-    if portals.is_grouped() {
-        if config.chain.chain_mode == ChainMode::Off {
-            anyhow::bail!(
-                "control_plane.portals needs chain.chain_mode verify or pull: the account of a \
-                 lease is read from the chain"
-            );
-        }
-        if config.executor.vm_enabled {
-            anyhow::bail!(
-                "control_plane.portals cannot be used with VM workloads yet: turn \
-                 executor.vm_enabled off"
-            );
-        }
-    }
+    check_portal_groups(config, &portals)?;
     for key in portals.iter() {
         match portals.right_of(key) {
             PortalRight::Account(account) => info!(
@@ -1042,6 +1082,9 @@ mod tests {
             config.control_plane.portals = vec![agent_core::PortalGroup {
                 account: hex::encode([1; 32]),
                 keys: vec![hex::encode([2; 32])],
+                endpoints: Vec::new(),
+                server_name: None,
+                ca_file: None,
             }];
             config
         };
@@ -1052,6 +1095,51 @@ mod tests {
         let mut with_vms = grouped(ChainMode::Pull);
         with_vms.executor.vm_enabled = true;
         assert!(startup_portal_keys(&with_vms).is_err());
+    }
+
+    #[test]
+    fn the_dev_listener_is_not_held_to_pinned_keys() {
+        let portals = LivePortalKeys::from(PortalKeys::default());
+        assert!(keys_view(true, &portals).is_none());
+        // Elsewhere the handlers see the set as it is, an empty one included.
+        let view = keys_view(false, &portals).expect("keys");
+        assert!(view().is_empty());
+        portals.replace([[1; 32]].into_iter().collect());
+        assert_eq!(view().len(), 1);
+    }
+
+    #[test]
+    fn a_reread_is_held_to_what_the_agent_started_with() {
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, url: &str| agent_core::PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: vec![url.to_string()],
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        let grouped = |portals| {
+            let mut config = config(ChainMode::Verify, &[]);
+            config.control_plane.endpoint = String::new();
+            config.control_plane.endpoints = vec![a.to_string(), b.to_string()];
+            config.control_plane.portals = portals;
+            config
+        };
+        let running = grouped(vec![group(1, a), group(2, b)]);
+        let reread = |next: &AgentConfig| reread_portal_keys(&running, next);
+
+        assert_eq!(reread(&running).unwrap().len(), 2);
+        // A Portal is removed without a restart.
+        assert_eq!(reread(&grouped(vec![group(1, a)])).unwrap().len(), 1);
+        // An address changes hands only at a restart.
+        assert!(reread(&grouped(vec![group(1, b), group(2, a)])).is_err());
+        assert!(reread(&grouped(vec![group(3, a), group(2, b)])).is_err());
+
+        let key = "11".repeat(32);
+        let flat = config(ChainMode::Verify, &[&key]);
+        assert!(reread(&flat).is_err());
+        assert!(reread_portal_keys(&flat, &running).is_err());
+        assert!(reread_portal_keys(&flat, &flat).is_ok());
     }
 
     #[test]

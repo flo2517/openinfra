@@ -16,7 +16,8 @@ use agent_api::proto::{get_workload_status_response::State, DeployRequest};
 use agent_api::{DeployFinish, Executor, UsageSample, WorkloadStatus};
 use agent_core::local_state::{
     LocalState, LocalStateError, Reservation, SecurityGroupDirection, SecurityGroupProtocol,
-    SecurityGroupRule, UsageTotals, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+    SecurityGroupRule, UsageTotals, VolumeDeadline, VolumeLifetime, VolumeMount, WorkloadPhase,
+    WorkloadRecord, WorkloadRuntime,
 };
 use agent_core::{ExecutorSettings, TenantAccount};
 use anyhow::Result;
@@ -702,6 +703,17 @@ impl Drop for WipeReservation<'_> {
 #[async_trait]
 pub trait FinalizedClock: Send + Sync {
     async fn finalized_unix(&self) -> Option<i64>;
+}
+
+/// ADR-034 Amendment 1: finalized lease state, for the sweep of unused volumes.
+#[async_trait]
+pub trait FinalizedLeases: Send + Sync {
+    /// Whether lease `lease_id` of `consumer` is over at the finalized head. `None` when that
+    /// cannot be said: the chain was not read, has no such lease, or names another account.
+    async fn lease_over(&self, lease_id: u64, consumer: [u8; 32]) -> Option<bool>;
+    /// Block 0 of the chain these answers come from, asked now: the chain behind an address can
+    /// be another one than at the start.
+    async fn genesis(&self) -> Option<[u8; 32]>;
 }
 
 /// DP22: a volume whose deadline has passed is deleted by the sweep; a deadline is set here and nowhere else
@@ -1740,16 +1752,25 @@ impl BollardEngine {
             labels: HashMap::from([(TENANT_LABEL.to_string(), hex::encode(tenant.account()))]),
             ..Default::default()
         };
-        self.docker
-            .create_network(options)
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                ExecutorError::Engine(format!(
-                    "cannot create the tenant's network (Docker's default-address-pools may \
-                     be used up): {error}"
-                ))
-            })
+        match self.docker.create_network(options).await {
+            Ok(_) => Ok(()),
+            // Another placement created this tenant's network after our inspection: the same ownership
+            // checks decide, reuse or refuse, as for a network the inspection found.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 409, ..
+            }) => {
+                let network = self
+                    .docker
+                    .inspect_network::<String>(&tenant_network_name(tenant), None)
+                    .await
+                    .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+                check_tenant_network(&network, tenant)
+            }
+            Err(error) => Err(ExecutorError::Engine(format!(
+                "cannot create the tenant's network (Docker's default-address-pools may \
+                 be used up): {error}"
+            ))),
+        }
     }
 
     /// BR15: reads the image's `/etc/passwd` from a container that is created and never started,
@@ -3732,6 +3753,7 @@ pub struct DockerExecutor {
     operation_lock: std::sync::Arc<Mutex<()>>,
     /// DP77: the chain clock the sweep needs; absent means nothing is deleted.
     chain_clock: Option<std::sync::Arc<dyn FinalizedClock>>,
+    finalized_leases: Option<std::sync::Arc<dyn FinalizedLeases>>,
     /// DP79: the database volumes being wiped right now, by workload id.
     wiping: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Pulls in progress, by workload. Filled under `operation_lock`; each pull removes itself when it ends.
@@ -3977,6 +3999,7 @@ impl DockerExecutor {
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             chain_clock: None,
+            finalized_leases: None,
             wiping: std::sync::Mutex::new(std::collections::HashSet::new()),
             pulls: Default::default(),
             pull_outcomes: Default::default(),
@@ -4017,6 +4040,7 @@ impl DockerExecutor {
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             chain_clock: None,
+            finalized_leases: None,
             wiping: std::sync::Mutex::new(std::collections::HashSet::new()),
             pulls: Default::default(),
             pull_outcomes: Default::default(),
@@ -4283,6 +4307,260 @@ impl DockerExecutor {
     pub fn with_chain_clock(mut self, clock: std::sync::Arc<dyn FinalizedClock>) -> Self {
         self.chain_clock = Some(clock);
         self
+    }
+
+    /// Lets finalized leases be read by the sweep of unused volumes.
+    pub fn with_finalized_leases(mut self, leases: std::sync::Arc<dyn FinalizedLeases>) -> Self {
+        self.finalized_leases = Some(leases);
+        self
+    }
+
+    /// ADR-034 Amendment 1: erases a named volume seven days after the last lease that mounted it
+    /// is over. Returns the names erased. Nothing is erased without a reading of the finalized
+    /// chain, for both the time and every one of the volume's leases.
+    pub async fn sweep_unused_volumes(&self) -> Result<Vec<String>> {
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.sweep_unused_volumes_at(wall_now).await
+    }
+
+    /// The sweep with the host's time given by the caller.
+    pub async fn sweep_unused_volumes_at(&self, wall_now: i64) -> Result<Vec<String>> {
+        let chain = match (&self.chain_clock, &self.finalized_leases) {
+            (Some(clock), Some(leases)) => clock
+                .finalized_unix()
+                .await
+                .map(|now| (now, leases.clone())),
+            _ => None,
+        };
+        let mut erased = Vec::new();
+        for (name, consumer) in self.state.claimed_volumes()? {
+            if !name.starts_with(VOLUME_NAME_PREFIX) {
+                continue;
+            }
+            let chain = chain.as_ref().map(|(now, leases)| (*now, leases.as_ref()));
+            match self.sweep_volume(&name, consumer, chain, wall_now).await {
+                Ok(true) => erased.push(name),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(volume = %name, %error, "the volume could not be swept; it is tried again");
+                }
+            }
+        }
+        Ok(erased)
+    }
+
+    /// One volume of the sweep, with the finalized chain's time and leases when they can be read.
+    /// `true` when it was erased.
+    async fn sweep_volume(
+        &self,
+        name: &str,
+        consumer: [u8; 32],
+        chain: Option<(i64, &dyn FinalizedLeases)>,
+        wall_now: i64,
+    ) -> Result<bool> {
+        let seen = self.state.volume_lifetime(name)?;
+        if seen.erased.is_some() {
+            return Ok(false);
+        }
+        if seen.erasing.is_some() {
+            // Decided already, and the volume may be half gone: taken up again whatever the
+            // chain, the leases and the clocks say now.
+            let deletion = {
+                let _guard = self.operation_lock.lock().await;
+                // Read again: a delete and a new volume of the same name may have come between.
+                if self.volume_is_held(name)? || self.state.volume_lifetime(name)? != seen {
+                    return Ok(false);
+                }
+                VolumeDeletion::begin(&self.deleting_volumes, name)?
+            };
+            return self.erase_volume(name, consumer, seen, deletion).await;
+        }
+        let Some((chain_now, leases)) = chain else {
+            return Ok(false);
+        };
+        let mut next = seen.clone();
+        next.idle = None;
+        if self.volume_is_held(name)? {
+            self.state.replace_volume_lifetime(name, &seen, &next)?;
+            return Ok(false);
+        }
+        let Some(mounted_by) = self.leases_of_volume(name, &seen)? else {
+            return Ok(false);
+        };
+        // A volume no lease is known to have mounted stays: there is no end to count from.
+        if mounted_by.is_empty() {
+            return Ok(false);
+        }
+        for lease_id in &mounted_by {
+            match leases.lease_over(*lease_id, consumer).await {
+                Some(true) => {}
+                Some(false) => {
+                    self.state.replace_volume_lifetime(name, &seen, &next)?;
+                    return Ok(false);
+                }
+                None => return Ok(false),
+            }
+        }
+        let retention = agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+        let Some(deadline) = seen.idle else {
+            if !self.same_chain(leases).await {
+                return Ok(false);
+            }
+            next.idle = Some(VolumeDeadline {
+                chain_until: chain_now.saturating_add(retention),
+                wall_until: wall_now.saturating_add(retention),
+            });
+            if self.state.replace_volume_lifetime(name, &seen, &next)? {
+                info!(volume = %name, leases = ?mounted_by, "every lease of the volume is over; it is erased in seven days unless a new one mounts it");
+            }
+            return Ok(false);
+        };
+        if deadline.chain_until > chain_now || deadline.wall_until > wall_now {
+            return Ok(false);
+        }
+        if !self.engine.volume_exists(name).await? || !self.may_erase(name).await? {
+            return Ok(false);
+        }
+        // Asked after the leases were read, so that they were read from this chain.
+        if !self.same_chain(leases).await {
+            return Ok(false);
+        }
+        let (deletion, erasing) = {
+            // Under the deploy/stop lock: nothing took the volume while the chain was read.
+            let _guard = self.operation_lock.lock().await;
+            if self.volume_is_held(name)? || self.state.volume_lifetime(name)? != seen {
+                return Ok(false);
+            }
+            let deletion = VolumeDeletion::begin(&self.deleting_volumes, name)?;
+            let mut erasing = seen.clone();
+            erasing.erasing = Some(chain_now);
+            // Stored before the first byte goes: from here the volume is refused whatever
+            // happens next, and the erasure is finished.
+            if !self.state.replace_volume_lifetime(name, &seen, &erasing)? {
+                return Ok(false);
+            }
+            (deletion, erasing)
+        };
+        info!(volume = %name, leases = ?mounted_by, "erasing the volume, seven days after its last lease");
+        self.erase_volume(name, consumer, erasing, deletion).await
+    }
+
+    /// Erases a volume whose record says it is being erased, and records that it is done.
+    async fn erase_volume(
+        &self,
+        name: &str,
+        consumer: [u8; 32],
+        erasing: VolumeLifetime,
+        deletion: VolumeDeletion,
+    ) -> Result<bool> {
+        // Its own task, as a tenant's delete: a cancelled caller must not release the name
+        // while the wipe is still running.
+        let engine = Arc::clone(&self.engine);
+        let state = Arc::clone(&self.state);
+        let volume = name.to_string();
+        let lifetime = erasing.clone();
+        let done = tokio::spawn(async move {
+            let _deletion = deletion;
+            // One that is gone already was removed just before the Agent stopped.
+            if engine.volume_exists(&volume).await? {
+                if engine.volume_in_use(&volume).await?
+                    || !engine.volume_is_managed(&volume).await?
+                {
+                    return Ok(false);
+                }
+                match engine.remove_volume_securely(&volume).await {
+                    Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut done = lifetime.clone();
+            done.erased = done.erasing.take();
+            Ok::<bool, ExecutorError>(state.replace_volume_lifetime(&volume, &lifetime, &done)?)
+        })
+        .await
+        .map_err(|error| ExecutorError::Engine(format!("volume erasure task failed: {error}")))??;
+        if done {
+            info!(
+                volume = %name,
+                consumer = %hex::encode(consumer),
+                chain_time = erasing.erasing,
+                "volume erased, seven days after its last lease"
+            );
+        } else {
+            warn!(volume = %name, "the erasure of the volume is not finished; it is tried again");
+        }
+        Ok(done)
+    }
+
+    /// Docker's word on a volume, asked as for a database volume: no container names it and the
+    /// Agent made it. Any doubt keeps it.
+    async fn may_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(!self.engine.volume_in_use(name).await? && self.engine.volume_is_managed(name).await?)
+    }
+
+    /// Whether the leases are still read from the chain the Agent started on.
+    async fn same_chain(&self, leases: &dyn FinalizedLeases) -> bool {
+        let same = match (self.state.genesis(), leases.genesis().await) {
+            (Some(started_on), Some(now)) => started_on == now,
+            _ => false,
+        };
+        if !same {
+            warn!("the chain cannot be confirmed as the one the Agent started on; no volume is counted or erased");
+        }
+        same
+    }
+
+    /// The leases that mounted the volume, from what was noted and from the records that name
+    /// it. `None` when one of them cannot be placed on the chain this Agent reads.
+    fn leases_of_volume(&self, name: &str, lifetime: &VolumeLifetime) -> Result<Option<Vec<u64>>> {
+        let Some(genesis) = self.state.genesis() else {
+            return Ok(None);
+        };
+        let mut found = Vec::new();
+        for lease in &lifetime.leases {
+            if lease.chain != Some(genesis) {
+                return Ok(None);
+            }
+            let Ok(lease_id) = lease.lease_id.parse::<u64>() else {
+                return Ok(None);
+            };
+            found.push(lease_id);
+        }
+        for record in self.state.workloads()? {
+            if !record
+                .volume_mounts
+                .iter()
+                .any(|mount| mount.volume_name == name)
+            {
+                continue;
+            }
+            if !self.state.is_named(&record) {
+                return Ok(None);
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                return Ok(None);
+            };
+            if !found.contains(&lease_id) {
+                found.push(lease_id);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Ok(Some(found))
+    }
+
+    /// Whether a workload that runs, or may again, mounts the volume.
+    fn volume_is_held(&self, name: &str) -> Result<bool> {
+        Ok(self.state.workloads()?.iter().any(|record| {
+            (record.holds_slot() || record.phase == WorkloadPhase::Lost)
+                && record
+                    .volume_mounts
+                    .iter()
+                    .any(|mount| mount.volume_name == name)
+        }))
     }
 
     /// DP22: deletes one database volume per pass, the first that can be wiped. A volume goes only when its
@@ -4830,6 +5108,80 @@ impl DockerExecutor {
             .collect();
         self.delete_unused_blobs(&stored);
         Ok(removed)
+    }
+
+    /// ADR-077 switch off: frees what the layers code kept while the switch was on. It runs at a
+    /// start with the switch off, when nothing in this process fetches. Only the mirror's own
+    /// references under the address the layers last used are removed, and each removal is never
+    /// forced: Docker refuses to remove an image a container still uses, so a running workload's
+    /// image stays. The blob folder is the layers code's own folder, so its files go too. The
+    /// address record stays while a removal is left, so the next start tries again. Returns the
+    /// number of references removed.
+    pub async fn free_layers_left_by_switch_off(&self, blob_dir: &std::path::Path) -> usize {
+        if self.image_layers.is_some() {
+            return 0;
+        }
+        let address_file = blob_dir.join(MIRROR_ADDRESS_FILE);
+        let Ok(previous) = std::fs::read_to_string(&address_file) else {
+            return 0;
+        };
+        let previous = previous.trim().to_string();
+        // IW8: only a loopback address can be this Agent's own mirror.
+        let loopback = previous
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback());
+        if previous.is_empty() || !loopback {
+            return 0;
+        }
+        // A workload record that cannot be read means nothing is removed (as at the start with the switch on).
+        if self.state.workloads().is_err() {
+            warn!("image layers are off: workload records unreadable, removing nothing");
+            return 0;
+        }
+        let references = match tokio::time::timeout(
+            IMAGE_REMOVE_TIMEOUT,
+            self.engine.image_references(),
+        )
+        .await
+        {
+            Ok(Ok(references)) => references,
+            _ => {
+                warn!("image layers are off: the daemon did not list its images; nothing removed");
+                return 0;
+            }
+        };
+        let prefix = format!("{previous}/");
+        let mut removed = 0;
+        let mut left = false;
+        for reference in references.iter().filter(|r| r.starts_with(&prefix)) {
+            match bounded_removal(self.engine.as_ref(), reference).await {
+                Removal::Done => removed += 1,
+                Removal::Failed(error) => {
+                    // Docker refuses an image in use by a container: it stays, and the next start asks again.
+                    warn!(%reference, %error, "image layers are off: kept reference not removed");
+                    left = true;
+                }
+                Removal::TimedOut => {
+                    warn!("image layers are off: the daemon did not answer in time");
+                    left = true;
+                    break;
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(blob_dir) {
+            for entry in entries.flatten() {
+                let is_blob = entry.file_name().into_string().is_ok_and(|name| {
+                    agent_core::lease_layers::Digest::parse(&format!("sha256:{name}")).is_ok()
+                });
+                if is_blob {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        if !left {
+            let _ = std::fs::remove_file(&address_file);
+        }
+        removed
     }
 
     /// The disk the Agent offers, in bytes: kept volumes are counted against it.
@@ -6225,6 +6577,18 @@ impl DockerExecutor {
         }
         for mount in mounts {
             let name = &mount.volume_name;
+            // Never mounted again as an empty volume of the same name.
+            let lifetime = self.state.volume_lifetime(name)?;
+            if lifetime.erased.is_some() || lifetime.erasing.is_some() {
+                let was = if lifetime.erased.is_some() {
+                    "was"
+                } else {
+                    "is being"
+                };
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "{name} {was} erased seven days after its last lease; delete it and create a new one"
+                )));
+            }
             let refused = || {
                 ExecutorError::InvalidRequest(format!(
                     "{name} does not belong to the account of this lease"
@@ -6522,6 +6886,8 @@ impl DockerExecutor {
                             .into());
                         }
                     }
+                    self.state
+                        .note_volume_lease(&mount.volume_name, &record.lease_id)?;
                     if let Err(error) = self
                         .engine
                         .ensure_volume(&mount.volume_name, volume_bytes)
@@ -8038,14 +8404,7 @@ impl Executor for DockerExecutor {
             // Under the deploy/stop lock, so no deploy can take the volume
             // between this check and the reservation of its name.
             let _guard = self.operation_lock.lock().await;
-            let in_use = self.state.workloads()?.iter().any(|record| {
-                (record.holds_slot() || record.phase == WorkloadPhase::Lost)
-                    && record
-                        .volume_mounts
-                        .iter()
-                        .any(|mount| mount.volume_name == volume_name)
-            });
-            if in_use {
+            if self.volume_is_held(&volume_name)? {
                 return Err(ExecutorError::InvalidRequest(
                     "volume is in use by a workload".to_string(),
                 )
@@ -8635,6 +8994,8 @@ mod tests {
         fail_remove: std::sync::atomic::AtomicBool,
         // Set to make remove_workload_volumes() fail.
         fail_volumes: std::sync::atomic::AtomicBool,
+        // Set to make remove_volume_securely() fail partway, leaving the volume there.
+        fail_wipe: std::sync::atomic::AtomicBool,
         // The containers that ran to a clean end.
         clean_exits: StdMutex<std::collections::HashSet<String>>,
     }
@@ -9125,6 +9486,9 @@ mod tests {
         }
 
         async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_wipe) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
             self.volumes.lock().expect("volumes lock").remove(name);
             self.removed_volumes
                 .lock()
@@ -16044,6 +16408,414 @@ mod tests {
         assert_eq!(record.volume_mounts[0].volume_name, expected_volume_name);
     }
 
+    /// Finalized leases as the test sets them: over, not over, or (absent) unreadable.
+    #[derive(Default)]
+    struct FakeLeases(
+        std::sync::Mutex<HashMap<u64, bool>>,
+        std::sync::Mutex<Option<[u8; 32]>>,
+    );
+
+    impl FakeLeases {
+        fn set(&self, lease: u64, over: bool) {
+            self.0.lock().expect("leases lock").insert(lease, over);
+        }
+        fn unreadable(&self, lease: u64) {
+            self.0.lock().expect("leases lock").remove(&lease);
+        }
+        /// The chain that answers from now on; `None` when block 0 cannot be read.
+        fn answer_from(&self, genesis: Option<u8>) {
+            *self.1.lock().expect("genesis lock") = genesis.map(|byte| [byte; 32]);
+        }
+    }
+
+    #[async_trait]
+    impl FinalizedLeases for FakeLeases {
+        async fn lease_over(&self, lease_id: u64, _consumer: [u8; 32]) -> Option<bool> {
+            self.0.lock().expect("leases lock").get(&lease_id).copied()
+        }
+        async fn genesis(&self) -> Option<[u8; 32]> {
+            *self.1.lock().expect("genesis lock")
+        }
+    }
+
+    const WEEK: i64 = agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+    const DAY: i64 = WEEK / 7;
+    /// The chain's and the host's time at which the tests start.
+    const CHAIN: i64 = 1_800_000_000;
+    const WALL: i64 = 1_900_000_000;
+
+    struct Unused {
+        engine: Arc<FakeEngine>,
+        executor: DockerExecutor,
+        clock: Arc<FixedClock>,
+        leases: Arc<FakeLeases>,
+        directory: tempfile::TempDir,
+        volume: String,
+    }
+
+    impl Unused {
+        fn open(
+            engine: Arc<FakeEngine>,
+            path: &std::path::Path,
+            clock: Arc<FixedClock>,
+            leases: Arc<FakeLeases>,
+            genesis: u8,
+        ) -> DockerExecutor {
+            leases.answer_from(Some(genesis));
+            let executor = executor(engine, path, 8)
+                .with_chain_clock(clock)
+                .with_finalized_leases(leases);
+            executor.state.bind_chain([genesis; 32]).expect("bind");
+            executor
+        }
+
+        /// The Agent stopped and started again, on the chain of `genesis`.
+        fn restart(self, genesis: u8) -> Self {
+            let Self {
+                engine,
+                executor,
+                clock,
+                leases,
+                directory,
+                volume,
+            } = self;
+            drop(executor);
+            let executor = Self::open(
+                engine.clone(),
+                directory.path(),
+                clock.clone(),
+                leases.clone(),
+                genesis,
+            );
+            Self {
+                engine,
+                executor,
+                clock,
+                leases,
+                directory,
+                volume,
+            }
+        }
+
+        /// A volume that lease 1 mounted, its workload stopped and the lease over.
+        async fn after_lease_one() -> Self {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let clock = FixedClock::at(Some(CHAIN));
+            let leases = Arc::new(FakeLeases::default());
+            let executor = Self::open(
+                engine.clone(),
+                directory.path(),
+                clock.clone(),
+                leases.clone(),
+                0xaa,
+            );
+            let volume = Uuid::new_v4().to_string();
+            let unused = Self {
+                engine,
+                executor,
+                clock,
+                leases,
+                directory,
+                volume,
+            };
+            unused.run_and_stop(1).await;
+            unused.leases.set(1, true);
+            unused
+        }
+
+        async fn run(&self, lease: u64) -> String {
+            let request = mounting(&self.volume, lease);
+            let workload = request.workload_id.clone();
+            Executor::deploy_for_tenant(&self.executor, request, tenant(1))
+                .await
+                .expect("deploy");
+            workload
+        }
+
+        async fn run_and_stop(&self, lease: u64) {
+            let workload = self.run(lease).await;
+            Executor::stop(&self.executor, &workload)
+                .await
+                .expect("stop");
+        }
+
+        /// The sweep with the chain `chain` and the host `wall` seconds after the start.
+        async fn sweep(&self, chain: i64, wall: i64) -> usize {
+            self.clock.set(Some(CHAIN + chain));
+            self.executor
+                .sweep_unused_volumes_at(WALL + wall)
+                .await
+                .expect("sweep")
+                .len()
+        }
+
+        fn exists(&self) -> bool {
+            self.engine
+                .volumes
+                .lock()
+                .expect("volumes lock")
+                .contains(&docker_volume_name(&self.volume))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_is_erased_seven_days_after_its_last_lease_on_both_clocks() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0, "the count starts here");
+        assert_eq!(unused.sweep(WEEK - 1, WEEK - 1).await, 0);
+        // One clock that jumps alone erases nothing.
+        assert_eq!(unused.sweep(100 * WEEK, WEEK - 1).await, 0);
+        assert_eq!(unused.sweep(WEEK - 1, 100 * WEEK).await, 0);
+        // Nor does a clock that goes back.
+        assert_eq!(unused.sweep(-WEEK, -WEEK).await, 0);
+        assert!(unused.exists());
+
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 1);
+        assert!(!unused.exists());
+        assert_eq!(
+            unused
+                .engine
+                .removed_volumes
+                .lock()
+                .expect("lock")
+                .as_slice(),
+            [docker_volume_name(&unused.volume)],
+            "removed the secure way, once"
+        );
+        assert_eq!(unused.sweep(2 * WEEK, 2 * WEEK).await, 0);
+
+        // A later lease does not get an empty volume under the old name.
+        let error =
+            Executor::deploy_for_tenant(&unused.executor, mounting(&unused.volume, 2), tenant(1))
+                .await
+                .expect_err("erased");
+        assert!(error.to_string().contains("was erased"), "{error}");
+        assert!(!unused.exists());
+        // Once its owner deletes it, the name is free again.
+        Executor::delete_volume(&unused.executor, &unused.volume)
+            .await
+            .expect("delete");
+        unused.run(3).await;
+        assert!(unused.exists());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_erased_while_the_chain_cannot_be_read() {
+        let unused = Unused::after_lease_one().await;
+        // Unreadable at the first look: the count does not start.
+        unused.leases.unreadable(1);
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        unused.leases.set(1, true);
+        assert_eq!(unused.sweep(2 * WEEK, 2 * WEEK).await, 0, "starts here");
+
+        // Past the deadline, with no time or no lease to read.
+        unused.clock.set(None);
+        assert!(unused
+            .executor
+            .sweep_unused_volumes_at(WALL + 100 * WEEK)
+            .await
+            .expect("sweep")
+            .is_empty());
+        unused.leases.unreadable(1);
+        assert_eq!(unused.sweep(4 * WEEK, 4 * WEEK).await, 0);
+        assert!(unused.exists());
+
+        // The chain answers again.
+        unused.leases.set(1, true);
+        assert_eq!(unused.sweep(4 * WEEK, 4 * WEEK).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_lease_on_the_sixth_day_starts_the_count_again() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+
+        unused.leases.set(2, false);
+        let workload = unused.run(2).await;
+        assert_eq!(unused.sweep(8 * DAY, 8 * DAY).await, 0, "mounted");
+        // Stopped, with its lease still running: the data stays.
+        Executor::stop(&unused.executor, &workload)
+            .await
+            .expect("stop");
+        assert_eq!(unused.sweep(30 * DAY, 30 * DAY).await, 0);
+        assert!(unused.exists());
+
+        unused.leases.set(2, true);
+        assert_eq!(unused.sweep(31 * DAY, 31 * DAY).await, 0, "starts again");
+        assert_eq!(
+            unused.sweep(31 * DAY + WEEK - 1, 31 * DAY + WEEK - 1).await,
+            0
+        );
+        assert_eq!(unused.sweep(31 * DAY + WEEK, 31 * DAY + WEEK).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_neither_shortens_nor_resets_the_count() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+
+        let unused = unused.restart(0xaa);
+        assert_eq!(unused.sweep(WEEK - 1, WEEK - 1).await, 0);
+        assert!(unused.exists());
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_volume_stays_while_a_workload_holds_it_or_its_lease_is_on_another_chain() {
+        let unused = Unused::after_lease_one().await;
+        // A running workload holds the volume, whatever the chain says of its lease.
+        unused.leases.set(2, true);
+        let workload = unused.run(2).await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        assert_eq!(unused.sweep(2 * WEEK, 2 * WEEK).await, 0);
+        assert!(unused.exists());
+        Executor::stop(&unused.executor, &workload)
+            .await
+            .expect("stop");
+
+        // The Agent now reads another chain: lease numbers 1 and 2 there say nothing of these.
+        let unused = unused.restart(0xbb);
+        assert_eq!(unused.sweep(3 * WEEK, 3 * WEEK).await, 0);
+        assert_eq!(unused.sweep(5 * WEEK, 5 * WEEK).await, 0);
+        assert!(unused.exists());
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_is_cut_is_finished_and_the_volume_is_never_mounted_again() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        set(&unused.engine.fail_wipe, true);
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 0);
+        assert!(unused.exists(), "half wiped, as far as anyone knows");
+
+        // Refused at once, and after a restart.
+        let unused = unused.restart(0xaa);
+        unused.leases.set(2, false);
+        let error =
+            Executor::deploy_for_tenant(&unused.executor, mounting(&unused.volume, 2), tenant(1))
+                .await
+                .expect_err("being erased");
+        assert!(error.to_string().contains("is being erased"), "{error}");
+
+        // Finished whatever the chain says now, even when it cannot be read.
+        set(&unused.engine.fail_wipe, false);
+        unused.clock.set(None);
+        let erased = unused
+            .executor
+            .sweep_unused_volumes_at(WALL)
+            .await
+            .expect("sweep");
+        assert_eq!(erased, [docker_volume_name(&unused.volume)]);
+        assert!(!unused.exists());
+        let lifetime = unused
+            .executor
+            .state
+            .volume_lifetime(&docker_volume_name(&unused.volume))
+            .expect("lifetime");
+        assert_eq!(
+            (lifetime.erasing, lifetime.erased),
+            (None, Some(CHAIN + WEEK))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_volume_gone_while_being_erased_is_recorded_as_erased() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        set(&unused.engine.fail_wipe, true);
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 0);
+        // Docker removed it, and the Agent stopped before it could say so.
+        let name = docker_volume_name(&unused.volume);
+        unused.engine.volumes.lock().expect("lock").remove(&name);
+        let unused = unused.restart(0xaa);
+
+        let error =
+            Executor::deploy_for_tenant(&unused.executor, mounting(&unused.volume, 2), tenant(1))
+                .await
+                .expect_err("being erased");
+        assert!(error.to_string().contains("erased"), "{error}");
+        assert!(!unused.exists(), "no empty volume under the old name");
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 1);
+        assert!(unused
+            .executor
+            .state
+            .volume_lifetime(&name)
+            .expect("lifetime")
+            .erased
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_volume_docker_says_is_in_use_is_not_touched() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        let name = docker_volume_name(&unused.volume);
+        // A container the Agent's records don't know of.
+        unused
+            .engine
+            .volumes_in_use
+            .lock()
+            .expect("lock")
+            .push(name.clone());
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 0);
+        assert!(unused.exists());
+        assert!(unused
+            .engine
+            .removed_volumes
+            .lock()
+            .expect("lock")
+            .is_empty());
+        let lifetime = unused
+            .executor
+            .state
+            .volume_lifetime(&name)
+            .expect("lifetime");
+        assert_eq!(lifetime.erasing, None, "nothing was started");
+
+        unused.engine.volumes_in_use.lock().expect("lock").clear();
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 1);
+    }
+
+    #[tokio::test]
+    async fn another_chain_behind_the_same_address_counts_and_erases_nothing() {
+        let unused = Unused::after_lease_one().await;
+        // The node was started on a new chain while the Agent runs, or block 0 cannot be read.
+        for answering in [Some(0xbb), None] {
+            unused.leases.answer_from(answering);
+            assert_eq!(unused.sweep(0, 0).await, 0);
+            assert_eq!(unused.sweep(2 * WEEK, 2 * WEEK).await, 0);
+        }
+        // Counted on the right chain only, and not erased on another.
+        unused.leases.answer_from(Some(0xaa));
+        assert_eq!(unused.sweep(3 * WEEK, 3 * WEEK).await, 0, "starts here");
+        unused.leases.answer_from(Some(0xbb));
+        assert_eq!(unused.sweep(5 * WEEK, 5 * WEEK).await, 0);
+        assert!(unused.exists());
+        unused.leases.answer_from(Some(0xaa));
+        assert_eq!(unused.sweep(5 * WEEK, 5 * WEEK).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_volume_no_lease_is_known_to_have_mounted_stays() {
+        let unused = Unused::after_lease_one().await;
+        let name = docker_volume_name(&Uuid::new_v4().to_string());
+        unused
+            .engine
+            .volumes
+            .lock()
+            .expect("lock")
+            .insert(name.clone());
+        assert!(unused
+            .executor
+            .state
+            .claim_volume(&name, tenant(1).account())
+            .expect("claim"));
+        unused.sweep(0, 0).await;
+        unused.sweep(2 * WEEK, 2 * WEEK).await;
+        assert!(unused.engine.volumes.lock().expect("lock").contains(&name));
+    }
+
     #[tokio::test]
     async fn delete_volume_calls_secure_removal_with_the_derived_docker_name() {
         let directory = tempfile::tempdir().expect("directory");
@@ -20508,6 +21280,65 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn switch_off_frees_the_layers_kept_while_it_was_on() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let old = format!(
+                "127.0.0.1:5056/{}@sha256:{}",
+                "d".repeat(32),
+                "5".repeat(64)
+            );
+            engine
+                .image_refs
+                .lock()
+                .unwrap()
+                .extend([old.clone(), FOREIGN.to_string()]);
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "127.0.0.1:5056").unwrap();
+            let blob = "a".repeat(64);
+            std::fs::write(blob_dir.join(&blob), b"layer").unwrap();
+            // Built without image layers: the switch is off.
+            let executor = executor(engine.clone(), directory.path(), 4);
+
+            let removed = executor.free_layers_left_by_switch_off(&blob_dir).await;
+
+            assert_eq!(removed, 1);
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![old]);
+            assert!(!blob_dir.join(&blob).exists(), "the kept layer file stayed");
+            assert!(!blob_dir.join(MIRROR_ADDRESS_FILE).exists());
+        }
+
+        #[tokio::test]
+        async fn switch_off_keeps_an_image_docker_refuses_to_remove_and_asks_again() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            // Docker refuses: the image is in use by a container.
+            let in_use = format!(
+                "127.0.0.1:5056/{}@sha256:{}",
+                "e".repeat(32),
+                "6".repeat(64)
+            );
+            engine.image_refs.lock().unwrap().push(in_use.clone());
+            engine
+                .refused_image_removals
+                .lock()
+                .unwrap()
+                .push(in_use.clone());
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "127.0.0.1:5056").unwrap();
+            let executor = executor(engine.clone(), directory.path(), 4);
+
+            let removed = executor.free_layers_left_by_switch_off(&blob_dir).await;
+
+            assert_eq!(removed, 0, "an image in use was removed");
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+            // The address stays, so the next start with the switch off asks again.
+            assert!(blob_dir.join(MIRROR_ADDRESS_FILE).exists());
+        }
+
+        #[tokio::test]
         async fn start_up_removes_stale_mirror_references_and_keeps_foreign_images() {
             let directory = tempfile::tempdir().expect("directory");
             let engine = Arc::new(FakeEngine::default());
@@ -22113,5 +22944,56 @@ mod run_as_config_tests {
         let config = container_config(&spec(Some("managed-postgres"), None), dropped_all());
         assert_eq!(config.user, None);
         assert_eq!(config.host_config.expect("a host config").cap_add, None);
+    }
+}
+
+#[cfg(test)]
+mod tenant_network_conflict_tests {
+    use super::*;
+
+    fn owned_by(tenant: TenantAccount) -> bollard::models::Network {
+        bollard::models::Network {
+            labels: Some(HashMap::from([(
+                TENANT_LABEL.to_string(),
+                hex::encode(tenant.account()),
+            )])),
+            enable_ipv6: Some(false),
+            options: Some(HashMap::from([(
+                BRIDGE_NAME_OPTION.to_string(),
+                isolation::tenant_bridge(0),
+            )])),
+            ..Default::default()
+        }
+    }
+
+    /// A network already made for this tenant is reused, as the inspection would reuse it.
+    #[test]
+    fn a_network_made_for_the_same_tenant_is_reused() {
+        let tenant = TenantAccount::from_committed_lease([0xd1u8; 32]);
+        assert!(check_tenant_network(&owned_by(tenant), tenant).is_ok());
+    }
+
+    /// A network with another tenant's label is refused, not reused.
+    #[test]
+    fn a_network_of_another_tenant_is_refused_on_conflict() {
+        let tenant = TenantAccount::from_committed_lease([0xd1u8; 32]);
+        let other = TenantAccount::from_committed_lease([0xd2u8; 32]);
+        assert!(check_tenant_network(&owned_by(other), tenant).is_err());
+    }
+
+    /// Two placements for one tenant at once, on a real daemon: both succeed and one network results.
+    #[tokio::test]
+    #[ignore = "needs a real Docker daemon"]
+    async fn two_simultaneous_creations_for_one_tenant_both_succeed() {
+        let engine = BollardEngine::connect().expect("docker");
+        let tenant = TenantAccount::from_committed_lease([0xd3u8; 32]);
+        let _ = engine.remove_tenant_network(tenant).await;
+        let (first, second) = tokio::join!(
+            engine.create_tenant_network(tenant),
+            engine.create_tenant_network(tenant)
+        );
+        assert!(first.is_ok(), "first: {first:?}");
+        assert!(second.is_ok(), "second: {second:?}");
+        let _ = engine.remove_tenant_network(tenant).await;
     }
 }

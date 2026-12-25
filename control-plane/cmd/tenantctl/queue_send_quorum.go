@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -180,8 +182,10 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, errors.New("the replica list is empty")
 	}
 	key := ed25519.NewKeyFromSeed(edSeed)
+	// The account and the key in force are read from the finalized chain below, before anything is sent.
+	var signAccount, signInForce [32]byte
 	sign := func(provider [32]byte, lease uint64, method string, body []byte) (map[string]string, error) {
-		return callerauth.SignedHeaders(key, genesis, provider, method, lease, ttl, now(), callerauth.GRPCFrame(body))
+		return callerauth.SignedHeadersFor(key, signAccount, signInForce, genesis, provider, method, lease, ttl, now(), callerauth.GRPCFrame(body))
 	}
 	leaseOf := map[[32]byte]uint64{}
 	for _, r := range routes {
@@ -213,6 +217,17 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, err
 	}
 	reader := queuequorum.RegistrarReader{R: reg}
+	signCtx, cancelSign := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelSign()
+	signHead, err := reg.ReadHead(signCtx)
+	if err != nil {
+		return nil, fmt.Errorf("the chain cannot be read; not sending: %w", err)
+	}
+	var walletPub [32]byte
+	copy(walletPub[:], key.Public().(ed25519.PublicKey))
+	if signAccount, signInForce, err = signingAccount(signCtx, reg, signHead, walletPub); err != nil {
+		return nil, err
+	}
 
 	owner := bundle.Policy.Owner
 	policyHash, err := tenantclient.PolicyHash(bundle.Policy)
@@ -361,7 +376,7 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 				reason = "no answer within the replica timeout, not counted"
 			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
-				reason = err.Error() + proxyHint(err)
+				reason = replicaReason(err)
 			}
 			missing = append(missing, fmt.Sprintf("%s (%s)", r.Name, reason))
 		}
@@ -480,4 +495,16 @@ func runQueueCheckReplicas(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "replicas: %d ok (form, genesis, dates and signature checked)\n", len(routes))
 	return nil
+}
+
+// fullReplicaReason is what the send says for a replica whose queue is full. It is not a failure of the node: the
+// space comes back after acknowledgement and retention (ADR-060 Amendment 8).
+const fullReplicaReason = "queue full on this replica: space comes back after the messages are acknowledged and retention has passed"
+
+// replicaReason is what the send says for one replica's error. A full queue is not a failure of the node.
+func replicaReason(err error) string {
+	if status.Code(err) == codes.ResourceExhausted {
+		return fullReplicaReason
+	}
+	return err.Error() + proxyHint(err)
 }

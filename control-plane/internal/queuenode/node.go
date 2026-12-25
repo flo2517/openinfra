@@ -22,6 +22,7 @@ package queuenode
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
@@ -64,6 +65,7 @@ const (
 	PathDeadLetterRead     = "/" + ServiceName + "/DeadLetterRead"
 	PathRepairAnswer       = "/" + ServiceName + "/RepairAnswer"
 	PathRepairRead         = "/" + ServiceName + "/RepairRead"
+	PathSettledState       = "/" + ServiceName + "/SettledState"
 	appendContext          = "openinfra-queue-entry-v1"
 	maxMessageBytes        = 1 << 20
 	frameHeaderBytes       = 5
@@ -105,6 +107,14 @@ type Config struct {
 	TLS    *tls.Config
 	Store  *queuestore.Store
 	Leases LeaseChecker
+	// AccountKey returns the key in force for an account at the finalized head: the present key when the
+	// account has rotated, the account itself otherwise. Nil checks the account bytes.
+	AccountKey func(account [32]byte) ([32]byte, error)
+	// ProducerKeyRetired reports whether a producer's classic (Ed25519) key is no longer in force for its account at
+	// the finalized head: it was rotated out, or its account has a different present key. A new entry from such a
+	// producer is refused at once (QG234); stored entries stay readable. An unreadable chain is an error. Nil means
+	// no check, for tests only: the queue node command always sets it.
+	ProducerKeyRetired func(ctx context.Context, classic [32]byte) (bool, error)
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -247,6 +257,48 @@ func admitError(err error) error {
 	return status.Error(codes.PermissionDenied, err.Error())
 }
 
+// limitOrAdmitError keeps a read limit's own code, so the sender retries : a busy chain read is
+// Unavailable and a read budget that is spent is ResourceExhausted. Any other failure maps by admitError.
+func limitOrAdmitError(err error) error {
+	if _, isStatus := status.FromError(err); isStatus {
+		return err
+	}
+	return admitError(err)
+}
+
+// producerKeyInForce refuses a new entry whose producer's classic key is no longer in force (QG234). The classic
+// key is the first 32 bytes of the composite public key. The answer is kept for readCacheTTL, as the caller's key
+// reads are, so a sender pays about one read per window, and a stolen key that was rotated out can write for at
+// most that window. A chain that cannot be read refuses (Unavailable).
+func (n *Node) producerKeyInForce(caller callerauth.Request, compositePub []byte) error {
+	if n.cfg.ProducerKeyRetired == nil {
+		return nil
+	}
+	if len(compositePub) < ed25519.PublicKeySize {
+		return errors.New("producer key is too short")
+	}
+	var classic [32]byte
+	copy(classic[:], compositePub[:ed25519.PublicKeySize])
+	retired, err := n.retiredCache.get(n.cfg.Now(), classic, n.readSlots,
+		func() error { return n.spendRead(caller) },
+		func() (bool, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			r, err := n.cfg.ProducerKeyRetired(ctx, classic)
+			if err != nil {
+				return false, fmt.Errorf("%w: the producer's key cannot be checked: %v", queueregistry.ErrChainUnreadable, err)
+			}
+			return r, nil
+		})
+	if err != nil {
+		return err
+	}
+	if retired {
+		return errors.New("the producer's key is no longer in force for its account; the entry is refused")
+	}
+	return nil
+}
+
 // admitProducer is the Append check: the entry's producer must be listed.
 func (n *Node) admitProducer(queueID, compositePub []byte) error {
 	a, err := n.admit(queueID)
@@ -290,6 +342,13 @@ type Node struct {
 	repairLimit repairLimits
 	// presents caches the members' present keys for the repair certificate check (chain reads are bounded).
 	presents presentCache
+	// sourceReads, leaseCache and keyCache bound and keep the chain reads a caller causes (QG199).
+	sourceReads sourceLimits
+	leaseCache  readCache[uint64, leaseAnswer]
+	keyCache    readCache[[32]byte, [32]byte]
+	// retiredCache keeps whether a producer's classic key is retired (QG234), read under the same limits.
+	retiredCache readCache[[32]byte, bool]
+	readSlots    chan struct{}
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.
@@ -398,7 +457,7 @@ func New(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
 	n := &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair,
-		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}}
+		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}, readSlots: make(chan struct{}, maxReadsInFlight)}
 	n.cert.Store(cfg.Certificate)
 	return n, nil
 }
@@ -495,6 +554,7 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
 			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
 			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
+			{MethodName: "SettledState", Handler: n.unary(PathSettledState, n.doSettledState)},
 		},
 	}
 }
@@ -521,6 +581,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		// The signed method is the route's RPC path.
 		req.Method = path
+		req.Source = readSourceOf(ctx)
 		if req.Provider != n.cfg.Provider {
 			return nil, status.Error(codes.PermissionDenied, "request is for a different provider")
 		}
@@ -535,22 +596,44 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
-		if err := callerauth.Verify(req, n.cfg.Genesis, frame); err != nil {
-			return nil, status.Error(codes.PermissionDenied, err.Error())
-		}
+		// Order (ADR-067, QG200): the lease first, then the key in force, then the signature, then the replay
+		// record. A refused stranger cannot fill the replay log, and an unreadable key is never a fallback.
 		// Q3: the lease is checked before any replay record is written, so a
 		// refused stranger cannot fill the replay log. Append needs a known lease;
 		// Receive, Ack and DeadLetters need the caller to be its consumer.
 		if path == PathAppend {
 			// Producers append under a lease they hold; the queue registry (Q1)
 			// will decide which producers a queue accepts.
-			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
+			_, ok, err := n.consumerOf(req, req.LeaseID)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
-		} else if path == PathRepairAnswer || path == PathRepairRead {
+		} else if path == PathRepairAnswer || path == PathRepairRead || path == PathSettledState {
 			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
 			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
+			return nil, refusal(err)
+		}
+		// The signature is checked under the key in force for the account. An account whose key cannot
+		// be read is refused, not checked under the account bytes. The repair routes are signed by a node
+		// key, which is not a chain identity: repairCaller ties the account to the certificate's node key,
+		// so they verify under the account's own bytes and read no key (QG219).
+		key := req.Account
+		if n.cfg.AccountKey != nil && !nodeKeyRoute(path) {
+			k, err := n.keyOf(req)
+			if err != nil {
+				// Read limits: a read limit keeps its own code, so the sender retries and is not told it was refused.
+				if _, isStatus := status.FromError(err); isStatus {
+					return nil, err
+				}
+				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
+			}
+			key = k
+		}
+		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		if replayPaths[path] {
@@ -560,6 +643,14 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		return op(msg, req)
 	}
+}
+
+// refusal is the status of a refused call: a read limit keeps its own code, and any other refusal is PermissionDenied.
+func refusal(err error) error {
+	if _, isStatus := status.FromError(err); isStatus {
+		return err
+	}
+	return status.Error(codes.PermissionDenied, err.Error())
 }
 
 // callerFromContext builds the signed request from the Agent's forwarded
@@ -631,7 +722,10 @@ func frameOf(msg []byte) []byte {
 	return out
 }
 
-func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error) {
+// doAppend stores the entry. QG218: the caller's account is not passed on here. An append needs only a known
+// lease, so the account is not proven to be the lease's owner, and nothing below uses it. The entry's own
+// producer signature is what the store keeps.
+func (n *Node) doAppend(msg []byte, caller callerauth.Request) (proto.Message, error) {
 	var b queuev1.AppendRequest
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -654,6 +748,10 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	// E2: a missing or short component fails here.
 	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	// QG234, after the signature: junk that fails it costs no chain read.
+	if err := n.producerKeyInForce(caller, b.CompositePublicKey); err != nil {
+		return nil, limitOrAdmitError(err)
 	}
 	n.gate.Lock()
 	defer n.gate.Unlock()
@@ -789,7 +887,7 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)
@@ -838,7 +936,7 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)
@@ -879,7 +977,10 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 // leaseConsumer enforces E4: the caller must be the lease's consumer on
 // finalized chain state, even when the gate passed.
 func (n *Node) leaseConsumer(req callerauth.Request) error {
-	consumer, ok := n.cfg.Leases.Consumer(req.LeaseID)
+	consumer, ok, err := n.consumerOf(req, req.LeaseID)
+	if err != nil {
+		return err
+	}
 	if !ok || consumer != req.Account {
 		return errors.New("caller is not the consumer of this lease")
 	}
@@ -895,7 +996,7 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)
@@ -936,7 +1037,7 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)

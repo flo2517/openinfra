@@ -36,7 +36,7 @@ use agent_core::{
     endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
-    AgentConfig,
+    AgentConfig, ControlPlaneSettings, EndpointScope,
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
@@ -46,6 +46,7 @@ use mtls::ValidatorAllowlist;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env, fs,
     future::Future,
     net::SocketAddr,
@@ -153,12 +154,24 @@ async fn read_join_rotations(
 /// (`signed || exporter`, under the bound context) only when the Control Plane
 /// advertised support and this connection's exporter value is known; otherwise
 /// the unbound form, which every Control Plane since slice 2 accepts.
+///
+/// With Portal groups only the bound form is signed (ADR-064 Amendment 2): it
+/// ties the answer to the connection it was asked on.
 fn composite_join_signature(
     composite_identity: &agent_core::composite::CompositeKeyPair,
     signed: &[u8],
     binding: Option<[u8; channel_binding::CHANNEL_BINDING_LEN]>,
     control_plane_supports_binding: bool,
+    must_bind: bool,
 ) -> Result<(Vec<u8>, bool)> {
+    if must_bind && (binding.is_none() || !control_plane_supports_binding) {
+        return Err(JoinRefusal(
+            "this Portal does not bind the join to the TLS connection: with `portals`, the Agent \
+             joins only one that does, over https"
+                .to_string(),
+        )
+        .into());
+    }
     match binding {
         Some(exporter) if control_plane_supports_binding => {
             let mut bound = signed.to_vec();
@@ -810,6 +823,12 @@ async fn handle_account() -> Result<()> {
     Ok(())
 }
 
+/// Whether `rotate-key` may run: an Agent with a Control Plane rotates only in pull or verify mode (ADR-045
+/// Amendment 9 §3). An Agent without one rotates in any mode.
+fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMode) -> bool {
+    !enrolled || mode != agent_core::ChainMode::Off
+}
+
 /// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
@@ -819,14 +838,15 @@ async fn handle_rotate_key() -> Result<()> {
     // on signing with the key the chain is about to refuse.
     let state = LocalState::open(&config.executor.state_path)
         .context("open the Agent's state: stop the Agent before rotating its key")?;
+    let enrolled = config.agent.id.is_some()
+        || !config.control_plane.portal_keys.is_empty()
+        || config.control_plane.portal_keys_file.is_some()
+        || !config.control_plane.portals.is_empty()
+        || state.leaf_certificate()?.is_some();
     anyhow::ensure!(
-        config.agent.id.is_none()
-            && config.control_plane.portal_keys.is_empty()
-            && config.control_plane.portal_keys_file.is_none()
-            && config.control_plane.portals.is_empty()
-            && state.leaf_certificate()?.is_none(),
-        "this Agent is set up with a Control Plane, which would not know the new key yet: \
-         rotation is not supported there (ADR-049 Amendment 6)"
+        rotation_allowed_with_control_plane(enrolled, config.chain.chain_mode),
+        "this Agent is set up with a Control Plane and its chain mode is off: a rotation is accepted there only \
+         in pull or verify mode (ADR-045 Amendment 9 §3)"
     );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
@@ -1132,6 +1152,72 @@ fn image_layers_switch_for_start(
     })
 }
 
+/// ADR-077, the default of the mirror switch. A provider's own setting always wins: true starts the
+/// layers (and refuses to start if they cannot run), false keeps them off. Without a setting they
+/// turn on only when a layer source, the Docker disk probe and a disk limit are all configured;
+/// otherwise they stay off and the state line says what to set.
+/// The bind the mirror uses unless the owner sets one.
+fn bind_for_default() -> String {
+    env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:5055".to_string())
+}
+
+/// IL64: a mirror that cannot be served (its address taken) stops the start only when the owner
+/// turned the layers on. With the setting unset the layers stay off and the Agent starts.
+pub(crate) fn mirror_serve_failure_is_fatal(setting_unset: bool) -> bool {
+    !setting_unset
+}
+
+/// IL58: with the setting unset, the layers may start only when the switch accepts every
+/// condition. The same check the explicit switch makes, so a refusal here is a refusal there.
+pub(crate) fn unset_setting_check(
+    pull_mode: bool,
+    source: bool,
+    bind: &str,
+    disk_limit_bytes: Option<u64>,
+) -> Result<(), String> {
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled: true,
+        pull_mode,
+        bind,
+        source_configured: source,
+        disk_limit_bytes,
+    })
+    .map(|_| ())
+}
+
+/// IL58: whether the Docker disk probe folder can be read right now (the same free-space read the
+/// layers use). No folder set is not an answer.
+pub(crate) fn probe_answers_at_start(probe: Option<&std::path::Path>) -> bool {
+    probe.is_some_and(|path| agent_core::layer_fetch::filesystem_space(path).is_ok())
+}
+
+/// IL58: a start is refused for layers that cannot read Docker's disk only when the owner turned
+/// them on. An unset switch never stops the Agent: its layers stay refused at each deploy.
+pub(crate) fn refuse_start_for_layers(explicit_on: bool) -> bool {
+    explicit_on
+}
+
+pub(crate) fn layers_mirror_default(
+    setting: Option<bool>,
+    source: bool,
+    probe_set: bool,
+    disk_limit: Option<u64>,
+) -> (bool, &'static str) {
+    match setting {
+        Some(true) => (true, "on: set by the provider"),
+        Some(false) => (false, "off: the provider turned it off"),
+        None if source && probe_set && disk_limit.is_some() => (
+            true,
+            "on: a layer source, the Docker disk probe and a disk limit are configured",
+        ),
+        None => (
+            false,
+            "off: nothing is configured; to turn it on set OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true, OPENINFRA_AGENT_DOCKER_DISK_PROBE and OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES",
+        ),
+    }
+}
+
 /// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
 /// (10 GiB by default). A zero or unreadable value keeps the default, and says so in the log
 /// (IL39), where the entry limit refuses to start.
@@ -1219,6 +1305,88 @@ mod image_layers_start_tests {
         assert!(matches!(started, Ok(Some(_))), "{started:?}");
     }
 
+    /// IL58 table: every condition of the layers, with the setting unset and then explicit. With
+    /// the setting unset the layers are on only in the full row, and no row stops the start (the
+    /// check's refusal is folded into "off"). Explicit on refuses exactly the rows the check refuses.
+    #[test]
+    fn the_unset_setting_never_stops_the_start_in_any_combination() {
+        // (pull, source, probe answers, disk limit, bind, expected on when unset)
+        type Row = (bool, bool, bool, Option<u64>, &'static str, bool);
+        let rows: [Row; 12] = [
+            (true, true, true, Some(1 << 30), "127.0.0.1:5055", true),
+            (false, true, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, false, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, true, None, "127.0.0.1:5055", false),
+            (true, true, true, Some(0), "127.0.0.1:5055", false),
+            (true, true, true, Some(1 << 30), "0.0.0.0:5055", false),
+            (false, false, false, None, "0.0.0.0:5055", false),
+            (true, true, true, Some(1), "127.0.0.1:5055", true),
+            (false, true, true, None, "127.0.0.1:5055", false),
+            (true, false, false, Some(0), "0.0.0.0:5055", false),
+            (false, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+        ];
+        for (pull, source, probe, limit, bind, expected) in rows {
+            let default_on = layers_mirror_default(None, source, probe, limit).0;
+            let checked = unset_setting_check(pull, source, bind, limit).is_ok();
+            let unset_on = default_on && checked;
+            assert_eq!(
+                unset_on, expected,
+                "unset: pull={pull} source={source} probe={probe} limit={limit:?} bind={bind}"
+            );
+            // Explicit on: the same rows are refused exactly where the check refuses.
+            let explicit = layers_mirror_default(Some(true), source, probe, limit).0;
+            assert!(explicit, "an explicit on is always on by the default rule");
+            assert_eq!(
+                unset_setting_check(pull, source, bind, limit).is_err(),
+                !checked
+            );
+        }
+    }
+
+    #[test]
+    fn a_taken_mirror_address_stops_the_start_only_when_the_owner_turned_the_layers_on() {
+        // IL64: unset, the layers stay off and the Agent starts; explicitly on, it refuses.
+        assert!(!mirror_serve_failure_is_fatal(true));
+        assert!(mirror_serve_failure_is_fatal(false));
+    }
+
+    #[test]
+    fn an_unset_switch_never_stops_the_agent_for_a_probe_that_does_not_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No probe, or a probe folder that does not exist: not an answer.
+        assert!(!probe_answers_at_start(None));
+        assert!(!probe_answers_at_start(Some(&dir.path().join("missing"))));
+        // A readable folder answers.
+        assert!(probe_answers_at_start(Some(dir.path())));
+        // Unset and not answering: the layers stay off and the Agent starts.
+        let (on, _) = layers_mirror_default(None, true, false, Some(1 << 30));
+        assert!(!on);
+        assert!(!refuse_start_for_layers(false));
+        // Explicitly on: the start is refused, with the reason.
+        let (on, _) = layers_mirror_default(Some(true), true, false, Some(1 << 30));
+        assert!(on);
+        assert!(refuse_start_for_layers(true));
+    }
+
+    #[test]
+    fn the_layers_default_is_on_only_where_everything_is_configured() {
+        // A provider's own setting always wins, both ways.
+        assert!(layers_mirror_default(Some(true), false, false, None).0);
+        assert!(!layers_mirror_default(Some(false), true, true, Some(1)).0);
+        // Unset: on only with a source, the probe and a disk limit.
+        assert!(layers_mirror_default(None, true, true, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, true, true, None).0);
+        assert!(!layers_mirror_default(None, true, false, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, false, true, Some(1 << 30)).0);
+        // The off state from nothing names what to set.
+        let (_, state) = layers_mirror_default(None, false, false, None);
+        assert!(
+            state.contains("OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true"),
+            "{state}"
+        );
+    }
+
     #[test]
     fn storage_and_the_dev_directory_together_refuse_to_start() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1247,6 +1415,16 @@ mod image_layers_start_tests {
         )
         .expect_err("refused");
         assert!(refused.contains("image layers source"), "{refused}");
+    }
+
+    #[test]
+    fn only_an_explicit_off_frees_the_kept_layers() {
+        // IL65: an empty setting leaves them alone (another Agent may use the same images).
+        assert!(!frees_kept_layers_at_start(false, None));
+        assert!(frees_kept_layers_at_start(false, Some(false)));
+        // On never frees them, and an explicit on never does either.
+        assert!(!frees_kept_layers_at_start(true, Some(false)));
+        assert!(!frees_kept_layers_at_start(false, Some(true)));
     }
 
     #[test]
@@ -1409,10 +1587,42 @@ async fn start_image_layers_mirror(
         agent_executor::ImageLayerRecords,
     )>,
 > {
-    let enabled = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?.unwrap_or(false);
+    let mirror_setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?;
+    let disk_limit_setting = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let source_setting = storage_source_on() || dev_dir_source().is_some();
+    // IL58: an unset switch turns on only if the disk probe answers now. A probe that does not
+    // answer leaves the layers off, with a warning, and the Agent starts. An explicit "on" is
+    // checked again below and refuses to start with the reason.
+    let probe_path = env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE").map(PathBuf::from);
+    let probe_set = probe_path.is_some();
+    let probe_answers = probe_answers_at_start(probe_path.as_deref());
+    if mirror_setting.is_none() && source_setting && probe_set && !probe_answers {
+        warn!("image layers stay off: the Docker disk probe does not answer at start; set OPENINFRA_AGENT_DOCKER_DISK_PROBE to a folder on Docker's disk to turn them on");
+    }
+    let (mut enabled, state) = layers_mirror_default(
+        mirror_setting,
+        source_setting,
+        probe_set && probe_answers,
+        disk_limit_setting,
+    );
+    // IL58: with the setting unset, no layer condition may stop the start. A combination the switch
+    // would refuse (a chain mode other than pull, a disk limit of 0, a bind that is not loopback)
+    // leaves the layers off with a warning.
+    if mirror_setting.is_none() && enabled {
+        if let Err(reason) = unset_setting_check(
+            pull_mode,
+            source_setting,
+            &bind_for_default(),
+            disk_limit_setting,
+        ) {
+            warn!(%reason, "image layers stay off: a condition for them is not met");
+            enabled = false;
+        }
+    }
+    info!(state, "image layers");
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
-    let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let disk_limit_bytes = disk_limit_setting;
     if let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES") {
         raw.parse::<u64>().map_err(|_| {
             anyhow::anyhow!(
@@ -1451,10 +1661,18 @@ async fn start_image_layers_mirror(
         agent_core::layer_blob_store::FolderBlobStore::new(blob_dir.clone())
             .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?,
     );
-    let (address, task) =
-        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
-            .await
-            .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    // IL64: with the setting unset, a mirror address that is already taken (another Agent on this
+    // machine) leaves the layers off with a warning; the Agent starts. An explicit on refuses.
+    let served =
+        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone()).await;
+    let (address, task) = match served {
+        Ok(served) => served,
+        Err(error) if !mirror_serve_failure_is_fatal(mirror_setting.is_none()) => {
+            warn!(%bind, ?error, "image layers stay off: the mirror address cannot be served; the Agent starts without layers");
+            return Ok(None);
+        }
+        Err(error) => return Err(anyhow::anyhow!("image layers mirror: {error:?}")),
+    };
     info!("image layers mirror listening on {address} (loopback only)");
     let records = agent_executor::ImageLayerRecords {
         records: leases,
@@ -1464,6 +1682,13 @@ async fn start_image_layers_mirror(
         liveness,
     };
     Ok(Some((task, records)))
+}
+
+/// IL65: a start frees the layers kept while the switch was on only when the owner turned the
+/// switch off explicitly. With the setting empty another Agent on this machine may use the same
+/// images, so nothing is removed.
+pub(crate) fn frees_kept_layers_at_start(layers_on: bool, setting: Option<bool>) -> bool {
+    !layers_on && setting == Some(false)
 }
 
 async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
@@ -1661,6 +1886,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // ADR-077 storage source inputs, taken before the verifier and identity move below.
     let layer_verifier = chain_verifier.clone();
     let layer_seed = identity_manager.ed25519_seed();
+    let image_layers_folder = image_layers_dir.clone();
     let image_layers =
         start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
     // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
@@ -1952,94 +2178,111 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // process and one Arc<LocalState> handle -- this needs no new
     // cross-task coordination primitive beyond another Arc-backed clone.
     let disconnect_state = DisconnectState::new();
-    let heartbeat_config = config.clone();
-    let heartbeat_state = Arc::clone(&local_state);
-    let heartbeat_allowlist = validator_allowlist.clone();
-    let heartbeat_disconnect_state = disconnect_state.clone();
-    let heartbeat_chain = chain_verifier.clone();
-    tokio::spawn(async move {
-        // Consecutive joins again that did not end in a stored certificate.
-        let mut rejoin_attempts: u32 = 0;
-        loop {
-            // An expired leaf is not sent to the Control Plane, whose answer would never come back.
-            let outcome = if leaf_expired_on_this_clock(&heartbeat_state) {
-                Err(anyhow::Error::new(LeafExpired))
-            } else {
-                report_heartbeat_with_state(
-                    &heartbeat_config,
-                    dev,
-                    &heartbeat_state,
-                    &heartbeat_allowlist,
-                )
-                .await
-            };
-            match outcome {
-                Ok(()) => {
-                    // The count restarts only when a heartbeat is accepted: a
-                    // join that stored a certificate the Control Plane then
-                    // refuses again must keep backing off.
-                    rejoin_attempts = 0;
-                    heartbeat_disconnect_state.record_success()
-                }
-                Err(error) => {
-                    error!(%error, "background heartbeat failed");
-                    // ADR-028 §1: "failed" covers any error from the
-                    // heartbeat call above -- a network error, an
-                    // unreachable Control Plane, an expired mTLS
-                    // certificate, or a non-2xx gRPC status all surface as
-                    // an Err here already, so this one call site captures
-                    // every case the ADR describes.
-                    if heartbeat_disconnect_state.record_failure() {
-                        warn!(
-                            "3 consecutive heartbeat failures: declaring this Agent disconnected \
-                             from the Control Plane; refusing new Deploy commands until \
-                             reconnected"
-                        );
-                    }
-                    // The Control Plane refused this Agent's certificate, or the
-                    // certificate has run out on this Agent's clock, not
-                    // this Agent's own fault. The Agent joins again by itself, on a
-                    // growing jittered wait, and stores the new leaf in the state it
-                    // holds open. Containers that run are not touched by a join.
-                    if asks_to_join_again(&error) {
-                        let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
-                        rejoin_attempts = rejoin_attempts.saturating_add(1);
-                        warn!(
-                            wait_secs = delay.as_secs(),
-                            "this Agent's certificate was refused or has expired: joining again"
-                        );
-                        tokio::time::sleep(delay).await;
-                        match join_with_state(
+    // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
+    // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
+    let stored_leaf_used = stored_leaf_is_used(dev, env::var("TLS_CERT_FILE").is_ok());
+    if env::var("TLS_CERT_FILE").is_ok() {
+        info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
+    }
+    // ADR-064 Amendment 2: each Portal is heartbeated on its own, with its own
+    // certificate and its own connected state.
+    for portal in config.control_plane.contacted_portals() {
+        let mut heartbeat_config = config.clone();
+        heartbeat_config.control_plane = config.control_plane.for_portal(portal);
+        let heartbeat_state = Arc::clone(&local_state);
+        let heartbeat_allowlist = validator_allowlist.clone();
+        let heartbeat_disconnect_state = match portal {
+            Some(account) => disconnect_state.portal(account),
+            None => disconnect_state.clone(),
+        };
+        let heartbeat_chain = chain_verifier.clone();
+        let renewal_config = heartbeat_config.clone();
+        tokio::spawn(async move {
+            // Consecutive joins again that did not end in a stored certificate.
+            let mut rejoin_attempts: u32 = 0;
+            loop {
+                // An expired leaf is not sent to the Control Plane, whose answer would never come back.
+                let outcome =
+                    if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state, portal) {
+                        Err(anyhow::Error::new(LeafExpired))
+                    } else {
+                        report_heartbeat_with_state(
+                            &heartbeat_config,
                             dev,
-                            Some(heartbeat_state.as_ref()),
-                            heartbeat_chain.clone(),
+                            &heartbeat_state,
+                            &heartbeat_allowlist,
                         )
                         .await
-                        {
-                            Ok(()) => info!("joined again: the new certificate is stored"),
-                            Err(error) => {
-                                error!(%error, "joining again failed; the next heartbeat asks again");
+                    };
+                match outcome {
+                    Ok(()) => {
+                        // The count restarts only when a heartbeat is accepted: a
+                        // join that stored a certificate the Control Plane then
+                        // refuses again must keep backing off.
+                        rejoin_attempts = 0;
+                        heartbeat_disconnect_state.record_success()
+                    }
+                    Err(error) => {
+                        let portal_account = portal.map(hex::encode);
+                        error!(%error, ?portal_account, "background heartbeat failed");
+                        // ADR-028 §1: "failed" covers any error from the
+                        // heartbeat call above -- a network error, an
+                        // unreachable Control Plane, an expired mTLS
+                        // certificate, or a non-2xx gRPC status all surface as
+                        // an Err here already, so this one call site captures
+                        // every case the ADR describes.
+                        if heartbeat_disconnect_state.record_failure() {
+                            warn!(
+                                "3 consecutive heartbeat failures: declaring this Agent \
+                                 disconnected from the Control Plane; refusing new Deploy \
+                                 commands until reconnected"
+                            );
+                        }
+                        // The Control Plane refused this Agent's certificate, or the
+                        // certificate has run out on this Agent's clock, not
+                        // this Agent's own fault. The Agent joins again by itself, on a
+                        // growing jittered wait, and stores the new leaf in the state it
+                        // holds open. Containers that run are not touched by a join.
+                        if asks_to_join_again(&error) {
+                            let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                            rejoin_attempts = rejoin_attempts.saturating_add(1);
+                            warn!(
+                                wait_secs = delay.as_secs(),
+                                "this Agent's certificate was refused or has expired: joining again"
+                            );
+                            tokio::time::sleep(delay).await;
+                            match join_with_state(
+                                dev,
+                                Some(heartbeat_state.as_ref()),
+                                heartbeat_chain.clone(),
+                                portal,
+                            )
+                            .await
+                            {
+                                Ok(()) => info!("joined again: the new certificate is stored"),
+                                Err(error) => {
+                                    error!(%error, "joining again failed; the next heartbeat asks again");
+                                }
                             }
                         }
                     }
                 }
+                tokio::time::sleep(Duration::from_secs(15)).await;
             }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    });
-    // ADR-027 §3: renews the persisted mTLS leaf certificate once 50% of
-    // its lifetime has elapsed, with bounded backoff on failure -- the
-    // same long-running-process shape the heartbeat loop above already
-    // uses. A no-op poll loop (not spawned conditionally) when this Agent
-    // hasn't enrolled yet or the Control Plane isn't running in ADR-027
-    // mTLS PKI mode: run_renewal_loop's first check is always "is there a
-    // persisted leaf certificate at all."
-    let renewal_config = config.clone();
-    let renewal_state = Arc::clone(&local_state);
-    let renewal_identity = Arc::clone(&identity_manager);
-    tokio::spawn(async move {
-        run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
-    });
+        });
+        // ADR-027 §3: renews the persisted mTLS leaf certificate once 50% of
+        // its lifetime has elapsed, with bounded backoff on failure -- the
+        // same long-running-process shape the heartbeat loop above already
+        // uses. A no-op poll loop (not spawned conditionally) when this Agent
+        // hasn't enrolled yet or the Control Plane isn't running in ADR-027
+        // mTLS PKI mode: run_renewal_loop's first check is always "is there a
+        // persisted leaf certificate at all."
+        let renewal_state = Arc::clone(&local_state);
+        let renewal_identity = Arc::clone(&identity_manager);
+        tokio::spawn(async move {
+            run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
+        });
+    }
     // A pause record a crash left is recovered before any container starts. It runs
     // on a blocking thread, because the Docker runtime makes its own tokio runtime. A
     // failure is logged inside, and the Agent starts anyway.
@@ -2131,7 +2374,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // DP77: the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
         let executor = match chain_verifier.as_ref() {
             Some(verifier) => executor
-                .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
+                .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier))))
+                // ADR-034 Amendment 1: and the finalized leases, for the unused volumes.
+                .with_finalized_leases(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
             None => executor,
         };
         // A database whose end had no tenant keeps its volume with no entry: each start names it.
@@ -2139,7 +2384,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // Test-only build: the database volumes are kept for 60 seconds, not 7 days. This build is for the
         // host test suite; say so at every start.
         if agent_core::local_state::SHORT_RETENTION_BUILD {
-            warn!("TEST BUILD: database volume retention is 60 seconds (test-short-retention); do not run this build with real tenant data");
+            warn!("TEST BUILD: database volume and unused volume retention is 60 seconds (test-short-retention); do not run this build with real tenant data");
         }
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
@@ -2149,13 +2394,34 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         };
         // IL42: with the layers on, Docker's data root must be readable: otherwise the room of the
         // layers would be checked on the wrong disk. Refuse to start, and say what to mount.
-        if image_layers.is_some() && !executor.publish_docker_root().await {
+        let layers_explicit = env::var_os("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR").is_some();
+        if image_layers.is_some()
+            && !executor.publish_docker_root().await
+            && refuse_start_for_layers(layers_explicit)
+        {
             anyhow::bail!(
                 "image layers are on, but this Agent cannot read Docker's data root or its free space: mount Docker's data root folder (usually /var/lib/docker) into this Agent read-only, or turn the layers off"
             );
         }
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
+        }
+        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed. IL65:
+        // only an explicit off does it. With the setting empty a second Agent on this machine may
+        // use the same images, so nothing is removed.
+        let setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")
+            .ok()
+            .flatten();
+        if frees_kept_layers_at_start(image_layers.is_some(), setting) {
+            let freed = executor
+                .free_layers_left_by_switch_off(&image_layers_folder)
+                .await;
+            if freed > 0 {
+                info!(
+                    freed,
+                    "image layers are off: freed the layers kept while they were on"
+                );
+            }
         }
         // IL40 fallback: a Docker disk below floor + four ordinary pulls + one image is a warning, not a refusal.
         if let Some(needed) = executor
@@ -2169,6 +2435,21 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
+    // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
+    if image_layers.is_some() && !docker_executor.publish_docker_root().await {
+        warn!("image layers: Docker's root is not read yet; layer deploys are refused until it is, and it is read again every 10 seconds");
+        let retry = Arc::clone(&docker_executor);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if retry.publish_docker_root().await {
+                    info!("image layers: Docker's root is read; layer deploys are admitted again");
+                    break;
+                }
+            }
+        });
+    }
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
 
@@ -2188,6 +2469,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             tick.tick().await;
             if let Err(error) = sweep_executor.sweep_expired_database_volumes().await {
                 tracing::warn!(%error, "the database volume sweep failed; will retry");
+            }
+            if let Err(error) = sweep_executor.sweep_unused_volumes().await {
+                tracing::warn!(%error, "the sweep of unused volumes failed; will retry");
             }
         }
     });
@@ -2226,6 +2510,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // the VM executor is bound when it comes up. Until then, a VM request is refused with its
     // final reason, and the start is retried at each pass: an isolation table or a firmware that
     // appears after the Agent started is enough to bring the VMs under control.
+    // VMs are off and none has a record: this host's VM tables go, unless a VMM still runs.
+    if !config.executor.vm_enabled && holding.is_empty() {
+        match network_policy::remove_vm_tables_if_none_runs() {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "the VM tables of a host with VMs off were removed"),
+            Err(error) => warn!(%error, "the VM tables of a host with VMs off are kept"),
+        }
+    }
     let late_vm = agent_executor::LateVmExecutor::default();
     if config.executor.vm_enabled || !holding.is_empty() {
         let vm_settings = config.executor.clone();
@@ -2433,6 +2725,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // to sign for. Each attestation names a lease that is on chain, so without a
     // chain verifier there is nothing to anchor to and nothing is attested.
     // Off by default: the Agent sends nothing new until the flag is set.
+    let silent_portals = event_emit::SilentPortals::default();
     let provider_events = match (
         provider_events_enabled(),
         config.agent.id.clone(),
@@ -2446,6 +2739,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 local_state.clone(),
                 Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
@@ -2453,6 +2747,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 emitter_settings,
             ),
@@ -2890,7 +3185,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
-        config,
+        config: config.clone(),
         event_bus,
         identity_manager,
         inventory_manager,
@@ -2906,10 +3201,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         provider_events,
         // With several Portal keys pinned, a stop names its lease; with key
         // groups, a Portal acts on its account's leases only.
-        pinned_portals: Some({
-            let portals = portals.clone();
-            Arc::new(move || portals.snapshot())
-        }),
+        pinned_portals: authz::keys_view(dev, &portals),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -3055,8 +3347,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             },
         }
         // A removed or added key applies without a restart.
-        authz::spawn_reload(portals.clone(), || {
-            Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
+        let running = config.clone();
+        authz::spawn_reload(portals.clone(), move || {
+            authz::reread_portal_keys(&running, &load_trusted_config()?)
         });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
@@ -3218,25 +3511,27 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     {
                         let view_waiting = Arc::clone(&waiting);
                         let view_preparing = Arc::clone(&preparing);
+                        // IL55: both sets are read under both locks, in the sweep's order (waiting, then
+                        // preparing), so an entry moving between them is seen in one of the two.
                         tie_queue.set_sweep_view(Arc::new(move |lease| {
-                            let waiting_has = view_waiting
-                                .lock()
-                                .map(|queued| queued.contains_key(&lease))
-                                .unwrap_or(true);
-                            let preparing_has = view_preparing
-                                .lock()
-                                .map(|in_progress| in_progress.contains_key(&lease))
-                                .unwrap_or(true);
-                            waiting_has || preparing_has
+                            match (view_waiting.lock(), view_preparing.lock()) {
+                                (Ok(queued), Ok(in_progress)) => {
+                                    queued.contains_key(&lease) || in_progress.contains_key(&lease)
+                                }
+                                _ => true,
+                            }
                         }));
                     }
                     let mut last_housekeeping: u64 = 0;
                     // FN21: where the next refused-lease window starts, so every refusal is reached.
                     let mut refused_offset: usize = 0;
                     loop {
-                        let incoming = tie_queue.take();
-                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
+                        // IL55: the waiting lock is taken before the queue is emptied, so a delivery
+                        // is in the queue or in waiting at every moment a reader looks.
+                        let mut preparing_now = Default::default();
                         if let Ok(mut queued) = waiting.lock() {
+                            let incoming = tie_queue.take();
+                            preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                             agent_api::functionsweep::merge_delivery(
                                 &mut queued,
                                 &preparing_now,
@@ -3567,7 +3862,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    join_with_state(dev, None, None).await
+    let mut failed = None;
+    // ADR-064 Amendment 2: each Portal is joined on its own and issues its own certificate.
+    for portal in load_config()?.control_plane.contacted_portals() {
+        if let Some(account) = portal {
+            println!("Joining the Portal of account {}", hex::encode(account));
+        }
+        if let Err(error) = join_with_state(dev, None, None, portal).await {
+            error!(%error, "join failed");
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// The join. A daemon that already holds the state open passes its handle in
@@ -3577,8 +3883,10 @@ async fn join_with_state(
     dev: bool,
     open_state: Option<&LocalState>,
     daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    portal: Option<[u8; 32]>,
 ) -> Result<()> {
-    let config = load_config()?;
+    let mut config = load_config()?;
+    config.control_plane = config.control_plane.for_portal(portal);
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
@@ -3592,11 +3900,6 @@ async fn join_with_state(
     // registers, bonds or activates the provider, and it leaves the offer to the
     // daemon's own loop: those are the operator's steps.
     let certificate_only = open_state.is_some();
-    anyhow::ensure!(
-        identity.acts_for().await?.is_none(),
-        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
-         yet (ADR-049 Amendment 6)"
-    );
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -3643,7 +3946,8 @@ async fn join_with_state(
     let ((channel, join_binding), join_index) =
         connect_control_plane_with_failover(&config, |url| {
             let join_identity = join_identity.clone();
-            async move { connect_control_plane_for_join(&url, dev, join_identity).await }
+            let settings = &config.control_plane;
+            async move { connect_control_plane_for_join(settings, &url, dev, join_identity).await }
         })
         .await?;
     record_endpoint_success(&config, join_index);
@@ -3805,6 +4109,7 @@ async fn join_with_state(
             &signed,
             join_binding.as_ref().and_then(|cell| cell.get()),
             challenge.tls_channel_binding_supported,
+            !config.control_plane.portals.is_empty(),
         )?;
 
         let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
@@ -4105,12 +4410,15 @@ async fn join_with_state(
                 &owned_state
             }
         };
-        state.store_leaf_certificate(&LeafCertificate {
-            private_key_pem: keypair.private_key_pem.clone(),
-            certificate_pem: joined.certificate_pem.clone(),
-            serial,
-            expires_at_unix,
-        })?;
+        state.store_leaf_certificate_of(
+            portal,
+            &LeafCertificate {
+                private_key_pem: keypair.private_key_pem.clone(),
+                certificate_pem: joined.certificate_pem.clone(),
+                serial,
+                expires_at_unix,
+            },
+        )?;
         info!("mTLS leaf certificate issued and persisted (ADR-027 enrollment)");
     }
 
@@ -4200,14 +4508,19 @@ impl std::error::Error for LeafExpired {}
 
 /// Whether the stored leaf has run out by this Agent's own clock. Nothing stored, or a leaf that cannot be read,
 /// is left to the heartbeat, which reports it as it does now.
-fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
-    let Ok(Some(leaf)) = state.leaf_certificate() else {
+fn leaf_expired_on_this_clock(state: &LocalState, portal: Option<[u8; 32]>) -> bool {
+    let Ok(Some(leaf)) = state.leaf_certificate_of(portal) else {
         return false;
     };
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return false;
     };
     pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
+}
+
+/// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
+fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
+    !dev && !tls_cert_file_set
 }
 
 /// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
@@ -4712,7 +5025,18 @@ async fn handle_heartbeat(dev: bool) -> Result<()> {
     // A one-shot `heartbeat` CLI invocation has no running mTLS server to
     // update, so this allowlist handle is discarded after the call; it
     // only matters to the long-running loop `handle_start` spawns.
-    report_heartbeat_with_state(&config, dev, &state, &ValidatorAllowlist::new()).await
+    let mut failed = None;
+    for portal in config.control_plane.contacted_portals() {
+        let mut link = config.clone();
+        link.control_plane = config.control_plane.for_portal(portal);
+        if let Err(error) =
+            report_heartbeat_with_state(&link, dev, &state, &ValidatorAllowlist::new()).await
+        {
+            error!(%error, "heartbeat failed");
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 async fn report_heartbeat_with_state(
@@ -4729,6 +5053,36 @@ async fn report_heartbeat_with_state(
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let inventory = storage::host_inventory(&InventoryManager::new(), config)?;
     let sequence = state.next_heartbeat_sequence()?;
+    // ADR-027 §3: present the persisted Control-Plane-issued leaf
+    // certificate once enrolled, instead of the static TLS_CERT_FILE
+    // identity every earlier Agent still falls back to.
+    let identity_override =
+        control_plane_client_identity(state, config.control_plane.sole_portal())?;
+    if let (Some(account), None) = (config.control_plane.sole_portal(), &identity_override) {
+        anyhow::ensure!(
+            env::var("TLS_CERT_FILE").is_ok(),
+            "no certificate for the Portal of account {}: stop the Agent and run `openinfra-agent join`",
+            hex::encode(account)
+        );
+    }
+    // Connected before the payload is built: what it lists depends on whose
+    // address answers (ADR-064 Amendment 2).
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let identity_override = identity_override.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, identity_override).await
+            }
+        })
+        .await?;
+    let url = with_pool(config, |pool| pool.url(index).map(str::to_owned)).unwrap_or_default();
+    let shown = workloads_shown_to(config, &url, state);
+    let is_shown = |id: &str| shown.as_ref().is_none_or(|ids| ids.contains(id));
+    let mut workload_bandwidth = workload_bandwidth_usage(state).await;
+    workload_bandwidth.retain(|usage| is_shown(&usage.workload_id));
+    let mut workload_status = workload_status_summary(state);
+    workload_status.retain(|summary| is_shown(&summary.workload_id));
     let observed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let payload = controlplanev1::HeartbeatSigningPayload {
         request_id: Uuid::new_v4().to_string(),
@@ -4739,22 +5093,13 @@ async fn report_heartbeat_with_state(
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
         capabilities: Some(resource_capability(config, &inventory)),
-        workload_bandwidth: workload_bandwidth_usage(state).await,
-        workload_status: workload_status_summary(state),
+        workload_bandwidth,
+        workload_status,
     };
     let mut signed = Vec::with_capacity(HEARTBEAT_DOMAIN.len() + payload.encoded_len());
     signed.extend_from_slice(HEARTBEAT_DOMAIN);
     payload.encode(&mut signed)?;
     let signature = identity.sign(&signed).await?;
-    // ADR-027 §3: present the persisted Control-Plane-issued leaf
-    // certificate once enrolled, instead of the static TLS_CERT_FILE
-    // identity every earlier Agent still falls back to.
-    let identity_override = control_plane_client_identity(state)?;
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let identity_override = identity_override.clone();
-        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-    })
-    .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::ReportHeartbeatRequest {
@@ -4822,7 +5167,7 @@ async fn run_renewal_loop(
     const POLL_INTERVAL: Duration = Duration::from_secs(60);
     let mut backoff = pki::RENEWAL_BACKOFF_BASE;
     loop {
-        let leaf = match state.leaf_certificate() {
+        let leaf = match state.leaf_certificate_of(config.control_plane.sole_portal()) {
             Ok(Some(leaf)) => leaf,
             Ok(None) => {
                 // Not yet enrolled (or talking to a Control Plane not
@@ -4912,11 +5257,15 @@ async fn attempt_renewal(
         current.certificate_pem.clone(),
         current.private_key_pem.clone(),
     ));
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let renewal_identity = renewal_identity.clone();
-        async move { connect_control_plane_with_identity(&url, dev, renewal_identity).await }
-    })
-    .await?;
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let renewal_identity = renewal_identity.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, renewal_identity).await
+            }
+        })
+        .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::RenewCertificateRequest {
@@ -4947,12 +5296,15 @@ async fn attempt_renewal(
         .as_ref()
         .map(|timestamp| timestamp.seconds)
         .ok_or_else(|| anyhow::anyhow!("renewed certificate response has no expiry"))?;
-    state.store_leaf_certificate(&LeafCertificate {
-        private_key_pem: new_keypair.private_key_pem,
-        certificate_pem: response.certificate_pem,
-        serial: response.certificate_serial,
-        expires_at_unix,
-    })?;
+    state.store_leaf_certificate_of(
+        config.control_plane.sole_portal(),
+        &LeafCertificate {
+            private_key_pem: new_keypair.private_key_pem,
+            certificate_pem: response.certificate_pem,
+            serial: response.certificate_serial,
+            expires_at_unix,
+        },
+    )?;
     Ok(expires_at_unix)
 }
 
@@ -5017,6 +5369,25 @@ async fn workload_bandwidth_usage(
             })
         })
         .collect()
+}
+
+/// ADR-064 Amendment 2: the workloads a heartbeat sent to `url` may list.
+/// `None`: all of them. A state that cannot be read lists none.
+fn workloads_shown_to(
+    config: &AgentConfig,
+    url: &str,
+    state: &LocalState,
+) -> Option<std::collections::HashSet<String>> {
+    match config.control_plane.endpoint_scope(url) {
+        EndpointScope::Everything => None,
+        EndpointScope::Nothing => Some(Default::default()),
+        EndpointScope::Account(account) => {
+            Some(state.workload_ids_of(account).unwrap_or_else(|error| {
+                warn!(%error, "cannot tell whose workloads are held: this heartbeat lists none");
+                Default::default()
+            }))
+        }
+    }
 }
 
 /// ADR-028 §4: this heartbeat's `workload_status` snapshot -- every
@@ -5360,9 +5731,14 @@ fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()>
 
 /// Writes the id a join returned. A join retries for minutes, so the file is
 /// read again here: writing back what was read at its start would undo an edit
-/// the operator made meanwhile, such as `chain_mode`.
+/// the operator made meanwhile, such as `chain_mode`. A file that already
+/// names the id is not written: an Agent with several Portals may join them
+/// again at the same moment, and those joins share one temporary file.
 fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
     let mut config = parse_config(&fs::read_to_string(path)?)?;
+    if config.agent.id.as_deref() == Some(provider_id) {
+        return Ok(());
+    }
     config.agent.id = Some(provider_id.to_string());
     persist_config_at(path, &config)
 }
@@ -5406,18 +5782,19 @@ fn drop_shared_write(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// ADR-064 §4: the process-wide endpoint pool, built once from the configured
-/// list so quarantine state survives across heartbeat, renewal and join calls.
-fn control_plane_pool(config: &AgentConfig) -> &'static Mutex<EndpointPool> {
-    static POOL: OnceLock<Mutex<EndpointPool>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(EndpointPool::new(&config.control_plane.endpoint_list())))
-}
-
+/// ADR-064 §4: one process-wide endpoint pool per configured list (each Portal
+/// has its own, ADR-064 Amendment 2), so quarantine state survives across
+/// heartbeat, renewal and join calls.
 fn with_pool<R>(config: &AgentConfig, f: impl FnOnce(&mut EndpointPool) -> R) -> R {
-    let mut pool = control_plane_pool(config)
+    static POOLS: OnceLock<Mutex<HashMap<Vec<String>, EndpointPool>>> = OnceLock::new();
+    let mut pools = POOLS
+        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(&mut pool)
+    let pool = pools
+        .entry(config.control_plane.endpoint_list())
+        .or_insert_with_key(|list| EndpointPool::new(list));
+    f(pool)
 }
 
 fn record_endpoint_success(config: &AgentConfig, index: usize) {
@@ -5428,13 +5805,11 @@ fn record_endpoint_failure(config: &AgentConfig, index: usize) {
     with_pool(config, |pool| pool.record_failure(index, Instant::now()));
 }
 
-/// ADR-064 §4: tries the configured endpoints in order, at most once each per
-/// call, and returns the first connection `connect` establishes together with
-/// its index. A failed connection is recorded against its endpoint, which
-/// quarantines it after repeated failures. Callers record the outcome of the
-/// request that follows: success clears the endpoint's streak, failure counts.
-async fn connect_control_plane_with_failover<T, F, Fut>(
+/// [`connect_control_plane_with_failover`] among the endpoints of one
+/// Portal's account (ADR-064 Amendment 2), or among all of them with `None`.
+async fn connect_control_plane_of<T, F, Fut>(
     config: &AgentConfig,
+    account: Option<[u8; 32]>,
     mut connect: F,
 ) -> Result<(T, usize)>
 where
@@ -5447,6 +5822,11 @@ where
         let Some(url) = with_pool(config, |pool| pool.url(index).map(str::to_owned)) else {
             continue;
         };
+        if account.is_some_and(|account| {
+            config.control_plane.endpoint_scope(&url) != EndpointScope::Account(account)
+        }) {
+            continue;
+        }
         match connect(url.clone()).await {
             Ok(connected) => return Ok((connected, index)),
             Err(error) => {
@@ -5459,6 +5839,22 @@ where
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Control Plane endpoint configured")))
 }
 
+/// ADR-064 §4: tries the configured endpoints in order, at most once each per
+/// call, and returns the first connection `connect` establishes together with
+/// its index. A failed connection is recorded against its endpoint, which
+/// quarantines it after repeated failures. Callers record the outcome of the
+/// request that follows: success clears the endpoint's streak, failure counts.
+async fn connect_control_plane_with_failover<T, F, Fut>(
+    config: &AgentConfig,
+    connect: F,
+) -> Result<(T, usize)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    connect_control_plane_of(config, None, connect).await
+}
+
 /// Connects to the Control Plane. `identity_override`, when set to
 /// `(certificate_pem, private_key_pem)`, is presented as the client's
 /// mTLS identity instead of reading `TLS_CERT_FILE`/`TLS_KEY_FILE` from
@@ -5469,6 +5865,7 @@ where
 /// unaffected either way: both cases still need to verify the Control
 /// Plane's own long-lived server identity against the same CA.
 async fn connect_control_plane_with_identity(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
@@ -5497,8 +5894,7 @@ async fn connect_control_plane_with_identity(
                 fs::read(env::var("TLS_KEY_FILE")?)?,
             ),
         };
-        let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-        let domain = env::var("TLS_SERVER_NAME")?;
+        let (ca, domain) = server_trust(settings, endpoint)?;
         connection = connection.tls_config(
             ClientTlsConfig::new()
                 .identity(Identity::from_pem(certificate, private_key))
@@ -5514,6 +5910,22 @@ async fn connect_control_plane_with_identity(
     Ok(connection.connect().await?)
 }
 
+/// The CA and server name an address is checked against: those of its Portal
+/// (ADR-064 Amendment 2), or the one pair of a single Portal.
+fn server_trust(settings: &ControlPlaneSettings, endpoint: &str) -> Result<(Vec<u8>, String)> {
+    const MAX_CA_BYTES: u64 = 64 * 1024;
+    let (name, ca_file) = match settings.portal_trust(endpoint) {
+        Some((name, ca_file)) => (name.to_string(), ca_file),
+        None if settings.portals.is_empty() => (env::var("TLS_SERVER_NAME")?, None),
+        None => anyhow::bail!("{endpoint} belongs to no Portal of control_plane.portals"),
+    };
+    let ca = match ca_file {
+        Some(path) => agent_core::trusted_file::read_trusted(path, MAX_CA_BYTES)?.into_bytes(),
+        None => fs::read(env::var("TLS_CA_FILE")?)?,
+    };
+    Ok((ca, name))
+}
+
 /// The join's connection (ADR-050 stage 1, RFC 9266). Over `https://` it uses
 /// `channel_binding::BoundTlsConnector`, so the exporter value of the
 /// connection carrying BeginJoin and CompleteJoin is available for the
@@ -5522,13 +5934,14 @@ async fn connect_control_plane_with_identity(
 /// only root, the same client identity, TLS 1.3, the ADR-048 crypto provider).
 /// Any other endpoint (plaintext `--dev`) has no TLS session, hence no binding.
 async fn connect_control_plane_for_join(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
 ) -> Result<(Channel, Option<channel_binding::BindingCell>)> {
     if !endpoint.starts_with("https://") {
         return Ok((
-            connect_control_plane_with_identity(endpoint, dev, identity_override).await?,
+            connect_control_plane_with_identity(settings, endpoint, dev, identity_override).await?,
             None,
         ));
     }
@@ -5541,11 +5954,10 @@ async fn connect_control_plane_for_join(
             fs::read(env::var("TLS_KEY_FILE")?)?,
         ),
     };
-    let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-    let domain = env::var("TLS_SERVER_NAME")?;
+    let (ca, domain) = server_trust(settings, endpoint)?;
     let config = channel_binding::client_config(&ca, &certificate, &private_key)?;
     let server_name = rustls::pki_types::ServerName::try_from(domain)
-        .map_err(|error| anyhow::anyhow!("TLS_SERVER_NAME is not a valid server name: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("not a valid server name: {error}"))?;
     let connector = channel_binding::BoundTlsConnector::new(Arc::new(config), server_name);
     let binding = connector.binding();
     // The connector does the TLS itself, so tonic is given an `http://` URI
@@ -5569,9 +5981,12 @@ async fn connect_control_plane_for_join(
 /// `TLS_CERT_FILE`/`TLS_KEY_FILE`, matching every Agent that hasn't
 /// enrolled (or is talking to a Control Plane not running in ADR-027 mTLS
 /// PKI mode) unaffected.
-fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, String)>> {
+fn control_plane_client_identity(
+    state: &LocalState,
+    portal: Option<[u8; 32]>,
+) -> Result<Option<(String, String)>> {
     Ok(state
-        .leaf_certificate()?
+        .leaf_certificate_of(portal)?
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
@@ -6250,6 +6665,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_join_that_returns_the_recorded_id_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+        // A comment would be lost by any write of the file.
+        let recorded = fs::read_to_string(&path).unwrap() + "# kept\n";
+        fs::write(&path, &recorded).unwrap();
+
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), recorded);
+    }
+
     /// A missing or invalid chain spec fails at init, never at first start,
     /// and never silently falls back to `off`.
     #[test]
@@ -6304,7 +6734,7 @@ mod tests {
         };
 
         let (signature, bound) =
-            composite_join_signature(&composite, &signed, Some(exporter), true).unwrap();
+            composite_join_signature(&composite, &signed, Some(exporter), true, false).unwrap();
         assert!(bound);
         let mut bound_message = signed.clone();
         bound_message.extend_from_slice(&exporter);
@@ -6325,10 +6755,17 @@ mod tests {
 
         for (binding, supported) in [(Some(exporter), false), (None, true), (None, false)] {
             let (signature, bound) =
-                composite_join_signature(&composite, &signed, binding, supported).unwrap();
+                composite_join_signature(&composite, &signed, binding, supported, false).unwrap();
             assert!(!bound, "binding={binding:?} supported={supported}");
             assert!(verify(JOIN_COMPOSITE_CONTEXT, &signed, &signature));
+            // With Portal groups nothing unbound is signed.
+            let refused = composite_join_signature(&composite, &signed, binding, supported, true)
+                .unwrap_err();
+            assert!(refused.downcast_ref::<JoinRefusal>().is_some());
         }
+        let (_, bound) =
+            composite_join_signature(&composite, &signed, Some(exporter), true, true).unwrap();
+        assert!(bound);
     }
 
     /// The two join preconditions are told apart by the Control Plane's
@@ -6382,17 +6819,21 @@ mod tests {
 
     #[tokio::test]
     async fn plaintext_endpoint_requires_dev_mode() {
-        let error = connect_control_plane_with_identity("http://127.0.0.1:50051", false, None)
-            .await
-            .expect_err("plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://127.0.0.1:50051", false, None)
+                .await
+                .expect_err("plaintext must be rejected");
         assert!(error.to_string().contains("require --dev"));
     }
 
     #[tokio::test]
     async fn plaintext_endpoint_rejects_non_loopback() {
-        let error = connect_control_plane_with_identity("http://192.0.2.1:50051", true, None)
-            .await
-            .expect_err("non-loopback plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://192.0.2.1:50051", true, None)
+                .await
+                .expect_err("non-loopback plaintext must be rejected");
         assert!(error.to_string().contains("loopback"));
     }
 
@@ -7692,6 +8133,37 @@ mod join_probe_order {
                 "{step}"
             );
         }
+    }
+
+    // The stored leaf is checked only where it is used: never by --dev, never with TLS_CERT_FILE set.
+    #[test]
+    fn the_stored_leaf_is_used_only_by_an_enrolling_agent() {
+        assert!(crate::stored_leaf_is_used(false, false));
+        assert!(!crate::stored_leaf_is_used(true, false));
+        assert!(!crate::stored_leaf_is_used(false, true));
+        assert!(!crate::stored_leaf_is_used(true, true));
+    }
+
+    // A rotation with a Control Plane needs pull or verify mode; without one, any mode.
+    #[test]
+    fn rotate_key_with_a_control_plane_needs_pull_or_verify() {
+        use agent_core::ChainMode;
+        assert!(!crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Off
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Pull
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Verify
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            false,
+            ChainMode::Off
+        ));
     }
 
     // An expired leaf asks for a join again too, though no trailer can come back for it.

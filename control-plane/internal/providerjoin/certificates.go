@@ -105,7 +105,7 @@ func (s *Service) RenewCertificate(ctx context.Context, request *controlplanev1.
 		return nil, status.Error(codes.Internal, "renewal replay check failed")
 	}
 
-	issued, err := s.ca.IssueLeaf(request.ProviderId, ed25519.PublicKey(request.NewTlsPublicKey), now, pki.DefaultLeafTTL)
+	issued, err := s.ca.IssueLeaf(request.ProviderId, ed25519.PublicKey(request.NewTlsPublicKey), now, s.certificateLifetime())
 	if err != nil {
 		return nil, status.Error(codes.Internal, "certificate issuance failed")
 	}
