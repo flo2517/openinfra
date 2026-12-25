@@ -106,7 +106,7 @@ done
 agent_dir="$(mktemp -d)"
 agent_port=$((50180 + ${OPENINFRA_PORT_OFFSET:-0}))
 zone_112="e2e-112-$(date +%s)-$RANDOM"
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_112" E2E_AGENT_ENROLL=1 \
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_112" E2E_AGENT_ENROLL=1 E2E_AGENT_QUICK_STATEMENTS=1 \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "the Agent did not join and start"
 log "the Agent joined through the Control Plane as $provider_id"
@@ -268,12 +268,23 @@ wait_until 60 1 "the rotated Agent to exit" bash -c "! kill -0 \$(cat '$agent_di
 if (cd "$old_dir" && timeout 150 "$E2E_BIN_DIR/agent-cli" join >"$test_dir/old-join.out" 2>&1); then
   fail "a join with the old key was accepted after the rotation: $(cat "$test_dir/old-join.out")"
 fi
-log "a join with the old key is refused after the rotation"
+# Only the chain's refusal for a replaced key counts: a timeout, a locked state folder or a missing setting fails the join too.
+# The text is the one the join reads from the chain (read_join_rotations in agent-cli).
+old_join_refusal="this key is not the key in force of the account on the chain"
+if ! grep -q "$old_join_refusal" "$test_dir/old-join.out"; then
+  echo "the old key's join output:" >&2
+  tail -n 40 "$test_dir/old-join.out" >&2 || true
+  fail "a join with the old key failed, but not with the chain's refusal for a replaced key"
+fi
+log "a join with the old key is refused after the rotation: $(grep -m1 "$old_join_refusal" "$test_dir/old-join.out" | cut -c1-200)"
 
 launch_agent "$old_dir" "$old_dir/agent.pid" || fail "the old state did not start for the refusal check"
+# Only the Control Plane's refusal of the old certificate counts: its heartbeat is refused with this text, and the Agent joins again.
+old_heartbeat_refusal="this certificate was issued before a key rotation"
 wait_until 150 3 "the old state to be refused by its heartbeat" \
-  grep -q "joining again" "$old_dir/start.log" \
-  || fail "the old state never tried to join again (see $old_dir/start.log)"
+  grep -q "$old_heartbeat_refusal" "$old_dir/start.log" \
+  || { echo "the old state's log, last 60 lines:" >&2; tail -n 60 "$old_dir/start.log" >&2 || true
+       fail "the old state's heartbeat was not refused with the rotation's refusal (see $old_dir/start.log)"; }
 if grep -q "heartbeat accepted" "$old_dir/start.log"; then
   fail "the old state's heartbeat was accepted after the rotation (see $old_dir/start.log)"
 fi
