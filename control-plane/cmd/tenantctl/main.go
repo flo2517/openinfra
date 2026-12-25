@@ -219,6 +219,7 @@ func run(args []string) error {
 	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
 	logKey := flags.String("log-key", "", "with --logs: the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
 	logCopy := flags.String("log-copy", "", "with --logs: where the grant copy is saved (default logs-grant-<lease>.json)")
+	logStreams := flags.String("log-streams", "stdout,stderr", "with --logs: the streams the grant covers, stdout, stderr and/or metrics (metrics only when you want the Agent's samples read)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
 	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
@@ -516,15 +517,20 @@ func run(args []string) error {
 		if copyPath == "" {
 			copyPath = fmt.Sprintf("logs-grant-%d.json", leaseID)
 		}
+		streamsMask, err := parseStreams(*logStreams)
+		if err != nil {
+			return err
+		}
 		grant := logsGrantOptions{
 			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
 			lease: leaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
-			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC,
+			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC, streams: streamsMask,
 		}
 		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", leaseID, err)
 			fmt.Fprintf(os.Stderr, "issue it again with: %s\n", logsGrantRetryCommand(leaseID, logsGrantRetry{
 				logKey: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+				streams:   retryStreams(*logStreams),
 				allowHTTP: *allowHTTPMailboxes, trustRPC: *trustRPC, mailboxCA: *mailboxCA, genesis: genesisOpts.Explicit,
 				copyPath: copyPath,
 			}))

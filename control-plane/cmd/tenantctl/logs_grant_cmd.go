@@ -23,7 +23,9 @@ import (
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
-const logsGrantUsage = `usage: tenantctl logs-grant --wallet <seed> --key <storage key seed> --chain <json-rpc> --lease <n> --mailboxes <urls> --log-day-bytes <n> --log-total-bytes <n> [--copy <file>] [--renew]
+const logsGrantUsage = `usage: tenantctl logs-grant --wallet <seed> --key <storage key seed> --chain <json-rpc> --lease <n> --mailboxes <urls> --log-day-bytes <n> --log-total-bytes <n> [--copy <file>] [--renew] [--streams stdout,stderr[,metrics]]
+  --streams names the streams the grant covers. metrics is added only when the customer asks for the Agent's samples.
+  A renewal repeats the --streams of the grant it replaces: a renewal without it covers stdout and stderr only.
   Issues the write grant for a lease's logs. It names two or three storage nodes run by different operators,
   saves its copy to --copy before anything is sent, and PUTs it to every mailbox.
   --log-day-bytes and --log-total-bytes are required and above zero. When a limit is reached, writing stops; the workload goes on.
@@ -36,6 +38,8 @@ type logsGrantOptions struct {
 	lease, dayBytes, totalBytes             uint64
 	renew, trustRPC, allowHTTP              bool
 	mailboxCA                               string
+	// streams is the mask the grant covers. Metrics are in it only when the customer asks for them.
+	streams uint8
 }
 
 // logsGrantLimits requires both byte limits above zero: a grant is never unlimited.
@@ -98,10 +102,16 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 	flags.Uint64Var(&o.totalBytes, "log-total-bytes", 0, "the most bytes the logs may write in total (required, above zero)")
 	flags.StringVar(&o.copyPath, "copy", "", "where the grant copy is saved (default logs-grant-<lease>.json)")
 	flags.BoolVar(&o.renew, "renew", false, "sign a new grant even though the copy holds one still valid")
+	streamsValue := flags.String("streams", "stdout,stderr", "the streams the grant covers: stdout, stderr and/or metrics (metrics only when asked for)")
 	genesis := genesisFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
+	streams, err := parseStreams(*streamsValue)
+	if err != nil {
+		return err
+	}
+	o.streams = streams
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
@@ -235,6 +245,7 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		Want:         maxLogNodes,
 		DayBytes:     o.dayBytes,
 		TotalBytes:   o.totalBytes,
+		Streams:      o.streams,
 		Key:          grantKey,
 		Consumer:     consumerKey,
 		Recipient:    recipient,
@@ -253,12 +264,22 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 
 // logsGrantRetry is what the printed logs-grant command repeats from the submit.
 type logsGrantRetry struct {
+	// streams is the --streams value the grant was issued with, empty for the default stdout,stderr.
+	streams                  string
 	logKey, chain, mailboxes string
 	dayBytes, totalBytes     uint64
 	allowHTTP, trustRPC      bool
 	mailboxCA, genesis       string
 	// copyPath is the grant copy the command reads and writes: the retry keeps the same --copy.
 	copyPath string
+}
+
+// retryStreams is the --streams value a retry command must repeat: empty when it is the default.
+func retryStreams(value string) string {
+	if value == "stdout,stderr" {
+		return ""
+	}
+	return value
 }
 
 // logsGrantRetryCommand is the command that issues the grant again after a failed PUT. It carries --renew: the copy
@@ -269,6 +290,9 @@ func logsGrantRetryCommand(lease uint64, r logsGrantRetry) string {
 		lease, r.logKey, r.chain, r.mailboxes, r.dayBytes, r.totalBytes)
 	if r.copyPath != "" {
 		cmd += " --copy " + r.copyPath
+	}
+	if r.streams != "" {
+		cmd += " --streams " + r.streams
 	}
 	if r.allowHTTP {
 		cmd += " --allow-http-mailboxes"

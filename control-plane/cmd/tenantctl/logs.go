@@ -50,7 +50,7 @@ func runLogs(args []string) error {
 	statementPath := flags.String("statement", "", "the provider's key statement file")
 	pinPath := flags.String("pin", "", "the file that pins each provider's composite key per chain, on first use")
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore (tenantctl keystore observation)")
-	streamName := flags.String("stream", "stdout", "stdout or stderr")
+	streamName := flags.String("stream", "stdout", "stdout, stderr or metrics")
 	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the one pinned for its counter (only if you expect it)")
 	oldStatements := flags.String("old-statement", "", "key statements the provider signed under earlier key counters, comma-separated (kept at submit); each is checked against the key pinned for its counter on this machine")
 	fromStorage := flags.Bool("from-storage", false, "read the batches from the tenant's decentralized object store instead of --batches")
@@ -351,11 +351,25 @@ func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis 
 			breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
 			break
 		}
+		// A metrics batch is decoded whole before any of its records is printed: a malformed sample stops the read.
+		var metricText []string
+		if sealed.Header.Stream == observationbatch.StreamMetrics {
+			lines, err := metricLines(opened.Records)
+			if err != nil {
+				breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
+				break
+			}
+			metricText = lines
+		}
 		chain = trial
 		found.Spans = append(found.Spans, linkSpan{First: opened.Header.FirstSequence, Last: opened.Header.LastSequence, Link: observationbatch.Link(sealed)})
-		for _, record := range opened.Records {
+		for i, record := range opened.Records {
 			timeline = append(timeline, timedRecord{Sequence: record.Sequence, AtMs: record.ReceivedAtMs})
-			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, payloadText(record.Payload, raw))
+			text := payloadText(record.Payload, raw)
+			if metricText != nil {
+				text = metricText[i]
+			}
+			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, text)
 		}
 		for _, gap := range opened.Gaps {
 			found.Gaps = append(found.Gaps, gap)
@@ -393,6 +407,9 @@ func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis 
 	if hasRecords {
 		age := now.Sub(time.UnixMilli(int64(receivedAtMs))).Round(time.Second)
 		fmt.Fprintf(report, "last verified record was received %s ago; the log is not claimed to be complete\n", age)
+	}
+	if len(batches) > 0 && batches[0].sealed.Header.Stream == observationbatch.StreamMetrics {
+		metricsReport(report, hasRecords, now, time.UnixMilli(int64(receivedAtMs)))
 	}
 	if breakErr == nil {
 		// The format has no closing record yet: the stream ends without one, and
@@ -769,6 +786,8 @@ func streamLabel(stream observationbatch.Stream) (string, error) {
 		return "stdout", nil
 	case observationbatch.StreamStderr:
 		return "stderr", nil
+	case observationbatch.StreamMetrics:
+		return "metrics", nil
 	default:
 		return "", fmt.Errorf("no name for stream %d", stream)
 	}
@@ -1087,8 +1106,10 @@ func logStream(name string) (observationbatch.Stream, error) {
 		return observationbatch.StreamStdout, nil
 	case "stderr":
 		return observationbatch.StreamStderr, nil
+	case "metrics":
+		return observationbatch.StreamMetrics, nil
 	default:
-		return 0, fmt.Errorf("--stream must be stdout or stderr, got %q", name)
+		return 0, fmt.Errorf("--stream must be stdout, stderr or metrics, got %q", name)
 	}
 }
 
