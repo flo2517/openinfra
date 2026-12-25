@@ -322,3 +322,49 @@ func TestRotationCarriesQueueStateToTheNewKeystore(t *testing.T) {
 		t.Fatal("a state already at the new name must be kept, not overwritten")
 	}
 }
+
+// A rerun after a stop between finality and the state copy carries the state: the rotation is already final, only
+// the copy is left, and the rerun says so.
+func TestRerunAfterAStopCarriesTheQueueState(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x40), write("n1.seed", 0x41)
+	qid := "ef" + strings.Repeat("01", 31)
+	state := []byte(`{"queue_id":"` + qid + `","sequence":4}`)
+	if err := os.WriteFile(w0+".queue-"+qid+".state", state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	opts := keysRotateOptions{walletPath: w0, newPath: n1, yes: true, genesis: &genesisOptions{}}
+	var out bytes.Buffer
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatal(err)
+	}
+	// The stop: the rotation is final, but the copy never happened.
+	if err := os.Remove(n1 + ".queue-" + qid + ".state"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("rerun: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "already replaced") {
+		t.Fatalf("the rerun must say the rotation is already final: %s", out.String())
+	}
+	got, err := os.ReadFile(n1 + ".queue-" + qid + ".state")
+	if err != nil {
+		t.Fatalf("the rerun must carry the queue state: %v", err)
+	}
+	if !bytes.Equal(got, state) {
+		t.Fatal("the carried state differs")
+	}
+	if chain.rotates != 1 {
+		t.Fatalf("the rerun must not send a second rotation: %d", chain.rotates)
+	}
+}
