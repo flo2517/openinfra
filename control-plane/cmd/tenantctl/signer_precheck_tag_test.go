@@ -25,13 +25,16 @@ func TestTheE2ESignerTagAppearsOnlyInTheSuiteBuild(t *testing.T) {
 			}
 			return nil
 		}
-		if strings.HasPrefix(rel, filepath.Join("tests", "e2e")) ||
+		if rel == filepath.Join("tests", "e2e", "suites", "116-image-signer-policy.sh") ||
 			strings.HasPrefix(rel, filepath.Join("control-plane", "cmd", "tenantctl", "signer_precheck")) {
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil
+			return err
 		}
 		if strings.Contains(string(data), tag) {
 			t.Errorf("%s names the e2e tag %s; only the suite may build the tool with it", rel, tag)

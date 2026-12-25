@@ -241,6 +241,10 @@ func ValidateFunction(f FunctionInputs) error {
 	return nil
 }
 
+// ErrSignerPolicyKind refuses a signer policy on a workload whose image signatures nobody checks (ADR-052
+// amendment 2).
+var ErrSignerPolicyKind = errors.New("tenantclient: image signatures are not checked for this kind of workload: a VM or a managed database takes no signer policy")
+
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
 // sealed mailbox envelope (tenantsecrets.MaxEnvelopeBytes, 256 KiB).
 var ErrSpecTooLarge = errors.New("tenantclient: the spec does not fit one sealed mailbox envelope")
@@ -285,6 +289,11 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	// then not mounted, so the data the tenant meant to keep would be lost.
 	if len(inputs.Volumes) > 0 && (inputs.VM != nil || inputs.Function != nil || inputs.Database != nil) {
 		return nil, fmt.Errorf("tenantclient: a VM, a function or a database spec takes no volumes")
+	}
+	// Image signatures are checked for a container and for a function only: with a policy, every provider
+	// refuses a VM and a managed database, so the client refuses them before anything is signed or paid.
+	if inputs.ImageSignerPolicy != nil && (inputs.VM != nil || inputs.Database != nil) {
+		return nil, ErrSignerPolicyKind
 	}
 	if inputs.VM != nil {
 		// A VM spec is a VM and nothing else: no OCI image, no block, no layers, no secrets.

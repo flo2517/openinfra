@@ -192,8 +192,8 @@ func run(args []string) error {
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
 	signerMode := flags.String("signer-mode", "", "optional signer policy (ADR-052 amendment 2): any or all; needs --signer-key-ids, --image-key, --provider-account and --signer-statement-mailboxes")
 	signerKeyIDs := flags.String("signer-key-ids", "", "comma-separated 32-byte hex signer key ids, one to four: the BLAKE2b-256 of each signer's composite public key")
-	signerProvider := flags.String("provider-account", "", "the provider's account (hex) the spec is for: its signer statement is read and checked before payment")
-	signerMailboxes := flags.String("signer-statement-mailboxes", "", "comma-separated mailbox URLs that serve the provider's signer statement; every one must answer with a valid, enforcing statement")
+	signerProvider := flags.String("provider-account", "", "the provider's account (hex) the spec is for: its signer statement is read and checked before payment, and the provider the chain chooses is checked again before the spec is delivered")
+	signerMailboxes := flags.String("signer-statement-mailboxes", "", "comma-separated mailbox URLs that serve the provider's signer statement, each named once: the newest valid statement must say it enforces, and a majority must answer yes")
 	imageKeyPath := flags.String("image-key", "", "optional: the composite image signing key (tenantctl image-key new); signs the image digest into the spec (ADR-052 §4)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
@@ -655,9 +655,12 @@ func run(args []string) error {
 		declaredCPU, declaredRAM, specRAM = declaredCPU+1, declaredRAM+1, 1
 	}
 	// ADR-052 amendment 2: a signer policy is checked before anything is paid. Refused, nothing is funded.
-	signerPolicy, err := signerPolicyFromFlags(ctx, client, *signerMode, *signerKeyIDs, *signerProvider, *signerMailboxes, imageSignatures)
+	if *signerMode != "" && (vm != nil || database != nil) {
+		return tenantclient.ErrSignerPolicyKind
+	}
+	signerPolicy, checkProvider, err := signerPolicyFromFlags(ctx, client, genesis, *signerMode, *signerKeyIDs, *signerProvider, *signerMailboxes, imageSignatures)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w (nothing was paid by this run)", err)
 	}
 	spec := tenantclient.SpecInputs{
 		ImageSignerPolicy: signerPolicy,
@@ -735,6 +738,7 @@ func run(args []string) error {
 		PollInterval:   time.Second,
 		NoDeliver:      *noDeliver,
 		LocatorClients: locatorClients,
+		CheckProvider:  checkProvider,
 	})
 
 	// Report what landed, whatever the outcome (a scheduling decision that
@@ -744,6 +748,9 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
+		if errors.Is(err, tenantclient.ErrProviderRefused) {
+			return fmt.Errorf("%w\n%s", err, signerRefusalMoney(result.LeaseID, workload))
+		}
 		if len(volumes) > 0 {
 			fmt.Println(volumeRetentionNotice)
 		}

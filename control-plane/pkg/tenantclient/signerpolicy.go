@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -16,9 +18,9 @@ import (
 )
 
 // ErrNotEnforcing is the one refusal a customer sees when the provider cannot be shown to enforce
-// image signers: a missing, expired, invalid or contradictory statement, or a provider that is not
-// registered. ADR-052 amendment 2: no answer, or an unclear one, means the tool refuses and pays nothing.
-var ErrNotEnforcing = errors.New("this provider does not enforce image signers, so the policy is refused before payment")
+// image signers: no majority of valid statements, a newest statement that says no, or a provider that is
+// not registered. ADR-052 amendment 2: no answer, or an unclear one, means the tool refuses.
+var ErrNotEnforcing = errors.New("this provider is not shown to enforce image signers, so the order is refused")
 
 // BuildSignerPolicy builds the signer policy of a spec: mode "any" or "all", one to four distinct signer
 // key ids (the BLAKE2b-256 of each signer's composite public key).
@@ -47,17 +49,13 @@ func BuildSignerPolicy(mode string, ids [][32]byte) (*agentv1.ImageSignerPolicy,
 	return out, nil
 }
 
-// CheckSignerPolicy decides, before payment, whether a spec's signer policy can be met and the provider
-// is shown to enforce it. It refuses unless: the tenant's own image key is one of the named signers
-// (tenantctl signs with one image key, so an "all" policy must name only that signer); the provider's
-// signer statement is served by every mailbox listed, verifies under the provider's registered Ed25519
-// key, binds to this chain and account, is valid now, and says it enforces. Missing, expired, invalid or
-// contradictory answers refuse with ErrNotEnforcing.
-// CheckSignerPolicy asks every mailbox for the provider's signer statement. The statement is signed by the
-// provider, so a mailbox can only withhold it or serve an older one: the check accepts as soon as a majority
-// of the mailboxes asked return a valid, unexpired, enforcing statement. A valid statement that says the
-// provider does not enforce refuses, whatever the others say. The mailboxes that did not answer with a valid
-// statement are returned, so the caller can name them.
+// CheckSignerPolicy decides whether a spec's signer policy can be met and whether the provider is shown to
+// enforce it. The tenant's own image key must be one of the named signers (tenantctl signs with one image
+// key, so an "all" policy must name only that signer). Then every mailbox is asked for the provider's signer
+// statement. The provider signs it, so a mailbox can only withhold it or serve an older one that has not
+// expired: the newest valid statement decides, and a yes needs a majority of the mailboxes asked. A mailbox
+// is listed once: named twice, one mailbox would be a majority by itself. The mailboxes that did not answer
+// with a valid statement are returned, so the caller can name them.
 func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.ImageSignerPolicy,
 	tenantKeyID [32]byte, providerKey, account, genesis [32]byte, mailboxes []string, now uint64) (unanswered []string, err error) {
 	if policy == nil {
@@ -77,6 +75,17 @@ func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.
 	}
 	if len(mailboxes) == 0 {
 		return nil, fmt.Errorf("%w: pass --signer-statement-mailboxes so the provider's statement can be read", ErrNotEnforcing)
+	}
+	asked := make(map[string]bool, len(mailboxes))
+	for _, mailbox := range mailboxes {
+		name, err := mailboxName(mailbox)
+		if err != nil {
+			return nil, err
+		}
+		if asked[name] {
+			return nil, fmt.Errorf("the signer statement mailboxes name %s twice: each one counts once toward the majority", mailbox)
+		}
+		asked[name] = true
 	}
 	if httpc == nil {
 		httpc = &http.Client{}
@@ -118,14 +127,29 @@ func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.
 	return unanswered, nil
 }
 
+// mailboxName is the one form of a mailbox URL that two spellings of it share: scheme and host in lower
+// case, the scheme's own port left out, and no slash at the end.
+func mailboxName(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("the signer statement mailbox %q is not an http or https URL", raw)
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return u.Scheme + "://" + net.JoinHostPort(host, port) + strings.TrimRight(u.Path, "/"), nil
+}
+
 // TenantSignerKeyID is the signer key id of a tenant's image key: the BLAKE2b-256 of its composite public key.
 func TenantSignerKeyID(publicKey []byte) [32]byte {
 	return compositesig.ShortID(publicKey)
 }
 
 func fetchSignerStatement(ctx context.Context, httpc *http.Client, mailbox string, providerKey [32]byte) ([]byte, error) {
-	url := strings.TrimSuffix(mailbox, "/") + "/signer-statements/" + hex.EncodeToString(providerKey[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	target := strings.TrimRight(mailbox, "/") + "/signer-statements/" + hex.EncodeToString(providerKey[:])
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -169,6 +169,9 @@ fund_lease() {
     >"$test_dir/escrow-$label.out" 2>&1 || { cat "$test_dir/escrow-$label.out" >&2; fail "escrow fund ($label) failed"; }
 }
 
+# A workload submitted on chain has no row in the Control Plane's workloads table: its container is read.
+container_runs() { [[ -n "$1" && -n "$(docker ps --filter "name=openinfra-$1" --filter status=running --format '{{.ID}}')" ]]; }
+
 # Row A: all three up. The first attempts are refused until the statements have reached the
 # mailboxes, which is itself before payment; retry until one is accepted.
 lease_a=""
@@ -183,7 +186,7 @@ fund_lease "$lease_a" "$agent_account" A
 # The order is accepted; the row passes only when the signed image really runs (RUNNING means a container id is set).
 if [[ -n "$workload_a" ]]; then
   wait_until 300 5 "row A: the signed workload to be RUNNING" \
-    bash -c "[ \"\$(psql_exec \"SELECT state FROM workloads WHERE workload_id='$workload_a';\" | tr -d '[:space:]')\" = RUNNING ]" \
+    container_runs "$workload_a" \
     || fail "row A: the signed workload did not reach RUNNING (see $agent_dir/start.log)"
 else
   fail "row A: could not read the workload id from the submit output"
@@ -222,7 +225,7 @@ lease_f="$(submit_policy F "$tenant_key_id" "$agent_account" "$mailbox_csv")" \
 workload_f="$(sed -n 's/^workload_id: *//p' "$test_dir/submit-F.out" | head -1 | tr -d '[:space:]')"
 fund_lease "$lease_f" "$agent_account" F
 wait_until 300 5 "row F: the control workload to be RUNNING" \
-  bash -c "[ \"\$(psql_exec \"SELECT state FROM workloads WHERE workload_id='$workload_f';\" | tr -d '[:space:]')\" = RUNNING ]" \
+  container_runs "$workload_f" \
   || fail "row F: the control workload did not reach RUNNING (see $agent_dir/start.log)"
 log "6. row F: the control with a correctly signed image, sent past the tool's check, runs (RUNNING)"
 
@@ -234,13 +237,14 @@ workload_g="$(sed -n 's/^workload_id: *//p' "$test_dir/submit-G.out" | head -1 |
 wait_until 240 5 "row G: the Agent's named refusal" \
   grep -q "no signature is by a signer the spec names" "$agent_dir/start.log" \
   || fail "row G: the Agent did not refuse the order by name (see $agent_dir/start.log)"
-state_g="$(psql_exec "SELECT state FROM workloads WHERE workload_id='$workload_g';" | tr -d '[:space:]')"
-[[ "$state_g" != RUNNING ]] || fail "row G: the refused order is RUNNING: a container started"
+[[ -n "$workload_g" ]] || fail "row G: could not read the workload id from the submit output"
+containers_g="$(docker ps -a --filter "name=openinfra-$workload_g" --format '{{.ID}} {{.Status}}')" || fail "row G: docker ps failed"
+[[ -z "$containers_g" ]] || fail "row G: a container was made for the refused order: $containers_g"
 submit_tool=""
 log "7. row G: the Agent refused an order that named another signer, by name; no container started; nothing was funded"
 
 # Row E: the provider turns enforcement off and restarts. Its last statement is taken back, so a new order
-# with the policy is refused before payment, whether the statement is withdrawn or says "no".
+# with the policy is refused before payment, because the newest statement says "no".
 old_pid="$(cat "$agent_dir/agent.pid")"
 kill "$old_pid" || fail "row E: could not stop the Agent"
 wait_until 60 1 "row E: the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status"
@@ -257,7 +261,7 @@ sleep 30
 if lease_e="$(submit_policy E "$tenant_key_id" "$agent_account" "$mailbox_csv")"; then
   fail "row E: an order with the policy was accepted after enforcement was switched off (lease $lease_e)"
 fi
-grep -qE 'does not enforce|newest valid statement|no mailbox returned a valid statement' "$test_dir/submit-E.out" \
+grep -q 'the newest valid statement says the provider does not enforce' "$test_dir/submit-E.out" \
   || fail "row E: refused, but not for the enforcement reason (see $test_dir/submit-E.out)"
 log "5. row E: after the switch went off and the Agent restarted, the order with the policy was refused before payment"
 

@@ -4,9 +4,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 
-	"github.com/openinfra/network/pkg/tenantclient"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 )
 
@@ -14,6 +15,6 @@ import (
 // file is compiled only with the tag e2e_no_signer_precheck, which no release or Docker build passes.
 var signerPrecheck = func(ctx context.Context, httpc *http.Client, policy *agentv1.ImageSignerPolicy,
 	tenantKeyID [32]byte, providerKey, account, genesis [32]byte, mailboxes []string, now uint64) ([]string, error) {
-	_ = tenantclient.ErrNotEnforcing
+	fmt.Fprintln(os.Stderr, "WARNING: a test build of tenantctl: the image signer check before payment is OFF. Never give this binary to a customer.")
 	return nil, nil
 }
