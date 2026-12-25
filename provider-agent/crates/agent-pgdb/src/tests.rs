@@ -41,6 +41,10 @@ struct FakeEngine {
     inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
+    /// Engine steps taken so far (each create, start, stop, remove and wipe of a volume is one).
+    steps: std::sync::atomic::AtomicUsize,
+    /// The step the fake stops before, as a crash would: 0 never stops.
+    crash_at: std::sync::atomic::AtomicUsize,
     fail_volume: bool,
     fail_isolation: bool,
     fail_disk_quota: bool,
@@ -93,6 +97,17 @@ fn fake_server_uid() -> u32 {
         999
     } else {
         uid
+    }
+}
+
+impl FakeEngine {
+    /// One engine step. A crash at this step stops before it takes effect: the Agent's own code does not run
+    /// on after it, which a panic gives as it would a crash.
+    fn step(&self, what: &str) {
+        let n = self.steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.crash_at.load(std::sync::atomic::Ordering::SeqCst) == n {
+            panic!("simulated stop before engine step {n} ({what})");
+        }
     }
 }
 
@@ -171,6 +186,7 @@ impl ContainerEngine for FakeEngine {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
+        self.step("create");
         // The failure listing is a diagnostic run kept out of the record.
         if spec.name.contains("pgdiag") {
             return Ok("diag-1".into());
@@ -210,6 +226,7 @@ impl ContainerEngine for FakeEngine {
         _id: &str,
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
+        self.step("start");
         let helper = _id.starts_with("setup") || _id.starts_with("marker");
         self.calls.lock().unwrap().push(
             if _id.starts_with("marker") {
@@ -239,10 +256,12 @@ impl ContainerEngine for FakeEngine {
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
+        self.step("stop");
         self.calls.lock().unwrap().push("stop".into());
         Ok(())
     }
     async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
+        self.step("remove_volume");
         self.calls.lock().unwrap().push("remove_volume".into());
         if self.wipes_refused.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ExecutorError::Engine("the wipe was refused".into()));
@@ -299,6 +318,7 @@ impl ContainerEngine for FakeEngine {
         })
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
+        self.step("remove");
         self.calls.lock().unwrap().push("remove".into());
         self.removed_ids.lock().unwrap().push(_id.to_string());
         Ok(())
@@ -357,6 +377,7 @@ impl ContainerEngine for FakeEngine {
         &self,
         grant: &TenantNetworkGrant,
     ) -> Result<TenantNetwork, ExecutorError> {
+        self.step("ensure_tenant_network");
         self.calls
             .lock()
             .unwrap()
@@ -374,6 +395,7 @@ impl ContainerEngine for FakeEngine {
         _name: &str,
         size_bytes: Option<i64>,
     ) -> Result<(), ExecutorError> {
+        self.step("ensure_volume");
         self.volume_sizes.lock().unwrap().push(size_bytes);
         self.volumes.lock().unwrap().push(_name.to_string());
         if self.fail_volume {
@@ -3995,6 +4017,144 @@ mod caller_tests {
         if let Err(PgError::Refused(text)) = &second {
             panic!("a retry counted its own bytes against the disk: {text}");
         }
+    }
+
+    /// The Agent stopped before each engine step in turn, as a crash would, then started again on what
+    /// was left on disk. The steps are counted by the runs themselves: the loop goes on until a run is not
+    /// stopped. A step added later is covered without a change here. Each restart must end in one working
+    /// database or a clean refusal: never two serving containers, never a record stuck for good, and never a
+    /// volume lost after its data was written.
+    #[test]
+    fn a_stop_before_each_engine_step_then_a_fresh_start_ends_in_one_database_or_a_clean_refusal() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tenant = TenantAccount::from_committed_lease([31u8; 32]);
+        let id = crate::database_secret_key(database_key(&tenant, "lease-stop"));
+        let volume = super::super::caller::database_volume_name(&id);
+        let serving_live = |engine: &FakeEngine| -> usize {
+            let made = engine
+                .created
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.name.starts_with("openinfra-pg-"))
+                .count();
+            let gone = engine
+                .removed_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|i| i.as_str() == "c-1")
+                .count();
+            made.saturating_sub(gone)
+        };
+        let mut crashed_runs = 0usize;
+        let mut n = 1usize;
+        loop {
+            let dir = std::env::temp_dir().join(format!("pgdb-stop-{}", Uuid::new_v4()));
+            let engine = FakeEngine::default();
+            let st = store(&format!("stop-{n}"));
+            let (e, a) = (live_epoch(), policy_on());
+            engine
+                .crash_at
+                .store(n, std::sync::atomic::Ordering::SeqCst);
+            let state = Arc::new(LocalState::open(&dir).expect("state"));
+            let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(place(
+                    &engine,
+                    &st,
+                    &path_on(&state, &e, &a),
+                    Some(&block()),
+                    "lease-stop",
+                    LEASE_END,
+                    [0x31u8; 32],
+                    tenant,
+                    1,
+                ))
+            }));
+            drop(state);
+            if first.is_ok() {
+                // The run was not stopped: every step has run, so the count is complete.
+                let steps = engine.steps.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    steps >= n - 1,
+                    "a run that is not stopped takes all its steps"
+                );
+                assert!(
+                    serving_live(&engine) <= 1,
+                    "a clean run serves one database"
+                );
+                assert!(steps > 0, "the clean run takes steps");
+                let _ = std::fs::remove_dir_all(&dir);
+                println!(
+                    "the placement takes {} engine steps; stopped before each: {crashed_runs} runs",
+                    n - 1
+                );
+                break;
+            }
+            crashed_runs += 1;
+            // The setup began before the stop: its data may be on the volume now.
+            let setup_began = engine
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "create_setup");
+            // The restart: the Agent reads its disk again, clears what an unfinished setup left, and
+            // places the database again.
+            engine
+                .crash_at
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let state = Arc::new(LocalState::open(&dir).expect("the state is read again"));
+            rt.block_on(crate::setup_cleanup::clear_unfinished_setups(
+                &engine, &state,
+            ))
+            .expect("the leftovers of a stop are cleared");
+            let second = rt.block_on(place(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                Some(&block()),
+                "lease-stop",
+                LEASE_END,
+                [0x31u8; 32],
+                tenant,
+                2,
+            ));
+            let live = serving_live(&engine);
+            assert!(live <= 1, "stop before step {n}: two serving containers");
+            match second {
+                Ok(Some(_)) => {
+                    assert_eq!(live, 1, "stop before step {n}: served without a container");
+                    assert!(
+                        engine.volumes.lock().unwrap().contains(&volume),
+                        "stop before step {n}: served without its volume"
+                    );
+                }
+                Ok(None) => panic!("stop before step {n}: a block was placed and nothing served"),
+                Err(PgError::Refused(text)) => {
+                    assert!(!text.is_empty(), "stop before step {n}: a refusal says why");
+                    assert_eq!(
+                        live, 0,
+                        "stop before step {n}: refused with a container served"
+                    );
+                    if setup_began {
+                        assert!(
+                            engine.volumes.lock().unwrap().contains(&volume),
+                            "stop before step {n}: the data was written and the volume is gone"
+                        );
+                    }
+                }
+                Err(error) => panic!(
+                    "stop before step {n}: neither a database nor a clean refusal: {error:?}"
+                ),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            n += 1;
+        }
+        assert!(crashed_runs > 0, "the loop stopped at least one run");
     }
 
     fn wipes(engine: &FakeEngine) -> usize {
