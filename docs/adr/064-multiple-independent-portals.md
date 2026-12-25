@@ -175,3 +175,13 @@ Each is a separate pull request. Slices 2, 3 and 5 are independent of each other
 ## Verification
 
 Checked against `main` on 2026-12-19: `workloadapi.ClaimNext` and `escrow.go` claims use `FOR UPDATE SKIP LOCKED`; `cmd/controlplane/main.go` starts the two loops of §Context without a lock; the Agent reads a single `control_plane.endpoint`; the highest ADR number on `main` is 063. No command was run for this ADR beyond reading those files, and no code is changed by it.
+
+## Amendment 1: a stop names its lease (Proposed)
+
+Status: Proposed. It adds a rule to the "Stop" row of §3.
+
+`StopRequest` and `StopKeepingDataRequest` carry the `lease_id` the caller stops the workload under. The Agent compares it with the lease of its record, or, for a workload it has no record of, with the `openinfra.lease_id` label of the container. It refuses another lease with `FailedPrecondition`, before anything is stopped or given up. While it pins several Portal keys it also refuses a stop that names no lease; with one key it accepts it, so that a Control Plane that predates the field keeps working.
+
+A lease id is public on chain. The check therefore catches a stop sent about the wrong lease; it does not authenticate the caller, which the mTLS key pin does (§5).
+
+**Upgrade order.** Update the Control Plane before pinning a second Portal key, including the old and new key of a rotation: an older Control Plane names no lease and its stops are then refused.
