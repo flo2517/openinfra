@@ -1035,6 +1035,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "image layers (field 17) are not supported by this Agent yet",
             ));
         }
+        // ADR-052 amendment 2: the push path does not check image signatures, so it refuses a policy
+        // rather than run the image unchecked.
+        if request.get_ref().image_signer_policy.is_some() {
+            return Err(Status::failed_precondition(
+                specdelivery::SIGNATURE_REASON_KIND,
+            ));
+        }
         // ADR-057 Amendment 4: a tenant key arrives only through a verified spec (field 20),
         // so the push path refuses it, as it refuses field 19.
         if !request.get_ref().tenant_public_key.is_empty() {
@@ -3359,6 +3366,31 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert!(
             status.message().contains("field 20"),
+            "{}",
+            status.message()
+        );
+    }
+
+    /// ADR-052 amendment 2: the push path checks no image signature, so it refuses a policy.
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_a_signer_policy_and_never_reaches_the_executor() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let status = server
+            .deploy(Request::new(DeployRequest {
+                workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                lease_id: "1".to_string(),
+                image: "busybox:1.36".to_string(),
+                image_signer_policy: Some(Default::default()),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a push carrying a signer policy must be refused");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status
+                .message()
+                .contains("not checked for this kind of workload"),
             "{}",
             status.message()
         );

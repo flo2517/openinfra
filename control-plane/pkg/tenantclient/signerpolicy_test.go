@@ -166,3 +166,40 @@ func TestAValidContradictionRefusesEvenWithAMajority(t *testing.T) {
 		t.Fatalf("a valid contradicting statement must refuse: %v", err)
 	}
 }
+
+func TestANewerNoBeatsAnOlderYesWhateverTheCount(t *testing.T) {
+	f := newFixture(t)
+	policy, err := BuildSignerPolicy("any", [][32]byte{f.tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldYes := f.statement(t, true, 1000, 2000)
+	newNo := f.statement(t, false, 1200, 2000)
+	up1, up2, up3 := serve(t, oldYes, http.StatusOK), serve(t, oldYes, http.StatusOK), serve(t, newNo, http.StatusOK)
+	defer up1.Close()
+	defer up2.Close()
+	defer up3.Close()
+	_, err = CheckSignerPolicy(context.Background(), up1.Client(), policy, f.tenant, f.key, f.account, f.genesis,
+		[]string{up1.URL, up2.URL, up3.URL}, 1500)
+	if !errors.Is(err, ErrNotEnforcing) {
+		t.Fatalf("a newer no must beat two older yes: %v", err)
+	}
+}
+
+func TestANewerYesBeatsAnOlderNo(t *testing.T) {
+	f := newFixture(t)
+	policy, err := BuildSignerPolicy("any", [][32]byte{f.tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldNo := f.statement(t, false, 1000, 2000)
+	newYes := f.statement(t, true, 1200, 2000)
+	up1, up2, up3 := serve(t, newYes, http.StatusOK), serve(t, newYes, http.StatusOK), serve(t, oldNo, http.StatusOK)
+	defer up1.Close()
+	defer up2.Close()
+	defer up3.Close()
+	if _, err := CheckSignerPolicy(context.Background(), up1.Client(), policy, f.tenant, f.key, f.account, f.genesis,
+		[]string{up1.URL, up2.URL, up3.URL}, 1500); err != nil {
+		t.Fatalf("a newer yes with a majority must pass: %v", err)
+	}
+}

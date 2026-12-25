@@ -3303,6 +3303,10 @@ fn image_signature_enforce_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// The refusal of a policy where amendment 2 does not cover the image: databases, VMs and the push path.
+pub(crate) const SIGNATURE_REASON_KIND: &str =
+    "image signatures are not checked for this kind of workload";
+
 /// The three refusal reasons of amendment 2, in the order an enforcing Agent tells them apart.
 const SIGNATURE_REASON_NONE: &str = "the spec requires an image signature and carries none";
 const SIGNATURE_REASON_NOT_NAMED: &str = "no signature is by a signer the spec names";
@@ -3318,10 +3322,13 @@ fn enforce_signer_policy(request: &DeployRequest, enforcing: bool) -> Result<(),
     let Some(policy) = request.image_signer_policy.as_ref() else {
         return Ok(());
     };
-    // A VM workload's image is a qcow2 reference this Agent does not check against a signature yet,
-    // so a policy on it is refused whether or not the provider enforces (never report-only).
-    if request.database.is_some() || request.runtime == crate::proto::Runtime::Vm as i32 {
-        return refuse("image signatures are not checked for this kind of workload");
+    // A VM boots its disk image, and `image` is ignored for it: a signature over `image` would say
+    // nothing about what runs.
+    if request.database.is_some()
+        || request.vm.is_some()
+        || request.runtime == crate::proto::Runtime::Vm as i32
+    {
+        return refuse(SIGNATURE_REASON_KIND);
     }
     if !enforcing {
         return refuse("this provider does not check image signatures");
@@ -3346,7 +3353,12 @@ fn enforce_signer_policy(request: &DeployRequest, enforcing: bool) -> Result<(),
     if request.image_signatures.len() > MAX_REPORTED_SIGNATURES {
         return refuse("with a signer policy, a spec carries at most four signatures");
     }
-    let Some(digest) = report_digest(&request.image) else {
+    // The image that will run: a function runs its block's image, never `image`.
+    let image = match request.function.as_ref() {
+        Some(function) => &function.image_digest,
+        None => &request.image,
+    };
+    let Some(digest) = report_digest(image) else {
         return refuse(
             "the image is not pinned by one digest, so its signatures cannot be checked",
         );
@@ -3597,6 +3609,61 @@ mod signer_policy_tests {
         assert!(refusal(&req, true)
             .expect("refused")
             .contains("not checked for this kind of workload"));
+    }
+
+    #[test]
+    fn a_vm_spec_with_a_policy_is_refused_even_when_its_ignored_image_is_signed() {
+        let signer = key();
+        let signed = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        let mut by_runtime = signed.clone();
+        by_runtime.runtime = crate::proto::Runtime::Vm as i32;
+        let mut by_block = signed;
+        by_block.vm = Some(Default::default());
+        for req in [by_runtime, by_block] {
+            assert_eq!(refusal(&req, true).as_deref(), Some(SIGNATURE_REASON_KIND));
+        }
+    }
+
+    #[test]
+    fn a_function_is_checked_on_the_image_it_runs() {
+        let signer = key();
+        let mut req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        req.function = Some(crate::proto::FunctionSpec {
+            image_digest: format!("registry.example/fn@{OTHER_DIGEST}"),
+            ..Default::default()
+        });
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID),
+            "a signature over `image` says nothing about the function's image"
+        );
+        req.image_signatures = vec![signed_by(&signer, OTHER_DIGEST)];
+        assert_eq!(refusal(&req, true), None);
+    }
+
+    #[test]
+    fn a_spec_with_a_policy_passes_the_field_check_and_reaches_the_policy() {
+        use prost::Message;
+        let signer = key();
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        let mut spec = vec![0u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&req.encode_to_vec());
+        assert_eq!(
+            agent_chain::codec::admit_spec_fields(
+                &spec,
+                agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS
+            ),
+            Ok(())
+        );
     }
 }
 

@@ -82,6 +82,7 @@ func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.
 		httpc = &http.Client{}
 	}
 	enforcing := 0
+	var newest *signerstatement.Statement
 	for _, mailbox := range mailboxes {
 		statement, err := fetchSignerStatement(ctx, httpc, mailbox, providerKey)
 		if err != nil {
@@ -93,10 +94,23 @@ func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.
 			unanswered = append(unanswered, mailbox)
 			continue
 		}
-		if !parsed.Enforces {
-			return unanswered, fmt.Errorf("%w: the statement from %s says it does not enforce, and a valid statement that contradicts the others refuses", ErrNotEnforcing, mailbox)
+		if parsed.Enforces {
+			enforcing++
 		}
-		enforcing++
+		if newest == nil || parsed.Issued > newest.Issued {
+			p := parsed
+			newest = &p
+		} else if parsed.Issued == newest.Issued && parsed.Enforces != newest.Enforces {
+			return unanswered, fmt.Errorf("%w: two valid statements issued at the same time disagree (%s)", ErrNotEnforcing, mailbox)
+		}
+	}
+	// The newest valid statement decides: a newer "no" refuses whatever the count, and an older "no" is
+	// superseded by a newer "yes". A "yes" still needs a majority of the mailboxes asked.
+	if newest == nil {
+		return unanswered, fmt.Errorf("%w: no mailbox returned a valid statement", ErrNotEnforcing)
+	}
+	if !newest.Enforces {
+		return unanswered, fmt.Errorf("%w: the newest valid statement says the provider does not enforce", ErrNotEnforcing)
 	}
 	if enforcing*2 <= len(mailboxes) {
 		return unanswered, fmt.Errorf("%w: only %d of %d mailboxes returned a valid enforcing statement; a majority is needed", ErrNotEnforcing, enforcing, len(mailboxes))
