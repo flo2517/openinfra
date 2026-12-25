@@ -183,7 +183,11 @@ escrow_held=$(( reserved_after_fund - reserved_after_submit ))
 (( escrow_held == MAX_CHARGE )) || fail "the escrow holds $escrow_held, not the max charge $MAX_CHARGE"
 log "the deposit is $deposit and the escrow holds $escrow_held"
 
-sleep 30
+# The Agent must refuse THIS lease for its own reason: the layers source is off. A stopped Agent or
+# a failed download would also leave the lease pending, so the reason is what is waited for.
+wait_until 120 3 "the Agent's refusal of lease $lease: its image layers source is off" \
+  grep -qE "lease_id=$lease.*image layers source is off|image layers source is off.*lease_id=$lease" "$agent_dir/start.log" \
+  || fail "the Agent did not refuse lease $lease for its image layers source being off"
 if grep -q "pull-path deploy succeeded" "$agent_dir/start.log"; then
   fail "the Agent deployed lease $lease although its image layers are off"
 fi
