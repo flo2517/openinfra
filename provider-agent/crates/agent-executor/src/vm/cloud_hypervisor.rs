@@ -1301,15 +1301,8 @@ impl VmEngine for CloudHypervisorEngine {
         // the isolation table is checked before a VM starts, as a container's rules are at its
         // start. Without the table the VM is not started.
         if let Some(network) = &self.network {
-            let table = ["list", "table", "inet", crate::isolation::TABLE_NAME].map(str::to_string);
-            let loaded =
-                matches!(network.runner.run("nft", &table), Ok(output) if output.status.success());
-            if !loaded {
-                return Err(ExecutorError::InvalidRequest(format!(
-                    "the isolation table {} is not loaded; the VM is not started",
-                    crate::isolation::TABLE_NAME
-                )));
-            }
+            // This VM's own table holds its rule: without it the VM is not started.
+            super::firewall::check_isolation_loaded(network.runner.as_ref(), network.ids)?;
         }
         let slot = match &self.network {
             Some(network) => Some(self.reserve_slot(network, spec, &socket_path).await?),

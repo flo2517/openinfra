@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use super::ids::IdRange;
-use crate::isolation::TABLE_NAME;
+use crate::isolation::{vm_table_name, vm_table_script};
 use crate::rate_limit::CommandRunner;
 use crate::ExecutorError;
 
@@ -63,13 +63,14 @@ pub enum IsolationState {
 }
 
 pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> IsolationState {
+    let table = vm_table_name(vm_ids.start, vm_ids.end);
     let output = match runner.run(
         "nft",
         &[
             "list".to_string(),
             "table".to_string(),
             "inet".to_string(),
-            TABLE_NAME.to_string(),
+            table.clone(),
         ],
     ) {
         Ok(output) => output,
@@ -79,9 +80,9 @@ pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> Isolation
         // A failed listing is a missing table only when nft answers at all: a missing table and
         // a missing permission both exit non-zero, so the answer is asked for separately.
         return match runner.run("nft", &["list".to_string(), "tables".to_string()]) {
-            Ok(tables) if tables.status.success() => IsolationState::Missing(format!(
-                "the isolation table {TABLE_NAME} is not loaded (run openinfra-agent network-policy apply first)"
-            )),
+            Ok(tables) if tables.status.success() => {
+                IsolationState::Missing(format!("the VM table {table} is not loaded"))
+            }
             Ok(_) => IsolationState::NoAnswer(format!(
                 "nft cannot list the tables: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
@@ -91,11 +92,20 @@ pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> Isolation
     }
     let rule = format!("meta skuid {}-{}", vm_ids.start, vm_ids.end);
     if !String::from_utf8_lossy(&output.stdout).contains(&rule) {
-        return IsolationState::Missing(format!(
-            "the isolation table {TABLE_NAME} has no `{rule}` rule (run network-policy apply with OPENINFRA_AGENT_VM_ID_RANGE set to this Agent's range)"
-        ));
+        return IsolationState::Missing(format!("the VM table {table} has no `{rule}` rule"));
     }
     IsolationState::Loaded
+}
+
+/// Loads this Agent's VM table for its range, replacing the one there is, in one nft run. Only the
+/// Agent that owns the range calls it.
+pub fn load_vm_table(
+    runner: &dyn CommandRunner,
+    folder: &Path,
+    vm_ids: IdRange,
+) -> Result<(), ExecutorError> {
+    let path = folder.join("vm-table.nft");
+    load_guard(runner, &path, &vm_table_script(vm_ids.start, vm_ids.end))
 }
 
 #[cfg(test)]
@@ -136,7 +146,10 @@ mod isolation_state_tests {
     }
 
     fn table_with_rule() -> String {
-        format!("table inet {TABLE_NAME} {{\n  meta skuid 61000-61007 reject\n}}\n")
+        format!(
+            "table inet {} {{\n  meta skuid 61000-61007 reject\n}}\n",
+            vm_table_name(61000, 61007)
+        )
     }
 
     #[test]
@@ -187,7 +200,10 @@ mod isolation_state_tests {
     #[test]
     fn a_table_without_this_agents_rule_is_missing() {
         let runner = Canned {
-            answers: Mutex::new(vec![out(0, &format!("table inet {TABLE_NAME} {{\n}}\n"))]),
+            answers: Mutex::new(vec![out(
+                0,
+                &format!("table inet {} {{\n}}\n", vm_table_name(61000, 61007)),
+            )]),
         };
         assert!(matches!(
             isolation_state(&runner, ids()),
@@ -258,6 +274,7 @@ mod tests {
 
     #[test]
     fn the_guard_replaces_only_its_own_slot_tables() {
+        use crate::isolation::TABLE_NAME;
         let script = guard_script(3, "oinfra1a2b3c4d", GUEST);
         assert!(script.contains("table inet openinfra_vm_3\ndelete table inet openinfra_vm_3"));
         assert!(script.contains("table ip openinfra_vm_3_nat\ndelete table ip openinfra_vm_3_nat"));
@@ -303,12 +320,12 @@ mod tests {
     fn the_agent_refuses_to_start_without_its_own_uid_rule() {
         let ids = IdRange::parse("1500000000-1500000063").expect("range");
         let with = Listing(
-            b"table inet openinfra_isolation { chain output { meta skuid 1500000000-1500000063 reject } }".to_vec(),
+            b"table inet openinfra_vm_1500000000_1500000063 { chain output { meta skuid 1500000000-1500000063 reject } }".to_vec(),
             true,
         );
         assert!(check_isolation_loaded(&with, ids).is_ok());
         let other = Listing(
-            b"table inet openinfra_isolation { chain output { meta skuid 1600000000-1600000063 reject } }".to_vec(),
+            b"table inet openinfra_vm_1600000000_1600000063 { chain output { meta skuid 1600000000-1600000063 reject } }".to_vec(),
             true,
         );
         assert!(check_isolation_loaded(&other, ids).is_err());
