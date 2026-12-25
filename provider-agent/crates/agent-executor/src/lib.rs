@@ -11159,6 +11159,12 @@ mod tests {
         FixedClock::at(Some(now_unix()))
     }
 
+    /// The fake chain clock at the second the database ended. The host's time now can be a second
+    /// past it, and an anchor taken there puts the chain's date after the host's `deadline`.
+    fn chain_clock_at_the_end(deadline: i64) -> Arc<FixedClock> {
+        FixedClock::at(Some(deadline - retention_secs()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11243,7 +11249,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = host_time_chain_clock();
+        let clock = chain_clock_at_the_end(deadline);
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11548,7 +11554,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = host_time_chain_clock();
+        let clock = chain_clock_at_the_end(deadline);
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
