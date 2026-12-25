@@ -10,9 +10,14 @@
 #   row 1  a workload that logs: `tenantctl submit --logs` places the workload, then puts a write grant for its
 #          log objects on the storage nodes through the mailbox, and saves the grant copy and the lease record.
 #   row 2  reading its logs: `tenantctl logs --lease N` reads the lease's logs and exits 0. Needs row 1.
-#   row 3  one storage node down: NOT WRITTEN YET, fails on purpose.
-#   row 4  Agent restart while a container writes: NOT WRITTEN YET, fails on purpose.
-#   row 5  provider rotates its key while the tenant has logs (last): NOT WRITTEN YET, fails on purpose.
+#   row 3  one storage node down: the strict read names it and exits 6. Needs row 1.
+#   row 4  Agent restart while a container writes: no line lost or repeated, and new lines keep coming. Needs row 2.
+#   row 5  provider rotates its key while the tenant has logs: lines under both keys are read. Needs row 4.
+#   row 6  the tenant reads its logs with the Control Plane stopped. Needs row 2 and row 5's lines (the prefix check).
+#          The Control Plane is started again whatever the read returns.
+#   row 7  the metrics read with the Control Plane stopped. Needs the metrics reader and the grant's streams option
+#          (#1631). A second workload is submitted with metrics in its grant, the Agent restarts with the metrics
+#          switch on, and `logs --stream metrics` reads its samples before and after the Control Plane stops.
 #
 # The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
 #
@@ -22,6 +27,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
+# shellcheck source=tests/e2e/lib/line_sequence.sh
+. "$repo_root/tests/e2e/lib/line_sequence.sh"
 
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
@@ -82,11 +89,12 @@ done
 log "three storage nodes are ACTIVE: $(IFS=,; echo "${nodes[*]}")"
 
 # The storage nodes must not take the customer's lease: each one offers its capacity on chain once it can
-# start a workload, and run 51778169643 placed row 1 on storage node 3. Pause them so their offers leave the chain
-# before the log Agent is started; the storage service keeps running. Cleanup withdraws the offers again on exit.
+# start a workload, and an earlier run placed row 1 on storage node 3. Pause them so their offers leave the chain
+# before the log Agent is started; the storage service keeps running. Cleanup resumes them (best effort) on exit.
 for i in 1 2 3; do
   (cd "$test_dir/node-$i" && timeout 240 "$E2E_BIN_DIR/agent-cli" pause) >/dev/null 2>&1 \
     || fail "storage node $i could not pause, so its offer could take the lease"
+  register_cleanup "(cd '$test_dir/node-$i' && timeout 240 '$E2E_BIN_DIR/agent-cli' resume) >/dev/null 2>&1 || true"
   log "storage node $i paused: no offer on chain"
 done
 
@@ -113,9 +121,21 @@ log_provider="$(OPENINFRA_TENANT_LOGS_ENABLED=true AGENT_ALLOW_HTTP_MAILBOXES=tr
   || fail "the log Agent did not join and start (see $log_dir/start.log)"
 log "log Agent joined as $log_provider"
 
-# The image of the workload: the same pinned pause image as suite 104.
-docker pull -q registry.k8s.io/pause:3.9 >/dev/null
-image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+# The image of the workload writes numbered lines ("line 1", "line 2", ...), one every half second, so the rows can
+# check what the reader read: none missing, none twice. Built on busybox 1.36 and pushed to a throwaway registry on
+# this runner's loopback, then referenced by digest (as suite 98 does).
+writer_registry=e2e-107-line-registry
+docker run -d --rm --name "$writer_registry" -p 127.0.0.1:5057:5000 registry:2 >/dev/null \
+  || fail "suite 107: could not start the throwaway registry for the line writer"
+register_cleanup "docker stop $writer_registry >/dev/null 2>&1 || true"
+writer_dir="$test_dir/line-writer"
+mkdir -p "$writer_dir"
+printf '%s\n' 'FROM busybox:1.36' 'ENTRYPOINT ["/bin/sh","-c","i=0; while true; do i=$((i+1)); echo \"line $i\"; sleep 0.5 || sleep 1; done"]' >"$writer_dir/Dockerfile"
+docker build -q -t 127.0.0.1:5057/e2e-line-writer:local "$writer_dir" >/dev/null \
+  || fail "suite 107: could not build the line writer image"
+docker push -q 127.0.0.1:5057/e2e-line-writer:local >/dev/null \
+  || fail "suite 107: could not push the line writer image"
+image="$(docker inspect --format='{{index .RepoDigests 0}}' 127.0.0.1:5057/e2e-line-writer:local)"
 
 # --- rows ------------------------------------------------------------------------
 passed=()
@@ -187,6 +207,18 @@ read_logs() {
     "$@" >"$out" 2>&1
 }
 
+# read_until_lines <out-file> <count>: reads until the output holds that many lines of the writer, for two minutes at
+# most: the grant must reach the nodes and the Agent must have sent its first batches.
+read_until_lines() {
+  local out="$1" want="$2" waited=0
+  while true; do
+    if read_logs "$out" && (( $(line_numbers "$out" | wc -l) >= want )); then return 0; fi
+    (( waited < 120 )) || { cat "$out" >&2; log "no $want lines read within 120s"; return 1; }
+    sleep 5
+    waited=$((waited + 5))
+  done
+}
+
 # The statement of the log Agent's key, and the observation keystore the reader checks the logs with.
 prepare_read_inputs() {
   local genesis
@@ -202,8 +234,9 @@ prepare_read_inputs() {
 row2_read_logs() {
   # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
   prepare_read_inputs || { log "row 2: could not prepare the statement and the observation keystore"; return 1; }
-  read_logs "$test_dir/row2.out" || { cat "$test_dir/row2.out" >&2; return 1; }
-  grep -q "stdout" "$test_dir/row2.out"
+  read_until_lines "$test_dir/row2.out" 3 || return 1
+  grep -q "stdout" "$test_dir/row2.out" || return 1
+  check_sequence "$test_dir/row2.out" 3 || { log "row 2: the lines read are not complete"; return 1; }
 }
 
 row3_storage_node_down() {
@@ -224,13 +257,16 @@ row4_agent_restart() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
   stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
   launch_agent "$log_dir" "$log_pid_file" || { log "row 4: could not restart the log Agent"; return 1; }
-  sleep 20
-  read_logs "$test_dir/row4.out" || { cat "$test_dir/row4.out" >&2; return 1; }
+  # A first read after the restart, then one that must hold more: those lines were sent by the restarted Agent.
+  read_until_lines "$test_dir/row4-first.out" 3 || return 1
+  read_until_lines "$test_dir/row4.out" "$(( $(line_numbers "$test_dir/row4-first.out" | wc -l) + 10 ))" || return 1
   if grep -qi "gap\|lost" "$test_dir/row4.out"; then
     cat "$test_dir/row4.out" >&2
     log "row 4: the read after the restart reports a loss"
     return 1
   fi
+  check_sequence "$test_dir/row4.out" 3 || { log "row 4: the lines read after the restart are not complete"; return 1; }
+  check_prefix "$test_dir/row2.out" "$test_dir/row4.out" || { log "row 4: the read lost or repeated lines read before the restart"; return 1; }
 }
 
 row5_key_rotation() {
@@ -256,9 +292,119 @@ row5_key_rotation() {
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
     --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
   launch_agent "$log_dir" "$log_pid_file" || { log "row 5: the rotated log Agent did not start"; return 1; }
+  wait_until 300 3 "the rotated log Agent to join again and have its heartbeat accepted" \
+    bash -c "grep -q 'joining again' '$log_dir/start.log' && grep -q 'heartbeat accepted' '$log_dir/start.log'" \
+    || { tail -n 120 "$log_dir/start.log" >&2 || true; log "row 5: the rotated log Agent did not join again (see $log_dir/start.log)"; return 1; }
+  # The rotated Agent must have sent lines before the read, or the read would prove nothing about the new key.
+  sleep 40
   read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
+  check_sequence "$test_dir/row5.out" 3 || { log "row 5: the lines read after the rotation are not complete"; return 1; }
+  check_prefix "$test_dir/row4.out" "$test_dir/row5.out" || { log "row 5: the read lost or repeated lines read before the rotation"; return 1; }
+  check_grew "$test_dir/row4.out" "$test_dir/row5.out" 10 || { log "row 5: no new lines after the rotation"; return 1; }
+  # The reader names each key counter only when it read batches under more than one.
+  (( $(grep -c 'are signed under key counter' "$test_dir/row5.out") >= 2 )) \
+    || { cat "$test_dir/row5.out" >&2; log "row 5: no batch under the new key was read"; return 1; }
+}
+
+# row 6: the tenant reads its logs with the Control Plane stopped. The read uses the chain, the lease record and the
+# storage nodes only (ADR-053: "readable without the Control Plane"). The Control Plane is started again whatever happens.
+row6_read_with_control_plane_stopped() {
+  # Needs row 2 and row 5's lines for the prefix check: rows 2, 4 and 5 read the same log, so the lines read before
+  # must still be whole here.
+  local cp_id read_rc=0
+  cp_id="$(service_container_id control-plane)"
+  [[ -n "$cp_id" ]] || { log "row 6: no Control Plane container to stop"; return 1; }
+  register_cleanup "docker start '$cp_id' >/dev/null 2>&1 || true"
+  docker stop "$cp_id" >/dev/null || { log "row 6: could not stop the Control Plane"; return 1; }
+  read_until_lines "$test_dir/row6.out" 3 || read_rc=1
+  docker start "$cp_id" >/dev/null || { log "row 6: could not start the Control Plane again"; return 1; }
+  wait_service_healthy control-plane 120 || { log "row 6: the Control Plane did not come back"; return 1; }
+  (( read_rc == 0 )) || { cat "$test_dir/row6.out" >&2; log "row 6: the read with the Control Plane stopped failed"; return 1; }
+  grep -q "stdout" "$test_dir/row6.out" || { cat "$test_dir/row6.out" >&2; log "row 6: no stdout with the Control Plane stopped"; return 1; }
+  check_sequence "$test_dir/row6.out" 3 || { log "row 6: the lines read with the Control Plane stopped are not complete"; return 1; }
+  check_prefix "$test_dir/row5.out" "$test_dir/row6.out" || { log "row 6: the read lost or repeated lines read before"; return 1; }
+}
+
+# read_metrics <lease> <out>: the metrics stream of one lease, read with the same keys as the logs.
+read_metrics() {
+  local lease="$1" out="$2" record
+  record="$(compgen -G "$test_dir/logs-lease-*-$lease.json" | head -n 1)"
+  "$tenantctl" logs --lease "$lease" --stream metrics --record "$record" --chain "$chain" \
+    --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
+    --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
+    >"$out" 2>&1
+}
+
+# metric_samples <file>: how many sample lines the metrics read printed.
+metric_samples() {
+  grep -cE '^[0-9]+	(cpu_ns_total|memory_bytes|egress_bytes_total)=' "$1" || true
+}
+
+row7_metrics_with_control_plane_stopped() {
+  # Needs the metrics reader and the streams option (#1631), and row 2's inputs. A second workload gets metrics in its
+  # grant, the log Agent restarts with the metrics switch on, and the read with the Control Plane stopped must print
+  # samples whose sequences only go up, and must not refuse or report a silent stream.
+  local dir="$test_dir/row7" workload_id salt out lease cp_id read_rc=0
+  mkdir -p "$dir"
+  prepare_read_inputs || { log "row 7: could not prepare the statement and the observation keystore"; return 1; }
+  workload_id="$(cat /proc/sys/kernel/random/uuid)"
+  salt="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+  out="$dir/submit.out"
+  (
+    cd "$dir"
+    OPENINFRA_TENANT_LOGS_ENABLED=true "$tenantctl" submit --wallet "$test_dir/wallet.key" --chain "$chain" \
+      --mailboxes "$mailbox" --image "$image" --workload-id "$workload_id" --salt-hex "$salt" \
+      --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --duration-blocks 300 --wait-secs 120 \
+      --logs --log-key "$test_dir/storage.key" --log-day-bytes 1000000 --log-total-bytes 10000000 \
+      --log-streams stdout,stderr,metrics --log-copy "$dir/logs-grant.json" --allow-http-mailboxes >"$out" 2>&1
+  ) || { cat "$out" >&2; log "row 7: submit with metrics exited non-zero"; return 1; }
+  lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
+  [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$out" >&2; log "row 7: no lease in the output"; return 1; }
+  compgen -G "$test_dir/logs-lease-*-$lease.json" >/dev/null || { log "row 7: the lease record was not saved"; return 1; }
+
+  # The log Agent restarts with the metrics switch on; the sampler reads once a minute.
+  stop_log_agent || { log "row 7: the log Agent did not stop"; return 1; }
+  OPENINFRA_TENANT_METRICS_ENABLED=true launch_agent "$log_dir" "$log_pid_file" \
+    || { log "row 7: the log Agent did not restart with metrics"; return 1; }
+  wait_until 300 3 "the metrics Agent to have its heartbeat accepted" \
+    bash -c "grep -q 'heartbeat accepted' '$log_dir/start.log'" \
+    || { tail -n 80 "$log_dir/start.log" >&2 || true; log "row 7: the metrics Agent did not join"; return 1; }
+
+  # Four samples: about three minutes after the Agent's first sample. Read with the Control Plane up first.
+  local waited=0
+  while true; do
+    read_metrics "$lease" "$dir/up.out" && (( $(metric_samples "$dir/up.out") >= 4 )) && break
+    (( waited < 240 )) || { cat "$dir/up.out" >&2; log "row 7: fewer than 4 metric samples read within 240s"; return 1; }
+    sleep 10
+    waited=$((waited + 10))
+  done
+
+  cp_id="$(service_container_id control-plane)"
+  [[ -n "$cp_id" ]] || { log "row 7: no Control Plane container to stop"; return 1; }
+  register_cleanup "docker start '$cp_id' >/dev/null 2>&1 || true"
+  docker stop "$cp_id" >/dev/null || { log "row 7: could not stop the Control Plane"; return 1; }
+  read_metrics "$lease" "$dir/down.out" || read_rc=1
+  docker start "$cp_id" >/dev/null || { log "row 7: could not start the Control Plane again"; return 1; }
+  wait_service_healthy control-plane 120 || { log "row 7: the Control Plane did not come back"; return 1; }
+  (( read_rc == 0 )) || { cat "$dir/down.out" >&2; log "row 7: the metrics read with the Control Plane stopped failed"; return 1; }
+
+  if grep -q 'malformed' "$dir/down.out"; then cat "$dir/down.out" >&2; log "row 7: a metrics record was refused"; return 1; fi
+  if grep -q 'gone silent' "$dir/down.out"; then cat "$dir/down.out" >&2; log "row 7: the metrics stream went silent"; return 1; fi
+  grep -q 'storage, ingress and GPU: not available' "$dir/down.out" \
+    || { cat "$dir/down.out" >&2; log "row 7: the unsampled counters are not reported"; return 1; }
+  (( $(metric_samples "$dir/down.out") >= $(metric_samples "$dir/up.out") )) \
+    || { log "row 7: the samples read with the Control Plane stopped are fewer than before"; return 1; }
+  grep -qE '^[0-9]+	cpu_ns_total=' "$dir/down.out" && grep -qE '^[0-9]+	egress_bytes_total=' "$dir/down.out" \
+    || { cat "$dir/down.out" >&2; log "row 7: no cpu or egress sample with the Control Plane stopped"; return 1; }
+  # The sequences of the metric lines only go up: none repeated, none out of order.
+  awk -F'\t' '/^[0-9]+\t/ { if ($1+0 <= last) bad=1; last=$1+0 } END { exit bad }' "$dir/down.out" \
+    || { cat "$dir/down.out" >&2; log "row 7: the metric sequences do not go up"; return 1; }
+  # Every sample read before the stop is still there after it.
+  awk -F'\t' 'NR==FNR && /^[0-9]+\t/ { seen[$1]=1; next } /^[0-9]+\t/ && !($1 in seen) { exit 1 }' "$dir/up.out" "$dir/down.out" \
+    || { log "row 7: a sample read before the stop is missing from the read after it"; return 1; }
+  log "row 7: $(metric_samples "$dir/up.out") samples with the Control Plane up, $(metric_samples "$dir/down.out") with it stopped"
 }
 
 row "row 1" row1_submit_with_logs
@@ -266,6 +412,8 @@ row "row 2" row2_read_logs
 row "row 3" row3_storage_node_down
 row "row 4" row4_agent_restart
 row "row 5" row5_key_rotation
+row "row 6" row6_read_with_control_plane_stopped
+row "row 7" row7_metrics_with_control_plane_stopped
 
 log "passed: ${passed[*]:-none}"
 log "not run: ${skipped[*]:-none}"
