@@ -41,14 +41,15 @@ func TestOnlyOneContentPerSealedNameIsWritten(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 || entries[0].Name() != "000000.sealed" {
+	// The one-content batch is numbered; the head is written under its flat name for the batch reader's head checks.
+	if len(entries) != 2 || entries[0].Name() != "000000.sealed" || entries[1].Name() != "observation_7_stdout_s_head-1.head" {
 		var names []string
 		for _, e := range entries {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("only the one-content sealed name is written: %v", names)
 	}
-	data, _ := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	data, _ := os.ReadFile(filepath.Join(dir, "000000.sealed"))
 	if string(data) != "one" {
 		t.Fatalf("the content written: %q", data)
 	}
