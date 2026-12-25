@@ -442,9 +442,8 @@ wait_until 300 5 "the Agent renews with Portal B" more_certificates b 1 \
   || fail "no renewal with Portal B ($(certificates_b) certificate(s) on record)"
 log "part 3 passed: certificates on record, A: $(certificates_a), B: $(certificates_b)"
 
-# submit_one <a|b> -- a new workload of that Portal that runs, its cleanup registered. Sets last_workload and
-# last_container.
-submit_one() {
+# submit_only <a|b> -- a new workload of that Portal, its cleanup registered. Sets last_workload.
+submit_only() {
   local portal="$1"
   last_workload="$("submit_$portal")" || { log "Portal $portal did not take a workload"; return 1; }
   [[ "$last_workload" =~ ^[0-9a-f-]{36}$ ]] || { log "Portal $portal returned no workload_id"; return 1; }
@@ -453,9 +452,14 @@ submit_one() {
   else
     register_cleanup "stop_b \"$last_workload\" 2>/dev/null || true; sleep 5; b_left=\"\$(workload_column_b $last_workload container_id 2>/dev/null)\"; [[ -z \"\$b_left\" ]] || docker rm -f \"\$b_left\" >/dev/null 2>&1 || true"
   fi
-  running "$portal" "$last_workload" || return 1
-  last_container="$("workload_column_$portal" "$last_workload" container_id)"
 }
+# wait_started <a|b> <workload> -- waits for it to run. Sets last_container.
+wait_started() {
+  running "$1" "$2" || return 1
+  last_container="$("workload_column_$1" "$2" container_id)"
+}
+# submit_one <a|b> -- a new workload of that Portal that runs. Sets last_workload and last_container.
+submit_one() { submit_only "$1" && wait_started "$1" "$last_workload"; }
 # stop_one <a|b> <workload> <container>
 stop_one() {
   "stop_$1" "$2" || { log "Portal $1 did not take the stop of $2"; return 1; }
@@ -517,11 +521,15 @@ log "part 5 passed: B was served again, and got the event that had waited"
 heartbeats_go_on a 0 || fail "Portal A got no heartbeat before the restart part"
 heartbeats_go_on b "$b_redis_db" || fail "Portal B got no heartbeat before the restart part"
 kill -STOP "$a_proxy" "$b_proxy" || fail "could not stop the proxies"
-submit_one a || fail "Portal A's workload does not start before the restart"
+# Both are submitted before either is waited for: each Portal deploys only while its last heartbeat from the Agent is
+# fresh, and no new one reaches it now.
+submit_only a || fail "Portal A did not take a workload before the restart"
 a_pending="$last_workload"
-a_pending_container="$last_container"
-submit_one b || fail "Portal B's workload does not start before the restart"
+submit_only b || fail "Portal B did not take a workload before the restart"
 b_pending="$last_workload"
+wait_started a "$a_pending" || fail "Portal A's workload does not start before the restart"
+a_pending_container="$last_container"
+wait_started b "$b_pending" || fail "Portal B's workload does not start before the restart"
 b_pending_container="$last_container"
 no_event a "$a_pending" RUNNING && no_event b "$b_pending" RUNNING || fail "an event arrived while both were late"
 
