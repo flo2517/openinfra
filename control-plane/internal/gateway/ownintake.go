@@ -133,6 +133,11 @@ type OwnIntake struct {
 	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
 	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
 	decideMu sync.Mutex
+
+	// headCache is the finalized head read last, reused for a short time by the pair route, so a
+	// flood of signed pairs does not make one chain read each.
+	headCache   pairHead
+	pairLogSeen map[uint64]time.Time // one refusal line per lease a minute
 	// saveOff is set when the state file could not be read: a later save would overwrite the
 	// good file, so saves stop until the next start (DN34).
 	saveOff   bool
@@ -503,11 +508,17 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(code)
 		return
 	}
+	if in.cfg.PairEnabled && pair == nil && d.Expiry > number && !in.holdsV1InForce(d.Lease, number, d.Port) {
+		// A version 2 alone is checked again under the decision lock: a version 1 withdrawal that
+		// arrived since the check above must not leave a name open.
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 	if pair != nil {
 		// The version 1 floor is checked again here, under the decision lock, so a pair that
 		// started earlier cannot overtake a newer one.
 		if code, reason := in.v1Fits(pair.d, pair.digest); code != 0 {
-			log.Printf("gateway: own-domain pair refused for lease %d: %s", d.Lease, reason)
+			in.logPairRefusal(d.Lease, reason)
 			w.WriteHeader(code)
 			return
 		}

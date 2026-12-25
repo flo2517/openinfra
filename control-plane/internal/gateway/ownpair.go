@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/openinfra/network/internal/ownname"
 )
@@ -123,7 +124,7 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
 	defer cancel()
-	hash, number, err := in.cfg.Head(ctx)
+	hash, number, err := in.sharedHead(ctx)
 	if err != nil || !in.advance(number) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -136,7 +137,7 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 	}
 	code, reason, withdrawal := in.checkV1(ctx, d1, d2, number)
 	if code != 0 {
-		log.Printf("gateway: own-domain pair refused for lease %d: %s", d1.Lease, reason)
+		in.logPairRefusal(d1.Lease, reason)
 		w.WriteHeader(code)
 		return
 	}
@@ -339,4 +340,52 @@ func (in *OwnIntake) closeLeaseNamesLocked(lease uint64) {
 		in.cfg.Table.CloseName(name)
 	}
 	in.cfg.Table.LeaseDown(lease, "the version 1 declaration of the lease was withdrawn")
+}
+
+// pairHead is a finalized head read, and when it was read.
+type pairHead struct {
+	hash   string
+	number uint64
+	at     time.Time
+	ok     bool
+}
+
+// pairHeadTTL is how long a head read serves the pair route.
+const pairHeadTTL = 2 * time.Second
+
+// sharedHead returns the finalized head, reusing a read of the last pairHeadTTL. A failed read
+// is not cached.
+func (in *OwnIntake) sharedHead(ctx context.Context) (string, uint64, error) {
+	in.mu.Lock()
+	c := in.headCache
+	in.mu.Unlock()
+	if c.ok && time.Since(c.at) < pairHeadTTL {
+		return c.hash, c.number, nil
+	}
+	hash, number, err := in.cfg.Head(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	in.mu.Lock()
+	in.headCache = pairHead{hash: hash, number: number, at: time.Now(), ok: true}
+	in.mu.Unlock()
+	return hash, number, nil
+}
+
+// logPairRefusal writes one refusal line per lease a minute, so a stream of refused pairs
+// cannot fill the log.
+func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
+	in.mu.Lock()
+	if in.pairLogSeen == nil {
+		in.pairLogSeen = map[uint64]time.Time{}
+	}
+	now := time.Now()
+	last, seen := in.pairLogSeen[lease]
+	if seen && now.Sub(last) < time.Minute {
+		in.mu.Unlock()
+		return
+	}
+	in.pairLogSeen[lease] = now
+	in.mu.Unlock()
+	log.Printf("gateway: own-domain pair refused for lease %d: %s", lease, reason)
 }

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -285,5 +287,22 @@ func TestARenewalKeepsThePreviousDigest(t *testing.T) {
 	}
 	if hex.EncodeToString(prev[:]) != first || expiry != 4000 {
 		t.Fatalf("previous digest %x expiry %d: want %s expiry 4000", prev, expiry, first)
+	}
+}
+
+// A refused pair writes one log line for its lease a minute, not one per request.
+func TestARefusedPairLogsOnceAMinutePerLease(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	in.logPairRefusal(7, "refused")
+	in.logPairRefusal(7, "refused")
+	in.logPairRefusal(8, "refused")
+	if n := strings.Count(buf.String(), "\n"); n != 2 {
+		t.Fatalf("want one line per lease, got %d lines:\n%s", n, buf.String())
 	}
 }
