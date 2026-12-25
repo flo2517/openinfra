@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"github.com/openinfra/network/internal/queuenode"
 	"strings"
 	"testing"
 )
@@ -27,17 +28,27 @@ func TestRepairCommandRefusesWithoutFlags(t *testing.T) {
 	}
 }
 
-// QG104: a repair peer on a non-local address is refused, with no option to allow it.
-func TestParsePeersRefusesANonLocalAddress(t *testing.T) {
+// ADR-084 Amendment 3: a peer on a non-local address is accepted by the flag parser. It is dialed over TLS
+// only, and the dial refuses it without the node's TLS material (TestRemotePeerNeedsTLSMaterial).
+func TestParsePeersAcceptsANonLocalAddressForTLS(t *testing.T) {
 	k := hex.EncodeToString(make([]byte, 32))
-	for _, addr := range []string{"10.0.0.5:9000", "example.com:9000", "0.0.0.0:9000", "[2001:db8::1]:9000"} {
-		if _, err := parsePeers([]string{k + "=" + addr}); err == nil {
-			t.Fatalf("peer %s was accepted", addr)
+	for _, addr := range []string{"10.0.0.5:9000", "example.com:9000"} {
+		if _, err := parsePeers([]string{k + "=" + addr}); err != nil {
+			t.Fatalf("peer %s refused by the parser: %v", addr, err)
 		}
 	}
 	for _, addr := range []string{"127.0.0.1:9000", "localhost:9000", "[::1]:9000"} {
 		if _, err := parsePeers([]string{k + "=" + addr}); err != nil {
 			t.Fatalf("local peer %s refused: %v", addr, err)
 		}
+	}
+}
+
+// A peer off loopback needs the node's TLS material: without it, no plaintext dial is made.
+func TestRemotePeerNeedsTLSMaterial(t *testing.T) {
+	w := &repairWiring{clients: map[[32]byte]*queuenode.GRPCPeer{}}
+	var p [32]byte
+	if _, err := w.client(p, "10.0.0.5:9000"); err == nil || !strings.Contains(err.Error(), "TLS") {
+		t.Fatalf("a remote peer without TLS material was not refused: %v", err)
 	}
 }

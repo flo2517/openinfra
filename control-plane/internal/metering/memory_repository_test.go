@@ -124,8 +124,8 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 		return Result{Outcome: OutcomeUnchanged}, nil
 	}
 	billed := r.billed[totalsKey]
-	if request.Limit != nil {
-		added = request.Totals.Billable(*request.Limit, billed)
+	if request.Bound != nil {
+		added = request.Totals.Billable(request.Bound.InAll(), billed).AtMost(request.Bound.Since(r.lastAccepted[totalsKey]))
 	}
 	// MU7: the baseline is the time the previous statement was accepted, never
 	// the provider's period end.
