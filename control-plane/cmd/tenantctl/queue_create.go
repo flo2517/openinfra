@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/openinfra/network/internal/queueregistry"
 	"io"
 	"net/http"
 	"os"
@@ -28,7 +29,7 @@ func runQueueCreate(args []string, out io.Writer) error {
 	nonceHex := fs.String("nonce-hex", "", "optional 32-byte random nonce; generated when empty. The queue id is derived from the owner and this nonce")
 	replicasFile := fs.String("replicas-file", "", "the replica set: one provider id (64 hex chars) per line; sorted and hashed here, duplicates refused")
 	policyFile := fs.String("policy-file", "", "the policy: key=value lines for replication_factor, write_quorum, retention_days, max_receives, max_bytes (the most the queue may hold on each replica; it counts each entry with its signatures, about 3.6 KB an entry, so small messages fill it faster than their count suggests)")
-	waitSecs := fs.Int("wait-secs", 120, "how long to wait for the finalized chain to show the queue")
+	waitSecs := fs.Int("wait-secs", 120, "how long to wait for the finalized chain to show the queue (its own wait, not the submit's)")
 	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl queue create --wallet <seed-file> --chain <json-rpc> --replicas-file <file> --policy-file <file> [--nonce-hex <hex32>] [--trust-rpc]")
@@ -82,30 +83,40 @@ func runQueueCreate(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// The queue is usable only once the finalized chain has it: setup reads it there. Wait for that here, so the
-	// next command does not meet a queue that is not final yet.
-	deadline := time.Now().Add(time.Duration(*waitSecs) * time.Second)
-	for {
-		rec, err := chainQueueRecord(*chainRPC, *trustRPC, owner, queueID)
-		if err == nil && rec.Found {
-			break
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("the queue is not in the finalized chain after %ds (submitted %s); run queue setup again later, once `queue create` has been finalized", *waitSecs, extrinsic)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("the queue is not in the finalized chain: %w", ctx.Err())
-		case <-time.After(2 * time.Second):
-		}
-	}
-	fmt.Fprintf(out, "finalized: the queue is readable on chain\n")
 	fmt.Fprintf(out, "queue_id: %s\n", hex.EncodeToString(queueID))
 	fmt.Fprintf(out, "nonce: %s\n", hex.EncodeToString(nonce[:]))
 	fmt.Fprintf(out, "queue_id_hash: %s\n", hex.EncodeToString(idHash[:]))
 	fmt.Fprintf(out, "commitment: %s\n", hex.EncodeToString(commitment[:]))
 	fmt.Fprintf(out, "submitted register: %s\n", extrinsic)
-	return nil
+	// The ids are printed before the wait, so a timeout never leaves the customer without them.
+	return waitQueueFinal(out, *chainRPC, *trustRPC, owner, queueID, *waitSecs, nonce[:], extrinsic)
+}
+
+// queueFinalRead reads the queue from the finalized chain. A variable, so the tests can drive the wait.
+var queueFinalRead = func(chainURL string, trust bool, owner [32]byte, queueID []byte) (queueregistry.Record, error) {
+	return chainQueueRecord(chainURL, trust, owner, queueID)
+}
+
+// waitQueueFinal polls the finalized chain until it has the queue, for waitSecs of its own (not the submit's
+// context). A timeout names the queue and the nonce to run setup with, and the last read error when there was one.
+func waitQueueFinal(out io.Writer, chainURL string, trust bool, owner [32]byte, queueID []byte, waitSecs int,
+	nonce []byte, extrinsic string) error {
+	deadline := time.Now().Add(time.Duration(waitSecs) * time.Second)
+	for {
+		rec, err := queueFinalRead(chainURL, trust, owner, queueID)
+		if err == nil && rec.Found {
+			fmt.Fprintf(out, "finalized: the queue is readable on chain\n")
+			return nil
+		}
+		if time.Now().After(deadline) {
+			ids := fmt.Sprintf("queue %x, nonce %x", queueID, nonce)
+			if err != nil {
+				return fmt.Errorf("the queue (%s) is not readable on the finalized chain after %ds (submitted %s); the last read failed: %v. Do not run create again: run queue setup with this queue's nonce once the chain answers", ids, waitSecs, extrinsic, err)
+			}
+			return fmt.Errorf("the queue (%s) is not in the finalized chain after %ds (submitted %s). Do not run create again: run queue setup with this queue's nonce later", ids, waitSecs, extrinsic)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // nonceBytes returns the given 32-byte nonce, or 32 fresh random bytes. The
