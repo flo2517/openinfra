@@ -17,6 +17,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 . "$repo_root/tests/e2e/lib/own-resolvers.sh"
+E2E_SUITE_TAG=109
 
 if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
   fail "suite 109 runs on a CI runner: it installs and starts resolvers, and it must not run beside a developer's stack"
@@ -52,3 +53,8 @@ for i in 0 1 2; do
 done
 
 log "suite 109 step 1 passed: three DNSSEC-validating resolvers over TLS for zone $zone"
+
+# The shared ingress stack: a pull-mode Agent with a lease of this run's consumer, the mailbox, the
+# relay, and the lease active. Step 2 adds the gateway with its own-domain flags on top of it.
+. "$repo_root/tests/e2e/lib/ingress-stack.sh"
+log "suite 109 setup passed: the lease is active; the gateway with its own-domain flags is step 2"
