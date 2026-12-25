@@ -122,7 +122,7 @@ fn host_diagnostics(sockets: &Path, id: &str) -> String {
         run("ip", &["-s", "link", "show", &tap]),
         run("ip", &["neigh", "show", "dev", &tap]),
         run("nft", &["list", "table", "inet", &guard_table]),
-        run("nft", &["list", "table", "inet", "openinfra_isolation"]),
+        run("nft", &["list", "tables"]),
     ) + &format!(
         "\ncloud-hypervisor processes and their tun descriptors:\n{}",
         run("sh", &["-c", "for p in $(pgrep -x cloud-hypervisor); do echo pid $p; ls -l /proc/$p/fd 2>/dev/null | grep -i tun || echo no tun fd; done; pgrep -x cloud-hypervisor >/dev/null || echo no cloud-hypervisor process"]),
@@ -985,7 +985,9 @@ async fn a_vm_is_stopped_when_its_lease_ends() {
 fn load_isolation_table(allow: &[crate::isolation::Cidr], id_range: (u32, u32)) {
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let dns = crate::isolation::resolvers(&resolv);
-    let script = crate::isolation::ruleset_for_vms(allow, &dns, Some(id_range));
+    // The shared table as network-policy loads it, then this range's VM table as the Agent does.
+    let script = crate::isolation::ruleset(allow, &dns)
+        + &crate::isolation::vm_table_script(id_range.0, id_range.1);
     let file = tempfile::NamedTempFile::new().expect("a ruleset file");
     std::fs::write(file.path(), &script).expect("write the ruleset");
     let status = Command::new("nft")
@@ -1159,15 +1161,10 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
     // The table as `network-policy apply` loads it, and the list it saved.
     let allow: Vec<crate::isolation::Cidr> = Vec::new();
     load_isolation_table(&allow, (uid_first, uid_last));
-    let allow_dir = tempfile::tempdir().expect("allow dir");
-    let allow_file = allow_dir.path().join("isolation-allow.json");
-    crate::isolation::save_allow(&allow_file, &allow).expect("save the list");
     executor.isolation = Some(IsolationWatch {
         runner: Arc::new(crate::rate_limit::SystemCommandRunner),
         ids,
         subnet,
-        allow_file,
-        allow_owner: None,
         missing_passes: std::sync::atomic::AtomicU32::new(0),
         unanswered_passes: std::sync::atomic::AtomicU32::new(0),
         guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),

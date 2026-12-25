@@ -58,51 +58,80 @@ fn save_list_warning(path: &std::path::Path, allow: &[Cidr]) {
     }
 }
 
-/// The VM uid range of the table already loaded: the `meta skuid START-END` of its output chain.
-fn loaded_vm_range_in(listing: &str) -> Option<(u32, u32)> {
-    let rest = listing.split("meta skuid ").nth(1)?;
-    let token = rest.split_whitespace().next()?;
-    let (start, end) = token.split_once('-')?;
-    Some((start.parse().ok()?, end.parse().ok()?))
+/// Whether a cloud-hypervisor process runs: Some(true/false), or None when pgrep cannot say.
+fn vmm_running() -> Option<bool> {
+    let status = Command::new("pgrep")
+        .args(["-x", "cloud-hypervisor"])
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
 }
 
-/// The VM range of the table loaded now, if it has one (see `loaded_vm_range_in`). A table that
-/// cannot be listed has no range to keep.
-fn loaded_vm_range() -> Option<(u32, u32)> {
-    let output = Command::new("nft")
-        .args(["list", "table", "inet", isolation::TABLE_NAME])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+/// Removes this host's VM tables when VMs are off and no VMM runs: the rules of VMs that are gone
+/// go with them. When it cannot be told whether a VMM runs, the tables stay.
+pub fn remove_vm_tables_if_none_runs() -> Result<usize> {
+    if vmm_running() != Some(false) {
+        return Ok(0);
     }
-    let range = loaded_vm_range_in(&String::from_utf8_lossy(&output.stdout))?;
-    tracing::warn!(
-        start = range.0,
-        end = range.1,
-        "OPENINFRA_AGENT_VM_ID_RANGE is empty: keeping the VM range of the loaded table"
-    );
-    Some(range)
+    let output = Command::new("nft")
+        .args(["list", "tables"])
+        .output()
+        .context("run nft (is nftables installed?)")?;
+    if !output.status.success() {
+        bail!(
+            "nft cannot list the tables: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let names = isolation::vm_table_names_in(&String::from_utf8_lossy(&output.stdout));
+    for name in &names {
+        let status = Command::new("nft")
+            .args(["delete", "table", "inet", name])
+            .status()
+            .with_context(|| format!("delete the VM table {name}"))?;
+        if !status.success() {
+            bail!("nft refused to delete the VM table {name}");
+        }
+    }
+    Ok(names.len())
+}
+
+/// Whether any Agent's VM table is loaded: Ok(true/false), or Err when nft cannot say.
+fn vm_tables_loaded() -> Result<bool, ()> {
+    let output = Command::new("nft")
+        .args(["list", "tables"])
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    Ok(!isolation::vm_table_names_in(&String::from_utf8_lossy(&output.stdout)).is_empty())
 }
 
 fn script(allow: &[Cidr]) -> Result<String> {
     // A host without a readable resolv.conf gets no DNS opening.
     let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    // the VMs' uid range, the same setting the Agent reads, so its VMMs are refused by uid.
-    let vm_uids = match std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
+    // The VMs' uid range, read as the Agent reads it. Compose passes the variable empty when no VM
+    // backend is set up: that is no range.
+    let range = match std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
         Ok(text) if !text.trim().is_empty() => {
             let range = agent_executor::vm::ids::IdRange::parse(&text)
                 .with_context(|| format!("OPENINFRA_AGENT_VM_ID_RANGE: {text}"))?;
             Some((range.start, range.end))
         }
-        // Compose passes the variable empty when no VM backend is set up: that is no range, but a
-        // VM rule already loaded is kept, so a watcher started without the range never drops it.
-        _ => loaded_vm_range(),
+        _ => None,
     };
-    Ok(isolation::ruleset_for_vms(
+    // The VM rules live in the Agent's own table, which this script never names. Only an upgraded
+    // host keeps an older rule here, until that Agent's table is loaded.
+    let legacy = isolation::legacy_vm_range(range, vm_tables_loaded());
+    Ok(isolation::ruleset_with_legacy_vm_chain(
         allow,
         &isolation::resolvers(&resolv_conf),
-        vm_uids,
+        legacy,
     ))
 }
 
@@ -183,29 +212,5 @@ mod tests {
     #[test]
     fn a_malformed_range_is_refused() {
         assert!(allowed(Vec::new(), Some("10.0.0.0/8; flush ruleset".to_string())).is_err());
-    }
-}
-
-#[cfg(test)]
-mod loaded_vm_range_tests {
-    use super::loaded_vm_range_in;
-
-    #[test]
-    fn the_vm_rule_of_a_listed_table_is_read() {
-        let listing = "table inet openinfra_isolation {\n\tchain output {\n\t\ttype filter hook output priority filter - 10; policy accept;\n\t\tmeta skuid 61000-61063 reject with icmpx admin-prohibited\n\t}\n}\n";
-        assert_eq!(loaded_vm_range_in(listing), Some((61000, 61063)));
-    }
-
-    #[test]
-    fn a_table_without_a_vm_rule_has_no_range_to_keep() {
-        let listing = "table inet openinfra_isolation {\n\tchain output {\n\t\tmeta l4proto tcp accept\n\t}\n}\n";
-        assert_eq!(loaded_vm_range_in(listing), None);
-        assert_eq!(loaded_vm_range_in(""), None);
-    }
-
-    #[test]
-    fn a_rule_with_a_garbled_range_is_not_kept() {
-        assert_eq!(loaded_vm_range_in("meta skuid 61000- reject"), None);
-        assert_eq!(loaded_vm_range_in("meta skuid x-y reject"), None);
     }
 }

@@ -306,10 +306,6 @@ pub struct IsolationWatch {
     runner: Arc<dyn crate::rate_limit::CommandRunner>,
     ids: ids::IdRange,
     subnet: network::VmSubnet,
-    /// The list the table was last applied with, saved by `network-policy apply`.
-    allow_file: PathBuf,
-    /// The owner the saved list must have (root in production; None in tests).
-    allow_owner: Option<u32>,
     missing_passes: std::sync::atomic::AtomicU32,
     unanswered_passes: std::sync::atomic::AtomicU32,
     /// Passes in a row on which one VM's guard could not be loaded again, by workload id.
@@ -413,19 +409,15 @@ impl VmExecutor {
         Ok(())
     }
 
-    /// Loads the table again from the saved list, with the ruleset `network-policy apply` builds
-    /// from it. A list that cannot be read is no reload.
+    /// Loads this Agent's VM table again: the rule for its own range, in one nft run. The table
+    /// is this Agent's alone, so the container watcher never removes it.
     fn reload_table(&self, watch: &IsolationWatch) -> Result<(), String> {
-        let allow = crate::isolation::load_allow(&watch.allow_file, watch.allow_owner)?;
-        let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        let script = crate::isolation::ruleset_for_vms(
-            &allow,
-            &crate::isolation::resolvers(&resolv),
-            Some((watch.ids.start, watch.ids.end)),
-        );
-        let path = self.settings.vm_sockets_dir.join("isolation-reload.nft");
-        firewall::load_guard(watch.runner.as_ref(), &path, &script)
-            .map_err(|error| error.to_string())
+        firewall::load_vm_table(
+            watch.runner.as_ref(),
+            &self.settings.vm_sockets_dir,
+            watch.ids,
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Loads again the guard tables of each VM that holds one and has lost it. Every VM is tried:
@@ -676,12 +668,16 @@ impl VmExecutor {
             runner: watch_runner,
             ids,
             subnet,
-            allow_file: crate::isolation::allow_file(),
-            allow_owner: Some(0),
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
             guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
+        // This Agent's VM table is loaded before any VM is recovered or started.
+        if let Some(watch) = executor.isolation.as_ref() {
+            executor.reload_table(watch).map_err(|error| {
+                ExecutorError::Engine(format!("the VM table cannot be loaded: {error}"))
+            })?;
+        }
         executor.recover().await?;
         // The isolation table is looked at again on each lease pass, which loads it again from the
         // saved list before any VM is shut down (a start is not a reason to shut down).
@@ -3756,23 +3752,17 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         Ok(std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
-            stdout: b"table inet openinfra_isolation {\n  meta skuid 61000-61007 reject\n}\n"
+            stdout: b"table inet openinfra_vm_61000_61007 {\n  meta skuid 61000-61007 reject\n}\n"
                 .to_vec(),
             stderr: Vec::new(),
         })
     }
 
-    /// A watch on `answers`, with a saved allow list in `dir` (owner not checked in tests).
+    /// A watch on `answers`: the Agent's own VM range, with no saved list (the Agent reads none).
     fn test_watch(
         answers: Vec<std::io::Result<std::process::Output>>,
         executor: &VmExecutor,
-        dir: &std::path::Path,
     ) -> IsolationWatch {
-        let allow_file = dir.join("allow.json");
-        if !allow_file.exists() {
-            let allow: Vec<crate::isolation::Cidr> = vec!["10.1.0.0/16".parse().expect("cidr")];
-            crate::isolation::save_allow(&allow_file, &allow).expect("save the allow list");
-        }
         IsolationWatch {
             runner: Arc::new(NftAnswers(std::sync::Mutex::new(answers))),
             ids: ids::IdRange {
@@ -3781,8 +3771,6 @@ mod tests {
             },
             subnet: network::VmSubnet::parse("10.203.0.0/24", executor.settings.max_vm_workloads)
                 .expect("subnet"),
-            allow_file,
-            allow_owner: None,
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
             guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3862,7 +3850,6 @@ mod tests {
                 table_listing_with_rule(), // and the table is there, with this Agent's rule
             ],
             &vm_executor,
-            directory.path(),
         ));
 
         vm_executor.watch_isolation().await.expect("pass");
@@ -3928,7 +3915,6 @@ mod tests {
         vm_executor.isolation = Some(test_watch(
             (0..8).map(|_| table_listing_with_rule()).collect(),
             &vm_executor,
-            directory.path(),
         ));
         // A deploy in progress, its download included, holds the operation lock.
         let operation = vm_executor.operation_lock.clone();
@@ -4296,7 +4282,7 @@ mod tests {
         let healthy = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
         vm_executor.deploy(broken.clone()).await.expect("deploy");
         vm_executor.deploy(healthy.clone()).await.expect("deploy");
-        vm_executor.isolation = Some(test_watch(vec![], &vm_executor, directory.path()));
+        vm_executor.isolation = Some(test_watch(vec![], &vm_executor));
         let watch = vm_executor.isolation.take().expect("watch");
 
         vm_executor
@@ -4361,7 +4347,6 @@ mod tests {
                 both
             },
             &vm_executor,
-            directory.path(),
         ));
 
         vm_executor.watch_isolation().await.expect("first pass");
@@ -4390,46 +4375,6 @@ mod tests {
         );
     }
 
-    /// A saved list that is not safe to use is no reload: the VM is shut down after two passes.
-    #[tokio::test]
-    async fn an_unsafe_saved_list_is_no_reload() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::tempdir().expect("dir");
-        let cache = directory.path().join("cache");
-        let (bytes, digest) = image_fixture();
-        let engine = Arc::new(FakeVmEngine::default());
-        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
-        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
-        vm_executor.deploy(request.clone()).await.expect("deploy");
-        let allow_file = directory.path().join("unsafe-allow.json");
-        crate::isolation::save_allow(&allow_file, &[]).expect("save");
-        std::fs::set_permissions(&allow_file, std::fs::Permissions::from_mode(0o666))
-            .expect("chmod");
-        let pass = || vec![nft_output(1), nft_output(0)];
-        let mut watch = test_watch(
-            {
-                let mut both = pass();
-                both.extend(pass());
-                both
-            },
-            &vm_executor,
-            directory.path(),
-        );
-        watch.allow_file = allow_file;
-        vm_executor.isolation = Some(watch);
-
-        vm_executor.watch_isolation().await.expect("first pass");
-        vm_executor.watch_isolation().await.expect("second pass");
-        assert_ne!(
-            vm_executor
-                .state
-                .workload(&request.workload_id)
-                .expect("record")
-                .phase,
-            WorkloadPhase::Running
-        );
-    }
-
     /// A table missing on two lease passes in a row shuts the running VM down, and the
     /// first missing pass does nothing on its own.
     #[tokio::test]
@@ -4445,7 +4390,6 @@ mod tests {
         vm_executor.isolation = Some(test_watch(
             vec![nft_output(1), nft_output(0), nft_output(1), nft_output(0)],
             &vm_executor,
-            directory.path(),
         ));
         let state = &vm_executor.state;
         assert_eq!(

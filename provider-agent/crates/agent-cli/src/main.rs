@@ -2239,6 +2239,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // the VM executor is bound when it comes up. Until then, a VM request is refused with its
     // final reason, and the start is retried at each pass: an isolation table or a firmware that
     // appears after the Agent started is enough to bring the VMs under control.
+    // VMs are off and none has a record: this host's VM tables go, unless a VMM still runs.
+    if !config.executor.vm_enabled && holding.is_empty() {
+        match network_policy::remove_vm_tables_if_none_runs() {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "the VM tables of a host with VMs off were removed"),
+            Err(error) => warn!(%error, "the VM tables of a host with VMs off are kept"),
+        }
+    }
     let late_vm = agent_executor::LateVmExecutor::default();
     if config.executor.vm_enabled || !holding.is_empty() {
         let vm_settings = config.executor.clone();
