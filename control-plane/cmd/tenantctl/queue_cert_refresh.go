@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,7 +48,7 @@ func refreshReplicaCertificates(ctx context.Context, routes []replicaRoute, gene
 		r := &routes[i]
 		name := fmt.Sprintf("%x", r.entry.Provider[:4])
 		if replies[i].err != nil {
-			fmt.Fprintf(out, "replica %s: the node's certificate could not be read (%v); the file's is used\n", name, replies[i].err)
+			fmt.Fprintf(out, "replica %s: the node's certificate could not be read (%v)%s; the file's is used\n", name, replies[i].err, proxyHint(replies[i].err))
 			continue
 		}
 		c := replies[i].c
@@ -79,4 +81,18 @@ func certificateFromResponse(resp *queuev1.ReplicaCertificateResponse) (queuerep
 	c.IssuedAt = resp.IssuedAt
 	c.NotAfter = resp.NotAfter
 	return c, nil
+}
+
+// proxyHint names the proxy when a replica's TLS handshake was cut through one. A proxy in HTTPS_PROXY carries the
+// replica dial; one that cuts TLS makes the handshake fail, and the certificate check is then never reached.
+func proxyHint(err error) string {
+	if err == nil || !strings.Contains(err.Error(), "authentication handshake failed") {
+		return ""
+	}
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		if os.Getenv(k) != "" {
+			return " (the dial went through the proxy in " + k + ", which cut the TLS handshake; a proxy must pass the replica's TLS through)"
+		}
+	}
+	return ""
 }

@@ -87,7 +87,8 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]\n" +
+			"replicas are reached over TLS and checked against the provider's key; HTTPS_PROXY is honoured, and a proxy that cuts the TLS handshake is named in the error")
 	}
 	switch args[0] {
 	case "receive":
