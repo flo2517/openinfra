@@ -4946,14 +4946,17 @@ fn unsafe_effective_uid() -> u32 {
 /// /tmp may hold the folder, but only when the folder already exists and is root's.
 /// A folder that does not exist yet is made by `make_vm_folder`, with an explicit 0755.
 pub(crate) fn check_vm_folder(folder: &std::path::Path) -> Result<(), ExecutorError> {
-    check_vm_folder_below(folder, std::path::Path::new("/"))
+    check_vm_folder_below(folder, std::path::Path::new("/"), 0)
 }
 
 /// The walk of `check_vm_folder`, starting at `from`: the parts above `from` are not checked.
 /// Only the tests start below `/`, because /tmp, where they keep their folders, is sticky.
+/// `owner` is the uid each checked part must belong to: root for the Agent, the test's own
+/// account for the tests, which run as an ordinary user on CI.
 fn check_vm_folder_below(
     folder: &std::path::Path,
     from: &std::path::Path,
+    owner: u32,
 ) -> Result<(), ExecutorError> {
     use std::os::unix::fs::MetadataExt as _;
     use std::path::{Component, PathBuf};
@@ -5011,9 +5014,9 @@ fn check_vm_folder_below(
                     folder.display()
                 ));
             }
-            if meta.uid() != 0 {
+            if meta.uid() != owner {
                 return refuse(format!(
-                    "the VM folder {} is owned by uid {}, not root",
+                    "the VM folder {} is owned by uid {}, not uid {owner}",
                     folder.display(),
                     meta.uid()
                 ));
@@ -5061,9 +5064,9 @@ fn check_vm_folder_below(
                 prefix.display()
             ));
         }
-        if meta.uid() != 0 {
+        if meta.uid() != owner {
             return refuse(format!(
-                "{} on the path to the VM folder is owned by uid {}, not root",
+                "{} on the path to the VM folder is owned by uid {}, not uid {owner}",
                 prefix.display(),
                 meta.uid()
             ));
@@ -5079,13 +5082,11 @@ fn check_vm_folder_below(
     Ok(())
 }
 
-/// VH86: makes the VM folder, and any missing parent, with an explicit 0755 (not the umask).
+/// VH86: makes the VM folder with an explicit 0755 (not the umask). Its parent must exist:
+/// `check_vm_folder` refuses a missing parent, so none is made here.
 pub(crate) fn make_vm_folder(folder: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(folder)
+    std::fs::DirBuilder::new().mode(0o755).create(folder)
 }
 
 /// the VM backend hands each VM's files to the VMM account, which only root can do.
@@ -5106,136 +5107,164 @@ mod vm_folder_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    // a scratch tree under /tmp: /tmp is sticky, so the tests keep their own folder below it
-    fn scratch(name: &str) -> PathBuf {
-        let dir = base().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        dir
+    /// The test's own account: the folders it makes belong to it, root or not.
+    fn me() -> u32 {
+        unsafe_effective_uid()
+    }
+
+    /// A scratch base for one test, made 0755 and removed when the test ends. The walk starts
+    /// here, not at /tmp, which is sticky and writable by others.
+    struct Base(PathBuf);
+    impl Base {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vh86-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Base(dir)
+        }
+        fn folder(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn check(&self, folder: &std::path::Path) -> Result<(), ExecutorError> {
+            check_vm_folder_below(folder, &self.0, me())
+        }
+        fn refused(&self, folder: &std::path::Path, text: &str) {
+            let error = self.check(folder).expect_err("the folder must be refused");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
     fn mode(path: &std::path::Path, bits: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     }
-    fn refused(folder: &std::path::Path, text: &str) {
-        let error = check_vm_folder_below(folder, &base()).expect_err("the folder must be refused");
-        assert!(error.to_string().contains(text), "{error}");
-    }
-    fn allowed(folder: &std::path::Path) -> Result<(), ExecutorError> {
-        check_vm_folder_below(folder, &base())
-    }
-    // each test's own base, a root-owned 0755 folder made for it (see `scratch`)
-    fn base() -> PathBuf {
-        std::env::temp_dir().join(format!("vh86-base-{}", std::process::id()))
-    }
 
     #[test]
     fn a_missing_folder_under_a_closed_parent_is_allowed_and_made_at_0755() {
-        let dir = scratch("missing");
-        let folder = dir.join("vm-sockets");
-        assert!(allowed(&folder).is_ok());
+        let base = Base::new("missing");
+        let folder = base.folder("vm-sockets");
+        assert!(base.check(&folder).is_ok());
         make_vm_folder(&folder).unwrap();
         let made = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
         assert_eq!(made, 0o755);
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_parent_is_refused() {
+        let base = Base::new("no-parent");
+        base.refused(&base.folder("gone/vm-sockets"), "does not exist");
     }
 
     #[test]
     fn a_parent_writable_by_others_is_refused() {
-        let dir = scratch("open-parent");
-        mode(&dir, 0o777);
-        refused(&dir.join("vm-sockets"), "writable by its group or others");
-        let _ = std::fs::remove_dir_all(&dir);
+        let base = Base::new("open-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o777);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
     }
 
     #[test]
     fn a_parent_writable_by_its_group_is_refused() {
-        let dir = scratch("group-parent");
-        mode(&dir, 0o775);
-        refused(&dir.join("vm-sockets"), "writable by its group or others");
-        let _ = std::fs::remove_dir_all(&dir);
+        let base = Base::new("group-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o775);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
     }
 
     #[test]
     fn a_folder_writable_by_its_group_is_refused() {
-        let dir = scratch("group-folder");
-        let folder = dir.join("vm-sockets");
+        let base = Base::new("group-folder");
+        let folder = base.folder("vm-sockets");
         std::fs::create_dir(&folder).unwrap();
         mode(&folder, 0o775);
-        refused(&folder, "writable by its group or others");
-        let _ = std::fs::remove_dir_all(&dir);
+        base.refused(&folder, "writable by its group or others");
     }
 
     #[test]
     fn a_link_as_the_folder_is_refused_and_not_followed() {
-        let dir = scratch("link");
-        let target = scratch("target");
-        let link = dir.join("vm-link");
+        let base = Base::new("link");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        refused(&link, "is a link");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&target);
+        base.refused(&link, "is a link");
     }
 
     #[test]
     fn a_link_with_a_trailing_slash_is_refused() {
-        let dir = scratch("link-slash");
-        let target = scratch("target-slash");
-        let link = dir.join("vm-link");
+        let base = Base::new("link-slash");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        refused(&PathBuf::from(format!("{}/", link.display())), "is a link");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&target);
+        base.refused(&PathBuf::from(format!("{}/", link.display())), "is a link");
     }
 
     #[test]
     fn a_link_in_the_middle_of_the_path_is_refused() {
-        let dir = scratch("link-middle");
-        let target = scratch("target-middle");
-        let link = dir.join("hop");
+        let base = Base::new("link-middle");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("hop");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        refused(&link.join("vm-sockets"), "is a link on the path");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&target);
+        base.refused(&link.join("vm-sockets"), "is a link on the path");
     }
 
     #[test]
     fn a_file_in_place_of_the_folder_is_refused() {
-        let dir = scratch("file");
-        let file = dir.join("vm-sockets");
+        let base = Base::new("file");
+        let file = base.folder("vm-sockets");
         std::fs::write(&file, b"x").unwrap();
-        refused(&file, "not a directory");
-        let _ = std::fs::remove_dir_all(&dir);
+        base.refused(&file, "not a directory");
     }
 
     #[test]
     fn a_relative_path_or_a_dot_part_is_refused() {
-        refused(std::path::Path::new("vm-sockets"), "not an absolute path");
-        refused(std::path::Path::new("/tmp/../etc/vm"), "a . or .. part");
+        let error = check_vm_folder(std::path::Path::new("vm-sockets")).expect_err("relative");
+        assert!(
+            error.to_string().contains("not an absolute path"),
+            "{error}"
+        );
+        let error = check_vm_folder(std::path::Path::new("/tmp/../etc/vm")).expect_err("dot part");
+        assert!(error.to_string().contains("a . or .. part"), "{error}");
     }
 
     #[test]
-    fn a_folder_under_a_sticky_parent_is_allowed_only_when_it_exists_and_is_root_owned() {
-        let dir = scratch("sticky");
-        mode(&dir, 0o1777);
-        let folder = dir.join("vm-sockets");
+    fn a_folder_under_a_sticky_parent_is_allowed_only_when_it_exists_and_is_owned_by_the_owner() {
+        let base = Base::new("sticky");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o1777);
+        let folder = parent.join("vm-sockets");
         // the parent is sticky: a folder that does not exist yet is refused
-        refused(&folder, "writable by its group or others");
+        base.refused(&folder, "writable by its group or others");
         std::fs::create_dir(&folder).unwrap();
         mode(&folder, 0o755);
-        assert!(allowed(&folder).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(base.check(&folder).is_ok());
     }
 
     #[test]
-    fn a_folder_inside_another_accounts_folder_is_refused_when_root_runs_the_test() {
+    fn a_folder_owned_by_another_account_is_refused() {
         if unsafe_effective_uid() != 0 {
-            return; // needs root to hand a folder to another account
+            return; // handing a folder to another account needs root
         }
-        let dir = scratch("other-account");
-        std::os::unix::fs::chown(&dir, Some(1000), None).unwrap();
-        refused(&dir.join("vm-sockets"), "owned by uid 1000");
-        let _ = std::fs::remove_dir_all(&dir);
+        let base = Base::new("other-account");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::chown(&folder, Some(1000), None).unwrap();
+        base.refused(&folder, "owned by uid 1000");
     }
 }
 
