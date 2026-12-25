@@ -55,6 +55,11 @@ refuses to deploy until the policy is loaded on the Docker host.
   ranges with `PROVIDER_AGENT_WORKLOAD_ALLOW` in `.env` (comma-separated CIDRs).
 - **Agent run natively:** `sudo openinfra-agent network-policy apply --watch 10`, under your service
   manager. `--allow CIDR` (repeatable) opens a range; `network-policy print` shows the rules.
+- **A VM host needs the watcher to keep running.** It is a permanent service that restarts on failure
+  (for example `Restart=always` in systemd). A one-shot `apply` followed by a flush of the nftables
+  ruleset stops the VMs: the Agent shuts a VM down when its isolation rules are gone, and keeps the
+  VM's disk. Start the Agent after the watcher has loaded the rules; a VM started while they are
+  missing is refused with a message that names the missing table, and the start is retried.
 - **Check:** `openinfra-agent doctor` prints `Network isolation: OK`.
 
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`). It pulls it at
