@@ -75,15 +75,38 @@ pub struct Meter {
 
 impl Meter {
     pub fn record(&mut self, rec: InvocationRecord) -> Result<(), MeterError> {
+        Self::check_caps(&rec)?;
+        self.reserve(rec.lease_id, rec.nonce)?;
+        self.bill(rec)
+    }
+
+    /// Takes a nonce before the target runs, so two calls with one nonce cannot both run.
+    /// A refused call takes no nonce.
+    pub fn reserve(&mut self, lease_id: u64, nonce: [u8; 16]) -> Result<(), MeterError> {
+        if self.seen.insert((lease_id, nonce), ()).is_some() {
+            return Err(MeterError::Duplicate);
+        }
+        Ok(())
+    }
+
+    /// Forgets the nonces of a lease that has ended: no call can reach it after that.
+    pub fn forget_lease(&mut self, lease_id: u64) {
+        self.seen.retain(|(lease, _), _| *lease != lease_id);
+    }
+
+    fn check_caps(rec: &InvocationRecord) -> Result<(), MeterError> {
         if rec.duration_ms > MAX_DURATION_MS {
             return Err(MeterError::DurationTooLong(rec.duration_ms));
         }
         if rec.memory_mb > MAX_MEMORY_MB {
             return Err(MeterError::MemoryTooLarge(rec.memory_mb));
         }
-        if self.seen.insert((rec.lease_id, rec.nonce), ()).is_some() {
-            return Err(MeterError::Duplicate);
-        }
+        Ok(())
+    }
+
+    /// Adds one completed call to the period totals. The nonce must be reserved first.
+    pub fn bill(&mut self, rec: InvocationRecord) -> Result<(), MeterError> {
+        Self::check_caps(&rec)?;
         let t = self.totals.entry(rec.lease_id).or_insert(PeriodSummary {
             lease_id: rec.lease_id,
             invocations: 0,
