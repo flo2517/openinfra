@@ -696,3 +696,21 @@ text says how the client uses it, and the client had no call. This amendment wri
 
 Unchanged: the node accepts a dead-letter only with the hash of the entry it stores (Amendment 5, QA3b); a repeated settle is
 idempotent; a sequence the consumer acknowledged cannot be dead-lettered (Amendment 5).
+
+## Amendment 8: the owner states the size, and a replica admits a queue only with room (Proposed, 2026-12-25)
+
+The owner's signed policy states `max_bytes`, the most the queue may hold on each replica. It is part of the canonical policy,
+so the commitment on chain covers it, and it needs no runtime change. `max_bytes` counts each entry as stored, with its signatures: about 3.6 KB for an entry of a few bytes of payload, so a queue of small messages fills much faster than its message count suggests. A bundle that states no size is refused. There is no
+default size: the 1 GiB of the store's own default never applies on a node. The bundle format changes with this field, so an
+older bundle, which states no size, is refused at admission with a clear message; no compatibility code is kept.
+
+Each node has two settings of its own: the most it accepts for one queue, and the most for all queues together, counting what it
+has promised. It admits a queue only if both hold once it is added, and it says no at admission, before the first entry is
+stored (`ResourceExhausted`, naming the limit). A lower size from a later bundle stops new entries only; it never deletes
+unacknowledged entries. A raised size needs room in the node's total. At start-up, a node that does not have room for one queue refuses that queue by name and does not serve it; it serves the
+others. A queue it already holds and is lowered below its entries stays open for reads and acknowledgements, and new entries
+to it are refused.
+
+A replica that is full does not vote in a send: a send needs its write quorum W of durable confirmations, and it never counts
+fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
+repair backoff, and the stored entries stay. Space comes back as entries are acknowledged and retention removes them.

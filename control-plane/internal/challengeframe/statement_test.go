@@ -18,6 +18,8 @@ const statementVector = "testdata/statement-wire.json"
 type statementVec struct {
 	ProviderSeedHex string `json:"provider_seed_hex"`
 	GenesisHex      string `json:"genesis_hex"`
+	AccountHex      string `json:"account_hex"`
+	Rotations       uint64 `json:"rotations"`
 	GatewaySeedHex  string `json:"gateway_seed_hex"`
 	GatewayHex      string `json:"gateway_account_hex"`
 	Lease           uint64 `json:"lease"`
@@ -40,11 +42,14 @@ func buildVector(t *testing.T) statementVec {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := providerkey.Sign(key, genesis)
+	var account [32]byte
+	copy(account[:], bytes.Repeat([]byte{0x22}, 32))
+	const rotations = 0
+	s, err := providerkey.SignV2(key, genesis, account, rotations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stmt, err := providerkey.Encode(s)
+	stmt, err := providerkey.EncodeV2(s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +71,8 @@ func buildVector(t *testing.T) statementVec {
 	return statementVec{
 		ProviderSeedHex: hex.EncodeToString(pseed),
 		GenesisHex:      hex.EncodeToString(genesis[:]),
+		AccountHex:      hex.EncodeToString(account[:]),
+		Rotations:       rotations,
 		GatewaySeedHex:  hex.EncodeToString(gseed),
 		GatewayHex:      hex.EncodeToString(gwAcct[:]),
 		Lease:           req.Lease,
@@ -109,14 +116,16 @@ func TestStatementVectorRoundTrip(t *testing.T) {
 		t.Fatal("the vector's fingerprint is not BLAKE2b-256 of its composite key")
 	}
 	stmtBytes, _ := hex.DecodeString(v.StatementHex)
-	st, err := providerkey.Decode(stmtBytes)
+	st, err := providerkey.DecodeV2(stmtBytes)
 	if err != nil {
 		t.Fatalf("decode statement: %v", err)
 	}
-	var genesis [32]byte
+	var genesis, account [32]byte
 	gb, _ := hex.DecodeString(v.GenesisHex)
 	copy(genesis[:], gb)
-	if _, err := providerkey.Verify(st, st.Ed25519, genesis); err != nil {
+	ab, _ := hex.DecodeString(v.AccountHex)
+	copy(account[:], ab)
+	if _, err := providerkey.VerifyV2(st, providerkey.ChainKey{Present: st.Ed25519, Rotations: v.Rotations}, genesis, account); err != nil {
 		t.Fatalf("the vector statement does not verify: %v", err)
 	}
 	reqBytes, _ := hex.DecodeString(v.RequestHex)

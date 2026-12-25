@@ -118,7 +118,7 @@ func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, consumer [
 		}
 		// Each node gets its own lease, for its own provider (QG64).
 		leases := fakeLeases{consumer: consumer, provider: provider, holders: holders}
-		node, store, err := openNode(nodeSetup{
+		node, store, err := openNode(nodeSetup{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 			PresentKey: func(_ context.Context, account [32]byte) ([32]byte, error) { return account, nil },
 			ListenAddr: "127.0.0.1:0", StoreDir: filepath.Join(dir, "store"), StateDir: stateDir,
 			ReplayDir: filepath.Join(dir, "replay"), Genesis: genesis, Provider: provider,
@@ -257,7 +257,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
 		Owner: owner, Producers: [][]byte{producerKey.PublicKey()}, Consumers: [][32]byte{consumer}}
 	policyHash, err := tenantclient.PolicyHash(policy)
 	if err != nil {

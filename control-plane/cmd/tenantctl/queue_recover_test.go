@@ -45,12 +45,12 @@ func startReplica(t *testing.T, consumer, genesis, provider [32]byte, producers 
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	node, err := queuenode.New(queuenode.Config{
+	node, err := queuenode.New(queuenode.Config{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: store, Leases: queueLeases{consumer: consumer},
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			AdmittedAt: 1 << 62,
-			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3,
+			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
 				Owner: [32]byte{1}, Producers: producers, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: heightHead{h: h},
