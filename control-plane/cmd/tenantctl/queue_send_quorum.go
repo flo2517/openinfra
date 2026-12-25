@@ -361,7 +361,7 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 				reason = "no answer within the replica timeout, not counted"
 			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
-				reason = err.Error()
+				reason = err.Error() + proxyHint(err)
 			}
 			missing = append(missing, fmt.Sprintf("%s (%s)", r.Name, reason))
 		}
