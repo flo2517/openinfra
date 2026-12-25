@@ -678,17 +678,20 @@ async fn handle_pause() -> Result<()> {
     agent_core::pause::pause(state_path)
         .map_err(|error| anyhow::anyhow!("nothing is paused, the pause was not saved: {error}"))?;
     println!("Paused: this Agent offers nothing until `resume`, also after a restart. Workloads already placed run on.");
+    // A retry of the withdrawal is sent only while the pause is still in place (a `resume` during the wait stops it).
+    let still_paused = || agent_core::pause::is_paused(state_path).unwrap_or(false);
     let withdrawn = async {
         let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
         let account = chain_account_from_identity(&identity).await?;
         let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
         let timing = agent_chain::submit::SubmitTiming::default();
         anyhow::Ok(
-            agent_chain::offer::withdraw_and_confirm(
+            agent_chain::offer::withdraw_and_confirm_while(
                 verifier.as_ref(),
                 &identity,
                 &account,
                 &timing,
+                &still_paused,
             )
             .await?,
         )
@@ -699,8 +702,8 @@ async fn handle_pause() -> Result<()> {
         }
         Ok(false) => println!("The finalized chain carries no offer of this provider."),
         Err(error) => anyhow::bail!(
-            "the pause is saved, but the offer may still stand on the chain: {error}. An Agent \
-             running in verify or pull mode withdraws it by itself; otherwise run `pause` again"
+            "the offer may still stand on the chain: {error}. If the pause is still in place, run \
+             `pause` again; a running Agent in verify or pull mode also withdraws it on its own loop"
         ),
     }
     Ok(())
@@ -1860,11 +1863,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             // declared total capacity, which the Control Plane's old
             // reconciler also took from the join-time report.
             match storage::host_inventory(&inventory_manager, &config) {
-                Ok(inventory) => agent_chain::offer::spawn_offer_loop(
+                Ok(inventory) => agent_chain::offer::spawn_offer_loop_live(
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    inventory_offer(&config, &inventory),
+                    offer_reader(&config, &inventory),
                     Arc::clone(&local_state),
                     config.executor.state_path.clone(),
                     probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
@@ -1941,18 +1944,24 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let heartbeat_state = Arc::clone(&local_state);
     let heartbeat_allowlist = validator_allowlist.clone();
     let heartbeat_disconnect_state = disconnect_state.clone();
+    let heartbeat_chain = chain_verifier.clone();
     tokio::spawn(async move {
         // Consecutive joins again that did not end in a stored certificate.
         let mut rejoin_attempts: u32 = 0;
         loop {
-            match report_heartbeat_with_state(
-                &heartbeat_config,
-                dev,
-                &heartbeat_state,
-                &heartbeat_allowlist,
-            )
-            .await
-            {
+            // An expired leaf is not sent to the Control Plane, whose answer would never come back.
+            let outcome = if leaf_expired_on_this_clock(&heartbeat_state) {
+                Err(anyhow::Error::new(LeafExpired))
+            } else {
+                report_heartbeat_with_state(
+                    &heartbeat_config,
+                    dev,
+                    &heartbeat_state,
+                    &heartbeat_allowlist,
+                )
+                .await
+            };
+            match outcome {
                 Ok(()) => {
                     // The count restarts only when a heartbeat is accepted: a
                     // join that stored a certificate the Control Plane then
@@ -1975,19 +1984,26 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                              reconnected"
                         );
                     }
-                    // The Control Plane refused this Agent's certificate, not
-                    // its own fault. The Agent joins again by itself, on a growing
-                    // jittered wait, and stores the new leaf in the state it holds
-                    // open. Containers that run are not touched by a join.
+                    // The Control Plane refused this Agent's certificate, or the
+                    // certificate has run out on this Agent's clock, not
+                    // this Agent's own fault. The Agent joins again by itself, on a
+                    // growing jittered wait, and stores the new leaf in the state it
+                    // holds open. Containers that run are not touched by a join.
                     if asks_to_join_again(&error) {
                         let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
                         rejoin_attempts = rejoin_attempts.saturating_add(1);
                         warn!(
                             wait_secs = delay.as_secs(),
-                            "the Control Plane refused this Agent's certificate: joining again"
+                            "this Agent's certificate was refused or has expired: joining again"
                         );
                         tokio::time::sleep(delay).await;
-                        match join_with_state(dev, Some(heartbeat_state.as_ref())).await {
+                        match join_with_state(
+                            dev,
+                            Some(heartbeat_state.as_ref()),
+                            heartbeat_chain.clone(),
+                        )
+                        .await
+                        {
                             Ok(()) => info!("joined again: the new certificate is stored"),
                             Err(error) => {
                                 error!(%error, "joining again failed; the next heartbeat asks again");
@@ -2184,82 +2200,136 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-    let holding = if config.executor.vm_enabled {
-        Vec::new()
-    } else {
-        agent_executor::vm::vms_holding_capacity(&local_state)?
-    };
-    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
-        || !holding.is_empty()
-    {
-        let connected = if config.executor.vm_enabled {
-            agent_executor::vm::VmExecutor::connect(
-                Arc::clone(&local_state),
-                config.executor.clone(),
-            )
-            .await
-        } else {
-            agent_executor::vm::VmExecutor::connect_stop_only(
-                Arc::clone(&local_state),
-                config.executor.clone(),
-            )
-            .await
-        };
-        match connected {
-            Ok(vm) => Some(Arc::new(vm)),
-            Err(error) => {
-                error!(
-                    %error,
-                    ?holding,
-                    "the VM executor could not start: these VMs may still run, unmanaged; the containers go on and no VM is taken"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    match &vm_executor {
-        Some(vm) => {
-            let lease_expiry_vm = Arc::clone(vm);
-            tokio::spawn(async move {
-                loop {
-                    // Before the lease pass, which then sees what runs.
-                    if let Err(error) = lease_expiry_vm.recheck_lost().await {
-                        error!(%error, "could not look again at the lost VMs");
-                    }
-                    match lease_expiry_vm
-                        .enforce_lease_expiry(std::time::SystemTime::now())
-                        .await
-                    {
-                        Ok(stopped) if !stopped.is_empty() => {
-                            info!(?stopped, "stopped VM workloads past their lease_end");
-                        }
-                        Ok(_) => {}
+    // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
+    let holding =
+        agent_executor::vm::vms_holding_capacity(&local_state, &config.executor.vm_sockets_dir)?;
+    // VH49: the VM executor is bound when it comes up. Until then, a VM request is refused with its
+    // final reason, and the start is retried at each pass: an isolation table or a firmware that
+    // appears after the Agent started is enough to bring the VMs under control.
+    let late_vm = agent_executor::LateVmExecutor::default();
+    if config.executor.vm_enabled || !holding.is_empty() {
+        let vm_settings = config.executor.clone();
+        let vm_sockets_dir = config.executor.vm_sockets_dir.clone();
+        let vm_state = Arc::clone(&local_state);
+        let late = late_vm.clone();
+        let vm_option_on = config.executor.vm_enabled;
+        // VH53: the VM executor the lease pass follows. It is replaced in place when the full start
+        // succeeds, so the lease pass runs once, whichever executor is bound.
+        let current_vm: Arc<std::sync::Mutex<Option<Arc<agent_executor::vm::VmExecutor>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let lease_loop_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(async move {
+            let mut first = true;
+            let mut stop_only_bound = false;
+            loop {
+                if !first {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+                first = false;
+                // VH54: a state that cannot be read is a failed pass, not "no VM left".
+                let holding =
+                    match agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir) {
+                        Ok(holding) => holding,
                         Err(error) => {
-                            error!(%error, "VM lease-expiry enforcement pass failed");
+                            warn!(%error, "cannot read the VM records; this pass is retried");
+                            continue;
+                        }
+                    };
+                if !vm_option_on && holding.is_empty() {
+                    // The option is off and no VM is left: nothing to start or to retry.
+                    return;
+                }
+                let start = if vm_option_on {
+                    agent_executor::vm::VmExecutor::connect(
+                        Arc::clone(&vm_state),
+                        vm_settings.clone(),
+                    )
+                    .await
+                } else {
+                    agent_executor::vm::VmExecutor::connect_stop_only(
+                        Arc::clone(&vm_state),
+                        vm_settings.clone(),
+                    )
+                    .await
+                };
+                let bind = |vm: Arc<agent_executor::vm::VmExecutor>| {
+                    late.set(Arc::clone(&vm) as Arc<dyn agent_api::Executor>);
+                    *current_vm.lock().expect("current VM lock") = Some(vm);
+                    if !lease_loop_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let current = Arc::clone(&current_vm);
+                        tokio::spawn(async move {
+                            loop {
+                                let vm = current.lock().expect("current VM lock").clone();
+                                if let Some(vm) = vm {
+                                    if let Err(error) = vm.recheck_lost().await {
+                                        error!(%error, "could not look again at the lost VMs");
+                                    }
+                                    match vm
+                                        .enforce_lease_expiry(std::time::SystemTime::now())
+                                        .await
+                                    {
+                                        Ok(stopped) if !stopped.is_empty() => {
+                                            info!(
+                                                ?stopped,
+                                                "stopped VM workloads past their lease_end"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            error!(%error, "VM lease-expiry enforcement pass failed");
+                                        }
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                            }
+                        });
+                    }
+                };
+                match start {
+                    Ok(vm) => {
+                        let vm = Arc::new(vm);
+                        let full = vm_option_on;
+                        bind(vm);
+                        // VH55: with the option off, the stop-only executor is bound once and the task ends;
+                        // looping would bind a new one every pass beside the lease pass.
+                        if full {
+                            VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+                            info!("the VM backend is up");
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        error!(
+                            %error,
+                            ?holding,
+                            "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
+                        );
+                        // VH53: VMs left while the full start fails are still followed: a stop-only
+                        // executor takes their lease ends, and the full start is retried.
+                        if vm_option_on && !holding.is_empty() && !stop_only_bound {
+                            match agent_executor::vm::VmExecutor::connect_stop_only(
+                                Arc::clone(&vm_state),
+                                vm_settings.clone(),
+                            )
+                            .await
+                            {
+                                Ok(vm) => {
+                                    bind(Arc::new(vm));
+                                    stop_only_bound = true;
+                                    warn!(?holding, "the VM start failed: these VMs are followed by a stop-only executor until it succeeds");
+                                }
+                                Err(error) => {
+                                    error!(%error, ?holding, "these VMs may still run, unmanaged by this Agent until the start succeeds");
+                                }
+                            }
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(15)).await;
                 }
-            });
-        }
-        None if !holding.is_empty() => {
-            let state = Arc::clone(&local_state);
-            tokio::spawn(async move {
-                loop {
-                    if let Ok(left) = agent_executor::vm::vms_holding_capacity(&state) {
-                        if !left.is_empty() {
-                            error!(?left, "VMs may still run and no VM executor manages them; their leases are not ended by this Agent");
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                }
-            });
-        }
-        None => {}
+            }
+        });
     }
-    let vm_executor = vm_executor;
+    let vm_executor: Option<Arc<dyn agent_api::Executor>> =
+        Some(Arc::new(late_vm.clone()) as Arc<dyn agent_api::Executor>);
     // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
     // FN7: delivered and restored functions wait here until their image is fetched and pulled.
     let pending_ties = Arc::new(agent_api::functionsweep::PendingTies::default());
@@ -2269,7 +2339,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let docker_for_resume = Arc::clone(&docker_executor);
     let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
         docker_executor,
-        vm_executor.map(|vm| vm as Arc<dyn Executor>),
+        vm_executor,
         Arc::clone(&local_state),
     ));
     // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
@@ -3465,13 +3535,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    join_with_state(dev, None).await
+    join_with_state(dev, None, None).await
 }
 
 /// The join. A daemon that already holds the state open passes its handle in
 ///: a second open is refused while that lock is held, and the issued
 /// leaf then goes into the daemon's own state, where the heartbeat reads it.
-async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<()> {
+async fn join_with_state(
+    dev: bool,
+    open_state: Option<&LocalState>,
+    daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+) -> Result<()> {
     let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -3584,7 +3658,9 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
 
     // The join reads its genesis, key in force and counter from this Agent's own chain in every chain mode; the
     // Control Plane's answer is never a source (formats §3). The verifier is built on first use inside the loop.
-    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = None;
+    // A join that runs inside the daemon reuses the daemon's light client: a second one walks from genesis
+    // again, up to 600 s per try, while the heartbeat loop waits. A join with no daemon builds its own.
+    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = daemon_chain;
     // The join always sends a TLS key (formats §3).
     let join_tls_key = join_tls_public_key(bootstrap.as_ref())?;
     let own_key: [u8; 32] = public_key
@@ -4077,8 +4153,37 @@ fn is_passing_join_fault(status: &tonic::Status) -> bool {
 const JOIN_AGAIN_TRAILER: &str = "openinfra-refusal";
 const JOIN_AGAIN_VALUE: &str = "join-again";
 
-/// Whether a failed heartbeat asks this Agent to join again by itself.
+/// This Agent's own leaf certificate has run out by its own clock. The TLS handshake then fails with no answer
+/// from the Control Plane, so no trailer can come back: the Agent joins again by itself, on the same waits as a refusal.
+#[derive(Debug)]
+struct LeafExpired;
+
+impl std::fmt::Display for LeafExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this Agent's certificate has expired on its own clock")
+    }
+}
+
+impl std::error::Error for LeafExpired {}
+
+/// Whether the stored leaf has run out by this Agent's own clock. Nothing stored, or a leaf that cannot be read,
+/// is left to the heartbeat, which reports it as it does now.
+fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
+    let Ok(Some(leaf)) = state.leaf_certificate() else {
+        return false;
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
+}
+
+/// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
+/// trailer, or the Agent's own expired leaf.
 fn asks_to_join_again(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<LeafExpired>().is_some() {
+        return true;
+    }
     error.downcast_ref::<tonic::Status>().is_some_and(|status| {
         status
             .metadata()
@@ -4129,6 +4234,22 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
+/// VH50: the offer is read at each pass, since the VM backend may start after the Agent did.
+fn offer_reader(
+    config: &AgentConfig,
+    inventory: &agent_inventory::SystemResources,
+) -> impl Fn() -> agent_chain::offer::DesiredOffer + Send + 'static {
+    // Everything but the VM backend's state is fixed for the Agent's life.
+    let base = inventory_offer(config, inventory);
+    let vm_capable = inventory.virtualization_capable && config.executor.vm_enabled;
+    move || {
+        let mut offer = base.clone();
+        offer.virtualization_capable =
+            vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
+        offer
+    }
+}
+
 fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
@@ -4138,7 +4259,10 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        inventory.virtualization_capable,
+        // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        inventory.virtualization_capable
+            && config.executor.vm_enabled
+            && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
     );
     // Offer GPUs only if this Agent would actually pass them through.
     if !config.executor.gpu_passthrough {
@@ -4491,12 +4615,27 @@ async fn handle_replica_certificate(
     Ok(())
 }
 
-fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
+async fn handle_provider_key_statement(
+    genesis_hex: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
     let config = load_config()?;
     let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
-    let statement = agent_core::provider_key_statement::sign_statement(&key, &genesis)?;
+    // Version 2 binds the account and the counter, both read with the key in force at one finalized head.
+    let chain = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    if chain.signing_genesis_hash().await? != genesis {
+        anyhow::bail!("the genesis hash given is not this chain's genesis hash");
+    }
+    let account = chain_account_from_identity(&identity).await?;
+    let own: [u8; 32] = key.public_key()[..32].try_into()?;
+    let (present, rotations) = agent_chain::rotation::key_in_force(&*chain, &account).await?;
+    if present != own {
+        anyhow::bail!("this Agent's key is not the key in force for its account on this chain, so it cannot make a statement");
+    }
+    let statement =
+        agent_core::provider_key_statement::sign_statement_v2(&key, &genesis, &account, rotations)?;
     match out {
         Some(path) => {
             use std::io::Write;
@@ -4926,7 +5065,10 @@ fn resource_capability(
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        virtualization_capable: inventory.virtualization_capable,
+        // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        virtualization_capable: inventory.virtualization_capable
+            && config.executor.vm_enabled
+            && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
         // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
         // Sent only as enumerated by the Agent; a discovery error is logged and
         // sent as zero devices (fail closed), never as a guess.
@@ -5769,7 +5911,7 @@ async fn main() -> Result<()> {
         } => handle_init(chain_spec, chain_mode).await?,
         Commands::Doctor => handle_doctor().await?,
         Commands::ProviderKeyStatement { genesis_hex, out } => {
-            handle_provider_key_statement(&genesis_hex, out.as_deref())?
+            handle_provider_key_statement(&genesis_hex, out.as_deref()).await?
         }
         Commands::ReplicaCertificate {
             genesis_hex,
@@ -7471,6 +7613,14 @@ mod join_probe_order {
         }
     }
 
+    // An expired leaf asks for a join again too, though no trailer can come back for it.
+    #[test]
+    fn an_expired_own_leaf_asks_to_join_again() {
+        assert!(super::asks_to_join_again(&anyhow::Error::new(
+            super::LeafExpired
+        )));
+    }
+
     #[test]
     fn a_join_again_refusal_is_recognised_only_by_its_trailer() {
         use super::{asks_to_join_again, JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
@@ -7539,3 +7689,7 @@ mod join_probe_order {
         }
     }
 }
+
+/// VH50: set once the VM backend has started. An offer or a capability says VM-capable only with
+/// the option on AND this set, so a provider whose backend has not come up says so.
+pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

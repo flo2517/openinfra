@@ -210,3 +210,23 @@ a round. A round takes one submission per assigned validator.
   three of them; with three or four, within the range of all but any one.
 - **Who counts.** Unchanged: rewards, the stake hold and ADR-018 §2 follow the
   submissions left after dropping one lowest and one highest.
+
+## Amendment 3: a silent seat counts for the score held (Accepted 2026-12-24 by the repository owner)
+
+- **Score.** A round's score is the median over its whole committee. A seat
+  that did not submit counts for the score the provider already has. With an
+  even number of seats it is still the mean of the two middle ones, rounded
+  down (Amendment 2).
+- **What holds.** In a committee of five, three seats that agree set the score,
+  whether or not the other two submit. Two seats never move it past both the
+  score held and every other submission. With two seats silent, one
+  submission at the score held is enough to keep it.
+- **When a round closes.** Unchanged (Amendment 2): `MinQuorum` stays 3.
+- **Storage challenges.** Whether a round of a challenge window is passed or
+  failed (ADR-080 §4) is read from the median of the submissions alone. A
+  silent seat counts for nothing there: it observed nothing.
+- **Why not a quorum of 4.** A round would then need four seats, so any two
+  seats could keep it from closing, and with it the score from changing. With
+  this rule two silent seats stop nothing.
+- **Cost.** With seats missing, the score moves less in that round when the
+  submissions differ. A validator that submits earns the same.

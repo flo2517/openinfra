@@ -545,7 +545,7 @@ Not yet tested, and required before code merges (BR6): the algorithms of item 6;
 Status: Proposed. Accepting it is the coordinator's under the owner's delegation, except anything about access from outside a provider's network, which stays with the owner.
 
 What ADRs 058, 065 and 075 already say, which this amendment keeps:
-- Section 3 (Reachability): reachable only from the tenant's own workloads, on a network that belongs to that tenant alone; no port published to the host; the Agent reports the database as "private, same provider network only".
+- Section 3 (Reachability): reachable only from the tenant's own workloads, on a network that belongs to that tenant alone; no port published to the host. The sentence "private, same provider network only" that section 3 and Amendment 3 section 3 give for the report is changed by decision 5 of this amendment.
 - ADR-065 section 1: a network is a set of leases the tenant signs in with `join_network`; a lease in no network has no tunnel; a lease gets a slot when it joins; a terminal lease leaves through the existing hook.
 - Section 4 (server key): unchanged. The server key is the database's identity for the tenant's clients.
 - ADR-058 "Out of scope": endpoint naming and DNS stay with ADR-012 section 5 and ADR-020.
@@ -555,11 +555,29 @@ Decision:
 2. `tenantctl` prints the connection string from the helper `tenantdbkeys.ConnectionString`. The string gives the name written in the server's certificate and the private address separately. A client connects to the address and checks the certificate against that name. The address alone would fail the check, and a check weakened to pass it is not allowed.
 3. The first version has one server only. There is no failover in this amendment, so no client finds a new primary. The old and the new server would hold the same key, and the certificate cannot tell them apart, and the chain record holds no address. Failover needs its own amendment.
 4. Access from outside the network, such as a customer's laptop, is not decided here. It needs the owner's decision, and no path to it is built.
+5. The Agent's report changes. It reports the database as "private, on the tenant's network", with the tenant's leases that share the network listed as the peers that can reach it. The mesh is off by default. Without the mesh the database works on the local network only: the containers of the same host, and nothing else. Section 3's "same provider network only" no longer describes the database once the mesh is on.
 
 Security notes, for the reviewer:
 - Membership is the tenant's signature only. A provider cannot join a lease to a network for the tenant.
-- A provider of another lease in the same network can reach the database too. ADR-065 puts every lease of the network on one overlay, so the database becomes reachable from one provider to another. The Agent limits which addresses may reach it, and the backup role stays on the local network (ADR-058 section 7.4 and Amendment 4).
+- A provider of another lease in the same network can reach the database too. ADR-065 puts every lease of the network on one overlay, so the database becomes reachable from one provider to another. The Agent limits which addresses may reach it, and before the attach is enabled, the access rules name the tenant network's own subnet instead of samenet (ADR-058 section 7.4 and Amendment 4).
 - Opening a port on a real machine is the owner's decision (Florian). This amendment opens none.
 - A lease that leaves its network loses its tunnel and its key (ADR-065 section 2); a database that is retained with its volume is not reachable after its lease leaves.
 
 Not built: the join call for the database lease, the connection string output, and the address limit. Each needs its own PR after this amendment is accepted.
+
+## Amendment 6: moves, reach, and the client's settings (Proposed)
+
+Status: Proposed. This amendment settles the points Amendment 5 left open: moves, reach and the client's settings. Accepting it is the coordinator's under the owner's delegation, except the reach in point 2, which stays with the owner.
+
+Corrections, in one place:
+- Amendment 3 section 3 ("private, same provider network only") is replaced by decision 5 of Amendment 5 and by point 2 below.
+- Section 4, Amendment 3 section 2 and Amendment 4 item 6 say the server key is ECDSA P-256. The tenant tooling makes an Ed25519 certificate and key. Read Ed25519 wherever those sections say ECDSA P-256; the pin rule of section 4 is unchanged. The backup check (Amendment 4 item 6, tests/e2e/checks/backup-role-cert-check.sh) must be run again with an Ed25519 server certificate.
+
+1. Moves. A move of a database makes a new server key, a new certificate, and a new password. The same database directory is never used again for a new lease. The old lease leaves its network before the new connection string is given out. The old provider keeps the old server key and the old verifier, so the old copy stays a credential for the old provider; a move therefore replaces all three, and nothing from the old copy is carried over.
+2. Reach. The database is open to the leases the tenant signed into that network (up to 16, all of one account), and to the provider of each of them. Each such provider holds the tunnel key of its lease and can open connections to the database's port. The database's own provider holds its server key. Protection is therefore the TLS check and the password alone. Every other service in that network must ask for its own password. A member's host learns only that a database is there; the database's host learns the peers' provider addresses and the reach above, and no data it did not have. The customer container's host sees the password and the traffic in clear, as the host of any container does.
+3. The client's check. A client checks the server against the tenant's own root, which is the server's certificate, by its name, with no fallback, and logs in by SCRAM only. The client settings go together: `channel_binding=disable` is allowed only with `sslmode=verify-full` and the database's own certificate as the only root. The tooling refuses one without the other. Channel binding is disabled because a libpq client fails on an Ed25519 server certificate when it binds the channel ("could not find digest for NID UNDEF").
+4. Drivers. The string uses `hostaddr`, and libpq needs OpenSSL 3.5 or later for it with the hybrid group. Other drivers refuse the string, and that refusal is not to be answered by lowering `sslmode`.
+5. The root in the container. The container's string names its root certificate at the mounted secret's path, and the root travels as a sealed secret. The printed string for the tenant names the tenant's local file.
+6. Attach rules for the Agent (required before the attach is enabled): only the database's server container is attached, and only after its first start is complete; never the init, backup or probe container of the same lease. The attach is repeated after each restart. The attach is refused if the tenant network's subnet overlaps the mesh's address range (10.254.0.0/27).
+
+Not decided here: point 2's reach is the owner's to accept. Before the attach is enabled, the access rules name the tenant network's own subnet instead of samenet, so the backup role is not open on every interface.

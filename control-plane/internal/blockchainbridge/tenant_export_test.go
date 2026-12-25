@@ -93,3 +93,52 @@ func TestExportRefusesALeaseWithNoRecord(t *testing.T) {
 		t.Fatal("a lease with no record must be refused, not exported")
 	}
 }
+
+// The export says which call ended the lease, and says so when the chain kept
+// no reason (a runtime before version 45). A reason it doesn't know is refused.
+func TestExportSaysWhyTheLeaseEnded(t *testing.T) {
+	const lease = 4294967296
+	for value, want := range map[string]string{
+		"":             "not-recorded none",
+		"0x002d010000": "tenant-stopped 301",
+		"0x012d010000": "provider-closed 301",
+		"0x022d010000": "term-over 301",
+		"0x032d010000": "governance-ruling 301",
+		"0x042d010000": "cancelled-before-start 301",
+		"0x052d010000": "abandoned-before-start 301",
+		"0x062d010000": "refused",
+		"0x002d0100":   "refused",
+	} {
+		fk, anchor, _ := capturedFake(t, 301)
+		if value != "" {
+			fk.storage[LeaseEndsStorageKey(lease)] = value
+		}
+		got, err := fakeClient(t, fk).ExportTenantRequested(context.Background(), lease, anchor, fakeBridge, true)
+		if want == "refused" {
+			if err == nil {
+				t.Fatalf("%s must be refused", value)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.EndReason+" "+got.EndBlock != want || got.HeadEndReason+" "+got.HeadEndBlock != want {
+			t.Fatalf("%s: want %s at the anchor and the head, got %+v", value, want, got)
+		}
+	}
+}
+
+// A cancel or an abandonment removes the scheduling record. The lease's start
+// still names its scheduling block.
+func TestExportFindsTheScheduleOfAnAbandonedLease(t *testing.T) {
+	fk, anchor, _ := capturedFake(t, 301)
+	delete(fk.storage, ScheduledLeasesStorageKey(4294967296))
+	got, err := fakeClient(t, fk).ExportTenantRequested(context.Background(), 4294967296, anchor, fakeBridge, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ScheduledAt != "284" || got.Scope != "consumer-signed" {
+		t.Fatalf("want the scheduling call of block 284: %+v", got)
+	}
+}

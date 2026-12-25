@@ -546,3 +546,17 @@ DROP INDEX IF EXISTS provider_certificates_expiry_idx;
 ALTER TABLE provider_certificates DROP COLUMN IF EXISTS expires_at;
 COMMIT;
 ```
+
+## 000047_metering_epoch.sql
+
+Rolling back forgets the accepted metering epoch. Invoices already issued stay as they are. A Control Plane that still
+has `OPENINFRA_METERING_EPOCH` set would then refuse a date that has passed, so remove the setting in the same step.
+
+The same refusal follows the restore of a backup taken before the date was accepted. To keep that date, put the row back
+with `INSERT INTO metering_epoch (starts_at) VALUES ('<the accepted date>');` before starting the Control Plane.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS metering_epoch;
+COMMIT;
+```

@@ -68,6 +68,17 @@ const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
 const TENANT_LABEL: &str = "openinfra.tenant";
 /// On a workload's containers and on the volumes made to limit their disk.
 const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
+
+/// Whether these container labels are those an Agent gives the container of this workload.
+fn labels_of_workload(labels: &HashMap<String, String>, workload_id: &str) -> bool {
+    labels.get("openinfra.managed").map(String::as_str) == Some("true")
+        && labels.get(WORKLOAD_ID_LABEL).map(String::as_str) == Some(workload_id)
+}
+
+/// The name of a workload's container, by which one is found when no record names it.
+fn workload_container_name(workload_id: &str) -> String {
+    format!("openinfra-{workload_id}")
+}
 /// Docker's bridge-driver option for traffic between a bridge's containers.
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// Docker's bridge-driver option naming the host interface.
@@ -242,6 +253,11 @@ pub trait ContainerEngine: Send + Sync {
     ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
+    /// Whether the container's labels say that an Agent made it for this workload. The default says
+    /// no, so that a container of unknown origin is left alone.
+    async fn made_for(&self, _name: &str, _workload_id: &str) -> Result<bool, ExecutorError> {
+        Ok(false)
+    }
     /// Whether the container surely never started, so that nothing was written
     /// to it. `false` when in doubt, which keeps its data (ADR-079 §4).
     /// DP78: whether any container, running or stopped, names this volume. Unsure is kept, so the default says yes.
@@ -1552,6 +1568,11 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
     Ok(())
 }
 
+/// The sysctls of a customer container. A customer container never routes packets.
+fn forwarding_sysctls() -> HashMap<String, String> {
+    HashMap::from([("net.ipv4.ip_forward".to_string(), "0".to_string())])
+}
+
 impl BollardEngine {
     async fn probe_network(&self, network: &str) -> Result<(), ExecutorError> {
         let host_config = HostConfig {
@@ -2252,6 +2273,8 @@ impl ContainerEngine for BollardEngine {
             }
         }
         let host_config = HostConfig {
+            // A customer container never routes packets.
+            sysctls: Some(forwarding_sysctls()),
             log_config: Some(bollard::models::HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
                 config: Some(HashMap::from([
@@ -2437,6 +2460,18 @@ impl ContainerEngine for BollardEngine {
             .stop_container(container_id, Some(StopContainerOptions { t: 10 }))
             .await
             .map_err(container_error)
+    }
+
+    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+        let labels = self
+            .docker
+            .inspect_container(name, None)
+            .await
+            .map_err(container_error)?
+            .config
+            .and_then(|config| config.labels)
+            .unwrap_or_default();
+        Ok(labels_of_workload(&labels, workload_id))
     }
 
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
@@ -3759,6 +3794,39 @@ impl DockerExecutor {
         }
     }
 
+    /// The stop of a workload this Agent has no record of. A lost or rebuilt state does not mean that
+    /// nothing runs, so Docker is asked for a container of the workload's name, and one that runs is
+    /// stopped. It is not removed: without a record the Agent cannot say what its data is worth. An error
+    /// means the workload may still run.
+    async fn stop_unrecorded(&self, workload_id: &str) -> Result<()> {
+        // A workload's id is a hyphenated UUID. Any other id could name a container of the host, or
+        // the Agent's own.
+        if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
+            return Ok(());
+        }
+        let name = workload_container_name(workload_id);
+        match self.engine.inspect(&name).await {
+            Err(ExecutorError::NotFound(_)) => return Ok(()),
+            Ok(seen) if !seen.running => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Only a container that this kind of Agent made for this workload, by its labels.
+        if !self.engine.made_for(&name, workload_id).await? {
+            return Ok(());
+        }
+        warn!(
+            workload_id,
+            container = %name,
+            "stopping a container this Agent has no record of; it is kept, and the provider removes it"
+        );
+        self.engine.stop(&name).await?;
+        if self.engine.inspect(&name).await?.running {
+            return Err(ExecutorError::Engine(format!("container {name} still runs")).into());
+        }
+        Ok(())
+    }
+
     /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
     async fn stop_locked(&self, workload_id: &str) -> Result<()> {
         // ADR-028 §4: Stop is idempotent for a workload_id already
@@ -3769,7 +3837,9 @@ impl DockerExecutor {
         // rather than a surfaced error.
         let mut record = match self.state.workload(workload_id) {
             Ok(record) => record,
-            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+            Err(LocalStateError::WorkloadNotFound(_)) => {
+                return self.stop_unrecorded(workload_id).await;
+            }
             Err(error) => return Err(error.into()),
         };
         if record.runtime != WorkloadRuntime::Container {
@@ -5043,7 +5113,7 @@ impl DockerExecutor {
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
-                name: format!("openinfra-{}", request.workload_id),
+                name: workload_container_name(&request.workload_id),
                 image: request.image.clone(),
                 labels,
                 memory_bytes,
@@ -7456,6 +7526,123 @@ impl Executor for DockerExecutor {
     }
 }
 
+/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
+/// retries the VM backend at each pass, and sets it here when it comes up.
+#[derive(Clone, Default)]
+pub struct LateVmExecutor {
+    slot: Arc<std::sync::RwLock<Option<Arc<dyn Executor>>>>,
+}
+
+impl LateVmExecutor {
+    /// Binds the VM executor; from now on VM requests reach it.
+    pub fn set(&self, vm: Arc<dyn Executor>) {
+        if let Ok(mut slot) = self.slot.write() {
+            *slot = Some(vm);
+        }
+    }
+
+    /// Whether a VM executor is bound (the VM backend has started).
+    pub fn is_up(&self) -> bool {
+        self.slot.read().map(|slot| slot.is_some()).unwrap_or(false)
+    }
+
+    fn inner(&self) -> Result<Arc<dyn Executor>> {
+        self.slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| ExecutorError::VmDisabled.into())
+    }
+}
+
+#[async_trait]
+impl Executor for LateVmExecutor {
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        match self.inner() {
+            Ok(vm) => vm.begin_deploy(req).await,
+            Err(error) => {
+                let refused: DeployFinish =
+                    Box::pin(async move { Err::<String, anyhow::Error>(error) });
+                refused
+            }
+        }
+    }
+
+    async fn deploy(&self, req: DeployRequest) -> Result<String> {
+        self.inner()?.deploy(req).await
+    }
+
+    async fn deploy_for_tenant(&self, req: DeployRequest, tenant: TenantAccount) -> Result<String> {
+        self.inner()?.deploy_for_tenant(req, tenant).await
+    }
+
+    async fn attach_managed_container(
+        &self,
+        req: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        self.inner()?
+            .attach_managed_container(req, tenant, container_id)
+            .await
+    }
+
+    async fn check_deploy(&self, req: &DeployRequest) -> Result<()> {
+        self.inner()?.check_deploy(req).await
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        match self.inner() {
+            Ok(vm) => vm.refused_for_good(error),
+            Err(_) => true,
+        }
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        self.inner()?.restart_kept(workload_id, consumer).await
+    }
+
+    async fn stop(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop_at_term(workload_id).await
+    }
+
+    async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
+        self.inner()?.get_status(workload_id).await
+    }
+
+    async fn usage_summary(
+        &self,
+        workload_id: &str,
+        now: u64,
+        max_period_seconds: u64,
+    ) -> Result<UsageSample> {
+        self.inner()?
+            .usage_summary(workload_id, now, max_period_seconds)
+            .await
+    }
+
+    async fn delete_volume(&self, volume_id: &str) -> Result<()> {
+        self.inner()?.delete_volume(volume_id).await
+    }
+
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.stop_keeping_volumes(workload_id).await
+    }
+
+    async fn retire(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.retire(workload_id).await
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.remove_retired(workload_id).await
+    }
+}
+
 /// ADR-033 §9 / issue #168 point 3: routes a `DeployRequest` to
 /// `DockerExecutor` or `VmExecutor` based on its `runtime` field, and
 /// routes `stop`/`get_status`/`usage_summary` (which carry only a
@@ -7532,12 +7719,24 @@ impl Executor for RoutingExecutor {
 
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         match agent_api::proto::Runtime::try_from(req.runtime) {
-            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            // With the VM option off, a signed VM is refused with its reason and is never tried as a
+            // container.
+            Ok(agent_api::proto::Runtime::Vm) => match self.vm {
+                Some(_) => Ok(()),
+                None => Err(ExecutorError::VmDisabled.into()),
+            },
             _ => self.docker.check_deploy(req).await,
         }
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        // VmDisabled is the answer while the VM option is off or the backend has not started.
+        if matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ) {
+            return true;
+        }
         self.docker.refused_for_good(error)
     }
 
@@ -7694,6 +7893,16 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_customer_container_has_forwarding_off() {
+        let sysctls = super::forwarding_sysctls();
+        assert_eq!(
+            sysctls.get("net.ipv4.ip_forward").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(sysctls.len(), 1);
+    }
+
     use super::*;
     use agent_api::proto::ResourceLimits;
     use std::fs;
@@ -7730,6 +7939,8 @@ mod tests {
         // Docker cannot say whether a container ever started.
         fail_never_started: std::sync::atomic::AtomicBool,
         observations: StdMutex<HashMap<String, ContainerObservation>>,
+        // The labels of containers this Agent has no record of, by name.
+        labels: StdMutex<HashMap<String, HashMap<String, String>>>,
         // ADR-025 §2: per-container_id canned bandwidth outcome -- `Ok`
         // for a configured reading, `Err` (or simply absent) to exercise
         // collect_workload_bandwidth's skip-and-warn degrade path.
@@ -8053,6 +8264,15 @@ mod tests {
             self.exists(container_id)?;
             let started = self.started.lock().expect("started lock");
             Ok(!started.iter().any(|id| id == container_id))
+        }
+
+        async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+            Ok(self
+                .labels
+                .lock()
+                .expect("labels lock")
+                .get(name)
+                .is_some_and(|labels| labels_of_workload(labels, workload_id)))
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -10751,6 +10971,12 @@ mod tests {
         );
     }
 
+    /// The fake chain clock of the retention tests: it starts at the host's time, as a real chain's reading
+    /// does, so the host's deadline and the chain's date are on one scale. The test moves it forward.
+    fn host_time_chain_clock() -> Arc<FixedClock> {
+        FixedClock::at(Some(now_unix()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -10835,7 +11061,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(1_000));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -10843,7 +11069,7 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
-        clock.set(Some(1_000 + retention_secs() - 1));
+        clock.set(Some(deadline - 1));
         assert!(
             executor
                 .sweep_expired_database_volumes_at(deadline - 1)
@@ -10853,7 +11079,7 @@ mod tests {
             "deleted before seven days on the chain"
         );
 
-        clock.set(Some(1_000 + retention_secs()));
+        clock.set(Some(deadline));
         assert_eq!(
             executor
                 .sweep_expired_database_volumes_at(deadline)
@@ -10922,13 +11148,14 @@ mod tests {
             entry.chain_period_secs >= retention_secs(),
             "a disputed database gets less than the full chain period"
         );
-        let host_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let anchored = executor
+            .state
+            .anchor_volume_chain(&database, now_unix())
+            .expect("anchor")
+            .expect("entry");
         assert!(
-            entry.chain_period_secs >= deadline - host_now - 60,
-            "the chain period stops before the host's deadline"
+            anchored.chain_until.unwrap_or(0) >= deadline,
+            "the chain's date stops before the host's deadline"
         );
         assert!(
             deadline >= now_unix() + 3_600 + retention_secs() - 60,
@@ -10978,9 +11205,9 @@ mod tests {
                 .await
                 .expect("lease pass");
             let deadline = retained_until(&executor, &database).expect("deadline");
-            let clock = FixedClock::at(Some(1_000));
+            let clock = host_time_chain_clock();
             executor.chain_clock = Some(clock.clone());
-            let mut chain = 1_000i64;
+            let mut chain = now_unix();
             let mut host = deadline - retention_secs();
             // The chain reading at the first sweep after the end: the seven days count from here.
             let mut anchored: Option<i64> = None;
@@ -11139,7 +11366,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(1_000));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11147,7 +11374,7 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
-        clock.set(Some(1_000 + retention_secs() - 1));
+        clock.set(Some(deadline - 1));
         assert!(
             executor
                 .sweep_expired_database_volumes_at(deadline - 1)
@@ -11157,7 +11384,7 @@ mod tests {
             "deleted before the retention"
         );
 
-        clock.set(Some(1_000 + retention_secs()));
+        clock.set(Some(deadline));
         assert_eq!(
             executor
                 .sweep_expired_database_volumes_at(deadline)
@@ -16676,6 +16903,20 @@ mod tests {
         assert!(executor.deploy(request).await.is_err());
     }
 
+    #[test]
+    fn workload_labels_need_both_the_mark_and_the_id() {
+        let labels = |managed: &str, id: &str| {
+            HashMap::from([
+                ("openinfra.managed".to_string(), managed.to_string()),
+                (WORKLOAD_ID_LABEL.to_string(), id.to_string()),
+            ])
+        };
+        assert!(labels_of_workload(&labels("true", "w"), "w"));
+        assert!(!labels_of_workload(&labels("false", "w"), "w"));
+        assert!(!labels_of_workload(&labels("true", "x"), "w"));
+        assert!(!labels_of_workload(&HashMap::new(), "w"));
+    }
+
     /// ADR-028 §4 "duplicate command" acceptance test, unknown-workload
     /// case: a Stop for a workload_id this Agent has never heard of (e.g.
     /// redelivered after a reconnect against a since-restarted Agent, or
@@ -16690,6 +16931,107 @@ mod tests {
             .stop("00000000-0000-0000-0000-000000000000")
             .await
             .expect("stop of an unknown workload_id must succeed, not error");
+    }
+
+    /// A container as an Agent makes it for `workload_id`.
+    fn labelled(engine: &FakeEngine, container: &str, workload_id: &str) {
+        engine.labels.lock().expect("labels").insert(
+            container.to_string(),
+            HashMap::from([
+                ("openinfra.managed".to_string(), "true".to_string()),
+                (WORKLOAD_ID_LABEL.to_string(), workload_id.to_string()),
+            ]),
+        );
+    }
+
+    fn observed(engine: &FakeEngine, container: &str, running: bool) {
+        engine.observations.lock().expect("observations").insert(
+            container.to_string(),
+            ContainerObservation {
+                running,
+                status: if running { "running" } else { "exited" }.to_string(),
+            },
+        );
+    }
+
+    /// A Stop answered with success means that nothing of the workload runs, also
+    /// when the Agent has lost or never had its record.
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_workload_stops_its_running_container_and_keeps_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload_id = Uuid::new_v4().to_string();
+        let name = format!("openinfra-{workload_id}");
+        observed(&engine, &name, true);
+        labelled(&engine, &name, &workload_id);
+
+        executor.stop(&workload_id).await.expect("stop");
+
+        assert_eq!(*engine.stopped.lock().expect("stopped"), vec![name]);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_workload_leaves_a_stopped_container_alone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload_id = Uuid::new_v4().to_string();
+        observed(&engine, &format!("openinfra-{workload_id}"), false);
+
+        executor.stop(&workload_id).await.expect("stop");
+
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_workload_fails_when_docker_cannot_say_or_stop() {
+        for fail in ["inspect", "stop"] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let workload_id = Uuid::new_v4().to_string();
+            let name = format!("openinfra-{workload_id}");
+            observed(&engine, &name, true);
+            labelled(&engine, &name, &workload_id);
+            let flag = if fail == "inspect" {
+                &engine.fail_inspect
+            } else {
+                &engine.fail_stop
+            };
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+
+            assert!(
+                executor.stop(&workload_id).await.is_err(),
+                "a failed {fail} must not answer success"
+            );
+        }
+    }
+
+    /// The host's own containers and the Agent's are out of reach, whatever id is sent.
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_id_leaves_other_containers_alone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        for id in ["postgres-1", "provider-agent-1", "pgbackup-w1"] {
+            let name = format!("openinfra-{id}");
+            observed(&engine, &name, true);
+            labelled(&engine, &name, id);
+            executor.stop(id).await.expect("stop");
+        }
+        // A UUID whose name is taken by a container without the labels, or with another's.
+        let unlabelled = Uuid::new_v4().to_string();
+        observed(&engine, &format!("openinfra-{unlabelled}"), true);
+        executor.stop(&unlabelled).await.expect("stop");
+        let other = Uuid::new_v4().to_string();
+        observed(&engine, &format!("openinfra-{other}"), true);
+        labelled(&engine, &format!("openinfra-{other}"), &unlabelled);
+        executor.stop(&other).await.expect("stop");
+
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
     }
 
     /// ADR-028 §4 "duplicate command" acceptance test, Failed case: a
@@ -19898,6 +20240,38 @@ mod routing_tests {
         }
         assert_eq!(docker.deployed.lock().expect("lock").len(), 2);
         assert!(vm.deployed.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_the_vm_option_off_is_refused_at_check_and_never_a_container() {
+        // A signed VM on an Agent with the VM option off is refused at the check with VmDisabled,
+        // and no container path runs it. The Agent still retries the deploy as it did before.
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let router = Arc::new(RoutingExecutor::new(docker.clone(), None, state));
+        let request = vm_request(&Uuid::new_v4().to_string());
+
+        let checked = router.check_deploy(&request).await;
+        let error = checked.expect_err("the check refuses a VM with the option off");
+        assert!(matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ));
+
+        let finish = Arc::clone(&router).begin_deploy(request).await;
+        let refused = finish.await;
+        assert!(matches!(
+            refused
+                .err()
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<ExecutorError>()),
+            Some(ExecutorError::VmDisabled)
+        ));
+        assert!(
+            docker.deployed.lock().expect("lock").is_empty(),
+            "never tried as a container"
+        );
     }
 
     #[tokio::test]

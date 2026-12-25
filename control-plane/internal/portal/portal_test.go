@@ -80,9 +80,11 @@ func (chain fakeChain) TenantCalls(_ context.Context, leaseID uint64, anchorHash
 		Bridge: "none", ResourceHash: "0x" + commitment, State: lease.State, HeadState: lease.State,
 		HeadNumber: strconv.FormatUint(lease.Head, 10), HeadHash: lease.HeadHash,
 		ScheduledAt: "40", Scope: "consumer-signed", Answer: "not-verified", TerminalBlock: "none", HeadTerminalBlock: "none",
+		EndReason: "none", EndBlock: "none", HeadEndReason: "none", HeadEndBlock: "none",
 	}
 	if lease.State == "completed" {
 		export.Answer, export.TerminalBlock, export.HeadTerminalBlock = "holds", "90", "90"
+		export.EndReason, export.EndBlock, export.HeadEndReason, export.HeadEndBlock = "tenant-stopped", "90", "tenant-stopped", "90"
 	}
 	return export, nil
 }

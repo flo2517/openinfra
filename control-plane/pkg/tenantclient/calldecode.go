@@ -81,6 +81,7 @@ var manifestCalls = []callSpec{
 	{Name: "dispute_lease", Pallet: LeasePalletIndex, Index: 5, Args: []argSpec{{"lease_id", kindU64}, {"reason_hash", kindBytes32}}},
 	{Name: "resolve_lease_dispute", Pallet: LeasePalletIndex, Index: 6, Args: []argSpec{{"lease_id", kindU64}}},
 	{Name: "request_completion", Pallet: LeasePalletIndex, Index: RequestCompletionCallIndex, Args: []argSpec{{"lease_id", kindU64}}},
+	{Name: "close_unstarted_lease", Pallet: LeasePalletIndex, Index: 7, Args: []argSpec{{"lease_id", kindU64}}},
 }
 
 var leaseStateNames = []string{"Created", "Active", "Completed", "Expired", "Disputed"}

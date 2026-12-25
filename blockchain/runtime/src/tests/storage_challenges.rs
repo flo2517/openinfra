@@ -194,7 +194,8 @@ fn an_upheld_dispute_clears_the_days_failure() {
                 node.clone(),
                 first,
                 DIMENSION,
-                upheld
+                upheld,
+                upheld.then_some(0),
             ));
             let day = day(&node, first);
             assert!(!day.is_disputed(first) && day.is_challenged(first));

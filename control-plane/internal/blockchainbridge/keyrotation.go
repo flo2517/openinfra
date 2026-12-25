@@ -256,3 +256,24 @@ func (c *RPCClient) LatestActiveValidatorKeys(ctx context.Context) ([][32]byte, 
 	}
 	return accounts, nil
 }
+
+// RotationsAt returns how many times account has changed its key at head: Keys::Rotations, a u32 that is
+// 0 before the first change. A value of another length is an error, never a guess.
+func (r *Registrar) RotationsAt(ctx context.Context, head string, account [32]byte) (uint64, error) {
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "Rotations", account[:]), head)
+	if err != nil || !found {
+		return 0, err
+	}
+	return decodeRotations(value)
+}
+
+// decodeRotations reads Keys::Rotations: a u32 little-endian, and no value is 0. Any other length is an error.
+func decodeRotations(value []byte) (uint64, error) {
+	if value == nil {
+		return 0, nil
+	}
+	if len(value) != 4 {
+		return 0, fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
+	}
+	return uint64(binary.LittleEndian.Uint32(value)), nil
+}

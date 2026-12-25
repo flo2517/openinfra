@@ -501,6 +501,11 @@ datagrams="$(dm 0 run --rm --network none -v /e2e/cap:/cap --entrypoint tcpdump 
 running="$("${compose[@]}" ps --status running --services)" || fail "row 2: cannot list the services"
 ! grep -qx control-plane <<<"$running" \
   || fail "row 2: the control plane is running"
+# IP forwarding is off in each member's container after the attach: the value the container itself reports.
+for w in a b; do
+  [[ "$(in_container "$w" cat /proc/sys/net/ipv4/ip_forward)" == "0" ]] \
+    || fail "row 2: $w's container has IP forwarding on after the attach"
+done
 log "row 2  K8: two providers, content both ways, never in clear, no Control Plane: PASS"
 
 # --- row 3 (C2, C8) ---------------------------------------------------------------

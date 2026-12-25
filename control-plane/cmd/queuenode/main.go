@@ -75,9 +75,13 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	fs := flag.NewFlagSet("queuenode", flag.ContinueOnError)
 	enable := fs.Bool("enable", false, "start the node (off by default)")
 	listen := fs.String("listen", "127.0.0.1:0", "loopback address to serve on")
+	listenPublic := fs.Bool("listen-public", false, "allow --listen beyond loopback, over TLS only (off by default; its limits and load test come first, ADR-084 Amendment 3)")
 	chainRPC := fs.String("chain-rpc", "", "the chain's JSON-RPC URL (required)")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	behindEvery := fs.Duration("behind-check-every", behindCheckEvery, "how often each queue asks its peers whether a quorum is ahead of this replica; a test shortens it")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
+	maxQueueBytes := fs.Int64("max-queue-bytes", 1<<30, "the most this node accepts for one queue; a queue whose owner states more is refused at admission")
+	maxTotalBytes := fs.Int64("max-total-bytes", 8<<30, "the most this node accepts for all queues together, counting what it has promised")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")
 	stateDir := fs.String("state-dir", "", "the node's state directory, apart from --store-dir (required when signing)")
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
@@ -92,19 +96,24 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// QG102: a node holds the state directory's lock while it runs, so a repair cannot open the same store.
+	// QG102, QG121: a node holds the store folder's lock while it runs, whether or not it signs, so a repair
+	// cannot open the same store. A signing node also holds its state folder's lock.
+	if *storeDir != "" {
+		if err := os.MkdirAll(*storeDir, 0o700); err != nil {
+			return err
+		}
+		storeLock, err := lockStateDir(*storeDir)
+		if err != nil {
+			return err
+		}
+		defer storeLock.Close()
+	}
 	if *stateDir != "" {
 		lock, err := lockStateDir(*stateDir)
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
-		// QG102: the store folder is locked too, so a repair with a wrong state folder cannot open this store.
-		storeLock, err := lockStateDir(*storeDir)
-		if err != nil {
-			return err
-		}
-		defer storeLock.Close()
 	}
 	if !*enable {
 		return errors.New("the queue node is disabled; pass --enable to start it")
@@ -159,45 +168,78 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	// The self-started repair (QG56): it needs the node key, the certificate and at least one peer.
 	var auto *queuenode.AutoRepair
 	var wiring *repairWiring
+	// ADR-084 Amendment 3: the node's TLS material, from its key and replica certificate. A listener off
+	// loopback is refused without it (node.New), and a peer off loopback is dialed with it.
+	signerAll, certAll, err := loadWiringFiles(*nodeKeyFile, *certFile)
+	if err != nil {
+		return err
+	}
+	tlsServer, tlsSt, err := nodeTLS(signerAll, certAll, genesis, bundleByQueue)
+	if err != nil {
+		return err
+	}
 	if len(peers) > 0 {
 		peerAddrs, err := parsePeers(peers)
 		if err != nil {
 			return err
 		}
-		signer, certRaw, err := loadWiringFiles(*nodeKeyFile, *certFile)
-		if err != nil {
-			return err
-		}
+		signer, certRaw := signerAll, certAll
 		if signer == nil {
 			return errors.New("--repair-peer needs --node-key-file and --certificate-file: the repair is signed by the node key")
 		}
 		wiring = &repairWiring{genesis: genesis, provider: provider, signer: signer, certRaw: certRaw,
 			bundles: bundleByQueue, peerAddrs: peerAddrs, presentKey: presentKey,
-			head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{}}
+			head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{},
+			tls: tlsSt}
 		auto = &queuenode.AutoRepair{Log: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
 		auto.Repairer = func(queueID []byte, producer [32]byte) (*queuenode.Repairer, error) {
 			return wiring.repairer(auto.Store, queueID, producer)
 		}
 	}
 	node, store, err := openNode(nodeSetup{
-		PresentKey: presentKey,
+		PresentKey: presentKey, TLS: tlsServer, PublicListen: *listenPublic,
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
+		MaxQueueBytes: *maxQueueBytes, MaxTotalBytes: *maxTotalBytes,
 	})
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	// The node promises each queue its owner's size before it serves anything: a queue that does not fit is a
+	// refusal at start, named, not a queue that fails later in the middle of its life.
+	// A queue that does not fit is not served, and the others are: it is named in the log and left out of the
+	// repair and the behind check. A queue this node already holds entries for stays open for reads and
+	// acknowledgements, and refuses new entries, when the settings were lowered.
+	for qhex, b := range bundleByQueue {
+		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
+		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
+		if err != nil {
+			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)
+			delete(bundleByQueue, qhex)
+			continue
+		}
+		if closed {
+			fmt.Fprintf(out, "queue %s is over this node's settings: reads and acks continue, new entries are refused\n", qhex)
+		}
+	}
 	if err := node.Start(); err != nil {
 		return err
 	}
 	defer node.Close()
 	fmt.Fprintf(out, "queue node serving on %s (leases read from the finalized chain)\n", node.Addr())
+	behindOn, err := behindEnabled(*behindEvery)
+	if err != nil {
+		return fmt.Errorf("--behind-check-every: %w", err)
+	}
 	if auto != nil {
 		auto.Store = store
 		fmt.Fprintf(out, "self-started repair on: %d peer(s), replica sets from the bundles\n", len(peers))
 		go repairLoop(auto, stop)
+		if wiring != nil && behindOn {
+			go behindCheck(auto, store, wiring, bundleByQueue, *behindEvery, out, stop)
+		}
 		// A restarted replica may be behind with no append to refuse. Ask for one round of sequences past
 		// its tip: the repair walks the chain until a sequence no quorum holds, which ends it (ErrNotHeld).
 		for _, b := range bundleByQueue {
@@ -209,6 +251,11 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	if *sweepEvery > 0 {
 		go sweepLoop(store, *sweepEvery, out, stop)
+	}
+	if tlsSt != nil && signerAll != nil {
+		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
+			logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop
 	return nil

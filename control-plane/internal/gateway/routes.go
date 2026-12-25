@@ -17,8 +17,10 @@ import (
 // its Agent listens, the provider's account and the finalized composite key the
 // proof is checked against (GP4: the key comes from chain state, not the Agent).
 type Target struct {
-	Endpoint string
-	Port     uint16 // P: the host port the Agent published for the lease (the record's port)
+	// Rotations is the counter of the provider's key in force, read at the same head as Key. The statement must carry it.
+	Rotations uint64
+	Endpoint  string
+	Port      uint16 // P: the host port the Agent published for the lease (the record's port)
 	// ContainerPort is C, the record's container_port (version 2). Zero for a version 1
 	// record, which names no container and so routes to nothing (ADR-069 Amendment 5 §4).
 	ContainerPort uint16
@@ -134,6 +136,10 @@ type RouteBuilder struct {
 	// onLeaseEnd is told when the chain says a lease is over (LeaseOver), so the own-domain
 	// name table closes that lease's names in the same step (ADR-082 Amendment 1).
 	onLeaseEnd func(lease uint64)
+	// mu guards routed, endpoints and targets. Refresh runs on the builder's goroutine; LeaseOver
+	// and Routed are called from others (the own-domain sweep, the status). Refresh holds mu for its
+	// whole run, so LeaseOver and Routed wait for it.
+	mu sync.Mutex
 }
 
 // WithLeaseEnd sets the hook that runs when the chain says a lease is over.
@@ -163,6 +169,8 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 
 // Refresh rebuilds the group's routes from one finalized view.
 func (b *RouteBuilder) Refresh(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	// The finalized head has not advanced for StaleHeadBound (the ADR's 60 s rule), or the chain could
 	// not be read for that long: the group's routes close, and open connections with them.
 	if b.headSeen && b.now().Sub(b.headAt) > StaleHeadBound {
@@ -324,7 +332,7 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 // publish hands the proven leases to the gateway's router. Only leases that
 // passed their proof in this refresh are routable.
 func (b *RouteBuilder) publish() error {
-	group := b.Routed()
+	group := b.routedLocked()
 	sort.Slice(group, func(i, j int) bool { return group[i] < group[j] })
 	targets := make(map[uint64]Target, len(group))
 	for _, l := range group {
@@ -373,6 +381,13 @@ func (b *RouteBuilder) Run(ctx context.Context, interval time.Duration, rnd func
 
 // Routed returns the leases the last refresh proved.
 func (b *RouteBuilder) Routed() []uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.routedLocked()
+}
+
+// routedLocked is Routed for a caller that holds mu.
+func (b *RouteBuilder) routedLocked() []uint64 {
 	var out []uint64
 	for l := range b.routed {
 		out = append(out, l)
@@ -391,7 +406,9 @@ func (b *RouteBuilder) drop(lease uint64) {
 // ended, or its pin or statement was lost (DN29). A route that is merely dropped (a stalled
 // head, an endpoint refused) does not call it, so names come back with the route.
 func (b *RouteBuilder) LeaseOver(lease uint64) {
+	b.mu.Lock()
 	b.drop(lease)
+	b.mu.Unlock()
 	if b.onLeaseEnd != nil {
 		b.onLeaseEnd(lease)
 	}
@@ -414,6 +431,7 @@ func (b *RouteBuilder) challenge(lease uint64, t Target, view FinalizedView) (Ch
 		Nonce:              nonce,
 		Genesis:            t.Genesis,
 		Account:            t.Account,
+		Rotations:          t.Rotations,
 		Lease:              lease,
 		FinalizedBlock:     view.Number,
 		FinalizedBlockHash: view.Hash,

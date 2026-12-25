@@ -268,6 +268,26 @@ pub async fn present_key<V: ChainVerifier + ?Sized>(
 }
 
 /// `Keys::Rotations[account]` at the finalized head: how many times the account has rotated, 0 before the first.
+/// The key in force for `account` and its rotation counter, read at one finalized head: the head is read before
+/// and after the two reads, and the reads are kept only when the head did not move. Three tries.
+pub async fn key_in_force<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    account: &[u8; 32],
+) -> Result<([u8; 32], u64), ChainError> {
+    for _ in 0..3 {
+        let before = verifier.finalized_head().await?;
+        let present = present_key(verifier, account).await?;
+        let rotations = rotations_of(verifier, account).await?;
+        let after = verifier.finalized_head().await?;
+        if before.number == after.number && before.hash == after.hash {
+            return Ok((present, rotations));
+        }
+    }
+    Err(ChainError::Source(
+        "the finalized head kept moving while the key in force was read".to_owned(),
+    ))
+}
+
 pub async fn rotations_of<V: ChainVerifier + ?Sized>(
     verifier: &V,
     account: &[u8; 32],
