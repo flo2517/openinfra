@@ -192,6 +192,8 @@ Status: Proposed, not built. Required before Portals of different owners serve t
 
 **The right comes from the lease's consumer.** In the Agent's configuration, each group of pinned keys is one Portal and names the chain account that signs its leases. The Agent takes a deployment, a stop (`Stop`, `StopKeepingData`) or `DeleteVolume` from a group only when the consumer of the finalized lease is that group's account. A lease's consumer never changes, so the same rule covers a deployment sent again, a record made before this rule, and the rotation of a Portal's keys.
 
+A deployment mounts only volumes that carry its own lease's consumer. This holds with one Portal too, and on both deploy paths.
+
 - The record keeps the consumer in a field of its own, written at deployment, so that a stop still works while the chain cannot be read. It is kept beside each volume too, which outlives the stop; with several groups, a volume or a container that carries no consumer or lease is refused.
 - The mark that forbids a later deployment of a stopped workload belongs to the pair of lease and workload, not to the workload id alone. With VM workloads switched on, the lease is kept beside the VM's name.
 - With several groups, the Agent refuses to start in `chain_mode: off`, or when one key or account is in two groups.
