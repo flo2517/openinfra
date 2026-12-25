@@ -1,5 +1,11 @@
 package metering
 
+import (
+	"math"
+	"math/bits"
+	"time"
+)
+
 // Usage is one value for each of the six metering counters. A statement signs
 // the totals its lease has reached since it began (ADR-029 Amendment 1), so a
 // lost statement is covered by the next one.
@@ -43,4 +49,69 @@ func (totals Usage) Since(prior Usage) (Usage, bool) {
 // proves nothing the stored one does not.
 func (totals Usage) IsZero() bool {
 	return totals == (Usage{})
+}
+
+// Reservation is what a workload reserved on its provider.
+type Reservation struct {
+	CPUMillicores, RAMMB, StorageGB uint64
+	IngressMbps, EgressMbps         uint64
+}
+
+// Limit is the most a lease can be billed in all, per priced counter. Network
+// is egress and ingress together.
+type Limit struct {
+	CPUCoreSeconds, RAMMBSeconds, StorageGBSeconds, NetworkMB uint64
+}
+
+// Over returns the most this reservation can have used in elapsed, counted in
+// whole seconds. A workload with no reserved bandwidth has no network limit.
+func (r Reservation) Over(elapsed time.Duration) Limit {
+	var seconds uint64
+	if elapsed > 0 {
+		seconds = uint64(elapsed / time.Second)
+	}
+	limit := Limit{
+		CPUCoreSeconds:   saturatingMul(r.CPUMillicores, seconds) / 1000,
+		RAMMBSeconds:     saturatingMul(r.RAMMB, seconds),
+		StorageGBSeconds: saturatingMul(r.StorageGB, seconds),
+		NetworkMB:        math.MaxUint64,
+	}
+	if mbps := r.IngressMbps + r.EgressMbps; mbps > 0 {
+		// Megabits to megabytes, rounded in the provider's favour.
+		limit.NetworkMB = saturatingMul(mbps, seconds) / 8
+	}
+	return limit
+}
+
+// Billable returns what to bill for these signed totals: what they reach
+// within limit, less what the lease was already billed. Each counter is at
+// least zero. GPU is not priced and has no limit.
+func (totals Usage) Billable(limit Limit, billed Usage) Usage {
+	network := min(totals.NetworkEgressMB+totals.NetworkIngressMB, limit.NetworkMB)
+	addedNetwork := above(network, billed.NetworkEgressMB+billed.NetworkIngressMB)
+	addedEgress := min(above(totals.NetworkEgressMB, billed.NetworkEgressMB), addedNetwork)
+	return Usage{
+		CPUCoreSeconds:   above(min(totals.CPUCoreSeconds, limit.CPUCoreSeconds), billed.CPUCoreSeconds),
+		RAMMBSeconds:     above(min(totals.RAMMBSeconds, limit.RAMMBSeconds), billed.RAMMBSeconds),
+		StorageGBSeconds: above(min(totals.StorageGBSeconds, limit.StorageGBSeconds), billed.StorageGBSeconds),
+		NetworkEgressMB:  addedEgress,
+		NetworkIngressMB: addedNetwork - addedEgress,
+		GPUSeconds:       above(totals.GPUSeconds, billed.GPUSeconds),
+	}
+}
+
+// above returns how far a is above b, and zero when it is not.
+func above(a, b uint64) uint64 {
+	if a <= b {
+		return 0
+	}
+	return a - b
+}
+
+func saturatingMul(a, b uint64) uint64 {
+	high, low := bits.Mul64(a, b)
+	if high != 0 {
+		return math.MaxUint64
+	}
+	return low
 }

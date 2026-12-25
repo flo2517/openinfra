@@ -91,9 +91,11 @@ func newPostgresFixture(t *testing.T) (context.Context, *postgresFixture) {
 	workloadID := uuid.NewString()
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
-		                        provider_id, lease_id, container_id)
-		VALUES ($1,$2,$3,$4,$5,'test-image','RUNNING',$6,42,'container-1')`,
+		                        provider_id, lease_id, container_id, created_at,
+		                        reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb)
+		VALUES ($1,$2,$3,$4,$5,'test-image','RUNNING',$6,42,'container-1',$7,64000,1048576,1048576)`,
 		workloadID, uuid.NewString(), ownerID, make([]byte, 32), []byte("definition"), providerID,
+		time.Unix(1_700_000_000, 0).UTC().Add(-30*time.Minute),
 	); err != nil {
 		t.Fatalf("seed workload: %v", err)
 	}
@@ -690,5 +692,42 @@ func TestPostgresUnchangedStatementsAreNotStored(t *testing.T) {
 	retry, err := f.service.RecordUsage(ctx, f.providerID, firstResponse)
 	if err != nil || retry.Outcome != OutcomeDuplicate || retry.EvidenceID == "" {
 		t.Fatalf("exact retry of a zero-charge statement: outcome=%v err=%v, want duplicate", retry.Outcome, err)
+	}
+}
+
+// The limit at the database boundary: the signed totals are stored as they are,
+// and the billed counters stay within the reservation over time.
+func TestPostgresBillsWithinTheReservation(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+	// The workload was created 1800 s ago and reserves half a core.
+	if _, err := f.pool.Exec(ctx, `UPDATE workloads SET reserved_cpu_millicores = 500 WHERE workload_id = $1`, f.workloadID); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(sequence, cpu uint64, at time.Time) string {
+		t.Helper()
+		f.service.now = func() time.Time { return at }
+		response := f.signedResponse(sequence, uint64(at.Unix()))
+		response.Summary.CpuCoreSeconds = cpu
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
+		result, err := f.service.RecordUsage(ctx, f.providerID, response)
+		if err != nil || result.Outcome != OutcomeAccepted {
+			t.Fatalf("RecordUsage: %v, %s", err, result.Outcome)
+		}
+		return result.EvidenceID
+	}
+	stored := func(evidenceID string) (added, signed int64) {
+		t.Helper()
+		if err := f.pool.QueryRow(ctx, `SELECT cpu_core_seconds, total_cpu_core_seconds FROM metering_evidence WHERE evidence_id = $1`, evidenceID).Scan(&added, &signed); err != nil {
+			t.Fatal(err)
+		}
+		return added, signed
+	}
+
+	if added, signed := stored(submit(1, 1_000, f.now)); added != 900 || signed != 1_000 {
+		t.Fatalf("stored added=%d signed=%d, want 900 and 1000", added, signed)
+	}
+	if added, signed := stored(submit(2, 1_001, f.now.Add(100*time.Second))); added != 50 || signed != 1_001 {
+		t.Fatalf("stored added=%d signed=%d, want 50 and 1001", added, signed)
 	}
 }
