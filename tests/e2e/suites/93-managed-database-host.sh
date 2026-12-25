@@ -64,14 +64,27 @@ for line in sys.stdin:
         print(m["executable"]); break')"
 [ -n "$pgdb_bin" ] && [ -x "$pgdb_bin" ] || fail "agent-pgdb test binary not found"
 sudo setcap cap_chown+ep "$pgdb_bin" || fail "could not give the test binary CAP_CHOWN"
-real_log="$(mktemp)"
 echo "[93] real path: uid $(id -u), capabilities of the test binary: $(getcap "$pgdb_bin" 2>&1)"
-if ! (cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
-  "$pgdb_bin" --ignored real_path) >"$real_log" 2>&1; then
-  # The test's own output, last lines only; the test prints secret values as <redacted>.
-  tail -n 60 "$real_log" >&2
-  fail "real path create, attach, remove"
-fi
+# Each real-daemon row runs alone (one thread), and every row runs even when an earlier one fails, so one run
+# shows all of them. A failed row prints its own last lines: the server's state and masked log lines are in them.
+real_rows="tests::real_path_create_attach_remove
+tests::caller_tests::real_path_restart_runs_without_root_and_without_a_capability
+tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again"
+real_failed=""
+while read -r row; do
+  real_log="$(mktemp)"
+  if (cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
+    "$pgdb_bin" --ignored --exact --test-threads=1 "$row") >"$real_log" 2>&1; then
+    echo "[93] row ok: $row"
+  else
+    # The test's own output, last lines only; the test prints secret values as <redacted>.
+    echo "[93] row FAILED: $row" >&2
+    tail -n 60 "$real_log" >&2
+    real_failed="$real_failed $row"
+  fi
+  rm -f "$real_log"
+done <<<"$real_rows"
+[ -z "$real_failed" ] || fail "real path rows failed:$real_failed"
 
 log "4. Source database on the tenant network, then a consistent base backup"
 docker network create "$net" >/dev/null

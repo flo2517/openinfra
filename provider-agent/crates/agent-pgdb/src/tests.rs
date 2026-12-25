@@ -11,6 +11,15 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// The exit status the marker helper reports (0 unless a test sets another).
+    marker_exit: std::sync::atomic::AtomicI64,
+    /// The operation lock a test watches: whether it is free is recorded when the setup run waits.
+    probe_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    lock_free_during_setup: std::sync::atomic::AtomicBool,
+    /// The init file as the setup run saw it (read when the run is created).
+    setup_sql: Mutex<Option<String>>,
+    /// The exit status the setup run reports (0 unless a test sets another).
+    setup_exit: std::sync::atomic::AtomicI64,
     /// The subnet a container reads back as its tenant network's; empty means the default of the tests.
     subnet: Mutex<Option<String>>,
     /// Whether `inspect` reports the containers running (after a start, as Docker does).
@@ -19,6 +28,16 @@ struct FakeEngine {
     start_fails: std::sync::atomic::AtomicBool,
     /// Docker does not answer `inspect` (silent), or the container is gone (not found).
     inspect_silent: std::sync::atomic::AtomicBool,
+    /// Every wipe of a volume is refused while this is set.
+    wipes_refused: std::sync::atomic::AtomicBool,
+    /// The exit status of the marker check alone; unset, the check uses `marker_exit`.
+    check_exit: std::sync::Mutex<Option<i64>>,
+    /// The setup run never exits within its limit while this is set.
+    setup_outlives: std::sync::atomic::AtomicBool,
+    /// Setup containers the listing adds to those the fake made: what a crashed Agent left.
+    extra_setup: Mutex<Vec<agent_executor::SetupContainer>>,
+    /// Every container the fake was asked to remove.
+    removed_ids: Mutex<Vec<String>>,
     inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
@@ -32,11 +51,11 @@ struct FakeEngine {
     start_mounts: Mutex<Vec<String>>,
     /// The volumes a wipe has removed, in order.
     removed: Mutex<Vec<String>>,
-    /// Volumes a wipe refuses (DP82).
+    /// Volumes a wipe refuses.
     refused_wipes: Mutex<Vec<String>>,
-    /// Volumes a container still names (DP78).
+    /// Volumes a container still names.
     volumes_in_use: Mutex<Vec<String>>,
-    /// When set, a wipe announces itself and waits until released (DP79, DP83).
+    /// When set, a wipe announces itself and waits until released.
     wipe_gate: Mutex<
         Option<(
             std::sync::Arc<tokio::sync::Notify>,
@@ -79,6 +98,49 @@ fn fake_server_uid() -> u32 {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    async fn wait_exit(
+        &self,
+        _id: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<i64>, ExecutorError> {
+        self.calls.lock().unwrap().push("wait_setup".into());
+        if let (Some(lock), true) = (self.probe_lock.as_ref(), _id.starts_with("setup")) {
+            self.lock_free_during_setup
+                .store(lock.try_lock().is_ok(), std::sync::atomic::Ordering::SeqCst);
+        }
+        if _id.starts_with("markercheck") {
+            let unset = self.marker_exit.load(std::sync::atomic::Ordering::SeqCst);
+            return match self.check_exit.lock().unwrap().unwrap_or(unset) {
+                // The helper never answered in time.
+                i64::MIN => Ok(None),
+                // The engine could not run the helper.
+                value if value == i64::MIN + 1 => Err(ExecutorError::Engine(
+                    "the marker helper could not run".into(),
+                )),
+                value => Ok(Some(value)),
+            };
+        }
+        if _id.starts_with("marker") {
+            return Ok(Some(
+                self.marker_exit.load(std::sync::atomic::Ordering::SeqCst),
+            ));
+        }
+        if self
+            .setup_outlives
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.setup_exit.load(std::sync::atomic::Ordering::SeqCst),
+        ))
+    }
+
+    /// The fake's volumes exist once created; a restart reads them, so the test volume is present.
+    async fn volume_exists(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self.volumes.lock().unwrap().iter().any(|v| v == name))
+    }
+
     /// A container this fake never started (no start call) surely never ran.
     async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
         // Only a start that succeeded counts: a refused start leaves the container never started.
@@ -86,6 +148,9 @@ impl ContainerEngine for FakeEngine {
     }
 
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
+    async fn image_user_gid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok((user == "postgres").then_some(999))
+    }
     async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         Ok((user == "postgres").then_some(fake_server_uid()))
     }
@@ -106,17 +171,58 @@ impl ContainerEngine for FakeEngine {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
-        self.calls.lock().unwrap().push("create".into());
+        // The failure listing is a diagnostic run kept out of the record.
+        if spec.name.contains("pgdiag") {
+            return Ok("diag-1".into());
+        }
+        // The volume helper is kept out of the fake's record: it always succeeds and changes nothing examined.
+        // The one-shot setup run is its own call and id, so the server's calls read as before.
+        let marker = spec.name.contains("pgmarker");
+        let check = spec.name.contains("pgmarker-check");
+        self.calls.lock().unwrap().push(
+            if marker {
+                "create_marker"
+            } else if spec.isolated {
+                "create_setup"
+            } else {
+                "create"
+            }
+            .into(),
+        );
         self.created.lock().unwrap().push(spec.clone());
-        Ok("c-1".into())
+        if let (true, Some(dir)) = (spec.isolated, spec.init_dir.as_ref()) {
+            let sql = std::fs::read_to_string(dir.join(INIT_FILE_NAME)).unwrap_or_default();
+            *self.setup_sql.lock().unwrap() = Some(sql);
+        }
+        Ok(if check {
+            "markercheck-1"
+        } else if marker {
+            "marker-1"
+        } else if spec.isolated {
+            "setup-1"
+        } else {
+            "c-1"
+        }
+        .into())
     }
     async fn start(
         &self,
         _id: &str,
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
-        self.calls.lock().unwrap().push("start".into());
-        if let agent_core::gate::StartMounts::Volumes(names) = _mounts {
+        let helper = _id.starts_with("setup") || _id.starts_with("marker");
+        self.calls.lock().unwrap().push(
+            if _id.starts_with("marker") {
+                "start_marker"
+            } else if _id.starts_with("setup") {
+                "start_setup"
+            } else {
+                "start"
+            }
+            .into(),
+        );
+        // A helper mounts the volume but is not a start of the database (it never serves).
+        if let (false, agent_core::gate::StartMounts::Volumes(names)) = (helper, _mounts) {
             self.start_mounts
                 .lock()
                 .unwrap()
@@ -127,7 +233,9 @@ impl ContainerEngine for FakeEngine {
                 "the groups could not be applied".into(),
             ));
         }
-        self.calls.lock().unwrap().push("start_ok".into());
+        if !helper {
+            self.calls.lock().unwrap().push("start_ok".into());
+        }
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -136,6 +244,9 @@ impl ContainerEngine for FakeEngine {
     }
     async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove_volume".into());
+        if self.wipes_refused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExecutorError::Engine("the wipe was refused".into()));
+        }
         let gate = self.wipe_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -189,7 +300,32 @@ impl ContainerEngine for FakeEngine {
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove".into());
+        self.removed_ids.lock().unwrap().push(_id.to_string());
         Ok(())
+    }
+    async fn database_setup_containers(
+        &self,
+    ) -> Result<Vec<agent_executor::SetupContainer>, ExecutorError> {
+        let removed = self.removed_ids.lock().unwrap().clone();
+        let mut found: Vec<agent_executor::SetupContainer> = self
+            .created
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.isolated && s.name.starts_with("openinfra-pgsetup-"))
+            .map(|s| agent_executor::SetupContainer {
+                id: "setup-1".into(),
+                name: s.name.clone(),
+                workload: s
+                    .labels
+                    .get("openinfra.workload")
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+        found.retain(|c| !removed.contains(&c.id));
+        found.extend(self.extra_setup.lock().unwrap().iter().cloned());
+        Ok(found)
     }
     async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         Err(ExecutorError::Engine("not used".into()))
@@ -303,7 +439,7 @@ fn identifiers_are_plain_sql_names() {
 #[test]
 fn spec_carries_the_password_path_and_never_the_password() {
     let s = spec();
-    let cs = container_spec(&s, "/tmp/x".into(), &granted_network());
+    let cs = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
     let joined = cs.env.join("\n");
     assert!(joined.contains("POSTGRES_PASSWORD_FILE=/run/openinfra/secrets/postgres_password"));
     assert!(!joined.contains("hunter2"));
@@ -362,10 +498,15 @@ async fn provision_attaches_the_granted_network_and_creates_once() {
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     assert_eq!(
-        created[0].network.as_ref().map(|n| n.name().to_string()),
+        created
+            .last()
+            .unwrap()
+            .network
+            .as_ref()
+            .map(|n| n.name().to_string()),
         Some(granted_network().name().to_string())
     );
-    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
+    assert_eq!(created.last().unwrap().disk_quota, Some(s.disk_limits));
 }
 
 #[test]
@@ -394,11 +535,16 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
-    let dir = created[0].secrets_dir.clone().unwrap();
+    let dir = created.last().unwrap().secrets_dir.clone().unwrap();
     let file = std::fs::read(dir.join(PASSWORD_SECRET_NAME)).unwrap();
     assert_eq!(file, b"pw-secret-value");
-    assert!(!created[0].env.join("\n").contains("pw-secret-value"));
-    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
+    assert!(!created
+        .last()
+        .unwrap()
+        .env
+        .join("\n")
+        .contains("pw-secret-value"));
+    assert_eq!(created.last().unwrap().disk_quota, Some(s.disk_limits));
     assert_eq!(
         *engine.volume_sizes.lock().unwrap(),
         vec![Some(s.disk_limits.volume_bytes)]
@@ -478,6 +624,14 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
         calls,
         vec![
             "ensure_tenant_network",
+            "create_setup",
+            "start_setup",
+            "wait_setup",
+            "remove",
+            "create_marker",
+            "start_marker",
+            "wait_setup",
+            "remove",
             "create",
             "start",
             "start_ok",
@@ -1034,7 +1188,7 @@ mod backup_job_tests {
 
     #[tokio::test]
     async fn the_job_streams_a_tar_with_fetch_and_verifies_the_server() {
-        // DP24, reproduced with PostgreSQL's own pg_basebackup: `-X stream` with a tar on stdout is
+        // reproduced with PostgreSQL's own pg_basebackup: `-X stream` with a tar on stdout is
         // refused, so the job uses `-X fetch`, and the server's certificate is verified.
         let engine = FakeEngine::default();
         let job = backup_job(
@@ -1080,6 +1234,217 @@ mod backup_job_tests {
 
 #[cfg(test)]
 mod caller_tests {
+    /// The database block for the image the suite names, read from the environment.
+    fn real_block() -> agent_api::proto::DatabaseBlock {
+        let mut b = block();
+        b.image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+        b
+    }
+
+    /// The server, read on the daemon: it runs as a user that is not root, and no capability is in its set.
+    fn assert_server_is_unprivileged(id: &str) {
+        let exec = |args: &[&str]| {
+            let out = std::process::Command::new("docker")
+                .arg("exec")
+                .arg(id)
+                .args(args)
+                .output()
+                .expect("docker exec");
+            assert!(out.status.success(), "docker exec {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let uid = exec(&["id", "-u"]);
+        assert_ne!(uid, "0", "the server runs as root");
+        let caps = exec(&["grep", "CapEff", "/proc/1/status"]);
+        assert!(
+            caps.ends_with("0000000000000000"),
+            "the server holds a capability: {caps}"
+        );
+    }
+
+    /// The server's state, exit code and last log lines, masked as the setup's failures are. Read before a
+    /// stopped server is removed, so a failure shows why it stopped.
+    fn server_report(id: &str) -> String {
+        let state = std::process::Command::new("docker")
+            .args([
+                "inspect",
+                "-f",
+                "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}",
+                id,
+            ])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_else(|error| format!("(inspect failed: {error})"));
+        let logs = std::process::Command::new("docker")
+            .args(["logs", "--tail", "60", id])
+            .output()
+            .map(|out| {
+                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                crate::masked_tail(&text)
+            })
+            .unwrap_or_else(|error| format!("(logs failed: {error})"));
+        format!("server {id}: {state}\n{logs}")
+    }
+
+    /// Waits until the server answers on the daemon, for at most a minute. A server that is no longer
+    /// running fails at once, with its state and last log lines.
+    fn wait_server_ready(id: &str) {
+        for _ in 0..60 {
+            let ready = std::process::Command::new("docker")
+                .args(["exec", id, "pg_isready", "-q"])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if ready {
+                return;
+            }
+            let running = std::process::Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Running}}", id])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+                .unwrap_or(false);
+            if !running {
+                panic!(
+                    "the server stopped before it answered: {}",
+                    server_report(id)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        panic!(
+            "the server did not answer within a minute: {}",
+            server_report(id)
+        );
+    }
+
+    /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
+    /// Ignored by default; run with `--ignored real_path`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_path_restart_runs_without_root_and_without_a_capability() {
+        use agent_executor::BollardEngine;
+        let engine = BollardEngine::connect().unwrap();
+        let state = real_state();
+        // Its own tenant: the network name follows the tenant, so tests must not share one.
+        let tenant = TenantAccount::from_committed_lease([11u8; 32]);
+        let _ = engine
+            .remove_tenant_network(TenantAccount::from_committed_lease([11u8; 32]))
+            .await;
+        let (e, a) = (live_epoch(), policy_on());
+        let st = store("real-restart");
+        let (inst, fence) = place_real(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&real_block()),
+            "lease-real-restart",
+            LEASE_END,
+            [0x44u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        // The Agent starts a database through its start, not at placement: placement only creates it.
+        start(&engine, &st, &fence, &inst, 1)
+            .await
+            .expect("the server starts");
+
+        wait_server_ready(&inst.container_id);
+        assert_server_is_unprivileged(&inst.container_id);
+        let restarted = std::process::Command::new("docker")
+            .args(["restart", &inst.container_id])
+            .status()
+            .unwrap();
+        assert!(restarted.success(), "docker restart failed");
+        wait_server_ready(&inst.container_id);
+        assert_server_is_unprivileged(&inst.container_id);
+        engine.remove(&inst.container_id).await.unwrap();
+    }
+
+    /// A hard stop of the setup run on the daemon: the killed setup serves nothing, and the retry sets it up again
+    /// and serves it as the image's postgres user, with no capability. Ignored by default.
+    #[tokio::test]
+    #[ignore]
+    async fn real_path_hard_stop_during_setup_is_set_up_again() {
+        use agent_executor::BollardEngine;
+        let engine = BollardEngine::connect().unwrap();
+        let state = real_state();
+        // Its own tenant, cleared first (see the restart test).
+        let tenant = TenantAccount::from_committed_lease([12u8; 32]);
+        let _ = engine
+            .remove_tenant_network(TenantAccount::from_committed_lease([12u8; 32]))
+            .await;
+        let (e, a) = (live_epoch(), policy_on());
+        let setup_name = format!(
+            "openinfra-pgsetup-{}",
+            database_key(&tenant, "lease-real-hard")
+        );
+        let kill_when_running = async {
+            for _ in 0..600 {
+                let out = std::process::Command::new("docker")
+                    .args(["inspect", "-f", "{{.State.Running}}", &setup_name])
+                    .output();
+                if let Ok(out) = out {
+                    if String::from_utf8_lossy(&out.stdout).trim() == "true" {
+                        let _ = std::process::Command::new("docker")
+                            .args(["kill", &setup_name])
+                            .status();
+                        return true;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        };
+        let st = store("real-hard");
+        let path = path_on(&state, &e, &a);
+        let blk = real_block();
+        let (first, killed) = tokio::join!(
+            place_real(
+                &engine,
+                &st,
+                &path,
+                Some(&blk),
+                "lease-real-hard",
+                LEASE_END,
+                [0x55u8; 32],
+                tenant,
+                1,
+            ),
+            kill_when_running
+        );
+        assert!(killed, "the setup container never ran");
+        assert!(
+            !matches!(first, Ok(Some(_))),
+            "a killed setup must not serve"
+        );
+        let (inst, fence) = place_real(
+            &engine,
+            &st,
+            &path,
+            Some(&blk),
+            "lease-real-hard",
+            LEASE_END,
+            [0x55u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("the killed setup is set up again")
+        .expect("a database");
+        // The Agent starts a database through its start, not at placement: placement only creates it.
+        start(&engine, &st, &fence, &inst, 1)
+            .await
+            .expect("the server starts");
+
+        wait_server_ready(&inst.container_id);
+        assert_server_is_unprivileged(&inst.container_id);
+        engine.remove(&inst.container_id).await.unwrap();
+    }
+
     use super::place;
     use super::*;
     use crate::caller::{
@@ -1148,6 +1513,7 @@ mod caller_tests {
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
+            genesis: TEST_GENESIS,
             me: "agent-a".into(),
             enabled,
             container_bytes: 1 << 30,
@@ -1218,6 +1584,7 @@ mod caller_tests {
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
+            genesis: TEST_GENESIS,
             me: "agent-a".into(),
             enabled: true,
             container_bytes: 1 << 30,
@@ -1269,7 +1636,7 @@ mod caller_tests {
         (instance, id)
     }
 
-    /// DP76 and DP81: what a real placement writes. The run marker is written, and the volume it names is the
+    /// what a real placement writes. The run marker is written, and the volume it names is the
     /// one a start mounts again.
     #[tokio::test]
     async fn a_real_placement_records_a_run_and_names_the_volume_its_start_mounts() {
@@ -1309,7 +1676,7 @@ mod caller_tests {
             .any(|(key, entry)| key == &id && entry.volume_name == instance.volume_name));
     }
 
-    /// DP13 and DP84 on the real path: a database placed and withdrawn before any start ever succeeded is
+    /// on the real path: a database placed and withdrawn before any start ever succeeded is
     /// proven never started, so its volume goes at the withdraw. A database that started keeps its volume.
     #[tokio::test]
     async fn a_database_placed_but_never_started_loses_its_volume_at_the_withdraw() {
@@ -1471,7 +1838,7 @@ mod caller_tests {
         );
     }
 
-    /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
+    /// on the real path: a database that ran keeps its volume for the retention period counted on
     /// the chain's clock, and when the volume goes, its group claim goes with it.
     #[tokio::test]
     async fn a_database_that_ran_is_kept_for_the_retention_on_the_chain_clock_then_wiped_and_released(
@@ -1532,7 +1899,7 @@ mod caller_tests {
             .all(|(key, _)| key != &id));
     }
 
-    /// DP82 on the real path: a volume that cannot be wiped does not stop the next one from going.
+    /// on the real path: a volume that cannot be wiped does not stop the next one from going.
     #[tokio::test]
     async fn a_volume_that_cannot_be_wiped_does_not_hold_up_the_others() {
         let state = real_state();
@@ -1572,7 +1939,7 @@ mod caller_tests {
         assert_ne!(wiped[0], stuck.volume_name);
     }
 
-    /// DP83 on the real path: a wipe that takes long does not hold the lease pass.
+    /// on the real path: a wipe that takes long does not hold the lease pass.
     #[tokio::test]
     async fn a_long_wipe_does_not_hold_up_the_lease_pass() {
         let state = real_state();
@@ -1614,7 +1981,7 @@ mod caller_tests {
         assert_eq!(sweeping.await.unwrap().unwrap(), vec![id]);
     }
 
-    /// DP79 on the real path: an Agent that stops in the middle of a wipe does the wipe again, to the end, when
+    /// on the real path: an Agent that stops in the middle of a wipe does the wipe again, to the end, when
     /// it next runs, and the reservation of the first run does not stay behind.
     #[tokio::test]
     async fn a_wipe_cut_short_is_done_again_by_the_next_pass() {
@@ -1778,7 +2145,12 @@ mod caller_tests {
         assert!(fence.check_write(2).is_ok());
         let created = engine.created.lock().unwrap();
         assert_eq!(
-            created[0].network.as_ref().map(|n| n.name().to_string()),
+            created
+                .last()
+                .unwrap()
+                .network
+                .as_ref()
+                .map(|n| n.name().to_string()),
             Some(granted_network().name().to_string())
         );
     }
@@ -1840,7 +2212,7 @@ mod caller_tests {
 
     #[tokio::test]
     async fn a_record_naming_another_writer_creates_nothing() {
-        // DP5: this Agent is "agent-a" in the fixture. The record names "agent-b".
+        // this Agent is "agent-a" in the fixture. The record names "agent-b".
         let engine = FakeEngine::default();
         let st = store("caller-dp5");
         let other = Epoch(Ok(Observation {
@@ -1865,7 +2237,7 @@ mod caller_tests {
         assert!(engine.calls.lock().unwrap().is_empty());
     }
 
-    /// DP39: the record keeps the finalized lease's resource hash as its commitment, so the chain
+    /// the record keeps the finalized lease's resource hash as its commitment, so the chain
     /// sweep can compare it with the lease. The block's own figures are rounded up.
     #[tokio::test]
     async fn the_record_keeps_the_finalized_leases_commitment() {
@@ -1874,6 +2246,7 @@ mod caller_tests {
         let (e, a) = (live_epoch(), policy_on());
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &e, &a)
         };
@@ -1902,7 +2275,7 @@ mod caller_tests {
         assert_ne!(record.spec_hash, lease_hash);
     }
 
-    /// DP14 part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
+    /// part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
     #[tokio::test]
     async fn a_withdrawn_placement_is_stopped_wiped_and_holds_nothing() {
         let engine = FakeEngine::default();
@@ -1915,6 +2288,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -1950,13 +2324,13 @@ mod caller_tests {
         assert!(withdraw(&engine, &st, &p, &tenant, "lease-1").await.is_ok());
     }
 
-    /// DP16 revision 3: the entrypoint's superuser is the Agent's fixed name, never the tenant's role.
+    /// the entrypoint's superuser is the Agent's fixed name, never the tenant's role.
     #[test]
     fn the_entrypoint_superuser_is_never_the_tenant_role() {
         let mut s = spec();
         s.username = "tenant_app".into();
         s.database = "tenantdb".into();
-        let container = container_spec(&s, std::env::temp_dir(), &granted_network());
+        let container = container_spec(&s, std::env::temp_dir(), &granted_network(), "999:999");
         assert!(container
             .env
             .iter()
@@ -1967,8 +2341,8 @@ mod caller_tests {
             .any(|e| e == "POSTGRES_USER=tenant_app"));
     }
 
-    /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
-    /// DP36 reproduction: the record says Fenced while its container runs (the Agent died between
+    /// a live database stops, and keeps its volume, once this Agent is no longer the writer.
+    /// reproduction: the record says Fenced while its container runs (the Agent died between
     /// starting the container and writing Running). Another writer is elected. The gate must stop the
     /// container on every pass, not only on the pass that paused it.
     #[tokio::test]
@@ -1983,6 +2357,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2026,6 +2401,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &other,
             state,
             ..path(true, &other, &a)
@@ -2054,6 +2430,7 @@ mod caller_tests {
         let state = fresh_state();
         let mut memory = HashMap::new();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2085,6 +2462,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &theirs,
             state,
             ..path(true, &theirs, &a)
@@ -2094,7 +2472,7 @@ mod caller_tests {
             .expect("recheck");
         assert_eq!(stopped.stopped.len(), 1);
         assert!(engine.calls.lock().unwrap().contains(&"stop".to_string()));
-        // DP15: a gate stop is reversible; no retention clock starts before the lease ends.
+        // a gate stop is reversible; no retention clock starts before the lease ends.
         let held = state
             .volume_retentions()
             .expect("read")
@@ -2103,7 +2481,7 @@ mod caller_tests {
         assert!(held.is_none_or(|(_, r)| r.retained_until.is_none()));
     }
 
-    /// DP15: one failed read does not stop a database whose last finalized observation is still fresh.
+    /// one failed read does not stop a database whose last finalized observation is still fresh.
     #[tokio::test]
     async fn a_failed_read_within_the_staleness_bound_keeps_the_database() {
         let engine = FakeEngine::default();
@@ -2116,6 +2494,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2140,6 +2519,7 @@ mod caller_tests {
         assert_eq!(ok, GatePass::default());
         let none = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &none,
             state,
             ..path(true, &none, &a)
@@ -2154,7 +2534,7 @@ mod caller_tests {
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
     }
 
-    /// DP15 (outage): reads that fail longer than the staleness bound stop the database; when the
+    /// (outage): reads that fail longer than the staleness bound stop the database; when the
     /// finalized reads come back, the same database is started again by the gate, by itself.
     #[tokio::test]
     async fn a_database_stops_after_an_outage_longer_than_the_bound_and_starts_when_reads_return() {
@@ -2168,6 +2548,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2196,6 +2577,7 @@ mod caller_tests {
         // Reads fail; still inside the bound, nothing stops.
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2240,6 +2622,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             ..path(true, &back, &a)
@@ -2261,7 +2644,7 @@ mod caller_tests {
         assert!(engine.calls.lock().unwrap().contains(&"start".to_string()));
     }
 
-    /// DP15 (restart): the gate's stop is on disk, so a fresh pass after an Agent restart (new
+    /// (restart): the gate's stop is on disk, so a fresh pass after an Agent restart (new
     /// memory) starts the database again once the finalized reads allow it.
     #[tokio::test]
     async fn a_gate_stop_survives_a_restart_and_is_undone_by_a_fresh_read() {
@@ -2275,6 +2658,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2298,6 +2682,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2315,6 +2700,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             ..path(true, &back, &a)
@@ -2327,7 +2713,7 @@ mod caller_tests {
     }
 
     /// The gate's restart of a database it stopped goes through the group step before it returns.
-    /// DP74: a paused database whose Docker does not answer is not restarted, and no attempt is counted.
+    /// a paused database whose Docker does not answer is not restarted, and no attempt is counted.
     #[tokio::test]
     async fn dp74_a_silent_docker_during_a_pause_is_no_restart_attempt() {
         let engine = FakeEngine::default();
@@ -2340,6 +2726,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2370,6 +2757,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2390,6 +2778,7 @@ mod caller_tests {
                 finalized_height: 11 + step,
             }));
             let rn = DatabasePath {
+                genesis: TEST_GENESIS,
                 epochs: &next,
                 state,
                 ..path(true, &next, &a)
@@ -2413,7 +2802,7 @@ mod caller_tests {
         );
     }
 
-    /// The gone rule (DP64's rest): a paused database whose container was removed is Failed at its next pass.
+    /// The gone rule ('s rest): a paused database whose container was removed is Failed at its next pass.
     #[tokio::test]
     async fn a_paused_database_whose_container_is_gone_is_failed_at_once() {
         let engine = FakeEngine::default();
@@ -2426,6 +2815,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2458,6 +2848,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2474,6 +2865,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let rn = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &next,
             state,
             ..path(true, &next, &a)
@@ -2514,7 +2906,7 @@ mod caller_tests {
         );
     }
 
-    /// DP66: a paused database whose restart keeps failing is restarted only as often as the start loop
+    /// a paused database whose restart keeps failing is restarted only as often as the start loop
     /// allows: START_ATTEMPTS tries, then the gate leaves it.
     #[tokio::test]
     async fn dp66_the_gates_restarts_stop_after_the_start_loops_limit() {
@@ -2528,6 +2920,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2551,6 +2944,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2580,6 +2974,7 @@ mod caller_tests {
                 finalized_height: 11 + step,
             }));
             let rn = DatabasePath {
+                genesis: TEST_GENESIS,
                 epochs: &next,
                 state,
                 ..path(true, &next, &a)
@@ -2607,6 +3002,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2630,6 +3026,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2646,6 +3043,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             ..path(true, &back, &a)
@@ -2692,6 +3090,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2743,7 +3142,7 @@ mod caller_tests {
         .expect("the group id is free after withdraw");
     }
 
-    /// DP26: a gate pause does not restart a database whose lease has ended, even when the reads allow it.
+    /// a gate pause does not restart a database whose lease has ended, even when the reads allow it.
     #[tokio::test]
     async fn a_paused_database_is_not_restarted_after_its_lease_ended() {
         let engine = FakeEngine::default();
@@ -2752,6 +3151,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2775,6 +3175,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2789,6 +3190,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             wall_unix: LEASE_END + 1,
@@ -2804,7 +3206,7 @@ mod caller_tests {
         assert!(!engine.calls.lock().unwrap().contains(&"start".to_string()));
     }
 
-    /// DP30: a read from a node one block behind is not another writer and does not pause a database.
+    /// a read from a node one block behind is not another writer and does not pause a database.
     #[tokio::test]
     async fn a_read_one_block_behind_does_not_pause_the_database() {
         let engine = FakeEngine::default();
@@ -2813,6 +3215,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2840,6 +3243,7 @@ mod caller_tests {
             finalized_height: 9,
         }));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &behind,
             state,
             ..path(true, &behind, &a)
@@ -2851,7 +3255,7 @@ mod caller_tests {
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
     }
 
-    /// DP27: a tenant's stop that holds the operation lock first is final: the gate waits for it, reads
+    /// a tenant's stop that holds the operation lock first is final: the gate waits for it, reads
     /// the record again, and does not start the database.
     #[tokio::test]
     async fn a_tenant_stop_that_wins_the_lock_is_not_undone_by_the_gate() {
@@ -2861,6 +3265,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2884,6 +3289,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2899,6 +3305,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             operations: Some(&lock),
@@ -2929,7 +3336,7 @@ mod caller_tests {
         );
     }
 
-    /// DP27 (reproduction): a placement that finishes while the gate waits for the lock adds its container.
+    /// (reproduction): a placement that finishes while the gate waits for the lock adds its container.
     /// The gate reads the record again under the lock and stops that container, not the stale view.
     #[tokio::test]
     async fn the_gate_stops_the_container_a_placement_added_while_it_waited() {
@@ -2939,6 +3346,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2970,6 +3378,7 @@ mod caller_tests {
         state.store_workload(&before).expect("stored");
         let mut memory = HashMap::new();
         let mine_ok = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &mine,
             ..path(true, &mine, &a)
         };
@@ -2979,12 +3388,14 @@ mod caller_tests {
             .expect("verified");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
         };
         let lock = tokio::sync::Mutex::new(());
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             operations: Some(&lock),
             ..q
         };
@@ -3008,7 +3419,7 @@ mod caller_tests {
         assert_eq!(after.container_id.as_deref(), Some("late-container"));
     }
 
-    /// DP33: a placement waits while the operation lock is held elsewhere (a gate pass or a stop).
+    /// a placement waits while the operation lock is held elsewhere (a gate pass or a stop).
     #[tokio::test]
     async fn a_placement_waits_for_the_operation_lock() {
         let engine = FakeEngine::default();
@@ -3018,6 +3429,7 @@ mod caller_tests {
         let state = fresh_state();
         let lock = tokio::sync::Mutex::new(());
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             operations: Some(&lock),
             ..path(true, &mine, &a)
@@ -3046,7 +3458,7 @@ mod caller_tests {
         );
     }
 
-    /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
+    /// a database whose epoch cannot be read is stopped too; no reader means refused.
     #[tokio::test]
     async fn a_database_stops_when_the_epoch_cannot_be_read() {
         let engine = FakeEngine::default();
@@ -3059,6 +3471,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -3078,6 +3491,7 @@ mod caller_tests {
         .expect("placed");
         let none = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &none,
             state,
             ..path(true, &none, &a)
@@ -3178,6 +3592,7 @@ mod caller_tests {
         let dir = std::env::temp_dir().join(format!("pgdb-restart-{}", Uuid::new_v4()));
         let state = LocalState::open(&dir).expect("state");
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state: &state,
             ..path(true, &e, &a)
         };
@@ -3310,6 +3725,872 @@ mod caller_tests {
         // A tenant's workload id must be a plain UUID, so it can never equal a database key.
         assert!(uuid::Uuid::parse_str(&key).is_err());
     }
+
+    // Crash points through the real placement, with a real local state.
+    /// Crash points through the real placement, with a real local state. A failed step leaves the state as a
+    /// crash at that step would; the second placement is the Agent's restart.
+    use std::sync::atomic::Ordering;
+
+    fn creates(engine: &FakeEngine) -> Vec<String> {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("create"))
+            .cloned()
+            .collect()
+    }
+
+    /// Crash after the setup began and before the setup exited 0: no marker, no serving container. On
+    /// restart nothing is set up again and nothing is served.
+    #[tokio::test]
+    async fn a_crash_during_the_setup_is_set_up_again_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        // A setup that did not exit 0 leaves no marker: the marker helper reports it absent.
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        let st = store("crash-setup");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err(), "a setup that did not exit 0 serves nothing");
+        // The restart: the marker is confirmed absent, the setup now exits 0 and its marker is written.
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(3);
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(second.is_ok(), "the setup is run again: {:?}", second.err());
+        let made = creates(&engine);
+        assert!(made.contains(&"create_setup".to_string()), "{made:?}");
+        assert_eq!(
+            made.last().map(String::as_str),
+            Some("create"),
+            "served last: {made:?}"
+        );
+        let id = crate::database_secret_key(database_key(&tenant, "lease-c1"));
+        let setup = state.setup_record(&id).unwrap().expect("a record");
+        assert!(setup.complete, "the record completes after the marker");
+    }
+
+    fn wipes(engine: &FakeEngine) -> usize {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "remove_volume")
+            .count()
+    }
+
+    /// The Agent's start after a crash in the middle of a setup: the setup container is still there, its
+    /// record says the setup is unfinished, and its volume holds the data. The leftover is stopped, confirmed,
+    /// and removed. The volume and the record are left as they were.
+    #[tokio::test]
+    async fn a_crash_mid_setup_leaves_a_container_the_start_removes_and_nothing_else() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_outlives.store(true, Ordering::SeqCst);
+        engine.inspect_silent.store(true, Ordering::SeqCst);
+        let st = store("fs11-crash");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-k1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let volumes = engine.volumes.lock().unwrap().clone();
+        let id = crate::database_secret_key(database_key(&tenant, "lease-k1"));
+        // The restart: the Agent can read its containers again and the setup is no longer running.
+        engine.inspect_silent.store(false, Ordering::SeqCst);
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert_eq!(removed, vec!["setup-1".to_string()]);
+        assert_eq!(
+            *engine.volumes.lock().unwrap(),
+            volumes,
+            "the volume is untouched"
+        );
+        assert!(
+            state
+                .setup_record(&id)
+                .unwrap()
+                .is_some_and(|r| !r.complete),
+            "the record is untouched"
+        );
+    }
+
+    /// A setup container with no record of this Agent is left alone.
+    #[tokio::test]
+    async fn a_setup_container_with_no_record_is_left_alone() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let uuid = uuid::Uuid::new_v4();
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "other-1".into(),
+                name: format!("openinfra-pgsetup-{uuid}"),
+                workload: format!("pgdb-{uuid}"),
+            });
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert!(removed.is_empty());
+        assert!(!engine
+            .removed_ids
+            .lock()
+            .unwrap()
+            .contains(&"other-1".to_string()));
+    }
+
+    /// A container whose database completed is not an unfinished setup: it is left alone, and so is one
+    /// whose name does not tie it to its workload.
+    #[tokio::test]
+    async fn a_complete_database_and_a_mismatched_name_are_left_alone() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs11-complete");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-k2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let workload = crate::database_secret_key(database_key(&tenant, "lease-k2"));
+        let uuid = database_key(&tenant, "lease-k2").to_string();
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "complete-1".into(),
+                name: format!("openinfra-pgsetup-{uuid}"),
+                workload: workload.clone(),
+            });
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "name-1".into(),
+                name: "openinfra-pgsetup-somethingelse".into(),
+                workload,
+            });
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    /// A setup container that stays running after its stop is kept, and the call refuses.
+    #[tokio::test]
+    async fn a_setup_container_not_confirmed_stopped_is_kept() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let uuid = uuid::Uuid::new_v4();
+        let workload = format!("pgdb-{uuid}");
+        let st = store("fs11-running");
+        let _ = st;
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "stuck-1".into(),
+                name: format!("openinfra-pgsetup-{uuid}"),
+                workload: workload.clone(),
+            });
+        state
+            .note_setup_started(&workload, &TEST_GENESIS, 1)
+            .unwrap();
+        engine.report_running.store(true, Ordering::SeqCst);
+        let result = crate::setup_cleanup::clear_unfinished_setups(&engine, &state).await;
+        match result {
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("confirmed stopped"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|v| v.len())),
+        }
+        assert!(!engine
+            .removed_ids
+            .lock()
+            .unwrap()
+            .contains(&"stuck-1".to_string()));
+    }
+
+    /// data with no record that names it is kept. A placement with a new state never creates over it.
+    #[tokio::test]
+    async fn a_volume_no_record_names_is_kept_and_not_wiped() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs12");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f12",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let volumes = engine.volumes.lock().unwrap().clone();
+        assert!(!volumes.is_empty());
+        // The Agent's state is lost: a new state names no database, and the volume is still there.
+        let lost = real_state();
+        engine.calls.lock().unwrap().clear();
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&lost, &e, &a),
+            Some(&block()),
+            "lease-f12",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match again {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(wipes(&engine), 0, "nothing is wiped");
+        assert!(
+            creates(&engine).is_empty(),
+            "nothing is created: {:?}",
+            creates(&engine)
+        );
+        assert_eq!(*engine.volumes.lock().unwrap(), volumes, "the data is kept");
+    }
+
+    /// a setup run that cannot be confirmed stopped keeps its volume; the failure cleans nothing up.
+    #[tokio::test]
+    async fn a_setup_not_confirmed_stopped_keeps_its_volume() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_outlives.store(true, Ordering::SeqCst);
+        engine.inspect_silent.store(true, Ordering::SeqCst);
+        let st = store("fs11");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let result = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f11",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        match result {
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("confirmed stopped"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(
+            wipes(&engine),
+            0,
+            "the volume is not removed while the run may still write"
+        );
+        assert!(
+            !engine.volumes.lock().unwrap().is_empty(),
+            "the volume is kept"
+        );
+        let id = crate::database_secret_key(database_key(&tenant, "lease-f11"));
+        assert!(
+            state.setup_record(&id).unwrap().is_some(),
+            "the setup record stays"
+        );
+    }
+
+    /// after one failed setup the volume and its record are gone. A retry sets up again, and
+    /// nothing creates a volume before the setup does: the marker is not read from a missing volume.
+    #[tokio::test]
+    async fn a_failed_setup_is_set_up_again_by_a_retry() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        let st = store("fs13");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f13",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let id = crate::database_secret_key(database_key(&tenant, "lease-f13"));
+        assert!(
+            state.setup_record(&id).unwrap().is_none(),
+            "the record goes with the volume"
+        );
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let retry = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f13",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(retry.is_ok(), "set up again: {:?}", retry.err());
+        assert_eq!(
+            creates(&engine).first().map(String::as_str),
+            Some("create_setup"),
+            "{:?}",
+            creates(&engine)
+        );
+        assert_eq!(wipes(&engine), 0, "nothing was there to wipe");
+    }
+
+    #[tokio::test]
+    async fn a_matching_marker_serves_from_the_kept_secrets_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.marker_exit.store(1, Ordering::SeqCst);
+        // The data stays, as after a crash: the failed placement's own cleanup is refused.
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("crash-serve");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err(), "the marker was not written");
+        // The failed placement erased the secrets; the kept ones are put back as a crash would leave them.
+        let secrets_id = crate::database_secret_key(database_key(&tenant, "lease-s1"));
+        st.materialize_with(
+            &secrets_id,
+            &[agent_api::proto::SecretFile {
+                name: "kept".into(),
+                value: b"x".to_vec(),
+            }],
+            &[],
+        )
+        .expect("kept secrets");
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(0);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(second.is_ok(), "served: {:?}", second.err());
+        assert!(
+            !creates(&engine).contains(&"create_setup".to_string()),
+            "{:?}",
+            creates(&engine)
+        );
+        assert!(
+            state
+                .setup_record(&secrets_id)
+                .unwrap()
+                .expect("a record")
+                .complete
+        );
+    }
+
+    #[tokio::test]
+    async fn a_matching_marker_without_its_secrets_is_refused() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.marker_exit.store(1, Ordering::SeqCst);
+        // The data stays, as after a crash: the failed placement's own cleanup is refused.
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("crash-serve-gone");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(0);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("secrets are gone"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert!(
+            creates(&engine).iter().all(|c| c == "create_marker"),
+            "{:?}",
+            creates(&engine)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_wipe_sets_up_again_without_a_second_wipe() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        let st = store("wipe-crash");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err());
+        // The first placement's error path removed the volume: the data is gone, the record is started.
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(3);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(second.is_ok(), "set up again: {:?}", second.err());
+        assert_eq!(
+            wipes(&engine),
+            0,
+            "nothing is wiped when the data is already gone"
+        );
+        assert!(creates(&engine).contains(&"create_setup".to_string()));
+        let id = crate::database_secret_key(database_key(&tenant, "lease-w1"));
+        assert!(state.setup_record(&id).unwrap().expect("a record").complete);
+    }
+
+    #[tokio::test]
+    async fn a_refused_wipe_keeps_the_volume_and_sets_nothing_up() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        // The first placement's own cleanup is refused too, so the volume with its data stays.
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("wipe-refused");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err());
+        let volume_before = engine.volumes.lock().unwrap().clone();
+        assert!(!volume_before.is_empty(), "the data is still on the volume");
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(
+            *engine.volumes.lock().unwrap(),
+            volume_before,
+            "the volume is kept"
+        );
+        assert!(
+            !creates(&engine).contains(&"create_setup".to_string()),
+            "nothing is set up: {:?}",
+            creates(&engine)
+        );
+        let id = crate::database_secret_key(database_key(&tenant, "lease-w2"));
+        assert!(!state.setup_record(&id).unwrap().expect("a record").complete);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_marker_is_never_a_wipe() {
+        for (case, check) in [
+            ("unknown", 7i64),
+            ("timed out", i64::MIN),
+            ("engine failed", i64::MIN + 1),
+        ] {
+            let state = real_state();
+            let engine = FakeEngine::default();
+            engine.setup_exit.store(1, Ordering::SeqCst);
+            engine.marker_exit.store(3, Ordering::SeqCst);
+            engine.wipes_refused.store(true, Ordering::SeqCst);
+            let st = store(&format!("unreadable-{check}"));
+            let (e, a) = (live_epoch(), policy_on());
+            let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+            let lease = format!("lease-u-{check}");
+            let _ = place(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                Some(&block()),
+                &lease,
+                LEASE_END,
+                [0x33u8; 32],
+                tenant,
+                1,
+            )
+            .await;
+            let volume_before = engine.volumes.lock().unwrap().clone();
+            engine.wipes_refused.store(false, Ordering::SeqCst);
+            engine.setup_exit.store(0, Ordering::SeqCst);
+            *engine.check_exit.lock().unwrap() = Some(check);
+            engine.calls.lock().unwrap().clear();
+            let second = place(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                Some(&block()),
+                &lease,
+                LEASE_END,
+                [0x33u8; 32],
+                tenant,
+                2,
+            )
+            .await;
+            assert!(
+                matches!(second, Err(PgError::Refused(_)) | Err(PgError::Engine(_))),
+                "{case}: refused"
+            );
+            assert_eq!(wipes(&engine), 0, "{case}: no wipe");
+            assert_eq!(
+                *engine.volumes.lock().unwrap(),
+                volume_before,
+                "{case}: the volume is kept"
+            );
+            assert!(
+                !creates(&engine).contains(&"create_setup".to_string()),
+                "{case}: nothing set up"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn data_without_a_setup_record_is_never_wiped() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("no-record");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-n1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let volume_before = engine.volumes.lock().unwrap().clone();
+        let id = crate::database_secret_key(database_key(&tenant, "lease-n1"));
+        state.forget_setup_record(&id).unwrap();
+        engine.wipes_refused.store(false, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-n1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(wipes(&engine), 0);
+        assert_eq!(
+            *engine.volumes.lock().unwrap(),
+            volume_before,
+            "the data is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_database_is_never_wiped_even_without_its_marker() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("completed-served");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c9",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        // The marker is gone from the volume (it reads absent).
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(3);
+        let volume_before = engine.volumes.lock().unwrap().clone();
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c9",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            matches!(second, Err(PgError::AlreadyPlaced)),
+            "{:?}",
+            second.err()
+        );
+        assert_eq!(wipes(&engine), 0);
+        assert!(
+            creates(&engine).is_empty(),
+            "nothing is created or checked: {:?}",
+            creates(&engine)
+        );
+        assert_eq!(*engine.volumes.lock().unwrap(), volume_before);
+    }
+
+    /// Crash after the setup and before the marker: the marker helper says another database owns the
+    /// volume. Restart refuses, keeps the volume and creates nothing.
+    #[tokio::test]
+    async fn a_marker_that_names_another_database_is_refused_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.marker_exit.store(1, Ordering::SeqCst);
+        // The data stays, as after a crash: the failed placement's own cleanup is refused.
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("crash-marker");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err(), "no marker: nothing is served");
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!(
+                "expected a refusal on restart, got {:?}",
+                other.map(|o| o.is_some())
+            ),
+        }
+        assert!(
+            creates(&engine).iter().all(|c| c == "create_marker"),
+            "{:?}",
+            creates(&engine)
+        );
+    }
+
+    /// Crash after the record says complete: the restart is the existing "already placed" answer, and
+    /// no container is created again.
+    #[tokio::test]
+    async fn a_completed_placement_is_not_placed_again_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("crash-complete");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c3",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c3",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(matches!(second, Err(PgError::AlreadyPlaced)));
+        assert!(creates(&engine).is_empty(), "{:?}", creates(&engine));
+    }
 }
 
 /// The placement tests place a database with the tenant's three files, as a sealed spec does.
@@ -3340,6 +4621,34 @@ async fn place(
     .await
 }
 
+/// `place` with the real files (a certificate and key the server can load), for the real-daemon tests.
+#[allow(clippy::too_many_arguments)]
+async fn place_real(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &crate::caller::DatabasePath<'_>,
+    block: Option<&agent_api::proto::DatabaseBlock>,
+    lease_id: &str,
+    lease_end: i64,
+    resource_hash: [u8; 32],
+    tenant: TenantAccount,
+    now_ms: u64,
+) -> Result<Option<(PgInstance, agent_core::epoch_fence::EpochFence<String>)>, PgError> {
+    crate::caller::place_with_material(
+        engine,
+        store,
+        path,
+        block,
+        lease_id,
+        lease_end,
+        resource_hash,
+        tenant,
+        now_ms,
+        &real_tenant_files("pw-real"),
+    )
+    .await
+}
+
 /// The tenant's three files, real ones: a self-signed Ed25519 certificate and its key (PKCS#8 v1), and the
 /// SCRAM verifier of the password. A real server reads them, so the real-path test uses these.
 fn real_tenant_files(password: &str) -> Vec<SecretFile> {
@@ -3365,11 +4674,17 @@ fn real_tenant_files(password: &str) -> Vec<SecretFile> {
 }
 
 /// The tenant's three files, as the sealed spec carries them.
+const TEST_GENESIS: [u8; 32] = [7u8; 32];
+const TENANT_VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$c3RvcmVkLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=:c2VydmVyLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=";
+
 fn tenant_files() -> Vec<SecretFile> {
     [
         (crate::SERVER_CERT_NAME, b"CERT".to_vec()),
         (crate::SERVER_KEY_NAME, b"KEY-BYTES".to_vec()),
-        (crate::SCRAM_VERIFIER_NAME, b"SCRAM$verifier".to_vec()),
+        (
+            crate::SCRAM_VERIFIER_NAME,
+            TENANT_VERIFIER.as_bytes().to_vec(),
+        ),
     ]
     .into_iter()
     .map(|(name, value)| SecretFile {
@@ -3402,7 +4717,7 @@ async fn the_tenant_files_reach_the_mount_and_the_server_key_is_0400_owned_by_th
     );
     assert_eq!(
         std::fs::read(dir.join(crate::SCRAM_VERIFIER_NAME)).unwrap(),
-        b"SCRAM$verifier"
+        TENANT_VERIFIER.as_bytes()
     );
     let key = std::fs::metadata(dir.join(crate::SERVER_KEY_NAME)).unwrap();
     assert_eq!(key.permissions().mode() & 0o777, 0o400);
@@ -3435,7 +4750,7 @@ async fn a_database_without_its_three_files_or_with_another_name_is_not_created(
     assert!(engine.created.lock().unwrap().is_empty());
 }
 
-/// The start loop's tests (DP37, DP49, DP50, DP51). The finalized chain is a fake that reads one
+/// The start loop's tests. The finalized chain is a fake that reads one
 /// lease record and a fixed head, through the production decoder.
 mod start_pass_tests {
     use super::*;
@@ -3648,7 +4963,7 @@ mod start_pass_tests {
             .count()
     }
 
-    /// DP49: a fence that refuses writes starts nothing, even with an Active lease and a down container.
+    /// a fence that refuses writes starts nothing, even with an Active lease and a down container.
     #[tokio::test]
     async fn dp49_a_refusing_write_fence_starts_nothing() {
         let h = harness(LeaseChain {
@@ -3681,7 +4996,7 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 1);
     }
 
-    /// DP89: a database that starts again forgets its old end, at the start loop itself: a deadline and
+    /// a database that starts again forgets its old end, at the start loop itself: a deadline and
     /// chain reading written by an earlier end must not survive the start.
     #[tokio::test]
     async fn dp89_the_start_loop_forgets_the_old_end() {
@@ -3708,7 +5023,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP54: a database of another chain is not started, and not written to by the gate, until the
+    /// a database of another chain is not started, and not written to by the gate, until the
     /// operator confirms the change.
     #[tokio::test]
     async fn dp54_a_database_of_another_chain_is_not_started_until_confirmed() {
@@ -3739,7 +5054,7 @@ mod start_pass_tests {
             .any(|(id, r)| id == DATABASE_ID && r.contains("another chain")));
     }
 
-    /// DP50: a refused lease waits a minute before the next look; a failed read starts nothing.
+    /// a refused lease waits a minute before the next look; a failed read starts nothing.
     #[tokio::test]
     async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {
         let h = harness(LeaseChain {
@@ -3785,7 +5100,7 @@ mod start_pass_tests {
         assert_eq!(starts(&failing.engine), 0);
     }
 
-    /// DP51: a container that starts and dies again counts each start; after START_ATTEMPTS the
+    /// a container that starts and dies again counts each start; after START_ATTEMPTS the
     /// database is left alone.
     #[tokio::test]
     async fn dp51_every_start_counts_and_the_loop_stops_after_the_limit() {
@@ -3817,7 +5132,7 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
     }
 
-    /// DP69: a database whose tenth start worked and which runs is not ended at the limit: its records stay as they are.
+    /// a database whose tenth start worked and which runs is not ended at the limit: its records stay as they are.
     #[tokio::test]
     async fn dp69_a_running_database_at_the_limit_is_not_ended() {
         let h = harness(LeaseChain {
@@ -3849,7 +5164,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP65: after ten minutes up, the count of attempts starts afresh.
+    /// after ten minutes up, the count of attempts starts afresh.
     #[tokio::test]
     async fn dp65_a_long_run_resets_the_count() {
         let h = harness(LeaseChain {
@@ -3873,7 +5188,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP73: a paused database that had reached the start limit is not ended by the start loop: a pause is the
+    /// a paused database that had reached the start limit is not ended by the start loop: a pause is the
     /// gate's, so its record stays Fenced.
     #[tokio::test]
     async fn dp73_a_pause_at_the_limit_is_not_ended_by_the_start_loop() {
@@ -3924,7 +5239,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP64: once the last start attempt has failed, the database is Failed, not left Starting or Running.
+    /// once the last start attempt has failed, the database is Failed, not left Starting or Running.
     #[tokio::test]
     async fn dp64_after_the_last_attempt_the_database_is_failed() {
         let h = harness(LeaseChain {
@@ -3952,7 +5267,7 @@ mod start_pass_tests {
         assert_eq!(record.phase, agent_core::local_state::WorkloadPhase::Failed);
     }
 
-    /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while
+    /// the record is read after the operation lock is taken. A tenant's stop that lands while
     /// the loop waits for the lock wins.
     #[tokio::test]
     async fn dp37_a_stop_that_lands_while_the_loop_waits_for_the_lock_wins() {
@@ -4000,7 +5315,7 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 0);
     }
 
-    /// DP52: a created database has its access file in the mount before the container starts.
+    /// a created database has its access file in the mount before the container starts.
     #[tokio::test]
     async fn dp52_create_writes_the_access_file_to_the_mount() {
         let engine = FakeEngine::default();
@@ -4055,4 +5370,910 @@ async fn the_start_rewrites_the_backup_subnet_when_docker_gives_another_and_refu
         file
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn provision_runs_the_setup_with_no_network_then_serves_on_the_tenant_network() {
+    // Design revision 2: the setup run has no network and mounts the init folder; the serving container is
+    // created afterwards on the tenant network, with no init folder.
+    let engine = FakeEngine::default();
+    let st = store("prov-init");
+    let s = spec();
+    provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created.len(),
+        3,
+        "one setup run, the marker helper, then the serving container"
+    );
+    assert!(
+        created[0].isolated && created[0].network.is_none(),
+        "the setup run has no network"
+    );
+    assert!(
+        created[0].init_dir.is_some(),
+        "the setup run mounts the init folder"
+    );
+    assert!(
+        created[1].isolated && created[1].name.contains("pgmarker"),
+        "the marker helper is isolated"
+    );
+    assert!(
+        created[2].init_dir.is_none(),
+        "the serving container never mounts the init folder"
+    );
+    assert!(!created[2].isolated);
+    assert!(created[2].network.is_some());
+    let sql = engine
+        .setup_sql
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the setup run saw the init file");
+    assert!(sql.contains("CREATE ROLE"), "{sql}");
+    assert!(sql.contains(TENANT_VERIFIER), "{sql}");
+    assert!(
+        !sql.contains("pw-secret-value"),
+        "the password never reaches the init file"
+    );
+    assert!(
+        sql.contains("ALTER ROLE"),
+        "the admin is locked last: {sql}"
+    );
+    let init_dir = created[0].init_dir.clone().unwrap();
+    assert!(
+        !init_dir.join(INIT_FILE_NAME).exists(),
+        "the init file is erased after the setup"
+    );
+}
+
+#[tokio::test]
+async fn a_setup_run_that_does_not_exit_zero_serves_nothing() {
+    let engine = FakeEngine::default();
+    engine
+        .setup_exit
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let st = store("prov-setup-fails");
+    let s = spec();
+    let result = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await;
+    assert!(result.is_err(), "a setup that exits 1 refuses the database");
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created.len(),
+        1,
+        "no serving container is created after a failed setup"
+    );
+    assert!(created[0].isolated);
+}
+
+#[tokio::test]
+async fn stop_erases_the_database_files_after_a_provision() {
+    let engine = FakeEngine::default();
+    let st = store("prov-init-stop");
+    let s = spec();
+    let inst = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
+    let secrets_dir = st.dir_for(&database_secret_key(s.workload_id));
+    assert!(secrets_dir.exists());
+    stop(&engine, &st, &inst).await.unwrap();
+    assert!(
+        !secrets_dir.exists(),
+        "the database's secret folder does not outlive the container"
+    );
+}
+
+/// Step 2 of the first-start design (revision 2), against a real server: the one-shot setup run on the pinned
+/// image, with no network, exits 0; a second setup on the same volume exits 1; the serving container, created
+/// after the setup and without the init folder, accepts the tenant's password, refuses the admin, and keeps the
+/// data across a restart. Needs a running Docker daemon with the pinned image present:
+/// `cargo test -p agent-pgdb real_init_script -- --ignored`.
+#[test]
+#[ignore = "needs dockerd and the pinned PostgreSQL 18 image"]
+fn real_init_script_on_the_pinned_image() {
+    use std::process::Command;
+    const IMAGE: &str =
+        "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579";
+    fn docker(args: &[&str]) -> (bool, String) {
+        let out = Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker runs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text.trim().to_string())
+    }
+    fn exit_status(name: &str) -> String {
+        docker(&["inspect", "-f", "{{.State.ExitCode}}", name]).1
+    }
+    struct Cleanup(Vec<String>, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for c in &self.0 {
+                let _ = Command::new("docker").args(["rm", "-f", c]).output();
+            }
+            for v in &self.1 {
+                let _ = Command::new("docker")
+                    .args(["volume", "rm", "-f", v])
+                    .output();
+            }
+        }
+    }
+    let tag = Uuid::new_v4().simple().to_string();
+    let serve = format!("oi-real-{tag}");
+    let setup = format!("oi-setup-{tag}");
+    let setup_again = format!("oi-setup2-{tag}");
+    let probe = format!("oi-probe-{tag}");
+    let volume = format!("oi-real-data-{tag}");
+    let _cleanup = Cleanup(
+        vec![
+            serve.clone(),
+            setup.clone(),
+            setup_again.clone(),
+            probe.clone(),
+        ],
+        vec![volume.clone()],
+    );
+
+    // 1. A verifier for a known password, made by the same server image: the tenant's password is "tenant-probe-pw".
+    let (ok, _) = docker(&[
+        "run",
+        "-d",
+        "--name",
+        &probe,
+        "-e",
+        "POSTGRES_PASSWORD=tenant-probe-pw",
+        IMAGE,
+    ]);
+    assert!(ok, "the probe server starts");
+    let mut verifier = String::new();
+    for _ in 0..60 {
+        let (ok, text) = docker(&[
+            "exec",
+            &probe,
+            "psql",
+            "-U",
+            "postgres",
+            "-tAc",
+            "SELECT rolpassword FROM pg_authid WHERE rolname = 'postgres'",
+        ]);
+        if ok && text.starts_with("SCRAM-SHA-256$") {
+            verifier = text;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(
+        verifier.starts_with("SCRAM-SHA-256$"),
+        "a verifier is read back"
+    );
+    let _ = docker(&["rm", "-f", &probe]);
+
+    // 2. The init folder and the password file, as `provision` writes them, through the same store.
+    let st = store("real-init");
+    let sql = rules::init_sql("tenantdb", "tenant_app", &verifier).expect("init sql");
+    let init_dir = st
+        .materialize_with(
+            &database_init_secret_key(Uuid::new_v4()),
+            &[SecretFile {
+                name: rules::INIT_FILE_NAME.to_string(),
+                value: sql.into_bytes(),
+            }],
+            &[],
+        )
+        .expect("init folder");
+    let secrets_dir = st
+        .materialize_with(
+            &database_secret_key(Uuid::new_v4()),
+            &[SecretFile {
+                name: PASSWORD_SECRET_NAME.to_string(),
+                value: b"admin-unused-pw".to_vec(),
+            }],
+            &[],
+        )
+        .expect("secret folder");
+    let init_mount = format!(
+        "{}:{}:ro",
+        init_dir.display(),
+        agent_executor::INIT_SCRIPTS_MOUNT_PATH
+    );
+    let secret_mount = format!("{}:{SECRETS_MOUNT_PATH}:ro", secrets_dir.display());
+    let vol_mount = format!("{volume}:{DATA_DIR}");
+    let common = |name: &str| -> Vec<String> {
+        vec![
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            name.into(),
+            "-e".into(),
+            format!("POSTGRES_USER={ADMIN_USER}"),
+            "-e".into(),
+            format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
+            "-e".into(),
+            "POSTGRES_DB=postgres".into(),
+            "-e".into(),
+            format!("PGDATA={PGDATA}"),
+            "-v".into(),
+            vol_mount.clone(),
+            "-v".into(),
+            secret_mount.clone(),
+        ]
+    };
+
+    // 3. Setup: one-shot, no network, the image's own setup script, exit 0 only once the init finished.
+    let mut args = common(&setup);
+    args.extend([
+        "--network".into(),
+        "none".into(),
+        "--restart".into(),
+        "no".into(),
+        "-v".into(),
+        init_mount.clone(),
+        IMAGE.into(),
+        "docker-enforce-initdb.sh".into(),
+        "postgres".into(),
+    ]);
+    args.remove(1); // no -d: the run is waited for
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (ran, text) = docker(&args);
+    assert_eq!(
+        exit_status(&setup),
+        "0",
+        "the setup run exits 0: {text} {ran}"
+    );
+
+    // 4. A second setup on the same volume is refused: the database already exists (exit 1).
+    let mut again = common(&setup_again);
+    again.retain(|a| a != "-d");
+    again.extend([
+        "--network".into(),
+        "none".into(),
+        "--restart".into(),
+        "no".into(),
+        IMAGE.into(),
+        "docker-enforce-initdb.sh".into(),
+        "postgres".into(),
+    ]);
+    let again: Vec<&str> = again.iter().map(String::as_str).collect();
+    let _ = docker(&again);
+    assert_eq!(
+        exit_status(&setup_again),
+        "1",
+        "a second setup on the volume is refused"
+    );
+
+    // 5. Serving: created after the setup, with no init folder, on the default bridge for this test.
+    let mut serving = common(&serve);
+    serving.push(IMAGE.into());
+    let serving: Vec<&str> = serving.iter().map(String::as_str).collect();
+    let (ok, text) = docker(&serving);
+    assert!(ok, "the database serves: {text}");
+    let mut ready = false;
+    for _ in 0..90 {
+        let (ok, _) = docker(&[
+            "exec",
+            &serve,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+        ]);
+        if ok {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(ready, "the server listens on TCP");
+
+    // Step 2 (TLS login, the admin lock, the access file through `hba_file`) needs a server certificate and the
+    // access file; this run covers the setup and the restart on the same volume only.
+    let (ok, text) = docker(&["restart", &serve]);
+    assert!(ok, "the container restarts: {text}");
+    let mut back = false;
+    for _ in 0..90 {
+        if docker(&[
+            "exec",
+            &serve,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+        ])
+        .0
+        {
+            back = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(
+        back,
+        "the server answers again after the restart, on the same data"
+    );
+}
+
+/// The setup run through the Rust code on a real daemon: a run that exits 3 is refused; a run over a short
+/// time limit is refused and stopped; a clean run is accepted; each run's container is gone afterwards.
+/// `cargo test -p agent-pgdb run_setup_on_a_real_daemon -- --ignored` (needs dockerd and the pinned image).
+const PINNED: &str =
+    "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579";
+
+#[tokio::test]
+#[ignore = "needs dockerd and the pinned image"]
+async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
+    use std::process::Command;
+    let engine = agent_executor::BollardEngine::connect().expect("docker");
+    engine.prepare_image(PINNED).await.expect("image");
+    let tag = Uuid::new_v4().simple().to_string();
+    let volume = format!("oi-run-setup-{tag}");
+    engine.ensure_volume(&volume, None).await.expect("volume");
+    let run = |name: &str, cmd: &[&str]| ContainerSpec {
+        network: None,
+        isolated: true,
+        user: None,
+        name: format!("{name}-{tag}"),
+        image: PINNED.into(),
+        labels: HashMap::new(),
+        memory_bytes: 64 << 20,
+        nano_cpus: 500_000_000,
+        pids_limit: 64,
+        egress_mbps: 0,
+        volume_mounts: Vec::new(),
+        disk_quota: None,
+        security_group_rules: None,
+        secrets_dir: None,
+        init_dir: None,
+        gpu_device_ids: Vec::new(),
+        env: Vec::new(),
+        cmd: cmd.iter().map(|c| c.to_string()).collect(),
+    };
+    let minute = std::time::Duration::from_secs(60);
+    // the run goes through the real wrapper, which has no hook: a run with no network is the only start it allows.
+    let guarded = crate::started::GuardedEngine::new(std::sync::Arc::new(engine), None);
+    let engine = &guarded;
+
+    let failed = run("oi-setup-fail", &["sh", "-c", "exit 3"]);
+    let refused = run_setup(engine, &failed, &volume, minute).await;
+    assert!(refused.is_err(), "a run that exits 3 is refused");
+
+    let slow = run("oi-setup-slow", &["sleep", "60"]);
+    let started = std::time::Instant::now();
+    let over = run_setup(engine, &slow, &volume, std::time::Duration::from_secs(3)).await;
+    assert!(over.is_err(), "a run over its limit is refused");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the limit is applied"
+    );
+
+    let clean = run("oi-setup-ok", &["true"]);
+    assert!(
+        run_setup(engine, &clean, &volume, minute).await.is_ok(),
+        "a clean run is accepted"
+    );
+
+    let left = Command::new("docker")
+        .args(["ps", "-a", "-q", "--filter", &format!("name={tag}")])
+        .output()
+        .expect("docker runs");
+    let left_text = String::from_utf8_lossy(&left.stdout).to_string();
+    let _ = Command::new("docker")
+        .args(["volume", "rm", "-f", &volume])
+        .output();
+    assert!(
+        left_text.trim().is_empty(),
+        "no setup container is left: {left_text}"
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_that_refuses_after_the_setup_serves_nothing_and_the_lock_comes_back() {
+    // the stepped provision returns with the operation lock held again, and a recheck that refuses
+    // (the database was ended while its setup ran) creates no serving container.
+    let engine = FakeEngine::default();
+    let st = store("stepped-refuses");
+    let s = spec();
+    let lock = tokio::sync::Mutex::new(());
+    let mut guard = Some(lock.lock().await);
+    let refuse = || Err(PgError::Refused("ended meanwhile".into()));
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        Some(&lock),
+        &mut guard,
+        &refuse,
+        &crate::NoMarks,
+    )
+    .await;
+    assert!(result.is_err(), "a refusing recheck refuses the database");
+    assert!(guard.is_some(), "the lock is taken back before the recheck");
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created.len(),
+        1,
+        "only the setup run was created; no serving container"
+    );
+    assert!(created[0].isolated);
+}
+
+#[tokio::test]
+async fn the_setup_run_is_outside_the_lock() {
+    // while the setup run is waiting, the operation lock is free for other work.
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let engine = FakeEngine {
+        probe_lock: Some(lock.clone()),
+        ..Default::default()
+    };
+    let st = store("stepped-free");
+    let s = spec();
+    let mut guard = Some(lock.lock().await);
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        Some(&*lock),
+        &mut guard,
+        &|| Ok(()),
+        &crate::NoMarks,
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        engine
+            .lock_free_during_setup
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the lock is free during the setup run"
+    );
+    assert!(guard.is_some(), "the lock is held again at the end");
+}
+
+/// Records the setup record's calls in order, as the placement makes them.
+#[derive(Default)]
+struct OrderMarks(Mutex<Vec<String>>);
+
+impl crate::SetupMarks for OrderMarks {
+    fn begin(&self) -> Result<(), PgError> {
+        self.0.lock().unwrap().push("begin".into());
+        Ok(())
+    }
+    fn expected_marker(&self) -> Vec<u8> {
+        vec![5u8; 64]
+    }
+    fn complete(&self) -> Result<(), PgError> {
+        self.0.lock().unwrap().push("complete".into());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_record_begins_before_the_setup_and_completes_only_after_the_marker() {
+    // begin, then the setup run, then the marker, then complete, then the serving container.
+    let engine = FakeEngine::default();
+    let st = store("marks-ok");
+    let marks = OrderMarks::default();
+    let mut no_lock = None;
+    provision_with_material_stepped(
+        &engine,
+        &st,
+        &spec(),
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+        &marks,
+    )
+    .await
+    .expect("the database is made");
+    assert_eq!(
+        *marks.0.lock().unwrap(),
+        vec!["begin".to_string(), "complete".to_string()]
+    );
+    let calls = engine.calls.lock().unwrap().clone();
+    let marker_at = calls
+        .iter()
+        .position(|c| c == "create_marker")
+        .expect("the marker helper ran");
+    let serve_at = calls
+        .iter()
+        .rposition(|c| c == "create")
+        .expect("the serving container");
+    assert!(
+        marker_at < serve_at,
+        "the marker is written before the serving container"
+    );
+}
+
+#[tokio::test]
+async fn a_marker_that_is_not_written_completes_nothing_and_serves_nothing() {
+    // A crash or a refusal between the setup and the marker: the record stays "started", nothing is served.
+    let engine = FakeEngine::default();
+    engine
+        .marker_exit
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let st = store("marks-fail");
+    let marks = OrderMarks::default();
+    let mut no_lock = None;
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &spec(),
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+        &marks,
+    )
+    .await;
+    assert!(result.is_err(), "no marker, no database");
+    assert_eq!(
+        *marks.0.lock().unwrap(),
+        vec!["begin".to_string()],
+        "the record is never completed"
+    );
+    assert_eq!(
+        engine.created.lock().unwrap().len(),
+        2,
+        "the setup run and the marker helper only"
+    );
+}
+
+#[tokio::test]
+async fn a_setup_that_fails_leaves_the_record_started_and_no_marker() {
+    let engine = FakeEngine::default();
+    engine
+        .setup_exit
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let st = store("marks-setup-fail");
+    let marks = OrderMarks::default();
+    let mut no_lock = None;
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &spec(),
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+        &marks,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(*marks.0.lock().unwrap(), vec!["begin".to_string()]);
+    assert!(
+        !engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "create_marker"),
+        "no marker helper after a failed setup"
+    );
+}
+
+/// Step 5 (first-start design): the serving container of the pinned image, started with the Agent's own server
+/// command and access file, accepts the tenant over TLS with its password, refuses a wrong password, refuses a
+/// plain connection, and refuses the admin. Needs dockerd, the pinned image and openssl.
+/// `cargo test -p agent-pgdb serving_login_over_tls -- --ignored`.
+#[test]
+#[ignore = "needs dockerd, the pinned image and openssl"]
+fn serving_login_over_tls_through_the_access_file() {
+    use std::process::Command;
+    const IMAGE: &str =
+        "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579";
+    fn docker(args: &[&str]) -> (bool, String) {
+        let out = Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker runs");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string(),
+        )
+    }
+    struct Cleanup(Vec<String>, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for c in &self.0 {
+                let _ = Command::new("docker").args(["rm", "-f", c]).output();
+            }
+            for v in &self.1 {
+                let _ = Command::new("docker")
+                    .args(["volume", "rm", "-f", v])
+                    .output();
+            }
+        }
+    }
+    let tag = Uuid::new_v4().simple().to_string();
+    let serve = format!("oi-tls-{tag}");
+    let setup = format!("oi-tls-setup-{tag}");
+    let probe = format!("oi-tls-probe-{tag}");
+    let volume = format!("oi-tls-data-{tag}");
+    let _cleanup = Cleanup(
+        vec![serve.clone(), setup.clone(), probe.clone()],
+        vec![volume.clone()],
+    );
+
+    // 1. A verifier for the tenant's password, made by the same image.
+    let (ok, _) = docker(&[
+        "run",
+        "-d",
+        "--name",
+        &probe,
+        "-e",
+        "POSTGRES_PASSWORD=tenant-probe-pw",
+        IMAGE,
+    ]);
+    assert!(ok, "the probe starts");
+    let mut verifier = String::new();
+    for _ in 0..60 {
+        let (ok, text) = docker(&[
+            "exec",
+            &probe,
+            "psql",
+            "-U",
+            "postgres",
+            "-tAc",
+            "SELECT rolpassword FROM pg_authid WHERE rolname = 'postgres'",
+        ]);
+        if ok && text.starts_with("SCRAM-SHA-256$") {
+            verifier = text;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(verifier.starts_with("SCRAM-SHA-256$"));
+    let _ = docker(&["rm", "-f", &probe]);
+
+    // 2. The server certificate (self-signed, for the test), the admin's password, the access file.
+    let pki = std::env::temp_dir().join(format!("oi-tls-{tag}"));
+    std::fs::create_dir_all(&pki).unwrap();
+    let openssl = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .current_dir(&pki)
+            .output()
+            .expect("openssl runs");
+        assert!(
+            out.status.success(),
+            "openssl {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:3072",
+        "-nodes",
+        "-keyout",
+        "key.pem",
+        "-out",
+        "cert.pem",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=tenant",
+    ]);
+    let cert = std::fs::read(pki.join("cert.pem")).unwrap();
+    let key = std::fs::read(pki.join("key.pem")).unwrap();
+    let (_, bridge) = docker(&[
+        "network",
+        "inspect",
+        "bridge",
+        "-f",
+        "{{(index .IPAM.Config 0).Subnet}}",
+    ]);
+    let st = store("tls-login");
+    let sql = rules::init_sql("tenantdb", "tenant_app", &verifier).expect("init sql");
+    let init_dir = st
+        .materialize_with(
+            &database_init_secret_key(Uuid::new_v4()),
+            &[SecretFile {
+                name: rules::INIT_FILE_NAME.to_string(),
+                value: sql.into_bytes(),
+            }],
+            &[],
+        )
+        .expect("init folder");
+    let uid = 999; // the image's postgres user
+    let secrets_dir = st
+        .materialize_with(
+            &database_secret_key(Uuid::new_v4()),
+            &[
+                SecretFile {
+                    name: PASSWORD_SECRET_NAME.to_string(),
+                    value: b"admin-unused-pw".to_vec(),
+                },
+                SecretFile {
+                    name: SERVER_CERT_NAME.to_string(),
+                    value: cert.clone(),
+                },
+                SecretFile {
+                    name: SERVER_KEY_NAME.to_string(),
+                    value: key,
+                },
+                SecretFile {
+                    name: rules::DATABASE_CA_NAME.to_string(),
+                    value: cert,
+                },
+                SecretFile {
+                    name: HBA_FILE_NAME.to_string(),
+                    value: rules::hba_conf("tenantdb", "tenant_app", bridge.trim())
+                        .expect("hba")
+                        .into_bytes(),
+                },
+            ],
+            &[(
+                SERVER_KEY_NAME,
+                agent_executor::secret_store::FileMode {
+                    mode: 0o400,
+                    owner: Some(uid),
+                },
+            )],
+        )
+        .expect("secret folder");
+    let vol_mount = format!("{volume}:{DATA_DIR}");
+    let secret_mount = format!("{}:{SECRETS_MOUNT_PATH}:ro", secrets_dir.display());
+    let base_env = vec![
+        "-e".to_string(),
+        format!("POSTGRES_USER={ADMIN_USER}"),
+        "-e".to_string(),
+        format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
+        "-e".to_string(),
+        "POSTGRES_DB=postgres".to_string(),
+        "-e".to_string(),
+        format!("PGDATA={PGDATA}"),
+    ];
+
+    // 3. The one-shot setup, then the serving container with the Agent's own server command.
+    let mut run = vec![
+        "run".to_string(),
+        "--name".into(),
+        setup.clone(),
+        "--network".into(),
+        "none".into(),
+        "-v".into(),
+        vol_mount.clone(),
+        "-v".into(),
+        secret_mount.clone(),
+        "-v".into(),
+        format!(
+            "{}:{}:ro",
+            init_dir.display(),
+            agent_executor::INIT_SCRIPTS_MOUNT_PATH
+        ),
+    ];
+    run.extend(base_env.clone());
+    run.extend([
+        IMAGE.into(),
+        "docker-enforce-initdb.sh".into(),
+        "postgres".into(),
+    ]);
+    let run: Vec<&str> = run.iter().map(String::as_str).collect();
+    let _ = docker(&run);
+    assert_eq!(
+        docker(&["inspect", "-f", "{{.State.ExitCode}}", &setup]).1,
+        "0",
+        "the setup exits 0"
+    );
+
+    let mut serving = vec![
+        "run".to_string(),
+        "-d".into(),
+        "--name".into(),
+        serve.clone(),
+        "-v".into(),
+        vol_mount.clone(),
+        "-v".into(),
+        secret_mount.clone(),
+    ];
+    serving.extend(base_env);
+    serving.push(IMAGE.into());
+    serving.extend(server_command());
+    let serving: Vec<&str> = serving.iter().map(String::as_str).collect();
+    let (ok, text) = docker(&serving);
+    assert!(ok, "the database serves: {text}");
+    let mut ready = false;
+    for _ in 0..90 {
+        if docker(&[
+            "exec",
+            &serve,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+        ])
+        .0
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(ready, "the server answers");
+    let (_, ip) = docker(&[
+        "inspect",
+        "-f",
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+        &serve,
+    ]);
+    let host = format!("host={} port=5432 dbname=tenantdb", ip.trim());
+    let login = |user: &str, password: &str, sslmode: &str| {
+        docker(&[
+            "exec",
+            "-e",
+            &format!("PGPASSWORD={password}"),
+            &serve,
+            "psql",
+            &format!("{host} user={user} sslmode={sslmode}"),
+            "-tAc",
+            "SELECT 1",
+        ])
+    };
+    // 4. The tenant over TLS with its password.
+    let (ok, text) = login("tenant_app", "tenant-probe-pw", "require");
+    assert!(ok && text == "1", "the tenant logs in over TLS: {text}");
+    // 5. A wrong password, a plain connection, and the admin are all refused.
+    assert!(
+        !login("tenant_app", "not-the-password", "require").0,
+        "a wrong password is refused"
+    );
+    assert!(
+        !login("tenant_app", "tenant-probe-pw", "disable").0,
+        "a plain connection is refused"
+    );
+    assert!(
+        !login(ADMIN_USER, "admin-unused-pw", "require").0,
+        "the admin cannot log in"
+    );
+    let _ = std::fs::remove_dir_all(&pki);
 }

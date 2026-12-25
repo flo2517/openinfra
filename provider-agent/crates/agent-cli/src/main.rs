@@ -1554,7 +1554,7 @@ fn image_layer_factory(
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
-/// DP96: a build with the short retention may keep a database only on a state folder that is empty or that
+/// a build with the short retention may keep a database only on a state folder that is empty or that
 /// it marked itself. Any other folder, which may hold real tenant data, is refused.
 fn refuse_foreign_state_folder(path: &std::path::Path) -> anyhow::Result<()> {
     const MARK: &str = ".test-short-retention";
@@ -1692,7 +1692,7 @@ pub(crate) fn frees_kept_layers_at_start(layers_on: bool, setting: Option<bool>)
 }
 
 async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
-    // DP43: one board for the epoch timer and the database admission, so both see the same epoch.
+    // one board for the epoch timer and the database admission, so both see the same epoch.
     let epoch_board = Arc::new(agent_pgdb::epoch_source::EpochBoard::new());
     // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
     // on one that no other account can write.
@@ -1809,7 +1809,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         config.security.key_path.clone(),
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
-    // DP96: a test build with the short retention runs only on an empty state folder, or one it marked itself.
+    // a test build with the short retention runs only on an empty state folder, or one it marked itself.
     if agent_core::local_state::SHORT_RETENTION_BUILD {
         refuse_foreign_state_folder(&config.executor.state_path)?;
     }
@@ -2371,7 +2371,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         } else {
             executor
         };
-        // DP77: the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
+        // the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
         let executor = match chain_verifier.as_ref() {
             Some(verifier) => executor
                 .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier))))
@@ -2453,7 +2453,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
 
-    // Managed databases share the executor's operation lock with the gate (DP27).
+    // Managed databases share the executor's operation lock with the gate.
     let managed_operations = docker_executor.operation_lock();
     // The managed databases' start step runs on the Docker executor (ADR-058, ADR-035 §3).
     let managed_executor = Arc::clone(&docker_executor);
@@ -2461,7 +2461,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
     // is deliberately not gated on disconnect_state.
-    // DP83 / DP22: the database volume sweep has its own task, so a long wipe never holds up the lease pass.
+    // the database volume sweep has its own task, so a long wipe never holds up the lease pass.
     let sweep_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -5408,7 +5408,7 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
-        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // a managed database's record is not a tenant workload; the Control Plane has no
         // workload of that id, so it is left out of the heartbeat instead of confusing its view.
         .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
@@ -5438,7 +5438,7 @@ fn map_workload_phase(
         WorkloadPhase::Lost => Wire::Lost,
         // A retained database volume is an ended database: the Control Plane sees it as stopped.
         WorkloadPhase::Retained => Wire::Stopped,
-        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        // a database the write gate paused is not running; the Control Plane sees it as stopped.
         WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
@@ -7542,7 +7542,7 @@ mod replica_certificate_checks {
     }
 }
 
-/// DP43: `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
+/// `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
 fn missing_chown_right() -> Option<&'static str> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let cap_eff = status
@@ -7585,7 +7585,7 @@ async fn managed_database_admission(
     pause_gate: agent_core::gate::Gate,
     board: Arc<agent_pgdb::epoch_source::EpochBoard>,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
-    // DP43: a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
+    // a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
     // Checked here, so a missing right is named at start, not at the first database.
     if let Some(missing) = missing_chown_right() {
         anyhow::bail!("managed databases are on, but this Agent {missing}");
@@ -7593,11 +7593,23 @@ async fn managed_database_admission(
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
-    // The same pause gate as the Agent's, so a snapshot's pause stops a database start too (DP42),
+    // The same pause gate as the Agent's, so a snapshot's pause stops a database start too,
     // and the same probe image as the Agent's own engine.
     let engine = agent_executor::BollardEngine::connect_with_gate(pause_gate)
         .map_err(|error| anyhow::anyhow!("connect to Docker for managed databases: {error}"))?
         .with_probe_image(settings.isolation_probe_image.clone());
+    // the Agent's start: a setup container a crashed Agent left is stopped, confirmed and removed.
+    // A refusal is logged and the start goes on: the database it belonged to stays refused.
+    match agent_pgdb::setup_cleanup::clear_unfinished_setups(&engine, local_state.as_ref()).await {
+        Ok(removed) if !removed.is_empty() => {
+            info!(
+                count = removed.len(),
+                "removed setup containers a crashed Agent left"
+            )
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "leftover database setup containers were not cleared"),
+    }
     let policy = agent_executor::TenantNetworkPolicy::from_settings(settings).map_err(|error| {
         anyhow::anyhow!("the tenant network policy for managed databases: {error}")
     })?;
@@ -7635,8 +7647,8 @@ async fn managed_database_admission(
         disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
         lease_chain: Some(Arc::clone(verifier)),
     });
-    // DP43: the write gate runs over the databases every few seconds, on the shared board. A failed
-    // pass is logged and the next one runs; one failing database does not end the pass (DP15).
+    // the write gate runs over the databases every few seconds, on the shared board. A failed
+    // pass is logged and the next one runs; one failing database does not end the pass.
     let gate_admission = Arc::clone(&admission);
     tokio::spawn(async move {
         let started = std::time::Instant::now();
@@ -7644,7 +7656,7 @@ async fn managed_database_admission(
         let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            // The write gate first (DP15); the start loop then reads the same fence state (DP49).
+            // The write gate first; the start loop then reads the same fence state.
             let now_ms = started.elapsed().as_millis() as u64;
             match gate_admission.gate_pass(&mut memory, now_ms).await {
                 Ok(pass) => {
@@ -7657,7 +7669,7 @@ async fn managed_database_admission(
                 }
                 Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
             }
-            // The start loop (DP43): restarts a database whose container stopped on its own, after the
+            // The start loop: restarts a database whose container stopped on its own, after the
             // fence and the lease check on the finalized chain. A refusal is logged with its reason.
             let pass = gate_admission
                 .start_pass(&mut start_memory, &memory, started)

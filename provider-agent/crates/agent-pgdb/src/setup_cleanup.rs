@@ -1,0 +1,64 @@
+//! at the Agent's start: the setup containers a crashed Agent left behind.
+
+use crate::PgError;
+use agent_core::local_state::LocalState;
+use agent_executor::{ContainerEngine, ExecutorError};
+
+/// How often a stopped setup container is looked at before it counts as still running.
+const CONFIRM_TRIES: u32 = 30;
+
+/// Removes the setup containers of unfinished setups that this Agent has records for. A container goes only when
+/// its name and its workload label tie it to a database whose setup record is not complete, and only once it is
+/// confirmed stopped. A serving container, a complete database and every volume are left alone. A container that
+/// stays running is kept, and the call refuses.
+pub async fn clear_unfinished_setups(
+    engine: &dyn ContainerEngine,
+    state: &LocalState,
+) -> Result<Vec<String>, PgError> {
+    let containers = engine
+        .database_setup_containers()
+        .await
+        .map_err(PgError::Engine)?;
+    let mut removed = Vec::new();
+    for found in containers {
+        // Tied to a database by its label and its name, and to this Agent's own record of an unfinished setup.
+        let Some(uuid) = found.workload.strip_prefix("pgdb-") else {
+            continue;
+        };
+        if found.name != format!("openinfra-pgsetup-{uuid}") {
+            continue;
+        }
+        match state.setup_record(&found.workload) {
+            Ok(Some(setup)) if !setup.complete => {}
+            _ => continue,
+        }
+        let observed = match engine.inspect(&found.id).await {
+            Ok(observed) => observed,
+            // Already gone: nothing to remove.
+            Err(ExecutorError::NotFound(_)) => continue,
+            Err(error) => return Err(PgError::Engine(error)),
+        };
+        if observed.running {
+            engine.stop(&found.id).await.map_err(PgError::Engine)?;
+            let mut stopped = false;
+            for _ in 0..CONFIRM_TRIES {
+                match engine.inspect(&found.id).await {
+                    Ok(now) if !now.running => {
+                        stopped = true;
+                        break;
+                    }
+                    _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                }
+            }
+            if !stopped {
+                return Err(PgError::Refused(
+                    "a setup container could not be confirmed stopped: kept, nothing else is cleared"
+                        .into(),
+                ));
+            }
+        }
+        engine.remove(&found.id).await.map_err(PgError::Engine)?;
+        removed.push(found.id);
+    }
+    Ok(removed)
+}
