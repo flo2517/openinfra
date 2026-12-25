@@ -64,6 +64,7 @@ const (
 	PathDeadLetterRead     = "/" + ServiceName + "/DeadLetterRead"
 	PathRepairAnswer       = "/" + ServiceName + "/RepairAnswer"
 	PathRepairRead         = "/" + ServiceName + "/RepairRead"
+	PathSettledState       = "/" + ServiceName + "/SettledState"
 	appendContext          = "openinfra-queue-entry-v1"
 	maxMessageBytes        = 1 << 20
 	frameHeaderBytes       = 5
@@ -498,6 +499,7 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
 			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
 			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
+			{MethodName: "SettledState", Handler: n.unary(PathSettledState, n.doSettledState)},
 		},
 	}
 }
@@ -560,7 +562,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
-		} else if path == PathRepairAnswer || path == PathRepairRead {
+		} else if path == PathRepairAnswer || path == PathRepairRead || path == PathSettledState {
 			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
 			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
