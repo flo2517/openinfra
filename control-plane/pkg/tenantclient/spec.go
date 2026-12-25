@@ -91,6 +91,7 @@ type SpecInputs struct {
 	VM *VMInputs
 	// Volumes are mounted in the workload (ADR-034). The Agent creates a volume
 	// for the lease's consumer, and mounts it only for that account's leases.
+	// A VM, function or database spec takes none.
 	Volumes []*agentv1.VolumeAttachment
 	// Secrets are the deploy-time secrets of ADR-051 §3: named values the
 	// Agent writes into the workload's secret mount. They ride in the sealed
@@ -276,6 +277,11 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	// combination (IL31), so the client refuses it before anything is signed.
 	if inputs.Database != nil && inputs.ImageLayersDigest != "" {
 		return nil, fmt.Errorf("tenantclient: a database spec takes no image layers")
+	}
+	// Volumes are mounted in a container only: with any of these blocks they would be signed and
+	// then not mounted, so the data the tenant meant to keep would be lost.
+	if len(inputs.Volumes) > 0 && (inputs.VM != nil || inputs.Function != nil || inputs.Database != nil) {
+		return nil, fmt.Errorf("tenantclient: a VM, a function or a database spec takes no volumes")
 	}
 	if inputs.VM != nil {
 		// A VM spec is a VM and nothing else: no OCI image, no block, no layers, no secrets.

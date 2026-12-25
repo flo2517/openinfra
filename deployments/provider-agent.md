@@ -104,6 +104,8 @@ outside the quota. An image that rewrites them at start fails.
 
 A deployment mounts only volumes that carry its own lease's consumer. The Agent records that account when it creates the volume. For a volume made earlier, it takes it from the leases of the records that mounted it; when no record shows it, the deployment is refused and the Agent's log names the volume.
 
+Volumes are mounted in containers only. A deployment that names a volume with a VM, a function or a database is refused.
+
 ## Docker boundary
 
 Supported Docker Engine versions: 27, 28 and 29
