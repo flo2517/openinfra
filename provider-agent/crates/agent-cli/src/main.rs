@@ -4505,7 +4505,10 @@ async fn handle_replica_certificate(
     Ok(())
 }
 
-async fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
+async fn handle_provider_key_statement(
+    genesis_hex: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
     let config = load_config()?;
     let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -4517,11 +4520,10 @@ async fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path
     }
     let account = chain_account_from_identity(&identity).await?;
     let own: [u8; 32] = key.public_key()[..32].try_into()?;
-    let present = agent_chain::rotation::present_key(&*chain, &account).await?;
+    let (present, rotations) = agent_chain::rotation::key_in_force(&*chain, &account).await?;
     if present != own {
         anyhow::bail!("this Agent's key is not the key in force for its account on this chain, so it cannot make a statement");
     }
-    let rotations = agent_chain::rotation::rotations_of(&*chain, &account).await?;
     let statement =
         agent_core::provider_key_statement::sign_statement_v2(&key, &genesis, &account, rotations)?;
     match out {

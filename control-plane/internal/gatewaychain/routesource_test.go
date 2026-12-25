@@ -17,6 +17,7 @@ type fakeRouteChain struct {
 	found      bool
 	facts      map[uint64]blockchainbridge.LeaseFacts
 	present    map[[32]byte][32]byte
+	rotations  map[[32]byte]uint64
 	chainErr   error
 	headNumErr error
 }
@@ -30,9 +31,9 @@ func (f *fakeRouteChain) FinalizedLeaseFactsAt(_ context.Context, _ string, leas
 	return l, ok, f.chainErr
 }
 
-// RotationsAt: the fixtures never rotate a key, so the counter is 0.
-func (f *fakeRouteChain) RotationsAt(_ context.Context, _ string, _ [32]byte) (uint64, error) {
-	return 0, nil
+// RotationsAt answers the counter the fixture gives the account; an account not listed has counter 0.
+func (f *fakeRouteChain) RotationsAt(_ context.Context, _ string, account [32]byte) (uint64, error) {
+	return f.rotations[account], nil
 }
 
 func (f *fakeRouteChain) PresentKeyAt(_ context.Context, _ string, account [32]byte) ([32]byte, error) {
@@ -293,5 +294,38 @@ func TestTheTargetTakesTheContainerPortFromAVersion2Record(t *testing.T) {
 	}
 	if got.Port != 8443 || got.ContainerPort != 443 || got.Endpoint != "8.8.8.8:8443" {
 		t.Fatalf("target %+v: want P 8443, C 443", got)
+	}
+}
+
+// The counter read with the key reaches the target, so a statement is checked against the counter in force.
+func TestTheTargetCarriesTheCounterInForce(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{
+		number: 1000, found: true, leases: []uint64{7},
+		facts: map[uint64]blockchainbridge.LeaseFacts{
+			7: {Provider: provider, Active: true, End: 2000},
+		},
+		present:   map[[32]byte][32]byte{provider: present},
+		rotations: map[[32]byte]uint64{provider: 3},
+	}
+	recs := fakeRecords{wire: map[uint64][]byte{
+		7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000),
+	}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	view, found, err := src.FinalizedView(pinnedHead(), [32]byte{6}, [32]byte{5})
+	if err != nil || !found {
+		t.Fatalf("found %v err %v", found, err)
+	}
+	got, ok := view.Targets[7]
+	if !ok {
+		t.Fatal("lease 7 has no target")
+	}
+	if got.Rotations != 3 {
+		t.Fatalf("the target's counter is %d, want the counter in force, 3", got.Rotations)
 	}
 }

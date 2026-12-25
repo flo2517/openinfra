@@ -17,8 +17,8 @@ use agent_core::endpoint_proof::{self, Challenge};
 use agent_core::provider_key_statement::sign_statement_v2;
 
 use crate::gateway_registry::read_gateway_entry;
-use crate::rotation::{present_key, rotations_of};
 use crate::relay_link::ChallengeAnswerer;
+use crate::rotation::key_in_force;
 use crate::verifier::ChainVerifier;
 
 /// Answers challenges for one Agent. The gate holds its nonces and budgets, and the lock is held
@@ -170,11 +170,10 @@ impl ChallengeAnswerer for GatewayChallenges {
         // head. An Agent that holds a key the chain no longer has in force has no statement to give.
         let chain = self.chain.as_ref()?;
         let own: [u8; 32] = self.key.public_key().get(..32)?.try_into().ok()?;
-        let present = present_key(&**chain, &self.account).await.ok()?;
+        let (present, rotations) = key_in_force(&**chain, &self.account).await.ok()?;
         if present != own {
             return None;
         }
-        let rotations = rotations_of(&**chain, &self.account).await.ok()?;
         sign_statement_v2(&self.key, &self.genesis, &self.account, rotations).ok()
     }
 
@@ -548,7 +547,9 @@ mod statement_tests {
 mod chain_statement_tests {
     use super::*;
     use crate::codec::map_storage_key;
-    use crate::verifier::{ChainError, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo};
+    use crate::verifier::{
+        ChainError, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    };
     use agent_core::challenge_gate::{AgentIdentity, DEFAULT_MAX_AGE_BLOCKS};
     use agent_core::composite::ParamSet;
     use agent_core::provider_key_statement::verify_statement_v2;
@@ -569,16 +570,25 @@ mod chain_statement_tests {
         }
 
         async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
-            Ok(FinalizedHead { hash: [7; 32], number: 100 })
+            Ok(FinalizedHead {
+                hash: [7; 32],
+                number: 100,
+            })
         }
 
         async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
-            Ok(RuntimeVersionInfo { spec_version: 14, transaction_version: 7 })
+            Ok(RuntimeVersionInfo {
+                spec_version: 14,
+                transaction_version: 7,
+            })
         }
 
         async fn lag_status(&self) -> Result<LagStatus, ChainError> {
             Ok(LagStatus {
-                finalized: FinalizedHead { hash: [7; 32], number: 100 },
+                finalized: FinalizedHead {
+                    hash: [7; 32],
+                    number: 100,
+                },
                 announced: None,
                 finalized_head_stale: None,
             })
@@ -606,11 +616,16 @@ mod chain_statement_tests {
         }
 
         async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
-            Err(ChainError::Source("the statement test submits nothing".to_owned()))
+            Err(ChainError::Source(
+                "the statement test submits nothing".to_owned(),
+            ))
         }
 
         fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
-            ExpectedRuntimeVersion { spec_version: 14, transaction_version: 7 }
+            ExpectedRuntimeVersion {
+                spec_version: 14,
+                transaction_version: 7,
+            }
         }
 
         fn max_finality_lag(&self) -> u64 {
@@ -625,8 +640,14 @@ mod chain_statement_tests {
     /// A chain where `account` has `present` in force after `rotations` changes.
     fn chain_with(account: [u8; 32], present: [u8; 32], rotations: u32) -> Arc<dyn ChainVerifier> {
         let mut storage = HashMap::new();
-        storage.insert(map_storage_key("Keys", "CurrentKey", &account), present.to_vec());
-        storage.insert(map_storage_key("Keys", "Rotations", &account), rotations.to_le_bytes().to_vec());
+        storage.insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            present.to_vec(),
+        );
+        storage.insert(
+            map_storage_key("Keys", "Rotations", &account),
+            rotations.to_le_bytes().to_vec(),
+        );
         Arc::new(KeyChain { storage })
     }
 
@@ -654,16 +675,25 @@ mod chain_statement_tests {
     }
 
     fn expires() -> u64 {
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         wall + 30
     }
 
     #[tokio::test]
     async fn a_statement_carries_the_account_and_the_counter_in_force() {
         let answer = answerer(Some(chain_with([2; 32], own_ed25519(), 3)));
-        let statement = answer.statement(5, GATEWAY, expires()).await.expect("a statement");
+        let statement = answer
+            .statement(5, GATEWAY, expires())
+            .await
+            .expect("a statement");
         let parts = verify_statement_v2(&statement).expect("version 2 verifies");
-        assert_eq!((parts.genesis, parts.account, parts.rotations), ([1; 32], [2; 32], 3));
+        assert_eq!(
+            (parts.genesis, parts.account, parts.rotations),
+            ([1; 32], [2; 32], 3)
+        );
     }
 
     #[tokio::test]
@@ -674,6 +704,9 @@ mod chain_statement_tests {
 
     #[tokio::test]
     async fn without_a_chain_there_is_no_statement() {
-        assert!(answerer(None).statement(5, GATEWAY, expires()).await.is_none());
+        assert!(answerer(None)
+            .statement(5, GATEWAY, expires())
+            .await
+            .is_none());
     }
 }

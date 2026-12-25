@@ -128,8 +128,12 @@ func runLogs(args []string) error {
 		return fmt.Errorf("key statement: %w", err)
 	}
 	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
-		if errors.Is(err, providerkey.ErrPinChanged) && inForce.Rotations > 0 {
-			return fmt.Errorf("the provider rotated its key, counter %d; pass the accept-changed-key flag only if you accept it: %w", inForce.Rotations, err)
+		if errors.Is(err, providerkey.ErrPinChanged) {
+			pinned, _, perr := providerkey.PinnedKey(*pinPath, genesis, lease.Provider[:])
+			if perr != nil {
+				return perr
+			}
+			return pinChangedError(pinned, inForce)
 		}
 		return err
 	}
@@ -1219,4 +1223,30 @@ func unknownGapWording(timeline []timedRecord, gap observationbatch.Gap) string 
 	default:
 		return "an unknown number of lines may be missing, with no verified record on either side"
 	}
+}
+
+// pinChangeError is the pin's refusal in words that say what changed. It matches providerkey.ErrPinChanged with
+// errors.Is, and its text is its own, so the sentinel's advice to pass the flag is not repeated where it does not apply.
+type pinChangeError struct {
+	why string
+}
+
+func (e *pinChangeError) Error() string { return e.why }
+
+func (e *pinChangeError) Unwrap() error { return providerkey.ErrPinChanged }
+
+// pinChangedError says why the pinned key differs from the statement's. A changed Ed25519 half is a rotation,
+// and the counter says so. A changed post-quantum half under the same Ed25519 key is no rotation: it is not a normal
+// change, and the accept flag is not suggested for it.
+func pinChangedError(pinned []byte, inForce providerkey.ChainKey) error {
+	if len(pinned) < 32 {
+		return providerkey.ErrPinChanged
+	}
+	if !bytes.Equal(pinned[:32], inForce.Present[:]) {
+		if inForce.Rotations > 0 {
+			return &pinChangeError{why: fmt.Sprintf("the provider rotated its key, counter %d; pass the accept-changed-key flag only if you accept it", inForce.Rotations)}
+		}
+		return &pinChangeError{why: "the provider's Ed25519 key differs from the pinned one, and the chain shows no rotation; do not accept it without checking with the provider"}
+	}
+	return &pinChangeError{why: "the post-quantum half of the provider's key changed, but its Ed25519 key did not and the chain shows no rotation; this is not a normal change, so do not accept it without checking with the provider"}
 }

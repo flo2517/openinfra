@@ -264,6 +264,14 @@ func (r *Registrar) RotationsAt(ctx context.Context, head string, account [32]by
 	if err != nil || !found {
 		return 0, err
 	}
+	return decodeRotations(value)
+}
+
+// decodeRotations reads Keys::Rotations: a u32 little-endian, and no value is 0. Any other length is an error.
+func decodeRotations(value []byte) (uint64, error) {
+	if value == nil {
+		return 0, nil
+	}
 	if len(value) != 4 {
 		return 0, fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
 	}
