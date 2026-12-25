@@ -727,6 +727,15 @@ func run(args []string) error {
 			if *allowHTTPMailboxes {
 				devFlag = " --allow-http-mailboxes"
 			}
+			if *trustRPC {
+				devFlag += " --trust-rpc"
+			}
+			if *mailboxCA != "" {
+				devFlag += " --mailbox-ca " + *mailboxCA
+			}
+			if genesisOpts.Explicit != "" {
+				devFlag += " --genesis " + genesisOpts.Explicit
+			}
 			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d%s\n",
 				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes, devFlag)
 			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", result.LeaseID)}
