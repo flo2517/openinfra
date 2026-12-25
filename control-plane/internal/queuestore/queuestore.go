@@ -133,6 +133,7 @@ type Store struct {
 	lost      bool              // QG31: the tips show entries this directory does not hold
 	queues    map[string]int64  // queueHex -> bytes
 	limits    map[string]int64  // queueHex -> most bytes this replica holds for the queue (the owner's policy)
+	retention map[string]uint32 // queueHex -> retention in days the owner's policy states (SetQueueRetentionDays)
 	producers map[string]int    // queueHex -> the producers the policy lists, for the segment size
 	leases    map[leaseKey]*leaseState
 	// freedElsewhere marks entries that three providers say are gone from their replicas (ADR-084 Amendment 5,
@@ -362,9 +363,9 @@ func (s *Store) FirstHeld(queueID []byte, producer [32]byte) uint64 {
 func (s *Store) Sweep() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cutoff := s.cfg.Now().Add(-s.cfg.Retention).Unix()
 	removed := 0
 	for key, c := range s.chains {
+		cutoff := s.cutoffFor(c.queueHex)
 		qid, perr := hex.DecodeString(c.queueHex)
 		producer, herr := hex.DecodeString(c.producerHex)
 		if perr != nil || herr != nil || len(producer) != 32 {
@@ -407,7 +408,7 @@ func (s *Store) Sweep() (int, error) {
 			s.freedSegments++
 		}
 	}
-	removed += s.sweepForkRecords(cutoff)
+	removed += s.sweepForkRecords(s.cutoffFor(""))
 	return removed, nil
 }
 
@@ -933,4 +934,36 @@ func (s *Store) QueueBytes(queueID []byte) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.queues[hex.EncodeToString(queueID)]
+}
+
+// maxRetentionDays caps what a policy may state. The ADR sets a minimum of one day and no maximum; this cap
+// only keeps the duration from overflowing (about 100 years).
+const maxRetentionDays = 36500
+
+// SetQueueRetentionDays sets how long this replica keeps a queue's acknowledged entries, from the owner's
+// policy (ADR-060 retention). A change applies at the next sweep: a shorter window frees only what every
+// reader has acknowledged, and a longer one does not bring freed entries back. Zero leaves the default.
+func (s *Store) SetQueueRetentionDays(queueID []byte, days uint32) {
+	if days == 0 {
+		return
+	}
+	if days > maxRetentionDays {
+		days = maxRetentionDays
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retention == nil {
+		s.retention = map[string]uint32{}
+	}
+	s.retention[hex.EncodeToString(queueID)] = days
+}
+
+// cutoffFor is the newest-entry time before which a queue's segments may be freed: its policy's retention,
+// or the store's default for a queue without one. An empty queue id gives the default (fork records).
+func (s *Store) cutoffFor(qh string) int64 {
+	keep := s.cfg.Retention
+	if days, ok := s.retention[qh]; ok {
+		keep = time.Duration(days) * 24 * time.Hour
+	}
+	return s.cfg.Now().Add(-keep).Unix()
 }
