@@ -77,6 +77,9 @@ func TestAnUnknownRuntimeIsRefused(t *testing.T) {
 	if err := CheckRuntime(45, 29); err != nil {
 		t.Fatalf("spec 45 / tx 29 re-encodes no tenant call and must pass: %v", err)
 	}
+	if err := CheckRuntime(46, 29); err != nil {
+		t.Fatalf("spec 46 / tx 29 changes no call and must pass: %v", err)
+	}
 	if err := CheckRuntime(45, 28); !errors.Is(err, ErrUnknownRuntime) {
 		t.Fatalf("spec 45 / tx 28 is not a runtime: %v", err)
 	}

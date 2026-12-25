@@ -267,6 +267,7 @@ var keyPrimitives = map[string]bool{
 var nonChainKeyUses = map[string]string{
 	"openLeaseStore":          "opens the storage client for the lease listing (logs --lease); the key authenticates to storage nodes only, signs no chain extrinsic",
 	"runAccount":              "prints the account derived from the wallet; signs nothing",
+	"logsGrantPreflight":      "reads the storage client key and its grant key to check them before paying; signs no chain extrinsic",
 	"runAccountPublicKey":     "prints the public keys of the wallet; signs nothing",
 	"runAccountBalance":       "reads the account's balance from the chain; signs nothing",
 	"printAccountNotice":      "prints the account of a keystore it migrates; signs nothing",

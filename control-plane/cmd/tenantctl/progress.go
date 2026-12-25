@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 )
 
 // progressVersion is the progress file's format.
@@ -28,19 +30,22 @@ type verifiedPoint struct {
 	FirstSequence uint64 `json:"first_sequence"`
 	LastSequence  uint64 `json:"last_sequence"`
 	LastLinkHex   string `json:"last_link_hex"`
-	// HeadHeight is the highest checked head height seen for this stream (SG18). A later read
+	// HeadHeight is the highest checked head height seen for this stream. A later read
 	// whose newest checked head is lower has lost a head: withheld or rolled back.
 	HeadHeight uint64 `json:"head_height,omitempty"`
-	// SilentNodes are the nodes that did not serve their heads in the last saved read, with the head height
-	// the store had when each went silent (SG113, option a). They only mark a gap: the saved height never
-	// goes down, and a later head regression is not an alarm while a node is silent.
-	SilentNodes []silentNode `json:"silent_nodes,omitempty"`
+	// Holders are the nodes that served the saved head. A lower head is explained only when every one
+	// of them is silent in a read; a holder that answers without the head is a rollback.
+	Holders []string `json:"holders,omitempty"`
+	// SilentRuns counts the reads in a row that were explained by silent holders (: after silentRunsLimit,
+	// the customer is told to replace the node).
+	SilentRuns int `json:"silent_runs,omitempty"`
+	// HeadBlockHex is the block hash of the saved head, hex.
+	HeadBlockHex string `json:"head_block_hex,omitempty"`
 }
 
-type silentNode struct {
-	Node        string `json:"node"`
-	SinceHeight uint64 `json:"since_height"`
-}
+// silentRunsLimit is how many reads in a row one silent holder may explain before the customer is told to
+// replace it.
+const silentRunsLimit = 24
 
 type progressFile struct {
 	Version int             `json:"version"`
@@ -139,82 +144,175 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 	if prev == nil {
 		return nil
 	}
-	if !r.Started {
+	// a head lower than the saved one, explained by silent holders, is not an alarm; the reads that
+	// would follow from it (shorter, not verifying, the remembered sequence not found) are not alarms either.
+	explained := r.HeadExplained
+	if !explained && !r.Started {
 		return []string{fmt.Sprintf("the stream no longer verifies at all; it was verified through sequence %d before", prev.LastSequence)}
 	}
 	var alerts []string
-	if r.Last < prev.LastSequence {
-		alerts = append(alerts, fmt.Sprintf("the stream is shorter: it was verified through sequence %d before, and ends at %d now", prev.LastSequence, r.Last))
-	} else {
+	if r.Started && r.Last < prev.LastSequence {
+		if !explained {
+			alerts = append(alerts, fmt.Sprintf("the stream is shorter: it was verified through sequence %d before, and ends at %d now", prev.LastSequence, r.Last))
+		}
+	} else if r.Started {
 		link, ok := linkOf(r.Spans, prev.LastSequence)
 		retained := acceptLaterStart && r.From > prev.LastSequence
 		switch {
 		case !ok && retained:
 			// Retention removed everything up to the remembered point, by design.
+		case !ok && explained:
+			// The batch that holds the remembered sequence may be the one a silent holder kept.
 		case !ok:
 			alerts = append(alerts, fmt.Sprintf("the remembered sequence %d is not in any verified batch", prev.LastSequence))
 		case hex.EncodeToString(link[:]) != prev.LastLinkHex:
 			alerts = append(alerts, fmt.Sprintf("the stream was sealed differently at sequence %d: its batch link is not the one verified before", prev.LastSequence))
 		}
 	}
-	// While a node was silent, the newest head may have been on that node: a lower head from the others is a node
-	// that is behind, not a rollback. It is named in the output, and no alarm is raised.
-	if prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight && len(prev.SilentNodes) == 0 {
+	if !explained && !r.HeadKept && prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight {
 		alerts = append(alerts, fmt.Sprintf("the newest checked head is at height %d, but a head at height %d was seen before: a head was withheld or the store rolled back", r.HeadHeight, prev.HeadHeight))
 	}
 	if r.From > prev.FirstSequence && !acceptLaterStart {
-		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before (pass --accept-later-start if retention removed the old batches)", r.From, prev.FirstSequence))
+		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before (retention may have removed the old batches)", r.From, prev.FirstSequence))
 	}
 	return alerts
 }
 
-// applyProgress checks a read against the progress file and advances it when the read
-// agrees. Any alert is printed on stderr, returns exit code 5, and leaves the progress
-// file unchanged, so the alert repeats until the tenant decides what to do.
+// headRegression decides a lower head against the saved holders. It returns alarms when a holder
+// answered without the head: a rollback or a withheld head. When every holder is silent in this read, the
+// head is explained: nothing is lowered and the holders are named in notes.
+func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, notes []string, kept bool) {
+	if prev == nil || prev.HeadHeight == 0 || len(prev.Holders) == 0 || r.HeadHeight >= prev.HeadHeight {
+		return false, nil, nil, false
+	}
+	silent := map[string]bool{}
+	for _, n := range r.SilentNodes {
+		silent[n] = true
+	}
+	var quiet []string
+	for _, h := range prev.Holders {
+		if silent[h] {
+			quiet = append(quiet, h)
+			continue
+		}
+		if r.NodeHeight[h] >= prev.HeadHeight {
+			continue
+		}
+		// after a rotation the saved head is still served, under the key that signed it, as a
+		// head the chain confirms; that is the saved head, not a rollback.
+		if rt := r.NodeRetired[h]; prev.HeadBlockHex != "" && rt.Height == prev.HeadHeight &&
+			hex.EncodeToString(rt.Hash[:]) == prev.HeadBlockHex {
+			return false, nil, []string{fmt.Sprintf("the saved head at height %d is still served by %s under a retired key", prev.HeadHeight, h)}, true
+		}
+		return false, []string{fmt.Sprintf("holder %s answered without its head at height %d: the store rolled back or withheld it", h, prev.HeadHeight)}, nil, false
+	}
+	if len(quiet) != len(prev.Holders) {
+		return false, nil, nil, false
+	}
+	notes = append(notes, fmt.Sprintf("the head at height %d is not seen: holders %s are silent; nothing is lowered", prev.HeadHeight, strings.Join(quiet, ", ")))
+	return true, nil, notes, false
+}
+
+// holdersAt names the nodes whose verified head reaches the height.
+func holdersAt(nodeHeight map[string]uint64, height uint64) []string {
+	var out []string
+	for n, h := range nodeHeight {
+		if height > 0 && h >= height {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func union(a, b []string) []string {
+	set := map[string]bool{}
+	for _, x := range append(append([]string{}, a...), b...) {
+		set[x] = true
+	}
+	var out []string
+	for x := range set {
+		out = append(out, x)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// applyProgress checks a read against the progress file and advances it when the read agrees. Any alert is
+// printed on stderr, returns exit code 5, and leaves the progress file unchanged.
 func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r logReport, acceptLaterStart bool, stderr io.Writer) error {
+	_, err := applyProgressNotes(path, genesis, lease, stream, r, acceptLaterStart, stderr)
+	return err
+}
+
+// applyProgressNotes is applyProgress with the notes of an explained read: the silent holders, and a node
+// that has been silent for silentRunsLimit reads.
+func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream string, r logReport, acceptLaterStart bool, stderr io.Writer) ([]string, error) {
 	file, err := readProgress(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	genesisHex := hex.EncodeToString(genesis[:])
-	alerts := progressAlerts(findPoint(file, genesisHex, lease, stream), r, acceptLaterStart)
+	prev := findPoint(file, genesisHex, lease, stream)
+	explained, alarms, notes, kept := headRegression(prev, r)
+	if len(alarms) > 0 {
+		for _, a := range alarms {
+			fmt.Fprintf(stderr, "ALERT: %s\n", a)
+		}
+		return nil, exitCodeError{code: 5, msg: "the stream changed since it was last read; the progress file is unchanged"}
+	}
+	r.HeadExplained = explained
+	r.HeadKept = kept
+	alerts := progressAlerts(prev, r, acceptLaterStart)
 	if len(alerts) > 0 {
 		for _, a := range alerts {
 			fmt.Fprintf(stderr, "ALERT: %s\n", a)
 		}
-		return exitCodeError{code: 5, msg: "the stream changed since it was last read; the progress file is unchanged"}
+		return nil, exitCodeError{code: 5, msg: "the stream changed since it was last read; the progress file is unchanged"}
 	}
 	if !r.Started {
-		return nil
+		return notes, nil
 	}
-	if prev := findPoint(file, genesisHex, lease, stream); acceptLaterStart && prev != nil && r.From > prev.FirstSequence {
+	if prev != nil && acceptLaterStart && r.From > prev.FirstSequence {
 		fmt.Fprintf(stderr, "accepted: the stream starts at sequence %d, after the %d remembered; the verified start moves to %d\n",
 			r.From, prev.FirstSequence, r.From)
 	}
+	if explained && prev != nil && r.Last < prev.LastSequence {
+		// The batches a silent holder kept are not in this read: nothing is lowered.
+		return notes, nil
+	}
 	link, ok := linkOf(r.Spans, r.Last)
 	if !ok {
-		return errors.New("progress: the verified point is not in any batch")
+		if explained {
+			return notes, nil
+		}
+		return nil, errors.New("progress: the verified point is not in any batch")
 	}
 	headHeight := r.HeadHeight
-	prev := findPoint(file, genesisHex, lease, stream)
-	if prev != nil && prev.HeadHeight > headHeight {
-		headHeight = prev.HeadHeight
-	}
-	var silent []silentNode
-	for _, node := range r.SilentNodes {
-		since := headHeight
-		if prev != nil {
-			for _, old := range prev.SilentNodes {
-				if old.Node == node {
-					since = old.SinceHeight
-				}
-			}
+	holders := holdersAt(r.NodeHeight, r.HeadHeight)
+	silentRuns := 0
+	if prev != nil {
+		if prev.HeadHeight > headHeight {
+			headHeight = prev.HeadHeight
 		}
-		silent = append(silent, silentNode{Node: node, SinceHeight: since})
+		switch {
+		case explained:
+			holders = prev.Holders
+			silentRuns = prev.SilentRuns + 1
+		case r.HeadHeight > prev.HeadHeight:
+			// the newer head replaces the holders
+		case r.HeadHeight == prev.HeadHeight:
+			holders = union(prev.Holders, holders)
+		default:
+			holders = prev.Holders
+		}
 	}
-	for _, node := range r.SilentNodes {
-		fmt.Fprintf(stderr, "silent: node %s did not serve its heads; the progress is saved with the others' heads, from height %d\n", node, headHeight)
+	if silentRuns >= silentRunsLimit {
+		for _, h := range prev.Holders {
+			notes = append(notes, fmt.Sprintf("node %s has been silent for %d reads: replace it", h, silentRuns))
+		}
 	}
+	blockHex := prev0HeadBlock(prev, r)
 	setPoint(&file, verifiedPoint{
 		GenesisHex:    genesisHex,
 		LeaseID:       lease,
@@ -223,7 +321,27 @@ func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r
 		LastSequence:  r.Last,
 		LastLinkHex:   hex.EncodeToString(link[:]),
 		HeadHeight:    headHeight,
-		SilentNodes:   silent,
+		Holders:       holders,
+		SilentRuns:    silentRuns,
+		HeadBlockHex:  blockHex,
 	})
-	return writeProgress(path, file)
+	if err := writeProgress(path, file); err != nil {
+		return nil, err
+	}
+	return notes, nil
+}
+
+// prev0HeadBlock is the block hash of the saved head after this read: the newest checked head's when it is
+// at or above the saved height, else the saved one.
+func prev0HeadBlock(prev *verifiedPoint, r logReport) string {
+	if prev == nil || r.HeadHeight >= prev.HeadHeight {
+		if r.HeadBlockHex != "" {
+			return r.HeadBlockHex
+		}
+		if prev != nil {
+			return prev.HeadBlockHex
+		}
+		return ""
+	}
+	return prev.HeadBlockHex
 }

@@ -33,6 +33,7 @@ const (
 	QueueService_ReplicaCertificate_FullMethodName = "/openinfra.queue.v1.QueueService/ReplicaCertificate"
 	QueueService_RepairAnswer_FullMethodName       = "/openinfra.queue.v1.QueueService/RepairAnswer"
 	QueueService_RepairRead_FullMethodName         = "/openinfra.queue.v1.QueueService/RepairRead"
+	QueueService_SettledState_FullMethodName       = "/openinfra.queue.v1.QueueService/SettledState"
 )
 
 // QueueServiceClient is the client API for QueueService service.
@@ -54,6 +55,9 @@ type QueueServiceClient interface {
 	RepairAnswer(ctx context.Context, in *RepairAnswerRequest, opts ...grpc.CallOption) (*RepairAnswerResponse, error)
 	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
 	RepairRead(ctx context.Context, in *RepairReadRequest, opts ...grpc.CallOption) (*RepairReadResponse, error)
+	// ADR-084 Amendment 3 (proposed): a replica's signed statement of which listed consumers settled each
+	// sequence of a range. Same callers and gate as RepairAnswer. An older node answers Unimplemented.
+	SettledState(ctx context.Context, in *SettledStateRequest, opts ...grpc.CallOption) (*SettledStateResponse, error)
 }
 
 type queueServiceClient struct {
@@ -154,6 +158,16 @@ func (c *queueServiceClient) RepairRead(ctx context.Context, in *RepairReadReque
 	return out, nil
 }
 
+func (c *queueServiceClient) SettledState(ctx context.Context, in *SettledStateRequest, opts ...grpc.CallOption) (*SettledStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SettledStateResponse)
+	err := c.cc.Invoke(ctx, QueueService_SettledState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // QueueServiceServer is the server API for QueueService service.
 // All implementations must embed UnimplementedQueueServiceServer
 // for forward compatibility.
@@ -173,6 +187,9 @@ type QueueServiceServer interface {
 	RepairAnswer(context.Context, *RepairAnswerRequest) (*RepairAnswerResponse, error)
 	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
 	RepairRead(context.Context, *RepairReadRequest) (*RepairReadResponse, error)
+	// ADR-084 Amendment 3 (proposed): a replica's signed statement of which listed consumers settled each
+	// sequence of a range. Same callers and gate as RepairAnswer. An older node answers Unimplemented.
+	SettledState(context.Context, *SettledStateRequest) (*SettledStateResponse, error)
 	mustEmbedUnimplementedQueueServiceServer()
 }
 
@@ -209,6 +226,9 @@ func (UnimplementedQueueServiceServer) RepairAnswer(context.Context, *RepairAnsw
 }
 func (UnimplementedQueueServiceServer) RepairRead(context.Context, *RepairReadRequest) (*RepairReadResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RepairRead not implemented")
+}
+func (UnimplementedQueueServiceServer) SettledState(context.Context, *SettledStateRequest) (*SettledStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SettledState not implemented")
 }
 func (UnimplementedQueueServiceServer) mustEmbedUnimplementedQueueServiceServer() {}
 func (UnimplementedQueueServiceServer) testEmbeddedByValue()                      {}
@@ -393,6 +413,24 @@ func _QueueService_RepairRead_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _QueueService_SettledState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SettledStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueueServiceServer).SettledState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueueService_SettledState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueueServiceServer).SettledState(ctx, req.(*SettledStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // QueueService_ServiceDesc is the grpc.ServiceDesc for QueueService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -435,6 +473,10 @@ var QueueService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RepairRead",
 			Handler:    _QueueService_RepairRead_Handler,
+		},
+		{
+			MethodName: "SettledState",
+			Handler:    _QueueService_SettledState_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
