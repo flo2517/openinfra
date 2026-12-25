@@ -274,3 +274,32 @@ confirmed under v.
 
 Open: the freeze, unfreeze, statement and confirmation formats (signed core, domain strings, the version field in the confirmation);
 the producer's status code; the owner's resume command; the set time in step 3; the retention rule in step 6 in full.
+
+### Rules added before acceptance (Amendment 4)
+
+These sentences are normative. They take precedence over any looser wording above.
+
+- **The end block never thaws a survivor by itself.** After a freeze's end block, a replica that did not have the freeze does not
+  accept an append under v. A replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is
+  finalized. The owner's tool writes "commit signed" to its disk before it signs, so a restarted tool never signs an unfreeze
+  after a commit.
+- **The newcomer's start point needs no trust.** Each entry names the hash of the entry before it. The newcomer asks every
+  answering survivor, and starts at the lowest sequence delivered in an unbroken chain of hashes up to P(k). A start that a
+  survivor states but does not deliver counts for nothing.
+- **A freeze may copy an entry past its deadline.** ADR-060 Amendment 4 forbids copying an entry past its deadline. For a freeze's
+  carry-over only, that rule is lifted, so the history is kept. Such an entry is marked as copied past its deadline, and it is
+  delivered with the note that it expired. Both texts carry this exception: this one and ADR-060 Amendment 4.
+- **Once the producer has given its last proof, it counts no confirmation under the old version** until v+1 is finalized or the
+  attempt is given up. The producer writes this state (the attempt number) to its disk before it answers the owner.
+- **The producer keeps its last proof.** Its state today holds only the last sequence and hash. It will also hold the three
+  signatures of its last confirmed entry. If the proof is missing (an entry sent before this change, or a lost producer state),
+  the owner is told that there is no floor, and must accept that before the commit is signed.
+
+Further precision:
+- Statement 2 carries the hash at P(k), not only its number. Three survivors on two branches could otherwise state the same P.
+- A survivor does not know P when it signs statement 2. It states the highest sequence and hash it holds without a hole, and P(k)
+  is computed from three of those statements.
+- Two bodies that both have three confirmations: both are reported, and none is served.
+- A replica refuses any request that names another queue version than its own.
+- For messages delivered again, the reference is the consumer's record, not the producer's.
+- Between "the two sets are both stopped" and the commit, neither set can confirm. That is the aim of the freeze.
