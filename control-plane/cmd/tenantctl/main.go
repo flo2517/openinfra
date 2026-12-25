@@ -527,11 +527,16 @@ func run(args []string) error {
 	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
 		return err
 	}
-	if *imageKeyPath != "" {
+	// --logs keeps the record too: its spec hash covers every flag, which the logs fingerprint does not.
+	needsRecord := *imageKeyPath != "" || *logsFlag
+	record = submitRecord{Salt: hex.EncodeToString(salt)}
+	if needsRecord {
 		stored, storedFound, err = loadSubmitRecord(recordPath, salt)
 		if err != nil {
 			return err
 		}
+	}
+	if *imageKeyPath != "" {
 		var signature *agentv1.ImageSignature
 		if storedFound && stored.ImageSignature != "" {
 			signature, err = decodeImageSignature(stored.ImageSignature)
@@ -607,7 +612,7 @@ func run(args []string) error {
 		TSIPublicKey:      tsiPublicKey,
 		ImageSignatures:   imageSignatures,
 	}
-	if *imageKeyPath != "" {
+	if needsRecord {
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err

@@ -103,21 +103,29 @@ func checkSubmitRecord(record submitRecord, specHash [32]byte) error {
 	return nil
 }
 
-// refuseRerunWithoutImageKey refuses a submit without --image-key when its salt already has a record: that record
-// came from a submit with the key, so this one would build another spec and pay again. Only an absent record
-// goes on; any other read error refuses too.
+// refuseRerunWithoutImageKey refuses a submit without --image-key when its salt has a record that holds an image
+// signature: that record came from a submit with the key, so this one would build another spec and pay again. A
+// record of a --logs submit holds no signature and goes on. Only an absent record goes on; a read error or a
+// record that does not parse refuses too.
 func refuseRerunWithoutImageKey(path string, imageKeyGiven bool) error {
 	if imageKeyGiven {
 		return nil
 	}
-	_, err := os.Stat(path)
-	if err == nil {
-		return fmt.Errorf("%w: this salt was submitted with --image-key: pass the same --image-key", errSubmitSpecChanged)
-	}
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return fmt.Errorf("read the submit record %s: %w", path, err)
+	if err != nil {
+		return fmt.Errorf("read the submit record %s: %w", path, err)
+	}
+	var record submitRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return fmt.Errorf("the submit record %s is not valid: %w", path, err)
+	}
+	if record.ImageSignature == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: this salt was submitted with --image-key: pass the same --image-key", errSubmitSpecChanged)
 }
 
 // encodeImageSignature and decodeImageSignature move the public signature bytes through the record.
