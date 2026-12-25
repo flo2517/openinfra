@@ -6098,3 +6098,102 @@ mod privilege_tests {
         assert!(check_agent_privilege(0).is_ok());
     }
 }
+
+#[cfg(test)]
+mod chain_read_tests {
+    use super::*;
+    use agent_chain::payout::{billing_limits_storage_key, decode_billing_limits};
+
+    /// A chain that answers only the storage key it is given; every other method is unused here.
+    struct StorageOnlyChain {
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    }
+
+    /// The encoding `decode_billing_limits` reads: cpu (u32), ram (u64), storage (u64),
+    /// network (u64), funded_at (u64), all little-endian.
+    fn limits_bytes(cpu: u32, ram: u64, storage_gb: u64, network: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&cpu.to_le_bytes());
+        bytes.extend_from_slice(&ram.to_le_bytes());
+        bytes.extend_from_slice(&storage_gb.to_le_bytes());
+        bytes.extend_from_slice(&network.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes
+    }
+
+    #[async_trait]
+    impl agent_chain::ChainVerifier for StorageOnlyChain {
+        fn source_name(&self) -> &'static str {
+            "storage-only test chain"
+        }
+        async fn finalized_head(
+            &self,
+        ) -> Result<agent_chain::FinalizedHead, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn runtime_version(
+            &self,
+        ) -> Result<agent_chain::RuntimeVersionInfo, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn lag_status(&self) -> Result<agent_chain::LagStatus, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::ChainError> {
+            Ok(if key == self.key.as_slice() {
+                self.value.clone()
+            } else {
+                None
+            })
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        fn expected_runtime_version(&self) -> agent_chain::verifier::ExpectedRuntimeVersion {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        fn max_finality_stale(&self) -> std::time::Duration {
+            unimplemented!("not used by the ordered-storage read")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_order_is_read_from_the_billing_limits_of_the_lease() {
+        let chain = Arc::new(StorageOnlyChain {
+            key: billing_limits_storage_key(7),
+            value: Some(limits_bytes(1000, 512, 3, 0)),
+        });
+        let reader = ChainOrderedStorage(chain);
+        assert_eq!(reader.ordered_storage_gb(7).await, Ok(Some(3)));
+        // Another lease has no terms on this chain yet: no order, no disk, no refusal.
+        assert_eq!(reader.ordered_storage_gb(8).await, Ok(None));
+    }
+
+    #[test]
+    fn the_encoding_in_the_test_is_the_one_the_chain_decoder_reads() {
+        let decoded = decode_billing_limits(&limits_bytes(1000, 512, 3, 0)).expect("decode");
+        assert_eq!(decoded.storage_gb, 3);
+        assert_eq!(decoded.ram_mb, 512);
+    }
+}
