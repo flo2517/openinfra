@@ -14,13 +14,13 @@ State on `main`, from [`ROADMAP.md`](ROADMAP.md) and the code. "Off by default" 
 | Private networks between a tenant's workloads (mesh) | On main, off by default. Proven in suite 99. |
 | Image sharing (images pinned by digest) | Works. Image layers are on when a layer source is set. Signature enforcement is off. |
 | Object storage | On main. The full version is in v5.0 (#58). |
-| Queues | On main. Not yet proven end to end. |
-| Managed databases | On main. Not yet proven end to end. |
+| Queues | On main. Suite 110 passes end to end. There is no on/off switch: a queue node runs only when it is started. |
+| Managed databases | On main, off by default. The Agent turns it on with `OPENINFRA_AGENT_MANAGED_DATABASES=1`. |
 | Virtual machines | On main, off by default. Needs a KVM host. |
 | Serverless functions | On main, off by default. Needs a security review before use. |
 | Own domains and public ingress (gateway) | Gateway on main, off by default. Names the network provides come in a later version (#55). |
-| Logs and metrics | On main. Not yet proven end to end. |
-| Console | Partly on main. Read-only views are in progress. |
+| Logs and metrics | On main, off by default. Logs need `OPENINFRA_TENANT_LOGS_ENABLED`. Metrics need `OPENINFRA_TENANT_METRICS_ENABLED` as well. |
+| Console | Stage C0 on main: a read-only page that reads finalized chain heads in the browser. It signs nothing and holds no key. Offer and provider views are not built yet. |
 | Snapshot restore on another provider | Planned for v4.1. |
 
 ## How it works
