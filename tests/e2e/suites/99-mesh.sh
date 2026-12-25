@@ -166,6 +166,9 @@ log "building the mailbox and tenantctl"
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
 cargo build --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-chain --example mesh_record \
   || fail "the record tool did not build"
+# The Docker read-back test is built here, inside the tools step's limit, so that its run below is only a run.
+cargo test --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-executor --lib --no-run \
+  || fail "the executor's tests did not build"
 forge="$repo_root/provider-agent/target/debug/examples/mesh_record"
 
 test_dir="$(mktemp -d)"
@@ -510,12 +513,15 @@ log "row 2  K8: two providers, content both ways, never in clear, no Control Pla
 # Source address (DP103 tenant line): what a's container sees as the address of a fetch from b over the mesh.
 # Its nginx access log holds the peer address; the tenant line is written from this value, and it is only printed.
 fetches b a || fail "source line: b cannot fetch from a"
-source_addr="$(in_container a sh -c "awk 'END{print \$1}' /var/log/nginx/access.log")" || source_addr=""
+# Bounded: a read of one log line, with its own time limit.
+source_addr="$(timeout 60 docker --host "unix://$(docker_socket "${on[a]}")" exec "${cont[a]}" \
+  sh -c "awk 'END{print \$1}' /var/log/nginx/access.log")" || source_addr=""
 [[ -n "$source_addr" ]] || fail "source line: a's log names no source address"
 log "source address of b's fetch as a sees it: $source_addr"
 # Docker read-back (DP103): the subnet of a real container and network, read back from the daemon.
-(cd "$repo_root/provider-agent" && cargo test -p agent-executor a_containers_subnet_is_read_back_from_docker -- --ignored) \
-  || fail "docker read-back: the subnet of a container was not read back"
+# Bounded: the test binary is built above, so this is a run of one test, with a time limit of its own.
+timeout 300 bash -c "cd '$repo_root/provider-agent' && cargo test --quiet -p agent-executor a_containers_subnet_is_read_back_from_docker -- --ignored" \
+  || fail "docker read-back: the subnet of a container was not read back, or the test timed out"
 log "docker read-back: PASS"
 
 # --- row 3 (C2, C8) ---------------------------------------------------------------
