@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -18,10 +19,12 @@ import (
 // Nothing here checks a signature: that step follows, with the provider's key statement.
 
 // Limits on what one node may send, since a node is not trusted (SG77). A download over the per-object
-// limit is refused before it starts; the total caps the whole read.
+// limit is refused before it starts. The total caps the whole read, and each node may use at most half
+// of it, so one node listing many large objects cannot use up the read and hide the others.
 const (
 	maxObjectBytes = 4 << 20
 	maxTotalBytes  = 64 << 20
+	maxNodeBytes   = maxTotalBytes / 2
 )
 
 // rawReader reads a named object's stored bytes from one node. The store implements it.
@@ -60,6 +63,9 @@ type leaseContents struct {
 	Names []namedContents
 	// Unreadable counts the names no node gave a copy of.
 	Unreadable int
+	// Unread are the names not read because the budget ran out: the customer may raise the limit or
+	// read them another way. Names listed by more nodes come first.
+	Unread []string
 }
 
 // listLeaseCopies lists every node's names with the blob id and size of each, under the lease prefix.
@@ -113,8 +119,12 @@ func fetchLeaseContents(ctx context.Context, reader rawReader, copies []leaseCop
 		}
 		byName[c.Name] = append(byName[c.Name], c.clone())
 	}
+	// Names listed by more nodes are read first, so a name every node lists is not left to one node's
+	// large objects. The order is stable within a count, so the output does not change between runs.
+	sort.SliceStable(order, func(i, j int) bool { return len(byName[order[i]]) > len(byName[order[j]]) })
 	var out leaseContents
 	var total uint64
+	used := map[string]uint64{}
 	for _, name := range order {
 		var named namedContents
 		named.Name = name
@@ -123,8 +133,9 @@ func fetchLeaseContents(ctx context.Context, reader rawReader, copies []leaseCop
 				named.TooLarge = append(named.TooLarge, c.Node)
 				continue
 			}
-			if total+c.Size > maxTotalBytes {
-				return out, fmt.Errorf("the contents read stops: more than %d bytes in all", maxTotalBytes)
+			if total+c.Size > maxTotalBytes || used[c.Node]+c.Size > maxNodeBytes {
+				out.Unread = append(out.Unread, fmt.Sprintf("%s (from %s)", name, c.Node))
+				continue
 			}
 			var buf bytes.Buffer
 			err := reader.ReadNamedBlob(ctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
@@ -133,6 +144,7 @@ func fetchLeaseContents(ctx context.Context, reader rawReader, copies []leaseCop
 				continue
 			}
 			total += uint64(buf.Len())
+			used[c.Node] += uint64(buf.Len())
 			addVersion(&named, c.Node, buf.Bytes())
 		}
 		if len(named.Versions) == 0 {
@@ -185,6 +197,9 @@ func reportLeaseContents(out io.Writer, contents leaseContents) {
 	}
 	if contents.Unreadable > 0 {
 		fmt.Fprintf(out, "%d name(s) with no readable copy\n", contents.Unreadable)
+	}
+	for _, name := range contents.Unread {
+		fmt.Fprintf(out, "not read, the budget of %d bytes ran out: %s\n", maxTotalBytes, name)
 	}
 	fmt.Fprintln(out, "the names read are listed above; this is not a check that nothing is missing")
 }

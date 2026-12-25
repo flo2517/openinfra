@@ -107,17 +107,64 @@ func TestAnObjectOverThePerObjectLimitIsNotRead(t *testing.T) {
 	}
 }
 
-func TestTheTotalIsCappedAcrossNames(t *testing.T) {
+func TestTheTotalIsCappedAndTheUnreadNamesAreNamed(t *testing.T) {
 	var copies []leaseCopy
 	for i := 0; i < 17; i++ {
 		name := strings.Replace(nameA, "00000000000000000001", strings.Repeat("0", 19)+string(rune('a'+i)), 1)
 		copies = append(copies, leaseCopy{Node: "a:1", Address: addr("a:1"), Name: name, BlobID: []byte{byte(i)}, Size: maxObjectBytes})
 	}
-	reader := &sizedReader{}
-	_, err := fetchLeaseContents(context.Background(), reader, copies)
-	if err == nil || !strings.Contains(err.Error(), "more than") {
-		t.Fatalf("the total must stop the read: %v", err)
+	got, err := fetchLeaseContents(context.Background(), sizedReader{}, copies)
+	if err != nil {
+		t.Fatal(err)
 	}
+	read := 0
+	for _, named := range got.Names {
+		read += len(named.Versions)
+	}
+	if read*maxObjectBytes > maxNodeBytes || len(got.Unread) == 0 {
+		t.Fatalf("one node may use at most its share: read %d, unread %d", read, len(got.Unread))
+	}
+	var out bytes.Buffer
+	reportLeaseContents(&out, got)
+	if !strings.Contains(out.String(), "not read, the budget") {
+		t.Fatalf("the unread names are named:\n%s", out.String())
+	}
+}
+
+func TestANodeWithManyLargeObjectsDoesNotHideAnotherNodesNames(t *testing.T) {
+	// Node a lists 17 large objects; both nodes list nameA, which is small. The name listed by both
+	// is read first, so the large objects of one node do not hide it.
+	var copies []leaseCopy
+	for i := 0; i < 17; i++ {
+		name := strings.Replace(nameA, "00000000000000000001", strings.Repeat("0", 19)+string(rune('a'+i)), 1)
+		copies = append(copies, leaseCopy{Node: "a:1", Address: addr("a:1"), Name: name, BlobID: []byte{byte(i)}, Size: maxObjectBytes})
+	}
+	copies = append(copies,
+		leaseCopy{Node: "a:1", Address: addr("a:1"), Name: nameA, BlobID: []byte{99}, Size: 3},
+		leaseCopy{Node: "b:1", Address: addr("b:1"), Name: nameA, BlobID: []byte{99}, Size: 3},
+	)
+	reader := sizedAndCopy{copyReader{held: map[string][]byte{"a:1": []byte("one"), "b:1": []byte("one")}}}
+	got, err := fetchLeaseContents(context.Background(), reader, copies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Names[0].Name != nameA {
+		t.Fatalf("the name listed by both nodes is read first: %s", got.Names[0].Name)
+	}
+	if len(got.Names[0].Versions) != 1 || len(got.Names[0].Versions[0].Nodes) != 2 {
+		t.Fatalf("the shared name is read from both nodes: %+v", got.Names[0])
+	}
+}
+
+// sizedAndCopy writes the held bytes for a small copy, and Size bytes for a large one.
+type sizedAndCopy struct{ copyReader }
+
+func (r sizedAndCopy) ReadNamedBlob(ctx context.Context, address tenantobjects.NodeAddress, id []byte, size, limit uint64, sink io.Writer) error {
+	if size > 1024 {
+		_, err := sink.Write(make([]byte, size))
+		return err
+	}
+	return r.copyReader.ReadNamedBlob(ctx, address, id, size, limit, sink)
 }
 
 type sizedReader struct{}
