@@ -2906,10 +2906,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         provider_events,
         // With several Portal keys pinned, a stop names its lease; with key
         // groups, a Portal acts on its account's leases only.
-        pinned_portals: Some({
-            let portals = portals.clone();
-            Arc::new(move || portals.snapshot())
-        }),
+        pinned_portals: authz::keys_view(dev, &portals),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates

@@ -57,6 +57,18 @@ const VALIDATOR_RPCS: [&str; 3] = [
     "/openinfra.agent.v1.ProviderAgentService/SolveChallenge",
 ];
 
+/// What the handlers are told about the pinned keys. `None` with `--dev`: its
+/// loopback plaintext listener identifies no caller, so no key decides there.
+pub fn keys_view(
+    dev: bool,
+    portals: &LivePortalKeys,
+) -> Option<Arc<dyn Fn() -> PortalKeys + Send + Sync>> {
+    (!dev).then(|| {
+        let portals = portals.clone();
+        Arc::new(move || portals.snapshot()) as Arc<dyn Fn() -> PortalKeys + Send + Sync>
+    })
+}
+
 /// What key groups need from the configuration the Agent runs with.
 fn check_portal_groups(config: &AgentConfig, portals: &PortalKeys) -> Result<()> {
     if !portals.is_grouped() {
@@ -1081,6 +1093,17 @@ mod tests {
         let mut with_vms = grouped(ChainMode::Pull);
         with_vms.executor.vm_enabled = true;
         assert!(startup_portal_keys(&with_vms).is_err());
+    }
+
+    #[test]
+    fn the_dev_listener_is_not_held_to_pinned_keys() {
+        let portals = LivePortalKeys::from(PortalKeys::default());
+        assert!(keys_view(true, &portals).is_none());
+        // Elsewhere the handlers see the set as it is, an empty one included.
+        let view = keys_view(false, &portals).expect("keys");
+        assert!(view().is_empty());
+        portals.replace([[1; 32]].into_iter().collect());
+        assert_eq!(view().len(), 1);
     }
 
     #[test]
