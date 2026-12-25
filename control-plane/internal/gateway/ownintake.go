@@ -610,7 +610,7 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		case errors.Is(err, ownname.ErrTableFull), errors.Is(err, ownname.ErrLeaseFull), errors.Is(err, ownname.ErrRecordLimit):
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
-			in.logRefusal("own-domain declaration", d.Lease, "the name table refused the declaration")
+			in.logRefusal("own-domain declaration", d.Lease, "the name table refused the declaration: "+err.Error())
 			w.WriteHeader(http.StatusConflict)
 		}
 		return

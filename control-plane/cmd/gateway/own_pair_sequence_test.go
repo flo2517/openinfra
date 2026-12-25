@@ -85,3 +85,32 @@ func TestPairSequenceOnHeldVersionOneIsNotRefusedAfterAccept(t *testing.T) {
 		t.Fatalf("call 3 answered %d, want 204", code)
 	}
 }
+
+// ownSuffixOf is the gateway's own suffix for a fixture.
+func ownSuffixOf(o ownOpts) string {
+	if o.suffix != "" {
+		return o.suffix
+	}
+	return "gateway.test"
+}
+
+// The same sequence with the gateway's own suffix set to the customer's domain, as the suite sets
+// --own-suffix to its zone and names the customer shop.<zone>: the name table refuses the write
+// (ErrGatewayName) once the record is seen, so call 3 is refused, not accepted.
+func TestPairSequenceWithTheNameUnderTheGatewaysSuffixIsRefusedOnTheAcceptedCall(t *testing.T) {
+	unseen := &atomic.Bool{}
+	unseen.Store(true)
+	f := newOwnFixtureOpts(t, "127.0.0.1:443", false, ownOpts{pair: true, unseen: unseen, suffix: "example.com"})
+	f1 := f.pairV1Bytes(t, 1, 1500)
+	const name = "shop.example.com"
+	if code := f.pairSend(t, f1, name, 1, 1500); code != http.StatusAccepted {
+		t.Fatalf("call 1 answered %d, want 202", code)
+	}
+	if code := f.pairSend(t, f1, name, 2, 1500); code != http.StatusAccepted {
+		t.Fatalf("call 2 answered %d, want 202", code)
+	}
+	unseen.Store(false)
+	if code := f.pairSend(t, f1, name, 3, 1500); code != http.StatusConflict {
+		t.Fatalf("call 3 answered %d, want the 409 that the name table's suffix rule gives", code)
+	}
+}
