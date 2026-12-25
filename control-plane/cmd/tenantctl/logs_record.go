@@ -20,9 +20,51 @@ type logsRecord struct {
 	LeaseID     uint64 `json:"lease_id,omitempty"`
 }
 
-// logsRecordPath is where the record of one workload id is kept.
+// logsRecordPath is the submit journal of one workload id: its fields and, once placed, its lease. The name is
+// the one earlier versions wrote, so a rerun finds it. It is not the lease record a reader uses (leaseRecordPath).
 func logsRecordPath(workloadID string) string {
 	return filepath.Clean("logs-record-" + workloadID + ".json")
+}
+
+// leaseRecordPath is the lease record of one lease, kept beside the wallet. The first 8 bytes of the genesis are in
+// the name, so the same wallet on another chain never finds this lease's record. A reader is given this file.
+func leaseRecordPath(walletPath string, lease uint64, genesis [32]byte) string {
+	return filepath.Join(filepath.Dir(walletPath), fmt.Sprintf("logs-lease-%x-%d.json", genesis[:8], lease))
+}
+
+// writeFileDurable writes a file that is complete or absent after a crash: the bytes are synced, the rename is
+// made, and the folder is synced. It is the same discipline as the submit record.
+func writeFileDurable(path string, blob []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".durable-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(blob); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	folder, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer folder.Close()
+	return folder.Sync()
 }
 
 // logsFingerprint is the hash of the fields that define the spec and the duration of a submit.
@@ -49,7 +91,7 @@ func recordLogsSubmit(path string, want logsRecord) error {
 			return fmt.Errorf("the record %s is for another spec or duration under this workload id: refused before paying", path)
 		}
 		if have.LeaseID != 0 {
-			return fmt.Errorf("workload %s already has lease %d (record %s): grant its logs with `tenantctl logs-grant --lease %d`; no second lease is paid", want.WorkloadID, have.LeaseID, path, have.LeaseID)
+			return heldLeaseError{lease: have.LeaseID, workload: want.WorkloadID, record: path}
 		}
 		return nil
 	}
@@ -83,4 +125,15 @@ func writeLogsRecord(path string, rec logsRecord) error {
 		return fmt.Errorf("write the record %s: %w", path, err)
 	}
 	return os.Rename(tmp, path)
+}
+
+// heldLeaseError says the workload already holds a lease: a rerun delivers the saved envelope, or refuses.
+type heldLeaseError struct {
+	lease    uint64
+	workload string
+	record   string
+}
+
+func (e heldLeaseError) Error() string {
+	return fmt.Sprintf("workload %s already has lease %d (record %s): grant its logs with `tenantctl logs-grant --lease %d`; no second lease is paid", e.workload, e.lease, e.record, e.lease)
 }

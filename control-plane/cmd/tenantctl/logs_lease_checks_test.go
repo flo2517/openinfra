@@ -294,7 +294,7 @@ func TestOnlyTheNewestHeadNamesAreDownloaded(t *testing.T) {
 		copies = append(copies, leaseCopy{Node: "a:1", Name: name}, leaseCopy{Node: "b:1", Name: name})
 	}
 	copies = append(copies, leaseCopy{Node: "a:1", Name: "observation/7/stdout/aa/00000000000000000000.sealed"})
-	got := selectHeadCopies(copies, 3)
+	got := selectHeadCopies(copies, 3, nil)
 	heads := map[string]bool{}
 	batches := 0
 	for _, c := range got {
