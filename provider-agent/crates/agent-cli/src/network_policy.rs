@@ -370,11 +370,16 @@ mod tests {
         let out = std::fs::File::create(dir.join("child.out")).expect("out file");
         eprintln!(
             "VH80DIAG sleep binary: {:?}",
-            std::fs::metadata("/bin/sleep").map(|m| (m.len(), m.mode()))
+            std::fs::metadata("/bin/sleep")
+                .map(|m| (m.len(), std::os::unix::fs::MetadataExt::mode(&m)))
         );
         eprintln!(
             "VH80DIAG copy: {:?}",
-            std::fs::metadata(&vmm).map(|m| (m.len(), m.mode(), m.uid()))
+            std::fs::metadata(&vmm).map(|m| (
+                m.len(),
+                std::os::unix::fs::MetadataExt::mode(&m),
+                std::os::unix::fs::MetadataExt::uid(&m)
+            ))
         );
         Command::new(&vmm)
             .arg("300")
