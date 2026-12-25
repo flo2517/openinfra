@@ -71,13 +71,13 @@ fn effective_vm_settings(
 
 /// VH38: the workloads of VMs that still hold capacity (they may run), by workload id. The Agent
 /// with the VM option off refuses to start while there are any: nothing else would stop them.
-/// VH47: a Failed record without a handle holds only while a name file says a VMM may run under its
+/// A Failed record without a handle holds only while a name file says a VMM may run under its
 /// key; a deploy that failed before any VM existed holds nothing.
 pub fn vms_holding_capacity(
     state: &LocalState,
     sockets_dir: &std::path::Path,
 ) -> Result<Vec<String>, LocalStateError> {
-    // VH52: the folder a VM was created in is the recorded one; the configured folder is only the
+    // The folder a VM was created in is the recorded one; the configured folder is only the
     // answer while nothing is recorded. A name file left in the recorded folder still holds.
     let recorded = state.vm_settings()?;
     let sockets_dir = match &recorded {
@@ -233,9 +233,65 @@ pub struct VmExecutor {
     /// VH43: false when the VM option is off and VMs are left: the executor stops them and ends
     /// their leases, and refuses every new VM.
     accepts_new: bool,
+    /// The isolation table is looked at on every lease pass, with the runner and the range
+    /// this executor was started with. None in tests that build an executor directly.
+    isolation: Option<IsolationWatch>,
 }
 
+/// What a lease pass needs to look at the isolation table again, and how many passes in a row
+/// it has been missing or unanswered.
+pub struct IsolationWatch {
+    runner: Arc<dyn crate::rate_limit::CommandRunner>,
+    ids: ids::IdRange,
+    missing_passes: std::sync::atomic::AtomicU32,
+    unanswered_passes: std::sync::atomic::AtomicU32,
+}
+
+/// A table missing on this many passes in a row shuts the VMs down (disks kept).
+const MISSING_PASSES_BEFORE_SHUTDOWN: u32 = 2;
+/// An nft that gives no answer on this many passes in a row (about a minute) shuts them down too.
+const UNANSWERED_PASSES_BEFORE_SHUTDOWN: u32 = 4;
+
 impl VmExecutor {
+    /// Looks at the isolation table again on a lease pass. A VM left running without it is
+    /// shut down with its disk kept, and the look is repeated on each pass after that.
+    pub async fn watch_isolation(&self) -> Result<(), ExecutorError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(watch) = self.isolation.as_ref() else {
+            return Ok(());
+        };
+        let state = firewall::isolation_state(watch.runner.as_ref(), watch.ids);
+        let shut_down = match &state {
+            firewall::IsolationState::Loaded => {
+                watch.missing_passes.store(0, SeqCst);
+                watch.unanswered_passes.store(0, SeqCst);
+                false
+            }
+            firewall::IsolationState::Missing(reason) => {
+                watch.unanswered_passes.store(0, SeqCst);
+                let passes = watch.missing_passes.fetch_add(1, SeqCst) + 1;
+                warn!(%reason, passes, "the isolation table is missing on a lease pass");
+                passes >= MISSING_PASSES_BEFORE_SHUTDOWN
+            }
+            firewall::IsolationState::NoAnswer(reason) => {
+                watch.missing_passes.store(0, SeqCst);
+                let passes = watch.unanswered_passes.fetch_add(1, SeqCst) + 1;
+                error!(%reason, passes, "the isolation table cannot be read on a lease pass");
+                passes >= UNANSWERED_PASSES_BEFORE_SHUTDOWN
+            }
+        };
+        if !shut_down {
+            return Ok(());
+        }
+        let held = vms_holding_capacity(&self.state, &self.settings.vm_sockets_dir)?;
+        for workload_id in &held {
+            if let Err(error) = self.stop_keeping_volumes(workload_id).await {
+                error!(%error, %workload_id, "a VM without isolation could not be shut down; it is tried again on the next pass");
+            }
+        }
+        Ok(())
+    }
+
     /// VH43: with the VM option off but VMs left, the executor only stops them and ends their
     /// leases; it refuses any new VM.
     pub async fn connect_stop_only(
@@ -282,7 +338,7 @@ impl VmExecutor {
             )));
         }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
-        // VH48 (wanted): a VM being stopped is not refused by an overlap or a uid clash; it is named.
+        // A VM being stopped is not refused by an overlap or a uid clash; it is named.
         let overlap = network::host_ipv4_networks_outside_own_taps(&subnet)
             .and_then(|networks| subnet.check_no_overlap(&networks));
         if let Err(error) = overlap {
@@ -299,7 +355,7 @@ impl VmExecutor {
             )
         })?;
         let ids = ids::IdRange::parse(id_text)?;
-        // VH48 (wanted): in stop-only mode these are warnings, so a VM left can still be stopped.
+        // In stop-only mode these are warnings, so a VM left can still be stopped.
         let uids = ids
             .check_holds(subnet.slot_capacity())
             .and_then(|()| ids::check_free_on_host(&ids));
@@ -310,7 +366,7 @@ impl VmExecutor {
             warn!(%error, "the VM uid range is not clean on this host; the VMs left are stopped all the same");
         }
         // The firmware every VM boots: required, and it must be a file.
-        // VH48: a VM being stopped needs none of the start checks: firmware, forwarding, the isolation
+        // A VM being stopped needs none of the start checks: firmware, forwarding, the isolation
         // table, landlock and the VMM version. Those are asked only when a VM may be started.
         let firmware = match settings.vm_firmware.clone() {
             Some(path) => path,
@@ -346,6 +402,7 @@ impl VmExecutor {
         } else {
             firewall::IsolationState::Loaded
         };
+        let watch_runner = Arc::clone(&runner);
         let engine = Arc::new(
             cloud_hypervisor::CloudHypervisorEngine::connect(
                 settings.cloud_hypervisor_binary.clone(),
@@ -378,14 +435,20 @@ impl VmExecutor {
             cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary)
                 .await?;
         }
-        let executor = Self::with_parts(
+        let mut executor = Self::with_parts(
             engine,
             state,
             settings,
             Arc::new(image::HttpsImageFetcher::new()),
         )?;
+        executor.isolation = Some(IsolationWatch {
+            runner: watch_runner,
+            ids,
+            missing_passes: std::sync::atomic::AtomicU32::new(0),
+            unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+        });
         executor.recover().await?;
-        // VH56: a VM left running with no isolation table is not confined, so it is shut down
+        // A VM left running with no isolation table is not confined, so it is shut down
         // with its disk kept, until its lease ends. Only a table that nft says is missing counts:
         // an nft that did not answer stops nothing, and the next pass asks again.
         match &isolation {
@@ -424,6 +487,7 @@ impl VmExecutor {
             image_fetcher,
             operation_lock: Mutex::new(()),
             accepts_new: true,
+            isolation: None,
         })
     }
 
@@ -579,7 +643,7 @@ impl VmExecutor {
         let dir = self.settings.vm_sockets_dir.as_path();
         std::fs::create_dir_all(dir)
             .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
-        // VH34, VH44, VH47: the same count as the room (see vms_holding_capacity).
+        // VH34, VH44, The same count as the room (see vms_holding_capacity).
         let active = vms_holding_capacity(&self.state, dir)?.len() as u64;
         let limit = self.settings.vm_disk_limit_bytes;
         let needed = active.saturating_mul(limit);
@@ -1340,7 +1404,7 @@ impl VmExecutor {
                 continue;
             }
             let foreign = self.state.stop_is_confirmed(&record)?;
-            // VH47: a Failed record without a handle is ended at its term like any other (its
+            // A Failed record without a handle is ended at its term like any other (its
             // unrecorded name, if any, is removed; with none, it is only marked Stopped).
             if record.phase == WorkloadPhase::Stopped {
                 continue;
@@ -3253,7 +3317,7 @@ mod tests {
         assert_eq!(phase(), WorkloadPhase::Stopped);
     }
 
-    /// VH47: three deploys that failed before any VM existed hold nothing after their term.
+    /// Three deploys that failed before any VM existed hold nothing after their term.
     #[tokio::test]
     async fn failed_deploys_without_a_vm_hold_nothing_after_their_term() {
         let directory = tempfile::tempdir().expect("dir");
@@ -3295,7 +3359,7 @@ mod tests {
             .all(|record| record.phase == WorkloadPhase::Stopped));
     }
 
-    /// VH52: a Failed VM whose name file sits in the folder it was created in still holds, even when
+    /// A Failed VM whose name file sits in the folder it was created in still holds, even when
     /// the configuration now names another folder.
     #[tokio::test]
     async fn a_failed_vm_in_the_recorded_folder_still_holds_when_the_folder_changes() {
@@ -3328,7 +3392,7 @@ mod tests {
         );
     }
 
-    /// VH47 (half): with three failed deploys that never had a VM, a good VM is still admitted,
+    /// With three failed deploys that never had a VM, a good VM is still admitted,
     /// because the failed ones hold nothing.
     #[tokio::test]
     async fn a_good_vm_is_admitted_after_failed_deploys_that_held_nothing() {
@@ -3347,6 +3411,84 @@ mod tests {
             .deploy(good)
             .await
             .expect("a good VM is admitted");
+    }
+
+    /// Canned nft answers, one call after another (listing the table, then the tables).
+    struct NftAnswers(std::sync::Mutex<Vec<std::io::Result<std::process::Output>>>);
+
+    impl crate::rate_limit::CommandRunner for NftAnswers {
+        fn run(&self, _program: &str, _args: &[String]) -> std::io::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            let mut answers = self.0.lock().expect("answers");
+            if answers.is_empty() {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"table ip nat {\n}\n".to_vec(),
+                    stderr: Vec::new(),
+                });
+            }
+            answers.remove(0)
+        }
+    }
+
+    fn nft_output(code: i32) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    /// A table missing on two lease passes in a row shuts the running VM down, and the
+    /// first missing pass does nothing on its own.
+    #[tokio::test]
+    async fn a_missing_isolation_table_on_two_passes_shuts_the_vm_down_with_its_disk() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        // Each pass: the table listing fails, and the tables listing answers without it.
+        vm_executor.isolation = Some(IsolationWatch {
+            runner: Arc::new(NftAnswers(std::sync::Mutex::new(vec![
+                nft_output(1),
+                nft_output(0),
+                nft_output(1),
+                nft_output(0),
+            ]))),
+            ids: ids::IdRange {
+                start: 61000,
+                end: 61007,
+            },
+            missing_passes: std::sync::atomic::AtomicU32::new(0),
+            unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+        });
+        let state = &vm_executor.state;
+        assert_eq!(
+            state.workload(&request.workload_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+
+        vm_executor.watch_isolation().await.expect("first pass");
+        assert_eq!(
+            state.workload(&request.workload_id).expect("record").phase,
+            WorkloadPhase::Running,
+            "one missing pass is not yet a shutdown"
+        );
+        vm_executor.watch_isolation().await.expect("second pass");
+        assert_ne!(
+            state.workload(&request.workload_id).expect("record").phase,
+            WorkloadPhase::Running,
+            "two missing passes shut the VM down"
+        );
+        // Disk kept: the VM's record still holds its disk, so the room is not given away.
+        assert_eq!(
+            vms_holding_capacity(state, &vm_executor.settings.vm_sockets_dir).expect("room"),
+            vec![request.workload_id.clone()]
+        );
     }
 
     #[tokio::test]

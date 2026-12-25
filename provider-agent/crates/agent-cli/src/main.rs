@@ -2194,10 +2194,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-    // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
+    // The VMs left are listed whatever the option says, so a failed start names them too.
     let holding =
         agent_executor::vm::vms_holding_capacity(&local_state, &config.executor.vm_sockets_dir)?;
-    // VH49: the VM executor is bound when it comes up. Until then, a VM request is refused with its
+    // The VM executor is bound when it comes up. Until then, a VM request is refused with its
     // final reason, and the start is retried at each pass: an isolation table or a firmware that
     // appears after the Agent started is enough to bring the VMs under control.
     let late_vm = agent_executor::LateVmExecutor::default();
@@ -2207,7 +2207,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let vm_state = Arc::clone(&local_state);
         let late = late_vm.clone();
         let vm_option_on = config.executor.vm_enabled;
-        // VH53: the VM executor the lease pass follows. It is replaced in place when the full start
+        // The VM executor the lease pass follows. It is replaced in place when the full start
         // succeeds, so the lease pass runs once, whichever executor is bound.
         let current_vm: Arc<std::sync::Mutex<Option<Arc<agent_executor::vm::VmExecutor>>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -2220,7 +2220,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                 }
                 first = false;
-                // VH54: a state that cannot be read is a failed pass, not "no VM left".
+                // A state that cannot be read is a failed pass, not "no VM left".
                 let holding =
                     match agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir) {
                         Ok(holding) => holding,
@@ -2255,6 +2255,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             loop {
                                 let vm = current.lock().expect("current VM lock").clone();
                                 if let Some(vm) = vm {
+                                    if let Err(error) = vm.watch_isolation().await {
+                                        error!(%error, "could not look again at the isolation table");
+                                    }
                                     if let Err(error) = vm.recheck_lost().await {
                                         error!(%error, "could not look again at the lost VMs");
                                     }
@@ -2284,7 +2287,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         let vm = Arc::new(vm);
                         let full = vm_option_on;
                         bind(vm);
-                        // VH55: with the option off, the stop-only executor is bound once and the task ends;
+                        // With the option off, the stop-only executor is bound once and the task ends;
                         // looping would bind a new one every pass beside the lease pass.
                         if full {
                             VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2298,7 +2301,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             ?holding,
                             "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
                         );
-                        // VH53: VMs left while the full start fails are still followed: a stop-only
+                        // VMs left while the full start fails are still followed: a stop-only
                         // executor takes their lease ends, and the full start is retried.
                         if vm_option_on && !holding.is_empty() && !stop_only_bound {
                             match agent_executor::vm::VmExecutor::connect_stop_only(
@@ -4199,7 +4202,7 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
-/// VH50: the offer is read at each pass, since the VM backend may start after the Agent did.
+/// The offer is read at each pass, since the VM backend may start after the Agent did.
 fn offer_reader(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
@@ -4224,7 +4227,7 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        // A VM-capable offer needs the VM option too; the KVM probe alone is not that.
         inventory.virtualization_capable
             && config.executor.vm_enabled
             && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
@@ -5015,7 +5018,7 @@ fn resource_capability(
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        // VM-capable only with the VM option on; the KVM probe alone says nothing about it.
         virtualization_capable: inventory.virtualization_capable
             && config.executor.vm_enabled
             && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
@@ -7632,6 +7635,6 @@ mod join_probe_order {
     }
 }
 
-/// VH50: set once the VM backend has started. An offer or a capability says VM-capable only with
+/// Set once the VM backend has started. An offer or a capability says VM-capable only with
 /// the option on AND this set, so a provider whose backend has not come up says so.
 pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

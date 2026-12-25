@@ -7463,7 +7463,7 @@ impl Executor for DockerExecutor {
     }
 }
 
-/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// The VM executor, bound once the Agent has started. Until one is set, every VM request
 /// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
 /// retries the VM backend at each pass, and sets it here when it comes up.
 #[derive(Clone, Default)]
