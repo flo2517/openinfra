@@ -110,25 +110,17 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	}
 	store, err := queuestore.Open(queuestore.Config{
 		Enabled: true, Dir: filepath.Clean(s.StoreDir), StateDir: stateDir, Now: time.Now,
-		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
-		Consumers: func(queueID []byte) [][32]byte {
+		// Space is freed only after every consumer on the policy's list acks (Amendment 5). The consumers and
+		// the producers come from one read of the admission (QG188); a queue not admitted lists nobody.
+		Policy: func(queueID []byte) (consumers, producers [][32]byte) {
 			a, ok := s.Admissions.Admitted(queueID)
 			if !ok {
-				return nil
+				return nil, nil
 			}
-			return a.Policy.Consumers
-		},
-		// A producer that the policy no longer lists takes no entries, so its newest segment can go too (QG162).
-		Producers: func(queueID []byte) [][32]byte {
-			a, ok := s.Admissions.Admitted(queueID)
-			if !ok {
-				return nil
-			}
-			keys := make([][32]byte, 0, len(a.Policy.Producers))
 			for _, p := range a.Policy.Producers {
-				keys = append(keys, compositesig.ShortID(p))
+				producers = append(producers, compositesig.ShortID(p))
 			}
-			return keys
+			return a.Policy.Consumers, producers
 		},
 		BlockHeight: func() uint64 {
 			if h, err := s.Registry.FinalizedHeight(); err == nil {

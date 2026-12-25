@@ -64,9 +64,12 @@ type Config struct {
 	// segment is freed only after retention has passed AND every entry in it is
 	// acked by every one of them (Amendment 5, "Space"). Nil or empty frees nothing.
 	Consumers func(queueID []byte) [][32]byte
-	// Producers lists the producer keys the queue's policy lists (ShortID of each composite key). A chain
-	// whose producer is not listed takes no more entries, so its newest segment is freed too once it is
-	// acked and past retention (QG162). Nil treats every chain as listed.
+	// Policy reads the queue's consumers and its producers (ShortID of each composite key) in one call, so
+	// both come from the same state. A producer the policy no longer lists takes no entries, so its newest
+	// segment is freed too once acked and past retention (QG162). An empty producer list, or none, means
+	// every chain counts as listed: an unknown policy never frees a segment for that reason (QG188).
+	// When Policy is nil, Consumers and Producers are read separately.
+	Policy    func(queueID []byte) (consumers, producers [][32]byte)
 	Producers func(queueID []byte) [][32]byte
 	// BlockHeight returns the finalized block height. Leases are measured in
 	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
@@ -348,16 +351,16 @@ func (s *Store) Sweep() (int, error) {
 	for key, c := range s.chains {
 		qid, perr := hex.DecodeString(c.queueHex)
 		producer, herr := hex.DecodeString(c.producerHex)
-		if perr != nil || herr != nil || len(producer) != 32 || s.cfg.Consumers == nil {
+		if perr != nil || herr != nil || len(producer) != 32 {
 			continue
 		}
 		var pk [32]byte
 		copy(pk[:], producer)
-		consumers := s.cfg.Consumers(qid)
+		consumers, producers := s.policy(qid)
 		if len(consumers) == 0 {
 			continue
 		}
-		unlisted := s.cfg.Producers != nil && !containsKey(s.cfg.Producers(qid), pk)
+		unlisted := len(producers) > 0 && !containsKey(producers, pk)
 		for len(c.segs) > 0 && (len(c.segs) > 1 || unlisted) && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
 			// QG40: the first retained sequence is durable before the file goes, so a
@@ -387,6 +390,20 @@ func (s *Store) Sweep() (int, error) {
 	}
 	removed += s.sweepForkRecords(cutoff)
 	return removed, nil
+}
+
+// policy reads a queue's consumers and producers. See Config.Policy.
+func (s *Store) policy(qid []byte) (consumers, producers [][32]byte) {
+	if s.cfg.Policy != nil {
+		return s.cfg.Policy(qid)
+	}
+	if s.cfg.Consumers != nil {
+		consumers = s.cfg.Consumers(qid)
+	}
+	if s.cfg.Producers != nil {
+		producers = s.cfg.Producers(qid)
+	}
+	return consumers, producers
 }
 
 // containsKey reports whether key is in keys.
