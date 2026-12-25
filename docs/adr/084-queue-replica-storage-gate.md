@@ -207,7 +207,8 @@ under (the signed confirmation gains a version field; the format is open, see be
 
 Steps, in order:
 
-1. **Freeze.** The owner signs a freeze for queue Q at version v, with an attempt number and an end block. Each survivor writes the
+1. **Freeze.** The owner signs a freeze for queue Q at version v, with an attempt number and an end block. The end block does not
+   thaw a replica (see "Replays and the end block" below). Each survivor writes the
    freeze to disk, refuses appends under v, and answers with statement 1: its tip per producer key (sequence and entry hash). A
    survivor keeps its attempt number on disk and refuses any freeze, statement or unfreeze with a lower number (replay). The owner
    asks all four survivors. Three answers are the minimum, and they go on only when the owner accepts the risk stated in step 4.
@@ -234,8 +235,10 @@ Steps, in order:
    caught-up marker for Q. A replica that lost its disk never gets its marker back for Q. It is refused in every later set of the
    queue.
 6. **Retention.** A replica may have removed old files, so "every entry from the beginning" may be impossible. Each producer's start
-   point is the highest start among honest answering survivors, or a start that three of them state equally. Receipts and acks
-   come along when the bodies do. Where they do not, a message may be delivered again; the producer's own log is the reference.
+   point is the lowest sequence that the newcomer receives from every answering survivor in an unbroken chain of entry hashes up
+   to P(k), each entry naming the hash of the one before it. Nothing is trusted for this: a start that a survivor states but does
+   not deliver counts for nothing. Receipts and acks come along when the bodies do. Where they do not, a message may be delivered
+   again; the consumer's record is the reference, not the producer's.
 7. **After the commit.** The survivors act on v+1 only, once the finalized chain shows it. A node frozen at v that sees v+1 moves on,
    and never returns to v.
 
@@ -266,8 +269,11 @@ Cases the design must answer:
   counts for P only after its bodies reach two other survivors. A survivor that holds real bodies and keeps them to itself
   therefore cannot raise P, and three statements 2 are needed to commit.
 - **A replica that lost its disk speaks.** Its statements count for nothing. It may give bodies.
-- **Replays.** Freeze, statement and unfreeze carry an attempt number that only rises, stored on the replica's disk, and an end block.
-  An old unfreeze or statement cannot wake a replica in the middle of a later attempt.
+- **Replays and the end block.** Freeze, statement and unfreeze carry an attempt number that only rises, stored on the replica's disk,
+  and an end block. The end block never thaws a replica by itself. After it, a replica that did not have the freeze accepts no
+  append under v; a replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is finalized. An old
+  unfreeze or statement cannot wake a replica in the middle of a later attempt. This replaces any reading of step 1 that lets a
+  freeze lapse at its end block.
 
 The producer sees "this queue is being replaced, try again" while frozen. It never sees an acknowledgement for an entry that is not
 confirmed under v.
