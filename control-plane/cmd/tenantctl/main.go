@@ -530,8 +530,8 @@ func run(args []string) error {
 		}
 		record = submitRecord{Salt: hex.EncodeToString(salt), ImageSignature: encoded}
 		imageSignatures = append(imageSignatures, signature)
-	} else if _, statErr := os.Stat(submitRecordPath(salt)); statErr == nil {
-		return fmt.Errorf("%w: this salt was submitted with --image-key: pass the same --image-key", errSubmitSpecChanged)
+	} else if err := refuseRerunWithoutImageKey(submitRecordPath(salt)); err != nil {
+		return err
 	}
 
 	// Each value is checked against the width the wire carries it in, so an

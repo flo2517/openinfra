@@ -87,3 +87,17 @@ func TestTheImageSignatureIsKeptAndReused(t *testing.T) {
 		t.Fatal("the stored signature decodes to other bytes")
 	}
 }
+
+// A rerun without --image-key of a salt that was submitted with one builds another spec: refused before paying.
+func TestARerunWithoutTheImageKeyOfAnImageSubmitIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "submit-abcd.json")
+	if err := refuseRerunWithoutImageKey(path); err != nil {
+		t.Fatalf("a salt with no record must go on: %v", err)
+	}
+	if err := saveSubmitRecord(path, submitRecord{Salt: "abcd", SpecHash: "ff"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseRerunWithoutImageKey(path); !errors.Is(err, errSubmitSpecChanged) {
+		t.Fatalf("a rerun without the image key: got %v, want errSubmitSpecChanged", err)
+	}
+}

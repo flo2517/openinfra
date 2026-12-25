@@ -94,3 +94,16 @@ func decodeImageSignature(encoded string) (*agentv1.ImageSignature, error) {
 func hexOf32(value [32]byte) string {
 	return hex.EncodeToString(value[:])
 }
+
+// refuseRerunWithoutImageKey refuses a submit without --image-key when its salt already has a record: that record
+// came from a submit with the key, so this one would build another spec and pay again.
+func refuseRerunWithoutImageKey(path string) error {
+	_, err := os.Stat(path)
+	if err == nil {
+		return fmt.Errorf("%w: this salt was submitted with --image-key: pass the same --image-key", errSubmitSpecChanged)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return fmt.Errorf("read the submit record %s: %w", path, err)
+}
