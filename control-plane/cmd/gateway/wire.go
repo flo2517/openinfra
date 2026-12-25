@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net"
@@ -173,6 +174,21 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			return nil, err
 		}
 		builder.WithLeaseEnd(func(lease uint64) { own.LeaseEnded(lease) })
+		// The builder routes the own-domain leases of the declaring accounts at the same head,
+		// through the same probe and chain checks (ADR-082 Amendment 1).
+		builder.WithOwnLeases(source, func() map[uint64][32]byte {
+			out := map[uint64][32]byte{}
+			for l, acct := range ownTable.LeaseAccounts() {
+				var k [32]byte
+				b, err := hex.DecodeString(acct)
+				if err != nil || len(b) != 32 {
+					continue
+				}
+				copy(k[:], b)
+				out[l] = k
+			}
+			return out
+		})
 	}
 	revisions, err := gateway.OpenRevisionStore(s.revisionsFile, now)
 	if err != nil {
@@ -226,7 +242,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		}
 		if s.ownDomain {
 			// Own names are served only through this listener (ADR-082 Amendment 1).
-			if err := sni.SetOwnRoutes(ownTable, gw); err != nil {
+			if err := sni.SetOwnRoutes(ownSNISource{table: ownTable, intake: own}, gw); err != nil {
 				_ = revisions.Close()
 				_ = ln.Close()
 				return nil, err
@@ -299,4 +315,17 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 		}
 		return err
 	}
+}
+
+// ownSNISource is what the SNI listener reads for an own-domain name: the live proven leases
+// of the table, and the declaration of the name on a lease from the intake.
+type ownSNISource struct {
+	table  *ownname.Table
+	intake *gateway.OwnIntake
+}
+
+func (o ownSNISource) ServeAll(name string) []uint64 { return o.table.ServeAll(name) }
+
+func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint16, bool) {
+	return o.intake.OwnDeclaration(name, lease)
 }

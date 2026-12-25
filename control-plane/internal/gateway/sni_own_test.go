@@ -168,3 +168,8 @@ func TestAnOwnLeaseTheTableNoLongerServesIsNotPicked(t *testing.T) {
 		t.Fatal("the replica was dialled for a name the table does not serve")
 	}
 }
+
+// OwnDeclaration gives a fixed digest; the fake targets carry no container port, so the port check passes.
+func (f *fakeOwnRoutes) OwnDeclaration(string, uint64) ([32]byte, uint16, bool) {
+	return [32]byte{1}, 0, true
+}

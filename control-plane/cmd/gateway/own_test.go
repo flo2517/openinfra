@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,13 @@ type ownFixture struct {
 
 func newOwnFixture(t *testing.T) *ownFixture {
 	t.Helper()
+	return newOwnFixtureAt(t, "127.0.0.1:443", false)
+}
+
+// newOwnFixtureAt is newOwnFixture with the lease record's host address, and with the group
+// empty when noGroup is set, so the lease reaches the gateway only as an own-domain lease.
+func newOwnFixtureAt(t *testing.T, hostPort string, noGroup bool) *ownFixture {
+	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -35,10 +44,18 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	var provider, genesis, gwAccount [32]byte
 	provider[0], genesis[0], gwAccount[0] = 0x40, 0x6e, 0x0a
 	now := time.Now()
+	_, portText, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
 	signed, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
-		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443, ContainerPort: 443,
+		Genesis: genesis, LeaseID: 7, Provider: provider, Port: uint16(port), ContainerPort: uint16(port),
 		KeyFingerprint: [32]byte{0x0f}, SignedAt: uint64(now.Unix()) - 10, Lifetime: 3600,
-		HostPort: "127.0.0.1:443",
+		HostPort: hostPort,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +80,7 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	t.Cleanup(mailbox.Close)
 
 	chain := &fakeChain{head: "0x" + strings.Repeat("01", 32), number: 1000, provider: provider, pub: pub,
-		consumer: consumer, tenantPub: tenant.PublicKey()[:32]}
+		consumer: consumer, tenantPub: tenant.PublicKey()[:32], noGroup: noGroup}
 	a, err := wire(settings{
 		account:       gwAccount,
 		consumer:      consumer,

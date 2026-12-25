@@ -135,6 +135,7 @@ type ownRev struct {
 	Lease    uint64 `json:"lease"`   // the lease the pair belongs to (DN32: cleared when it ends)
 	Record   string `json:"record"`  // the record hash h, kept across a restart (DN32)
 	Account  string `json:"account"` // the account the pair belongs to (the per-account bound)
+	Port     uint16 `json:"port"`    // the declared container port; an own route opens only on it
 }
 
 // maxOwnPairsPerAccount bounds the pairs one account may hold in the floor.
@@ -663,7 +664,7 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte, digest string, now time.Time) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:])}
+	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:]), Port: d.Port}
 	next := ownname.DecideName(ownname.NameState{}, now, []ownname.Decl{{ID: hex.EncodeToString(h[:]), Outcome: ownname.AgreedPresent}})
 	in.decls[dkey(d.FullName, d.Lease)] = ownDecl{
 		Name:    d.FullName,
@@ -964,4 +965,26 @@ func (in *OwnIntake) load() {
 			in.decls[k] = d
 		}
 	}
+}
+
+// OwnDeclaration returns the declaration digest and the declared container port of an open
+// name on a lease. The own-domain route opens with these: the opening names the digest of the
+// declaration the tenant signed, and the port must be the lease record's container port.
+func (in *OwnIntake) OwnDeclaration(name string, lease uint64) ([32]byte, uint16, bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if _, ok := in.decls[dkey(name, lease)]; !ok {
+		return [32]byte{}, 0, false
+	}
+	r, ok := in.revisions[revKey(lease, name)]
+	if !ok {
+		return [32]byte{}, 0, false
+	}
+	raw, err := hex.DecodeString(r.Digest)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, 0, false
+	}
+	var d [32]byte
+	copy(d[:], raw)
+	return d, r.Port, true
 }

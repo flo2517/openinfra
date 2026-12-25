@@ -532,3 +532,28 @@ func (t *Table) HoldsLease(name, tenant string, lease uint64) bool {
 	cur, ok := t.names[name]
 	return ok && cur.tenant == tenant && leaseIn(cur, lease)
 }
+
+// LeaseAccounts maps every lease that holds a name to the account that declared it (hex).
+// The builder reads the own-domain leases of these accounts; a lease with no name is absent.
+func (t *Table) LeaseAccounts() map[uint64]string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := map[uint64]string{}
+	for _, h := range t.names {
+		for l := range leasesOfSet(h) {
+			out[l] = h.tenant
+		}
+	}
+	return out
+}
+
+// leasesOfSet is the set of leases a name holds.
+func leasesOfSet(h *held) map[uint64]bool {
+	seen := map[uint64]bool{}
+	for _, set := range h.recs {
+		for l := range set {
+			seen[l] = true
+		}
+	}
+	return seen
+}
