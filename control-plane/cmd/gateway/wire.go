@@ -43,6 +43,11 @@ type settings struct {
 	ownResolvers []ownname.Querier
 	ownStartBad  string
 	ownStartGood string
+	// ownPair turns on the pair request (POST /v2/pair). Off by default: a declaration with a mailbox
+	// is then answered 404. ownGroupConsumer is the group's account: with the pair on, a lease of the
+	// group can't carry an own name. The two are set together (checked in main and in wire).
+	ownPair          bool
+	ownGroupConsumer [32]byte
 }
 
 // app is one running gateway: the intake, the route, the builder and the optional SNI listener.
@@ -163,6 +168,12 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 				sniCut.CutLease(name, lease)
 			}
 		})
+	if s.ownPair && !s.ownDomain {
+		return nil, errors.New("--own-pair needs --own-domain")
+	}
+	if s.ownPair != (s.ownGroupConsumer != [32]byte{}) {
+		return nil, errors.New("--own-pair and --own-group-consumer go together: set both or neither")
+	}
 	if s.ownDomain {
 		if s.ownAddr == "" {
 			return nil, errors.New("--own-domain needs --own-addr")
@@ -172,15 +183,17 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			s.ownCNAMECheck = ownCNAMECheck(s.ownResolvers)
 		}
 		own, err = gateway.NewOwnIntake(gateway.OwnIntakeConfig{
-			Enabled:     true,
-			Gateway:     s.account,
-			OwnGenesis:  s.genesis,
-			Leases:      gatewaychain.Leases{Chain: chain},
-			Head:        readHead,
-			PresentKey:  gatewaychain.OwnPresentKey(chain),
-			Served:      func(lease uint64) bool { return liveOwn != nil && containsLease(liveOwn.LiveLeases(), lease) },
-			RecordCheck: s.ownRecordCheck,
-			CNAMECheck:  s.ownCNAMECheck,
+			Enabled:       true,
+			PairEnabled:   s.ownPair,
+			GroupConsumer: s.ownGroupConsumer,
+			Gateway:       s.account,
+			OwnGenesis:    s.genesis,
+			Leases:        gatewaychain.Leases{Chain: chain},
+			Head:          readHead,
+			PresentKey:    gatewaychain.OwnPresentKey(chain),
+			Served:        func(lease uint64) bool { return liveOwn != nil && containsLease(liveOwn.LiveLeases(), lease) },
+			RecordCheck:   s.ownRecordCheck,
+			CNAMECheck:    s.ownCNAMECheck,
 			// No live check is wired yet, so the table serves nothing (fail closed).
 			Table: ownTable,
 			// A clear answer that the lease is over drops the route and closes its names (DN29).
