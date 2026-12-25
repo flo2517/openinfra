@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -450,5 +451,27 @@ func TestEveryRefusedLeaseIsNamedAndTheBlockReadIsKept(t *testing.T) {
 	}
 	if got, err := index.AsOf(ctx); err != nil || got != want {
 		t.Fatalf("as of %+v, %v; want %+v", got, err, want)
+	}
+}
+
+// Rows lists leases by their number: 9 before 10, not as text.
+func TestRowsAreListedByLeaseNumber(t *testing.T) {
+	provider := newSigner(t)
+	chain := fakeChain{}
+	var logs []portal.Log
+	for _, lease := range []uint64{10, attestedLease, 9} {
+		chain[lease] = leaseOf(provider.PublicKey(), "active")
+		logs = append(logs, file(t, lease, attested(provider, lease, fmt.Sprintf("w-%d", lease), [2]string{"RUNNING", runningJSON})))
+	}
+	index := portal.NewIndex(newDatabase(t))
+	if _, _, err := index.Rebuild(context.Background(), chain, logs, portal.Options{Genesis: genesis}); err != nil {
+		t.Fatal(err)
+	}
+	var listed []uint64
+	for _, row := range rowsOf(t, index) {
+		listed = append(listed, row.LeaseID)
+	}
+	if want := []uint64{9, 10, attestedLease}; !slices.Equal(listed, want) {
+		t.Fatalf("listed %v, want %v", listed, want)
 	}
 }
