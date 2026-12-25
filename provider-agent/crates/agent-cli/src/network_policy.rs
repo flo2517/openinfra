@@ -46,6 +46,18 @@ fn allowed(flags: Vec<Cidr>, env: Option<String>) -> Result<Vec<Cidr>> {
     Ok(all)
 }
 
+/// Saves the applied list for the Agent. A failure is a warning that says what is lost: the Agent
+/// then cannot load the table again after a flush.
+fn save_list_warning(path: &std::path::Path, allow: &[Cidr]) {
+    if let Err(error) = agent_executor::isolation::save_allow(path, allow) {
+        tracing::warn!(
+            %error,
+            path = %path.display(),
+            "the applied list is not saved: the Agent cannot load the table again after a flush until network-policy apply can write it"
+        );
+    }
+}
+
 fn script(allow: &[Cidr]) -> Result<String> {
     // A host without a readable resolv.conf gets no DNS opening.
     let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
@@ -98,6 +110,14 @@ pub async fn run(command: NetworkPolicyCommand) -> Result<()> {
         NetworkPolicyCommand::Apply { allow, watch } => {
             let allow = allowed(allow, env)?;
             load(&allow)?;
+            // The list is saved, so the Agent can load the table again after a flush.
+            // Only a host with VMs needs the list; a failed save is a warning, never a failed apply,
+            // since the reload of the containers' protection must go on on a read-only disk.
+            if std::env::var("OPENINFRA_AGENT_VM_ID_RANGE")
+                .is_ok_and(|text| !text.trim().is_empty())
+            {
+                save_list_warning(&agent_executor::isolation::allow_file(), &allow);
+            }
             println!("Workload network policy loaded ({} opened)", allow.len());
             if let Some(seconds) = watch {
                 loop {
@@ -121,6 +141,15 @@ mod tests {
         let flags = vec!["192.168.1.20/32".parse().expect("cidr")];
         let all = allowed(flags, Some(" 10.1.0.0/16, ,fd00::/8".to_string())).expect("allowed");
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_saved_is_a_warning_not_a_failure() {
+        // A folder under a plain file can never be created: the save fails, and nothing panics.
+        let dir = tempfile::tempdir().expect("dir");
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").expect("write");
+        save_list_warning(&blocker.join("isolation-allow.json"), &[]);
     }
 
     #[test]
