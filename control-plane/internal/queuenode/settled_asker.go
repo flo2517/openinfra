@@ -264,10 +264,12 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 		if len(gone[seq]) >= settledQuorum {
 			// Rule 4: three providers say it is gone from their replicas. It is freed here once retention
 			// has passed, and no consumer state is written for it.
-			if _, err := r.Store.MarkFreedElsewhere(queueID, producer, seq); err != nil {
+			fresh, err := r.Store.MarkFreedElsewhere(queueID, producer, seq)
+			if err != nil {
 				return written, err
 			}
-			if r.Logf != nil {
+			// QG228: log the mark once, when it is new; later passes over the same entry say nothing.
+			if fresh && r.Logf != nil {
 				// QG226: say which providers allowed the deletion, so the operator can check them.
 				r.Logf("queue settle: sequence %d is gone at %d providers (%s); freed here once retention passes",
 					seq, len(gone[seq]), providerList(gone[seq]))

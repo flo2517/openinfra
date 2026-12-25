@@ -3,6 +3,8 @@ package queuenode
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/queuestore"
@@ -83,5 +85,30 @@ func TestLateProvidersDoNotFreeAnEntry(t *testing.T) {
 	}
 	if _, err := r.Store.Get(w.queueID, w.producerKey(), 1); err != nil {
 		t.Fatalf("the entry must still be held here: %v", err)
+	}
+}
+
+// QG228: the freed mark is logged once. A later pass over the same entry (the walk comes back, or the entry waits
+// for retention) must not log it again.
+func TestFreedMarkIsLoggedOnceAcrossPasses(t *testing.T) {
+	w, r, consumers := settleWorld(t)
+	for i := 0; i < 3; i++ {
+		r.Peers[i] = &goneSettlePeer{settlePeer: r.Peers[i].(*settlePeer), first: 2}
+	}
+	var lines []string
+	r.Logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	for pass := 0; pass < 3; pass++ {
+		if _, err := r.SettleRound(context.Background(), w.queueID, w.producerKey(), 1, 1, consumers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	freed := 0
+	for _, l := range lines {
+		if strings.Contains(l, "is gone at") {
+			freed++
+		}
+	}
+	if freed != 1 {
+		t.Fatalf("the freed mark must be logged once across three passes, logged %d times", freed)
 	}
 }
