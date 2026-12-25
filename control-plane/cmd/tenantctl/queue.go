@@ -60,6 +60,27 @@ func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
 	fs.BoolVar(&f.acceptGenesis, "accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 }
 
+// checkFor is the flag check for receive and ack: with --replicas-file the file names each replica's address,
+// provider and lease, so checkQuorum is used; otherwise the single-Agent check.
+func (f *queueFlags) checkFor() error {
+	if f.perReplicaLease {
+		return f.checkQuorum()
+	}
+	return f.check()
+}
+
+// checkQuorum is the flag check for the replicas-file path. The Agent endpoint, the provider and the lease are
+// not asked for: the file names each of them, so a flag given for them is refused rather than trusted.
+func (f *queueFlags) checkQuorum() error {
+	if f.wallet == "" || f.genesisHex == "" || f.queueID == "" || f.producerHex == "" {
+		return errors.New("--wallet, --genesis-hex, --queue-id and --producer-hex are required")
+	}
+	if f.agent != "" || f.providerHex != "" || f.leaseID != 0 {
+		return errors.New("--agent, --provider-hex and --lease-id cannot be combined with --replicas-file: the file names each replica's address, provider and lease")
+	}
+	return nil
+}
+
 func (f *queueFlags) check() error {
 	if f.wallet == "" || f.agent == "" || f.genesisHex == "" || f.providerHex == "" || (f.leaseID == 0 && !f.perReplicaLease) || f.queueID == "" || f.producerHex == "" {
 		return errors.New("--wallet, --agent, --genesis-hex, --provider-hex, --lease-id, --queue-id and --producer-hex are required")
@@ -87,7 +108,8 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]\n" +
+			"replicas are reached over TLS and checked against the provider's key; HTTPS_PROXY is honoured, and a proxy that cuts the TLS handshake is named in the error")
 	}
 	switch args[0] {
 	case "receive":
@@ -147,7 +169,7 @@ func runQueueReceive(args []string, out io.Writer) error {
 	if err := src.useReplicasFile(&f); err != nil {
 		return err
 	}
-	if err := f.check(); err != nil {
+	if err := f.checkFor(); err != nil {
 		return err
 	}
 	open := *consumerPrivate != "" || *producerPub != ""
@@ -271,7 +293,7 @@ func runQueueAck(args []string, out io.Writer) error {
 	if err := src.useReplicasFile(&f); err != nil {
 		return err
 	}
-	if err := f.check(); err != nil {
+	if err := f.checkFor(); err != nil {
 		return err
 	}
 	if *sequence == 0 {

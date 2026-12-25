@@ -64,6 +64,8 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
+const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
+const LEASE_CONSUMER_TREE: &str = "lease_consumers";
 /// the key of the VM settings record in the database.
 const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
 
@@ -738,6 +740,25 @@ fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// ADR-034 §1/§7: the Docker named volume backing a Cinder block volume
+/// is named deterministically from the Cinder `volume_id` (always a
+/// UUID -- validated in `DockerExecutor::deployment` before this is ever
+/// called), so repeated calls -- a retried `deploy()`, or a fresh
+/// `ensure_volume` on every deploy that references it -- always resolve
+/// to the exact same Docker volume name for the same Cinder volume,
+/// without a separate mapping table anywhere in this crate. Prefixed to
+/// make it obviously OpenInfra-managed among unrelated Docker volumes on
+/// the same host, the same convention `ContainerSpec::name`'s
+/// `openinfra-{workload_id}` already uses.
+pub fn docker_volume_name(volume_id: &str) -> String {
+    format!("openinfra-volume-{volume_id}")
+}
+
+/// A stored account. One of another length is not one: it names nobody.
+fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
+    Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
@@ -759,6 +780,10 @@ pub struct LocalState {
     retired: sled::Tree,
     running_since: sled::Tree,
     given_up: sled::Tree,
+    /// Volume name to the consumer account of the lease it was created under.
+    volume_consumers: sled::Tree,
+    /// Lease id to the consumer account a verification read from the chain.
+    lease_consumers: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
     kept: sled::Tree,
@@ -805,6 +830,8 @@ impl LocalState {
         let retired = database.open_tree(RETIRED_TREE)?;
         let running_since = database.open_tree(RUNNING_SINCE_TREE)?;
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
+        let volume_consumers = database.open_tree(VOLUME_CONSUMER_TREE)?;
+        let lease_consumers = database.open_tree(LEASE_CONSUMER_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
         let kept = database.open_tree(KEPT_TREE)?;
@@ -835,6 +862,8 @@ impl LocalState {
             retired,
             running_since,
             given_up,
+            volume_consumers,
+            lease_consumers,
             payouts,
             adopted,
             kept,
@@ -1736,6 +1765,56 @@ impl LocalState {
 
     pub fn is_given_up(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.given_up.contains_key(workload_id.as_bytes())?)
+    }
+
+    /// The consumer account a volume was created for.
+    pub fn volume_consumer(&self, volume_name: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        account(self.volume_consumers.get(volume_name.as_bytes())?)
+    }
+
+    /// Records `consumer` as the volume's account, unless it has one. Returns
+    /// whether the volume is now `consumer`'s.
+    pub fn claim_volume(
+        &self,
+        volume_name: &str,
+        consumer: [u8; 32],
+    ) -> Result<bool, LocalStateError> {
+        let claimed = self.volume_consumers.compare_and_swap(
+            volume_name.as_bytes(),
+            None::<&[u8]>,
+            Some(&consumer[..]),
+        )?;
+        self.volume_consumers.flush()?;
+        Ok(match claimed {
+            Ok(()) => true,
+            Err(held) => held.current.as_deref() == Some(&consumer[..]),
+        })
+    }
+
+    /// For a deleted volume.
+    pub fn forget_volume(&self, volume_name: &str) -> Result<(), LocalStateError> {
+        self.volume_consumers.remove(volume_name.as_bytes())?;
+        self.volume_consumers.flush()?;
+        Ok(())
+    }
+
+    /// The consumer account of a lease, as a verification read it from the chain.
+    pub fn note_lease_consumer(
+        &self,
+        lease_id: &str,
+        consumer: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        self.lease_consumers
+            .insert(self.lease_key(lease_id.as_bytes())?, &consumer[..])?;
+        self.lease_consumers.flush()?;
+        Ok(())
+    }
+
+    pub fn lease_consumer(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        account(
+            self.lease_consumers
+                .get(self.lease_key(lease_id.as_bytes())?)?,
+        )
     }
 
     /// Forgets a wait that has not sent anything yet: the workload runs again.
