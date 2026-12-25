@@ -17,6 +17,7 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueconsume"
 	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuetls"
 	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -502,6 +503,11 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 	if err := checkChainTrust(endpoints, false, os.Stderr); err != nil {
 		return nil, err
 	}
+	// The node behind --chain-rpc must be the chain the command was given (as send checks it): receive and ack
+	// read the policy's record and the leases from it, so a node of another chain must be refused here.
+	if err := checkRPCGenesis(queueregistry.NewHTTPRPC(endpoints[0]), genesis); err != nil {
+		return nil, err
+	}
 	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
 	if err != nil {
 		return nil, err
@@ -518,13 +524,18 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 		}
 		return reader.R.PresentKeyAt(ctx, head, p)
 	}
+	keys := newNodeKeys()
 	return func(addr string, provider [32]byte) (credentials.TransportCredentials, error) {
 		p := provider
-		return replicaCredentials(addr, queuetls.Expect{
+		creds, err := replicaCredentials(addr, queuetls.Expect{
 			Genesis: genesis, ReplicaSet: replicaSet, Provider: &p,
 			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(context.Background(), x) },
 			Now:        time.Now,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return countedCredentials{TransportCredentials: creds, keys: keys, provider: provider}, nil
 	}, nil
 }
 
