@@ -100,6 +100,13 @@ func (a *AutoRepair) NoteOpen(queueID []byte, producer [32]byte, seq uint64) {
 	}
 }
 
+// NoteBehind records that a quorum holds the entry after a replica's tip. The repair then walks the chain
+// from there in rounds of RepairRoundEntries until a sequence nobody holds (QG135): one probe is enough to
+// catch up a long gap, not one entry per period.
+func (a *AutoRepair) NoteBehind(queueID []byte, producer [32]byte, tip uint64) {
+	a.NoteOpen(queueID, producer, tip+RepairRoundEntries)
+}
+
 // Pending reports how many chains are waiting for a repair.
 func (a *AutoRepair) Pending() int {
 	a.mu.Lock()
@@ -184,8 +191,14 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	case errors.Is(err, ErrNotHeld):
 		// QG84: no quorum holds the sequence. Retrying cannot change that, so the chain is dropped and reported.
 		a.mu.Lock()
+		open := b.open
 		delete(a.behind, k)
 		a.mu.Unlock()
+		if open {
+			// A start-up walk asks past the chain's end on purpose; the first sequence nobody holds is the end.
+			a.logf("queue repair: reached the end of the chain at sequence %d (no quorum holds it yet)", from)
+			return
+		}
 		a.logf("queue repair: stopped at sequence %d, no quorum holds it (removed by retention or never stored): %v", from, err)
 	default:
 		a.mu.Lock()
