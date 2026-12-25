@@ -32,6 +32,9 @@ type RepairAnswer struct {
 	EntryHash [32]byte
 	Height    uint64
 	Signature []byte
+	// Expired is set on a "not held" answer when the node removed the sequence by retention. It is a
+	// definite answer: a gap, never the end of the chain.
+	Expired bool
 	// Certificate is the answering node's replica certificate, as the peer sent it. The repairer
 	// verifies it under the provider's present key before the answer counts.
 	Certificate []byte

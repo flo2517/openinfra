@@ -233,26 +233,9 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
 	}
-	// QG86: the head is read now, after the answers, so the checker's height is never behind an answer
-	// that a peer gave at a later block.
-	head, err := r.Head()
+	head, err := r.settledHead(ctx, answers)
 	if err != nil {
-		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
-	}
-	// An answer may name a block this replica's own node has not read yet. Wait for the own head to reach the
-	// W-th lowest answer height among the answers for the same entry, for at most RepairHeadWait; the checker
-	// then accepts answers up to two blocks ahead. One replica that signs a height far ahead cannot make every
-	// entry wait, and one that answers another entry or a very old height does not move the wait.
-	target := waitTarget(answers, r.W, head)
-	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
-		select {
-		case <-ctx.Done():
-			return queuestore.AcceptedRepair{}, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-		if head, err = r.Head(); err != nil {
-			return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
-		}
+		return queuestore.AcceptedRepair{}, err
 	}
 	var lastErr error
 	for _, p := range bodyPeers {

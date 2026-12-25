@@ -44,7 +44,10 @@ func (p *testPeer) Answer(_ context.Context, q RepairQuery) (queuestore.RepairAn
 		return *p.replay, true, nil
 	}
 	st, err := p.store.Get(q.QueueID, q.Producer, q.Sequence)
-	if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
+	if errors.Is(err, queuestore.ErrExpired) {
+		return queuestore.RepairAnswer{Expired: true}, false, nil
+	}
+	if errors.Is(err, queuestore.ErrNotFound) {
 		return queuestore.RepairAnswer{}, false, nil
 	}
 	if err != nil {

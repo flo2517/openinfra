@@ -23,6 +23,34 @@ func (m missingBelow) Answer(ctx context.Context, q RepairQuery) (queuestore.Rep
 	return m.RepairPeer.Answer(ctx, q)
 }
 
+// Read gives nothing below `from`, as the node does for a removed entry.
+func (m missingBelow) Read(ctx context.Context, q RepairQuery) ([]RepairBody, error) {
+	if q.Sequence < m.from {
+		return nil, nil
+	}
+	return m.RepairPeer.Read(ctx, q)
+}
+
+// expiredBelow is missingBelow for a node that removed the entries by retention: its answer says so.
+type expiredBelow struct {
+	RepairPeer
+	from uint64
+}
+
+func (m expiredBelow) Answer(ctx context.Context, q RepairQuery) (queuestore.RepairAnswer, bool, error) {
+	if q.Sequence < m.from {
+		return queuestore.RepairAnswer{Expired: true}, false, nil
+	}
+	return m.RepairPeer.Answer(ctx, q)
+}
+
+func (m expiredBelow) Read(ctx context.Context, q RepairQuery) ([]RepairBody, error) {
+	if q.Sequence < m.from {
+		return nil, nil
+	}
+	return m.RepairPeer.Read(ctx, q)
+}
+
 // notHeldToAll is a peer that answers "not held" to every question.
 type notHeldToAll struct{ RepairPeer }
 
@@ -62,9 +90,28 @@ func TestFindTopReportsAGapInsteadOfTheEnd(t *testing.T) {
 	w := newRepairWorld(t, 40)
 	r := w.behind(t, newBehindStore(t))
 	r.Peers = wrapPeers(w, func(p RepairPeer) RepairPeer { return missingBelow{p, 10} })
-	_, err := r.FindTop(context.Background(), w.queueID, w.producerKey(), 0, RepairRoundEntries)
+	top, err := r.FindTop(context.Background(), w.queueID, w.producerKey(), 0, RepairRoundEntries)
+	if err != nil || top != 16 {
+		t.Fatalf("top = %d, err = %v; want 16, the first later sequence held: the range decides the gap", top, err)
+	}
+	_, err = r.RepairRange(context.Background(), w.queueID, w.producerKey(), 1, top)
 	if !errors.Is(err, ErrRepairGap) {
-		t.Fatalf("err = %v, want ErrRepairGap (sequence 1 removed, later ones held)", err)
+		t.Fatalf("range err = %v, want ErrRepairGap (sequence 1 removed, every peer says so)", err)
+	}
+}
+
+// One peer that still holds the range is enough: the gap is not reported while a peer gives the range.
+func TestOnePeerWithTheRangeAvoidsAGap(t *testing.T) {
+	w := newRepairWorld(t, 40)
+	st := newBehindStore(t)
+	r := w.behind(t, st)
+	ps := peersOf(w)
+	r.Peers = []RepairPeer{missingBelow{ps[0], 10}, missingBelow{ps[1], 10}, missingBelow{ps[2], 10}, ps[3]}
+	if _, err := r.RepairRange(context.Background(), w.queueID, w.producerKey(), 1, 40); err != nil {
+		t.Fatalf("one full peer must give the range: %v", err)
+	}
+	if st.Tip(w.queueID, w.producerKey()) != 40 {
+		t.Fatalf("tip = %d, want 40", st.Tip(w.queueID, w.producerKey()))
 	}
 }
 
@@ -251,5 +298,21 @@ func TestAnEntryStoredDuringTheReadIsNotAFailure(t *testing.T) {
 	}
 	if rep.Stored != 0 {
 		t.Fatalf("stored = %d, want 0: the entry was already held", rep.Stored)
+	}
+}
+
+//the start-up walk from an empty replica meets removed entries that every peer says are removed. The walk
+// reports a gap; it never takes them for the end of the chain.
+func TestRemovedBottomIsAGapNotTheEnd(t *testing.T) {
+	w := newRepairWorld(t, 40)
+	r := w.behind(t, newBehindStore(t))
+	r.Peers = wrapPeers(w, func(p RepairPeer) RepairPeer { return expiredBelow{p, 10} })
+	top, err := r.FindTop(context.Background(), w.queueID, w.producerKey(), 0, RepairRoundEntries)
+	if err != nil || top != 16 {
+		t.Fatalf("FindTop = %d, %v; want 16, the first later sequence held (the range decides the gap)", top, err)
+	}
+	_, err = r.RepairRange(context.Background(), w.queueID, w.producerKey(), 1, top)
+	if !errors.Is(err, ErrRepairGap) {
+		t.Fatalf("range err = %v, want ErrRepairGap: sequence 1 is removed and every peer says so", err)
 	}
 }

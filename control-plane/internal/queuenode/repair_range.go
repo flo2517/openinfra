@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,28 +36,48 @@ const (
 	probeUnknown probeVerdict = iota // neither W holds nor W not-held answers
 	probeHeld                        // at least W verified peers hold this sequence
 	probeAbsent                      // at least W peers answered that they do not hold it
+	probeGone                        // W peers do not hold it, and one says it was removed by retention
 )
+
+// settledHead reads the own finalized height after the answers, and waits for it to reach the height the answers
+// name (at most RepairHeadWait). It is the one wait both the probe and the body fetch use.
+func (r *Repairer) settledHead(ctx context.Context, answers []queuestore.RepairAnswer) (uint64, error) {
+	head, err := r.Head()
+	if err != nil {
+		return 0, fmt.Errorf("repair: finalized height: %w", err)
+	}
+	target := waitTarget(answers, r.W, head)
+	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+		if head, err = r.Head(); err != nil {
+			return 0, fmt.Errorf("repair: finalized height: %w", err)
+		}
+	}
+	return head, nil
+}
 
 // probe asks every peer for its answer to one sequence, under a fresh challenge. It reads no body. An answer
 // counts only when its certificate verifies (verifyAnswer) and its signature covers this challenge and sequence
-// (CheckRepairAnswer). "Held" needs W distinct providers that vote for the same entry hash: one lying replica
-// that claims to hold everything adds no vote. "Not held" needs W peers that answer so. Anything else is
-// unknown, which moves a search down rather than ending it.
+// (CheckRepairAnswer, with the height read after the answers). "Held" needs W distinct providers that vote for
+// the same entry hash, so one lying replica that claims everything adds no vote. "Not held" needs W peers
+// that answer so; if one of them says the sequence was removed by retention, the verdict is gone, a gap.
 func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (probeVerdict, error) {
 	challenge, err := r.Book.Issue()
 	if err != nil {
 		return probeUnknown, err
 	}
-	head, err := r.Head()
-	if err != nil {
-		return probeUnknown, fmt.Errorf("repair: finalized height: %w", err)
-	}
 	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge,
 		ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	type reply struct {
-		a     queuestore.RepairAnswer
-		found bool
-		err   error
+		a       queuestore.RepairAnswer
+		found   bool
+		err     error
+		member  queuestore.ReplicaRef
+		checked bool
 	}
 	replies := make([]reply, len(r.Peers))
 	var wg sync.WaitGroup
@@ -75,22 +96,16 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 		}(i, p)
 	}
 	wg.Wait()
-	type votes struct {
-		keys, providers map[[32]byte]bool
-	}
-	byHash := map[[32]byte]*votes{}
-	absent := 0
+	// The answers that count as "held" are verified before the height is read, so the height waits for the
+	// answers that matter and no more.
+	var held []queuestore.RepairAnswer
 	for i, p := range r.Peers {
-		rp := replies[i]
+		rp := &replies[i]
 		if errors.Is(rp.err, context.DeadlineExceeded) || status.Code(rp.err) == codes.DeadlineExceeded {
 			if r.slow == nil {
 				r.slow = map[string]bool{}
 			}
 			r.slow[p.Name()] = true
-		}
-		if rp.err == nil && !rp.found {
-			absent++
-			continue
 		}
 		if rp.err != nil || !rp.found {
 			continue
@@ -99,9 +114,36 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 		if err != nil {
 			continue
 		}
+		rp.member, rp.checked = member, true
+		held = append(held, rp.a)
+	}
+	absent, gone := 0, false
+	for _, rp := range replies {
+		if rp.err == nil && !rp.found {
+			absent++
+			if rp.a.Expired {
+				gone = true
+			}
+		}
+	}
+	head := uint64(0)
+	if len(held) > 0 {
+		if head, err = r.settledHead(ctx, held); err != nil {
+			return probeUnknown, err
+		}
+	}
+	type votes struct {
+		keys, providers map[[32]byte]bool
+	}
+	byHash := map[[32]byte]*votes{}
+	for i, rp := range replies {
+		if !rp.checked {
+			continue
+		}
 		check := queuestore.RepairCheck{Genesis: r.Genesis, Self: r.Self, QueueID: queueID, Producer: producer,
-			Challenge: challenge, Sequence: seq, Head: head, ReplicaSet: []queuestore.ReplicaRef{member}, W: r.W}
+			Challenge: challenge, Sequence: seq, Head: head, ReplicaSet: []queuestore.ReplicaRef{rp.member}, W: r.W}
 		if err := queuestore.CheckRepairAnswer(check, rp.a); err != nil {
+			_ = i
 			continue
 		}
 		v := byHash[rp.a.EntryHash]
@@ -121,6 +163,9 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 		}
 	}
 	if absent >= r.W {
+		if gone {
+			return probeGone, nil
+		}
 		return probeAbsent, nil
 	}
 	return probeUnknown, nil
@@ -128,10 +173,11 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 
 // FindTop finds the top of the chain for one round, at most `far` (the round's cap or the raised target).
 //
-// The far end is probed first: if a quorum holds it, the round goes to it. Otherwise the search gallops up
-// from tip+1 (tip+1, tip+2, tip+4, ...) and binary-searches the last held sequence before the first one not held.
-// When tip+1 is not held, the doublings are still probed: a later held one means a gap, and the chain is
-// reported as caught up only when tip+1 and the far end are both answered "not held" by W peers.
+// The far end is probed first: if a quorum holds it, the round goes to it. Otherwise the search gallops up from
+// tip+1 and binary-searches the last held sequence before the first one not held. When tip+1 is not held, the
+// doublings are probed: a later held one is the top, and the range decides whether there is a gap. A
+// removed tip+1 with nothing held above it is a gap, never the end of the chain. The chain is caught up only
+// when tip+1 and the far end are both answered "not held" by W peers and none of them says removed.
 func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byte, tip, far uint64) (uint64, error) {
 	if far <= tip {
 		return tip, nil
@@ -151,20 +197,26 @@ func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byt
 	if farV == probeHeld {
 		return far, nil
 	}
+	if farV == probeGone {
+		return tip, fmt.Errorf("%w (removed beyond sequence %d)", ErrRepairGap, far)
+	}
 	nextV, err := probeAt(tip + 1)
 	if err != nil {
 		return tip, err
 	}
 	if nextV != probeHeld {
-		// tip+1 is not held: a later held sequence means a gap; otherwise the chain has ended here.
+		// tip+1 is not held: a later held sequence is the top, and the range decides whether there is a gap.
 		for off := uint64(2); tip+off < far; off *= 2 {
 			v, err := probeAt(tip + off)
 			if err != nil {
 				return tip, err
 			}
 			if v == probeHeld {
-				return tip, fmt.Errorf("%w (sequence %d)", ErrRepairGap, tip+1)
+				return tip + off, nil
 			}
+		}
+		if nextV == probeGone {
+			return tip, fmt.Errorf("%w (sequence %d)", ErrRepairGap, tip+1)
 		}
 		if nextV == probeAbsent && farV == probeAbsent {
 			return tip, nil
@@ -267,7 +319,8 @@ func (r *Repairer) storeOne(e queueentry.Entry, sig, ct []byte, rep *RepairRepor
 }
 
 // readLinked reads entries from..to-1 from the peers, one peer at a time, and keeps the first range that links to
-// the agreed top. A peer whose range does not link is one failed try.
+// the agreed top. Every peer is asked before a gap is reported: a gap needs W peers that say the first sequence
+// is removed, and no peer that gives the range.
 func (r *Repairer) readLinked(ctx context.Context, queueID []byte, producer [32]byte, from, to uint64,
 	top queuestore.AcceptedRepair) ([]RepairBody, error) {
 	var lastErr error
@@ -279,12 +332,9 @@ func (r *Repairer) readLinked(ctx context.Context, queueID []byte, producer [32]
 		bodies, err := r.readRange(ctx, p, queueID, producer, from, int(to-from))
 		var gone repairAbsent
 		if errors.As(err, &gone) {
-			// a peer that removed the entry by retention says so. With W of them agreeing, the gap is
-			// reported and nothing is skipped.
 			absent++
-			if absent >= r.W {
-				return nil, fmt.Errorf("%w (sequence %d)", ErrRepairGap, gone.seq)
-			}
+			lastErr = err
+			continue
 		}
 		if err != nil {
 			lastErr = err
@@ -295,6 +345,9 @@ func (r *Repairer) readLinked(ctx context.Context, queueID []byte, producer [32]
 			continue
 		}
 		return bodies, nil
+	}
+	if absent >= r.W {
+		return nil, fmt.Errorf("%w (sequence %d)", ErrRepairGap, from)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no peer to read from")
