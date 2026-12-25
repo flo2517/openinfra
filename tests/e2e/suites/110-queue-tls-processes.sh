@@ -43,6 +43,7 @@ ensure_chainverify_tool
 log "building tenantctl, queuenode and agent-cli"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
 queuenode="$E2E_BIN_DIR/queuenode"
 
