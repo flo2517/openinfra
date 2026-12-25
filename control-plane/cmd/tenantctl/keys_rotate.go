@@ -293,7 +293,7 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 		return err
 	}
 	if len(corrupt) > 0 && !opts.abandonPending {
-		return fmt.Errorf("a queue state file cannot be read (%s): not rotating. Set the damaged file aside (move it, do not delete it), or pass --abandon-pending to rotate anyway (QG238)",
+		return fmt.Errorf("a queue state file cannot be read (%s): not rotating. Set the damaged file aside (move it, do not delete it), or pass --abandon-pending to rotate anyway",
 			strings.Join(corrupt, ", "))
 	}
 	if len(corrupt) > 0 {
