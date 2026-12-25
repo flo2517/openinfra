@@ -92,14 +92,25 @@ customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | 
 docker exec "$customer" sh -c 'psql "$(cat /run/secrets/db-connection)" -Atc "select 1"' \
   | grep -qx 1 || fail "the customer container cannot connect by name with the certificate checked"
 
-log "3. a row written before the restarts is read back after a database and an Agent restart"
+log "3. the Agent restarts while its light client cannot reach the chain: the existing database starts again by itself once the chain is synced"
+# The Compose Agent reads the chain through the light client (source: light_client). Security (DP131): when the chain is
+# not synced at the Agent's start, the existing database must not stay stopped for good. So the chain node stops before
+# the Agent restarts, and comes back after it. No further restart of the database or the Agent is done here.
 docker exec "$customer" sh -c 'psql "$(cat /run/secrets/db-connection)" -qc "create table t(v int); insert into t values (42)"' \
   || fail "could not write the row"
 db_container="$(docker ps -q --filter label=openinfra.kind=managed-postgres | head -1)"
-docker restart "$db_container" >/dev/null || fail "could not restart the database container"
+chain_node="$(service_container_id blockchain-node)"
+[[ -n "$chain_node" ]] || fail "the chain node is not running"
+docker stop "$chain_node" >/dev/null || fail "could not stop the chain node"
+docker stop "$db_container" >/dev/null || fail "could not stop the database container"
 docker restart "$(service_container_id provider-agent)" >/dev/null || fail "could not restart the Agent"
-wait_until 180 "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
-  || fail "the row is not there after the restarts"
+sleep 60
+docker start "$chain_node" >/dev/null || fail "could not start the chain node"
+rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
+wait_until 300 "curl -sf -H 'content-type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system_health\",\"params\":[]}' http://127.0.0.1:$rpc_port/ | grep -q '\"isSyncing\":false'" \
+  || fail "the chain node did not sync again"
+wait_until 300 "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+  || fail "the existing database did not start again by itself once the chain was synced"
 
 log "4. another tenant cannot reach the database: its lease lookup refuses it, and its name does not resolve"
 if "$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
