@@ -108,6 +108,11 @@ impl ContainerEngine for FakeEngine {
         ))
     }
 
+    /// The fake's volumes exist once created; a restart reads them, so the test volume is present.
+    async fn volume_exists(&self, _name: &str) -> Result<bool, ExecutorError> {
+        Ok(true)
+    }
+
     /// A container this fake never started (no start call) surely never ran.
     async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
         // Only a start that succeeded counts: a refused start leaves the container never started.
@@ -3441,6 +3446,165 @@ mod caller_tests {
         assert!(key.starts_with("pgdb-"));
         // A tenant's workload id must be a plain UUID, so it can never equal a database key.
         assert!(uuid::Uuid::parse_str(&key).is_err());
+    }
+
+    // Crash points through the real placement, with a real local state (FS3/FS4).
+    /// Crash points through the real placement, with a real local state. A failed step leaves the state as a
+    /// crash at that step would; the second placement is the Agent's restart (FS3/FS4).
+    use std::sync::atomic::Ordering;
+
+    fn creates(engine: &FakeEngine) -> Vec<String> {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("create"))
+            .cloned()
+            .collect()
+    }
+
+    /// Crash after the setup began and before the setup exited 0: no marker, no serving container. On
+    /// restart nothing is set up again and nothing is served.
+    #[tokio::test]
+    async fn a_crash_during_the_setup_is_not_set_up_again_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        // A setup that did not exit 0 leaves no marker: the marker helper reports it absent.
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        let st = store("crash-setup");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err(), "a setup that did not exit 0 serves nothing");
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("did not finish"), "{reason}"),
+            other => panic!(
+                "expected a refusal on restart, got {:?}",
+                other.map(|o| o.is_some())
+            ),
+        }
+        assert!(
+            creates(&engine).iter().all(|c| c == "create_marker"),
+            "no setup and no serving container: {:?}",
+            creates(&engine)
+        );
+    }
+
+    /// Crash after the setup and before the marker: the marker helper says another database owns the
+    /// volume. Restart refuses, keeps the volume and creates nothing.
+    #[tokio::test]
+    async fn a_marker_that_names_another_database_is_refused_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.marker_exit.store(1, Ordering::SeqCst);
+        let st = store("crash-marker");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err(), "no marker: nothing is served");
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!(
+                "expected a refusal on restart, got {:?}",
+                other.map(|o| o.is_some())
+            ),
+        }
+        assert!(
+            creates(&engine).iter().all(|c| c == "create_marker"),
+            "{:?}",
+            creates(&engine)
+        );
+    }
+
+    /// Crash after the record says complete: the restart is the existing "already placed" answer, and
+    /// no container is created again.
+    #[tokio::test]
+    async fn a_completed_placement_is_not_placed_again_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("crash-complete");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c3",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c3",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(matches!(second, Err(PgError::AlreadyPlaced)));
+        assert!(creates(&engine).is_empty(), "{:?}", creates(&engine));
     }
 }
 

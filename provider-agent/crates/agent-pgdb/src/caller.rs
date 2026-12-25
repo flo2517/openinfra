@@ -2,8 +2,11 @@
 //! amendment 3 section 1) to a placement. Off by default: while the flag is off, a spec that sets
 //! field 19 is refused, and nothing is created.
 
+use crate::first_start::{first_start, FirstStart, SetupRecord};
+use crate::marker;
 use crate::{validate_image, PgError, PgInstance, PgSpec, Placement};
 use agent_api::proto::DatabaseBlock;
+use agent_api::proto::SecretFile;
 use agent_core::epoch_fence::{EpochFence, Observation};
 use agent_core::local_state::Reservation;
 use agent_core::local_state::{
@@ -279,7 +282,17 @@ pub async fn place_with_material(
         Reservation::New => {}
         // DP14: the same spec for the same lease was placed before. Nothing new is created; the
         // admission treats this as already done.
-        Reservation::Existing => return Err(PgError::AlreadyPlaced),
+        Reservation::Existing => {
+            return Err(existing_database(
+                engine,
+                store,
+                path,
+                &record,
+                &spec,
+                lease_number(lease_id),
+            )
+            .await)
+        }
     }
     // The volume is named before anything is created, so a lease-end stop can find and keep it.
     let key = record.workload_id.clone();
@@ -314,11 +327,7 @@ pub async fn place_with_material(
     // FS9/FS10: the setup run is outside the operation lock; back under it, the state is read again.
     let recheck = || recheck_under_lock(path, &key, &observed);
     // The record and the marker carry a 64-bit lease: the first eight bytes of the lease id's SHA-256.
-    let lease_number: u64 = {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(lease_id.as_bytes());
-        u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
-    };
+    let lease_number: u64 = lease_number(lease_id);
     let marks = CallerMarks {
         state: path.state,
         workload: key.to_string(),
@@ -377,6 +386,92 @@ pub async fn place_with_material(
             Err(error)
         }
     }
+}
+
+/// The lease number a record and a marker carry: the first eight bytes of the lease id's SHA-256.
+fn lease_number(lease_id: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(lease_id.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+}
+
+/// Re-entry for a database whose workload record already exists (FS3/FS4). A finished setup is
+/// `AlreadyPlaced`, as before. A setup that began and did not finish is never run again and never
+/// served here: its marker is read through a helper, the first-start decision is taken, and every
+/// outcome keeps the volume and refuses. Wiping and serving on these outcomes is not built yet.
+async fn existing_database(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &DatabasePath<'_>,
+    record: &WorkloadRecord,
+    spec: &PgSpec,
+    lease: u64,
+) -> PgError {
+    let read = |error: agent_core::local_state::LocalStateError| {
+        PgError::Refused(format!("the setup record is not read: {error}"))
+    };
+    let setup = match path.state.setup_record(&record.workload_id) {
+        Ok(Some(setup)) => setup,
+        Ok(None) => return PgError::AlreadyPlaced,
+        Err(error) => return read(error),
+    };
+    if setup.complete {
+        return PgError::AlreadyPlaced;
+    }
+    let workload = spec.workload_id;
+    let expected = marker::expected_bytes_for(&marker::expected_bytes(&path.genesis, lease));
+    let expected_dir = match store.materialize_with(
+        &crate::database_marker_secret_key(workload),
+        &[SecretFile {
+            name: marker::EXPECTED_NAME.to_string(),
+            value: expected,
+        }],
+        &[],
+    ) {
+        Ok(dir) => dir,
+        Err(error) => return PgError::Engine(error),
+    };
+    let volume = spec.volume_name.clone();
+    let check = marker::check_spec(
+        &spec.image,
+        &volume,
+        expected_dir,
+        &format!("openinfra-pgmarker-check-{workload}"),
+    );
+    let marker_read = marker::check(engine, &check, &volume).await;
+    let _ = store.erase(&crate::database_marker_secret_key(workload));
+    let marker_read = match marker_read {
+        Ok(read) => read,
+        Err(error) => return PgError::Engine(error),
+    };
+    let data_present = match engine.volume_exists(&volume).await {
+        Ok(present) => present,
+        Err(error) => return PgError::Engine(error),
+    };
+    let decision = first_start(
+        Some(SetupRecord {
+            complete: setup.complete,
+            genesis: setup.genesis,
+            lease: setup.lease,
+        }),
+        &path.genesis,
+        lease,
+        marker_read,
+        data_present,
+    );
+    PgError::Refused(match decision {
+        FirstStart::Refuse(reason) => format!("{reason}; the database is not served"),
+        FirstStart::Serve => {
+            "the setup finished but its record is not complete: the database is kept, not served \
+             (recovery is not built yet)"
+                .into()
+        }
+        FirstStart::Setup { .. } => {
+            "the setup began and did not finish: the volume is kept and the setup is not run \
+             again (recovery is not built yet)"
+                .into()
+        }
+    })
 }
 
 /// DP14 part 2: undoes a database placed for this lease, when the workload's own deploy under the same
