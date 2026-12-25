@@ -124,6 +124,8 @@ A deployment mounts only volumes that carry its own lease's consumer. The Agent 
 
 Volumes are mounted in containers only. A deployment that names a volume with a VM, a function or a database is refused.
 
+A volume is erased seven days after the last lease that mounted it is over ([ADR-034 Amendment 1](../docs/adr/034-cinder-block-storage.md)). The Agent counts from the moment the finalized chain shows every such lease over, erases only when the chain's clock and the host's have both passed seven days, and keeps the volume whenever it cannot read the chain (with `chain_mode: off` it always keeps it). A new lease that mounts the volume before then drops the count. Each erasure is logged. On an upgrade, volumes whose leases are already over start their seven days then. A deployment that names an erased volume is refused until the volume is deleted.
+
 One deployment names at most 8 volumes (`executor.max_volumes_per_deployment`), and one consumer account keeps at most 16 on an Agent (`executor.max_volumes_per_account`). A new volume is also refused when all the kept volumes, at `executor.max_volume_disk_mb` each, would not fit the disk the Agent offers. An existing volume is mounted as before.
 
 ## Docker boundary

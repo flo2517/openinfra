@@ -460,3 +460,30 @@ extends to volumes), ADR-031 (OpenStack compatibility architecture — the ADR t
 named follow-up to, §3's projects model and §6's Cinder deferral this ADR fulfills), ADR-033 (VM
 execution backend — the adjacent, deliberately-separate mechanism §5 analyzes directly against its
 actual shipped implementation).
+
+## Amendment 1 (Proposed): a volume goes seven days after its last lease
+
+The repository owner decided on 2026-12-25 that a customer's data is kept for seven days after the end of their
+last lease, then erased. This changes §1, where a volume lives until its owner deletes it. A tenant's delete still
+removes a volume at once.
+
+On each Agent:
+
+- **What counts.** A volume is over when every lease that mounted it on that Agent is over, and no workload that
+  runs, or may run again, mounts it. A lease is over when the finalized chain shows it completed or expired, or
+  shows that its last block has passed, which covers a cancelled and a disputed lease. A container that stopped or
+  failed while its lease runs keeps its volumes, as before.
+- **The count.** It starts when the Agent first reads all of this on the finalized chain, and lasts seven days
+  (the same period as a managed database's volume). Both the finalized chain's clock and the host's clock must
+  have passed it, so a jump of one erases nothing. It is stored, so a restart neither shortens nor resets it.
+- **A new lease** that mounts the volume before the end drops the count. A new one starts when that lease is over.
+- **Nothing is erased on doubt.** No chain reading, a lease the chain does not show, a lease of another account or
+  of another chain, or a volume no lease is known to have mounted: the volume is kept. An Agent with `chain_mode:
+  off` erases nothing.
+- **Erasure** is that of §6, and the Agent logs it with the volume, the account and the leases.
+- **After it**, a deployment that names the volume is refused, so that a tenant never gets an empty volume in the
+  place of their data without being told. Deleting the volume frees its name.
+
+The period is the same for every Portal and is not a setting. On an Agent that is upgraded, a volume whose leases
+are already over starts its seven days at the first pass after the upgrade. The Control Plane is not told of an
+erasure: its record of the volume stays until the tenant deletes it.
