@@ -2009,6 +2009,43 @@ mod caller_tests {
             .all(|(key, _)| key != &id));
     }
 
+    /// DP130: a database that failed its last start while its lease still runs keeps its data until seven days
+    /// after the lease's end. Its stopped container no longer keeps the volume, so the deadline must.
+    #[tokio::test]
+    async fn dp130_a_failed_database_keeps_its_volume_while_its_lease_runs() {
+        const DAY: i64 = 24 * 3_600;
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("dp130");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([13u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (_, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut record = state.workload(&id).expect("record");
+        record.lease_end = Some(now + 90 * DAY);
+        state.store_workload(&record).expect("store");
+        crate::epoch_source::fail_after_last_attempt(&state, &id).expect("failed");
+        assert_eq!(
+            state.workload(&id).expect("record").phase,
+            agent_core::local_state::WorkloadPhase::Failed
+        );
+
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(now))));
+        let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
+        for (day, erased) in [(0, false), (8, false), (91, false), (98, true)] {
+            *clock.0.lock().unwrap() = Some(now + day * DAY);
+            let swept = executor
+                .sweep_expired_database_volumes_at(now + day * DAY)
+                .await
+                .expect("sweep");
+            assert_eq!(!swept.is_empty(), erased, "day {day}");
+        }
+    }
+
     /// on the real path: a volume that cannot be wiped does not stop the next one from going.
     #[tokio::test]
     async fn a_volume_that_cannot_be_wiped_does_not_hold_up_the_others() {
