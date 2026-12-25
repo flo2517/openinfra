@@ -69,6 +69,12 @@ const TENANT_LABEL: &str = "openinfra.tenant";
 /// On a workload's containers and on the volumes made to limit their disk.
 const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
 
+/// Whether these container labels are those an Agent gives the container of this workload.
+fn labels_of_workload(labels: &HashMap<String, String>, workload_id: &str) -> bool {
+    labels.get("openinfra.managed").map(String::as_str) == Some("true")
+        && labels.get(WORKLOAD_ID_LABEL).map(String::as_str) == Some(workload_id)
+}
+
 /// The name of a workload's container, by which one is found when no record names it.
 fn workload_container_name(workload_id: &str) -> String {
     format!("openinfra-{workload_id}")
@@ -247,6 +253,11 @@ pub trait ContainerEngine: Send + Sync {
     ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
+    /// Whether the container's labels say that an Agent made it for this workload. The default says
+    /// no, so that a container of unknown origin is left alone.
+    async fn made_for(&self, _name: &str, _workload_id: &str) -> Result<bool, ExecutorError> {
+        Ok(false)
+    }
     /// Whether the container surely never started, so that nothing was written
     /// to it. `false` when in doubt, which keeps its data (ADR-079 §4).
     /// DP78: whether any container, running or stopped, names this volume. Unsure is kept, so the default says yes.
@@ -2451,6 +2462,18 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
+    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+        let labels = self
+            .docker
+            .inspect_container(name, None)
+            .await
+            .map_err(container_error)?
+            .config
+            .and_then(|config| config.labels)
+            .unwrap_or_default();
+        Ok(labels_of_workload(&labels, workload_id))
+    }
+
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
         // IL4: a reference handed to Docker must be a loopback mirror name, strictly formed.
         if !removable_mirror_reference(reference) {
@@ -3776,11 +3799,9 @@ impl DockerExecutor {
     /// stopped. It is not removed: without a record the Agent cannot say what its data is worth. An error
     /// means the workload may still run.
     async fn stop_unrecorded(&self, workload_id: &str) -> Result<()> {
-        // Docker names use these characters only, so no other id can have a container.
-        if !workload_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
+        // A workload's id is a hyphenated UUID. Any other id could name a container of the host, or
+        // the Agent's own.
+        if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
             return Ok(());
         }
         let name = workload_container_name(workload_id);
@@ -3789,6 +3810,10 @@ impl DockerExecutor {
             Ok(seen) if !seen.running => return Ok(()),
             Ok(_) => {}
             Err(error) => return Err(error.into()),
+        }
+        // Only a container that this kind of Agent made for this workload, by its labels.
+        if !self.engine.made_for(&name, workload_id).await? {
+            return Ok(());
         }
         warn!(
             workload_id,
@@ -7797,6 +7822,8 @@ mod tests {
         // Docker cannot say whether a container ever started.
         fail_never_started: std::sync::atomic::AtomicBool,
         observations: StdMutex<HashMap<String, ContainerObservation>>,
+        // The labels of containers this Agent has no record of, by name.
+        labels: StdMutex<HashMap<String, HashMap<String, String>>>,
         // ADR-025 §2: per-container_id canned bandwidth outcome -- `Ok`
         // for a configured reading, `Err` (or simply absent) to exercise
         // collect_workload_bandwidth's skip-and-warn degrade path.
@@ -8120,6 +8147,15 @@ mod tests {
             self.exists(container_id)?;
             let started = self.started.lock().expect("started lock");
             Ok(!started.iter().any(|id| id == container_id))
+        }
+
+        async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+            Ok(self
+                .labels
+                .lock()
+                .expect("labels lock")
+                .get(name)
+                .is_some_and(|labels| labels_of_workload(labels, workload_id)))
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -16743,6 +16779,20 @@ mod tests {
         assert!(executor.deploy(request).await.is_err());
     }
 
+    #[test]
+    fn workload_labels_need_both_the_mark_and_the_id() {
+        let labels = |managed: &str, id: &str| {
+            HashMap::from([
+                ("openinfra.managed".to_string(), managed.to_string()),
+                (WORKLOAD_ID_LABEL.to_string(), id.to_string()),
+            ])
+        };
+        assert!(labels_of_workload(&labels("true", "w"), "w"));
+        assert!(!labels_of_workload(&labels("false", "w"), "w"));
+        assert!(!labels_of_workload(&labels("true", "x"), "w"));
+        assert!(!labels_of_workload(&HashMap::new(), "w"));
+    }
+
     /// ADR-028 §4 "duplicate command" acceptance test, unknown-workload
     /// case: a Stop for a workload_id this Agent has never heard of (e.g.
     /// redelivered after a reconnect against a since-restarted Agent, or
@@ -16757,6 +16807,17 @@ mod tests {
             .stop("00000000-0000-0000-0000-000000000000")
             .await
             .expect("stop of an unknown workload_id must succeed, not error");
+    }
+
+    /// A container as an Agent makes it for `workload_id`.
+    fn labelled(engine: &FakeEngine, container: &str, workload_id: &str) {
+        engine.labels.lock().expect("labels").insert(
+            container.to_string(),
+            HashMap::from([
+                ("openinfra.managed".to_string(), "true".to_string()),
+                (WORKLOAD_ID_LABEL.to_string(), workload_id.to_string()),
+            ]),
+        );
     }
 
     fn observed(engine: &FakeEngine, container: &str, running: bool) {
@@ -16779,6 +16840,7 @@ mod tests {
         let workload_id = Uuid::new_v4().to_string();
         let name = format!("openinfra-{workload_id}");
         observed(&engine, &name, true);
+        labelled(&engine, &name, &workload_id);
 
         executor.stop(&workload_id).await.expect("stop");
 
@@ -16807,7 +16869,9 @@ mod tests {
             let engine = Arc::new(FakeEngine::default());
             let executor = executor(engine.clone(), directory.path(), 1);
             let workload_id = Uuid::new_v4().to_string();
-            observed(&engine, &format!("openinfra-{workload_id}"), true);
+            let name = format!("openinfra-{workload_id}");
+            observed(&engine, &name, true);
+            labelled(&engine, &name, &workload_id);
             let flag = if fail == "inspect" {
                 &engine.fail_inspect
             } else {
@@ -16820,6 +16884,30 @@ mod tests {
                 "a failed {fail} must not answer success"
             );
         }
+    }
+
+    /// The host's own containers and the Agent's are out of reach, whatever id is sent.
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_id_leaves_other_containers_alone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        for id in ["postgres-1", "provider-agent-1", "pgbackup-w1"] {
+            let name = format!("openinfra-{id}");
+            observed(&engine, &name, true);
+            labelled(&engine, &name, id);
+            executor.stop(id).await.expect("stop");
+        }
+        // A UUID whose name is taken by a container without the labels, or with another's.
+        let unlabelled = Uuid::new_v4().to_string();
+        observed(&engine, &format!("openinfra-{unlabelled}"), true);
+        executor.stop(&unlabelled).await.expect("stop");
+        let other = Uuid::new_v4().to_string();
+        observed(&engine, &format!("openinfra-{other}"), true);
+        labelled(&engine, &format!("openinfra-{other}"), &unlabelled);
+        executor.stop(&other).await.expect("stop");
+
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
     }
 
     /// ADR-028 §4 "duplicate command" acceptance test, Failed case: a
