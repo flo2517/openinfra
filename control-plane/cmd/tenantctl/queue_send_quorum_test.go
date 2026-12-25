@@ -102,7 +102,7 @@ func TestPendingFirstEntryWithoutPinFileIsNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hasEntries, allowNew := quorumPinState(st, false)
+	hasEntries, allowNew := quorumPinState(st, 1, false)
 	if hasEntries {
 		t.Fatal("a pending first entry must not require a pin file: it was never sent")
 	}
@@ -118,7 +118,7 @@ func TestPendingFirstEntryWithoutPinFileIsNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hasEntries, _ := quorumPinState(st, false); !hasEntries {
+	if hasEntries, _ := quorumPinState(st, 1, false); !hasEntries {
 		t.Fatal("a queue with confirmed entries must require its pin file")
 	}
 }
@@ -187,5 +187,29 @@ func TestCheckReplicasChecksTheSignature(t *testing.T) {
 	other := hex.EncodeToString(bytes.Repeat([]byte{0x01}, 32))
 	if err := runQueueCheckReplicas([]string{"--replicas-file", good, "--genesis-hex", other}, &bytes.Buffer{}); err == nil {
 		t.Fatal("a certificate for another genesis must be refused")
+	}
+}
+
+// A producer that sent under version 1 has entries, but none at version 2 until it sends there. The first send at version 2
+// needs the explicit --first-send (its pins are taken then), and a pin file is required only once version 2 holds entries.
+func TestAPinFileIsNeededOnlyAtTheVersionWithEntries(t *testing.T) {
+	onOne := producerState{Sequence: 3, PrevEntryHash: strings.Repeat("cd", 32)}
+	if hasEntries, allowNew := quorumPinState(onOne, 2, false); hasEntries || allowNew {
+		t.Fatalf("version 2 has no entries and needs --first-send: hasEntries=%v allowNew=%v", hasEntries, allowNew)
+	}
+	if hasEntries, allowNew := quorumPinState(onOne, 2, true); hasEntries || !allowNew {
+		t.Fatalf("with --first-send version 2 may take its first pin: hasEntries=%v allowNew=%v", hasEntries, allowNew)
+	}
+	if hasEntries, _ := quorumPinState(onOne, 1, false); !hasEntries {
+		t.Fatal("version 1 holds the entries sent before: its pin file is required")
+	}
+	onTwo := onOne
+	onTwo.Version = 2
+	if hasEntries, _ := quorumPinState(onTwo, 2, false); !hasEntries {
+		t.Fatal("once version 2 holds entries its pin file is required, so a lost pin still refuses")
+	}
+	legacy := producerState{Sequence: 3}
+	if hasEntries, _ := quorumPinState(legacy, 1, false); !hasEntries {
+		t.Fatal("a state from before the version field is version 1")
 	}
 }
