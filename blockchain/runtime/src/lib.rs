@@ -2599,10 +2599,10 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
         measured(525_200_000, 19_026, 49, 40)
     }
 
-    // One write per counted validator (30) above the measured 105: each may be
+    // One write per counted validator (30) above the measured 106: each may be
     // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(2_300_000_000, 29_073, 111, 135)
+        measured(2_300_000_000, 29_217, 112, 136)
     }
 
     fn expire_dispute() -> Weight {
