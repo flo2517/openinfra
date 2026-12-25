@@ -1066,3 +1066,30 @@ Tests.
 - E2E: suite 104 row 1 requires NOTICE before STOPPED, and `LEASE_ENDED` passed by `observe`.
 
 Later. Once the runtime keeps the reason and the block of each lease's end (the step after storage challenges), the reader should prefer that record to the lease's `end`. Nothing here depends on it.
+
+## Amendment 8 — the chain says why a lease ended (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical decisions)
+
+Refs #800. Changes the reader rules of Amendment 3 point 3 for `ABANDONED` and `GOVERNANCE`. No payload, layout, signature or ingest rule changes, and nothing changes on chain.
+
+Context. Until runtime version 45 the chain kept no reason for the end of a lease, so K9 could not check these two. `Lease::LeaseEnds` (ADR-045 Amendment 10) now names the call that ended each lease, and its block.
+
+Decision.
+1. **The export carries it.** The tenant-call export (format 4) has `end_reason` and `end_block`, read at the anchor, and the same two at the finalized head. The values are `tenant-stopped`, `provider-closed`, `term-over`, `governance-ruling`, `cancelled-before-start`, `abandoned-before-start`; `not-recorded` for a completed or expired lease with no entry (it ended before version 45); `none` for any other lease with no entry. A reason the exporter does not know is refused.
+2. **`observe` always prints it**, as `lease_end` (format 4), whatever the log says.
+3. **`ABANDONED` passes** when the chain says `abandoned-before-start`, at or before the anchor. `who_asked` is then `nobody: the lease did not start in time`, and is no reason against the verdict. If the entry's subject is the lease's own `resource_hash` (Amendment 6 point 2) and the log says nothing but `ABANDONED`, the missing RUNNING entry is no reason either: the lease never became active. The verdict then has its own words, `never started: the abandonment is verified, the lease never became active`, and is never the plain `verified`. `observe` exits with 4 for it, 0 only for `verified`. A log with a RUNNING entry for a lease that the chain says was abandoned or cancelled before its start is `not verified`, and so is an `ABANDONED` log with a notice.
+4. **`GOVERNANCE` passes** when the chain says `governance-ruling`, at or before the anchor. `who_asked` is then `governance: a ruling ended the lease`. No Agent writes this reason. Amendment 6 point 4 gave as the cause that nothing on chain ends a lease through governance: `resolve_lease_dispute` does.
+5. **The anchor and the head must agree.** The chain writes the reason once. An export whose head has another reason or block than its anchor, or has an end at or before the anchor that the anchor does not have, is refused.
+6. **A tenant's cancel before the start** has no stop reason in the log, and often no log. The export alone shows it: the runtime writes `cancelled-before-start` only for a call signed by the lease's consumer.
+7. **The scheduling call of a lease cancelled or abandoned** is found from the lease's `start`, since its scheduling record is gone. A node that no longer has the state of that block gives `not verified`.
+8. **Who asked follows the reason.** When the chain recorded a reason, `who_asked` names the consumer only for `tenant-stopped`; any other reason of a completed lease reads `completed-by-other`. The consumer's request is found by its signature, and its success is not read (Amendment 3 point 4). A lease with `not-recorded` is read as before.
+9. **`LEASE_ENDED` keeps its check** (Amendment 7 point 6). A term ends without any call, and the chain then has no reason for it.
+
+Limits.
+- `observe` reads one log. An `ABANDONED` entry is filed under the lease's `resource_hash`, a RUNNING entry under the workload id: a RUNNING entry the provider signed for the same lease under that other subject is not seen. And the chain says that the lease never became active, not that the provider ran nothing. `observe` prints that it read one subject only.
+- `PROVIDER_STATEMENT` and `PROVIDER_FAULT` stay not verified. They are the provider's own words: the chain has no fact behind them, and a reader must not make one up.
+- `ABANDONED` says that the lease did not start in time. It does not say whose fault that was.
+- A lease that ended before version 45 reads `not-recorded` for good. An unstarted lease that ended before it reads `none`.
+
+Upgrade. The exporter and `observe` go together: `observe` refuses an export of format 3.
+
+Tests. The exporter gives each of the six reasons, refuses an unknown one, and finds the scheduling call without its record. `observe` passes an abandoned lease (as `never started`) and a governance ruling, and passes neither under another reason, without a reason, or with an end after the anchor. When the consumer's request is in the terminal block but the chain recorded another reason, the consumer is not named. A RUNNING entry or a notice for a lease that never started is `not verified`. An anchor and a head that disagree are refused.

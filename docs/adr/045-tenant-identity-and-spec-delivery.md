@@ -946,3 +946,82 @@ An Agent in `off` does not write to the chain, so it cannot land a rotation: `ro
 - A running lease with a secret update, a route, a mesh and an event log, across the rotation.
 - The encryption seed is erased by the rule of §5 and not before, including a read that is cut short, and ADR-045 test 9
   passes after the erasure.
+
+## Amendment 10: an ended lease says why (Accepted 2026-12-24, decided by the coordinator under Florian's delegation for technical ADRs)
+
+Refs #800.
+
+A lease that ends gets one entry in `Lease::LeaseEnds`: the reason and the block.
+
+| Reason | The call or event that ended it |
+| --- | --- |
+| `TenantStopped` | `request_completion` |
+| `ProviderClosed` | the escrow accepted the provider's closing statement |
+| `TermOver` | `expire_lease` |
+| `GovernanceRuling` | `resolve_lease_dispute` |
+| `CancelledBeforeStart` | the consumer's `cancel_unstarted_lease` or `close_unstarted_lease` |
+| `AbandonedBeforeStart` | `abandon_unstarted_lease`, or `close_unstarted_lease` by another account after the timeout |
+
+The first entry stays. It is written in the dispatch that ends the lease and is kept as long as the lease record.
+
+It is storage and not only an event because a node that prunes old blocks drops their events. A reader gets the
+entry from any later block, with a proof.
+
+It decides nothing: no payment, deposit, reward or penalty reads it. The lease record keeps its layout, so there is
+no migration. A lease that ended before this version has no entry, and a reader says that the reason was not
+recorded. A provider's fault is not a reason: the chain has no such fact.
+
+The tenant's signature stays the proof that the tenant asked (ADR-039 Amendment 3): `TenantStopped` says which call
+ended the lease, and the K9 reader still finds that call.
+
+## Amendment 11: a lease of `create_lease` that never started can be closed (Accepted 2026-12-25, by the repository owner: the normal fee only)
+
+Refs #1116.
+
+### The gap
+
+A lease the scheduler created has two ways out before it starts: the tenant's `cancel_unstarted_lease`
+(Amendment 7) and anyone's `abandon_unstarted_lease`. Both read its scheduling record. A lease of
+`create_lease` has no such record, and no call closes it before its `end`.
+
+What such a lease holds, checked in the code and in the tests:
+
+| Held | Scheduled lease | Lease of `create_lease` |
+| --- | --- | --- |
+| Provider's CPU, RAM, storage, GPU | yes | no |
+| Scheduling deposit, pending slot | yes | no |
+| The tenant's escrow, if funded | yes | yes, until `RefundWindow` after the funding |
+
+It can also still be activated until `end`.
+
+### The rule
+
+A new signed call, `Lease::close_unstarted_lease(lease_id)`, accepted when all of these hold:
+
+1. The id is below 2^32 (`create_lease`'s range). A scheduled lease keeps its own two calls.
+2. The lease is `Created` and its `end` has not come.
+3. The caller is its consumer, or the lease is at least `UnstartedTimeout` blocks old. The runtime sets
+   `UnstartedTimeout` to `DeploymentTimeout` (4096 blocks, about 3.4 h), so both kinds of lease wait the
+   same time.
+
+It sets `end` to the current block and keeps the state `Created`, as abandoning and cancelling do.
+`activate_lease` and `fund_escrow` then refuse the lease. The state is not `Completed` or `Expired`: those two
+mean that the lease ran, and the escrow would accept statements for it.
+
+A `Funded` escrow is closed in the same dispatch and the reservation returns to the payer. A `Disputed` one
+keeps its ruling. While escrow is paused no money moves, and the tenant takes the refund itself afterwards.
+
+The caller pays the normal fee. Nothing is burned: nobody else's capacity was held.
+
+The Control Plane sends it for its own leases of `create_lease` when their workload is stopped before the start.
+
+### What this does not change
+
+The call adds no storage and there is no migration. `LeaseEnds` (Amendment 10) says who closed the lease. A lease whose `end` passed by itself needs no closing: it can no
+longer be activated, and its escrow is refundable after the window.
+
+### Tests
+
+The consumer closes at once, anyone else only from the timeout on. Refused for a scheduled id, an `Active`,
+`Disputed` or `Completed` lease, one past its `end`, and a second time. The escrow comes back whole and the
+provider receives nothing; a paused escrow is refundable later; a disputed one is untouched.

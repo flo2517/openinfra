@@ -92,6 +92,10 @@ impl ContainerEngine for GuardedEngine {
         self.inner.inspect(container_id).await
     }
 
+    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+        self.inner.made_for(name, workload_id).await
+    }
+
     async fn never_started(&self, container_id: &str) -> Result<bool, ExecutorError> {
         self.inner.never_started(container_id).await
     }

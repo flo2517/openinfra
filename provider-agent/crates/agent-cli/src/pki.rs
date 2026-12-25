@@ -103,6 +103,48 @@ pub fn leaf_certificate_serial(certificate_pem: &str) -> anyhow::Result<String> 
     Ok(serial.to_string())
 }
 
+/// Whether the leaf certificate has run out by this Agent's own clock, at `now` (Unix seconds). A leaf that has
+/// run out fails the TLS handshake before any answer comes back, so the Agent decides this itself.
+pub fn leaf_expired(certificate_pem: &str, now: i64) -> anyhow::Result<bool> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(certificate_pem.as_bytes())
+        .map_err(|error| anyhow::anyhow!("parse leaf certificate PEM: {error}"))?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
+        .map_err(|error| anyhow::anyhow!("parse leaf certificate DER: {error}"))?;
+    Ok(certificate.validity().not_after.timestamp() < now)
+}
+
+#[cfg(test)]
+mod leaf_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn a_leaf_past_its_not_after_is_expired_on_this_clock_and_a_current_one_is_not() {
+        let keypair = generate_leaf_keypair().expect("generate keypair");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+
+        let mut expired = CertificateParams::new(Vec::<String>::new()).expect("params");
+        expired
+            .distinguished_name
+            .push(DnType::CommonName, "provider");
+        expired.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        expired.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let expired_pem = expired.self_signed(&keypair.key_pair).expect("sign").pem();
+        assert!(
+            leaf_expired(&expired_pem, now).expect("read"),
+            "a leaf past its not-after is expired"
+        );
+
+        let current_pem = certificate_naming(&keypair, "provider");
+        assert!(
+            !leaf_expired(&current_pem, now).expect("read"),
+            "a leaf that runs on is not expired"
+        );
+    }
+}
+
 /// A self-signed certificate for `keypair` whose common name is `name`: the shape the Control Plane issues, for tests.
 #[cfg(test)]
 pub(crate) fn certificate_naming(keypair: &FreshKeypair, name: &str) -> String {

@@ -199,40 +199,26 @@ func TestEncodeResolveDisputeCallMatchesPalletFieldOrder(t *testing.T) {
 	provider[0] = 0xEF
 	round := uint64(7)
 	dimension := DimensionCompute
+	corrected := uint16(4_000)
 
-	for _, uphold := range []bool{true, false} {
-		got := encodeResolveDisputeCall(provider, round, dimension, uphold)
+	prefix := []byte{networkValidatorPalletIndex, resolveDisputeCallIndex}
+	prefix = append(prefix, provider[:]...)
+	prefix = binary.LittleEndian.AppendUint64(prefix, round)
+	prefix = append(prefix, byte(dimension))
 
-		want := []byte{networkValidatorPalletIndex, resolveDisputeCallIndex}
-		want = append(want, provider[:]...)
-		want = binary.LittleEndian.AppendUint64(want, round)
-		want = append(want, byte(dimension))
-		if uphold {
-			want = append(want, 1)
-		} else {
-			want = append(want, 0)
-		}
-
+	for _, tc := range []struct {
+		uphold    bool
+		corrected *uint16
+		tail      []byte
+	}{
+		{true, &corrected, []byte{1, 1, 0xA0, 0x0F}},
+		{true, nil, []byte{1, 0}},
+		{false, nil, []byte{0, 0}},
+	} {
+		got := encodeResolveDisputeCall(provider, round, dimension, tc.uphold, tc.corrected)
+		want := append(append([]byte{}, prefix...), tc.tail...)
 		if string(got) != string(want) {
-			t.Fatalf("encodeResolveDisputeCall(uphold=%v) = %x, want %x", uphold, got, want)
+			t.Fatalf("encodeResolveDisputeCall(uphold=%v) = %x, want %x", tc.uphold, got, want)
 		}
-		if len(got) != 2+32+8+1+1 {
-			t.Fatalf("encodeResolveDisputeCall() length = %d, want %d", len(got), 2+32+8+1+1)
-		}
-	}
-
-	// The only byte difference between the two calls must be the final
-	// uphold flag -- proves the bool encodes as exactly one trailing byte,
-	// not e.g. a compact-prefixed or multi-byte value.
-	uphold := encodeResolveDisputeCall(provider, round, dimension, true)
-	reject := encodeResolveDisputeCall(provider, round, dimension, false)
-	if len(uphold) != len(reject) {
-		t.Fatalf("uphold/reject encodings differ in length: %d vs %d", len(uphold), len(reject))
-	}
-	if string(uphold[:len(uphold)-1]) != string(reject[:len(reject)-1]) {
-		t.Fatal("uphold/reject encodings differ before the final byte")
-	}
-	if uphold[len(uphold)-1] != 1 || reject[len(reject)-1] != 0 {
-		t.Fatalf("final byte = %d/%d, want 1/0", uphold[len(uphold)-1], reject[len(reject)-1])
 	}
 }

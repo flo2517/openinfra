@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -219,18 +220,24 @@ func encodeExpireDisputeCall(provider [32]byte, round uint64, dimension ScoreDim
 
 // ResolveDispute takes resolve_dispute (call_index 8) through governance,
 // settling a dispute by upholding it (keep the rollback to the round's
-// previous score) or rejecting it (re-apply the round's aggregate). run carries
+// previous score) or rejecting it (re-apply the round's aggregate).
+// correctedScoreBps is the score the round should have had, which upholding
+// needs (ADR-018 Amendment 2) and rejecting leaves nil. run carries
 // the dev validators' keys; its Call and What are set here. It returns the
 // executed proposal's id: whether the call itself succeeded is in the
 // Governance.Executed event.
-func ResolveDispute(ctx context.Context, rpc *RPCClient, run GovernanceRun, provider [32]byte, round uint64, dimension ScoreDimension, uphold bool) (uint32, error) {
-	run.Call = encodeResolveDisputeCall(provider, round, dimension, uphold)
-	run.What = fmt.Sprintf("NetworkValidator.resolve_dispute(%x, %d, %d, %t)", provider, round, dimension, uphold)
+func ResolveDispute(ctx context.Context, rpc *RPCClient, run GovernanceRun, provider [32]byte, round uint64, dimension ScoreDimension, uphold bool, correctedScoreBps *uint16) (uint32, error) {
+	run.Call = encodeResolveDisputeCall(provider, round, dimension, uphold, correctedScoreBps)
+	corrected := "none"
+	if correctedScoreBps != nil {
+		corrected = strconv.Itoa(int(*correctedScoreBps))
+	}
+	run.What = fmt.Sprintf("NetworkValidator.resolve_dispute(%x, %d, %d, %t, %s)", provider, round, dimension, uphold, corrected)
 	run.Landed = nil
 	return RunGovernanceCall(ctx, rpc, run)
 }
 
-func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDimension, uphold bool) []byte {
+func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDimension, uphold bool, correctedScoreBps *uint16) []byte {
 	call := []byte{networkValidatorPalletIndex, resolveDisputeCallIndex}
 	call = append(call, provider[:]...)
 	call = binary.LittleEndian.AppendUint64(call, round)
@@ -241,7 +248,11 @@ func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDi
 	} else {
 		call = append(call, 0)
 	}
-	return call
+	// Option<u16>: 0 = None, or 1 followed by the value.
+	if correctedScoreBps == nil {
+		return append(call, 0)
+	}
+	return binary.LittleEndian.AppendUint16(append(call, 1), *correctedScoreBps)
 }
 
 // SubmitDirect signs and submits an arbitrary call with this Registrar's

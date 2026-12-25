@@ -1949,14 +1949,19 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // Consecutive joins again that did not end in a stored certificate.
         let mut rejoin_attempts: u32 = 0;
         loop {
-            match report_heartbeat_with_state(
-                &heartbeat_config,
-                dev,
-                &heartbeat_state,
-                &heartbeat_allowlist,
-            )
-            .await
-            {
+            // An expired leaf is not sent to the Control Plane, whose answer would never come back.
+            let outcome = if leaf_expired_on_this_clock(&heartbeat_state) {
+                Err(anyhow::Error::new(LeafExpired))
+            } else {
+                report_heartbeat_with_state(
+                    &heartbeat_config,
+                    dev,
+                    &heartbeat_state,
+                    &heartbeat_allowlist,
+                )
+                .await
+            };
+            match outcome {
                 Ok(()) => {
                     // The count restarts only when a heartbeat is accepted: a
                     // join that stored a certificate the Control Plane then
@@ -1979,16 +1984,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                              reconnected"
                         );
                     }
-                    // The Control Plane refused this Agent's certificate, not
-                    // its own fault. The Agent joins again by itself, on a growing
-                    // jittered wait, and stores the new leaf in the state it holds
-                    // open. Containers that run are not touched by a join.
+                    // The Control Plane refused this Agent's certificate, or the
+                    // certificate has run out on this Agent's clock, not
+                    // this Agent's own fault. The Agent joins again by itself, on a
+                    // growing jittered wait, and stores the new leaf in the state it
+                    // holds open. Containers that run are not touched by a join.
                     if asks_to_join_again(&error) {
                         let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
                         rejoin_attempts = rejoin_attempts.saturating_add(1);
                         warn!(
                             wait_secs = delay.as_secs(),
-                            "the Control Plane refused this Agent's certificate: joining again"
+                            "this Agent's certificate was refused or has expired: joining again"
                         );
                         tokio::time::sleep(delay).await;
                         match join_with_state(
@@ -4147,8 +4153,37 @@ fn is_passing_join_fault(status: &tonic::Status) -> bool {
 const JOIN_AGAIN_TRAILER: &str = "openinfra-refusal";
 const JOIN_AGAIN_VALUE: &str = "join-again";
 
-/// Whether a failed heartbeat asks this Agent to join again by itself.
+/// This Agent's own leaf certificate has run out by its own clock. The TLS handshake then fails with no answer
+/// from the Control Plane, so no trailer can come back: the Agent joins again by itself, on the same waits as a refusal.
+#[derive(Debug)]
+struct LeafExpired;
+
+impl std::fmt::Display for LeafExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this Agent's certificate has expired on its own clock")
+    }
+}
+
+impl std::error::Error for LeafExpired {}
+
+/// Whether the stored leaf has run out by this Agent's own clock. Nothing stored, or a leaf that cannot be read,
+/// is left to the heartbeat, which reports it as it does now.
+fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
+    let Ok(Some(leaf)) = state.leaf_certificate() else {
+        return false;
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
+}
+
+/// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
+/// trailer, or the Agent's own expired leaf.
 fn asks_to_join_again(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<LeafExpired>().is_some() {
+        return true;
+    }
     error.downcast_ref::<tonic::Status>().is_some_and(|status| {
         status
             .metadata()
@@ -7576,6 +7611,14 @@ mod join_probe_order {
                 "{step}"
             );
         }
+    }
+
+    // An expired leaf asks for a join again too, though no trailer can come back for it.
+    #[test]
+    fn an_expired_own_leaf_asks_to_join_again() {
+        assert!(super::asks_to_join_again(&anyhow::Error::new(
+            super::LeafExpired
+        )));
     }
 
     #[test]
