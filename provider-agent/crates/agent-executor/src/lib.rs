@@ -2399,6 +2399,16 @@ impl ContainerEngine for BollardEngine {
             pids_limit: Some(spec.pids_limit),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
+            // A managed PostgreSQL image's entrypoint starts as root: it prepares its run folders and the data
+            // volume's owner, then drops to its own user. Those four capabilities are granted to such a
+            // container only; every other workload keeps none.
+            cap_add: (spec.labels.get("openinfra.kind").map(String::as_str)
+                == Some("managed-postgres"))
+            .then(|| {
+                ["CHOWN", "FOWNER", "SETUID", "SETGID"]
+                    .map(String::from)
+                    .to_vec()
+            }),
             readonly_paths: Some(READONLY_PATHS.map(String::from).to_vec()),
             init: Some(true),
             // Issue #174: replaces implicit membership in Docker's
