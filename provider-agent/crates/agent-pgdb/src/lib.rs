@@ -381,6 +381,62 @@ pub async fn run_setup(
     }
 }
 
+/// What a database holds once its volume exists and before its setup run (FS9): nothing is started.
+pub struct PreparedDatabase {
+    pub setup: ContainerSpec,
+    pub serving: ContainerSpec,
+    pub volume_name: String,
+    pub workload_id: Uuid,
+}
+
+/// Runs the setup of a prepared database. The init folder is erased whatever the outcome.
+pub async fn run_prepared_setup(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    prepared: &PreparedDatabase,
+) -> Result<(), PgError> {
+    let run = run_setup(
+        engine,
+        &prepared.setup,
+        &prepared.volume_name,
+        SETUP_TIME_LIMIT,
+    )
+    .await;
+    let _ = store.erase(&database_init_secret_key(prepared.workload_id));
+    run
+}
+
+/// Provisions a database with the operation lock released for its setup run (FS9, FS10); see
+/// `create_database_stepped`.
+#[allow(clippy::too_many_arguments)]
+pub async fn provision_with_material_stepped<'a>(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    spec: &PgSpec,
+    password: &str,
+    placement: &Placement,
+    material: &[SecretFile],
+    lock: Option<&'a tokio::sync::Mutex<()>>,
+    guard: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
+    recheck: &(dyn Fn() -> Result<(), PgError> + Sync),
+) -> Result<PgInstance, PgError> {
+    validate_image(&spec.image)?;
+    validate_ident("username", &spec.username)?;
+    validate_ident("database", &spec.database)?;
+    create_database_stepped(
+        engine, store, spec, password, placement, material, lock, guard, recheck,
+    )
+    .await
+}
+
+/// Creates the serving container of a database whose setup has completed; nothing else is started.
+pub async fn finish_prepared(
+    engine: &dyn ContainerEngine,
+    prepared: &PreparedDatabase,
+) -> Result<String, PgError> {
+    Ok(engine.create(&prepared.serving).await?)
+}
+
 /// The one-shot setup run of a database: the image's own `docker-enforce-initdb.sh` with the server's
 /// arguments, no network, no published port, restart never. It exits 0 only once the init has finished.
 fn setup_container_spec(
@@ -592,6 +648,36 @@ async fn create_database(
     placement: &Placement,
     material: &[SecretFile],
 ) -> Result<PgInstance, PgError> {
+    let mut no_lock = None;
+    create_database_stepped(
+        engine,
+        store,
+        spec,
+        password,
+        placement,
+        material,
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+    )
+    .await
+}
+
+/// The create step, with the operation lock released for the setup run (FS9). `guard` holds the caller's lock
+/// when the call starts; it is dropped before the setup and taken again after it, and `recheck` then reads the
+/// state under the lock (FS10). Without a lock, both are no-ops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_database_stepped<'a>(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    spec: &PgSpec,
+    password: &str,
+    placement: &Placement,
+    material: &[SecretFile],
+    lock: Option<&'a tokio::sync::Mutex<()>>,
+    guard: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
+    recheck: &(dyn Fn() -> Result<(), PgError> + Sync),
+) -> Result<PgInstance, PgError> {
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }
@@ -674,20 +760,26 @@ async fn create_database(
             )],
         )
         .map_err(PgError::Engine)?;
+    let prepared = PreparedDatabase {
+        setup: setup_container_spec(spec, secrets_dir.clone(), init_dir, &network),
+        serving: container_spec(spec, secrets_dir, &network),
+        volume_name: spec.volume_name.clone(),
+        workload_id: spec.workload_id,
+    };
+    engine
+        .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
+        .await?;
     let outcome: Result<String, PgError> = async {
-        engine
-            .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
-            .await?;
-        // Setup first (design revision 2): a one-shot run with no network. The serving container is
-        // created only when that run exited 0; any other end refuses, and nothing is served.
-        let setup = setup_container_spec(spec, secrets_dir.clone(), init_dir, &network);
-        let run = run_setup(engine, &setup, &spec.volume_name, SETUP_TIME_LIMIT).await;
-        // The init folder goes whatever the outcome.
-        let _ = store.erase(&database_init_secret_key(spec.workload_id));
+        // FS9: a setup run can take its whole time limit; the operation lock is not held for it.
+        *guard = None;
+        let run = run_prepared_setup(engine, store, &prepared).await;
+        // FS10: back under the lock, the state is read again before the serving container is made.
+        if let Some(lock) = lock {
+            *guard = Some(lock.lock().await);
+        }
         run?;
-        Ok(engine
-            .create(&container_spec(spec, secrets_dir, &network))
-            .await?)
+        recheck()?;
+        finish_prepared(engine, &prepared).await
     }
     .await;
     match outcome {

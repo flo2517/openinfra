@@ -11,6 +11,9 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// The operation lock a test watches: whether it is free is recorded when the setup run waits.
+    probe_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    lock_free_during_setup: std::sync::atomic::AtomicBool,
     /// The init file as the setup run saw it (read when the run is created).
     setup_sql: Mutex<Option<String>>,
     /// The exit status the setup run reports (0 unless a test sets another).
@@ -89,6 +92,10 @@ impl ContainerEngine for FakeEngine {
         _timeout: std::time::Duration,
     ) -> Result<Option<i64>, ExecutorError> {
         self.calls.lock().unwrap().push("wait_setup".into());
+        if let Some(lock) = self.probe_lock.as_ref() {
+            self.lock_free_during_setup
+                .store(lock.try_lock().is_ok(), std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(Some(
             self.setup_exit.load(std::sync::atomic::Ordering::SeqCst),
         ))
@@ -4525,7 +4532,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
     );
 
     let left = Command::new("docker")
-        .args(["ps", "-a", "-q", "--filter", &format!("name=oi-setup-")])
+        .args(["ps", "-a", "-q", "--filter", &format!("name={tag}")])
         .output()
         .expect("docker runs");
     let left_text = String::from_utf8_lossy(&left.stdout).to_string();
@@ -4536,4 +4543,70 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
         left_text.trim().is_empty(),
         "no setup container is left: {left_text}"
     );
+}
+
+#[tokio::test]
+async fn a_recheck_that_refuses_after_the_setup_serves_nothing_and_the_lock_comes_back() {
+    // FS9/FS10: the stepped provision returns with the operation lock held again, and a recheck that refuses
+    // (the database was ended while its setup ran) creates no serving container.
+    let engine = FakeEngine::default();
+    let st = store("stepped-refuses");
+    let s = spec();
+    let lock = tokio::sync::Mutex::new(());
+    let mut guard = Some(lock.lock().await);
+    let refuse = || Err(PgError::Refused("ended meanwhile".into()));
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        Some(&lock),
+        &mut guard,
+        &refuse,
+    )
+    .await;
+    assert!(result.is_err(), "a refusing recheck refuses the database");
+    assert!(guard.is_some(), "the lock is taken back before the recheck");
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created.len(),
+        1,
+        "only the setup run was created; no serving container"
+    );
+    assert!(created[0].isolated);
+}
+
+#[tokio::test]
+async fn the_setup_run_is_outside_the_lock() {
+    // FS9: while the setup run is waiting, the operation lock is free for other work.
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let engine = FakeEngine {
+        probe_lock: Some(lock.clone()),
+        ..Default::default()
+    };
+    let st = store("stepped-free");
+    let s = spec();
+    let mut guard = Some(lock.lock().await);
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        Some(&*lock),
+        &mut guard,
+        &|| Ok(()),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        engine
+            .lock_free_during_setup
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the lock is free during the setup run"
+    );
+    assert!(guard.is_some(), "the lock is held again at the end");
 }

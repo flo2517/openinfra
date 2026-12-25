@@ -208,7 +208,7 @@ pub async fn place_with_material(
     };
     // DP33: a placement holds the operation lock, so a gate pass cannot start a container that a
     // withdraw or a placement is working on.
-    let _operation = match path.operations {
+    let mut guard = match path.operations {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
@@ -217,7 +217,9 @@ pub async fn place_with_material(
     let spec = spec_from_block(block, key, path.container_bytes)?;
     let observed = path.epochs.finalized()?;
     let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
-    fence.observe(observed, now_ms).map_err(PgError::Fenced)?;
+    fence
+        .observe(observed.clone(), now_ms)
+        .map_err(PgError::Fenced)?;
     // DP5: the record must name this Agent as the writer, or nothing is created.
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
@@ -307,8 +309,20 @@ pub async fn place_with_material(
     path.state
         .note_container_created(&key)
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
-    match crate::provision_with_material(engine, store, &spec, &password, &placement, material)
-        .await
+    // FS9/FS10: the setup run is outside the operation lock; back under it, the state is read again.
+    let recheck = || recheck_under_lock(path, &key, &observed);
+    match crate::provision_with_material_stepped(
+        engine,
+        store,
+        &spec,
+        &password,
+        &placement,
+        material,
+        path.operations,
+        &mut guard,
+        &recheck,
+    )
+    .await
     {
         Ok(instance) => {
             let mut record = record;
@@ -787,4 +801,33 @@ fn database_record(
         security_group_rules: None,
         security_groups_applied: false,
     }
+}
+
+/// FS10: after the setup run and the lock taken back, the record's phase, the finalized write fence (the
+/// writer and the epoch the placement started from) are read again. A database ended meanwhile is not served.
+fn recheck_under_lock(
+    path: &DatabasePath<'_>,
+    key: &str,
+    observed: &Observation<String>,
+) -> Result<(), PgError> {
+    use agent_core::local_state::WorkloadPhase;
+    let record = path
+        .state
+        .workload(key)
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
+    if !matches!(
+        record.phase,
+        WorkloadPhase::Provisioning | WorkloadPhase::Starting
+    ) {
+        return Err(PgError::Refused(
+            "the database was ended while its setup ran: nothing is served".into(),
+        ));
+    }
+    let again = path.epochs.finalized()?;
+    if again.writer != observed.writer || again.epoch != observed.epoch {
+        return Err(PgError::Refused(
+            "the write fence moved while the setup ran: nothing is served".into(),
+        ));
+    }
+    Ok(())
 }
