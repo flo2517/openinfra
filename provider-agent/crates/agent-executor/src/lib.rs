@@ -12697,6 +12697,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_container_running_before_the_observer_is_installed_is_told_once_on_resume() {
+        // SG78: a container already running when the Agent starts was deployed before the log
+        // observer existed. Installing it and resuming tells it once, and resuming again tells nothing new.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let plain = executor(engine.clone(), directory.path(), 2);
+        let request = numbered_request("45");
+        let workload = request.workload_id.clone();
+        plain.deploy(request).await.expect("deploy");
+        // The state is locked by one executor at a time: the restart is a new executor on the same state.
+        drop(plain);
+
+        let told = Arc::new(Told::default());
+        let installed = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        installed.resume_observer().expect("resume");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 1, "the running container is told once: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 45 ")),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_recreated_container_is_told_ended_then_running() {
         // SG44: Docker lost the container and the same delivery created another one. The observer
         // must not keep the old id: it is told the old container ended, then the new one running.
