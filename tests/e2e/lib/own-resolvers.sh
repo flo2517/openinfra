@@ -125,6 +125,28 @@ UB
   return 0
 }
 
+# own_publish_txt adds one TXT record to the local signed zone and serves it: the unsigned source
+# gets the record, the zone is signed again with the same keys (bad.<zone> is added after signing
+# and stays unsigned), and nsd is restarted on the new file. $1 is the full owner name, $2 the string.
+own_publish_txt() {
+  local owner="$1" txt="$2" dir="$own_resolvers_dir" zone="$own_zone" pid
+  printf '%s IN TXT "%s"\n' "$owner" "$txt" >>"$dir/zone/$zone.db" || return 1
+  (
+    cd "$dir/zone" || exit 1
+    dnssec-signzone -S -3 - -N increment -o "$zone" -f "$zone.signed" "$zone.db" >/dev/null || exit 1
+    printf 'bad IN TXT "v=oi4 h=1111"\n' >>"$zone.signed"
+  ) || return 1
+  pid="$(cat "$dir/nsd/nsd.pid" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
+  for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  nsd -c "$dir/nsd/nsd.conf" -d >>"$dir/nsd/stdout.log" 2>&1 &
+  for _ in $(seq 1 20); do
+    kdig +short @127.0.0.4 -p 5353 "$owner" TXT 2>/dev/null | grep -q . && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 # own_log_unbound_state prints what decides whether unbound may read its config: the user, the
 # directory's mode, the AppArmor profile and state, and the kernel's denied lines (if any).
 own_log_unbound_state() {
