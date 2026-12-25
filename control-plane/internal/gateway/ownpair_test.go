@@ -1,0 +1,176 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+// pairOf builds the pair of one customer's version 1 declaration and version 2 declaration of the
+// same lease: the version 1 one is signed with the customer's key, the version 2 one by the fixture.
+func pairOf(t *testing.T, f *ownFixture, name string, rev1, exp1, rev2, exp2 uint64) []byte {
+	t.Helper()
+	return pairFrom(t, f, name, signedV1(t, f, rev1, exp1), rev2, exp2)
+}
+
+// signedV1 signs one version 1 declaration of the fixture's customer, once: the signature is
+// randomised, so the digest of a declaration is only the same for the one that was signed.
+func signedV1(t *testing.T, f *ownFixture, rev, exp uint64) IngressDeclaration {
+	t.Helper()
+	d1, err := Sign(f.priv, IngressDeclaration{Label: "shop", Lease: 7, Port: 8443, Genesis: f.genesis,
+		Gateway: f.gateway, Revision: rev, Expiry: exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d1
+}
+
+func pairFrom(t *testing.T, f *ownFixture, name string, d1 IngressDeclaration, rev2, exp2 uint64) []byte {
+	t.Helper()
+	v2 := f.declarationExpiring(t, name, 7, rev2, exp2)
+	body, err := EncodeOwnPair(wireOf(d1), v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func postTo(t *testing.T, h http.Handler, path string, body []byte) int {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)))
+	return rec.Code
+}
+
+func TestAPairIsFramedStrictly(t *testing.T) {
+	b, err := EncodeOwnPair([]byte("one"), []byte("two"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, v2, err := DecodeOwnPair(b)
+	if err != nil || string(v1) != "one" || string(v2) != "two" {
+		t.Fatalf("round trip: %q %q %v", v1, v2, err)
+	}
+	for name, bad := range map[string][]byte{
+		"short":           b[:5],
+		"trailing":        append(append([]byte{}, b...), 0),
+		"no second part":  b[:4+3],
+		"huge first part": {0xff, 0xff, 0xff, 0xff},
+	} {
+		if _, _, err := DecodeOwnPair(bad); err == nil {
+			t.Fatalf("%s pair was accepted", name)
+		}
+	}
+}
+
+// With the feature off the pair route does not exist, and a name opens by its version 2 alone as
+// it always did.
+func TestThePairRouteIsAbsentWhileThePairFeatureIsOff(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	body := pairOf(t, f, "shop.example.com", 1, 5000, 1, 5000)
+	if code := postTo(t, in.Handler(), "/v2/pair", body); code != http.StatusNotFound {
+		t.Fatalf("pair with the feature off: want 404, got %d", code)
+	}
+}
+
+// With the feature on, a name opens with the digest of its version 1 declaration, and ends with
+// the earlier of its two expiries.
+func TestAPairOpensTheNameWithItsVersionOneDigest(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	d1 := signedV1(t, f, 1, 4000)
+	want, err := DeclarationDigest(d1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairFrom(t, f, name, d1, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	digest, _, expiry, ok := in.OwnDeclaration(name, 7)
+	if !ok {
+		t.Fatal("the name is not open after its pair")
+	}
+	if digest != want {
+		t.Fatal("the name opened with another digest than its version 1 declaration")
+	}
+	if expiry != 4000 {
+		t.Fatalf("the name ends at %d, want the earlier expiry 4000", expiry)
+	}
+}
+
+// A version 2 declaration alone does not open a name while a version 1 is not held for its lease.
+func TestAVersionTwoAloneWaitsForAVersionOne(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := ownPost(t, in.Handler(), f.declaration(t, name, 7, 1)); code != http.StatusAccepted {
+		t.Fatalf("v2 alone with no version 1: want 202, got %d", code)
+	}
+	if _, _, _, ok := in.OwnDeclaration(name, 7); ok {
+		t.Fatal("a name opened without a version 1 declaration")
+	}
+}
+
+// A withdrawal of the version 1 declaration closes the lease's names and keeps the revision
+// floor: an older version 1 is refused afterwards.
+func TestAVersionOneWithdrawalClosesTheNamesAndKeepsTheFloor(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4000, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 3, 100, 3, 5000)); code != http.StatusAccepted {
+		t.Fatalf("withdrawal: want 202, got %d", code)
+	}
+	if _, _, _, ok := in.OwnDeclaration(name, 7); ok {
+		t.Fatal("the name is still open after the withdrawal of its version 1 declaration")
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 1, 4000, 1, 5000)); code != http.StatusConflict {
+		t.Fatalf("an older version 1 after the withdrawal: want 409, got %d", code)
+	}
+}
+
+// A renewal with a newer digest keeps the one it replaces, and both survive a restart: a renewal
+// that lands during a restart still finds the digest the Agent may hold.
+func TestBothVersionOneDigestsSurviveARestart(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	f.statePath = t.TempDir() + "/own-state.json"
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	old := signedV1(t, f, 1, 4000)
+	oldDigest, err := DeclarationDigest(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairFrom(t, f, name, old, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("first pair: want 204, got %d", code)
+	}
+	renewed := signedV1(t, f, 2, 9000)
+	newDigest, err := DeclarationDigest(renewed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairFrom(t, f, name, renewed, 2, 9000)); code != http.StatusNoContent {
+		t.Fatalf("renewal: want 204, got %d", code)
+	}
+	back := f.intake(t, true)
+	rec, ok := back.v1[7]
+	if !ok {
+		t.Fatal("the version 1 declaration did not survive the restart")
+	}
+	if rec.Digest != hexOf(newDigest) || rec.Prev != hexOf(oldDigest) || rec.PrevExpiry != 4000 {
+		t.Fatalf("after restart: digest %s prev %s (%d), want the renewed digest and the old one until 4000",
+			rec.Digest, rec.Prev, rec.PrevExpiry)
+	}
+}
+
+func hexOf(b [32]byte) string { return hex.EncodeToString(b[:]) }
