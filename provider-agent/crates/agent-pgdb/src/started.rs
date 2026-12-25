@@ -92,7 +92,11 @@ impl ContainerEngine for GuardedEngine {
         self.inner.inspect(container_id).await
     }
 
-    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+    async fn made_for(
+        &self,
+        name: &str,
+        workload_id: &str,
+    ) -> Result<Option<String>, ExecutorError> {
         self.inner.made_for(name, workload_id).await
     }
 
@@ -162,6 +166,17 @@ impl ContainerEngine for GuardedEngine {
         self.inner.ensure_tenant_network(grant).await
     }
 
+    async fn tenant_network_subnet(
+        &self,
+        network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        self.inner.tenant_network_subnet(network).await
+    }
+
+    async fn container_tenant_subnet(&self, container_id: &str) -> Result<String, ExecutorError> {
+        self.inner.container_tenant_subnet(container_id).await
+    }
+
     async fn remove_tenant_network(&self, tenant: TenantAccount) -> Result<(), ExecutorError> {
         self.inner.remove_tenant_network(tenant).await
     }
@@ -180,6 +195,10 @@ impl ContainerEngine for GuardedEngine {
         size_bytes: Option<i64>,
     ) -> Result<(), ExecutorError> {
         self.inner.ensure_volume(name, size_bytes).await
+    }
+
+    async fn kept_volumes(&self) -> Result<Vec<String>, ExecutorError> {
+        self.inner.kept_volumes().await
     }
 
     async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {

@@ -222,9 +222,11 @@ impl FinalityTracker {
 /// Amendment 6); this Agent never signed it. 42/27 -> 43/27: a validator's
 /// suspension follows its account (ADR-018 Amendment 1); no call changes.
 /// 43/27 -> 44/28: storage commitments and the validators' service addresses
-/// (ADR-080); this Agent signs none of their calls yet.
-pub const EXPECTED_SPEC_VERSION: u32 = 44;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 28;
+/// (ADR-080); this Agent signs none of their calls yet. 44/28 -> 45/29: a
+/// dispute ruling names the score (ADR-018 Amendment 2) and an ended lease says
+/// why (ADR-045 Amendment 10); no call this Agent signs changes.
+pub const EXPECTED_SPEC_VERSION: u32 = 45;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

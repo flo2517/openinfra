@@ -99,7 +99,7 @@ func (p *GRPCPeer) Answer(ctx context.Context, q RepairQuery) (queuestore.Repair
 		return queuestore.RepairAnswer{}, false, err
 	}
 	if !resp.Found {
-		return queuestore.RepairAnswer{}, false, nil
+		return queuestore.RepairAnswer{Expired: resp.Expired}, false, nil
 	}
 	var a queuestore.RepairAnswer
 	copy(a.Key[:], resp.ReplicaKey)

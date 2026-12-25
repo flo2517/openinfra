@@ -64,10 +64,12 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
-/// VH37: the key of the VM settings record in the database.
+const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
+const LEASE_CONSUMER_TREE: &str = "lease_consumers";
+/// the key of the VM settings record in the database.
 const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
 
-/// VH37: the VM settings a VM's uid, address and folder come from.
+/// the VM settings a VM's uid, address and folder come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmSettingsRecord {
     pub id_range: Option<String>,
@@ -96,6 +98,12 @@ const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP76: a database whose container was ever created. Kept apart from the retention entries.
 const CREATED_TREE: &str = "database-container-created-v1";
+/// The mesh role of a container, from the signed spec at its deploy (ADR-058 Amendment 6, point 6). Key = workload id;
+/// value = one byte (see `MeshRoleRecord`). A record without a value predates the role.
+const MESH_ROLE_TREE: &str = "mesh-role-v1";
+/// A managed database whose first start completed on this Agent. Key = workload id. Read from disk each pass,
+/// so a restarted Agent keeps the flag and its server stays ready only if this record is there.
+const DATABASE_STARTED_TREE: &str = "database-started-v1";
 /// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
 const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
@@ -107,6 +115,8 @@ const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    #[error("the mesh role stored for workload {0} cannot be read")]
+    CorruptMeshRole(String),
     #[error("a rotation binding is stored under a key that is not a lease id")]
     CorruptRotationKey,
     #[error("a different rotation binding is already stored for lease {0}")]
@@ -301,6 +311,36 @@ pub struct SecurityGroupRule {
     pub port_range_min: Option<u16>,
     pub port_range_max: Option<u16>,
     pub remote_ip_prefix: String,
+}
+
+/// The mesh role the Agent recorded for a container from its signed spec (ADR-058 Amendment 6, point 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshRoleRecord {
+    /// An ordinary workload of a tenant.
+    Workload,
+    /// A managed database's server container, which may be attached only once it is ready.
+    DatabaseServer,
+    /// A database's helper container (init, backup, probe): never attached.
+    DatabaseHelper,
+}
+
+impl MeshRoleRecord {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Workload => 1,
+            Self::DatabaseServer => 2,
+            Self::DatabaseHelper => 3,
+        }
+    }
+
+    fn from_byte(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [1] => Some(Self::Workload),
+            [2] => Some(Self::DatabaseServer),
+            [3] => Some(Self::DatabaseHelper),
+            _ => None,
+        }
+    }
 }
 
 /// The new end of a lease, and whether it moved for the first time.
@@ -506,7 +546,7 @@ impl WorkloadRecord {
     pub fn holds_slot(&self) -> bool {
         self.phase.consumes_capacity()
             || (self.phase == WorkloadPhase::Failed && self.container_id.is_some())
-            // VH34: a Lost VM still has a handle until its lease ends; its VMM may run and its
+            // a Lost VM still has a handle until its lease ends; its VMM may run and its
             // disk is still on the host, so it keeps its slot and its disk reservation.
             || (self.phase == WorkloadPhase::Lost && self.vm_handle.is_some())
     }
@@ -738,6 +778,28 @@ fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// ADR-034 §1/§7: the Docker named volume backing a Cinder block volume
+/// is named deterministically from the Cinder `volume_id` (always a
+/// UUID -- validated in `DockerExecutor::deployment` before this is ever
+/// called), so repeated calls -- a retried `deploy()`, or a fresh
+/// `ensure_volume` on every deploy that references it -- always resolve
+/// to the exact same Docker volume name for the same Cinder volume,
+/// without a separate mapping table anywhere in this crate. Prefixed to
+/// make it obviously OpenInfra-managed among unrelated Docker volumes on
+/// the same host, the same convention `ContainerSpec::name`'s
+/// `openinfra-{workload_id}` already uses.
+pub fn docker_volume_name(volume_id: &str) -> String {
+    format!("{VOLUME_NAME_PREFIX}{volume_id}")
+}
+
+/// What every name made by [`docker_volume_name`] starts with.
+pub const VOLUME_NAME_PREFIX: &str = "openinfra-volume-";
+
+/// A stored account. One of another length is not one: it names nobody.
+fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
+    Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
@@ -759,6 +821,10 @@ pub struct LocalState {
     retired: sled::Tree,
     running_since: sled::Tree,
     given_up: sled::Tree,
+    /// Volume name to the consumer account of the lease it was created under.
+    volume_consumers: sled::Tree,
+    /// Lease id to the consumer account a verification read from the chain.
+    lease_consumers: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
     kept: sled::Tree,
@@ -768,6 +834,8 @@ pub struct LocalState {
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
     created: sled::Tree,
+    mesh_roles: sled::Tree,
+    database_started: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
@@ -805,6 +873,8 @@ impl LocalState {
         let retired = database.open_tree(RETIRED_TREE)?;
         let running_since = database.open_tree(RUNNING_SINCE_TREE)?;
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
+        let volume_consumers = database.open_tree(VOLUME_CONSUMER_TREE)?;
+        let lease_consumers = database.open_tree(LEASE_CONSUMER_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
         let kept = database.open_tree(KEPT_TREE)?;
@@ -813,6 +883,8 @@ impl LocalState {
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let created = database.open_tree(CREATED_TREE)?;
+        let mesh_roles = database.open_tree(MESH_ROLE_TREE)?;
+        let database_started = database.open_tree(DATABASE_STARTED_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
@@ -835,6 +907,8 @@ impl LocalState {
             retired,
             running_since,
             given_up,
+            volume_consumers,
+            lease_consumers,
             payouts,
             adopted,
             kept,
@@ -844,6 +918,8 @@ impl LocalState {
             chain: RwLock::new(ChainScope::Off),
             retention,
             created,
+            mesh_roles,
+            database_started,
             unowned,
             gate_stops,
             group_claims,
@@ -1689,7 +1765,7 @@ impl LocalState {
         Ok(true)
     }
 
-    /// VH37: the VM settings the VMs were started under (the uid range, the subnet and the sockets
+    /// the VM settings the VMs were started under (the uid range, the subnet and the sockets
     /// folder). A VM's uid, address and folder come from them, so a change while a VM is not
     /// stopped is refused at start.
     pub fn vm_settings(&self) -> Result<Option<VmSettingsRecord>, LocalStateError> {
@@ -1699,7 +1775,7 @@ impl LocalState {
         }
     }
 
-    /// VH37: records the VM settings this Agent starts its VMs under.
+    /// records the VM settings this Agent starts its VMs under.
     pub fn store_vm_settings(&self, record: &VmSettingsRecord) -> Result<(), LocalStateError> {
         self.database
             .insert(VM_SETTINGS_KEY, serde_json::to_vec(record)?)?;
@@ -1736,6 +1812,68 @@ impl LocalState {
 
     pub fn is_given_up(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.given_up.contains_key(workload_id.as_bytes())?)
+    }
+
+    /// The consumer account a volume was created for.
+    pub fn volume_consumer(&self, volume_name: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        account(self.volume_consumers.get(volume_name.as_bytes())?)
+    }
+
+    /// Records `consumer` as the volume's account, unless it has one. Returns
+    /// whether the volume is now `consumer`'s.
+    pub fn claim_volume(
+        &self,
+        volume_name: &str,
+        consumer: [u8; 32],
+    ) -> Result<bool, LocalStateError> {
+        let claimed = self.volume_consumers.compare_and_swap(
+            volume_name.as_bytes(),
+            None::<&[u8]>,
+            Some(&consumer[..]),
+        )?;
+        self.volume_consumers.flush()?;
+        Ok(match claimed {
+            Ok(()) => true,
+            Err(held) => held.current.as_deref() == Some(&consumer[..]),
+        })
+    }
+
+    /// The volumes recorded as `consumer`'s.
+    pub fn volumes_of(&self, consumer: [u8; 32]) -> Result<Vec<String>, LocalStateError> {
+        let mut names = Vec::new();
+        for entry in self.volume_consumers.iter() {
+            let (name, account) = entry?;
+            if account.as_ref() == consumer {
+                names.push(String::from_utf8_lossy(&name).into_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    /// For a deleted volume.
+    pub fn forget_volume(&self, volume_name: &str) -> Result<(), LocalStateError> {
+        self.volume_consumers.remove(volume_name.as_bytes())?;
+        self.volume_consumers.flush()?;
+        Ok(())
+    }
+
+    /// The consumer account of a lease, as a verification read it from the chain.
+    pub fn note_lease_consumer(
+        &self,
+        lease_id: &str,
+        consumer: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        self.lease_consumers
+            .insert(self.lease_key(lease_id.as_bytes())?, &consumer[..])?;
+        self.lease_consumers.flush()?;
+        Ok(())
+    }
+
+    pub fn lease_consumer(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        account(
+            self.lease_consumers
+                .get(self.lease_key(lease_id.as_bytes())?)?,
+        )
     }
 
     /// Forgets a wait that has not sent anything yet: the workload runs again.
@@ -2088,6 +2226,46 @@ impl LocalState {
         Ok(())
     }
 
+    /// Records the mesh role of a workload's container. Written at the deploy, from the signed spec.
+    pub fn set_mesh_role(
+        &self,
+        workload_id: &str,
+        role: MeshRoleRecord,
+    ) -> Result<(), LocalStateError> {
+        self.mesh_roles
+            .insert(workload_id.as_bytes(), &[role.byte()][..])?;
+        self.mesh_roles.flush()?;
+        Ok(())
+    }
+
+    /// Records that a managed database's first start completed.
+    pub fn note_database_started(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.database_started
+            .insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.database_started.flush()?;
+        Ok(())
+    }
+
+    /// Whether a managed database's first start completed on this Agent, as the disk holds it now.
+    pub fn database_started(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        match self.database_started.get(workload_id.as_bytes())? {
+            None => Ok(false),
+            Some(bytes) if bytes.as_ref() == [1u8] => Ok(true),
+            Some(_) => Err(LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
+    }
+
+    /// The stored mesh role. `Ok(None)` for a record written before roles existed; `Err` when the stored
+    /// value cannot be read, which the mesh must treat as unknown (never attached).
+    pub fn mesh_role(&self, workload_id: &str) -> Result<Option<MeshRoleRecord>, LocalStateError> {
+        match self.mesh_roles.get(workload_id.as_bytes())? {
+            None => Ok(None),
+            Some(bytes) => MeshRoleRecord::from_byte(&bytes)
+                .map(Some)
+                .ok_or_else(|| LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
+    }
+
     /// DP76: whether a container was ever created for this database on this Agent.
     pub fn container_was_created(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.created.get(workload_id.as_bytes())?.is_some())
@@ -2203,28 +2381,19 @@ impl LocalState {
         let anchor = entry
             .chain_until
             .map(|until| until - entry.chain_period_secs);
-        let mut period = if ran || entry.chain_period_secs > 0 {
+        // The period comes from the chain's own reading, not from the host's clock: an anchored date is then
+        // the later of the chain's reading plus the period and the host's deadline (see anchor_volume_chain).
+        let period = if ran || entry.chain_period_secs > 0 {
             DATABASE_VOLUME_RETENTION_SECS
         } else {
             0
         };
-        // When the host's deadline is further off than the period (a lease that ends late, then a dispute),
-        // the chain's period is moved to the same date, so both clocks hold the volume to the same date.
-        if ran {
-            let host_now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let host_until = entry.retained_until.unwrap_or(until_if_unset);
-            let host_left = host_until.saturating_sub(host_now);
-            if host_left > period {
-                period = host_left;
-            }
-        }
         if period > entry.chain_period_secs {
             entry.chain_period_secs = period;
             if let Some(anchor) = anchor {
-                entry.chain_until = Some(anchor.saturating_add(period));
+                let by_period = anchor.saturating_add(period);
+                let by_host = entry.retained_until.unwrap_or(i64::MIN);
+                entry.chain_until = Some(by_period.max(by_host));
             }
         }
         self.retention
@@ -2252,7 +2421,11 @@ impl LocalState {
         };
         let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
         if entry.chain_until.is_none() {
-            entry.chain_until = Some(chain_now.saturating_add(entry.chain_period_secs));
+            // The chain's date is never earlier than the host's deadline, so the host's clock cannot make the
+            // volume go before the chain has agreed to it.
+            let by_period = chain_now.saturating_add(entry.chain_period_secs);
+            let by_host = entry.retained_until.unwrap_or(i64::MIN);
+            entry.chain_until = Some(by_period.max(by_host));
             self.retention
                 .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
             self.retention.flush()?;
@@ -3318,7 +3491,7 @@ mod tests {
 
     #[test]
     fn a_lost_vm_with_a_handle_keeps_its_capacity_slot() {
-        // VH34: a Lost VM whose handle is still recorded may still run, so it holds the VM
+        // a Lost VM whose handle is still recorded may still run, so it holds the VM
         // ceiling. A Lost VM with no handle holds nothing.
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
@@ -4310,10 +4483,127 @@ mod end_retention_tests {
             .into_iter()
             .find(|(entry_id, _)| entry_id == id)
             .expect("entry");
+        // The anchor is the host's deadline (1_000), which is later than the chain reading plus its zero period.
+        assert_eq!(
+            entry.chain_until,
+            Some(1_000 + DATABASE_VOLUME_RETENTION_SECS),
+            "the chain clock keeps the period from the later of its reading and the host's deadline"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The period comes from the chain's reading, not the host's clock: a database whose host deadline is 97 days
+    /// after the chain's reading keeps its volume 97 days from that reading, whatever the host's clock says.
+    #[test]
+    fn the_chain_period_does_not_come_from_the_host_clock() {
+        const DAY: i64 = 86_400;
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000006";
+        let chain_now = 1_000_000;
+        assert!(state
+            .end_database_retention(id, Some([7u8; 32]), true, chain_now + 97 * DAY)
+            .expect("ran end"));
+        let entry = state
+            .anchor_volume_chain(id, chain_now)
+            .expect("anchor")
+            .expect("entry");
+        assert_eq!(entry.chain_until, Some(chain_now + 97 * DAY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clock skew, one direction: the host's clock is minutes ahead of the chain's reading. The volume goes
+    /// on the chain's date, which is the host's deadline, late and finite, never early and never never.
+    #[test]
+    fn a_host_clock_ahead_of_the_chain_wipes_late_and_finite() {
+        const MINUTE: i64 = 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000007";
+        let deadline = now + 3_600 + DATABASE_VOLUME_RETENTION_SECS;
+        assert!(state
+            .end_database_retention(id, Some([8u8; 32]), true, deadline)
+            .expect("ran end"));
+        let chain_now = now - 5 * MINUTE;
+        let entry = state
+            .anchor_volume_chain(id, chain_now)
+            .expect("anchor")
+            .expect("entry");
+        let until = entry.chain_until.expect("a finite chain date");
+        assert!(
+            until >= deadline,
+            "the volume would go before the host's deadline"
+        );
+        assert!(
+            until <= deadline + 5 * MINUTE,
+            "the chain date is later than the host's deadline by more than the skew"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clock skew, the other direction: the chain's reading is minutes ahead of the host's clock, and the
+    /// host's deadline is soon. The chain's own period counts from its reading, so the wipe is finite too.
+    #[test]
+    fn a_chain_reading_ahead_of_the_host_wipes_on_its_own_period() {
+        const MINUTE: i64 = 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000008";
+        assert!(state
+            .end_database_retention(id, Some([9u8; 32]), true, now + 3_600)
+            .expect("ran end"));
+        let chain_now = now + 5 * MINUTE;
+        let entry = state
+            .anchor_volume_chain(id, chain_now)
+            .expect("anchor")
+            .expect("entry");
+        assert_eq!(
+            entry.chain_until,
+            Some(chain_now + DATABASE_VOLUME_RETENTION_SECS),
+            "the chain's own period counts from its reading, not from the host's clock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chain's date is never earlier than the host's deadline: an anchor takes the later of the chain
+    /// reading plus its period and the host's deadline.
+    #[test]
+    fn the_chain_anchor_is_never_before_the_host_deadline() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let late = "pgdb-00000000-0000-0000-0000-000000000004";
+        assert!(state
+            .end_database_retention(late, Some([5u8; 32]), true, 9_000_000)
+            .expect("ran end"));
+        let entry = state
+            .anchor_volume_chain(late, 100)
+            .expect("anchor")
+            .expect("entry");
+        assert_eq!(
+            entry.chain_until,
+            Some(9_000_000),
+            "the host's later deadline is the chain's date"
+        );
+        let early = "pgdb-00000000-0000-0000-0000-000000000005";
+        assert!(state
+            .end_database_retention(early, Some([6u8; 32]), true, 200)
+            .expect("ran end"));
+        let entry = state
+            .anchor_volume_chain(early, 100)
+            .expect("anchor")
+            .expect("entry");
         assert_eq!(
             entry.chain_until,
             Some(100 + DATABASE_VOLUME_RETENTION_SECS),
-            "the chain clock keeps the zero period it was anchored with"
+            "the chain reading plus its period is later than the host's deadline"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4407,5 +4697,46 @@ mod end_retention_tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         )
+    }
+}
+
+#[cfg(test)]
+mod mesh_role_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_role_and_the_first_start_survive_a_reopen() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "0b5e3f2a-0000-4000-8000-000000000042";
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            assert_eq!(state.mesh_role(id).expect("read"), None);
+            assert!(!state.database_started(id).expect("read"));
+            state
+                .set_mesh_role(id, MeshRoleRecord::DatabaseServer)
+                .expect("write role");
+            state.note_database_started(id).expect("note start");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen state");
+        assert_eq!(
+            state.mesh_role(id).expect("read"),
+            Some(MeshRoleRecord::DatabaseServer)
+        );
+        assert!(state.database_started(id).expect("read"));
+    }
+
+    #[test]
+    fn an_unreadable_stored_role_is_an_error_not_a_role() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "0b5e3f2a-0000-4000-8000-000000000043";
+        let state = LocalState::open(directory.path()).expect("open state");
+        state
+            .mesh_roles
+            .insert(id.as_bytes(), &[9u8][..])
+            .expect("insert");
+        assert!(matches!(
+            state.mesh_role(id),
+            Err(LocalStateError::CorruptMeshRole(_))
+        ));
     }
 }

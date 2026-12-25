@@ -115,7 +115,7 @@ type OnChainScheduler interface {
 
 type AgentDispatcher interface {
 	DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error)
-	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error
+	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error
 }
 
 // DeploymentReconciler queries authoritative Agent state before replaying a
@@ -465,12 +465,9 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// ADR-034 §7 / issue #26 security review: populate
 		// DeployRequest.volumes from whatever Cinder volumes are
 		// currently attached to this workload. Meaningful only for a
-		// RUNTIME_CONTAINER workload (agent-executor's vm::VmExecutor
-		// ignores this field entirely, matching Runtime/VmSpec's own
-		// "ignored for a VM-flavored request" precedent above) but
-		// populated unconditionally here anyway -- simpler than
-		// branching on runtime, and harmless for a VM request since
-		// the Agent-side VM path never reads it.
+		// RUNTIME_CONTAINER workload. Populated whatever the runtime: the
+		// Agent refuses a VM request that carries volumes, so a VM never
+		// runs without the data somebody meant it to keep.
 		if w.volumes != nil {
 			attached, err := w.volumes.ListAttachedForWorkload(ctx, item.WorkloadID)
 			if err != nil {
@@ -586,7 +583,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		if err := w.dispatcher.StopAndConfirm(stopCtx, provider.RegisteredProvider, item.WorkloadID); err != nil {
+		if err := w.dispatcher.StopAndConfirm(stopCtx, provider.RegisteredProvider, item.WorkloadID, item.LeaseID); err != nil {
 			return w.retry(ctx, item, "AGENT_STOP_FAILED", err)
 		}
 		if w.overlay != nil {

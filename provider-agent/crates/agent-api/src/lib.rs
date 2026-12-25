@@ -55,7 +55,7 @@ use agent_core::local_state::UsageTotals;
 use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
-    local_state::{LocalState, LocalStateError},
+    local_state::{docker_volume_name, LocalState, LocalStateError},
     AgentConfig, ChainMode,
 };
 use agent_inventory::InventoryManager;
@@ -297,6 +297,11 @@ pub trait Executor: Send + Sync {
         Ok(false)
     }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
+    /// The lease of a workload that has no record here, as its container says.
+    /// The default knows none.
+    async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// `stop` for a lease whose term is over. A workload that runs is first
     /// marked, so that its signed STOPPED entry is written once the finalized
     /// chain shows the end (ADR-039 Amendment 7). The default marks nothing.
@@ -381,6 +386,9 @@ pub struct AgentGrpcServer {
     /// attestations. `None` when the Agent has not joined (no provider id), so
     /// nothing is attested.
     pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
+    /// How many Portal keys are pinned now. With several, a stop names its
+    /// lease. `None` counts as one.
+    pub pinned_portals: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -545,6 +553,93 @@ const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// The executor mounts a volume only for the account it was made for.
+    /// Keeps the account of this lease, and reads it for the records that
+    /// mounted a volume of this request before it was kept. A chain that
+    /// cannot be read asks the caller to try again.
+    async fn note_consumers(
+        &self,
+        chain: &dyn ChainVerifier,
+        req: &DeployRequest,
+        consumer: [u8; 32],
+        account: &[u8; 32],
+    ) -> Result<(), Status> {
+        let failed =
+            |error: LocalStateError| Status::internal(format!("local state failed: {error}"));
+        self.local_state
+            .note_lease_consumer(&req.lease_id, consumer)
+            .map_err(failed)?;
+        let asked: Vec<String> = req
+            .volumes
+            .iter()
+            .map(|volume| docker_volume_name(&volume.volume_id))
+            .collect();
+        if asked.is_empty() {
+            return Ok(());
+        }
+        for record in self.local_state.workloads().map_err(failed)? {
+            if record.tenant.is_some()
+                || !self.local_state.is_named(&record)
+                || !record
+                    .volume_mounts
+                    .iter()
+                    .any(|used| asked.contains(&used.volume_name))
+                || self
+                    .local_state
+                    .lease_consumer(&record.lease_id)
+                    .map_err(failed)?
+                    .is_some()
+            {
+                continue;
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                continue;
+            };
+            let lease = chain.read_lease(lease_id).await.map_err(|error| {
+                Status::unavailable(format!("could not read lease {lease_id}: {error}"))
+            })?;
+            if let Some(lease) = lease.filter(|lease| lease.provider == *account) {
+                self.local_state
+                    .note_lease_consumer(&record.lease_id, lease.consumer)
+                    .map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A stop is made under the workload's lease (ADR-064: several Portals may
+    /// serve one Agent). Another lease is refused, and so is none when several
+    /// Portal keys are pinned. Checked before anything is given up.
+    async fn check_stop_lease(&self, workload_id: &str, lease_id: &str) -> Result<(), Status> {
+        if lease_id.is_empty() {
+            if self
+                .pinned_portals
+                .as_ref()
+                .is_some_and(|count| count() > 1)
+            {
+                return Err(Status::failed_precondition(
+                    "name the workload's lease: this Agent serves several Portals",
+                ));
+            }
+            return Ok(());
+        }
+        let held = match self.local_state.workload(workload_id) {
+            Ok(record) => Some(record.lease_id),
+            Err(LocalStateError::WorkloadNotFound(_)) => self
+                .executor
+                .unrecorded_lease(workload_id)
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?,
+            Err(error) => return Err(Status::internal(error.to_string())),
+        };
+        if held.is_some_and(|held| !held.is_empty() && held != lease_id) {
+            return Err(Status::failed_precondition(
+                "the workload is held under another lease",
+            ));
+        }
+        Ok(())
+    }
+
     /// The chain this Agent's metering statements are for.
     async fn metering_genesis_hash(&self) -> Result<[u8; 32], Status> {
         let Some(chain) = self.chain.as_ref() else {
@@ -814,6 +909,9 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
             ));
         }
+        if let Err(message) = refuse_unmounted_volumes(request.get_ref()) {
+            return Err(Status::failed_precondition(message));
+        }
         // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
         if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
             return Err(Status::failed_precondition(message));
@@ -935,12 +1033,16 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     );
                     return Err(refusal.into_status(&req));
                 }
-                Ok(Ok(())) => {
+                Ok(Ok(consumer)) => {
                     info!(
                         lease_id = %req.lease_id,
                         workload_id = %req.workload_id,
                         "deploy passed chain verification (check 0 readiness + checks 1-4)"
                     );
+                    let noted = self.note_consumers(&**chain, &req, consumer, &account);
+                    tokio::time::timeout(timeout, noted)
+                        .await
+                        .map_err(|_| Status::unavailable("reading the chain timed out"))??;
                 }
             }
         }
@@ -1312,6 +1414,8 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         if req.workload_id.is_empty() || req.workload_id.len() > 64 {
             return Err(Status::invalid_argument("invalid workload id"));
         }
+        self.check_stop_lease(&req.workload_id, &req.lease_id)
+            .await?;
         // As for `stop_keeping_data`: no deployment that comes later, or that
         // was still waiting, starts it.
         self.local_state
@@ -1374,10 +1478,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<StopKeepingDataRequest>,
     ) -> Result<Response<StopKeepingDataResponse>, Status> {
-        let workload_id = request.into_inner().workload_id;
+        let StopKeepingDataRequest {
+            workload_id,
+            lease_id,
+        } = request.into_inner();
         if workload_id.is_empty() || workload_id.len() > 64 {
             return Err(Status::invalid_argument("invalid workload id"));
         }
+        self.check_stop_lease(&workload_id, &lease_id).await?;
         // Before the record is read: from here on, one that is missing stays so.
         self.local_state
             .give_up_workload(&workload_id)
@@ -1472,6 +1580,27 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 //     (verification_timeout_secs, default 10 s); expiry = refusal, never a
 //     hang and never a pass.
 // ---------------------------------------------------------------------------
+
+/// Volumes are mounted in a container only. With a VM, a function or a database they would be
+/// signed and then not mounted, and what the tenant meant to keep would be lost, so such a request
+/// is refused.
+pub(crate) fn refuse_unmounted_volumes(req: &DeployRequest) -> Result<(), String> {
+    if req.volumes.is_empty() {
+        return Ok(());
+    }
+    let what = if req.runtime == proto::Runtime::Vm as i32 {
+        "a VM"
+    } else if req.function.is_some() {
+        "a function"
+    } else if req.database.is_some() {
+        "a database"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "volumes are not mounted in {what}, so this DeployRequest is refused and nothing was created"
+    ))
+}
 
 /// What a deploy asks for, in the units of the escrow's usage limits: the
 /// committed definition's requirements, or the pushed limits where higher.
@@ -1667,7 +1796,7 @@ async fn run_predeploy_verification(
     local_state: &LocalState,
     req: &DeployRequest,
     account: &[u8; 32],
-) -> Result<(), PreDeployRefusal> {
+) -> Result<[u8; 32], PreDeployRefusal> {
     // -- Check 0: chain readiness (design §3.2) ----------------------------
     // Synced (a source without a finalized head refuses), runtime-version
     // exact-match, and the ADR-044 §5 lag gate. This is also what makes
@@ -1993,7 +2122,8 @@ async fn run_predeploy_verification(
         .expect_workload(&req.workload_id, &req.lease_id, lease.resource_hash)
         .map_err(|error| {
             PreDeployRefusal::VerificationError(format!("local state write failed: {error}"))
-        })
+        })?;
+    Ok(lease.consumer)
 }
 
 #[cfg(test)]
@@ -2142,6 +2272,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         };
         (server, dir)
     }
@@ -2254,6 +2385,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: Some(emitter),
+            pinned_portals: None,
         };
         (server, identity_dir)
     }
@@ -2438,6 +2570,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2468,6 +2601,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2482,6 +2616,84 @@ mod tests {
         assert_eq!(sent[0].subject_type, "PROVIDER_ATTESTED");
         assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
         assert_eq!(sent[0].sequence, 1);
+    }
+
+    /// Knows a container of lease 5 for any workload that has no record.
+    struct ForgottenContainer;
+
+    #[async_trait]
+    impl Executor for ForgottenContainer {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some("5".to_string()))
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
+            anyhow::bail!("not used")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<UsageSample> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_under_another_lease_is_refused_and_nothing_is_given_up() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) = attesting_server(Arc::new(ForgottenContainer), event_bus, events);
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            while let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        async fn stop(server: &AgentGrpcServer, workload_id: &str, lease_id: &str) -> tonic::Code {
+            provider_agent_service_server::ProviderAgentService::stop(
+                server,
+                Request::new(StopRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+            .await
+            .map_or_else(|status| status.code(), |_| tonic::Code::Ok)
+        }
+        let refused = tonic::Code::FailedPrecondition;
+
+        // A recorded workload, then one known only by its container.
+        for (workload_id, lease_id) in [("w1", "8"), ("forgotten", "6")] {
+            assert_eq!(stop(&server, workload_id, lease_id).await, refused);
+            let kept = provider_agent_service_server::ProviderAgentService::stop_keeping_data(
+                &server,
+                Request::new(StopKeepingDataRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(kept.expect_err("refused").code(), refused);
+            assert!(!server.local_state.is_given_up(workload_id).expect("read"));
+        }
+        // With one Portal key, a Control Plane that names no lease is still obeyed.
+        server.pinned_portals = Some(Arc::new(|| 2));
+        assert_eq!(stop(&server, "w1", "").await, refused);
+        assert!(!server.local_state.is_given_up("w1").expect("read"));
+        assert_eq!(stop(&server, "w1", "9").await, tonic::Code::Ok);
+        assert_eq!(stop(&server, "forgotten", "5").await, tonic::Code::Ok);
+        server.pinned_portals = Some(Arc::new(|| 1));
+        assert_eq!(stop(&server, "w1", "").await, tonic::Code::Ok);
     }
 
     #[tokio::test]
@@ -2506,6 +2718,7 @@ mod tests {
                 &server,
                 Request::new(StopKeepingDataRequest {
                     workload_id: workload_id.to_string(),
+                    ..Default::default()
                 }),
             )
         };
@@ -2561,7 +2774,10 @@ mod tests {
         let stop = |workload_id: String| {
             provider_agent_service_server::ProviderAgentService::stop(
                 &server,
-                Request::new(StopRequest { workload_id }),
+                Request::new(StopRequest {
+                    workload_id,
+                    ..Default::default()
+                }),
             )
         };
 
@@ -2591,6 +2807,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2620,6 +2837,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -2730,6 +2948,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_volumes_that_would_not_be_mounted() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let volumes = vec![proto::VolumeAttachment {
+            volume_id: "33333333-3333-3333-3333-333333333333".to_string(),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        let base = DeployRequest {
+            workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            lease_id: "1".to_string(),
+            image: "busybox:1.36".to_string(),
+            volumes,
+            ..Default::default()
+        };
+        let mut vm = base.clone();
+        vm.runtime = proto::Runtime::Vm as i32;
+        let mut function = base.clone();
+        function.function = Some(Default::default());
+        for (request, what) in [(vm, "a VM"), (function, "a function")] {
+            let status = server
+                .deploy(Request::new(request))
+                .await
+                .expect_err("the volumes would not be mounted");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                status.message().contains(&format!("not mounted in {what}")),
+                "{}",
+                status.message()
+            );
+        }
+        let mut database = base.clone();
+        database.database = Some(Default::default());
+        assert!(refuse_unmounted_volumes(&database).is_err());
+        assert!(refuse_unmounted_volumes(&base).is_ok());
+    }
+
+    #[tokio::test]
     async fn deploy_is_allowed_again_immediately_after_reconnecting() {
         let (identity, _dir) = test_identity();
         let (server, _dir) = test_server(identity);
@@ -2774,6 +3030,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         });
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
@@ -3685,6 +3942,7 @@ mod tests {
             confirmations,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         };
         (server, receiver, dir)
     }
@@ -3772,6 +4030,108 @@ mod tests {
             status.message()
         );
         // Strictly before the executor: the event bus was never touched.
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pushed_deploy_keeps_its_leases_consumer_and_reads_that_of_older_volumes() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        // The lease of a volume an older record mounts, and another provider's.
+        let older = Lease {
+            consumer: [0x33; 32],
+            ..lease_for(account, &definition, image)
+        };
+        chain.with_lease(5, &older);
+        let elsewhere = Lease {
+            provider: [0x44; 32],
+            ..older.clone()
+        };
+        chain.with_lease(6, &elsewhere);
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        for (workload_id, lease_id) in [("older", "5"), ("elsewhere", "6")] {
+            let mut record = workload_record(workload_id, lease_id, WorkloadPhase::Stopped);
+            record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+                volume_name: docker_volume_name("6f0e3f0a-0000-4000-8000-000000000000"),
+                mount_path: "/data".to_string(),
+                read_only: false,
+            }];
+            server
+                .local_state
+                .reserve_workload(&record, 8)
+                .expect("reserve");
+        }
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: "6f0e3f0a-0000-4000-8000-000000000000".to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+        let local_state = server.local_state.clone();
+        drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("deploy");
+
+        let kept = |lease_id| local_state.lease_consumer(lease_id).expect("read");
+        assert_eq!(kept("7"), Some([0x22; 32]));
+        assert_eq!(kept("5"), Some([0x33; 32]));
+        assert_eq!(kept("6"), None, "another provider's lease says nothing");
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_read_asks_for_another_try() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(codec::leases_storage_key(5), vec![0xff]);
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let volume_id = "6f0e3f0a-0000-4000-8000-000000000000";
+        let mut record = workload_record("older", "5", WorkloadPhase::Stopped);
+        record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+            volume_name: docker_volume_name(volume_id),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        server
+            .local_state
+            .reserve_workload(&record, 8)
+            .expect("reserve");
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: volume_id.to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+
+        let status = server
+            .deploy(Request::new(request))
+            .await
+            .expect_err("not now");
+
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
         assert!(receiver.try_recv().is_err());
     }
 

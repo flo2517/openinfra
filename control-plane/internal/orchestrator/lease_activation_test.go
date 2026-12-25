@@ -95,7 +95,7 @@ func (d *orderedDispatcher) DeployAndConfirm(context.Context, agentmanager.Regis
 	}
 	return "container", nil
 }
-func (d *orderedDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (d *orderedDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 

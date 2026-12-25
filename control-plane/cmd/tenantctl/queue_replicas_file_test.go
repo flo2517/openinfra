@@ -96,11 +96,11 @@ func TestReplicasFileIsLoopbackOnlyAndNeedsItsBundle(t *testing.T) {
 		return p
 	}
 	src := quorumSource{replicasPath: write("192.0.2.2:1", "192.0.2.2:2", "192.0.2.2:3", "192.0.2.2:4", "192.0.2.2:5")}
-	if _, err := src.replicasFor([][32]byte{}); err == nil || !strings.Contains(err.Error(), "loopback") {
+	if _, err := src.replicasFor([][32]byte{}, false); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("a remote address was accepted: %v", err)
 	}
 	dup := quorumSource{replicasPath: write("127.0.0.1:1", "127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5")}
-	if _, err := dup.replicasFor([][32]byte{}); err == nil || !strings.Contains(err.Error(), "listed twice") {
+	if _, err := dup.replicasFor([][32]byte{}, false); err == nil || !strings.Contains(err.Error(), "listed twice") {
 		t.Fatalf("one address for two replicas was accepted: %v", err)
 	}
 	var f queueFlags

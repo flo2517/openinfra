@@ -17,9 +17,11 @@ type stopAgent struct {
 	state     agentv1.GetWorkloadStatusResponse_State
 	statusErr error
 	asked     bool
+	lease     string
 }
 
-func (a *stopAgent) Stop(context.Context, *agentv1.StopRequest, ...grpc.CallOption) (*agentv1.StopResponse, error) {
+func (a *stopAgent) Stop(_ context.Context, request *agentv1.StopRequest, _ ...grpc.CallOption) (*agentv1.StopResponse, error) {
+	a.lease = request.GetLeaseId()
 	return a.stop, a.stopErr
 }
 
@@ -54,7 +56,10 @@ func TestStopAndConfirm(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			agent := tc.agent
-			err := stopAndConfirm(context.Background(), &agent, "workload")
+			err := stopAndConfirm(context.Background(), &agent, "workload", "7")
+			if agent.lease != "7" {
+				t.Fatalf("the stop names lease %q", agent.lease)
+			}
 			if (err == nil) != tc.stopped || agent.asked != tc.asked {
 				t.Fatalf("error %v, status asked %v", err, agent.asked)
 			}

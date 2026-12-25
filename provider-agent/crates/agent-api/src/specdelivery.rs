@@ -683,6 +683,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             ));
         }
 
+        // Before the function and database branches, which never mount a volume.
+        crate::refuse_unmounted_volumes(&request).map_err(|reason| {
+            DeployRefusal::from(format!("the spec's volumes are refused: {reason}"))
+        })?;
+
         // -- ADR-045 Amendment 5: a spec with a function block is a function, never
         // a workload. Returning here keeps it off the deploy path below.
         if let Some(block) = request.function.as_ref() {
@@ -2627,6 +2632,37 @@ mod tests {
         assert!(
             prepare.asked.lock().unwrap().is_empty(),
             "the layers are not read"
+        );
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_spec_with_volumes_and_a_function_block_is_refused() {
+        let request = DeployRequest {
+            workload_id: "tenant-wl-vol".to_string(),
+            image: "registry.example/app@sha256:abc".to_string(),
+            function: Some(Default::default()),
+            volumes: vec![crate::proto::VolumeAttachment {
+                volume_id: "33333333-3333-3333-3333-333333333333".to_string(),
+                mount_path: "/data".to_string(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("the volumes would not be mounted");
+        assert!(
+            refused.reason().contains("not mounted in a function"),
+            "{refused}"
         );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }

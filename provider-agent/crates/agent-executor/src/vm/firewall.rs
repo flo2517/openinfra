@@ -48,9 +48,9 @@ pub fn guard_teardown(slot: u32) -> String {
 }
 
 /// Whether the shared isolation table is loaded on this host, with the VMMs' uid rule for this
-/// Agent's own id range (VH23). The VM backend refuses to start without either: the table is loaded
+/// Agent's own id range. The VM backend refuses to start without either: the table is loaded
 /// by another process from its own environment, and without the rule the VMMs are not refused by uid.
-/// What the isolation table is, as the host shows it (VH56): the three answers are told apart,
+/// What the isolation table is, as the host shows it: the three answers are told apart,
 /// since only one of them means the table really is not there.
 #[derive(Debug)]
 pub enum IsolationState {
@@ -76,9 +76,18 @@ pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> Isolation
         Err(error) => return IsolationState::NoAnswer(format!("running nft: {error}")),
     };
     if !output.status.success() {
-        return IsolationState::Missing(format!(
-            "the isolation table {TABLE_NAME} is not loaded (run openinfra-agent network-policy apply first)"
-        ));
+        // A failed listing is a missing table only when nft answers at all: a missing table and
+        // a missing permission both exit non-zero, so the answer is asked for separately.
+        return match runner.run("nft", &["list".to_string(), "tables".to_string()]) {
+            Ok(tables) if tables.status.success() => IsolationState::Missing(format!(
+                "the isolation table {TABLE_NAME} is not loaded (run openinfra-agent network-policy apply first)"
+            )),
+            Ok(_) => IsolationState::NoAnswer(format!(
+                "nft cannot list the tables: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => IsolationState::NoAnswer(format!("running nft: {error}")),
+        };
     }
     let rule = format!("meta skuid {}-{}", vm_ids.start, vm_ids.end);
     if !String::from_utf8_lossy(&output.stdout).contains(&rule) {
@@ -87,6 +96,104 @@ pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> Isolation
         ));
     }
     IsolationState::Loaded
+}
+
+#[cfg(test)]
+mod isolation_state_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Output;
+    use std::sync::Mutex;
+
+    /// Canned answers for the two nft calls, in the order they are made.
+    struct Canned {
+        answers: Mutex<Vec<std::io::Result<Output>>>,
+    }
+
+    impl CommandRunner for Canned {
+        fn run(&self, _program: &str, _args: &[String]) -> std::io::Result<Output> {
+            let mut answers = self.answers.lock().expect("answers");
+            if answers.is_empty() {
+                return Err(std::io::Error::other("no canned answer left"));
+            }
+            answers.remove(0)
+        }
+    }
+
+    fn out(code: i32, stdout: &str) -> std::io::Result<Output> {
+        Ok(Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn ids() -> IdRange {
+        IdRange {
+            start: 61000,
+            end: 61007,
+        }
+    }
+
+    fn table_with_rule() -> String {
+        format!("table inet {TABLE_NAME} {{\n  meta skuid 61000-61007 reject\n}}\n")
+    }
+
+    #[test]
+    fn a_loaded_table_with_the_vm_rule_is_loaded() {
+        let runner = Canned {
+            answers: Mutex::new(vec![out(0, &table_with_rule())]),
+        };
+        assert!(matches!(
+            isolation_state(&runner, ids()),
+            IsolationState::Loaded
+        ));
+    }
+
+    #[test]
+    fn a_missing_table_that_nft_lists_without_it_is_missing() {
+        let runner = Canned {
+            answers: Mutex::new(vec![out(1, ""), out(0, "table ip nat {\n}\n")]),
+        };
+        assert!(matches!(
+            isolation_state(&runner, ids()),
+            IsolationState::Missing(_)
+        ));
+    }
+
+    #[test]
+    fn a_failed_nft_with_no_answer_is_no_answer_not_missing() {
+        // No table and no permission both exit 1; a listing of the tables that fails too is no answer.
+        let runner = Canned {
+            answers: Mutex::new(vec![out(1, ""), out(1, "")]),
+        };
+        assert!(matches!(
+            isolation_state(&runner, ids()),
+            IsolationState::NoAnswer(_)
+        ));
+    }
+
+    #[test]
+    fn an_nft_that_cannot_be_run_is_no_answer() {
+        let runner = Canned {
+            answers: Mutex::new(vec![Err(std::io::Error::other("no nft"))]),
+        };
+        assert!(matches!(
+            isolation_state(&runner, ids()),
+            IsolationState::NoAnswer(_)
+        ));
+    }
+
+    #[test]
+    fn a_table_without_this_agents_rule_is_missing() {
+        let runner = Canned {
+            answers: Mutex::new(vec![out(0, &format!("table inet {TABLE_NAME} {{\n}}\n"))]),
+        };
+        assert!(matches!(
+            isolation_state(&runner, ids()),
+            IsolationState::Missing(_)
+        ));
+    }
 }
 
 pub fn check_isolation_loaded(
@@ -178,7 +285,7 @@ mod tests {
         assert!(name.len() < 16);
     }
 
-    // VH23: the Agent refuses to start unless the loaded table carries this Agent's uid rule.
+    // the Agent refuses to start unless the loaded table carries this Agent's uid rule.
     struct Listing(Vec<u8>, bool);
 
     impl CommandRunner for Listing {

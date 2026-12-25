@@ -257,26 +257,26 @@ var ErrStopKeepingDataUnknown = errors.New("the Agent does not know the stop tha
 // StopKeepingData stops a workload for good and leaves its volumes on the
 // provider. It is safe to send twice. A workload the Agent does not know is
 // stopped.
-func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID, leaseID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID})
+	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID, LeaseId: leaseID})
 	return stopKeepingDataResult(response, err)
 }
 
 // StopAndDelete stops a workload for good, and the Agent deletes its volumes:
 // only for a stop its tenant asked for. It is safe to send twice, and a workload
 // the Agent does not know is stopped.
-func (c *Client) StopAndDelete(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+func (c *Client) StopAndDelete(ctx context.Context, provider RegisteredProvider, workloadID, leaseID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	response, err := client.Stop(ctx, &agentv1.StopRequest{WorkloadId: workloadID})
+	response, err := client.Stop(ctx, &agentv1.StopRequest{WorkloadId: workloadID, LeaseId: leaseID})
 	if err != nil {
 		return fmt.Errorf("stop workload on Agent: %w", err)
 	}
@@ -307,22 +307,22 @@ func stopKeepingDataResult(response *agentv1.StopKeepingDataResponse, err error)
 // StopAndConfirm is idempotent at the Agent boundary and returns only after
 // inspection reports the exact persisted workload container as completed, or
 // after an Agent that accepted the stop says it has no record of the workload.
-func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider, workloadID, leaseID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	return stopAndConfirm(ctx, client, workloadID)
+	return stopAndConfirm(ctx, client, workloadID, leaseID)
 }
 
 // stopAndConfirm stops and then reads the status on one connection. NotFound
 // means stopped only there: the Agent answers a Stop for a workload it has no
 // record of with success once no container of that workload runs. NotFound
 // alone says nothing, since a rebuilt Agent may have forgotten a container.
-func stopAndConfirm(ctx context.Context, client agentv1.ProviderAgentServiceClient, workloadID string) error {
+func stopAndConfirm(ctx context.Context, client agentv1.ProviderAgentServiceClient, workloadID, leaseID string) error {
 	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	response, err := client.Stop(stopCtx, &agentv1.StopRequest{WorkloadId: workloadID})
+	response, err := client.Stop(stopCtx, &agentv1.StopRequest{WorkloadId: workloadID, LeaseId: leaseID})
 	cancel()
 	if err != nil {
 		return fmt.Errorf("stop workload on Agent: %w", err)
