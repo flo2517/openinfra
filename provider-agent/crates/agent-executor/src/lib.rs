@@ -205,6 +205,9 @@ pub struct ContainerSpec {
     pub env: Vec<String>,
     /// Command override. Empty keeps the image's own command.
     pub cmd: Vec<String>,
+    /// The user the container runs as: a name in its image or a uid. None keeps the image's own user.
+    /// Set only by the Agent's database code, never from a request.
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +311,13 @@ pub trait ContainerEngine: Send + Sync {
     ) -> Result<Option<i64>, ExecutorError> {
         Err(ExecutorError::Engine(
             "this engine cannot wait for a container".to_string(),
+        ))
+    }
+    /// Sets the owner of a volume's root folder, from the host, before a container that runs as that owner
+    /// starts. The default refuses.
+    async fn chown_volume(&self, _volume: &str, _owner: u32) -> Result<(), ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot set a volume's owner".to_string(),
         ))
     }
     /// The last lines of a container's output, stdout and stderr together. The default refuses.
@@ -2141,6 +2151,7 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
         } else {
             Some(spec.cmd.clone())
         },
+        user: spec.user.clone(),
         host_config: Some(host_config),
         ..Default::default()
     }
@@ -2399,16 +2410,6 @@ impl ContainerEngine for BollardEngine {
             pids_limit: Some(spec.pids_limit),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
-            // A managed PostgreSQL image's entrypoint starts as root: it prepares its run folders and the data
-            // volume's owner, then drops to its own user. Those four capabilities are granted to such a
-            // container only; every other workload keeps none.
-            cap_add: (spec.labels.get("openinfra.kind").map(String::as_str)
-                == Some("managed-postgres"))
-            .then(|| {
-                ["CHOWN", "FOWNER", "SETUID", "SETGID"]
-                    .map(String::from)
-                    .to_vec()
-            }),
             readonly_paths: Some(READONLY_PATHS.map(String::from).to_vec()),
             init: Some(true),
             // Issue #174: replaces implicit membership in Docker's
@@ -2685,6 +2686,23 @@ impl ContainerEngine for BollardEngine {
             .host_config
             .and_then(|host| host.network_mode)
             .unwrap_or_default())
+    }
+
+    async fn chown_volume(&self, name: &str, owner: u32) -> Result<(), ExecutorError> {
+        let volume = self
+            .docker
+            .inspect_volume(name)
+            .await
+            .map_err(container_error)?;
+        let mountpoint = volume.mountpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            std::os::unix::fs::chown(&mountpoint, Some(owner), Some(owner))
+        })
+        .await
+        .map_err(|error| ExecutorError::Engine(error.to_string()))?
+        .map_err(|error| {
+            ExecutorError::Engine(format!("the volume's owner cannot be set: {error}"))
+        })
     }
 
     async fn log_tail(&self, container_id: &str, lines: usize) -> Result<String, ExecutorError> {
@@ -5365,6 +5383,7 @@ impl DockerExecutor {
                 secrets_dir: None,
                 init_dir: None,
                 isolated: false,
+                user: None,
                 gpu_device_ids: Vec::new(),
                 env: Vec::new(),
                 cmd: Vec::new(),
@@ -14475,6 +14494,7 @@ mod tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             gpu_device_ids: vec!["1".to_string()],
             env: Vec::new(),
             cmd: Vec::new(),
@@ -15539,6 +15559,7 @@ mod tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: Vec::new(),
             cmd,
             disk_quota: None,
@@ -20159,6 +20180,7 @@ mod tests {
                 secrets_dir: None,
                 init_dir: None,
                 isolated: false,
+                user: None,
                 env: Vec::new(),
                 cmd: Vec::new(),
                 disk_quota: None,
@@ -20243,6 +20265,7 @@ mod tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
@@ -20886,6 +20909,7 @@ mod container_config_tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
@@ -20916,6 +20940,7 @@ mod container_config_tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: vec!["A=1".to_string()],
             cmd: vec!["run".to_string()],
             disk_quota: None,
@@ -21965,5 +21990,66 @@ mod subnet_docker_tests {
             .await;
         let _ = engine.docker.remove_network(&network).await;
         assert_eq!(subnet.expect("the subnet"), "10.250.7.0/24");
+    }
+}
+
+#[cfg(test)]
+mod run_as_config_tests {
+    use super::*;
+
+    fn spec(label: Option<&str>, user: Option<&str>) -> ContainerSpec {
+        let mut labels = HashMap::new();
+        if let Some(kind) = label {
+            labels.insert("openinfra.kind".to_string(), kind.to_string());
+        }
+        ContainerSpec {
+            network: None,
+            name: "run-as-test".to_string(),
+            image: "example.invalid/image@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            labels,
+            memory_bytes: 64 * 1024 * 1024,
+            nano_cpus: 1_000_000_000,
+            pids_limit: 64,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+            init_dir: None,
+            isolated: false,
+            gpu_device_ids: Vec::new(),
+            env: Vec::new(),
+            cmd: Vec::new(),
+            user: user.map(String::from),
+            disk_quota: None,
+        }
+    }
+
+    fn dropped_all() -> HostConfig {
+        HostConfig {
+            cap_drop: Some(vec!["ALL".to_string()]),
+            ..Default::default()
+        }
+    }
+
+    /// A database container runs as the uid the Agent read from its image, with every capability dropped
+    /// and none added.
+    #[test]
+    fn a_database_container_runs_as_its_image_uid_with_no_added_capability() {
+        let config = container_config(
+            &spec(Some("managed-postgres"), Some("999:999")),
+            dropped_all(),
+        );
+        assert_eq!(config.user.as_deref(), Some("999:999"));
+        let host = config.host_config.expect("a host config");
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(host.cap_add, None);
+    }
+
+    /// A label is never a grant: an ordinary container carrying the database's label keeps the image's user.
+    #[test]
+    fn a_forged_database_label_grants_no_user_and_no_capability() {
+        let config = container_config(&spec(Some("managed-postgres"), None), dropped_all());
+        assert_eq!(config.user, None);
+        assert_eq!(config.host_config.expect("a host config").cap_add, None);
     }
 }

@@ -32,6 +32,8 @@ struct FakeEngine {
     wipes_refused: std::sync::atomic::AtomicBool,
     /// The setup run never exits within its limit while this is set.
     setup_outlives: std::sync::atomic::AtomicBool,
+    /// The owners the volume root was set to, in order.
+    owners: Mutex<Vec<u32>>,
     inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
@@ -269,6 +271,10 @@ impl ContainerEngine for FakeEngine {
             .into(),
         })
     }
+    async fn chown_volume(&self, _volume: &str, owner: u32) -> Result<(), ExecutorError> {
+        self.owners.lock().unwrap().push(owner);
+        Ok(())
+    }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove".into());
         Ok(())
@@ -385,7 +391,7 @@ fn identifiers_are_plain_sql_names() {
 #[test]
 fn spec_carries_the_password_path_and_never_the_password() {
     let s = spec();
-    let cs = container_spec(&s, "/tmp/x".into(), &granted_network());
+    let cs = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
     let joined = cs.env.join("\n");
     assert!(joined.contains("POSTGRES_PASSWORD_FILE=/run/openinfra/secrets/postgres_password"));
     assert!(!joined.contains("hunter2"));
@@ -2065,7 +2071,7 @@ mod caller_tests {
         let mut s = spec();
         s.username = "tenant_app".into();
         s.database = "tenantdb".into();
-        let container = container_spec(&s, std::env::temp_dir(), &granted_network());
+        let container = container_spec(&s, std::env::temp_dir(), &granted_network(), "999:999");
         assert!(container
             .env
             .iter()
@@ -4905,6 +4911,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
     let run = |name: &str, cmd: &[&str]| ContainerSpec {
         network: None,
         isolated: true,
+        user: None,
         name: format!("{name}-{tag}"),
         image: PINNED.into(),
         labels: HashMap::new(),

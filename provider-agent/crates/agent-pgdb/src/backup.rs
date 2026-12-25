@@ -69,6 +69,7 @@ pub async fn backup_job(
         secrets_dir: Some(secrets_dir),
         init_dir: None,
         isolated: false,
+        user: None,
         gpu_device_ids: Vec::new(),
         disk_quota: Some(spec.disk_limits),
         network: Some(network),

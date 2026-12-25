@@ -457,6 +457,22 @@ pub struct PreparedDatabase {
     pub serving: ContainerSpec,
     pub volume_name: String,
     pub workload_id: Uuid,
+    /// The uid of the image's postgres user: the owner of the volume's root before a run.
+    pub owner_uid: u32,
+}
+
+/// The user a database container runs as, from the image's postgres user read by its numeric id. Its
+/// entrypoint then skips the root-only steps, so no container needs a capability. Root is refused.
+pub(crate) fn run_as(uid: Option<u32>) -> Result<String, PgError> {
+    match uid {
+        Some(0) => Err(PgError::Refused(
+            "the image's postgres user is root: nothing is created".into(),
+        )),
+        Some(uid) => Ok(format!("{uid}:{uid}")),
+        None => Err(PgError::Refused(
+            "the image has no postgres user: nothing is created".into(),
+        )),
+    }
 }
 
 /// Runs the setup of a prepared database. The init folder is erased whatever the outcome.
@@ -465,6 +481,9 @@ pub async fn run_prepared_setup(
     store: &SecretStore,
     prepared: &PreparedDatabase,
 ) -> Result<(), PgError> {
+    engine
+        .chown_volume(&prepared.volume_name, prepared.owner_uid)
+        .await?;
     let run = run_setup(
         engine,
         &prepared.setup,
@@ -515,8 +534,9 @@ fn setup_container_spec(
     secrets_dir: std::path::PathBuf,
     init_dir: std::path::PathBuf,
     network: &TenantNetwork,
+    run_as: &str,
 ) -> ContainerSpec {
-    let mut setup = container_spec(spec, secrets_dir, network);
+    let mut setup = container_spec(spec, secrets_dir, network, run_as);
     setup.name = format!("openinfra-pgsetup-{}", spec.workload_id);
     setup.network = None;
     setup.isolated = true;
@@ -583,6 +603,7 @@ pub fn container_spec(
     spec: &PgSpec,
     secrets_dir: std::path::PathBuf,
     network: &TenantNetwork,
+    run_as: &str,
 ) -> ContainerSpec {
     let mut labels = HashMap::new();
     labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
@@ -621,6 +642,7 @@ pub fn container_spec(
         ],
         cmd: server_command(),
         disk_quota: Some(spec.disk_limits),
+        user: Some(run_as.to_string()),
     }
 }
 
@@ -773,6 +795,7 @@ pub(crate) async fn create_database_stepped<'a>(
         .ok_or_else(|| {
             PgError::Refused("the image has no postgres user: nothing is created".into())
         })?;
+    let run_as = run_as(Some(server_uid))?;
     let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
     // DP103: the access file names the subnet Docker gave the tenant's network, read back from the network.
@@ -839,10 +862,11 @@ pub(crate) async fn create_database_stepped<'a>(
         )
         .map_err(PgError::Engine)?;
     let prepared = PreparedDatabase {
-        setup: setup_container_spec(spec, secrets_dir.clone(), init_dir, &network),
-        serving: container_spec(spec, secrets_dir, &network),
+        setup: setup_container_spec(spec, secrets_dir.clone(), init_dir, &network, &run_as),
+        serving: container_spec(spec, secrets_dir, &network, &run_as),
         volume_name: spec.volume_name.clone(),
         workload_id: spec.workload_id,
+        owner_uid: server_uid,
     };
     engine
         .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
@@ -876,6 +900,7 @@ pub(crate) async fn create_database_stepped<'a>(
             &spec.volume_name,
             expected_dir,
             &format!("openinfra-pgmarker-{}", spec.workload_id),
+            &run_as,
         );
         let written = marker::write(engine, &write, &spec.volume_name).await;
         let _ = store.erase(&database_marker_secret_key(spec.workload_id));
@@ -1323,6 +1348,21 @@ mod setup_failure_tests {
         assert_eq!(
             error.to_string(),
             "the database setup exited with status 3: nothing is served"
+        );
+    }
+}
+
+#[cfg(test)]
+mod run_as_tests {
+    use super::run_as;
+
+    #[test]
+    fn a_database_runs_as_its_numeric_image_uid_and_never_as_root() {
+        assert_eq!(run_as(Some(999)).unwrap(), "999:999");
+        assert!(run_as(Some(0)).is_err(), "root is refused");
+        assert!(
+            run_as(None).is_err(),
+            "an image with no postgres user is refused"
         );
     }
 }
