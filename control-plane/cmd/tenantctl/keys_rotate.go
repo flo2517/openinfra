@@ -13,7 +13,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -305,14 +304,7 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	if err := chain.Rotate(ctx, oldSeed, newSeed); err != nil {
 		return fmt.Errorf("the rotation was not finalized: %w (run this command again; the new keystore stays)", err)
 	}
-	copied, err := carryQueueStates(opts.walletPath, opts.newPath)
-	if err != nil {
-		return fmt.Errorf("the rotation was finalized, but the queue state was not carried to the new keystore: %w; copy the files named <old keystore>.queue-*.state to <new keystore>.queue-*.state before any send", err)
-	}
 	fmt.Fprintf(out, "rotated: the account %x now acts with the new key %x, finalized.\n", account, newAccount)
-	if copied > 0 {
-		fmt.Fprintf(out, "queue state carried to the new keystore: %d file(s), so the queues keep their sequence and any pending send.\n", copied)
-	}
 	fmt.Fprintln(out, "the old key stops working for good: a call signed with it is refused from now on, including calls from scripts.")
 	fmt.Fprintf(out, "places that may still hold the old key: the Agent's key file and its settings, scripts and CI secrets, the Terraform provider's wallet setting, and any plain copy of the old keystore. Point them at %s.\n", opts.newPath)
 	fmt.Fprintln(out, "the old keystore is kept, not deleted.")
@@ -400,37 +392,4 @@ func writeRotationMarker(newPath string, m rotationMarker) error {
 		return err
 	}
 	return f.Close()
-}
-
-// carryQueueStates copies each queue's send state from the old keystore's name to the new keystore's name. A send
-// finds its state by the wallet's name, so without this copy the rotated key could not send on its queues. The
-// state holds sequences, chain hashes and encrypted pending sends, never the signing key. A state already at the
-// new name is kept as it is.
-func carryQueueStates(oldPath, newPath string) (int, error) {
-	dir := filepath.Dir(oldPath)
-	base := filepath.Base(oldPath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
-	copied := 0
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
-			continue
-		}
-		dst := newPath + strings.TrimPrefix(name, base)
-		if _, err := os.Stat(dst); err == nil {
-			continue
-		}
-		blob, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return copied, err
-		}
-		if err := writeStateAtomic(dst, blob); err != nil {
-			return copied, err
-		}
-		copied++
-	}
-	return copied, nil
 }
