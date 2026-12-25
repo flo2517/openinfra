@@ -1091,7 +1091,7 @@ pub struct ExecutorSettings {
     /// socket -- one file per VM, named after its workload_id.
     #[serde(default = "default_vm_sockets_dir")]
     pub vm_sockets_dir: PathBuf,
-    /// VH4: the largest virtual disk a VM may have, in bytes. Each VM is reserved this
+    /// the largest virtual disk a VM may have, in bytes. Each VM is reserved this
     /// much against the free disk before its image is fetched, since a running copy can
     /// grow up to its virtual size. Default 20 GiB; the VM executor refuses a value above
     /// its own hard ceiling.
@@ -1130,7 +1130,7 @@ pub struct ExecutorSettings {
     /// refuses to start unless the operator names a file that exists.
     #[serde(default)]
     pub vm_firmware: Option<PathBuf>,
-    /// VH11: write the guest's serial console to `api.serial.log` in its folder. Off by default:
+    /// write the guest's serial console to `api.serial.log` in its folder. Off by default:
     /// the file has no size limit. The Agent-path proof turns it on.
     #[serde(default)]
     pub vm_serial_log: bool,
@@ -1157,7 +1157,7 @@ fn default_cloud_hypervisor_binary() -> PathBuf {
 }
 
 fn default_vm_sockets_dir() -> PathBuf {
-    // VH2: outside the Agent's state directory, which is root-only, so the VMM account can
+    // outside the Agent's state directory, which is root-only, so the VMM account can
     // reach its own folder.
     PathBuf::from("/var/lib/openinfra-vm")
 }

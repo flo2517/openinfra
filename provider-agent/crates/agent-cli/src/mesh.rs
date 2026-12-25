@@ -157,7 +157,7 @@ pub struct ExchangeParts {
     pub identity: Arc<dyn IdentityManager>,
     /// The X-Wing key records to this provider are sealed to.
     pub decryption_key: PrivateKey,
-    /// The keys this Agent replaced: records sealed to them are still read (RA10, #793).
+    /// The keys this Agent replaced: records sealed to them are still read (#793).
     pub previous: agent_chain::previous_keys::PreviousKeys,
     /// The operator's mailboxes and address policy, as for spec delivery.
     pub mailboxes: Vec<String>,
