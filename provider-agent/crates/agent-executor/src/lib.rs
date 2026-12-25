@@ -4635,6 +4635,80 @@ impl DockerExecutor {
         Ok(removed)
     }
 
+    /// ADR-077 switch off: frees what the layers code kept while the switch was on. It runs at a
+    /// start with the switch off, when nothing in this process fetches. Only the mirror's own
+    /// references under the address the layers last used are removed, and each removal is never
+    /// forced: Docker refuses to remove an image a container still uses, so a running workload's
+    /// image stays. The blob folder is the layers code's own folder, so its files go too. The
+    /// address record stays while a removal is left, so the next start tries again. Returns the
+    /// number of references removed.
+    pub async fn free_layers_left_by_switch_off(&self, blob_dir: &std::path::Path) -> usize {
+        if self.image_layers.is_some() {
+            return 0;
+        }
+        let address_file = blob_dir.join(MIRROR_ADDRESS_FILE);
+        let Ok(previous) = std::fs::read_to_string(&address_file) else {
+            return 0;
+        };
+        let previous = previous.trim().to_string();
+        // IW8: only a loopback address can be this Agent's own mirror.
+        let loopback = previous
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback());
+        if previous.is_empty() || !loopback {
+            return 0;
+        }
+        // A workload record that cannot be read means nothing is removed (as at the start with the switch on).
+        if self.state.workloads().is_err() {
+            warn!("image layers are off: workload records unreadable, removing nothing");
+            return 0;
+        }
+        let references = match tokio::time::timeout(
+            IMAGE_REMOVE_TIMEOUT,
+            self.engine.image_references(),
+        )
+        .await
+        {
+            Ok(Ok(references)) => references,
+            _ => {
+                warn!("image layers are off: the daemon did not list its images; nothing removed");
+                return 0;
+            }
+        };
+        let prefix = format!("{previous}/");
+        let mut removed = 0;
+        let mut left = false;
+        for reference in references.iter().filter(|r| r.starts_with(&prefix)) {
+            match bounded_removal(self.engine.as_ref(), reference).await {
+                Removal::Done => removed += 1,
+                Removal::Failed(error) => {
+                    // Docker refuses an image in use by a container: it stays, and the next start asks again.
+                    warn!(%reference, %error, "image layers are off: kept reference not removed");
+                    left = true;
+                }
+                Removal::TimedOut => {
+                    warn!("image layers are off: the daemon did not answer in time");
+                    left = true;
+                    break;
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(blob_dir) {
+            for entry in entries.flatten() {
+                let is_blob = entry.file_name().into_string().is_ok_and(|name| {
+                    agent_core::lease_layers::Digest::parse(&format!("sha256:{name}")).is_ok()
+                });
+                if is_blob {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        if !left {
+            let _ = std::fs::remove_file(&address_file);
+        }
+        removed
+    }
+
     /// The disk the Agent offers, in bytes: kept volumes are counted against it.
     pub fn with_offered_disk(mut self, bytes: i64) -> Self {
         self.offered_disk = Some(bytes);
@@ -20282,6 +20356,65 @@ mod tests {
             engine.refused_image_removals.lock().unwrap().clear();
             assert_eq!(executor.retry_image_removals().await, 1);
             assert!(layers.read().unwrap().pending_removals().is_empty());
+        }
+
+        #[tokio::test]
+        async fn switch_off_frees_the_layers_kept_while_it_was_on() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let old = format!(
+                "127.0.0.1:5056/{}@sha256:{}",
+                "d".repeat(32),
+                "5".repeat(64)
+            );
+            engine
+                .image_refs
+                .lock()
+                .unwrap()
+                .extend([old.clone(), FOREIGN.to_string()]);
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "127.0.0.1:5056").unwrap();
+            let blob = "a".repeat(64);
+            std::fs::write(blob_dir.join(&blob), b"layer").unwrap();
+            // Built without image layers: the switch is off.
+            let executor = executor(engine.clone(), directory.path(), 4);
+
+            let removed = executor.free_layers_left_by_switch_off(&blob_dir).await;
+
+            assert_eq!(removed, 1);
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![old]);
+            assert!(!blob_dir.join(&blob).exists(), "the kept layer file stayed");
+            assert!(!blob_dir.join(MIRROR_ADDRESS_FILE).exists());
+        }
+
+        #[tokio::test]
+        async fn switch_off_keeps_an_image_docker_refuses_to_remove_and_asks_again() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            // Docker refuses: the image is in use by a container.
+            let in_use = format!(
+                "127.0.0.1:5056/{}@sha256:{}",
+                "e".repeat(32),
+                "6".repeat(64)
+            );
+            engine.image_refs.lock().unwrap().push(in_use.clone());
+            engine
+                .refused_image_removals
+                .lock()
+                .unwrap()
+                .push(in_use.clone());
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "127.0.0.1:5056").unwrap();
+            let executor = executor(engine.clone(), directory.path(), 4);
+
+            let removed = executor.free_layers_left_by_switch_off(&blob_dir).await;
+
+            assert_eq!(removed, 0, "an image in use was removed");
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+            // The address stays, so the next start with the switch off asks again.
+            assert!(blob_dir.join(MIRROR_ADDRESS_FILE).exists());
         }
 
         #[tokio::test]

@@ -182,8 +182,10 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, errors.New("the replica list is empty")
 	}
 	key := ed25519.NewKeyFromSeed(edSeed)
+	// The account and the key in force are read from the finalized chain below, before anything is sent.
+	var signAccount, signInForce [32]byte
 	sign := func(provider [32]byte, lease uint64, method string, body []byte) (map[string]string, error) {
-		return callerauth.SignedHeaders(key, genesis, provider, method, lease, ttl, now(), callerauth.GRPCFrame(body))
+		return callerauth.SignedHeadersFor(key, signAccount, signInForce, genesis, provider, method, lease, ttl, now(), callerauth.GRPCFrame(body))
 	}
 	leaseOf := map[[32]byte]uint64{}
 	for _, r := range routes {
@@ -215,6 +217,17 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, err
 	}
 	reader := queuequorum.RegistrarReader{R: reg}
+	signCtx, cancelSign := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelSign()
+	signHead, err := reg.ReadHead(signCtx)
+	if err != nil {
+		return nil, fmt.Errorf("the chain cannot be read; not sending: %w", err)
+	}
+	var walletPub [32]byte
+	copy(walletPub[:], key.Public().(ed25519.PublicKey))
+	if signAccount, signInForce, err = signingAccount(signCtx, reg, signHead, walletPub); err != nil {
+		return nil, err
+	}
 
 	owner := bundle.Policy.Owner
 	policyHash, err := tenantclient.PolicyHash(bundle.Policy)

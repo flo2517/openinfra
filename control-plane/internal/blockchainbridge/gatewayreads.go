@@ -129,3 +129,19 @@ func NewReadOnlyRegistrar(rpc *RPCClient) (*Registrar, error) {
 	}
 	return &Registrar{rpc: rpc}, nil
 }
+
+// IdentityOfKeyAt returns the identity a key was rotated in for, at head (Keys::IdentityOfKey). found is false for a
+// key that is not in force for any rotated identity: the account itself, or a retired key. A value that is not 32
+// bytes is an error, never a guess.
+func (r *Registrar) IdentityOfKeyAt(ctx context.Context, head string, key [32]byte) ([32]byte, bool, error) {
+	var identity [32]byte
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", key[:]), head)
+	if err != nil || !found {
+		return identity, false, err
+	}
+	if len(value) != 32 {
+		return identity, false, fmt.Errorf("Keys.IdentityOfKey is %d bytes, want 32", len(value))
+	}
+	copy(identity[:], value)
+	return identity, true, nil
+}
