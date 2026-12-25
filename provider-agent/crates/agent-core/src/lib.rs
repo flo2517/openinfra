@@ -573,8 +573,51 @@ impl ControlPlaneSettings {
         }
     }
 
+    /// What one of the endpoints may be told about.
+    pub fn endpoint_scope(&self, url: &str) -> EndpointScope {
+        if self.portals.is_empty() {
+            return EndpointScope::Everything;
+        }
+        self.portals
+            .iter()
+            .find(|group| group.endpoints.iter().any(|named| named == url))
+            .and_then(|group| portal_keys::parse_account(&group.account))
+            .map_or(EndpointScope::Nothing, EndpointScope::Account)
+    }
+
+    /// With `portals`, each endpoint belongs to exactly one of them.
+    fn validate_ties(&self) -> Result<(), String> {
+        if self.portals.is_empty() {
+            return Ok(());
+        }
+        let endpoints = self.endpoint_list();
+        let mut tied: Vec<&String> = Vec::new();
+        for url in self.portals.iter().flat_map(|group| &group.endpoints) {
+            if !endpoints.contains(url) {
+                return Err(format!(
+                    "control_plane.portals names {url}, which is not one of control_plane.endpoints"
+                ));
+            }
+            if tied.contains(&url) {
+                return Err(format!("control_plane.portals names {url} twice"));
+            }
+            tied.push(url);
+        }
+        match endpoints.iter().find(|url| !tied.contains(url)) {
+            Some(url) => Err(format!(
+                "name {url} under the endpoints of the Portal it belongs to in control_plane.portals"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Rejects an ambiguous or unbounded endpoint configuration at load time.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_list()?;
+        self.validate_ties()
+    }
+
+    fn validate_list(&self) -> Result<(), String> {
         if self.endpoints.is_empty() {
             if self.endpoint.trim().is_empty() {
                 return Err("control_plane.endpoint or control_plane.endpoints must be set".into());
@@ -606,6 +649,17 @@ impl ControlPlaneSettings {
         }
         Ok(())
     }
+}
+
+/// ADR-064 Amendment 2: what the Agent may tell one Control Plane endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointScope {
+    /// One Portal: everything, as before the amendment.
+    Everything,
+    /// Only the workloads of leases whose consumer is this account.
+    Account([u8; 32]),
+    /// No workload: the endpoint belongs to no Portal.
+    Nothing,
 }
 
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
@@ -1416,6 +1470,39 @@ mod control_plane_settings_tests {
         assert!(settings("", &["https://cp-a:50051", " "])
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn with_portals_each_endpoint_belongs_to_one() {
+        use super::{portal_keys::PortalGroup, EndpointScope};
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, endpoints: &[&str]| PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+        };
+        let mut s = settings("", &[a, b]);
+        assert_eq!(s.endpoint_scope(a), EndpointScope::Everything);
+
+        s.portals = vec![group(1, &[a]), group(2, &[b])];
+        assert!(s.validate().is_ok());
+        assert_eq!(s.endpoint_scope(a), EndpointScope::Account([1; 32]));
+        assert_eq!(s.endpoint_scope(b), EndpointScope::Account([2; 32]));
+        assert_eq!(s.endpoint_scope("https://x:1"), EndpointScope::Nothing);
+
+        // A Portal the Agent never contacts names no endpoint.
+        s.portals = vec![group(1, &[a, b]), group(2, &[])];
+        assert!(s.validate().is_ok());
+
+        for portals in [
+            vec![group(1, &[a]), group(2, &[])],
+            vec![group(1, &[a]), group(2, &[a, b])],
+            vec![group(1, &[a, a, b])],
+            vec![group(1, &[a, b, "https://x:1"])],
+        ] {
+            s.portals = portals;
+            assert!(s.validate().is_err(), "{:?}", s.portals);
+        }
     }
 
     #[test]
