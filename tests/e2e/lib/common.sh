@@ -725,6 +725,12 @@ start_provider_agent() {
   # these suites have had since the bond gate (#303) made unbonded joins
   # impossible.
   prepare_agent_for_bonded_join "$work_dir" "e2e-agent" || return 1
+  # A root Agent (E2E_AGENT_WRAPPER runs it through sudo) refuses a config.yaml that belongs to the
+  # runner's uid (trusted_file: it must belong to the Agent's user or to root). Hand it to root
+  # after the last edit, before the join.
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    sudo chown root:root "$work_dir/config.yaml" || return 1
+  fi
 
   local join_output provider_id
   eval "$(agent_client_tls_env)"
