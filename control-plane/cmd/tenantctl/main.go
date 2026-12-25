@@ -135,6 +135,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "ingress" {
 		return runIngress(args[1:])
 	}
+	if len(args) > 0 && args[0] == "own-domain" {
+		return runOwnDomain(args[1:])
+	}
 	if len(args) > 0 && args[0] == "snapshot" {
 		return runSnapshot(args[1:], os.Stdout, os.Stderr)
 	}
@@ -181,6 +184,8 @@ func run(args []string) error {
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
+	vmImageURL := flags.String("vm-image-url", "", "a VM workload (ADR-033): the qcow2 image as an https URL. Use it instead of --image, with --vm-image-sha256 and --requires-vm")
+	vmImageSHA := flags.String("vm-image-sha256", "", "a VM workload: the qcow2 image's SHA-256, 64 lowercase hex; the provider's Agent checks it before boot")
 	imageLayers := flags.String("image-layers", "", "ordinary container from the lease's image layers (ADR-077): the layers' manifest digest sha256:<hex>; --image must be pinned to it. The provider must have image layers on, or the workload does not start")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
@@ -202,6 +207,8 @@ func run(args []string) error {
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
 	functionMaxDurationMs := flags.Uint64("function-max-duration-ms", 0, "the function's max duration in ms (0 = the Agent's default, at most 300000)")
 	databaseDir := flags.String("database-dir", "", "a managed database (ADR-058): the directory of its keys, written by `tenantctl database create`; the spec carries the database block and its three secrets")
+	connectDir := flags.String("database-connect-dir", "", "a customer container that connects to a managed database: the database's directory; its connection string, pin and password go in as three sealed secrets (db-connection, db-pin, db-password), read-only, never in clear (ADR-051 §3)")
+	connectAddress := flags.String("database-connect-address", "", "the database's private address, for --database-connect-dir")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
@@ -249,8 +256,23 @@ func run(args []string) error {
 				return fmt.Errorf("--function-*: %w", err)
 			}
 		}
-	} else if *image == "" {
-		missing = append(missing, "--image")
+	} else if *image == "" && *vmImageURL == "" {
+		missing = append(missing, "--image (or --vm-image-url for a VM)")
+	}
+	// A VM and a container are never mixed: the spec's runtime and the chain's requires_vm must
+	// agree, so a provider cannot run the same signed item as the other kind.
+	if (*vmImageURL != "" || *vmImageSHA != "") && *image != "" {
+		return errors.New("a VM takes --vm-image-url, not --image")
+	}
+	if (*vmImageURL != "") != *requiresVM {
+		return errors.New("a VM needs both --vm-image-url and --requires-vm; a container takes --image and no --requires-vm")
+	}
+	var vm *tenantclient.VMInputs
+	if *vmImageURL != "" {
+		vm = &tenantclient.VMInputs{ImageURL: *vmImageURL, ImageSHA256: *vmImageSHA}
+		if err := tenantclient.ValidateVM(*vm); err != nil {
+			return fmt.Errorf("--vm-image-url / --vm-image-sha256: %w", err)
+		}
 	}
 	if *cpuMillicores == 0 {
 		missing = append(missing, "--cpu-millicores")
@@ -297,7 +319,7 @@ func run(args []string) error {
 	// ADR-052 Stage 0: the Agent refuses a tag-only image, because a tag can
 	// move after the spec is signed. Refuse it here too, before the wallet is
 	// read, with the same shape internal/workloadapi enforces (digestImage).
-	if function == nil && !pinnedImage.MatchString(*image) {
+	if function == nil && vm == nil && !pinnedImage.MatchString(*image) {
 		return errors.New("--image must be pinned as name@sha256:<64 lowercase hex>, not a tag (resolve it with: docker inspect --format '{{index .RepoDigests 0}}' <ref>)")
 	}
 
@@ -339,6 +361,16 @@ func run(args []string) error {
 	secrets, err := readSecretFlags(secretFlags)
 	if err != nil {
 		return err
+	}
+	if *connectDir != "" {
+		if *connectAddress == "" {
+			return errors.New("--database-connect-dir needs --database-connect-address")
+		}
+		connection, err := connectionSecrets(*connectDir, *connectAddress)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, connection...)
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits
@@ -470,6 +502,7 @@ func run(args []string) error {
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:        workload,
 			Image:             *image,
+			VM:                vm,
 			ImageLayersDigest: *imageLayers,
 			Function:          function,
 			Database:          database,
@@ -477,7 +510,7 @@ func run(args []string) error {
 			MemoryMB:          specRAM,
 			EgressMbps:        int32(egress),
 			GPUCount:          int32(gpus),
-			Runtime:           agentv1.Runtime_RUNTIME_CONTAINER,
+			Runtime:           runtimeOf(vm),
 			Secrets:           secrets,
 			TSIPublicKey:      tsiPublicKey,
 			ImageSignatures:   imageSignatures,
@@ -506,6 +539,14 @@ func run(args []string) error {
 	if result.LeaseID != 0 {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
+	}
+	if result.LeaseID != 0 && *connectDir != "" {
+		if err := recordConnectedLease(*connectDir, result.LeaseID, *connectAddress); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the lease is not recorded in %s: %v\n", *connectDir, err)
+		}
+		if err := os.WriteFile(joinPath(*connectDir, currentAddressFile), []byte(*connectAddress+"\n"), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the current address is not recorded in %s: %v\n", *connectDir, err)
+		}
 	}
 	if result.SpecHash != ([32]byte{}) {
 		fmt.Printf("spec_hash:    %x\n", result.SpecHash)
@@ -733,4 +774,12 @@ func newWorkloadID() string {
 	raw[6] = (raw[6] & 0x0f) | 0x40 // version 4
 	raw[8] = (raw[8] & 0x3f) | 0x80 // variant
 	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+}
+
+// runtimeOf is the spec's runtime: VM for a VM workload, container otherwise.
+func runtimeOf(vm *tenantclient.VMInputs) agentv1.Runtime {
+	if vm != nil {
+		return agentv1.Runtime_RUNTIME_VM
+	}
+	return agentv1.Runtime_RUNTIME_CONTAINER
 }

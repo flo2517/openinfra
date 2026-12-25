@@ -55,6 +55,9 @@ const (
 	maxOwnRevisions       = 4096
 	maxOwnDecls           = 4096
 	maxOwnDeclsPerAccount = 64
+	// maxOwnDeclsPerName bounds the leases that may declare one name at once (DN31: bounds of
+	// the declarations kept per name and per lease, which the status read shows).
+	maxOwnDeclsPerName = 4
 )
 
 // SweepInterval is how often every recorded declaration is checked again (DN27).
@@ -208,6 +211,7 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	in.restore()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/ingress", in.serve)
+	mux.HandleFunc("POST /v2/status", in.status)
 	in.handler = mux
 	return in, nil
 }
@@ -391,19 +395,26 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted) // no record check is wired: accepted, nothing opened
 		return
 	}
-	cname, answered := in.cfg.CNAMECheck(ctx, d.FullName)
-	switch {
-	case !answered:
-		w.WriteHeader(http.StatusServiceUnavailable)
+	accountHex := hex.EncodeToString(account[:])
+	// DN31: every lookup this request makes, the CNAME round and the record round, takes one
+	// slot of the account's budget, so replaying a valid declaration cannot make lookups without end.
+	if code := in.takeLookup(accountHex); code != 0 {
+		w.WriteHeader(code)
 		return
-	case cname:
-		w.WriteHeader(http.StatusConflict)
+	}
+	cname, answered := in.cfg.CNAMECheck(ctx, d.FullName)
+	if !answered || cname {
+		in.releaseLookup()
+		if !answered {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.WriteHeader(http.StatusConflict)
+		}
 		return
 	}
 	// One lookup judges the new record and, when another account holds the name, the old
 	// record on the same answers (DN26).
 	state := in.cfg.Table.StateOf(d.FullName)
-	accountHex := hex.EncodeToString(account[:])
 	wants := [][32]byte{h}
 	otherHolder := state.Held && state.Tenant != accountHex
 	if otherHolder {
@@ -411,6 +422,7 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		for _, dec := range state.Decls {
 			raw, err := hex.DecodeString(dec)
 			if err != nil || len(raw) != 32 {
+				in.releaseLookup()
 				w.WriteHeader(http.StatusConflict)
 				return
 			}
@@ -418,14 +430,6 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 			copy(oldH[:], raw)
 			wants = append(wants, oldH)
 		}
-	}
-	if in.cfg.RecordCheck == nil {
-		w.WriteHeader(http.StatusAccepted) // no record check is wired: accepted, nothing opened
-		return
-	}
-	if code := in.takeLookup(accountHex); code != 0 {
-		w.WriteHeader(code)
-		return
 	}
 	outs := in.cfg.RecordCheck(ctx, "_openinfra."+d.FullName, wants)
 	in.releaseLookup()
@@ -607,6 +611,19 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 		}
 	}
 	if mine >= maxOwnDeclsPerAccount {
+		return http.StatusServiceUnavailable
+	}
+	// DN31: at most maxOwnDeclsPerName leases per name and ownname.MaxNamesPerLease names per lease.
+	perName, perLease := 0, 0
+	for _, x := range in.decls {
+		if x.Name == d.FullName {
+			perName++
+		}
+		if x.Lease == d.Lease {
+			perLease++
+		}
+	}
+	if perName >= maxOwnDeclsPerName || perLease >= ownname.MaxNamesPerLease {
 		return http.StatusServiceUnavailable
 	}
 	return 0
@@ -815,12 +832,15 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
 	in.mu.Lock()
-	_, still := in.decls[key]
+	cur, still := in.decls[key]
 	in.mu.Unlock()
 	if !still {
 		return // the lease ended while the lookup ran: nothing is opened (DN29)
 	}
-	next := ownname.DecideName(d.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
+	if cur.H != d.H {
+		return // DN37: a newer declaration of this lease replaced the one looked up; its own sweep decides
+	}
+	next := ownname.DecideName(cur.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
 	switch next.Routed {
 	case "":
 		in.cfg.Table.RemoveEntry(name, d.H, d.Lease) // this record alone (DN41)

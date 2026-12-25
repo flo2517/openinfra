@@ -515,7 +515,11 @@ impl PgDatabaseAdmission {
                 Ok(()) if !still_wanted => {
                     let _ = self.engine.stop(&container).await;
                 }
-                Ok(()) => pass.started.push(id),
+                Ok(()) => {
+                    // DP89: a start forgets the database's old end, so its next end writes a new one.
+                    let _ = self.state.clear_volume_end(&id);
+                    pass.started.push(id)
+                }
                 Err(error) => pass
                     .refused
                     .push((id, format!("the start failed ({attempts}): {error}"))),

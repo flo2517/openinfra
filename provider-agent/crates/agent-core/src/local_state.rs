@@ -189,8 +189,21 @@ impl WorkloadPhase {
     }
 }
 
-/// ADR-075 Amendment 1: how long a database's volume is kept after its lease ends (7 days).
-pub const DATABASE_VOLUME_RETENTION_SECS: i64 = 7 * 24 * 3600;
+/// ADR-075 Amendment 1: how long a database's volume is kept after its lease ends (7 days). With the
+/// test-only `test-short-retention` feature, 60 seconds: a build for the host test suite only.
+pub const DATABASE_VOLUME_RETENTION_SECS: i64 = if cfg!(feature = "test-short-retention") {
+    60
+} else {
+    7 * 24 * 3600
+};
+
+/// Whether this build shortens the retention (the test-only feature). The Agent says so at start.
+pub const SHORT_RETENTION_BUILD: bool = cfg!(feature = "test-short-retention");
+
+// A release build must never carry the short retention: the feature is for the host test suite's build,
+// which runs with debug assertions on. Refuse to compile otherwise.
+#[cfg(all(feature = "test-short-retention", not(debug_assertions)))]
+compile_error!("test-short-retention is a test-only feature: it cannot be part of a release build");
 
 /// ADR-075 Amendment 1: a database's volume kept after its lease ends. `retained_until` is `None`
 /// while the placement is pending; the lease-end stop sets it.
@@ -2185,13 +2198,21 @@ impl LocalState {
         if entry.retained_until.is_none() {
             entry.retained_until = Some(until_if_unset);
         }
-        if entry.chain_until.is_none() {
-            let period = if ran || entry.chain_period_secs > 0 {
-                DATABASE_VOLUME_RETENTION_SECS
-            } else {
-                0
-            };
+        // DP88: the chain clock keeps the longest period, counted from its anchor. An anchor already set is
+        // moved by the new period, so the chain and the host protect the data until the same date.
+        let anchor = entry
+            .chain_until
+            .map(|until| until - entry.chain_period_secs);
+        let period = if ran || entry.chain_period_secs > 0 {
+            DATABASE_VOLUME_RETENTION_SECS
+        } else {
+            0
+        };
+        if period > entry.chain_period_secs {
             entry.chain_period_secs = period;
+            if let Some(anchor) = anchor {
+                entry.chain_until = Some(anchor.saturating_add(period));
+            }
         }
         self.retention
             .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
@@ -2587,14 +2608,13 @@ impl LocalState {
             .map(|record| record.workload_id)
             .collect();
         for id in &ids {
-            // A database without a retention entry is not stopped: its data has no retention to keep it.
             // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
-            if !self.end_database_retention(id, None, true, until_unix)? {
-                return Err(LocalStateError::WorkloadConflict(format!(
-                    "{id} has no volume retention: it is not stopped"
-                )));
-            }
+            // DP97: the tenant is passed, so a database without an entry gets one; the lease's stop is not
+            // held up by it. With no tenant either, the volume is kept and noted as unowned, as the other ends do.
             let mut record = self.workload(id)?;
+            if !self.end_database_retention(id, record.tenant, true, until_unix)? {
+                self.note_unowned_database_volume(id)?;
+            }
             record.phase = WorkloadPhase::Retained;
             self.store_workload(&record)?;
         }
@@ -4254,6 +4274,86 @@ mod end_retention_tests {
             "a later never-ran end shortened the retention"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DP88: an end that comes after the chain's reading was anchored must give the chain clock the same
+    /// period as the host clock. A database first ended without a run (no period) and anchored, then disputed
+    /// (a run), keeps the full chain period from its anchor, not the zero period it was anchored with.
+    #[test]
+    fn a_later_run_end_gives_the_anchored_chain_clock_the_full_period() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000003";
+        assert!(state
+            .end_database_retention(id, Some([4u8; 32]), false, 1_000)
+            .expect("never-ran end"));
+        state.anchor_volume_chain(id, 100).expect("anchor");
+        assert!(state
+            .end_database_retention(id, None, true, 2_000)
+            .expect("disputed end"));
+        let (_, entry) = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == id)
+            .expect("entry");
+        assert_eq!(
+            entry.chain_until,
+            Some(100 + DATABASE_VOLUME_RETENTION_SECS),
+            "the chain clock keeps the zero period it was anchored with"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DP97: a tenant's stop of a lease whose database has no retention entry still stops the lease: the
+    /// tenant on the record writes the entry, and the database is retained.
+    #[test]
+    fn dp97_a_database_without_an_entry_does_not_hold_up_its_lease_stop() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let id = "pgdb-6f1d2c3e-0000-4000-8000-000000000009";
+        let record = WorkloadRecord {
+            chain: None,
+            tenant: Some([9; 32]),
+            volume_uuid: None,
+            tenant_key: None,
+            tenant_network: false,
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: "7".to_string(),
+            image: "example:tag".to_string(),
+            spec_hash: [1; 32],
+            container_id: Some(format!("c-{id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        };
+        state
+            .reserve_workload(&record, 10)
+            .expect("reserve the database without any retention entry");
+        let retained = state
+            .retain_databases_of_lease("7", 42)
+            .expect("the lease's stop is not refused over the missing entry");
+        assert_eq!(retained, vec![id.to_string()]);
+        assert_eq!(
+            state.workload(id).expect("database").phase,
+            WorkloadPhase::Retained
+        );
+        let entry = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(key, _)| key == id)
+            .expect("the tenant on the record wrote the entry");
+        assert_eq!(entry.1.retained_until, Some(42));
     }
 
     fn uuid_like() -> String {

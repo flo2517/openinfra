@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuestore"
 )
@@ -85,8 +87,18 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	certFile := fs.String("certificate-file", "", "the replica certificate for the node key, written by agent-cli replica-certificate")
 	var bundles bundleFlags
 	fs.Var(&bundles, "bundle", "an owner's setup bundle file (repeatable)")
+	var peers bundleFlags
+	fs.Var(&peers, "repair-peer", "a replica to repair from: provider_hex=host:port (repeatable); with the node key and certificate, the node repairs itself")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	// QG102: a node holds the state directory's lock while it runs, so a repair cannot open the same store.
+	if *stateDir != "" {
+		lock, err := lockStateDir(*stateDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 	}
 	if !*enable {
 		return errors.New("the queue node is disabled; pass --enable to start it")
@@ -113,6 +125,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return fmt.Errorf("the chain cannot be read; refusing to start: %w", err)
 	}
 	admissions := queueregistry.NewStore()
+	bundleByQueue := map[string]*queueregistry.Bundle{}
 	for _, path := range bundles {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -126,6 +139,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		if err != nil {
 			return fmt.Errorf("%s: refused: %w", path, err)
 		}
+		bundleByQueue[hex.EncodeToString(b.QueueID)] = b
 		fmt.Fprintf(out, "admitted queue %s at version %d (finalized height %d)\n", hex.EncodeToString(a.QueueID), a.Version, height)
 	}
 	if len(bundles) == 0 {
@@ -136,11 +150,34 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
+	// The self-started repair (QG56): it needs the node key, the certificate and at least one peer.
+	var auto *queuenode.AutoRepair
+	var wiring *repairWiring
+	if len(peers) > 0 {
+		peerAddrs, err := parsePeers(peers)
+		if err != nil {
+			return err
+		}
+		signer, certRaw, err := loadWiringFiles(*nodeKeyFile, *certFile)
+		if err != nil {
+			return err
+		}
+		if signer == nil {
+			return errors.New("--repair-peer needs --node-key-file and --certificate-file: the repair is signed by the node key")
+		}
+		wiring = &repairWiring{genesis: genesis, provider: provider, signer: signer, certRaw: certRaw,
+			bundles: bundleByQueue, peerAddrs: peerAddrs, presentKey: presentKey,
+			head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{}}
+		auto = &queuenode.AutoRepair{Log: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+		auto.Repairer = func(queueID []byte, producer [32]byte) (*queuenode.Repairer, error) {
+			return wiring.repairer(auto.Store, queueID, producer)
+		}
+	}
 	node, store, err := openNode(nodeSetup{
 		PresentKey: presentKey,
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
-		Registry: reader, Leases: leases, Admissions: admissions, Out: out,
+		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
 	})
 	if err != nil {
 		return err
@@ -151,11 +188,41 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	defer node.Close()
 	fmt.Fprintf(out, "queue node serving on %s (leases read from the finalized chain)\n", node.Addr())
+	if auto != nil {
+		auto.Store = store
+		fmt.Fprintf(out, "self-started repair on: %d peer(s), replica sets from the bundles\n", len(peers))
+		go repairLoop(auto, stop)
+		// A restarted replica may be behind with no append to refuse. Ask for one round of sequences past
+		// its tip: the repair walks the chain until a sequence no quorum holds, which ends it (ErrNotHeld).
+		for _, b := range bundleByQueue {
+			for _, pub := range b.Policy.Producers {
+				id := compositesig.ShortID(pub)
+				auto.Note(b.QueueID, id, store.Tip(b.QueueID, id)+queuenode.RepairRoundEntries)
+			}
+		}
+	}
 	if *sweepEvery > 0 {
 		go sweepLoop(store, *sweepEvery, out, stop)
 	}
 	<-stop
 	return nil
+}
+
+// repairLoop runs the self-started repair until stop closes (QG56).
+func repairLoop(auto *queuenode.AutoRepair, stop <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { <-stop; cancel() }()
+	t := time.NewTicker(repairLoopEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			auto.Step(ctx)
+		}
+	}
 }
 
 // sweepLoop frees acked segments past retention on a timer and reports each
@@ -195,6 +262,16 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "init-replica" {
 		if err := initReplica(os.Args[2:], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "queuenode:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "repair" {
+		if err := runRepair(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "queuenode:", err)
+			if errors.Is(err, errForkFound) {
+				os.Exit(exitFork)
+			}
 			os.Exit(1)
 		}
 		return

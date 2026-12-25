@@ -86,6 +86,9 @@ func replyFor(ctx context.Context, ex exchanger, name string) Reply {
 	if cname.rcode == 2 {
 		return Reply{Answered: true, Servfail: true}
 	}
+	if !rcodeIsAnswer(cname.rcode) {
+		return Reply{} // DN49: REFUSED or another code is silence, not "absent"
+	}
 	for _, a := range cname.answers {
 		if a.typ == typeCNAME {
 			return Reply{Answered: true, CNAME: true, AD: cname.ad}
@@ -97,6 +100,9 @@ func replyFor(ctx context.Context, ex exchanger, name string) Reply {
 	}
 	if txt.rcode == 2 {
 		return Reply{Answered: true, Servfail: true, AD: txt.ad}
+	}
+	if !rcodeIsAnswer(txt.rcode) {
+		return Reply{}
 	}
 	reply := Reply{Answered: true, AD: txt.ad}
 	if txt.rcode == 3 {
@@ -110,12 +116,15 @@ func replyFor(ctx context.Context, ex exchanger, name string) Reply {
 	return reply
 }
 
+// rcodeIsAnswer is true for NOERROR and NXDOMAIN, the two codes that say what the zone holds (DN49).
+func rcodeIsAnswer(rcode int) bool { return rcode == 0 || rcode == 3 }
+
 // IsCNAME reports whether name is a CNAME at this resolver. The second result is
 // false when the resolver did not answer. It is used for the full name, which must
 // not be a CNAME when a declaration is recorded (ADR-082 Amendment 1).
 func (r NetResolver) IsCNAME(ctx context.Context, name string) (cname bool, answered bool) {
 	resp, err := r.exchange(ctx, name, typeCNAME)
-	if err != nil {
+	if err != nil || !rcodeIsAnswer(resp.rcode) {
 		return false, false
 	}
 	for _, a := range resp.answers {

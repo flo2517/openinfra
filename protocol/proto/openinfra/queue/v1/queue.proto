@@ -48,6 +48,7 @@ message RepairAnswerResponse {
   bytes replica_key = 4;    // 32 bytes, the node key that signs
   bytes provider = 5;       // 32 bytes, the provider account the node key is listed under
   bytes signature = 6;      // 64 bytes over RepairAnswerMessage
+  bytes replica_certificate = 7; // the node's certificate, signed by the provider's present key (QG99); empty when refused
 }
 
 message RepairReadRequest {
