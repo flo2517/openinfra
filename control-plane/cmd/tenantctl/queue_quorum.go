@@ -17,6 +17,7 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueconsume"
 	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuetls"
 	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -87,21 +88,29 @@ func (src quorumSource) replicasFor(policy [][32]byte, tls bool) ([]replicaRef, 
 	return bindRoutes(policy, routes)
 }
 
-// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry,
-// and a node key counts once: two entries that share a node key are refused, not counted twice.
+// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry.
+// Two entries that share a node key are tolerated only when both are off loopback: the TLS handshake counts
+// the node key of each, so the second provider is unavailable on its own. A loopback replica has no handshake,
+// so a shared key with a loopback entry refuses the file, as before.
 func bindRoutes(policy [][32]byte, routes []replicaRoute) ([]replicaRef, error) {
 	byProvider := map[[32]byte]replicaRoute{}
-	providerOfKey := map[[32]byte][32]byte{}
+	ownerOfKey := map[[32]byte][32]byte{}
+	remoteOf := map[[32]byte]bool{}
 	for _, r := range routes {
 		p := r.entry.Provider
 		if _, dup := byProvider[p]; dup {
 			return nil, fmt.Errorf("--replicas-file lists %x twice", p[:4])
 		}
-		if other, dup := providerOfKey[r.entry.Key]; dup {
-			return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
+		rem := anyRemote([]replicaRef{{addr: r.url}})
+		if other, dup := ownerOfKey[r.entry.Key]; dup {
+			if !(rem && remoteOf[other]) {
+				return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
+			}
+		} else {
+			ownerOfKey[r.entry.Key] = p
 		}
 		byProvider[p] = r
-		providerOfKey[r.entry.Key] = p
+		remoteOf[p] = rem
 	}
 	inPolicy := map[[32]byte]bool{}
 	for _, id := range policy {
@@ -502,6 +511,11 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 	if err := checkChainTrust(endpoints, false, os.Stderr); err != nil {
 		return nil, err
 	}
+	// The node behind --chain-rpc must be the chain the command was given (as send checks it): receive and ack
+	// read the policy's record and the leases from it, so a node of another chain must be refused here.
+	if err := checkRPCGenesis(queueregistry.NewHTTPRPC(endpoints[0]), genesis); err != nil {
+		return nil, err
+	}
 	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
 	if err != nil {
 		return nil, err
@@ -518,13 +532,18 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 		}
 		return reader.R.PresentKeyAt(ctx, head, p)
 	}
+	keys := newNodeKeys()
 	return func(addr string, provider [32]byte) (credentials.TransportCredentials, error) {
 		p := provider
-		return replicaCredentials(addr, queuetls.Expect{
+		creds, err := replicaCredentials(addr, queuetls.Expect{
 			Genesis: genesis, ReplicaSet: replicaSet, Provider: &p,
 			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(context.Background(), x) },
 			Now:        time.Now,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return countedCredentials{TransportCredentials: creds, keys: keys, provider: provider}, nil
 	}, nil
 }
 
