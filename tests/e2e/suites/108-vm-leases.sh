@@ -181,6 +181,47 @@ wait_until 300 10 "the escrow of lease $lease to be charged above zero" escrow_c
   || { tail -40 "$agent_dir/start.log" >&2 || true; fail "row 2c: lease $lease was never charged on chain"; }
 log "row 2c: lease $lease was charged on chain: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease")"
 
+# --- row 2d and 2e (VH84): the watcher stopped while a VM runs -------------------------------------
+# The VM host needs a permanent watcher. Stopped with the rules in place, the VM goes on (2d). Stopped
+# with the rules erased (nft flush ruleset), the VM is shut down within about 30 s and its disk is kept,
+# and the Agent says why (2e). Restarting the watcher loads the rules again.
+start_watcher() {
+  "${compose[@]}" up -d --no-deps --force-recreate workload-network-policy >"$test_dir/watcher-restart.out" 2>&1 \
+    || { cat "$test_dir/watcher-restart.out" >&2; fail "could not restart the workload policy watcher"; }
+}
+shared_loaded() { sudo -n nft list table inet openinfra_isolation >/dev/null 2>&1; }
+own_loaded() { sudo -n nft list table inet "$vm_table" >/dev/null 2>&1; }
+vmm_gone() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
+disk_files() { sudo -n find "$agent_dir" -type f -size +100M 2>/dev/null | wc -l; }
+
+log "row 2d: the watcher is stopped with the VM running: the rules stay and the VM goes on"
+"${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop.out" 2>&1 \
+  || { cat "$test_dir/watcher-stop.out" >&2; fail "row 2d: could not stop the watcher"; }
+sleep 25
+vm_running || fail "row 2d: the VMM stopped when the watcher was stopped"
+shared_loaded && own_loaded || fail "row 2d: a rule was removed when the watcher was stopped"
+start_watcher
+wait_until 60 5 "the shared table is loaded again after the watcher restarts" shared_loaded \
+  || fail "row 2d: the watcher did not load the table again"
+log "row 2d: the rules stayed and the VMM kept running with the watcher stopped"
+
+log "row 2e: the watcher is stopped and the rules are erased: the VM is shut down, its disk kept"
+disks_before="$(disk_files)"
+[[ "$disks_before" -ge 1 ]] || fail "row 2e: no VM disk found under $agent_dir before the erase"
+"${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop2.out" 2>&1 \
+  || { cat "$test_dir/watcher-stop2.out" >&2; fail "row 2e: could not stop the watcher"; }
+sudo -n nft flush ruleset || fail "row 2e: nft flush ruleset failed"
+erased_at="$(date +%s)"
+wait_until 120 5 "the VMM is shut down after the rules are erased" vmm_gone \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the VMM still runs 120 s after the rules were erased"; }
+log "row 2e: the VMM was shut down $(( $(date +%s) - erased_at )) s after the rules were erased"
+[[ "$(disk_files)" -ge "$disks_before" ]] || fail "row 2e: a VM disk was removed with the rules"
+grep -q "not loaded" "$agent_dir/start.log" || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the Agent did not say why the VM was stopped (no 'not loaded' message)"; }
+start_watcher
+wait_until 60 5 "the shared table is loaded again after the watcher restarts" shared_loaded \
+  || fail "row 2e: the watcher did not load the table again"
+log "row 2e: the disk was kept and the Agent named the missing table"
+
 # --- row 3: the tenant's signed stop; no VMM is left --------------------------------------------
 stop_out="$test_dir/tenant-stop.out"
 set +e
