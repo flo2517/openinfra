@@ -25,6 +25,11 @@ type fakeChain struct {
 	provider [32]byte
 	pub      ed25519.PublicKey
 	consumer [32]byte
+	// tenantPub is the consumer's Ed25519 present key; ended makes lease 7 over at the head.
+	tenantPub ed25519.PublicKey
+	ended     bool
+	// noGroup makes the served group empty: its only lease is an own-domain one.
+	noGroup bool
 }
 
 func (f *fakeChain) ReadHead(context.Context) (string, error) { return f.head, nil }
@@ -37,13 +42,20 @@ func (f *fakeChain) ChainTimeAt(context.Context, string) (time.Time, error) {
 	return time.Now(), nil
 }
 func (f *fakeChain) ReplicaLeasesAt(context.Context, string, [32]byte, [32]byte) ([]uint64, bool, error) {
+	if f.noGroup {
+		return nil, false, nil
+	}
 	return []uint64{7}, true, nil
 }
 func (f *fakeChain) FinalizedLeaseFactsAt(context.Context, string, uint64) (blockchainbridge.LeaseFacts, bool, error) {
-	return blockchainbridge.LeaseFacts{Provider: f.provider, Consumer: f.consumer, Active: true, End: 2000}, true, nil
+	return blockchainbridge.LeaseFacts{Provider: f.provider, Consumer: f.consumer, Active: !f.ended, End: 2000, Over: f.ended}, true, nil
 }
-func (f *fakeChain) PresentKeyAt(context.Context, string, [32]byte) ([32]byte, error) {
+func (f *fakeChain) PresentKeyAt(_ context.Context, _ string, account [32]byte) ([32]byte, error) {
 	var k [32]byte
+	if account == f.consumer && f.tenantPub != nil {
+		copy(k[:], f.tenantPub)
+		return k, nil
+	}
 	copy(k[:], f.pub)
 	return k, nil
 }

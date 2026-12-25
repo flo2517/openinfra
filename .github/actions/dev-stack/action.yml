@@ -25,6 +25,12 @@ inputs:
       make dev-up as AGENT_CHAIN_MODE (ADR-044 Amendment 2). pull is the default.
     required: false
     default: "pull"
+  node-variant:
+    description: >-
+      default, or fast-challenges for suite 105: a node with 1-minute validator
+      rounds and 1 day of storage history. It is built only when asked for.
+    required: false
+    default: "default"
 runs:
   using: composite
   steps:
@@ -62,6 +68,7 @@ runs:
         BUILDX_CACHE_DIR: ${{ inputs.buildx-cache-dir }}
         BUILDX_NODE_CACHE_DIR: ${{ inputs.node-cache-dir }}
         AGENT_CHAIN_MODE: ${{ inputs.agent-chain-mode }}
+        NODE_VARIANT: ${{ inputs.node-variant }}
         # Compose 5 builds through bake by default, and bake refuses the local
         # cache directory without an fs entitlement (run 50854086793). Classic
         # `docker buildx build` takes the same cache flags without it.
@@ -71,4 +78,10 @@ runs:
         mkdir -p "$BUILDX_CACHE_DIR"
         if [[ -n "$BUILDX_NODE_CACHE_DIR" ]]; then mkdir -p "$BUILDX_NODE_CACHE_DIR"; fi
         case "$AGENT_CHAIN_MODE" in off|verify|pull) ;; *) echo "dev-stack: agent-chain-mode must be off, verify or pull" >&2; exit 1 ;; esac
-        make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml" AGENT_CHAIN_MODE="$AGENT_CHAIN_MODE"
+        extra="-f deployments/docker-compose.ci-cache.yml"
+        case "$NODE_VARIANT" in
+          default) ;;
+          fast-challenges) extra="$extra -f deployments/docker-compose.fast-challenges.yml" ;;
+          *) echo "dev-stack: node-variant must be default or fast-challenges" >&2; exit 1 ;;
+        esac
+        make dev-up COMPOSE_EXTRA="$extra" AGENT_CHAIN_MODE="$AGENT_CHAIN_MODE"

@@ -452,9 +452,7 @@ impl SlotFloors {
             f.write_all(&bytes)?;
             f.sync_all()?;
             fs::rename(&tmp, &self.path)?;
-            if let Some(dir) = self.path.parent() {
-                fs::File::open(dir)?.sync_all()?;
-            }
+            fs::File::open(agent_core::keyfile::folder_of(&self.path))?.sync_all()?;
             Ok(())
         };
         write().map_err(|e| SlotError::Floor(e.to_string()))
@@ -1192,5 +1190,25 @@ pub(crate) mod tests {
         let (_, gateway_key) = hybridkem::generate_keypair().expect("keypair");
         let refused = open_declaration(&gateway_key, &d.genesis, d.lease, slot, &checked.sealed);
         assert!(matches!(refused, Err(SlotError::Open)), "{refused:?}");
+    }
+}
+
+/// A floor file with a bare name has an empty parent. Saving it must sync the current folder.
+#[cfg(test)]
+mod bare_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_floor_file_with_a_bare_name_is_saved() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let name = format!("floors-bare-{}.json", std::process::id());
+        let _cleanup = Removed(name.clone().into());
+        let floors = SlotFloors::open(Path::new(&name)).expect("open");
+        floors.save().expect("saved for a bare name");
     }
 }

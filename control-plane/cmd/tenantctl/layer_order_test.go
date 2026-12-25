@@ -1,11 +1,13 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,7 +200,52 @@ func TestTheUnpackedWarningIsAboveTheAgentsDefault(t *testing.T) {
 		t.Fatalf("an image at the default is not warned about, got %q", w)
 	}
 	w := unpackedWarning(unpackedWarnBytes + 1)
-	if !strings.Contains(w, "1 GiB") || !strings.Contains(w, "may refuse") {
+	if !strings.Contains(w, "10 GiB") || !strings.Contains(w, "may refuse") {
 		t.Fatalf("an image above the default must be warned about, got %q", w)
+	}
+}
+
+func TestAnImageAboveTheEntryLimitIsWarnedAbout(t *testing.T) {
+	dir := t.TempDir()
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("f%d", i)
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: 1, Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layer, _ := writeGzipLayer(t, dir, "small", tarBuf.Bytes(), 1)
+	entries, err := entryCount([]imagelayers.Layer{layer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries != 5 {
+		t.Fatalf("five entries counted as %d", entries)
+	}
+	saved := maxImageEntries
+	maxImageEntries = 4
+	defer func() { maxImageEntries = saved }()
+	if w := entriesWarning(entries); !strings.Contains(w, "5 tar entries") || !strings.Contains(w, "may refuse") {
+		t.Fatalf("five entries above a limit of four must be warned about, got %q", w)
+	}
+	if w := entriesWarning(2); w != "" {
+		t.Fatalf("an image at half the limit is not warned about, got %q", w)
+	}
+}
+
+func TestAnUncountableLayerDoesNotStopPublish(t *testing.T) {
+	dir := t.TempDir()
+	// A gzip stream of bytes that are not a tar archive (the layers of suite 96 are like this).
+	layer, _ := writeGzipLayer(t, dir, "random", []byte("not a tar archive at all, just bytes"), 1)
+	note := entriesNote([]imagelayers.Layer{layer})
+	if !strings.HasPrefix(note, "note: the tar entries were not counted") {
+		t.Fatalf("an unreadable layer must give a note, not an error, got %q", note)
 	}
 }

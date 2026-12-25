@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
 use agent_core::local_state::LocalState;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::activate::{decode_provider_status, ProviderStatus};
@@ -292,6 +293,10 @@ pub enum OfferError {
     },
     #[error(transparent)]
     Codec(#[from] CodecError),
+    /// The pause was lifted while a retry was waiting: nothing is sent, and an offer that stands is the
+    /// running Agent's to withdraw again.
+    #[error("the pause was lifted before the withdrawal was retried, so nothing was sent")]
+    WithdrawAbandoned,
     #[error(transparent)]
     Chain(#[from] ChainError),
 }
@@ -367,12 +372,106 @@ pub async fn withdraw_and_confirm(
     account: &[u8; 32],
     timing: &SubmitTiming,
 ) -> Result<bool, OfferError> {
+    withdraw_and_confirm_while(verifier, identity, account, timing, &|| true).await
+}
+
+/// [`withdraw_and_confirm`], for a withdrawal that may be retried: `still_wanted` is asked before each
+/// retry, so a `resume` during the wait stops the withdrawal instead of acting on a pause that is over.
+pub async fn withdraw_and_confirm_while(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<bool, OfferError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match withdraw_and_confirm_once(verifier, identity, account, timing).await {
+            Ok(withdrawn) => return Ok(withdrawn),
+            Err(error) if withdraw_is_worth_retrying(tries, &error) => {
+                // A stopped Agent's last extrinsic can still be in the best block: the nonce read from the
+                // finalized head is then stale, and the chain never answers, or answers "Stale". The next
+                // try reads the offer and the nonce again, after the wait that finality needs.
+                tokio::time::sleep(timing.finality_wait).await;
+                if !still_wanted() {
+                    return Err(OfferError::WithdrawAbandoned);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How many times the operator's withdrawal is tried when the chain does not answer in time.
+pub const WITHDRAW_TRIES: u32 = 3;
+
+/// Whether a failed withdrawal is tried again: a chain that did not answer in time, or a node that
+/// refused the extrinsic as stale (its nonce was used by an extrinsic still in the best block), and only
+/// while tries are left. Any other refusal, a codec failure or a bad zone is final.
+pub fn withdraw_is_worth_retrying(tries: u32, error: &OfferError) -> bool {
+    if tries >= WITHDRAW_TRIES {
+        return false;
+    }
+    match error {
+        OfferError::Chain(ChainError::Timeout) => true,
+        OfferError::Chain(ChainError::Rpc(message)) => message.contains("Stale"),
+        _ => false,
+    }
+}
+
+async fn withdraw_and_confirm_once(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+) -> Result<bool, OfferError> {
     let mut outcome = withdraw_once(verifier, identity, account, timing).await?;
     if outcome == OfferOutcome::InSync {
         tokio::time::sleep(timing.finality_wait).await;
         outcome = withdraw_once(verifier, identity, account, timing).await?;
     }
     Ok(outcome == OfferOutcome::Published(OfferPlan::Withdraw))
+}
+
+#[cfg(test)]
+mod withdraw_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_is_tried_again_and_only_while_tries_are_left() {
+        let timeout = OfferError::Chain(ChainError::Timeout);
+        assert!(withdraw_is_worth_retrying(1, &timeout));
+        assert!(withdraw_is_worth_retrying(WITHDRAW_TRIES - 1, &timeout));
+        assert!(!withdraw_is_worth_retrying(WITHDRAW_TRIES, &timeout));
+        let refused = OfferError::Chain(ChainError::Source("refused".into()));
+        assert!(!withdraw_is_worth_retrying(1, &refused));
+        assert!(!withdraw_is_worth_retrying(
+            1,
+            &OfferError::ZoneTooLong { len: 999 }
+        ));
+        assert!(!withdraw_is_worth_retrying(
+            1,
+            &OfferError::WithdrawAbandoned
+        ));
+    }
+
+    #[test]
+    fn a_stale_answer_from_the_node_is_tried_again() {
+        // The text an operator node returns for an extrinsic whose nonce is already used (the RPC layer
+        // wraps the node's error object as `author_submitExtrinsic: {...}`).
+        let stale = OfferError::Chain(ChainError::Rpc(
+            r#"author_submitExtrinsic: {"code":1010,"message":"Invalid Transaction","data":"Stale"}"#
+                .into(),
+        ));
+        assert!(withdraw_is_worth_retrying(1, &stale));
+        assert!(!withdraw_is_worth_retrying(WITHDRAW_TRIES, &stale));
+        // Another refusal from the node is not a stale nonce, and is not tried again.
+        let priority = OfferError::Chain(ChainError::Rpc(
+            r#"author_submitExtrinsic: {"code":1014,"message":"Priority is too low"}"#.into(),
+        ));
+        assert!(!withdraw_is_worth_retrying(1, &priority));
+    }
 }
 
 /// The first wait of [`withdraw_left_offer`] after a failure; it doubles up to
@@ -486,6 +585,10 @@ pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// lease the offer attracts would not be started. While the operator has paused
 /// the Agent ([`agent_core::pause`], looked up at `state_path` on every turn),
 /// the offer is withdrawn instead, on any chain.
+///
+/// Nothing is published either until `can_start` is true: until then a new
+/// workload would not start on this host. An offer that already stands is left
+/// as it is, so a restart while a registry is down takes nothing back.
 pub fn spawn_offer_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
@@ -493,6 +596,7 @@ pub fn spawn_offer_loop(
     desired: DesiredOffer,
     local_state: Arc<LocalState>,
     state_path: PathBuf,
+    can_start: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
@@ -510,6 +614,14 @@ pub fn spawn_offer_loop(
                 if last_quiet != Some("no_new_work") {
                     info!("the offer is not published while this Agent takes no new work");
                     last_quiet = Some("no_new_work");
+                }
+                tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
+                continue;
+            }
+            if !paused && !*can_start.borrow() {
+                if last_quiet != Some("cannot_start") {
+                    info!("no offer is published until this host can start a workload");
+                    last_quiet = Some("cannot_start");
                 }
                 tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
                 continue;
@@ -942,9 +1054,50 @@ mod tests {
                 desired(),
                 Arc::clone(&state),
                 file.join("state"),
+                watch::channel(true).1,
             );
             tokio::time::sleep(2 * OFFER_CHECK_INTERVAL).await;
             assert_eq!(chain.submission_count(), 0, "standing offer: {standing}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_cannot_start_a_workload_offers_nothing_and_takes_nothing_back() {
+        // No offer, then the offer of an earlier run with another capacity.
+        for standing in [None, Some(1)] {
+            let (identity, account, dir) = test_identity();
+            let state_path = dir.path().join("state");
+            let state = Arc::new(LocalState::open(&state_path).unwrap());
+            let chain = Arc::new(TestChain::new());
+            set_status(&chain, &account, 2);
+            if let Some(cpu_millicores) = standing {
+                let old = DesiredOffer {
+                    cpu_millicores,
+                    ..desired()
+                };
+                chain
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .insert(offers_storage_key(&account), offer_bytes(&old, "eu", true));
+            }
+            let (can_start, receiver) = watch::channel(false);
+            spawn_offer_loop(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                identity,
+                account,
+                desired(),
+                state,
+                state_path,
+                receiver,
+            );
+            tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+            assert_eq!(chain.submission_count(), 0, "standing: {standing:?}");
+
+            can_start.send(true).unwrap();
+            tokio::time::sleep(2 * OFFER_RETRY_INTERVAL).await;
+            let sent = chain.submitted_extrinsics();
+            assert!(sent[0].ends_with(&announce_offer_call(&desired())));
         }
     }
 
@@ -968,6 +1121,7 @@ mod tests {
             desired(),
             state,
             state_path.clone(),
+            watch::channel(true).1,
         );
         tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
         let sent = chain.submitted_extrinsics();
@@ -1087,6 +1241,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(1_700_000_000),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -1108,6 +1263,7 @@ mod tests {
             desired(),
             Arc::clone(&state),
             dir.path().to_path_buf(),
+            watch::channel(true).1,
         );
 
         tokio::time::sleep(OFFER_CHECK_INTERVAL).await;

@@ -3620,6 +3620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(LocalState::open(dir.path()).unwrap());
         state.enable_term_end_marks();
+        state.note_term_over("w1", 9).unwrap();
         state
             .mark_term_end(&crate::tests::workload_record(
                 "w1",

@@ -26,6 +26,11 @@ COPY . .
 # Unset for the ordinary runtime: an ARG without a value is not in the build's
 # environment.
 ARG RUNTIME_FEATURES
+# The fast-* features shorten the chain's clocks for test stacks. A reference
+# runtime is what an upgrade is made from, so it never carries one.
+RUN case "${RUNTIME_FEATURES:-}" in *fast-*) echo "RUNTIME_FEATURES=$RUNTIME_FEATURES: fast-* features are for test stacks only" >&2; exit 1 ;; esac
+# The argument is not the whole of it: a manifest can enable a feature too.
+RUN ./tools/check-no-test-clocks.sh -p openinfra-runtime ${RUNTIME_FEATURES:+--features "$RUNTIME_FEATURES"}
 ARG SPEC_VERSION
 ARG OPENINFRA_RECOVERY_GRANDPA_KEYS
 ARG OPENINFRA_RECOVERY_AURA_KEYS

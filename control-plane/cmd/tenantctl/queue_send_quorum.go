@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,11 +24,11 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/callerauth"
-	"github.com/openinfra/network/internal/pki"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuequorum"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
+	"github.com/openinfra/network/internal/queuetls"
 	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -113,8 +112,10 @@ func checkReplicaURL(u string) error {
 	return nil
 }
 
-// replicaCredentials is TLS for every host except loopback, which may be plaintext for dev.
-func replicaCredentials(addr string) (credentials.TransportCredentials, error) {
+// replicaCredentials is TLS 1.3 for every host except loopback, which may be plaintext for dev (ADR-084
+// Amendment 3). The replica's certificate is checked against the provider the client dialed, the queue's
+// replica set and the provider's present key; a producer presents no certificate of its own.
+func replicaCredentials(addr string, e queuetls.Expect) (credentials.TransportCredentials, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -122,7 +123,7 @@ func replicaCredentials(addr string) (credentials.TransportCredentials, error) {
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return insecure.NewCredentials(), nil
 	}
-	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()}), nil
+	return queuetls.NewCredentials(nil, e, 0), nil
 }
 
 // callerAuthInterceptor signs each replica call with the tenant's wallet key, bound to the
@@ -253,7 +254,18 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 			replicas = append(replicas, r)
 			continue
 		}
-		creds, err := replicaCredentials(addr)
+		provider := r.Provider
+		creds, err := replicaCredentials(addr, queuetls.Expect{
+			Genesis: genesis, ReplicaSet: bundle.Replicas, Provider: &provider,
+			PresentKey: func(p [32]byte) ([32]byte, error) {
+				head, err := reader.R.ReadHead(ctx)
+				if err != nil {
+					return [32]byte{}, err
+				}
+				return reader.R.PresentKeyAt(ctx, head, p)
+			},
+			Now: now,
+		})
 		if err != nil {
 			setup.close()
 			return nil, err
@@ -293,6 +305,13 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 		if err != nil {
 			return "", err
 		}
+		// QG75: wait for the calls still running, for at most one replica's timeout, so the
+		// summary says what each replica did, not what it had not yet done.
+		wait := p.Timeout
+		if wait == 0 {
+			wait = queuequorum.DefaultReplicaTimeout
+		}
+		p.Settle(&res, wait)
 		for _, name := range res.Forked {
 			fmt.Fprintf(out, "warning: replica %s answered a different entry at this sequence (a fork); the quorum of %d stored the entry\n", name, len(res.Acked))
 		}
@@ -302,12 +321,19 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 		for _, n := range res.Acked {
 			acked[n] = true
 		}
+		pending := map[string]bool{}
+		for _, n := range res.Pending {
+			pending[n] = true
+		}
 		var missing []string
 		for _, r := range p.Replicas {
 			if acked[r.Name] {
 				continue
 			}
 			reason := "no answer"
+			if pending[r.Name] {
+				reason = "no answer within the replica timeout, not counted"
+			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
 				reason = err.Error()
 			}
@@ -405,18 +431,26 @@ func runQueueCheckReplicas(args []string, out io.Writer) error {
 	}
 	now := time.Now()
 	for i, r := range routes {
+		// QG78: say which key the certificate was checked under. Without a present key for this
+		// provider the check uses its account key, which is wrong for a rotated provider.
 		key := r.entry.Provider
+		keySource := "account key (no present key given for this provider)"
 		if pk, ok := present[hex.EncodeToString(r.entry.Provider[:])]; ok {
 			k, err := queueHex32("present key", pk)
 			if err != nil {
 				return fmt.Errorf("replica %d: %w", i, err)
 			}
 			key = k
+			keySource = "present key from --present-keys-file"
 		}
 		if err := queuereplica.Verify(r.entry.Cert, genesis, r.entry.Provider, key, now); err != nil {
-			return fmt.Errorf("replica %d (%s): certificate: %w", i, hex.EncodeToString(r.entry.Provider[:4]), err)
+			hint := ""
+			if keySource != "present key from --present-keys-file" {
+				hint = "; it was checked under the account key. A provider that has rotated its key must be listed in --present-keys-file (provider hex to present key hex)"
+			}
+			return fmt.Errorf("replica %d (%s): certificate under the %s: %w%s", i, hex.EncodeToString(r.entry.Provider[:4]), keySource, err, hint)
 		}
-		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease)
+		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok, certificate checked under the %s\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease, keySource)
 	}
 	fmt.Fprintf(out, "replicas: %d ok (form, genesis, dates and signature checked)\n", len(routes))
 	return nil

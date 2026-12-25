@@ -461,7 +461,14 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
                 Ok(())
             });
         }
-        let child = command.kill_on_drop(true).spawn().map_err(|error| {
+        // A recorded VM outlives the Agent process object: a clean stop or a restart of the Agent
+        // leaves it running, as a container keeps running. So the child is not killed on drop. A
+        // failed start kills its own VMM below (and create's failure path kills the uid's processes).
+        // VH41: the VMM gets a process group of its own, so a Ctrl-C to a foreground Agent does not end
+        // a running VM. It does not protect it from systemd: the default KillMode stops the whole
+        // control group, so the operator's unit sets KillMode=process.
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|error| {
             ExecutorError::Engine(format!(
                 "spawning {} (via {}): {error}",
                 binary.display(),
@@ -471,6 +478,7 @@ impl VmmProcessSpawner for SystemVmmProcessSpawner {
         let deadline = tokio::time::Instant::now() + SOCKET_READY_TIMEOUT;
         while !api_socket.exists() {
             if tokio::time::Instant::now() >= deadline {
+                let _ = child.start_kill();
                 return Err(ExecutorError::Engine(format!(
                     "cloud-hypervisor did not create its API socket at {} within {SOCKET_READY_TIMEOUT:?}",
                     api_socket.display()
@@ -784,6 +792,17 @@ impl CloudHypervisorEngine {
         let _ = std::fs::remove_file(&name_path);
         let _ = std::fs::remove_file(&slot_path);
         let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
+        // VH37 (uid): a VM left on disk by an Agent with other settings may still run under this
+        // slot's uid, whose state folder this Agent does not know. Nothing of this create is written
+        // and nothing is touched: the create is refused until that process is gone.
+        if let Some((uid, _)) = self.owner_for(Some(slot))? {
+            let running = processes_running_as(uid);
+            if !running.is_empty() {
+                return Err(ExecutorError::Engine(format!(
+                    "uid {uid} of slot {slot} still runs processes {running:?} that are not known to this Agent; the create is refused"
+                )));
+            }
+        }
         use std::io::Write as _;
         // VH31: synced, so a power cut leaves a whole record or none.
         let recorded = super::disk::create_new_no_follow(&slot_path).and_then(|mut file| {
@@ -900,11 +919,21 @@ impl CloudHypervisorEngine {
             .unwrap_or_default()
             .to_string();
         let slot_path = super::network::slot_file(root, &name);
-        if let Ok(text) = std::fs::read_to_string(&slot_path) {
-            if let Ok(slot) = text.trim().parse::<u32>() {
-                self.delete_guard_tables(slot, &name);
+        // VH36: a slot record the disk cannot answer for is not an absent one. Its guard tables
+        // cannot be named, and the record itself is kept below, so the slot is not given out again.
+        let slot_kept = match std::fs::read_to_string(&slot_path) {
+            Ok(text) => {
+                if let Ok(slot) = text.trim().parse::<u32>() {
+                    self.delete_guard_tables(slot, &name);
+                }
+                false
             }
-        }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                warn!(%name, %error, "cannot read the slot record; it is kept, and its guard tables stay");
+                true
+            }
+        };
         for path in [
             socket_path.to_path_buf(),
             // cloud-hypervisor's lock on its API socket; a killed VMM does not remove it.
@@ -919,11 +948,15 @@ impl CloudHypervisorEngine {
         match std::fs::remove_dir_all(folder) {
             Ok(()) => {
                 let _ = std::fs::remove_file(name_file(root, &name));
-                let _ = std::fs::remove_file(&slot_path);
+                if !slot_kept {
+                    let _ = std::fs::remove_file(&slot_path);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::remove_file(name_file(root, &name));
-                let _ = std::fs::remove_file(&slot_path);
+                if !slot_kept {
+                    let _ = std::fs::remove_file(&slot_path);
+                }
             }
             Err(error) => warn!(
                 %name,
@@ -2332,6 +2365,37 @@ mod tests {
     }
 
     // VH-hung: kill stops the VMM and keeps the folder, the disk copy and the tap for the data that stays.
+    #[tokio::test]
+    async fn a_slot_record_the_disk_cannot_read_is_kept_by_teardown() {
+        // VH36: an unreadable slot record is not an absent one. The record stays, so its slot is
+        // not handed to another VM.
+        let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let name = spec().name;
+        let socket = engine.socket_path(&name);
+        let root = socket
+            .parent()
+            .expect("folder")
+            .parent()
+            .expect("root")
+            .to_path_buf();
+        let key = vm_key(&name);
+        // A record with no read permission: reading it fails with an error that is not NotFound.
+        // Root reads any file, so as root there is nothing to test (CI runs unprivileged).
+        let record = super::super::network::slot_file(&root, &key);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(&record, "3").expect("slot record");
+        std::fs::set_permissions(&record, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .expect("permissions");
+        if std::fs::read_to_string(&record).is_ok() {
+            eprintln!("skipped: this process reads a file without permission (root)");
+            return;
+        }
+
+        engine.teardown_guest(&socket).await;
+
+        assert!(record.exists());
+    }
+
     #[tokio::test]
     async fn kill_stops_the_vmm_and_keeps_the_folder_the_copy_and_the_tap() {
         let (engine, _transport, tap_backend, _runner) = engine_with_networking_fakes();

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/openinfra/network/internal/keyinforce"
 )
 
 // maxProviderIDLength bounds the path parameter against an oversized
@@ -39,13 +40,21 @@ func (s *Server) agentEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	var endpoint string
 	var publicKey []byte
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(agent_endpoint,''), public_key FROM providers WHERE provider_id=$1`, providerID).Scan(&endpoint, &publicKey)
+	var rotated, pending, unknown bool
+	var checkedAt *time.Time
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(agent_endpoint,''), public_key, (present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at FROM providers WHERE provider_id=$1`, providerID).Scan(&endpoint, &publicKey, &rotated, &pending, &unknown, &checkedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "provider not found"})
 		return
 	}
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "provider lookup unavailable"})
+		return
+	}
+	// The endpoint is published with the account's key, which is the key the Agent signs with only while the key in
+	// force is settled (ADR-045 Amendment 9 §1). A rotated or unsettled key withholds the endpoint.
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "provider endpoint is withheld: its key in force is not settled"})
 		return
 	}
 	if endpoint == "" {

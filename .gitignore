@@ -59,3 +59,9 @@ deployments/testnet/material/
 two-host-logs-*/
 __pycache__/
 *.pyc
+
+# Compiled binary from `go build ./cmd/tenantctl` in the control-plane directory
+/control-plane/tenantctl
+
+# Built command binary (a go build of ./cmd/gateway run from control-plane writes here)
+/control-plane/gateway

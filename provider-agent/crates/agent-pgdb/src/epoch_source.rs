@@ -209,11 +209,76 @@ impl FinalizedHeight for VerifierChain {
     }
 }
 
+/// DP64: the last start attempt of a database has failed. Its record and its tenant record (the same
+/// container) become Failed, so the heartbeat does not report a database that is down as running.
+pub(crate) fn fail_after_last_attempt(
+    state: &agent_core::local_state::LocalState,
+    database_id: &str,
+) -> Result<(), String> {
+    use agent_core::local_state::WorkloadPhase;
+    let database = state
+        .workload(database_id)
+        .map_err(|error| format!("the record is not read: {error}"))?;
+    // A pause is the gate's, a stop is final: only a database that should be up is failed.
+    if !matches!(
+        database.phase,
+        WorkloadPhase::Starting | WorkloadPhase::Running
+    ) {
+        return Ok(());
+    }
+    // DP75: the tenant's records first, the database's last: a crash between the two writes leaves the
+    // database Starting or Running, so the next pass finishes it, and never a tenant record stuck Starting.
+    let mut records = Vec::new();
+    if let Some(container) = database.container_id.as_deref() {
+        records.extend(
+            state
+                .workloads()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|r| {
+                    !agent_core::local_state::is_database_record_id(&r.workload_id)
+                        && r.container_id.as_deref() == Some(container)
+                }),
+        );
+    }
+    records.push(database.clone());
+    // One function ends every database's retention. A database that was Starting or Running may have run,
+    // so it gets the full retention: the end is written before any phase changes.
+    let wall_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    state
+        .end_database_retention(
+            database_id,
+            database.tenant,
+            true,
+            wall_now + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+        )
+        .map_err(|error| format!("the retention is not recorded: {error}"))?;
+    for mut record in records {
+        if matches!(
+            record.phase,
+            WorkloadPhase::Starting | WorkloadPhase::Running
+        ) {
+            record.phase = WorkloadPhase::Failed;
+            state
+                .store_workload(&record)
+                .map_err(|error| format!("the failure is not recorded: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Attempts the start loop makes on one database before it leaves it alone.
 pub const START_ATTEMPTS: u32 = 10;
 
 /// The start loop's memory per database: failed attempts, and the earliest time of the next one.
-pub type StartMemory = std::collections::HashMap<String, (u32, u64)>;
+/// (failed attempts, earliest time of the next one, when the database was first seen up in this run of attempts).
+pub type StartMemory = std::collections::HashMap<String, (u32, u64, Option<u64>)>;
+
+/// DP65: a database that has run this long without a fall has its count of attempts back at zero.
+pub const UP_FOR_RESET_MS: u64 = 10 * 60 * 1000;
 
 /// What one start pass did.
 #[derive(Debug, Default)]
@@ -331,14 +396,52 @@ impl PgDatabaseAdmission {
             // DP37: the lock, then the clock and the record.
             let _operation = self.operations.lock().await;
             let now_ms = started.elapsed().as_millis() as u64;
-            if let Some((attempts, next_ms)) = memory.get(&id) {
-                if *attempts >= START_ATTEMPTS || now_ms < *next_ms {
-                    continue;
-                }
-            }
             let Ok(record) = self.state.workload(&id) else {
                 continue;
             };
+            // DP65 / DP69: what Docker says about the container is read before the count is used.
+            let answer = match record.container_id.as_deref() {
+                Some(container) => Some(self.engine.inspect(container).await),
+                None => None,
+            };
+            let up = matches!(&answer, Some(Ok(observation)) if observation.running);
+            let (mut attempts, mut next_ms, mut up_since) =
+                memory.get(&id).copied().unwrap_or((0, 0, None));
+            if up {
+                // DP65: a database that has run for ten minutes without a fall starts counting afresh.
+                let since = *up_since.get_or_insert(now_ms);
+                if attempts > 0 && now_ms.saturating_sub(since) >= UP_FOR_RESET_MS {
+                    attempts = 0;
+                    next_ms = 0;
+                }
+            } else {
+                up_since = None;
+            }
+            memory.insert(id.clone(), (attempts, next_ms, up_since));
+            // A container that no longer exists cannot be started again: no attempt will ever be made.
+            let gone = matches!(
+                &answer,
+                None | Some(Err(agent_executor::ExecutorError::NotFound(_)))
+            );
+            if attempts >= START_ATTEMPTS || gone {
+                // DP69 / DP64: at the limit, a database that is down or gone is Failed, so the heartbeat does not
+                // report it running. One that answers and runs is left alone; no answer means look again.
+                let down = match &answer {
+                    None => true,
+                    Some(Ok(observation)) => !observation.running,
+                    Some(Err(agent_executor::ExecutorError::NotFound(_))) => true,
+                    Some(Err(_)) => false,
+                };
+                if down && !self.state.is_from_another_chain(&record) {
+                    if let Err(error) = fail_after_last_attempt(self.state.as_ref(), &id) {
+                        pass.refused.push((id.clone(), error));
+                    }
+                }
+                continue;
+            }
+            if now_ms < next_ms {
+                continue;
+            }
             // DP54: a database of another chain is not started until the operator confirms the change.
             if self.state.is_from_another_chain(&record) {
                 pass.refused.push((
@@ -373,10 +476,7 @@ impl PgDatabaseAdmission {
             }
             if let Err(reason) = &lease_ok {
                 // DP50: a refusal waits a minute before the next look.
-                memory.insert(
-                    id.clone(),
-                    (memory.get(&id).map_or(0, |(a, _)| *a), now_ms + 60_000),
-                );
+                memory.insert(id.clone(), (attempts, now_ms + 60_000, up_since));
                 pass.refused.push((id.clone(), reason.clone()));
                 continue;
             }
@@ -384,6 +484,15 @@ impl PgDatabaseAdmission {
                 pass.refused.push((
                     id.clone(),
                     format!("the material is gone from the mount, so nothing is started: {error}"),
+                ));
+                continue;
+            }
+            // The old end is cleared before the start. If it cannot be cleared, nothing is started: an entry
+            // with no deadline keeps the volume, the safe side.
+            if let Err(error) = self.state.clear_volume_end(&id) {
+                pass.refused.push((
+                    id.clone(),
+                    format!("the old retention end could not be cleared, so nothing is started: {error}"),
                 ));
                 continue;
             }
@@ -396,9 +505,9 @@ impl PgDatabaseAdmission {
                 )
                 .await;
             // DP51: every start is an attempt, and the next one waits longer.
-            let attempts = memory.get(&id).map_or(0, |(a, _)| *a) + 1;
+            let attempts = attempts + 1;
             let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
-            memory.insert(id.clone(), (attempts, now_ms + delay_ms));
+            memory.insert(id.clone(), (attempts, now_ms + delay_ms, None));
             // A tenant's stop or a lease end during the start wins: the container is taken down again.
             let still_wanted = self
                 .state

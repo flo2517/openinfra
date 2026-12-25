@@ -455,3 +455,94 @@ ALTER TABLE workloads DROP COLUMN IF EXISTS pull_given_up;
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS first_refusal_at;
 ```
+
+## 000042_provider_present_key.sql
+
+```sql
+BEGIN;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM providers
+               WHERE key_rotations <> 0 OR COALESCE(present_public_key, public_key) IS DISTINCT FROM public_key) THEN
+        RAISE EXCEPTION 'migration 000042 rollback refused: a provider has a key in force other than its account';
+    END IF;
+END
+$$;
+ALTER TABLE providers DROP CONSTRAINT IF EXISTS providers_composite_pending_check;
+ALTER TABLE providers DROP CONSTRAINT IF EXISTS providers_composite_key_in_force_check;
+DROP INDEX IF EXISTS providers_key_in_force_unique;
+ALTER TABLE providers
+    ADD CONSTRAINT providers_composite_public_key_check CHECK (composite_public_key IS NULL OR (
+        octet_length(composite_public_key) = 1984
+        AND substring(composite_public_key from 1 for 32) = public_key
+    ));
+ALTER TABLE providers DROP COLUMN IF EXISTS composite_key_pending;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_in_force_block;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_rotations;
+ALTER TABLE providers DROP COLUMN IF EXISTS present_public_key;
+COMMIT;
+```
+This script is one transaction, and it refuses before it drops anything if any
+provider has rotated: then its key in force, its composite key and its counter
+are kept, and the rollback changes nothing. Run it with `psql -f` with or without
+`ON_ERROR_STOP`: after the refusal every later statement fails inside the aborted
+transaction, and `COMMIT` then rolls the whole script back. Roll back only while
+no provider's key in force differs from its account and no counter is above zero.
+A rotated provider cannot get its account's composite key back without re-joining.
+
+## 000043_key_in_force_state.sql
+
+```sql
+ALTER TABLE providers DROP COLUMN IF EXISTS key_in_force_unknown;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_checked_at;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_rotations;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_block;
+```
+Rolling this back loses the read times and the unknown marks. A provider whose key in force is
+unknown would then be accepted again under the key it had. Roll back only while no provider is marked unknown.
+
+## 000044_join_v2_challenges.sql
+
+Roll back only with no join challenge open. Challenges are short-lived, so this is safe once they have expired. A challenge begun
+with these columns would lose its account, counter and join version.
+
+```sql
+BEGIN;
+ALTER TABLE provider_join_challenges
+    DROP COLUMN IF EXISTS chain_reads,
+    DROP COLUMN IF EXISTS join_version,
+    DROP COLUMN IF EXISTS rotations,
+    DROP COLUMN IF EXISTS account;
+COMMIT;
+```
+
+```sql
+BEGIN;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS join_version;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS rotations;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS account;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS chain_reads;
+COMMIT;
+```
+
+## 000045_provider_certificates.sql
+
+Rolling back removes every record. Afterwards a certificate that names a provider is no longer checked against one, so roll back only as a whole step, never to keep such a check off.
+
+```sql
+BEGIN;
+DROP INDEX IF EXISTS provider_certificates_provider_idx;
+DROP TABLE IF EXISTS provider_certificates;
+COMMIT;
+```
+
+## 000046_provider_certificate_expiry.sql
+
+Rolling back drops the expiry of every record. The Control Plane then cannot prune a record whose certificate has run out, so roll back only with 000045's own rollback, never to keep the table.
+
+```sql
+BEGIN;
+DROP INDEX IF EXISTS provider_certificates_expiry_idx;
+ALTER TABLE provider_certificates DROP COLUMN IF EXISTS expires_at;
+COMMIT;
+```

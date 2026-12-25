@@ -159,11 +159,16 @@ impl Answers {
                 removed += 1;
             }
         }
-        // The signed record last: with it there, its leaves are too.
-        if with_leaves && fits {
-            write(&self.dir.join(format!("{name}.answers")), answer.sent)?;
-        }
+        // The signed record last: with it there, its leaves are too, unless
+        // writing them failed. What was signed is small, and is written and
+        // counted even then.
+        let leaves_written = if with_leaves && fits {
+            write(&self.dir.join(format!("{name}.answers")), answer.sent)
+        } else {
+            Ok(())
+        };
         write(&self.dir.join(format!("{name}.json")), record.as_bytes())?;
+        leaves_written?;
         Ok(if fits {
             Kept::Yes { removed }
         } else {
@@ -290,6 +295,32 @@ mod tests {
         assert!(first.exists());
         prune(&folder, SystemTime::now() + 2 * KEPT_FOR).unwrap();
         assert!(files(&folder, "json").is_empty() && files(&folder, "answers").is_empty());
+    }
+
+    #[test]
+    fn what_was_signed_is_kept_when_the_leaves_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let answers = Answers::new(folder.clone(), 1 << 30);
+        keep(&answers, 7, 2, b"first", b"leaves and proofs");
+        let record = files(&folder, "json").remove(0);
+        // A folder where the leaves go: writing them fails, as on a full disk.
+        let leaves = record.with_extension("answers");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::remove_file(&leaves).unwrap();
+        std::fs::create_dir(&leaves).unwrap();
+
+        let failed = answers.keep(&Answer {
+            round: 7,
+            validator: [2; 32],
+            challenge: b"first",
+            validator_signature: &[3; 64],
+            leaves: [4; 32],
+            node_signature: &[5; 64],
+            sent: b"leaves and proofs",
+        });
+        assert!(failed.is_err());
+        assert!(record.is_file());
     }
 
     #[test]

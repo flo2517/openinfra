@@ -898,11 +898,11 @@ impl frame_support::traits::Contains<RuntimeCall> for PresentKeyCalls {
 pub struct KeysWeightInfo;
 impl pallet_keys::WeightInfo for KeysWeightInfo {
     fn act_as() -> Weight {
-        measured(30_800_000, 3_722, 5, 2)
+        measured(33_500_000, 3_722, 5, 2)
     }
 
     fn rotate() -> Weight {
-        measured(348_700_000, 9_586, 23, 15)
+        measured(379_000_000, 9_586, 23, 15)
     }
 
     fn rotate_by_signature() -> Weight {
@@ -1087,7 +1087,11 @@ parameter_types! {
     // own copy, so `round = block_number / RoundLength` means the same
     // thing on both sides at every block boundary. At this runtime's
     // ~3s block time that is a ~5-minute round.
-    pub const ValidatorRoundLength: u64 = 100;
+    pub const ValidatorRoundLength: u64 = if cfg!(feature = "fast-challenges") {
+        20
+    } else {
+        100
+    };
     // ~30 minutes to contest a closed round.
     pub const ValidatorDisputeWindow: u32 = 30 * MINUTES;
     // ADR-047 Amendment 3: the bond a dispute reserves, the same order as
@@ -1237,7 +1241,11 @@ parameter_types! {
     pub const CommitmentProposalLifetime: u32 = 28_800;
     /// ADR-080 §2: how long the chain can still tell what a day of storage came
     /// to, and so how long a day can be claimed. Set by the owner (2026-12-24).
-    pub const StorageRetentionDays: u64 = 90;
+    pub const StorageRetentionDays: u64 = if cfg!(feature = "fast-challenges") {
+        1
+    } else {
+        90
+    };
     /// ADR-080 §4: a challenge asks at least 13 leaves of 4 KiB per commitment,
     /// so this bounds what one validator asks of a node at 13 MiB.
     pub const MaxCommitmentsPerNode: u32 = 256;
@@ -1609,7 +1617,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn set_status() -> Weight {
-        measured(92_700_000, 36_789, 9, 4)
+        measured(119_000_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
@@ -1617,7 +1625,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn request_unbond() -> Weight {
-        measured(103_000_000, 46_496, 12, 5)
+        measured(129_000_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
@@ -1629,7 +1637,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn activate() -> Weight {
-        measured(92_300_000, 36_789, 9, 4)
+        measured(120_000_000, 36_789, 9, 4)
     }
 }
 
@@ -1667,15 +1675,15 @@ impl pallet_provider_registry::Config for Runtime {
 pub struct ResourceMarketWeightInfo;
 impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     fn announce_offer() -> Weight {
-        measured(89_100_000, 37_103, 8, 4)
+        measured(116_000_000, 37_103, 8, 4)
     }
 
     fn remove_offer() -> Weight {
-        measured(73_850_000, 33_299, 7, 4)
+        measured(97_400_000, 33_299, 7, 4)
     }
 
     fn declare_offer_attributes() -> Weight {
-        measured(28_800_000, 4_093, 5, 3)
+        measured(30_900_000, 4_093, 5, 3)
     }
 
     fn declare_offer_gpu() -> Weight {
@@ -3059,7 +3067,7 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(325_700_000, 10_508, 25, 11)
+        measured(363_000_000, 10_508, 25, 11)
     }
 
     fn complete_and_payout() -> Weight {
@@ -3080,15 +3088,15 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn release_payout() -> Weight {
-        measured(192_332_000, 9_358, 17, 11)
+        measured(209_000_000, 9_358, 17, 11)
     }
 
     fn release_quarantined_escrow() -> Weight {
-        measured(58_159_000, 4_354, 8, 5)
+        measured(64_900_000, 4_354, 8, 5)
     }
 
     fn set_paused() -> Weight {
-        measured(21_047_000, 3_555, 5, 4)
+        measured(23_200_000, 3_555, 5, 4)
     }
 
     fn set_fee_basis_points() -> Weight {
@@ -3236,11 +3244,11 @@ impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
     }
 
     fn resolve_slash_appeal() -> Weight {
-        measured(134_000_000, 36_892, 11, 9)
+        measured(158_000_000, 36_892, 11, 9)
     }
 
     fn execute_slash() -> Weight {
-        measured(131_000_000, 36_892, 11, 9)
+        measured(154_000_000, 36_892, 11, 9)
     }
 }
 
@@ -3578,6 +3586,13 @@ pub mod interface {
     pub type Nonce = <Runtime as frame_system::Config>::Nonce;
 }
 
+/// Whether this build carries a test stack's shortened clocks (`fast-governance`,
+/// `fast-challenges`). The node makes no public chain spec from such a build.
+pub const TEST_CLOCKS: bool = cfg!(any(
+    feature = "fast-governance",
+    feature = "fast-challenges"
+));
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3623,6 +3638,23 @@ mod tests {
     fn the_default_build_pins_the_adr_049_governance_periods() {
         assert_eq!(GovernanceVotingPeriod::get(), 3_600);
         assert_eq!(GovernanceExecutionDelay::get(), 28_800);
+    }
+
+    /// The storage challenge clock of a release (ADR-080). Only the
+    /// `fast-challenges` feature, for test stacks, may shorten it.
+    #[cfg(not(feature = "fast-challenges"))]
+    #[test]
+    fn the_default_build_pins_the_storage_challenge_clock() {
+        use pallet_storage::commitments::{CHALLENGE_ONE_IN, DAY_ROUNDS, FAST_CHALLENGES_KEY};
+        assert_eq!(ValidatorRoundLength::get(), 100);
+        assert_eq!(StorageRetentionDays::get(), 90);
+        assert_eq!((CHALLENGE_ONE_IN, DAY_ROUNDS), (12, 288));
+        sp_io::TestExternalities::default().execute_with(|| {
+            <BucketStorage as frame_support::traits::OnInitialize<u32>>::on_initialize(1);
+            assert!(!frame_support::storage::unhashed::exists(
+                FAST_CHALLENGES_KEY
+            ));
+        });
     }
 
     /// Every block-counted window lasts, at this runtime's real slot time, the
@@ -9796,6 +9828,7 @@ mod tests {
     }
 
     mod duties;
+    #[cfg(not(feature = "fast-challenges"))]
     mod storage_challenges;
     mod threats;
     mod unstarted_leases;

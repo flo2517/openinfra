@@ -113,7 +113,10 @@ pub fn spec_from_block(
     Ok(PgSpec {
         workload_id,
         image: block.image.clone(),
-        volume_name: format!("openinfra-pgdata-{workload_id}"),
+        // DP81: the record id names the volume, the same name the start and the sweep use.
+        volume_name: agent_core::local_state::database_volume_name(&crate::database_secret_key(
+            workload_id,
+        )),
         memory_bytes: block.memory_bytes,
         nano_cpus: block.nano_cpus,
         pids_limit: block.pids_limit,
@@ -284,6 +287,8 @@ pub async fn place_with_material(
                 volume_name: spec.volume_name.clone(),
                 retained_until: None,
                 volume_bytes: spec.disk_limits.volume_bytes,
+                chain_period_secs: 0,
+                chain_until: None,
             },
         )
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
@@ -298,6 +303,10 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
+    // DP76: the marker goes down before the container is created, so a crash in between still counts as ran.
+    path.state
+        .note_container_created(&key)
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
     match crate::provision_with_material(engine, store, &spec, &password, &placement, material)
         .await
     {
@@ -318,11 +327,18 @@ pub async fn place_with_material(
             match engine.remove_volume_securely(&spec.volume_name).await {
                 Ok(()) => {
                     let _ = path.state.end_volume_retention(&key);
+                    // DP87: the volume is gone, so the creation marker goes with it.
+                    let _ = path.state.forget_container_created(&key);
                 }
                 Err(_) => {
                     let until =
                         path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
-                    let _ = path.state.retain_volume_until(&key, until);
+                    let _ = path.state.end_database_retention(
+                        &key,
+                        Some(tenant.account()),
+                        true,
+                        until,
+                    );
                 }
             }
             let _ = path.state.release_database_groups_of(&key);
@@ -355,11 +371,46 @@ pub async fn withdraw(
     let Ok(mut record) = path.state.workload(&id) else {
         return Ok(false);
     };
+    // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
+    // A container that surely never started is not a run; when in doubt, the data is kept.
+    // DP76: a missing container id is not proof of a never-started database: the marker decides first.
+    let ran = match record.container_id.clone() {
+        Some(container) => !engine.never_started(&container).await.unwrap_or(false),
+        None => path
+            .state
+            .container_was_created(&record.workload_id)
+            .unwrap_or(true),
+    };
     if let Some(container) = record.container_id.clone() {
-        engine.stop(&container).await.map_err(|error| {
-            PgError::Refused(format!("the database could not be stopped: {error}"))
-        })?;
+        // DP90: a container that is already gone is stopped and removed already; the withdrawal goes on.
+        match engine.stop(&container).await {
+            Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
+            Err(error) => {
+                return Err(PgError::Refused(format!(
+                    "the database could not be stopped: {error}"
+                )))
+            }
+        }
+        // DP21: a stopped container still holds its volume; it goes now, or the volume is never removable.
+        match engine.remove(&container).await {
+            Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
+            Err(error) => {
+                return Err(PgError::Refused(format!(
+                    "the database container could not be removed: {error}"
+                )))
+            }
+        }
     }
+    // One function ends every database's retention (agent-core). A database that never started gets no
+    // retention period; one that ran gets the full period, counted from now on the host and the chain.
+    let until = if ran {
+        path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS
+    } else {
+        path.wall_unix
+    };
+    path.state
+        .end_database_retention(&id, Some(tenant.account()), ran, until)
+        .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     let volume = path
         .state
         .volume_retentions()
@@ -367,7 +418,7 @@ pub async fn withdraw(
         .into_iter()
         .find(|(entry_id, _)| entry_id == &id)
         .map(|(_, entry)| entry.volume_name);
-    if let Some(volume) = volume {
+    if let Some(volume) = volume.filter(|_| !ran) {
         engine
             .remove_volume_securely(&volume)
             .await
@@ -377,7 +428,12 @@ pub async fn withdraw(
         path.state
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+        // DP87: the volume is gone, so the creation marker goes with it.
+        path.state
+            .forget_container_created(&id)
+            .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
     }
+    // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
     // BR17: the CA key goes with the database, at its withdraw.
     store
         .erase(&crate::ca::database_ca_secret_key(database_key(
@@ -406,6 +462,9 @@ pub async fn withdraw(
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
+    /// DP66: failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
+    pub restart_attempts: u32,
+    pub next_restart_ms: u64,
 }
 
 /// DP15: one gate state per database, kept across passes.
@@ -425,7 +484,7 @@ fn phase_now(state: &LocalState, workload_id: &str) -> Option<WorkloadPhase> {
 
 /// The volume a database container mounts, derived from its record id (see `place`).
 pub fn database_volume_name(workload_id: &str) -> String {
-    format!("openinfra-pgdata-{workload_id}")
+    agent_core::local_state::database_volume_name(workload_id)
 }
 
 /// DP49: whether the write fence of this database allows writes now, from the gate's own state.
@@ -482,6 +541,8 @@ pub async fn recheck_write_gate(
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
+                restart_attempts: 0,
+                next_restart_ms: 0,
             });
         // DP28: this database's own epoch read.
         let read = match path.board {
@@ -557,6 +618,37 @@ pub async fn recheck_write_gate(
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
+                // DP66: the restarts of a paused database have the start loop's count and delays; after the
+                // limit the gate leaves it to its owner.
+                if now_ms < state.next_restart_ms {
+                    continue;
+                }
+                // Docker that does not answer is not an attempt.
+                let gone = match engine.inspect(&container).await {
+                    Ok(_) => false,
+                    Err(agent_executor::ExecutorError::NotFound(_)) => true,
+                    Err(_) => continue,
+                };
+                if gone || state.restart_attempts >= crate::epoch_source::START_ATTEMPTS {
+                    // The pause is over and the database cannot come back: Failed, like the start loop's limit.
+                    record.phase = WorkloadPhase::Starting;
+                    if path.state.store_workload(&record).is_ok() {
+                        let _ = path.state.clear_gate_stop(&record.workload_id);
+                        let _ = crate::epoch_source::fail_after_last_attempt(
+                            path.state,
+                            &record.workload_id,
+                        );
+                    }
+                    continue;
+                }
+                // The old end is cleared before the start; nothing starts if it cannot be cleared.
+                if let Err(error) = path.state.clear_volume_end(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: the old retention end could not be cleared, so nothing is started: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
                 let volume = database_volume_name(&record.workload_id);
                 if let Err(error) = engine
                     .start(
@@ -565,12 +657,16 @@ pub async fn recheck_write_gate(
                     )
                     .await
                 {
+                    state.restart_attempts += 1;
+                    let delay_ms = (1000u64 << state.restart_attempts.min(6)).min(60_000);
+                    state.next_restart_ms = now_ms + delay_ms;
                     failures.push(format!(
                         "{}: the container could not be started again: {error}",
                         record.workload_id
                     ));
                     continue;
                 }
+                state.restart_attempts = 0;
                 // DP27: only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
@@ -668,6 +764,7 @@ fn database_record(
         egress_mbps: 0,
         rate_limited: false,
         lease_end: Some(lease_end),
+        first_lease_end: None,
         gpu_devices: Vec::new(),
         volume_mounts: vec![VolumeMount {
             volume_name: spec.volume_name.clone(),

@@ -23,6 +23,7 @@ package queuenode
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -59,6 +60,8 @@ const (
 	PathAck                = "/" + ServiceName + "/Ack"
 	PathDeadLetters        = "/" + ServiceName + "/DeadLetters"
 	PathDeadLetterRead     = "/" + ServiceName + "/DeadLetterRead"
+	PathRepairAnswer       = "/" + ServiceName + "/RepairAnswer"
+	PathRepairRead         = "/" + ServiceName + "/RepairRead"
 	appendContext          = "openinfra-queue-entry-v1"
 	maxMessageBytes        = 1 << 20
 	frameHeaderBytes       = 5
@@ -88,10 +91,16 @@ type LeaseChecker interface {
 type Config struct {
 	// Enabled must be true for Start to bind anything (E6).
 	Enabled bool
-	// ListenAddr must be a loopback address such as 127.0.0.1:0.
+	// PublicListen is the separate, off-by-default option to listen beyond loopback (ADR-084 Amendment 3, QG123).
+	// Its limits and load test come first (QG96). It needs TLS as well.
+	PublicListen bool
+	// ListenAddr is a loopback address such as 127.0.0.1:0, served in plain TCP. Any other address needs TLS
+	// (ADR-084 Amendment 3): TLS must then be set.
 	ListenAddr string
-	Store      *queuestore.Store
-	Leases     LeaseChecker
+	// TLS is the listener's TLS 1.3 configuration (queuetls.ServerConfig). Nil on loopback.
+	TLS    *tls.Config
+	Store  *queuestore.Store
+	Leases LeaseChecker
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -113,6 +122,11 @@ type Config struct {
 	// Certificate is the provider's certificate for Signer's key, served by
 	// ReplicaCertificate. Nil: not served.
 	Certificate *queuereplica.Certificate
+	// Repair, when set, starts the repair of chains this node is behind on (QG56).
+	Repair *AutoRepair
+	// PresentKey reads a provider's present key at the finalized head (ADR-049 Amendment 6). A repair
+	// request is refused when it cannot be read.
+	PresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 }
 
 // AdmissionStore returns the admission for a queue, if the owner has handed
@@ -178,6 +192,12 @@ type Node struct {
 	listener net.Listener
 	server   *grpc.Server
 	held     queryLimiter
+	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
+	autoRepair *AutoRepair
+	// repairLimit bounds the repair routes per caller and per node (QG83).
+	repairLimit repairLimits
+	// presents caches the members' present keys for the repair certificate check (chain reads are bounded).
+	presents presentCache
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.
@@ -224,6 +244,20 @@ func (rawCodec) Unmarshal(data []byte, v any) error {
 // message bytes. The default proto codec is equivalent for proto messages.
 func RawCodec() encoding.Codec { return rawCodec{} }
 
+// checkListenAddr refuses an address beyond loopback unless the separate PublicListen option and TLS are both
+// given (ADR-084 Amendment 3, QG123).
+func checkListenAddr(cfg Config) error {
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("queuenode: listen address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if (ip == nil || !ip.IsLoopback()) && (!cfg.PublicListen || cfg.TLS == nil) {
+		return ErrNotLoopback
+	}
+	return nil
+}
+
 // New validates the config and returns a node that is not yet listening.
 func New(cfg Config) (*Node, error) {
 	if !cfg.Enabled {
@@ -260,13 +294,8 @@ func New(cfg Config) (*Node, error) {
 			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
 		}
 	}
-	host, _, err := net.SplitHostPort(cfg.ListenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("queuenode: listen address: %w", err)
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return nil, ErrNotLoopback
+	if err := checkListenAddr(cfg); err != nil {
+		return nil, err
 	}
 	if cfg.ReplayDir == "" {
 		return nil, ErrNoReplayDir
@@ -282,7 +311,7 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
-	return &Node{cfg: cfg, replay: rc, floor: floor}, nil
+	return &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair}, nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -290,6 +319,11 @@ func (n *Node) Start() error {
 	ln, err := net.Listen("tcp", n.cfg.ListenAddr)
 	if err != nil {
 		return err
+	}
+	// Plain TCP on loopback, TLS 1.3 everywhere else (ADR-084 Amendment 3). A node given TLS material
+	// serves it only off loopback, so local tools and tests keep their plain connection.
+	if n.cfg.TLS != nil && !loopbackListen(n.cfg.ListenAddr) {
+		ln = tls.NewListener(ln, n.cfg.TLS)
 	}
 	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
 	srv.RegisterService(n.serviceDesc(), n)
@@ -332,6 +366,8 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
+			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
+			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
 		},
 	}
 }
@@ -384,6 +420,9 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
+		} else if path == PathRepairAnswer || path == PathRepairRead {
+			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
+			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
@@ -508,6 +547,12 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 			resp.Result = "already_stored"
 		case errors.Is(err, queuestore.ErrFork):
 			return nil, status.Error(codes.AlreadyExists, err.Error())
+		case errors.Is(err, queuestore.ErrSkipsTip):
+			// A sequence past the next one: this replica is behind. It asks for the gap itself.
+			if n.autoRepair != nil {
+				n.autoRepair.Note(e.QueueID, e.ProducerKey, e.Sequence)
+			}
+			return nil, status.Error(codes.FailedPrecondition, "this replica is behind; repair is under way")
 		case errors.Is(err, queuestore.ErrResourceExhausted):
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		default:
@@ -768,4 +813,14 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
 	return &queuev1.DeadLettersResponse{Sequences: n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account)}, nil
+}
+
+// loopbackListen reports whether addr is a loopback address (plain TCP is allowed there).
+func loopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

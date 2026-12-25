@@ -12,13 +12,35 @@ const DIGEST: &str =
 #[derive(Default)]
 struct FakeEngine {
     /// Whether `inspect` reports the containers running (after a start, as Docker does).
-    report_running: bool,
+    report_running: std::sync::atomic::AtomicBool,
+    /// Makes `start` refuse (as the group step does when it cannot apply the groups).
+    start_fails: std::sync::atomic::AtomicBool,
+    /// Docker does not answer `inspect` (silent), or the container is gone (not found).
+    inspect_silent: std::sync::atomic::AtomicBool,
+    inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
     fail_volume: bool,
     fail_isolation: bool,
     fail_disk_quota: bool,
     volume_sizes: Mutex<Vec<Option<i64>>>,
+    /// The volumes this fake holds (created by `ensure_volume`, removed by a wipe).
+    volumes: Mutex<Vec<String>>,
+    /// The volume names each start mounts, as Docker is asked to mount them.
+    start_mounts: Mutex<Vec<String>>,
+    /// The volumes a wipe has removed, in order.
+    removed: Mutex<Vec<String>>,
+    /// Volumes a wipe refuses (DP82).
+    refused_wipes: Mutex<Vec<String>>,
+    /// Volumes a container still names (DP78).
+    volumes_in_use: Mutex<Vec<String>>,
+    /// When set, a wipe announces itself and waits until released (DP79, DP83).
+    wipe_gate: Mutex<
+        Option<(
+            std::sync::Arc<tokio::sync::Notify>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+    >,
 }
 
 /// The group step, counted: it runs once per start that reaches it.
@@ -29,6 +51,9 @@ struct CountingHook {
 
 #[async_trait]
 impl crate::started::StartedHook for CountingHook {
+    async fn starting(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn started(&self, _id: &str) -> Result<(), String> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -52,6 +77,12 @@ fn fake_server_uid() -> u32 {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    /// A container this fake never started (no start call) surely never ran.
+    async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
+        // Only a start that succeeded counts: a refused start leaves the container never started.
+        Ok(!self.calls.lock().unwrap().contains(&"start_ok".to_string()))
+    }
+
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
     async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         Ok((user == "postgres").then_some(fake_server_uid()))
@@ -83,20 +114,70 @@ impl ContainerEngine for FakeEngine {
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("start".into());
+        if let agent_core::gate::StartMounts::Volumes(names) = _mounts {
+            self.start_mounts
+                .lock()
+                .unwrap()
+                .extend(names.iter().map(|name| name.to_string()));
+        }
+        if self.start_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExecutorError::Engine(
+                "the groups could not be applied".into(),
+            ));
+        }
+        self.calls.lock().unwrap().push("start_ok".into());
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("stop".into());
         Ok(())
     }
-    async fn remove_volume_securely(&self, _name: &str) -> Result<(), ExecutorError> {
+    async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove_volume".into());
+        let gate = self.wipe_gate.lock().unwrap().clone();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        if self.refused_wipes.lock().unwrap().iter().any(|v| v == name) {
+            return Err(ExecutorError::Engine("the volume is busy".into()));
+        }
+        self.volumes.lock().unwrap().retain(|v| v != name);
+        self.removed.lock().unwrap().push(name.to_string());
         Ok(())
     }
+    async fn volume_in_use(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self
+            .volumes_in_use
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v == name))
+    }
+    async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self.volumes.lock().unwrap().iter().any(|v| v == name))
+    }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
+        if self
+            .inspect_silent
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ExecutorError::Engine("no answer".into()));
+        }
+        if self
+            .inspect_missing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ExecutorError::NotFound(_id.to_string()));
+        }
         Ok(ContainerObservation {
-            running: self.report_running,
-            status: if self.report_running {
+            running: self
+                .report_running
+                .load(std::sync::atomic::Ordering::SeqCst),
+            status: if self
+                .report_running
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 "running"
             } else {
                 "exited"
@@ -142,6 +223,7 @@ impl ContainerEngine for FakeEngine {
         size_bytes: Option<i64>,
     ) -> Result<(), ExecutorError> {
         self.volume_sizes.lock().unwrap().push(size_bytes);
+        self.volumes.lock().unwrap().push(_name.to_string());
         if self.fail_volume {
             return Err(ExecutorError::InvalidRequest("volume refused".into()));
         }
@@ -376,7 +458,14 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let calls = engine.calls.lock().unwrap().clone();
     assert_eq!(
         calls,
-        vec!["ensure_tenant_network", "create", "start", "stop", "remove"]
+        vec![
+            "ensure_tenant_network",
+            "create",
+            "start",
+            "start_ok",
+            "stop",
+            "remove"
+        ]
     );
     let dir = engine.created.lock().unwrap()[0]
         .secrets_dir
@@ -981,6 +1070,7 @@ mod caller_tests {
     };
     use agent_api::proto::DatabaseBlock;
     use agent_core::local_state::{LocalState, WorkloadPhase};
+    use std::sync::Arc;
 
     struct Epoch(Result<Observation<String>, ()>);
     impl EpochReader for Epoch {
@@ -1065,6 +1155,532 @@ mod caller_tests {
         ));
         assert!(!gate(&path(false, &e, &a), None).unwrap());
         assert!(gate(&path(true, &e, &a), Some(&b)).unwrap());
+    }
+
+    fn executor_on(
+        engine: &Arc<FakeEngine>,
+        state: &Arc<LocalState>,
+    ) -> agent_executor::DockerExecutor {
+        agent_executor::DockerExecutor::with_engine(
+            engine.clone(),
+            state.clone(),
+            agent_core::ExecutorSettings::default(),
+        )
+        .expect("executor")
+    }
+
+    /// A chain clock whose reading the test sets.
+    struct Clock(std::sync::Mutex<Option<i64>>);
+
+    #[async_trait]
+    impl agent_executor::FinalizedClock for Clock {
+        async fn finalized_unix(&self) -> Option<i64> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// A local state the placement and a real executor share, so the sweep sees what the placement wrote.
+    fn real_state() -> Arc<LocalState> {
+        let dir = std::env::temp_dir().join(format!("pgdb-real-{}", Uuid::new_v4()));
+        Arc::new(LocalState::open(&dir).expect("state"))
+    }
+
+    fn path_on<'a>(
+        state: &'a LocalState,
+        epochs: &'a dyn EpochReader,
+        policy: &'a agent_executor::TenantNetworkPolicy,
+    ) -> DatabasePath<'a> {
+        DatabasePath {
+            me: "agent-a".into(),
+            enabled: true,
+            container_bytes: 1 << 30,
+            max_staleness_ms: 10_000,
+            wall_unix: 1_700_000_000,
+            epochs,
+            board: None,
+            operations: None,
+            policy,
+            state,
+            max_workloads: 8,
+            disk_capacity_bytes: 1 << 40,
+        }
+    }
+
+    /// A database of `tenant` placed for `lease`, in `group`, and started, as the start pass starts it.
+    async fn placed_and_running(
+        engine: &FakeEngine,
+        st: &SecretStore,
+        path: &DatabasePath<'_>,
+        tenant: TenantAccount,
+        lease: &str,
+        group: u8,
+    ) -> (PgInstance, String) {
+        let mut b = block();
+        b.group_id = vec![group; 32];
+        let (instance, _) = place(
+            engine,
+            st,
+            path,
+            Some(&b),
+            lease,
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let id = crate::database_secret_key(database_key(&tenant, lease));
+        engine
+            .start(
+                &instance.container_id,
+                agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
+            )
+            .await
+            .expect("started");
+        (instance, id)
+    }
+
+    /// DP76 and DP81: what a real placement writes. The run marker is written, and the volume it names is the
+    /// one a start mounts again.
+    #[tokio::test]
+    async fn a_real_placement_records_a_run_and_names_the_volume_its_start_mounts() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("real-1");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let (instance, _) = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let id = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        assert!(
+            state.container_was_created(&id).unwrap(),
+            "DP76: a placed database does not record that it ran"
+        );
+        assert_eq!(
+            instance.volume_name,
+            crate::caller::database_volume_name(&id),
+            "DP81: the placement names a volume that a start does not mount"
+        );
+        assert!(state
+            .volume_retentions()
+            .unwrap()
+            .iter()
+            .any(|(key, entry)| key == &id && entry.volume_name == instance.volume_name));
+    }
+
+    /// DP13 and DP84 on the real path: a database placed and withdrawn before any start ever succeeded is
+    /// proven never started, so its volume goes at the withdraw. A database that started keeps its volume.
+    #[tokio::test]
+    async fn a_database_placed_but_never_started_loses_its_volume_at_the_withdraw() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-never");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([8u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let mut b = block();
+        b.group_id = vec![9u8; 32];
+        let (instance, _) = place(
+            &*engine,
+            &st,
+            &p,
+            Some(&b),
+            "lease-never",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-never")
+            .await
+            .expect("withdraw"));
+        assert!(
+            engine
+                .removed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|volume| volume == &instance.volume_name),
+            "a database that never started kept its volume"
+        );
+    }
+
+    /// Item 9: the Agent stops after each step from the lease's end to the wipe, and a fresh Agent on the same
+    /// state must reach the same result: a database that ran keeps its volume for the retention, and nothing
+    /// is wiped before the retention on both clocks has passed.
+    #[tokio::test]
+    async fn a_crash_at_each_step_from_the_lease_end_to_the_wipe_keeps_a_used_volume_until_its_retention(
+    ) {
+        for crash_after in ["placement", "start", "withdraw"] {
+            let dir = std::env::temp_dir().join(format!("pgdb-crash-{}", Uuid::new_v4()));
+            let engine = Arc::new(FakeEngine::default());
+            let st = store(&format!("crash-{crash_after}"));
+            let (e, a) = (live_epoch(), policy_on());
+            let tenant = TenantAccount::from_committed_lease([5u8; 32]);
+            let mut b = block();
+            b.group_id = vec![6u8; 32];
+            let volume;
+            {
+                let state = Arc::new(LocalState::open(&dir).expect("state"));
+                let p = path_on(&state, &e, &a);
+                let (instance, _) = place(
+                    &*engine,
+                    &st,
+                    &p,
+                    Some(&b),
+                    "lease-crash",
+                    LEASE_END,
+                    [0x33u8; 32],
+                    tenant,
+                    1,
+                )
+                .await
+                .expect("placed")
+                .expect("a database");
+                volume = instance.volume_name.clone();
+                if crash_after != "placement" {
+                    engine
+                        .start(
+                            &instance.container_id,
+                            agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
+                        )
+                        .await
+                        .expect("started");
+                }
+                if crash_after == "withdraw" {
+                    assert!(withdraw(&*engine, &st, &p, &tenant, "lease-crash")
+                        .await
+                        .expect("withdraw"));
+                }
+            }
+            // The Agent is gone; a fresh one reads the same state.
+            let state = Arc::new(LocalState::open(&dir).expect("reopened"));
+            let id = crate::database_secret_key(database_key(&tenant, "lease-crash"));
+            assert!(
+                engine.removed.lock().unwrap().is_empty(),
+                "{crash_after}: a database that may have run lost its volume"
+            );
+            let retention = state
+                .volume_retentions()
+                .expect("read")
+                .into_iter()
+                .find(|(entry_id, _)| entry_id == &id);
+            if crash_after == "placement" {
+                // Placed, never started: the placement recorded no deadline, so nothing is wiped.
+                assert!(
+                    retention.is_none() || retention.as_ref().unwrap().1.chain_period_secs == 0
+                );
+            } else {
+                assert!(
+                    retention.is_some(),
+                    "{crash_after}: a run's volume has no retention after the restart"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Item 8: a tenant stops a lease that holds a running database. The lease's stop retains the database
+    /// through the one retention function: the record becomes Retained, the chain keeps the volume for the
+    /// full period, and the volume is not removed.
+    #[tokio::test]
+    async fn a_tenant_stop_of_a_running_database_retains_its_volume_for_the_full_period() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("tenant-stop");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([10u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-stop", 11).await;
+        let until = 1_900_000_000i64;
+        let retained = state
+            .retain_databases_of_lease("lease-stop", until)
+            .expect("retain");
+        assert_eq!(retained, vec![id.clone()]);
+        assert_eq!(
+            state.workload(&id).expect("record").phase,
+            agent_core::local_state::WorkloadPhase::Retained
+        );
+        let entry = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == &id)
+            .map(|(_, entry)| entry)
+            .expect("retention");
+        assert_eq!(entry.retained_until, Some(until));
+        // The chain's period covers at least the host's deadline, so both clocks hold to the same date.
+        let host_left = until
+            - std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+        assert!(entry.chain_period_secs >= agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        assert!(entry.chain_period_secs >= host_left - 60);
+        assert_eq!(entry.volume_name, instance.volume_name);
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a retained database lost its volume at the stop"
+        );
+    }
+
+    /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
+    /// the chain's clock, and when the volume goes, its group claim goes with it.
+    #[tokio::test]
+    async fn a_database_that_ran_is_kept_for_the_retention_on_the_chain_clock_then_wiped_and_released(
+    ) {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-2");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdraw"));
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a database that ran lost its volume at the withdraw"
+        );
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
+        let retention = agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() = Some(1_000_000 + retention - 1);
+        assert!(
+            executor
+                .sweep_expired_database_volumes()
+                .await
+                .unwrap()
+                .is_empty(),
+            "the volume went before the retention had passed on the chain"
+        );
+        *clock.0.lock().unwrap() = Some(1_000_000 + retention);
+        assert_eq!(
+            executor.sweep_expired_database_volumes().await.unwrap(),
+            vec![id.clone()]
+        );
+        assert_eq!(
+            engine.removed.lock().unwrap().clone(),
+            vec![instance.volume_name.clone()]
+        );
+        assert!(
+            state
+                .database_group_claims()
+                .unwrap()
+                .iter()
+                .all(|claim| claim.2 != id),
+            "DP80: the group claim is still held after the volume is gone"
+        );
+        assert!(state
+            .volume_retentions()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key != &id));
+    }
+
+    /// DP82 on the real path: a volume that cannot be wiped does not stop the next one from going.
+    #[tokio::test]
+    async fn a_volume_that_cannot_be_wiped_does_not_hold_up_the_others() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-3");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (stuck, _) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        let (_, _) = placed_and_running(&engine, &st, &p, tenant, "lease-2", 8).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .unwrap());
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-2")
+            .await
+            .unwrap());
+        engine
+            .refused_wipes
+            .lock()
+            .unwrap()
+            .push(stuck.volume_name.clone());
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() =
+            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+
+        let removed = executor.sweep_expired_database_volumes().await.unwrap();
+
+        assert_eq!(removed.len(), 1, "the other volume was not deleted");
+        let wiped = engine.removed.lock().unwrap().clone();
+        assert_eq!(wiped.len(), 1);
+        assert_ne!(wiped[0], stuck.volume_name);
+    }
+
+    /// DP83 on the real path: a wipe that takes long does not hold the lease pass.
+    #[tokio::test]
+    async fn a_long_wipe_does_not_hold_up_the_lease_pass() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-4");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (_, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .unwrap());
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = Arc::new(executor_on(&engine, &state).with_chain_clock(clock.clone()));
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() =
+            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *engine.wipe_gate.lock().unwrap() = Some((started.clone(), release.clone()));
+
+        let sweeping = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.sweep_expired_database_volumes().await })
+        };
+        started.notified().await;
+        let pass = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.enforce_lease_expiry(std::time::SystemTime::now()),
+        )
+        .await;
+        assert!(pass.is_ok(), "the lease pass waited for the wipe");
+        assert!(pass.unwrap().is_ok());
+        release.notify_one();
+        assert_eq!(sweeping.await.unwrap().unwrap(), vec![id]);
+    }
+
+    /// DP79 on the real path: an Agent that stops in the middle of a wipe does the wipe again, to the end, when
+    /// it next runs, and the reservation of the first run does not stay behind.
+    #[tokio::test]
+    async fn a_wipe_cut_short_is_done_again_by_the_next_pass() {
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("real-5");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
+            .await
+            .unwrap());
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let executor = Arc::new(executor_on(&engine, &state).with_chain_clock(clock.clone()));
+        assert!(executor
+            .sweep_expired_database_volumes()
+            .await
+            .unwrap()
+            .is_empty());
+        *clock.0.lock().unwrap() =
+            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *engine.wipe_gate.lock().unwrap() = Some((started.clone(), release));
+
+        let sweeping = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.sweep_expired_database_volumes().await })
+        };
+        started.notified().await;
+        sweeping.abort();
+        let _ = sweeping.await;
+        *engine.wipe_gate.lock().unwrap() = None;
+
+        assert_eq!(
+            executor.sweep_expired_database_volumes().await.unwrap(),
+            vec![id]
+        );
+        assert_eq!(
+            engine.removed.lock().unwrap().clone(),
+            vec![instance.volume_name.clone()]
+        );
+    }
+
+    /// An epoch reader whose finalized reading the test changes, as a new writer's epoch would.
+    struct Switch(std::sync::Mutex<Observation<String>>);
+
+    impl EpochReader for Switch {
+        fn finalized(&self) -> Result<Observation<String>, PgError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    /// DP fence through the real gate: a finalized epoch that names another writer fences a running database,
+    /// and its volume is kept when its lease then ends.
+    #[tokio::test]
+    async fn a_database_the_gate_fences_keeps_its_volume_when_its_lease_ends() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("real-p4");
+        let a = policy_on();
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let live = Switch(std::sync::Mutex::new(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let p = path_on(&state, &live, &a);
+        let (_instance, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        *live.0.lock().unwrap() = Observation {
+            epoch: 4,
+            writer: "agent-b".into(),
+            finalized_height: 11,
+        };
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 10_000, &mut memory)
+            .await
+            .expect("gate pass");
+        assert_eq!(
+            state.workload(&id).unwrap().phase,
+            WorkloadPhase::Fenced,
+            "the gate did not fence the database"
+        );
+        assert!(withdraw(&engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdraw"));
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a fenced database that ran lost its volume at the lease end"
+        );
+        assert!(state
+            .volume_retentions()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key == &id));
     }
 
     #[tokio::test]
@@ -1681,6 +2297,272 @@ mod caller_tests {
     }
 
     /// The gate's restart of a database it stopped goes through the group step before it returns.
+    /// DP74: a paused database whose Docker does not answer is not restarted, and no attempt is counted.
+    #[tokio::test]
+    async fn dp74_a_silent_docker_during_a_pause_is_no_restart_attempt() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp74-silent");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let db_id = state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .expect("database")
+            .workload_id;
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        engine
+            .start_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        engine
+            .inspect_silent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for step in 0..12u64 {
+            let next = Epoch(Ok(Observation {
+                epoch: 3,
+                writer: "agent-a".into(),
+                finalized_height: 11 + step,
+            }));
+            let rn = DatabasePath {
+                epochs: &next,
+                state,
+                ..path(true, &next, &a)
+            };
+            let _ = recheck_write_gate(&engine, &rn, 20_000 + step * 100_000, &mut memory).await;
+        }
+        let starts = engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "start")
+            .count();
+        assert_eq!(starts, 0, "a silent Docker is not an attempt to start");
+        assert_eq!(memory[db_id.as_str()].restart_attempts, 0);
+        assert_eq!(
+            state.workload(db_id.as_str()).expect("record").phase,
+            WorkloadPhase::Fenced,
+            "the paused database is still paused while Docker is silent"
+        );
+    }
+
+    /// The gone rule (DP64's rest): a paused database whose container was removed is Failed at its next pass.
+    #[tokio::test]
+    async fn a_paused_database_whose_container_is_gone_is_failed_at_once() {
+        let engine = FakeEngine::default();
+        let st = store("caller-gone");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let (instance, _) = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        // The database runs before its container goes: a start that succeeds is a run.
+        engine
+            .start(
+                &instance.container_id,
+                agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
+            )
+            .await
+            .expect("started");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        engine
+            .inspect_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let next = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let rn = DatabasePath {
+            epochs: &next,
+            state,
+            ..path(true, &next, &a)
+        };
+        let _ = recheck_write_gate(&engine, &rn, 20_000, &mut memory).await;
+        let db_id = state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .expect("database")
+            .workload_id;
+        assert_eq!(
+            state.workload(db_id.as_str()).expect("record").phase,
+            WorkloadPhase::Failed,
+            "a container that is gone is Failed at once, not left Starting"
+        );
+        // Item 6: the database's end writes its retention, and its volume is kept, not removed.
+        let retention = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(id, _)| id == &db_id)
+            .map(|(_, entry)| entry);
+        let entry = retention.expect("a database that gets Failed has a retention");
+        assert_eq!(
+            entry.chain_period_secs,
+            agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            "a database that may have run gets the full retention period"
+        );
+        assert!(
+            entry.retained_until.is_some(),
+            "the host deadline is written at the end"
+        );
+        assert!(
+            engine.removed.lock().unwrap().is_empty(),
+            "a gone container's volume was removed at once"
+        );
+    }
+
+    /// DP66: a paused database whose restart keeps failing is restarted only as often as the start loop
+    /// allows: START_ATTEMPTS tries, then the gate leaves it.
+    #[tokio::test]
+    async fn dp66_the_gates_restarts_stop_after_the_start_loops_limit() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp66-restart-limit");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        // The writer is back, and every restart is refused.
+        engine
+            .start_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let starts = |engine: &FakeEngine| {
+            engine
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.as_str() == "start")
+                .count()
+        };
+        for step in 0..40u64 {
+            // A newer finalized height each pass, as a live chain gives; every pass is due, so the delays
+            // do not hold a try back here. A failed restart is reported as an error of the pass.
+            let next = Epoch(Ok(Observation {
+                epoch: 3,
+                writer: "agent-a".into(),
+                finalized_height: 11 + step,
+            }));
+            let rn = DatabasePath {
+                epochs: &next,
+                state,
+                ..path(true, &next, &a)
+            };
+            let _ = recheck_write_gate(&engine, &rn, 20_000 + step * 100_000, &mut memory).await;
+        }
+
+        assert_eq!(
+            starts(&engine),
+            crate::epoch_source::START_ATTEMPTS as usize,
+            "the gate restarts a paused database no more often than the start loop"
+        );
+    }
+
     #[tokio::test]
     async fn the_gates_restart_goes_through_the_group_step() {
         let engine = FakeEngine::default();
@@ -1739,7 +2621,7 @@ mod caller_tests {
         let hook = std::sync::Arc::new(CountingHook::default());
         let restart_engine = crate::started::GuardedEngine::new(
             std::sync::Arc::new(FakeEngine {
-                report_running: true,
+                report_running: std::sync::atomic::AtomicBool::new(true),
                 ..Default::default()
             }),
             Some(hook.clone()),
@@ -2308,10 +3190,14 @@ mod caller_tests {
                         volume_name: format!("v-{n}"),
                         retained_until: None,
                         volume_bytes: 1 << 30,
+                        chain_period_secs: 0,
+                        chain_until: None,
                     },
                 )
                 .unwrap();
-            p.state.retain_volume_until(&id, LEASE_END).unwrap();
+            p.state
+                .end_database_retention(&id, None, true, LEASE_END)
+                .unwrap();
         }
         let r = place(
             &engine,
@@ -2660,6 +3546,7 @@ mod start_pass_tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2707,6 +3594,8 @@ mod start_pass_tests {
             DATABASE_ID.to_string(),
             crate::caller::GateState {
                 fence: fence_writer(2),
+                restart_attempts: 0,
+                next_restart_ms: 0,
             },
         );
         gate
@@ -2753,6 +3642,33 @@ mod start_pass_tests {
             .await;
         assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
         assert_eq!(starts(&h.engine), 1);
+    }
+
+    /// DP89: a database that starts again forgets its old end, at the start loop itself: a deadline and
+    /// chain reading written by an earlier end must not survive the start.
+    #[tokio::test]
+    async fn dp89_the_start_loop_forgets_the_old_end() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        h.state
+            .end_database_retention(DATABASE_ID, Some([1u8; 32]), true, 5_000)
+            .expect("an earlier end writes a deadline");
+        let before = h.state.volume_retentions().expect("read retention");
+        assert_eq!(before[0].1.retained_until, Some(5_000));
+
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+        let after = h.state.volume_retentions().expect("read retention");
+        assert_eq!(
+            after[0].1.retained_until, None,
+            "the start loop kept the old deadline"
+        );
     }
 
     /// DP54: a database of another chain is not started, and not written to by the gate, until the
@@ -2804,7 +3720,7 @@ mod start_pass_tests {
             .start_pass(&mut memory, &gate_allowing(), started)
             .await;
         assert_eq!(first.refused.len(), 1);
-        let (_, next_ms) = memory[DATABASE_ID];
+        let (_, next_ms, _) = memory[DATABASE_ID];
         assert!(
             next_ms >= 60_000,
             "the refusal waits a minute, got {next_ms} ms"
@@ -2862,6 +3778,141 @@ mod start_pass_tests {
             .await;
         assert!(pass.started.is_empty());
         assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
+    }
+
+    /// DP69: a database whose tenth start worked and which runs is not ended at the limit: its records stay as they are.
+    #[tokio::test]
+    async fn dp69_a_running_database_at_the_limit_is_not_ended() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            h.admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The tenth start worked: the container runs now.
+        h.engine
+            .report_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_ne!(
+            record.phase,
+            agent_core::local_state::WorkloadPhase::Failed,
+            "the tenth start's record is not Failed while the database runs"
+        );
+    }
+
+    /// DP65: after ten minutes up, the count of attempts starts afresh.
+    #[tokio::test]
+    async fn dp65_a_long_run_resets_the_count() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        // The database was seen up from the start of the run; the loop's clock is eleven minutes on.
+        let mut memory = crate::epoch_source::StartMemory::new();
+        memory.insert(DATABASE_ID.to_string(), (3, 0, Some(0)));
+        h.engine
+            .report_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let eleven_minutes_on = Instant::now() - std::time::Duration::from_secs(660);
+        h.admission
+            .start_pass(&mut memory, &gate_allowing(), eleven_minutes_on)
+            .await;
+        assert_eq!(
+            memory[DATABASE_ID].0, 0,
+            "after ten minutes up the count is back at zero"
+        );
+    }
+
+    /// DP73: a paused database that had reached the start limit is not ended by the start loop: a pause is the
+    /// gate's, so its record stays Fenced.
+    #[tokio::test]
+    async fn dp73_a_pause_at_the_limit_is_not_ended_by_the_start_loop() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            h.admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The tenant's record of the same container, Running.
+        let mut tenant = h.admission.state.workload(DATABASE_ID).expect("record");
+        tenant.workload_id = "tenant-on-the-database-container".to_string();
+        tenant.phase = agent_core::local_state::WorkloadPhase::Running;
+        h.admission
+            .state
+            .reserve_workload(&tenant, 10)
+            .expect("reserve");
+        h.admission.state.store_workload(&tenant).expect("store");
+        // The gate pauses it: the record is Fenced and its container is down.
+        let mut record = h.admission.state.workload(DATABASE_ID).expect("record");
+        record.phase = agent_core::local_state::WorkloadPhase::Fenced;
+        h.admission.state.store_workload(&record).expect("store");
+        h.admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_eq!(
+            record.phase,
+            agent_core::local_state::WorkloadPhase::Fenced,
+            "the start loop ended a paused database"
+        );
+        assert_eq!(
+            h.admission
+                .state
+                .workload("tenant-on-the-database-container")
+                .expect("tenant record")
+                .phase,
+            agent_core::local_state::WorkloadPhase::Running,
+            "the start loop ended the tenant's record of a paused database"
+        );
+    }
+
+    /// DP64: once the last start attempt has failed, the database is Failed, not left Starting or Running.
+    #[tokio::test]
+    async fn dp64_after_the_last_attempt_the_database_is_failed() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            let pass = h
+                .admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            assert_eq!(pass.started.len(), 1);
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The next pass finds the limit reached: the database is Failed, so the heartbeat does not report it running.
+        let _ = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_eq!(record.phase, agent_core::local_state::WorkloadPhase::Failed);
     }
 
     /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while

@@ -10,8 +10,14 @@ import (
 
 // LeaseFacts is what the chain says about one lease at a finalized block.
 type LeaseFacts struct {
-	Active   bool
+	Active bool
+	// Over is the clear answer that the finalized chain says the lease has ended. The
+	// own-domain sweep ends a lease's names only on this answer (DN29).
+	Over     bool
 	Consumer [32]byte // the lease's tenant account (Ed25519 half of its key)
+	// CompositeKey is the consumer's current composite key on the finalized head. The
+	// own-domain intake requires the declaration's key to be exactly this (DN23).
+	CompositeKey []byte
 }
 
 // LeaseReader reads a lease at the finalized head. The pallet-backed reader is

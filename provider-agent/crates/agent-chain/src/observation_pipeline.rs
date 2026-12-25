@@ -28,10 +28,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use agent_core::observation::LineStamp;
 use agent_core::observation::{GapRecord, Record, Stream};
 use tracing::{info, warn};
 
@@ -129,6 +130,9 @@ struct Drops {
     frozen: AtomicBool,
     refusals: AtomicU64,
     diverged: AtomicBool,
+    /// An unknown-count gap was refused while the stream was frozen or stopped (SG61). The next hole
+    /// covers its numbers, so that hole is declared with an unknown count too.
+    unknown_refused: AtomicBool,
 }
 
 /// A stream's health: whether a batch is frozen waiting for the store, and how many
@@ -148,10 +152,24 @@ pub enum Offer {
     Dropped,
 }
 
+/// One record in the queue, with the Docker time of its line when it had one (SG52). The time goes
+/// with the record into the batch, so the writer can keep the position of the last sealed line.
+struct Queued {
+    record: Record,
+    stamp: Option<LineStamp>,
+}
+
+/// What the queue carries: a line, or a gap whose number of lost lines is not known (SG52). A gap
+/// takes the sequence numbers it needs and nothing computed from a count.
+enum Queue {
+    Line(Queued),
+    UnknownGap { first: u64, last: u64 },
+}
+
 /// The producer side of one stream's pipeline. Cheap to clone.
 #[derive(Clone)]
 pub struct PipelineSender {
-    tx: SyncSender<Record>,
+    tx: SyncSender<Queue>,
     drops: Arc<Drops>,
     /// One more than the last sequence offered, so 0 means none yet.
     offered: Arc<AtomicU64>,
@@ -161,6 +179,11 @@ impl PipelineSender {
     /// Queues a record without waiting. A full or closed queue drops and counts it.
     /// The sequence counts as offered either way, so a shutdown marker covers it.
     pub fn offer(&self, record: Record) -> Offer {
+        self.offer_stamped(record, None)
+    }
+
+    /// As [`PipelineSender::offer`], with the line's Docker time (SG52).
+    pub fn offer_stamped(&self, record: Record, stamp: Option<LineStamp>) -> Offer {
         self.offered
             .fetch_max(record.sequence.saturating_add(1), Ordering::SeqCst);
         if record.payload.len() > MAX_RECORD_BYTES {
@@ -170,15 +193,29 @@ impl PipelineSender {
                 .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
             return Offer::Dropped;
         }
-        match self.tx.try_send(record) {
+        match self.tx.try_send(Queue::Line(Queued { record, stamp })) {
             Ok(()) => Offer::Queued,
-            Err(TrySendError::Full(record)) | Err(TrySendError::Disconnected(record)) => {
+            Err(TrySendError::Full(item)) | Err(TrySendError::Disconnected(item)) => {
+                let Queue::Line(queued) = item else {
+                    return Offer::Dropped;
+                };
                 self.drops.records.fetch_add(1, Ordering::Relaxed);
                 self.drops
                     .bytes
-                    .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
+                    .fetch_add(queued.record.payload.len() as u64, Ordering::Relaxed);
                 Offer::Dropped
             }
+        }
+    }
+
+    /// Queues a gap over `first..=last` whose number of lost lines is not known (SG52). It waits
+    /// for room, so it is not dropped while the queue is full; only a stopped pipeline refuses it.
+    pub fn offer_unknown_gap(&self, first: u64, last: u64) -> Offer {
+        self.offered
+            .fetch_max(last.saturating_add(1), Ordering::SeqCst);
+        match self.tx.send(Queue::UnknownGap { first, last }) {
+            Ok(()) => Offer::Queued,
+            Err(_) => Offer::Dropped,
         }
     }
 
@@ -282,6 +319,8 @@ where
     let drops = Arc::new(Drops::default());
     let offered = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    // Read before the thread starts, so the session can reserve numbers only after this (SG52).
+    let previous = read_marker(&marker);
     let worker = Worker {
         drops: Arc::clone(&drops),
         offered: Arc::clone(&offered),
@@ -291,6 +330,7 @@ where
         stream,
         config,
         height,
+        previous,
     };
     let handle = thread::spawn(move || {
         let _slot = slot;
@@ -309,6 +349,8 @@ struct Pending {
     first: Option<u64>,
     last: u64,
     records: Vec<Record>,
+    /// The Docker time and container of each record, in the same order (SG52).
+    stamps: Vec<Option<LineStamp>>,
     gaps: Vec<GapRecord>,
     /// True once a write of this batch was attempted. Its bytes are then fixed: they are
     /// retried as they are, and records arriving meanwhile are counted as dropped.
@@ -333,36 +375,26 @@ struct Worker {
     stream: Stream,
     config: PipelineConfig,
     height: HeightSource,
+    /// The marker as the previous run left it, read before this worker's thread started (SG52).
+    previous: Marker,
 }
 
 impl Worker {
     fn run<S: BatchStore>(
         &self,
         mut writer: BatchWriter<S>,
-        rx: Receiver<Record>,
+        rx: Receiver<Queue>,
     ) -> BatchWriter<S> {
         // The next sequence the chain expects: after the last recorded batch, or 0.
         let mut expected = writer.recorded().map_or(0, |(last, _)| last + 1);
-        let previous = read_marker(&self.marker);
-        if let Err(error) = write_marker(&self.marker, "open", previous) {
-            warn!(%error, "observation marker not written");
-        }
+        // The same resume rule the session numbered by (SG52), so both agree on the first number.
+        let resume = resume_from(self.previous, self.stream, expected);
+        expected = resume.start;
         let mut pending = Pending::default();
-        if let Some(last) = previous {
-            if last >= expected {
-                // The last run offered up to `last`, and none of it is recorded. Whatever was
-                // still queued at its shutdown was lost with the queue: declare it now.
-                pending.first = Some(expected);
-                pending.last = last;
-                pending.gaps.push(GapRecord {
-                    stream: self.stream,
-                    first_sequence: expected,
-                    last_sequence: last,
-                    dropped_records: last - expected + 1,
-                    dropped_bytes: 0,
-                });
-                expected = last + 1;
-            }
+        if let Some(gap) = resume.gap {
+            pending.first = Some(gap.first_sequence);
+            pending.last = gap.last_sequence;
+            pending.gaps.push(gap);
         }
 
         let mut stopping = false;
@@ -406,7 +438,15 @@ impl Worker {
             0 => None,
             next => Some(next - 1),
         };
-        if let Err(error) = write_marker(&self.marker, "closed", offered.max(previous)) {
+        // A refused unknown gap is still open: the end is not exact, so the next start declares the
+        // offered range with an unknown count (SG61).
+        let result = if self.drops.unknown_refused.load(Ordering::SeqCst) {
+            let bound = self.offered.load(Ordering::SeqCst);
+            write_marker(&self.marker, "open", offered, Some(bound))
+        } else {
+            write_marker(&self.marker, "closed", offered, None)
+        };
+        if let Err(error) = result {
             warn!(%error, "observation marker not written at shutdown");
         }
         writer
@@ -441,8 +481,16 @@ impl Worker {
         writer: &mut BatchWriter<S>,
         pending: &mut Pending,
         expected: &mut u64,
-        record: Record,
+        item: Queue,
     ) {
+        let queued = match item {
+            Queue::Line(queued) => queued,
+            Queue::UnknownGap { first, last } => {
+                self.accept_unknown_gap(pending, expected, first, last);
+                return;
+            }
+        };
+        let Queued { record, stamp } = queued;
         if record.sequence < *expected {
             // Already covered by a recorded batch, or a repeat: nothing new.
             return;
@@ -457,7 +505,8 @@ impl Worker {
             return;
         }
         if record.sequence > *expected {
-            // The hole is exactly the records the queue dropped for this stream.
+            // The hole is exactly the records the queue dropped for this stream, unless a gap of
+            // unknown count was refused in it: then the whole hole has an unknown count (SG61).
             let dropped_records = record.sequence - *expected;
             let dropped_bytes = self.drops.bytes.swap(0, Ordering::Relaxed);
             let _ = self
@@ -467,21 +516,54 @@ impl Worker {
                     Some(n.saturating_sub(dropped_records))
                 });
             pending.first.get_or_insert(*expected);
-            pending.gaps.push(GapRecord {
-                stream: self.stream,
-                first_sequence: *expected,
-                last_sequence: record.sequence - 1,
-                dropped_records,
-                dropped_bytes,
-            });
+            if self.drops.unknown_refused.swap(false, Ordering::SeqCst) {
+                pending.gaps.push(GapRecord::unknown(
+                    self.stream,
+                    *expected,
+                    record.sequence - 1,
+                ));
+            } else {
+                pending.gaps.push(GapRecord {
+                    stream: self.stream,
+                    first_sequence: *expected,
+                    last_sequence: record.sequence - 1,
+                    dropped_records,
+                    dropped_bytes,
+                });
+            }
         }
         pending.first.get_or_insert(record.sequence);
         pending.last = record.sequence;
         *expected = record.sequence + 1;
         pending.records.push(record);
+        pending.stamps.push(stamp);
         if pending.records.len() >= self.config.batch_records {
             self.flush(writer, pending);
         }
+    }
+
+    /// Declares a gap of unknown size over `first..=last` (SG52), after any hole before it.
+    fn accept_unknown_gap(&self, pending: &mut Pending, expected: &mut u64, first: u64, last: u64) {
+        if last < *expected {
+            return;
+        }
+        if pending.frozen || self.drops.diverged.load(Ordering::SeqCst) {
+            // Cannot be declared now. Its numbers stay open: the next hole covers them, and declares
+            // them with an unknown count, so the loss is never shown as a smaller known count (SG61).
+            warn!(
+                first,
+                last, "unknown-count gap refused: the stream is frozen or stopped"
+            );
+            self.drops.unknown_refused.store(true, Ordering::SeqCst);
+            return;
+        }
+        let first = first.max(*expected);
+        pending.first.get_or_insert(first);
+        pending.last = last;
+        pending
+            .gaps
+            .push(GapRecord::unknown(self.stream, first, last));
+        *expected = last + 1;
     }
 
     /// Writes the pending batch. A batch whose write is attempted and refused is frozen:
@@ -534,7 +616,7 @@ impl Worker {
             // The writer sets the segment: the caller's value is replaced.
             segment: Default::default(),
         };
-        match writer.write(header, &pending.records, &pending.gaps) {
+        match writer.write_stamped(header, &pending.records, &pending.gaps, &pending.stamps) {
             Ok(_) => *pending = Pending::default(),
             Err(ChainError::Conflict(name)) => {
                 self.drops.diverged.store(true, Ordering::SeqCst);
@@ -552,15 +634,106 @@ impl Worker {
     }
 }
 
-/// The last sequence the previous run offered, if its marker says so.
-fn read_marker(path: &Path) -> Option<u64> {
-    let bytes = fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("last_offered")?.as_u64()
+/// Where a stream's numbering resumes after a restart, and the gap that covers what the last run may
+/// have lost (SG52). The session and the pipeline both use this rule, so they agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    pub start: u64,
+    pub gap: Option<GapRecord>,
 }
 
-fn write_marker(path: &Path, state: &str, last: Option<u64>) -> Result<(), ChainError> {
-    let value = serde_json::json!({ "state": state, "last_offered": last });
+/// Works out the resume point from the previous run's marker and the next sequence the chain
+/// expects. An exact end declares the offered-but-unrecorded range with its count. A run that did
+/// not end on purpose declares the range it may have reserved, with an unknown count.
+pub(crate) fn resume_from(previous: Marker, stream: Stream, next: u64) -> Resume {
+    if previous.exact {
+        if let Some(last) = previous.last_offered.filter(|last| *last >= next) {
+            return Resume {
+                start: last + 1,
+                gap: Some(GapRecord {
+                    stream,
+                    first_sequence: next,
+                    last_sequence: last,
+                    dropped_records: last - next + 1,
+                    dropped_bytes: 0,
+                }),
+            };
+        }
+    } else if let Some(bound) = previous.reserved_to.filter(|bound| *bound > next) {
+        return Resume {
+            start: bound,
+            gap: Some(GapRecord::unknown(stream, next, bound - 1)),
+        };
+    }
+    Resume {
+        start: next,
+        gap: None,
+    }
+}
+
+/// What a stream's marker says about its last run (SG52).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Marker {
+    /// True when the run ended on purpose (a clean stop, or the drain bound), so `last_offered` is
+    /// exact. A run that was killed never wrote that.
+    pub exact: bool,
+    /// The last sequence the run offered, when it wrote one.
+    pub last_offered: Option<u64>,
+    /// One past the highest sequence the run may have issued. None means none was reserved.
+    pub reserved_to: Option<u64>,
+}
+
+/// Serialises marker writes within the process: the session reserves numbers while the pipeline
+/// writes the end (SG52).
+static MARKER_LOCK: Mutex<()> = Mutex::new(());
+
+/// Reads a stream's marker. A missing or unreadable marker says nothing: nothing is declared.
+pub(crate) fn read_marker(path: &Path) -> Marker {
+    let Ok(bytes) = fs::read(path) else {
+        return Marker::default();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Marker::default();
+    };
+    Marker {
+        exact: matches!(value["state"].as_str(), Some("closed" | "bound")),
+        last_offered: value["last_offered"].as_u64(),
+        reserved_to: value["reserved_to"].as_u64(),
+    }
+}
+
+/// Writes a stream's marker atomically. `state` is "open" while the run lives, "closed" after a
+/// clean stop and "bound" when the drain bound cut it (SG40).
+pub(crate) fn write_marker(
+    path: &Path,
+    state: &str,
+    last_offered: Option<u64>,
+    reserved_to: Option<u64>,
+) -> Result<(), ChainError> {
+    let _guard = MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let value = serde_json::json!({
+        "state": state,
+        "last_offered": last_offered,
+        "reserved_to": reserved_to,
+    });
+    write_atomic(path, value.to_string().as_bytes())
+}
+
+/// Makes the numbers below `to` reserved: the marker keeps the highest reservation, so after a kill
+/// the next start knows every number the run may have issued (SG52). Written while the run is open.
+pub(crate) fn reserve_marker(path: &Path, to: u64) -> Result<(), ChainError> {
+    let _guard = MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = read_marker(path);
+    let reserved = current.reserved_to.unwrap_or(0).max(to);
+    let value = serde_json::json!({
+        "state": "open",
+        "last_offered": serde_json::Value::Null,
+        "reserved_to": reserved,
+    });
     write_atomic(path, value.to_string().as_bytes())
 }
 
@@ -802,6 +975,79 @@ mod tests {
         assert_eq!(sender.offer(record(1)), Offer::Dropped);
         assert_eq!(sender.offer(record(2)), Offer::Dropped);
         assert_eq!(sender.undeclared_drops(), (2, 2 * "line 1".len() as u64));
+    }
+
+    #[test]
+    fn a_queued_unknown_gap_is_declared_with_the_marker_and_no_count() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots(),
+        )
+        .unwrap();
+        for sequence in [0, 1] {
+            assert_eq!(running.sender.offer(record(sequence)), Offer::Queued);
+        }
+        assert_eq!(running.sender.offer_unknown_gap(2, 2), Offer::Queued);
+        assert_eq!(running.sender.offer(record(3)), Offer::Queued);
+        let writer = running.finish();
+        assert_eq!(writer.recorded().map(|(last, _)| last), Some(3));
+
+        let names = in_sequence_order(&f, &store, &store.names());
+        let all: Vec<_> = names.iter().map(|name| opened(&f, &store, name)).collect();
+        let gaps: Vec<_> = all.iter().flat_map(|batch| batch.gaps.clone()).collect();
+        assert_eq!(gaps.len(), 1, "one gap, and no exact hole beside it");
+        assert!(gaps[0].is_unknown());
+        assert_eq!((gaps[0].first_sequence, gaps[0].last_sequence), (2, 2));
+    }
+
+    /// A refused unknown gap while the stream is frozen is not understated (SG61). The next hole has
+    /// an unknown count, and the end is not exact, so the next start declares the whole offered range
+    /// with an unknown count.
+    #[test]
+    fn a_refused_unknown_gap_while_frozen_is_not_understated() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        // A flush interval of an hour: the frozen batch is not retried while the test runs.
+        let slow = PipelineConfig {
+            queue_capacity: 64,
+            batch_records: 2,
+            flush_interval: Duration::from_secs(3600),
+        };
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            slow,
+            &slots(),
+        )
+        .unwrap();
+        store.fail_next_put();
+        for sequence in [0, 1] {
+            assert_eq!(running.sender.offer(record(sequence)), Offer::Queued);
+        }
+        // The batch of 0 and 1 is refused and frozen; the unknown gap is refused with it.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(running.sender.offer_unknown_gap(2, 2), Offer::Queued);
+        assert_eq!(running.sender.offer(record(3)), Offer::Queued);
+        let _writer = running.finish();
+
+        let read = read_marker(&marker(&f));
+        assert!(!read.exact, "a refused unknown gap makes the end inexact");
+        assert_eq!(read.reserved_to, Some(4), "the offered range is kept");
+        let resume = resume_from(read, Stream::Stdout, 0);
+        let gap = resume.gap.expect("the offered range is declared");
+        assert!(
+            gap.is_unknown(),
+            "declared with an unknown count, never a small known one"
+        );
+        assert_eq!((gap.first_sequence, gap.last_sequence), (0, 3));
     }
 
     #[test]
@@ -1375,5 +1621,50 @@ mod tests {
             Err(ChainError::Conflict(_))
         ));
         assert_eq!(store.get(STATEMENT_OBJECT).unwrap().unwrap(), b"statement");
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    fn temp_marker(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marker-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("marker")
+    }
+
+    #[test]
+    fn a_clean_end_is_exact_and_an_open_run_is_not() {
+        let path = temp_marker("exact");
+        write_marker(&path, "open", None, Some(40)).unwrap();
+        let open = read_marker(&path);
+        assert!(!open.exact);
+        assert_eq!(open.last_offered, None);
+        assert_eq!(
+            open.reserved_to,
+            Some(40),
+            "an open run keeps its reservation"
+        );
+
+        write_marker(&path, "closed", Some(37), None).unwrap();
+        let closed = read_marker(&path);
+        assert!(closed.exact);
+        assert_eq!(closed.last_offered, Some(37));
+    }
+
+    #[test]
+    fn the_drain_bound_writes_an_exact_end_too() {
+        let path = temp_marker("bound");
+        write_marker(&path, "bound", Some(12), None).unwrap();
+        assert!(read_marker(&path).exact);
+        assert_eq!(read_marker(&path).last_offered, Some(12));
+    }
+
+    #[test]
+    fn a_missing_marker_says_nothing() {
+        let path = temp_marker("missing");
+        let _ = fs::remove_file(&path);
+        assert_eq!(read_marker(&path), Marker::default());
     }
 }

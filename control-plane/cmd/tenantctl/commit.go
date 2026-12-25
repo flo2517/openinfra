@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"strconv"
+	"time"
 
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -63,7 +65,8 @@ func commitObjects(ctx context.Context, store *tenantobjects.Store, chain tenant
 }
 
 // uncommitObjects takes one step back for each node of --nodes: it withdraws a
-// pending proposal, ends a commitment, or clears one that has ended.
+// pending proposal, ends a commitment, or clears one that has ended. It claims
+// the history deposit that is due, and says what is still held.
 func uncommitObjects(ctx context.Context, chain tenantobjects.Chain, nodes []tenantobjects.NodeAddress,
 	stdout io.Writer) error {
 	bucket, ok := chain.(bucketChain)
@@ -98,6 +101,80 @@ func uncommitObjects(ctx context.Context, chain tenantobjects.Chain, nodes []ten
 			}
 			fmt.Fprintf(stdout, "%s\tcleared\n", address)
 		}
+		if err := claimHistory(ctx, client, address.Account, address.String(), stdout); err != nil {
+			return fmt.Errorf("node %s: %w", address, err)
+		}
+	}
+	return nil
+}
+
+// claimObjects returns every deposit that is due: the history of each node of
+// nodes, or of every node the wallet has one with, and the deposit of an ended
+// commitment whose window is over.
+func claimObjects(ctx context.Context, chain tenantobjects.Chain, nodes []tenantobjects.NodeAddress,
+	stdout io.Writer) error {
+	bucket, ok := chain.(bucketChain)
+	if !ok || !bucket.signs {
+		return errors.New("`object claim` signs with --wallet")
+	}
+	client := bucket.client
+	var accounts [][32]byte
+	for _, address := range nodes {
+		accounts = append(accounts, address.Account)
+	}
+	if len(nodes) == 0 {
+		var err error
+		if accounts, err = client.HistoryNodes(ctx); err != nil {
+			return err
+		}
+	}
+	if len(accounts) == 0 {
+		fmt.Fprintln(stdout, "nothing is held for a history")
+		return nil
+	}
+	for _, account := range accounts {
+		name := hex.EncodeToString(account[:])
+		state, err := client.CommitmentState(ctx, account)
+		if err != nil {
+			return fmt.Errorf("node %s: %w", name, err)
+		}
+		if state.Accepted != nil && state.Ending {
+			// Refused before the end window, and then nothing is sent again here.
+			switch over, err := client.WindowReached(ctx, state.EndsAt); {
+			case err != nil:
+				return fmt.Errorf("node %s: %w", name, err)
+			case over:
+				if err := client.ClearCommitment(ctx, account, chainWait); err != nil {
+					return fmt.Errorf("node %s: %w", name, err)
+				}
+				fmt.Fprintf(stdout, "%s\tcleared, its commitment deposit is back\n", name)
+			default:
+				fmt.Fprintf(stdout, "%s\tended, not cleared before its window ends\n", name)
+			}
+		}
+		if err := claimHistory(ctx, client, account, name, stdout); err != nil {
+			return fmt.Errorf("node %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func claimHistory(ctx context.Context, client *tenantclient.Client, node [32]byte, name string,
+	stdout io.Writer) error {
+	back, held, err := client.ClaimHistory(ctx, node, chainWait)
+	if back > 0 {
+		fmt.Fprintf(stdout, "%s\t%d units of history deposit returned\n", name, back)
+	}
+	if err != nil {
+		return err
+	}
+	if later := held.Held - held.Due - held.InForce; later > 0 {
+		fmt.Fprintf(stdout, "%s\t%d units of history deposit still held, claimable from %s with `object claim`\n",
+			name, later, time.Now().Add(held.NextIn).UTC().Format("2006-01-02 15:04 UTC"))
+	}
+	if held.InForce > 0 {
+		fmt.Fprintf(stdout, "%s\t%d units held for the list in force, claimable %d days after it changes or ends\n",
+			name, held.InForce, held.KeptDays)
 	}
 	return nil
 }
