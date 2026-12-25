@@ -365,9 +365,9 @@ if grep -q "^rotated:" <<<"$rot1"; then report ok rotate1 "the tenant rotated it
 
 recv_r1="$("$tenantctl" queue receive --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
-  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>/dev/null || true)"
+  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>"$work/receive-r1.err" || true)"
 seq_r1="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <<<"$recv_r1" 2>/dev/null || true)"
-if [[ -n "$seq_r1" ]]; then report ok old-entries-received "an entry stored before the rotation is still received (sequence $seq_r1)"; else report fail old-entries-received "receive after rotation printed no sequence: $recv_r1"; fi
+if [[ -n "$seq_r1" ]]; then report ok old-entries-received "an entry stored before the rotation is still received (sequence $seq_r1)"; else report fail old-entries-received "receive after rotation printed no sequence: $(cat "$work/receive-r1.err" 2>/dev/null || true)"; fi
 if [[ -n "$seq_r1" ]]; then
   ack_r1="$("$tenantctl" queue ack --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
     --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
@@ -376,17 +376,18 @@ if [[ -n "$seq_r1" ]]; then
 fi
 
 # Row: the rotated-in key is a new producer of the same account, so its first send starts a chain (--first-send).
-# The queue's policy does not list it yet, so the nodes refuse it and nothing is stored.
+# The queue's policy does not list it yet, so the nodes refuse it and nothing is stored. The text is the one the
+# command prints for a send that no replica confirmed: "0 valid signed confirmations", with each replica's reason.
 new_send="$("$tenantctl" queue send --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" --first-send \
   --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
   --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload.txt" 2>&1 || true)"
-if grep -q "confirmed by 0 of 5" <<<"$new_send"; then report ok rotated-key-refused "the rotated-in key's send is refused by the nodes: none confirmed"; else report fail rotated-key-refused "the rotated-in key's send was not refused by the nodes: $new_send"; fi
+if grep -q "0 valid signed confirmations" <<<"$new_send" && grep -q "producer is not listed for this queue" <<<"$new_send"; then report ok rotated-key-refused "the rotated-in key's send is refused by the nodes: producer not listed, nothing stored"; else report fail rotated-key-refused "the rotated-in key's send was not refused by the nodes: $new_send"; fi
 
 # Row: the old key, after rotation one, is refused by all five nodes, and nothing is stored with it.
 old_send="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
   --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
   --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload.txt" 2>&1 || true)"
-if grep -q "confirmed by 0 of 5" <<<"$old_send"; then report ok old-key-refused "the old key's send is refused by all five nodes"; else report fail old-key-refused "the old key's send was not refused by all five nodes: $old_send"; fi
+if grep -q "0 valid signed confirmations" <<<"$old_send" && grep -q "not the key in force for this account" <<<"$old_send"; then report ok old-key-refused "the old key's send is refused: not the key in force, nothing stored"; else report fail old-key-refused "the old key's send was not refused by all five nodes: $old_send"; fi
 
 # Row: a rerun of rotation one with the old key reports already replaced and sends nothing.
 rerun1="$(rotate_key "$tenant_seed" "$work/tenant2.key" || true)"
@@ -399,7 +400,7 @@ if grep -q "^rotated:" <<<"$rot2"; then report ok rotation-two "the second rotat
 new2_send="$("$tenantctl" queue send --wallet "$work/tenant3.key" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" --first-send \
   --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
   --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload2.txt" 2>&1 || true)"
-if grep -q "confirmed by 0 of 5" <<<"$new2_send"; then report ok rotation-two-key-refused "the third key's send is refused by the nodes too"; else report fail rotation-two-key-refused "the third key's send was not refused by the nodes: $new2_send"; fi
+if grep -q "0 valid signed confirmations" <<<"$new2_send" && grep -q "producer is not listed for this queue" <<<"$new2_send"; then report ok rotation-two-key-refused "the third key's send is refused by the nodes: producer not listed, nothing stored"; else report fail rotation-two-key-refused "the third key's send was not refused by the nodes: $new2_send"; fi
 
 # Row: a rerun of rotation two from the second key reports already replaced and sends nothing.
 rerun2="$(rotate_key "$work/tenant2.key" "$work/tenant3.key" || true)"
