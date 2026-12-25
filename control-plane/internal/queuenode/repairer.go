@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -240,13 +241,10 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	}
 	// QG86: an answer may name a block this replica's own node has not read yet. Wait for the own head to reach
 	// the highest answer, for at most RepairHeadWait; the checker then accepts answers up to two blocks ahead.
-	var top uint64
-	for _, a := range answers {
-		if a.Height > top {
-			top = a.Height
-		}
-	}
-	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < top && time.Now().Before(deadline); {
+	// QG122: wait only for the W-th lowest answer height, so one replica that signs a height far ahead cannot
+	// make every entry wait. W answers within reach of the own head are enough.
+	target := waitTarget(answers, r.W)
+	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
 		select {
 		case <-ctx.Done():
 			return queuestore.AcceptedRepair{}, ctx.Err()
@@ -355,4 +353,18 @@ func (r *Repairer) verifyAnswer(a queuestore.RepairAnswer, asked [32]byte) (queu
 		return queuestore.ReplicaRef{}, err
 	}
 	return queuestore.ReplicaRef{Key: a.Key, Provider: asked}, nil
+}
+
+// waitTarget is the height this replica's own head must reach before the answers are judged: the W-th lowest
+// answer height. With fewer than W answers there is nothing to wait for (the round fails on the count).
+func waitTarget(answers []queuestore.RepairAnswer, w int) uint64 {
+	if w <= 0 || len(answers) < w {
+		return 0
+	}
+	heights := make([]uint64, 0, len(answers))
+	for _, a := range answers {
+		heights = append(heights, a.Height)
+	}
+	sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+	return heights[w-1]
 }
