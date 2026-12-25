@@ -385,3 +385,66 @@ func TestSilentLeasesOfTwoAccountsDoNotKeepTheHonestOnesOut(t *testing.T) {
 		}
 	}
 }
+
+// Twelve hostile accounts, each with sixteen silent leases, and two honest accounts. The clock
+// moves 13 seconds per refresh, as a real refresh does, so a kept route can really expire. Once an
+// honest lease is served it stays in the view.
+func TestAMovingClockKeepsEveryHonestLeaseServed(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	var present [32]byte
+	copy(present[:], pub)
+	clock := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	silent := map[uint64]bool{}
+	honest := map[uint64]bool{}
+	lease := uint64(0)
+	for acct := 0; acct < 14; acct++ {
+		owner := [32]byte{byte(0x80 + acct)}
+		for i := 0; i < 16; i++ {
+			lease++
+			facts[lease] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: owner, Active: true, End: 900_000}
+			recs.wire[lease] = signedRecord(t, priv, genesis, provider, lease, "8.8.8.8:8443", 1_798_000_000)
+			want[lease] = owner
+			if acct < 12 {
+				silent[lease] = true
+			} else {
+				honest[lease] = true
+			}
+		}
+	}
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: &slowRecords{fakeRecords: recs, silent: silent}, Genesis: genesis,
+		Now: func() time.Time { return clock }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }}
+	firstServed := map[uint64]int{}
+	for refresh := 0; refresh < 8; refresh++ {
+		if refresh > 0 {
+			clock = clock.Add(13 * time.Second)
+		}
+		view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+		if err != nil {
+			t.Fatalf("own view %d: %v", refresh, err)
+		}
+		for l := range honest {
+			_, ok := view.Targets[l]
+			if _, seen := firstServed[l]; !seen && ok {
+				firstServed[l] = refresh
+			}
+			if _, seen := firstServed[l]; seen && !ok {
+				t.Fatalf("honest lease %d left the view at refresh %d after it was served", l, refresh)
+			}
+		}
+	}
+	for l := range honest {
+		if _, ok := firstServed[l]; !ok {
+			t.Fatalf("honest lease %d was never served", l)
+		}
+		if firstServed[l] > 5 {
+			t.Fatalf("honest lease %d was first served only at refresh %d", l, firstServed[l])
+		}
+	}
+}

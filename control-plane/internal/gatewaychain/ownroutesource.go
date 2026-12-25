@@ -26,10 +26,8 @@ const (
 	// lease cannot hold the refresh.
 	ownChainTimeout = 2 * time.Second
 	// ownSlowWorkers is the lane for leases whose last read ran out of time: they are read by
-	// these workers only, so the common workers never wait on them.
+	// these workers read the lane first, so a silent lease waits for them, not for the common ones.
 	ownSlowWorkers = 2
-	// ownLaneAfter is the number of timeouts in a row after which a lease is read in the slow lane.
-	ownLaneAfter = 2
 )
 
 // OwnRouteSource is the route source of the own-domain gateway. It reads the own leases of
@@ -49,6 +47,7 @@ type OwnRouteSource struct {
 	last     map[uint64]gateway.Target
 	lastRead map[uint64]time.Time // when each lease was last read clearly
 	number   atomic.Uint64        // the finalized block of the last view; read without mu
+	lastSlow map[uint64]time.Time
 	timeouts map[uint64]int       // consecutive reads that ran out of time
 	lastTry  map[uint64]time.Time // when each own lease was last attempted: the lane's order
 }
@@ -98,9 +97,9 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 		now = s.Base.Now()
 	}
 	// The refresh reads a window of the planned leases. Common workers take the next common
-	// lease and, once that queue is empty, the lane too. Two lane workers read only the lane. A
-	// lease joins the lane after ownLaneAfter timeouts in a row; the lane is read oldest try first,
-	// round robin between accounts, so a silent lease never keeps an honest one out.
+	// lease and, once that queue is empty, the lane too. Lane workers read the lane. A lease is in
+	// the lane while it has no good read, or ran out of time in the last ten minutes. The lane is
+	// read oldest try first, round robin between accounts by their most recent try.
 	n := len(order)
 	start, k := 0, 0
 	if n > 0 {
@@ -118,14 +117,19 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	if s.lastTry == nil {
 		s.lastTry = map[uint64]time.Time{}
 	}
+	if s.lastSlow == nil {
+		s.lastSlow = map[uint64]time.Time{}
+	}
 	planned := make([]uint64, 0, k)
 	for i := 0; i < k; i++ {
 		planned = append(planned, order[(start+i)%n])
 	}
 	var common, slow []uint64
+	lane := map[uint64]bool{}
 	for _, l := range planned {
-		if s.timeouts[l] >= ownLaneAfter {
+		if _, good := s.lastRead[l]; !good || now.Sub(s.lastSlow[l]) < 10*time.Minute {
 			slow = append(slow, l)
+			lane[l] = true
 		} else {
 			common = append(common, l)
 		}
@@ -192,11 +196,10 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	wg.Wait()
 	read := map[uint64]gateway.Target{}
 	answered := map[uint64]bool{} // a clear answer, served or not: not carried
-	reached := map[uint64]bool{}
 	for _, r := range outs {
-		reached[r.lease] = true
 		if errors.Is(r.err, errRecordSlow) || errors.Is(r.err, context.DeadlineExceeded) {
 			s.timeouts[r.lease]++
+			s.lastSlow[r.lease] = now
 			if r.served {
 				// A slow record that still has a kept one: the route stays, as the kept record says.
 				read[r.lease] = r.target
@@ -220,16 +223,10 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 			answered[r.lease] = true
 		}
 	}
-	// The cursor moves past the last common lease that was reached; the common queue is in order,
-	// so every common lease before it was reached too.
-	last := -1
-	for i, l := range planned {
-		if s.timeouts[l] < ownLaneAfter && reached[l] {
-			last = i
-		}
-	}
-	if n > 0 && last >= 0 {
-		s.cursor = (start + last + 1) % n
+	// The cursor moves past the leases attempted in this window, so a budget below the table size
+	// reads every lease in turn. The budget covers the whole table in practice.
+	if n > 0 {
+		s.cursor = (start + len(outs)) % n
 	}
 	if n-len(outs) > 0 {
 		log.Printf("gateway: own-domain refresh reached %d of %d leases in its window; the rest are read next refresh", len(outs), n)
@@ -238,6 +235,7 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 		if _, ok := want[l]; !ok {
 			delete(s.timeouts, l)
 			delete(s.lastTry, l)
+			delete(s.lastSlow, l)
 		}
 	}
 	targets := map[uint64]gateway.Target{}
@@ -322,6 +320,15 @@ func laneOrder(leases []uint64, want map[uint64][32]byte, lastTry map[uint64]tim
 		}
 		byAcct[a] = append(byAcct[a], l)
 	}
+	newest := func(a [32]byte) (t time.Time) {
+		for _, l := range byAcct[a] {
+			if lastTry[l].After(t) {
+				t = lastTry[l]
+			}
+		}
+		return
+	}
+	sort.SliceStable(accts, func(i, j int) bool { return newest(accts[i]).Before(newest(accts[j])) })
 	var out []uint64
 	for round := 0; ; round++ {
 		took := false
