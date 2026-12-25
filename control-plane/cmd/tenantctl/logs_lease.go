@@ -160,17 +160,23 @@ func runLogsLease(args []string) error {
 		nodes = append(nodes, address)
 	}
 
-	lister, err := openLeaseStore(*chainRPC, *indexPath, *rootPath, *keyPath, *trustRPC)
+	store, err := openLeaseStore(*chainRPC, *indexPath, *rootPath, *keyPath, *trustRPC)
 	if err != nil {
 		return err
 	}
+	lister := store
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	listings, err := listLease(ctx, lister, nodes, *leaseID)
+	copies, unanswered, err := listLeaseCopies(ctx, lister, nodes, *leaseID)
 	if err != nil {
 		return err
 	}
-	return reportLeaseListing(os.Stdout, *leaseID, len(nodes), tenantlogs.Merge(listings), *strict)
+	contents, err := fetchLeaseContents(ctx, store, copies)
+	if err != nil {
+		return err
+	}
+	reportLeaseContents(os.Stdout, contents)
+	return reportLeaseListing(os.Stdout, *leaseID, len(nodes), tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered)), *strict)
 }
 
 // openLeaseStore builds the object store the listing reads through, with the same settings as the
@@ -200,4 +206,28 @@ func openLeaseStore(chainRPC, indexPath, rootPath, keyPath string, trustRPC bool
 		Key:       key,
 		Keys:      tenantobjects.Registry{RPC: rpc},
 	})
+}
+
+// listingsFromCopies turns the copies of each node into the listing the union report takes: a node
+// that did not answer has none, and a node that answered lists the names it gave.
+func listingsFromCopies(nodes []tenantobjects.NodeAddress, copies []leaseCopy, unanswered []string) []tenantlogs.NodeListing {
+	silent := map[string]bool{}
+	for _, node := range unanswered {
+		silent[node] = true
+	}
+	var listings []tenantlogs.NodeListing
+	for _, node := range nodes {
+		if silent[node.HostPort] {
+			listings = append(listings, tenantlogs.NodeListing{Node: node.HostPort})
+			continue
+		}
+		listing := tenantlogs.NodeListing{Node: node.HostPort, Answered: true}
+		for _, c := range copies {
+			if c.Node == node.HostPort {
+				listing.Names = append(listing.Names, c.Name)
+			}
+		}
+		listings = append(listings, listing)
+	}
+	return listings
 }
