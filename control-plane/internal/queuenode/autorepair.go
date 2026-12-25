@@ -108,6 +108,14 @@ func (a *AutoRepair) NoteBehind(queueID []byte, producer [32]byte, tip uint64) {
 }
 
 // Pending reports how many chains are waiting for a repair.
+// Tracking says whether the chain is already being repaired or is forked, so a behind check need not probe it.
+func (a *AutoRepair) Tracking(queueID []byte, producer [32]byte) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	k := chainRef{queue: string(queueID), producer: producer}
+	return a.behind[k] != nil || a.forked[k]
+}
+
 func (a *AutoRepair) Pending() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
