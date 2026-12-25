@@ -317,6 +317,9 @@ pub struct VmExecutor {
     /// Maps the caller's time to the clock the meters use. Production reads the monotonic clock,
     /// so a wall-clock change bills nothing; tests map the time they pass in.
     usage_clock: Arc<dyn Fn(u64) -> u64 + Send + Sync>,
+    /// The lease's ordered storage, read finalized from the chain (ADR-078 Amendment 3). None
+    /// when this Agent has no chain reader: then no disk is billed and no size is refused.
+    ordered: Option<Arc<dyn OrderedStorage>>,
     /// One sample at a time per workload, as the container path: two readings applied out of order
     /// would count the same time twice.
     sampling: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
@@ -330,8 +333,74 @@ struct VmDiskMeter {
     billed_gb_seconds: u128,
 }
 
-/// The configured memory and disk written beside a VM when it is created. A missing or
-/// unreadable file bills neither: the loss is bounded and never billed upward.
+/// The configured memory, the real disk and the ordered storage (GB, `-` when not yet read) of a
+/// VM, written beside it when it is created. A missing or unreadable file bills neither: the loss
+/// is bounded and never billed upward.
+fn read_vm_resources(root: &std::path::Path, handle: &str) -> Option<(u64, u64, Option<u64>)> {
+    let text = std::fs::read_to_string(root.join(format!("{handle}.resources"))).ok()?;
+    let mut fields = text.split_whitespace();
+    let memory_mb: u64 = fields.next()?.parse().ok()?;
+    let disk_bytes: u64 = fields.next()?.parse().ok()?;
+    let ordered = match fields.next()? {
+        "-" => None,
+        gb => Some(gb.parse().ok()?),
+    };
+    Some((memory_mb, disk_bytes, ordered))
+}
+
+fn write_vm_resources(
+    root: &std::path::Path,
+    handle: &str,
+    memory_mb: i64,
+    disk_bytes: u64,
+    ordered_gb: Option<u64>,
+) {
+    let ordered = ordered_gb.map_or_else(|| "-".to_string(), |gb| gb.to_string());
+    let path = root.join(format!("{handle}.resources"));
+    if let Err(error) = std::fs::write(&path, format!("{memory_mb} {disk_bytes} {ordered}\n")) {
+        warn!(%handle, %error, "could not record the VM's configured memory and disk; they are not billed");
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+/// The ordered storage of a lease, in GB, read finalized. `Ok(None)` when the chain has no
+/// terms for the lease yet.
+#[async_trait]
+pub trait OrderedStorage: Send + Sync {
+    async fn ordered_storage_gb(&self, lease_id: u64) -> Result<Option<u64>, String>;
+}
+
+/// The chain's own record of the ordered limits: the same key and decoder the escrow check uses.
+pub struct ChainOrderedStorage(pub Arc<dyn agent_chain::ChainVerifier>);
+
+#[async_trait]
+impl OrderedStorage for ChainOrderedStorage {
+    async fn ordered_storage_gb(&self, lease_id: u64) -> Result<Option<u64>, String> {
+        let key = agent_chain::payout::billing_limits_storage_key(lease_id);
+        let raw = self
+            .0
+            .read_storage_finalized(&key)
+            .await
+            .map_err(|error| error.to_string())?;
+        match raw {
+            None => Ok(None),
+            Some(bytes) => agent_chain::payout::decode_billing_limits(&bytes)
+                .map(|limits| Some(limits.storage_gb))
+                .map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// The disk a span bills: the real disk, never above the ordered size. An unknown or zero
+/// ordered size bills no disk, so a size that is not yet read never bills upward.
+pub fn billed_disk_bytes(real_bytes: u64, ordered_gb: Option<u64>) -> u64 {
+    match ordered_gb {
+        Some(gb) if gb > 0 => real_bytes.min(gb.saturating_mul(GIB)),
+        _ => 0,
+    }
+}
+
 /// Whole seconds since this process first asked, from the monotonic clock.
 fn monotonic_seconds() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -339,21 +408,6 @@ fn monotonic_seconds() -> u64 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_secs()
-}
-
-fn read_vm_resources(root: &std::path::Path, handle: &str) -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string(root.join(format!("{handle}.resources"))).ok()?;
-    let mut fields = text.split_whitespace();
-    let memory_mb: u64 = fields.next()?.parse().ok()?;
-    let disk_bytes: u64 = fields.next()?.parse().ok()?;
-    Some((memory_mb, disk_bytes))
-}
-
-fn write_vm_resources(root: &std::path::Path, handle: &str, memory_mb: i64, disk_bytes: u64) {
-    let path = root.join(format!("{handle}.resources"));
-    if let Err(error) = std::fs::write(&path, format!("{memory_mb} {disk_bytes}\n")) {
-        warn!(%handle, %error, "could not record the VM's configured memory and disk; they are not billed");
-    }
 }
 
 /// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
@@ -771,6 +825,7 @@ impl VmExecutor {
             vmm_starts: Default::default(),
             vm_disks: Default::default(),
             usage_clock: Arc::new(|_| monotonic_seconds()),
+            ordered: None,
             sampling: Default::default(),
         })
     }
@@ -1098,13 +1153,30 @@ impl VmExecutor {
         // that limit is what was reserved above.
         if record.vm_handle.is_none() {
             let limit = self.settings.vm_disk_limit_bytes;
-            let refusal = match disk::qcow2_virtual_size(&image_path) {
+            let mut refusal = match disk::qcow2_virtual_size(&image_path) {
                 Ok(size) if size <= limit => None,
                 Ok(size) => Some(format!(
                     "VM image virtual size is {size} bytes, above the disk limit of {limit} bytes"
                 )),
                 Err(error) => Some(error.to_string()),
             };
+            // ADR-078 Amendment 3 (MU44): an image above the ordered storage is refused, but only
+            // when the ordered size is known. An unknown or zero size never refuses.
+            if refusal.is_none() {
+                if let (Some(source), Ok(size), Ok(lease)) = (
+                    self.ordered.as_ref(),
+                    disk::qcow2_virtual_size(&image_path),
+                    request.lease_id.parse::<u64>(),
+                ) {
+                    if let Ok(Some(gb)) = source.ordered_storage_gb(lease).await {
+                        if gb > 0 && size > gb.saturating_mul(GIB) {
+                            refusal = Some(format!(
+                                "VM image virtual size is {size} bytes, above the ordered storage of {gb} GB"
+                            ));
+                        }
+                    }
+                }
+            }
             if let Some(message) = refusal {
                 record.phase = WorkloadPhase::Failed;
                 self.state.store_workload(&record)?;
@@ -1131,11 +1203,14 @@ impl VmExecutor {
                     }
                 };
                 record.vm_handle = Some(handle.clone());
+                // The real disk is the image's virtual size: the disk the VM has today.
+                let real_disk = disk::qcow2_virtual_size(&spec.image_path).unwrap_or(0);
                 write_vm_resources(
                     &self.settings.vm_sockets_dir,
                     &handle,
                     request.memory_mb,
-                    self.settings.vm_disk_limit_bytes,
+                    real_disk,
+                    None,
                 );
                 // a new VM has no limit yet, whatever the dropped one had.
                 record.rate_limited = false;
@@ -2141,7 +2216,38 @@ impl Executor for VmExecutor {
         let mono = (self.usage_clock)(now);
         let hz = usage::clock_ticks_per_second();
         let resources = match (record.vm_handle.as_deref(), reading) {
-            (Some(handle), Some(_)) => read_vm_resources(&self.settings.vm_sockets_dir, handle),
+            (Some(handle), Some(_)) => {
+                match read_vm_resources(&self.settings.vm_sockets_dir, handle) {
+                    Some((memory_mb, real_disk, ordered)) => {
+                        let ordered = match (
+                            ordered,
+                            self.ordered.as_ref(),
+                            record.lease_id.parse::<u64>(),
+                        ) {
+                            (Some(gb), _, _) => Some(gb),
+                            (None, Some(source), Ok(lease)) => {
+                                match source.ordered_storage_gb(lease).await {
+                                    Ok(Some(gb)) => {
+                                        write_vm_resources(
+                                            &self.settings.vm_sockets_dir,
+                                            handle,
+                                            memory_mb as i64,
+                                            real_disk,
+                                            Some(gb),
+                                        );
+                                        Some(gb)
+                                    }
+                                    // Not readable yet: no disk for this span, and the read is retried.
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        Some((memory_mb, billed_disk_bytes(real_disk, ordered)))
+                    }
+                    None => None,
+                }
+            }
             _ => None,
         };
         let totals = {
@@ -2289,9 +2395,27 @@ mod tests {
             vm_executor.state.store_workload(&record).expect("store");
         }
         /// Deploys one VM, then asks for a usage statement once per step, with each step's readings.
+        /// A fixed answer from the chain for the ordered storage, in GB.
+        struct FixedOrdered(Option<u64>);
+
+        #[async_trait]
+        impl OrderedStorage for FixedOrdered {
+            async fn ordered_storage_gb(&self, _lease_id: u64) -> Result<Option<u64>, String> {
+                Ok(self.0)
+            }
+        }
+
         async fn usage_samples(
             readings: Vec<Option<usage::VmmReading>>,
             egress: Vec<u64>,
+        ) -> Vec<UsageSample> {
+            usage_samples_ordered(readings, egress, Some(1)).await
+        }
+
+        async fn usage_samples_ordered(
+            readings: Vec<Option<usage::VmmReading>>,
+            egress: Vec<u64>,
+            ordered: Option<u64>,
         ) -> Vec<UsageSample> {
             let directory = tempfile::tempdir().expect("directory");
             let cache = tempfile::tempdir().expect("cache");
@@ -2312,6 +2436,8 @@ mod tests {
             let steps = readings.len();
             assert_eq!(egress.len(), steps);
             mark_running(&engine, &vm_executor, &workload.to_string());
+            let mut vm_executor = vm_executor;
+            vm_executor.ordered = Some(Arc::new(FixedOrdered(ordered)));
             engine.vmm_readings.lock().unwrap().extend(readings);
             engine.egress_totals.lock().unwrap().extend(egress);
             let mut samples = Vec::new();
@@ -2377,7 +2503,8 @@ mod tests {
             );
             assert_eq!(samples[0].storage_gb_seconds, 0);
             assert_eq!(samples[1].ram_mb_seconds, 1024 * 60);
-            assert_eq!(samples[1].storage_gb_seconds, 60);
+            // The fixture image is 1 MiB, so its disk is 1 MiB * 60 s: under one whole GB-second.
+            assert_eq!(samples[1].storage_gb_seconds, 0);
             // An idle VM still bills its memory: its CPU did not move, but its VMM was there.
             assert_eq!(samples[1].cpu_core_seconds, 0);
         }
@@ -2395,6 +2522,89 @@ mod tests {
             // The span from the missing reading to the next one is not billed at all.
             assert_eq!(samples[2].ram_mb_seconds, 0);
             assert_eq!(samples[2].storage_gb_seconds, 0);
+        }
+
+        #[test]
+        fn billed_disk_is_the_smaller_of_the_real_and_the_ordered_size() {
+            // Real 1 MiB, ordered 2 GB: the real disk.
+            assert_eq!(billed_disk_bytes(1 << 20, Some(2)), 1 << 20);
+            // Real 3 GiB, ordered 2 GB: the ordered size.
+            assert_eq!(billed_disk_bytes(3 << 30, Some(2)), 2 << 30);
+            // Unknown or zero order: no disk, never a guess.
+            assert_eq!(billed_disk_bytes(3 << 30, None), 0);
+            assert_eq!(billed_disk_bytes(3 << 30, Some(0)), 0);
+        }
+
+        #[tokio::test]
+        async fn an_unknown_order_bills_memory_but_no_disk() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples_ordered(
+                vec![reading(hz, 10, 2), reading(hz, 10, 2)],
+                vec![0, 0],
+                None,
+            )
+            .await;
+            assert_eq!(samples[1].ram_mb_seconds, 1024 * 60, "memory is billed");
+            assert_eq!(samples[1].storage_gb_seconds, 0, "no order, no disk");
+        }
+
+        #[tokio::test]
+        async fn a_read_order_is_kept_with_the_vm_for_a_restart() {
+            let directory = tempfile::tempdir().expect("directory");
+            let cache = tempfile::tempdir().expect("cache");
+            let engine = Arc::new(FakeVmEngine::default());
+            let (bytes, digest) = image_fixture();
+            let mut vm_executor = executor(
+                engine.clone(),
+                directory.path(),
+                bytes,
+                4,
+                cache.path().to_path_buf(),
+            );
+            let workload = Uuid::new_v4();
+            vm_executor
+                .deploy(request(workload, Uuid::new_v4(), &digest))
+                .await
+                .expect("deploy");
+            // Leases are numeric on chain: the order is read for lease 7.
+            let mut record = vm_executor
+                .state
+                .workload(&workload.to_string())
+                .expect("record");
+            record.lease_id = "7".to_string();
+            vm_executor.state.store_workload(&record).expect("store");
+            mark_running(&engine, &vm_executor, &workload.to_string());
+            vm_executor.ordered = Some(Arc::new(FixedOrdered(Some(2))));
+            let handle = vm_executor
+                .state
+                .workload(&workload.to_string())
+                .expect("record")
+                .vm_handle
+                .expect("handle");
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            engine
+                .vmm_readings
+                .lock()
+                .unwrap()
+                .extend([reading(hz, 10, 2), reading(hz, 10, 2)]);
+            engine.egress_totals.lock().unwrap().extend([0, 0]);
+            for step in 0..2u64 {
+                vm_executor
+                    .usage_summary(&workload.to_string(), 1_000 + 60 * step, 3600)
+                    .await
+                    .expect("usage");
+            }
+            let record = std::fs::read_to_string(
+                vm_executor
+                    .settings
+                    .vm_sockets_dir
+                    .join(format!("{handle}.resources")),
+            )
+            .expect("resources");
+            assert!(
+                record.trim_end().ends_with(" 2"),
+                "the read order is kept: {record}"
+            );
         }
 
         #[tokio::test]
