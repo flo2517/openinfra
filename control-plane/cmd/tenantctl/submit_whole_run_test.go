@@ -180,14 +180,19 @@ func TestAPlainRerunAfterALogsSubmitIsCheckedAgainstTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeGrantSeedFor(t, logKey)
-	logs := []string{"--logs", "--salt-hex", strings.Repeat("07", 32), "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000",
+	// A mailbox with the log-grant route answers the preflight's POST with 405. Both runs name it, since the mailbox is in the spec.
+	withRoute := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	t.Cleanup(withRoute.Close)
+	logs := []string{"--logs", "--salt-hex", strings.Repeat("07", 32), "--mailboxes", withRoute.URL, "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000",
 		"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "copy.json")}
 	t.Setenv(logsSwitchVar, "true")
 	_ = run(submitArgv(chain, wallet, logs...))
 	if len(records(t, wallet)) != 1 {
 		t.Fatal("the --logs submit did not keep its record")
 	}
-	if err := run(submitArgv(chain, wallet, "--salt-hex", strings.Repeat("07", 32), "--cpu-millicores", "500")); !errors.Is(err, errSubmitSpecChanged) {
+	if err := run(submitArgv(chain, wallet, "--salt-hex", strings.Repeat("07", 32), "--mailboxes", withRoute.URL, "--cpu-millicores", "500")); !errors.Is(err, errSubmitSpecChanged) {
 		t.Fatalf("a plain rerun with a changed flag: got %v, want errSubmitSpecChanged", err)
 	}
 }
