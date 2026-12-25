@@ -143,6 +143,27 @@ func TestALongBacklogIsBoundedPerRoundAndFinishedLater(t *testing.T) {
 	}
 }
 
+// An Agent that keeps answering with the same old period has no backlog that
+// advances: it is read twice, then again only after the usual spacing.
+func TestABacklogThatDoesNotAdvanceKeepsTheSpacing(t *testing.T) {
+	f := newTestFixture(t)
+	a := newFakeAgent(f, f.now.Add(-12*time.Hour))
+	start := a.cut
+	stuck := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		a.cut = start
+		return a.fetch(ctx, providerID, workloadID)
+	}
+	lister := &fakeLister{workloads: []RunningWorkload{{WorkloadID: f.workloadID, ProviderID: f.providerID}}}
+	collector := NewCollector(lister, stuck, f.service, 0)
+	runSweeps(t, a, collector, f.now, f.now.Add(11*time.Minute))
+	if a.reads != 2 {
+		t.Fatalf("reads = %d, want 2", a.reads)
+	}
+	if got := len(f.repository.rejections); got != 1 {
+		t.Fatalf("rejection rows = %d, want 1", got)
+	}
+}
+
 // An Agent whose clock is wrong has no backlog to hand over: it is read once,
 // and again only after the usual spacing.
 func TestAWrongClockIsNotReadAgainAtOnce(t *testing.T) {

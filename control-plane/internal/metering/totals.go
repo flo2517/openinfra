@@ -64,23 +64,55 @@ type Limit struct {
 }
 
 // Over returns the most this reservation can have used in elapsed, counted in
-// whole seconds. A workload with no reserved bandwidth has no network limit.
+// whole seconds. Network with no reserved bandwidth is not billed.
 func (r Reservation) Over(elapsed time.Duration) Limit {
 	var seconds uint64
 	if elapsed > 0 {
 		seconds = uint64(elapsed / time.Second)
 	}
-	limit := Limit{
+	return Limit{
 		CPUCoreSeconds:   saturatingMul(r.CPUMillicores, seconds) / 1000,
 		RAMMBSeconds:     saturatingMul(r.RAMMB, seconds),
 		StorageGBSeconds: saturatingMul(r.StorageGB, seconds),
-		NetworkMB:        math.MaxUint64,
-	}
-	if mbps := r.IngressMbps + r.EgressMbps; mbps > 0 {
 		// Megabits to megabytes, rounded in the provider's favour.
-		limit.NetworkMB = saturatingMul(mbps, seconds) / 8
+		NetworkMB: saturatingMul(r.IngressMbps+r.EgressMbps, seconds) / 8,
 	}
-	return limit
+}
+
+// BillingBound is what limits the billing of a workload: its reservation, over
+// the time it ran.
+type BillingBound struct {
+	Reservation Reservation
+	// From is when the workload started running, and Until when the statement
+	// was received, or when the workload left running if that is earlier.
+	From, Until time.Time
+}
+
+// InAll is the most the lease can be billed for all its statements together.
+func (b BillingBound) InAll() Limit {
+	return b.Reservation.Over(b.Until.Sub(b.From))
+}
+
+// Since is the most one statement can add, when previous is the baseline of the
+// last accepted one, or nil for the first. Time before the baseline, used or
+// not, is never billed by a later statement.
+func (b BillingBound) Since(previous *time.Time) Limit {
+	start := b.From
+	if previous != nil && previous.After(start) {
+		start = *previous
+	}
+	return b.Reservation.Over(b.Until.Sub(start))
+}
+
+// AtMost returns usage held down to limit, counter by counter.
+func (usage Usage) AtMost(limit Limit) Usage {
+	network := min(usage.NetworkEgressMB+usage.NetworkIngressMB, limit.NetworkMB)
+	usage.CPUCoreSeconds = min(usage.CPUCoreSeconds, limit.CPUCoreSeconds)
+	usage.RAMMBSeconds = min(usage.RAMMBSeconds, limit.RAMMBSeconds)
+	usage.StorageGBSeconds = min(usage.StorageGBSeconds, limit.StorageGBSeconds)
+	usage.NetworkEgressMB = min(usage.NetworkEgressMB, network)
+	usage.NetworkIngressMB = network - usage.NetworkEgressMB
+	return usage
 }
 
 // Billable returns what to bill for these signed totals: what they reach

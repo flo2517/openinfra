@@ -96,12 +96,17 @@ type Collector struct {
 	// lastRead is when each RUNNING workload was last read successfully.
 	lastRead map[string]time.Time
 	// catchingUp holds the workloads whose Agent still has a backlog of
-	// periods, with the time of the last read, so that one catch-up is one
-	// rejection row.
-	catchingUp map[string]time.Time
+	// periods, so that one catch-up is one rejection row.
+	catchingUp map[string]catchUp
 	// pending holds workloads a round did not reach: the provider's share ran
 	// out or it timed out. The next sweep reads them first.
 	pending map[string]RunningWorkload
+}
+
+// catchUp is where the backlog of one workload stood at its last read.
+type catchUp struct {
+	at        time.Time
+	periodEnd uint64
 }
 
 // NewCollector builds a collector; a non-positive interval uses
@@ -118,7 +123,7 @@ func NewCollector(lister CollectableWorkloadLister, fetch UsageFetcher, service 
 		now:           time.Now,
 		lastRead:      make(map[string]time.Time),
 		pending:       make(map[string]RunningWorkload),
-		catchingUp:    make(map[string]time.Time),
+		catchingUp:    make(map[string]catchUp),
 	}
 }
 
@@ -225,8 +230,8 @@ func (c *Collector) takeWork(stopped, running, found []RunningWorkload) []Runnin
 			delete(c.lastRead, id)
 		}
 	}
-	for id, at := range c.catchingUp {
-		if now.Sub(at) >= c.readSpacing {
+	for id, last := range c.catchingUp {
+		if now.Sub(last.at) >= c.readSpacing {
 			delete(c.catchingUp, id)
 		}
 	}
@@ -356,19 +361,24 @@ func (c *Collector) collectOne(ctx, shareCtx context.Context, workload RunningWo
 		return readOutcome{timedOut: timedOut}
 	}
 	c.mu.Lock()
-	_, continuing := c.catchingUp[workload.WorkloadID]
+	previous, continuing := c.catchingUp[workload.WorkloadID]
 	c.mu.Unlock()
 	result, err := c.service.recordUsage(ctx, workload.ProviderID, response, continuing)
 	if err != nil {
 		slog.Error("metering summary could not be recorded", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "error", err)
 		return readOutcome{done: true}
 	}
+	// A backlog is worked through only while each statement ends later than the
+	// one before it. Otherwise the usual spacing applies again.
+	periodEnd := response.GetSummary().GetPeriodEnd()
+	stalled := result.Behind && continuing && periodEnd <= previous.periodEnd
+	behind := result.Behind && !stalled
 	// Only a recorded read starts the spacing clock, so a failed write is
 	// retried on the next sweep rather than an hour later. Neither does a
 	// late statement with more behind it: the workload stays due.
 	c.mu.Lock()
-	if result.Behind {
-		c.catchingUp[workload.WorkloadID] = c.now()
+	if behind {
+		c.catchingUp[workload.WorkloadID] = catchUp{at: c.now(), periodEnd: periodEnd}
 	} else {
 		delete(c.catchingUp, workload.WorkloadID)
 		c.lastRead[workload.WorkloadID] = c.now()
@@ -377,9 +387,12 @@ func (c *Collector) collectOne(ctx, shareCtx context.Context, workload RunningWo
 	switch result.Outcome {
 	case OutcomeAccepted, OutcomeDuplicate, OutcomeUnchanged:
 	default:
-		if !result.Behind || !continuing {
+		switch {
+		case stalled:
+			slog.Warn("metering backlog does not advance; the workload waits for its usual read", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID)
+		case !behind || !continuing:
 			slog.Warn("metering summary refused", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "outcome", result.Outcome.String())
 		}
 	}
-	return readOutcome{done: true, behind: result.Behind}
+	return readOutcome{done: true, behind: behind}
 }

@@ -92,8 +92,9 @@ func newPostgresFixture(t *testing.T) (context.Context, *postgresFixture) {
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
 		                        provider_id, lease_id, container_id, created_at,
-		                        reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb)
-		VALUES ($1,$2,$3,$4,$5,'test-image','RUNNING',$6,42,'container-1',$7,64000,1048576,1048576)`,
+		                        reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb,
+		                        reserved_ingress_mbps, reserved_egress_mbps)
+		VALUES ($1,$2,$3,$4,$5,'test-image','RUNNING',$6,42,'container-1',$7,64000,1048576,1048576,1000,1000)`,
 		workloadID, uuid.NewString(), ownerID, make([]byte, 32), []byte("definition"), providerID,
 		time.Unix(1_700_000_000, 0).UTC().Add(-30*time.Minute),
 	); err != nil {
@@ -420,7 +421,10 @@ func TestPostgresBillsWhatTotalsAdd(t *testing.T) {
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	submit := func(sequence, cpu uint64) Result {
 		t.Helper()
-		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		// One statement an hour, so each has time for what it adds.
+		at := f.now.Add(time.Duration(sequence) * time.Hour)
+		f.service.now = func() time.Time { return at }
+		response := f.signedResponse(sequence, uint64(at.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
 		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
@@ -472,7 +476,10 @@ func TestPostgresRowsFromBeforeTotalsCountAsZero(t *testing.T) {
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	submit := func(sequence, cpu uint64) Result {
 		t.Helper()
-		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		// One statement an hour, so each has time for what it adds.
+		at := f.now.Add(time.Duration(sequence) * time.Hour)
+		f.service.now = func() time.Time { return at }
+		response := f.signedResponse(sequence, uint64(at.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
 		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
@@ -506,7 +513,10 @@ func TestPostgresTotalsOfAnotherWorkloadUnderTheSameLeaseDoNotCount(t *testing.T
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	submit := func(sequence, cpu uint64) Result {
 		t.Helper()
-		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		// One statement an hour, so each has time for what it adds.
+		at := f.now.Add(time.Duration(sequence) * time.Hour)
+		f.service.now = func() time.Time { return at }
+		response := f.signedResponse(sequence, uint64(at.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
 		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
@@ -630,6 +640,7 @@ func TestPostgresDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
 		t.Fatalf("first statement billed %d, want 0", first.TotalAmount)
 	}
 
+	f.service.now = func() time.Time { return f.now.Add(10 * time.Second) }
 	second := f.signedResponse(2, uint64(f.now.Unix())+10)
 	second.Summary.CpuCoreSeconds += 100
 	second.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, second.Summary))
@@ -729,5 +740,59 @@ func TestPostgresBillsWithinTheReservation(t *testing.T) {
 	}
 	if added, signed := stored(submit(2, 1_001, f.now.Add(100*time.Second))); added != 50 || signed != 1_001 {
 		t.Fatalf("stored added=%d signed=%d, want 50 and 1001", added, signed)
+	}
+}
+
+// The start and the end of a run are read from the workload's event log.
+func TestPostgresReadsTheRunFromTheEventLog(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	repository := NewPostgresRepository(f.pool)
+	sequence := 0
+	record := func(eventType string, at time.Time) {
+		t.Helper()
+		sequence++
+		id := bytes.Repeat([]byte{byte(sequence)}, 32)
+		if _, err := f.pool.Exec(ctx, `
+			INSERT INTO event_log (event_id, subject_type, subject_id, sequence, prev_event_hash, event_type,
+			                       payload, payload_hash, signer_public_key, signature, recorded_at)
+			VALUES ($1,'WORKLOAD_LIFECYCLE',$2,$3,$4,$5,''::bytea,$4,$4,$6,$7)`,
+			id, []byte(f.workloadID), sequence, make([]byte, 32), eventType, make([]byte, 64), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() WorkloadRef {
+		t.Helper()
+		ref, err := repository.Workload(ctx, f.workloadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	setState := func(state string) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE workloads SET state = $2, updated_at = $3 WHERE workload_id = $1`, f.workloadID, state, f.now.Add(9*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if ref := read(); !ref.RunningSince.IsZero() || !ref.LeftRunningAt.IsZero() {
+		t.Fatalf("running with no event: %v to %v, want neither", ref.RunningSince, ref.LeftRunningAt)
+	}
+	record("RUNNING", f.now)
+	record("FAILED", f.now.Add(time.Minute))
+	record("RUNNING", f.now.Add(2*time.Minute))
+	if ref := read(); !ref.RunningSince.Equal(f.now) || !ref.LeftRunningAt.IsZero() {
+		t.Fatalf("running again: %v to %v, want the first start and no end", ref.RunningSince, ref.LeftRunningAt)
+	}
+	record("STOPPED", f.now.Add(3*time.Minute))
+	setState("STOPPED")
+	if ref := read(); !ref.RunningSince.Equal(f.now) || !ref.LeftRunningAt.Equal(f.now.Add(3*time.Minute)) {
+		t.Fatalf("stopped: %v to %v", ref.RunningSince, ref.LeftRunningAt)
+	}
+	if _, err := f.pool.Exec(ctx, `DELETE FROM event_log`); err != nil {
+		t.Fatal(err)
+	}
+	if ref := read(); !ref.RunningSince.IsZero() || !ref.LeftRunningAt.Equal(f.now.Add(9*time.Minute)) {
+		t.Fatalf("stopped with no event: %v to %v, want the row's last change as the end", ref.RunningSince, ref.LeftRunningAt)
 	}
 }

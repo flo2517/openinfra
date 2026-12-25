@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/keyinforce"
 )
 
@@ -66,10 +67,23 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 	var consumerID *string
 	var createdAt time.Time
 	var cpuMillicores, ramMB, storageGB, ingressMbps, egressMbps int64
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at,
-		reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps
-		FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID, &createdAt, &cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
+	var runningSince, leftRunningAt *time.Time
+	// The times come from the workload's event log: its first RUNNING entry,
+	// and the first STOPPED or FAILED one after the last RUNNING. A workload
+	// stopped or failed with no such entry left running when its row last
+	// changed.
+	err := r.pool.QueryRow(ctx, `SELECT w.provider_id, w.lease_id, w.owner_id::text, w.created_at,
+		w.reserved_cpu_millicores, w.reserved_ram_mb, w.reserved_storage_gb, w.reserved_ingress_mbps, w.reserved_egress_mbps,
+		(SELECT MIN(e.recorded_at) FROM event_log e
+		  WHERE e.subject_type = $2 AND e.subject_id = convert_to(w.workload_id::text, 'UTF8') AND e.event_type = 'RUNNING'),
+		CASE WHEN w.state IN ('STOPPED', 'FAILED') THEN COALESCE(
+		  (SELECT MIN(e.recorded_at) FROM event_log e
+		    WHERE e.subject_type = $2 AND e.subject_id = convert_to(w.workload_id::text, 'UTF8') AND e.event_type IN ('STOPPED', 'FAILED')
+		      AND e.sequence > COALESCE((SELECT MAX(r.sequence) FROM event_log r
+		            WHERE r.subject_type = $2 AND r.subject_id = e.subject_id AND r.event_type = 'RUNNING'), 0)),
+		  w.updated_at) END
+		FROM workloads w WHERE w.workload_id = $1`, workloadID, string(eventlog.SubjectWorkloadLifecycle)).
+		Scan(&providerID, &leaseID, &consumerID, &createdAt, &cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps, &runningSince, &leftRunningAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
@@ -81,6 +95,12 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 		CPUMillicores: uint64(cpuMillicores), RAMMB: uint64(ramMB), StorageGB: uint64(storageGB),
 		IngressMbps: uint64(ingressMbps), EgressMbps: uint64(egressMbps),
 	}}
+	if runningSince != nil {
+		ref.RunningSince = *runningSince
+	}
+	if leftRunningAt != nil {
+		ref.LeftRunningAt = *leftRunningAt
+	}
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -184,11 +204,12 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if previousAcceptedAt != nil && added.IsZero() && !request.FinalStatement {
 		return Result{Outcome: OutcomeUnchanged}, nil
 	}
-	// What is billed stays within the limit on the lease's totals. The signed
-	// totals are stored as they are; the billed counters can be below what
-	// they added. A row written before statements carried totals has zero
-	// totals and counts as nothing billed.
-	if request.Limit != nil {
+	// What is billed stays within the bound, both on the lease's totals and on
+	// what this statement adds since the baseline. The signed totals are stored
+	// as they are; the billed counters can be below what they added. A row
+	// written before statements carried totals has zero totals and counts as
+	// nothing billed.
+	if request.Bound != nil {
 		var billedCPU, billedRAM, billedStorage, billedNetwork, billedEgress, billedGPU int64
 		if err := tx.QueryRow(ctx, `
 			SELECT COALESCE(SUM(LEAST(cpu_core_seconds, total_cpu_core_seconds)), 0)::bigint,
@@ -203,10 +224,10 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		).Scan(&billedCPU, &billedRAM, &billedStorage, &billedNetwork, &billedEgress, &billedGPU); err != nil {
 			return Result{}, err
 		}
-		added = request.Totals.Billable(*request.Limit, Usage{
+		added = request.Totals.Billable(request.Bound.InAll(), Usage{
 			CPUCoreSeconds: uint64(billedCPU), RAMMBSeconds: uint64(billedRAM), StorageGBSeconds: uint64(billedStorage),
 			NetworkEgressMB: uint64(billedEgress), NetworkIngressMB: uint64(billedNetwork - billedEgress), GPUSeconds: uint64(billedGPU),
-		})
+		}).AtMost(request.Bound.Since(previousAcceptedAt))
 	}
 	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: previousAcceptedAt, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
