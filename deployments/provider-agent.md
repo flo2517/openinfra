@@ -99,6 +99,10 @@ it unless every Control Plane endpoint is local.
 In a workload, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only: Docker keeps them
 outside the quota. An image that rewrites them at start fails.
 
+## Who may mount a volume
+
+A deployment mounts only volumes that carry its own lease's consumer. The Agent records that account when it creates the volume. For a volume made earlier, it takes it from the leases of the records that mounted it; when no record shows it, the deployment is refused and the Agent's log names the volume.
+
 ## Docker boundary
 
 Supported Docker Engine versions: 27, 28 and 29

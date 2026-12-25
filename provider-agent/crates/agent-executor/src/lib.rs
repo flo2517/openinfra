@@ -5948,6 +5948,72 @@ impl DockerExecutor {
         }
     }
 
+    /// The account a deployment is for: the pull path's tenant, or the consumer
+    /// the push path's verification read for its lease. `None` where no lease
+    /// is verified (`chain_mode: off`).
+    fn consumer_of(
+        &self,
+        lease_id: &str,
+        tenant: Option<[u8; 32]>,
+    ) -> Result<Option<[u8; 32]>, ExecutorError> {
+        match tenant {
+            Some(account) => Ok(Some(account)),
+            None => Ok(self.state.lease_consumer(lease_id)?),
+        }
+    }
+
+    /// A deployment mounts only volumes that carry its own lease's consumer.
+    /// Runs before anything is reserved, under `operation_lock`. A volume that
+    /// does not exist yet takes the consumer when it is created.
+    async fn check_volume_consumers(
+        &self,
+        mounts: &[agent_core::local_state::VolumeMount],
+        consumer: Option<[u8; 32]>,
+    ) -> Result<(), ExecutorError> {
+        for mount in mounts {
+            let name = &mount.volume_name;
+            let refused = || {
+                ExecutorError::InvalidRequest(format!(
+                    "{name} does not belong to the account of this lease"
+                ))
+            };
+            if let Some(owner) = self.state.volume_consumer(name)? {
+                if Some(owner) == consumer {
+                    continue;
+                }
+                return Err(refused());
+            }
+            let Some(consumer) = consumer else {
+                continue;
+            };
+            if !self.engine.volume_exists(name).await? {
+                continue;
+            }
+            // Made before its account was recorded: the leases that mounted it say whose it is.
+            let mut recorded = Vec::new();
+            for record in self.state.workloads()? {
+                if record
+                    .volume_mounts
+                    .iter()
+                    .any(|used| &used.volume_name == name)
+                {
+                    recorded.push(self.consumer_of(&record.lease_id, record.tenant)?);
+                }
+            }
+            if recorded.is_empty() || recorded.iter().any(|known| *known != Some(consumer)) {
+                warn!(
+                    volume = %name,
+                    "volume refused: it was made before its account was recorded, and the records do not show that this lease's account made it"
+                );
+                return Err(refused());
+            }
+            if !self.state.claim_volume(name, consumer)? {
+                return Err(refused());
+            }
+        }
+        Ok(())
+    }
+
     async fn deploy_locked(
         &self,
         request: DeployRequest,
@@ -5958,6 +6024,9 @@ impl DockerExecutor {
         candidate.tenant = tenant.map(|tenant| tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
         self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
+        let consumer = self.consumer_of(&candidate.lease_id, candidate.tenant)?;
+        self.check_volume_consumers(&candidate.volume_mounts, consumer)
+            .await?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
@@ -6115,6 +6184,18 @@ impl DockerExecutor {
                 }
                 let volume_bytes = spec.disk_quota.map(|quota| quota.volume_bytes);
                 for mount in &spec.volume_mounts {
+                    // Recorded before the volume exists, so it never exists without it.
+                    if let Some(consumer) = consumer {
+                        if !self.state.claim_volume(&mount.volume_name, consumer)? {
+                            record.phase = WorkloadPhase::Failed;
+                            self.save_workload(&record)?;
+                            return Err(ExecutorError::InvalidRequest(format!(
+                                "{} does not belong to the account of this lease",
+                                mount.volume_name
+                            ))
+                            .into());
+                        }
+                    }
                     if let Err(error) = self
                         .engine
                         .ensure_volume(&mount.volume_name, volume_bytes)
@@ -6461,6 +6542,22 @@ impl DockerExecutor {
         }
     }
 
+    async fn check_request_volumes(
+        &self,
+        request: &DeployRequest,
+        tenant: Option<TenantAccount>,
+    ) -> Result<()> {
+        if request.volumes.is_empty() {
+            return Ok(());
+        }
+        let (candidate, _spec) = self.deployment(request)?;
+        let tenant = tenant.map(|tenant| tenant.account());
+        let consumer = self.consumer_of(&candidate.lease_id, tenant)?;
+        self.check_volume_consumers(&candidate.volume_mounts, consumer)
+            .await?;
+        Ok(())
+    }
+
     async fn deploy_and_tidy(
         &self,
         request: DeployRequest,
@@ -6487,6 +6584,7 @@ impl DockerExecutor {
         let image_held = self.image_held_locally(&request).await;
         let pull = {
             let _guard = self.operation_lock.lock().await;
+            self.check_request_volumes(&request, tenant).await?;
             self.reserve_before_pull(&request, tenant, image_held)?
         };
         self.finish_deploy(request, tenant, pull).await
@@ -7254,7 +7352,10 @@ impl Executor for DockerExecutor {
         let image_held = self.image_held_locally(&req).await;
         let reserved = {
             let _guard = self.operation_lock.lock().await;
-            self.reserve_before_pull(&req, None, image_held)
+            match self.check_request_volumes(&req, None).await {
+                Ok(()) => self.reserve_before_pull(&req, None, image_held),
+                Err(error) => Err(error),
+            }
         };
         match reserved {
             // CP2: a deploy that needs its pull answers at once; the pull and the deploy go on in the
@@ -7312,6 +7413,8 @@ impl Executor for DockerExecutor {
         let (mut candidate, _spec) = self.deployment(request)?;
         candidate.tenant = Some(tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
+        self.check_volume_consumers(&candidate.volume_mounts, Some(tenant.account()))
+            .await?;
         self.state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         self.state
@@ -7589,9 +7692,12 @@ impl Executor for DockerExecutor {
         // Its own task: a cancelled caller must not release the name while
         // the wipe is still running.
         let engine = Arc::clone(&self.engine);
+        let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             let _deletion = deletion;
-            engine.remove_volume_securely(&volume_name).await
+            engine.remove_volume_securely(&volume_name).await?;
+            state.forget_volume(&volume_name)?;
+            Ok::<(), ExecutorError>(())
         })
         .await
         .map_err(|error| {
@@ -15537,6 +15643,119 @@ mod tests {
                 .as_slice(),
             [expected_volume_name]
         );
+    }
+
+    /// A deploy request for `lease` that mounts the volume.
+    fn mounting(volume_id: &str, lease: u64) -> DeployRequest {
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_id = lease.to_string();
+        request.volumes = vec![agent_api::proto::VolumeAttachment {
+            volume_id: volume_id.to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+        request
+    }
+
+    fn assert_refused(result: Result<String>) {
+        let error = result.expect_err("refused").to_string();
+        assert!(
+            error.contains("does not belong to the account of this lease"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deployment_mounts_only_its_leases_consumers_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        let volume_id = Uuid::new_v4().to_string();
+        let owner = tenant(1);
+        Executor::deploy_for_tenant(&executor, mounting(&volume_id, 1), owner)
+            .await
+            .expect("the first deployment creates the volume");
+
+        // Another tenant, on the pull path: nothing is reserved or recorded.
+        let other = mounting(&volume_id, 2);
+        let other_id = other.workload_id.clone();
+        assert_refused(Executor::deploy_for_tenant(&executor, other, tenant(2)).await);
+        assert!(executor.state.workload(&other_id).is_err());
+
+        // On the push path, the consumer is the one read for the lease.
+        executor
+            .state
+            .note_lease_consumer("3", tenant(2).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&volume_id, 3)).await);
+        // With no lease verified, a volume that has an account is not mounted.
+        assert_refused(Executor::deploy(&executor, mounting(&volume_id, 4)).await);
+
+        // The owner deploys again, under another lease, on either path.
+        Executor::deploy_for_tenant(&executor, mounting(&volume_id, 5), owner)
+            .await
+            .expect("the owner's redeploy");
+        executor
+            .state
+            .note_lease_consumer("6", owner.account())
+            .expect("note");
+        Executor::deploy(&executor, mounting(&volume_id, 6))
+            .await
+            .expect("the owner's pushed redeploy");
+
+        // A deleted volume has no account left.
+        Executor::delete_volume(&executor, &Uuid::new_v4().to_string())
+            .await
+            .expect("another volume");
+        assert_eq!(
+            executor
+                .state
+                .volume_consumer(&docker_volume_name(&volume_id))
+                .expect("read"),
+            Some(owner.account())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_volume_made_before_its_account_was_recorded_goes_by_the_records() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        let [mine, unknown] = [(); 2].map(|()| Uuid::new_v4().to_string());
+        // Made with no lease verified: the volume has no account, as before.
+        Executor::deploy(&executor, mounting(&mine, 1))
+            .await
+            .expect("no lease is verified");
+        engine
+            .volumes
+            .lock()
+            .expect("volumes lock")
+            .insert(docker_volume_name(&unknown));
+        executor
+            .state
+            .note_lease_consumer("2", tenant(2).account())
+            .expect("note");
+
+        // The record's lease is not read yet: nothing is guessed.
+        executor
+            .state
+            .note_lease_consumer("3", tenant(1).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&mine, 3)).await);
+        executor
+            .state
+            .note_lease_consumer("1", tenant(1).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&mine, 2)).await);
+        Executor::deploy(&executor, mounting(&mine, 3))
+            .await
+            .expect("the account of the lease that made it");
+
+        // No record names this one.
+        assert_refused(Executor::deploy(&executor, mounting(&unknown, 3)).await);
+        Executor::deploy(&executor, mounting(&unknown, 9))
+            .await
+            .expect("with no lease verified, as before");
     }
 
     #[tokio::test]

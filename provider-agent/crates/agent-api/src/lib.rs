@@ -545,6 +545,42 @@ const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// The executor mounts a volume only for the account it was made for.
+    /// Keeps the account of this lease and, when the request names volumes,
+    /// reads it for the records that were written before it was kept.
+    async fn note_consumers(
+        &self,
+        chain: &dyn ChainVerifier,
+        req: &DeployRequest,
+        consumer: [u8; 32],
+        account: &[u8; 32],
+    ) -> Result<(), LocalStateError> {
+        self.local_state
+            .note_lease_consumer(&req.lease_id, consumer)?;
+        if req.volumes.is_empty() {
+            return Ok(());
+        }
+        for record in self.local_state.workloads()? {
+            if record.volume_mounts.is_empty()
+                || record.tenant.is_some()
+                || self.local_state.lease_consumer(&record.lease_id)?.is_some()
+            {
+                continue;
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                continue;
+            };
+            match chain.read_lease(lease_id).await {
+                Ok(Some(lease)) if lease.provider == *account => self
+                    .local_state
+                    .note_lease_consumer(&record.lease_id, lease.consumer)?,
+                Ok(_) => {}
+                Err(error) => warn!(lease_id, %error, "could not read the account of a lease"),
+            }
+        }
+        Ok(())
+    }
+
     /// The chain this Agent's metering statements are for.
     async fn metering_genesis_hash(&self) -> Result<[u8; 32], Status> {
         let Some(chain) = self.chain.as_ref() else {
@@ -935,12 +971,20 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     );
                     return Err(refusal.into_status(&req));
                 }
-                Ok(Ok(())) => {
+                Ok(Ok(consumer)) => {
                     info!(
                         lease_id = %req.lease_id,
                         workload_id = %req.workload_id,
                         "deploy passed chain verification (check 0 readiness + checks 1-4)"
                     );
+                    let noted = self.note_consumers(&**chain, &req, consumer, &account);
+                    if tokio::time::timeout(timeout, noted)
+                        .await
+                        .map_err(|_| Status::unavailable("reading the chain timed out"))?
+                        .is_err()
+                    {
+                        return Err(Status::internal("could not keep the lease's account"));
+                    }
                 }
             }
         }
@@ -1667,7 +1711,7 @@ async fn run_predeploy_verification(
     local_state: &LocalState,
     req: &DeployRequest,
     account: &[u8; 32],
-) -> Result<(), PreDeployRefusal> {
+) -> Result<[u8; 32], PreDeployRefusal> {
     // -- Check 0: chain readiness (design §3.2) ----------------------------
     // Synced (a source without a finalized head refuses), runtime-version
     // exact-match, and the ADR-044 §5 lag gate. This is also what makes
@@ -1993,7 +2037,8 @@ async fn run_predeploy_verification(
         .expect_workload(&req.workload_id, &req.lease_id, lease.resource_hash)
         .map_err(|error| {
             PreDeployRefusal::VerificationError(format!("local state write failed: {error}"))
-        })
+        })?;
+    Ok(lease.consumer)
 }
 
 #[cfg(test)]
@@ -3773,6 +3818,61 @@ mod tests {
         );
         // Strictly before the executor: the event bus was never touched.
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pushed_deploy_keeps_its_leases_consumer_and_reads_that_of_older_volumes() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        // The lease of a volume an older record mounts, and another provider's.
+        let older = Lease {
+            consumer: [0x33; 32],
+            ..lease_for(account, &definition, image)
+        };
+        chain.with_lease(5, &older);
+        let elsewhere = Lease {
+            provider: [0x44; 32],
+            ..older.clone()
+        };
+        chain.with_lease(6, &elsewhere);
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        for (workload_id, lease_id) in [("older", "5"), ("elsewhere", "6")] {
+            let mut record = workload_record(workload_id, lease_id, WorkloadPhase::Stopped);
+            record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+                volume_name: "volume".to_string(),
+                mount_path: "/data".to_string(),
+                read_only: false,
+            }];
+            server
+                .local_state
+                .reserve_workload(&record, 8)
+                .expect("reserve");
+        }
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: "6f0e3f0a-0000-4000-8000-000000000000".to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+        let local_state = server.local_state.clone();
+        drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("deploy");
+
+        let kept = |lease_id| local_state.lease_consumer(lease_id).expect("read");
+        assert_eq!(kept("7"), Some([0x22; 32]));
+        assert_eq!(kept("5"), Some([0x33; 32]));
+        assert_eq!(kept("6"), None, "another provider's lease says nothing");
     }
 
     #[tokio::test]
