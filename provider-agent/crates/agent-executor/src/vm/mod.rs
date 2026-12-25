@@ -115,6 +115,7 @@ pub mod image;
 pub mod network;
 pub mod seed;
 pub mod tap;
+pub mod usage;
 
 use crate::ExecutorError;
 use crate::WorkloadBandwidth;
