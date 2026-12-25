@@ -70,7 +70,7 @@ func run() error {
 	ownAddr := flags.String("own-addr", "127.0.0.1:8091", "the own-domain intake listen address (loopback only)")
 	ownSuffix := flags.String("own-suffix", "", "with --own-domain: the suffix the gateway serves own names under")
 	ownPair := flags.Bool("own-pair", false, "with --own-domain: take the pair request (POST /v2/pair, ADR-082 Amendment 1). Off: a declaration with a mailbox is answered 404")
-	ownGroupConsumer := flags.String("own-group-consumer", "", "with --own-pair: the group's consumer account, 32 bytes of hex; a lease of the group can't carry an own name")
+	ownGroupConsumer := flags.String("own-group-consumer", "", "with --own-pair: the operator's own group account, 32 bytes of hex. A pair for a lease whose consumer is this account is refused (409), so the operator's own group is not reached through the customer route. Never put a customer's account here: its pairs would be refused")
 	var ownDot, ownDoH multi
 	flags.Var(&ownDot, "own-dot", "with --own-domain: a resolver as addr:port@server-name, DNS over TLS (repeatable)")
 	flags.Var(&ownDoH, "own-doh", "with --own-domain: a resolver as an https URL, DNS over HTTPS (repeatable)")

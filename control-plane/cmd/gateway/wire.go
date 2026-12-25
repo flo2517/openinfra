@@ -46,6 +46,8 @@ type settings struct {
 	// ownPair turns on the pair request (POST /v2/pair). Off by default: a declaration with a mailbox
 	// is then answered 404. ownGroupConsumer is the group's account: with the pair on, a lease of the
 	// group can't carry an own name. The two are set together (checked in main and in wire).
+	// The group account protects the operator's own group from the customer route; a customer's
+	// account must never be given here, since its pairs would be refused.
 	ownPair          bool
 	ownGroupConsumer [32]byte
 }
