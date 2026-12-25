@@ -14,6 +14,39 @@ export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
+# --- preflight: everything the rows below need on this runner, checked before any stack or VM work.
+# Every missing piece is reported in one go, so one failed run shows them all.
+vm_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
+vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
+vm_firmware="${OPENINFRA_AGENT_VM_FIRMWARE:-/usr/local/share/openinfra-vm/hypervisor-fw}"
+preflight_missing=()
+need() { # need <description> <command...>: records the failure, runs on
+  local what="$1"; shift
+  "$@" >/dev/null 2>&1 || preflight_missing+=("$what")
+}
+need "/dev/kvm is writable by root" sudo -n test -w /dev/kvm
+need "the kernel offers Landlock" grep -q landlock /sys/kernel/security/lsm
+need "cloud-hypervisor is installed and executable" test -x /usr/local/bin/cloud-hypervisor
+need "cloud-hypervisor runs (--version)" /usr/local/bin/cloud-hypervisor --version
+need "the VM firmware is at $vm_firmware" test -f "$vm_firmware"
+need "nft is installed" command -v nft
+need "root can list nftables tables" sudo -n nft list tables
+need "ip is installed" command -v ip
+need "pgrep and pkill are installed" bash -c 'command -v pgrep && command -v pkill'
+need "uuidgen is installed" command -v uuidgen
+need "curl is installed" command -v curl
+need "sudo runs without a password" sudo -n true
+need "the VM image URL answers (HEAD)" curl -sfIL --max-time 60 -o /dev/null "$vm_url"
+free_kib="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+if [[ "${free_kib:-0}" -lt $((3 * 1024 * 1024)) ]]; then
+  preflight_missing+=("at least 3 GiB free under /tmp (have $((${free_kib:-0} / 1024)) MiB)")
+fi
+if [[ "${#preflight_missing[@]}" -gt 0 ]]; then
+  printf 'preflight: %s\n' "${preflight_missing[@]}" >&2
+  fail "preflight: ${#preflight_missing[@]} requirement(s) missing on this runner (listed above)"
+fi
+log "preflight: every requirement of suite 108 is here"
+
 require_stack_up postgres redis blockchain-node control-plane
 ensure_shared_binaries
 
@@ -99,8 +132,6 @@ log "row 1: the offer of account $agent_account is on chain"
 dump_isolation "before row 2"
 # --- row 2: the plain VM start through the tenant's signed lease --------------------------------
 workload="$(uuidgen)"
-vm_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
-vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
 submit_out="$test_dir/tenant-submit.out"
 set +e
 "$tenantctl" submit \
