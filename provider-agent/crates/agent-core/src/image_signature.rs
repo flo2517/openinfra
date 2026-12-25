@@ -232,7 +232,6 @@ mod tests {
         let key = publisher();
         let other = publisher();
         let signature = sign_image_digest(&key, DIGEST).expect("sign");
-        let other_signature = sign_image_digest(&other, DIGEST).expect("sign");
         let public = key.public_key();
         let other_public = other.public_key();
         let carried: Vec<(&[u8], &[u8])> = vec![
