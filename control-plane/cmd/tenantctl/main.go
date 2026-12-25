@@ -677,6 +677,7 @@ func run(args []string) error {
 	if result.LeaseID != 0 {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
+		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
 		if *logsFlag {
 			// The lease goes into the record first, so a rerun never pays for a second lease.
 			if err := markLogsLease(logsRecordPath(*workloadID), result.LeaseID); err != nil {

@@ -179,6 +179,25 @@ func effectiveCAA(ctx context.Context, server, name string, query dnsQueryFunc) 
 	return nil, nil
 }
 
+// caaOwnerWith returns the name at which the effective CAA set of name stands: the first name up the
+// labels that holds a CAA record. A name with no record, or a lookup that fails, gives name itself.
+func caaOwnerWith(ctx context.Context, server, name string, query dnsQueryFunc) string {
+	labels := strings.Split(strings.TrimSuffix(name, "."), ".")
+	for i := 0; i < len(labels); i++ {
+		n := strings.Join(labels[i:], ".")
+		answers, err := query(ctx, server, n, typeCAA)
+		if err != nil {
+			return name
+		}
+		for _, a := range answers {
+			if a.Header.Type == typeCAA {
+				return n
+			}
+		}
+	}
+	return name
+}
+
 // checkOwnCAA applies the CAA rule of ADR-082 Amendment 1 to the whole effective set (DN56): a
 // certificate authority may issue as soon as one record allows it, so every issue and issuewild
 // record must be nobody (";") or strict, and at least one strict issue record must exist. It returns
@@ -263,8 +282,16 @@ func ownCAAGate(ctx context.Context, f *ownFlags, name string, out io.Writer) er
 		fmt.Fprintf(out, "CAA: %v. Going on: --allow-unrestricted-caa is set.\n", err)
 		return nil
 	}
-	for _, r := range bad {
-		fmt.Fprintf(out, "remove this CAA record at %s: %s CAA 0 %s \"%s\"\n", name, name, r.Tag, r.Value)
+	// The advice always names the customer's own name, and never a parent: a rule put on a parent
+	// domain would stop the customer's other sites from renewing their certificates. A record found
+	// at a parent is only reported, so the customer knows where it stands and leaves it alone.
+	// A record that stands at a parent is the parent's: nothing is removed at the name for it.
+	if owner := caaOwnerWith(ctx, server, name, dnsQuery); owner != name {
+		fmt.Fprintf(out, "a CAA record stands at %s, above this name: leave it as it is and add the rule at %s only\n", owner, name)
+	} else {
+		for _, r := range bad {
+			fmt.Fprintf(out, "remove this CAA record at %s: %s CAA 0 %s \"%s\"\n", name, name, r.Tag, r.Value)
+		}
 	}
 	if *f.caDomain != "" && *f.caURI != "" {
 		fmt.Fprintf(out, "add at %s:\n  %s CAA 0 issue \"%s; accounturi=%s; validationmethods=dns-01\"\n  %s CAA 0 issuewild \";\"\n",

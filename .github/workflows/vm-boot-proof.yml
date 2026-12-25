@@ -201,7 +201,12 @@ jobs:
           # The Agent refuses to start without the VMMs' uid rule for its own id range (VH23), so the
           # table is loaded with the same range the Agent path uses, and the rule is checked.
           sudo env OPENINFRA_AGENT_VM_ID_RANGE=1500000000-1500000063 ./target/debug/agent-cli network-policy apply
-          sudo nft list table inet openinfra_isolation | grep "meta skuid 1500000000-1500000063"
+          # The shared table keeps the guest protections (its forward and input chains); the VMs' own
+          # rule is in the range's own table, which the Agent loads at its start (checked after the
+          # Agent-path test below).
+          shared=$(sudo nft list table inet openinfra_isolation)
+          echo "$shared" | grep -q "chain forward"
+          echo "$shared" | grep -q "chain input"
       - name: Deploy, serve, stop, restart and check isolation on the Agent path
         run: |
           cd provider-agent
@@ -218,6 +223,9 @@ jobs:
             OPENINFRA_VM_PROOF_IMAGE="$RUNNER_TEMP/vm/agent-image.img" \
             OPENINFRA_VM_PROOF_IMAGE_SHA256="$sha" \
             cargo test -p agent-executor --lib vm::agent_path_proof -- --ignored --nocapture --test-threads=1
+      - name: Check the VM range's own table, loaded by the Agent
+        run: |
+          sudo nft list table inet openinfra_vm_1500000000_1500000063 | grep "meta skuid 1500000000-1500000063"
       - name: Remove what the Agent-path run left behind
         if: always()
         run: |
