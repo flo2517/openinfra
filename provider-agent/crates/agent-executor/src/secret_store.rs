@@ -403,7 +403,14 @@ mod tests {
         fs::write(&path, b"key-bytes").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
         let agent_uid = fs::metadata(dir.path()).unwrap().uid();
-        std::os::unix::fs::chown(&path, Some(999), None).expect("chown needs CAP_CHOWN");
+        // Only a process with CAP_CHOWN can hand a file over. Without it the file stays the Agent's own, and
+        // the erase of a 0400 file is still checked; suite 93 covers the hand-over on a real daemon.
+        match std::os::unix::fs::chown(&path, Some(999), None) {
+            Err(error) if error.kind() != std::io::ErrorKind::PermissionDenied => {
+                panic!("chown: {error}")
+            }
+            _ => {}
+        }
         zero_and_remove(&path).expect("erase");
         assert!(!path.exists());
         assert_eq!(agent_uid, fs::metadata(dir.path()).unwrap().uid());
