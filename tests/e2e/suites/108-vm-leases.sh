@@ -445,6 +445,37 @@ UBUNTU_IMAGE_SHA256="da21d7d27c242f79102e2943cde0cc8bbd900690297814b03b8559f3022
 ) || fail "row 2d: the Ubuntu image did not download and verify through the Agent's image client"
 log "row 2d: the Ubuntu image downloaded through the image client and its digest matched"
 
+# --- row 2f (ADR-048 Amendment 1): one whole Debian cloud image through the Agent's own client ---
+# The newest dated release directory of the Debian 12 cloud images is listed; its generic amd64 image is
+# the smallest one (genericcloud). The image's SHA-512 is checked against that directory's SHA512SUMS,
+# its SHA-256 is computed, and the Agent's image client downloads the same URL against that SHA-256.
+# Redirects are printed: the client follows none, so a redirecting address fails here, as the amendment says.
+# Print the URL and both checksums so they can be pinned after the first pass.
+debian_base="https://cloud.debian.org/images/cloud/bookworm/"
+debian_dir="$(curl -fsSL --max-time 120 "$debian_base" | grep -o 'href="[0-9]\{8\}-[0-9]\{4\}/"' | sed 's/href="//; s/"$//' | sort | tail -1)"
+[[ -n "$debian_dir" ]] || fail "row 2f: no dated release directory under $debian_base"
+debian_dir_url="${debian_base}${debian_dir}"
+debian_image="$(curl -fsSL --max-time 120 "$debian_dir_url" | grep -o 'debian-12-genericcloud-amd64-[0-9-]*\.qcow2' | sort -u | head -1)"
+[[ -n "$debian_image" ]] || fail "row 2f: no generic amd64 image in $debian_dir_url"
+debian_url="${debian_dir_url}${debian_image}"
+debian_redirect="$(curl -sIo /dev/null -w '%{redirect_url}' --max-time 120 "$debian_url" || true)"
+log "row 2f: image url=$debian_url redirect=${debian_redirect:-none}"
+curl -fsSL --max-time 1800 -o "$test_dir/debian.qcow2" "$debian_url" || fail "row 2f: the Debian image could not be fetched from the host"
+curl -fsSL --max-time 120 -o "$test_dir/debian-SHA512SUMS" "${debian_dir_url}SHA512SUMS" || fail "row 2f: no SHA512SUMS"
+debian_sha512_want="$(grep -E "[ *]${debian_image}\$" "$test_dir/debian-SHA512SUMS" | awk '{print $1}' | head -1)"
+debian_sha512_got="$(sha512sum "$test_dir/debian.qcow2" | awk '{print $1}')"
+[[ -n "$debian_sha512_want" && "$debian_sha512_got" == "$debian_sha512_want" ]] \
+  || fail "row 2f: the Debian image's SHA-512 does not match its SHA512SUMS"
+debian_sha256="$(sha256sum "$test_dir/debian.qcow2" | awk '{print $1}')"
+log "row 2f: sha512=$debian_sha512_got sha256=$debian_sha256 (both printed to pin)"
+rm -f "$test_dir/debian.qcow2"
+(
+  cd "$repo_root/provider-agent" && \
+  OPENINFRA_LIVE_IMAGE_URL="$debian_url" OPENINFRA_LIVE_IMAGE_SHA256="$debian_sha256" \
+    cargo test -p agent-executor a_public_image_host_downloads_and_verifies_through_the_image_client -- --ignored --nocapture
+) || fail "row 2f: the Debian image did not download and verify through the Agent's image client"
+log "row 2f: the Debian image downloaded through the image client and its digest matched"
+
 # --- row 3: the tenant's signed stop; no VMM is left --------------------------------------------
 stop_out="$test_dir/tenant-stop.out"
 set +e
