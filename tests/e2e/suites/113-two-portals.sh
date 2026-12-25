@@ -521,16 +521,21 @@ log "part 5 passed: B was served again, and got the event that had waited"
 heartbeats_go_on a 0 || fail "Portal A got no heartbeat before the restart part"
 heartbeats_go_on b "$b_redis_db" || fail "Portal B got no heartbeat before the restart part"
 kill -STOP "$a_proxy" "$b_proxy" || fail "could not stop the proxies"
-# Both are submitted before either is waited for: each Portal deploys only while its last heartbeat from the Agent is
-# fresh, and no new one reaches it now.
+# A Portal deploys only while its last heartbeat from the Agent is fresh, and no new one reaches it now: both are
+# submitted at once, and the containers are looked for on Docker. Neither Portal may see its workload RUNNING before
+# the restart, since each waits for the lease to be active and its next try needs a heartbeat.
+container_of() { docker ps -q --no-trunc --filter "label=openinfra.workload_id=$1"; }
+has_container() { [[ -n "$(container_of "$1")" ]]; }
 submit_only a || fail "Portal A did not take a workload before the restart"
 a_pending="$last_workload"
 submit_only b || fail "Portal B did not take a workload before the restart"
 b_pending="$last_workload"
-wait_started a "$a_pending" || fail "Portal A's workload does not start before the restart"
-a_pending_container="$last_container"
-wait_started b "$b_pending" || fail "Portal B's workload does not start before the restart"
-b_pending_container="$last_container"
+wait_until 90 1 "a container for Portal A's workload" has_container "$a_pending" \
+  || { tail -n 40 "$agent_dir/start.log" >&2 || true; fail "Portal A's workload does not start before the restart"; }
+wait_until 90 1 "a container for Portal B's workload" has_container "$b_pending" \
+  || { tail -n 40 "$agent_dir/start.log" >&2 || true; fail "Portal B's workload does not start before the restart"; }
+a_pending_container="$(container_of "$a_pending")"
+b_pending_container="$(container_of "$b_pending")"
 no_event a "$a_pending" RUNNING && no_event b "$b_pending" RUNNING || fail "an event arrived while both were late"
 
 stop_agent() {
@@ -548,6 +553,10 @@ start_agent_again start-first.log || fail "the Agent did not start again"
 sleep 10
 no_event a "$a_pending" RUNNING && no_event b "$b_pending" RUNNING || fail "an event arrived while both were late"
 kill -CONT "$a_proxy" "$b_proxy" || fail "could not continue the proxies"
+wait_started a "$a_pending" || fail "Portal A's workload from before the restart does not run"
+[[ "$last_container" == "$a_pending_container" ]] || fail "Portal A's workload got another container over the restart"
+wait_started b "$b_pending" || fail "Portal B's workload from before the restart does not run"
+[[ "$last_container" == "$b_pending_container" ]] || fail "Portal B's workload got another container over the restart"
 wait_until 180 3 "Portal A gets its event after the restart" has_event a "$a_pending" RUNNING \
   || { tail -n 40 "$agent_dir/start.log" >&2 || true; fail "Portal A never got the event that waited over the restart"; }
 wait_until 180 3 "Portal B gets its event after the restart" has_event b "$b_pending" RUNNING \
