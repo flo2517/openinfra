@@ -158,9 +158,20 @@ lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$submit_out" >&2; fail "submit reported no lease"; }
 provider_on_lease="$(sed -n 's/^provider: *//p' "$submit_out" | head -1)"
 [[ "$provider_on_lease" =~ ^[0-9a-f]{64}$ ]] || fail "submit reported no provider"
+# The deposit is held by schedule_workload in the block that schedules the lease, which can be
+# a block after the submit returns: poll the finalized reserved balance for up to 60 s.
 reserved_after_submit="$(reserved_of)"
+for _ in $(seq 1 30); do
+  (( reserved_after_submit > reserved_before )) && break
+  sleep 2
+  reserved_after_submit="$(reserved_of)"
+done
 deposit=$(( reserved_after_submit - reserved_before ))
-(( deposit > 0 )) || fail "the submit reserved no deposit (reserved $reserved_before -> $reserved_after_submit)"
+if (( deposit <= 0 )); then
+  log "submit output:"; cat "$submit_out" >&2 || true
+  log "tenant balance now (raw):"; "$tenantctl" account balance --wallet "$tenant_seed" --chain "$chain_rpc" >&2 || true
+  fail "the submit reserved no deposit (reserved $reserved_before -> $reserved_after_submit)"
+fi
 
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" \
   --provider "$provider_on_lease" --max-charge "$MAX_CHARGE" \
