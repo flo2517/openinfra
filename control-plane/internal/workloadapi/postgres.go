@@ -913,17 +913,56 @@ const OnChainLeaseFirstID uint64 = 1 << 32
 // other's ids, which the chain refuses. A sequence already in use is left as
 // it is.
 func (r *PostgresRepository) StartLeaseNumbers(ctx context.Context) error {
-	offset, err := rand.Int(rand.Reader, big.NewInt(int64(OnChainLeaseFirstID/2)))
+	number, err := randomLeaseNumber()
 	if err != nil {
-		return fmt.Errorf("draw the first lease number: %w", err)
+		return err
 	}
 	_, err = r.pool.Exec(ctx, `
 		SELECT setval('workload_lease_id_seq', $1::bigint, false)
-		WHERE NOT (SELECT is_called FROM workload_lease_id_seq)`, offset.Int64()+1)
+		WHERE NOT (SELECT is_called FROM workload_lease_id_seq)`, number)
 	if err != nil {
 		return fmt.Errorf("start the lease numbers: %w", err)
 	}
 	return nil
+}
+
+// ReplaceLeaseNumber gives a workload in LEASE_PENDING another lease id, for
+// one the chain holds for another account. The sequence first jumps forward to
+// a random point, never back, so that two databases whose numbers run over each
+// other part at once. The new id is stored before anything is sent under it.
+func (r *PostgresRepository) ReplaceLeaseNumber(ctx context.Context, item Workload) error {
+	held, err := strconv.ParseInt(item.LeaseID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse the lease id: %w", err)
+	}
+	number, err := randomLeaseNumber()
+	if err != nil {
+		return err
+	}
+	if _, err := r.pool.Exec(ctx, `
+		SELECT setval('workload_lease_id_seq', GREATEST($1::bigint, nextval('workload_lease_id_seq')))`, number); err != nil {
+		return fmt.Errorf("move the lease numbers on: %w", err)
+	}
+	command, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET lease_id=nextval('workload_lease_id_seq'), updated_at=now()
+		WHERE workload_id=$1 AND state='LEASE_PENDING' AND lease_id=$2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`,
+		item.WorkloadID, held, item.Version, item.WorkerID)
+	if err != nil {
+		return fmt.Errorf("replace the lease id: %w", err)
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// randomLeaseNumber draws from the lower half of the ids a caller may choose.
+func randomLeaseNumber() (int64, error) {
+	offset, err := rand.Int(rand.Reader, big.NewInt(int64(OnChainLeaseFirstID/2)))
+	if err != nil {
+		return 0, fmt.Errorf("draw a lease number: %w", err)
+	}
+	return offset.Int64() + 1, nil
 }
 
 // OpenLease is the lease of a workload that no longer runs, not known to have
