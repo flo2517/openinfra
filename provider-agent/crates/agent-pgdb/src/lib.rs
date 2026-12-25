@@ -306,15 +306,20 @@ pub(crate) fn masked_tail(output: &str) -> String {
     let lines: Vec<String> = output
         .lines()
         .map(|line| {
+            // Lower-casing ASCII keeps every byte position, so a found position indexes the original line.
             let lower = line.to_ascii_lowercase();
-            if SECRET_WORDS.iter().any(|word| lower.contains(word)) {
-                "[masked]".to_string()
-            } else {
-                line.chars().take(200).collect()
-            }
+            let shown = match SECRET_WORDS
+                .iter()
+                .filter_map(|word| lower.find(word).map(|at| at + word.len()))
+                .min()
+            {
+                Some(end) => format!("{} [value masked]", &line[..end]),
+                None => line.to_string(),
+            };
+            shown.chars().take(240).collect()
         })
         .collect();
-    let start = lines.len().saturating_sub(40);
+    let start = lines.len().saturating_sub(60);
     lines[start..].join("\n")
 }
 
@@ -414,9 +419,10 @@ pub async fn run_setup(
     // FS11: a removal that fails is not hidden: nothing else touches the volume while the run may exist.
     engine.remove(&setup_id).await?;
     if let Some((code, output)) = failure {
+        let listing = setup_listing(engine, setup, volume).await;
         return Err(PgError::SetupExited {
             code,
-            tail: masked_tail(&output),
+            tail: format!("{listing}\n{}", masked_tail(&output)),
         });
     }
     match status {
@@ -429,6 +435,39 @@ pub async fn run_setup(
         )),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The owner, group and mode of the setup's secret and init files, and the user it runs as, read inside a
+/// container with the same mounts and user. Only names and modes are listed, never file contents.
+async fn setup_listing(engine: &dyn ContainerEngine, setup: &ContainerSpec, volume: &str) -> String {
+    let mut diag = setup.clone();
+    diag.name = format!(
+        "openinfra-pgdiag-{}",
+        setup.name.trim_start_matches("openinfra-pgsetup-")
+    );
+    diag.cmd = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "id; stat -c '%n %U:%G %a' /run/openinfra/secrets/* /docker-entrypoint-initdb.d/* /var/lib/postgresql 2>&1; exit 0"
+            .to_string(),
+    ];
+    let Ok(id) = engine.create(&diag).await else {
+        return "(file listing unavailable: the diagnostic container was not created)".to_string();
+    };
+    let mut out = String::new();
+    if engine
+        .start(&id, agent_core::gate::StartMounts::Volumes(&[volume]))
+        .await
+        .is_ok()
+    {
+        let _ = engine.wait_exit(&id, std::time::Duration::from_secs(30)).await;
+        out = engine
+            .log_tail(&id, 80)
+            .await
+            .unwrap_or_else(|error| format!("(listing unavailable: {error})"));
+    }
+    let _ = engine.remove(&id).await;
+    out
 }
 
 /// The Agent's record of a setup (FS3, FS4): begun before the setup run, completed after the marker is on
@@ -1349,7 +1388,12 @@ mod setup_failure_tests {
     #[test]
     fn a_setup_failure_names_its_status_and_masks_lines_that_could_hold_a_secret() {
         let tail = masked_tail("initdb ok\nPASSWORD_FILE=/run/x\nsecond line");
-        assert_eq!(tail, "initdb ok\n[masked]\nsecond line");
+        assert_eq!(tail, "initdb ok\nPASSWORD [value masked]\nsecond line");
+        // A key-file line names the file and the reason, so it stays readable.
+        assert_eq!(
+            masked_tail("FATAL:  could not load private key file \"/run/x/server.key\""),
+            "FATAL:  could not load private key file \"/run/x/server.key\""
+        );
         let error = PgError::SetupExited {
             code: 3,
             tail: "a line the provider must never see".into(),

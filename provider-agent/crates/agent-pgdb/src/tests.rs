@@ -171,6 +171,10 @@ impl ContainerEngine for FakeEngine {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
+        // The failure listing is a diagnostic run kept out of the record.
+        if spec.name.contains("pgdiag") {
+            return Ok("diag-1".into());
+        }
         // The volume helper is kept out of the fake's record: it always succeeds and changes nothing examined.
         // The one-shot setup run is its own call and id, so the server's calls read as before.
         let marker = spec.name.contains("pgmarker");
@@ -6186,3 +6190,4 @@ fn serving_login_over_tls_through_the_access_file() {
     );
     let _ = std::fs::remove_dir_all(&pki);
 }
+
