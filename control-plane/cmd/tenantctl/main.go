@@ -205,6 +205,7 @@ func run(args []string) error {
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	allowHTTPMailboxes := flags.Bool("allow-http-mailboxes", false, "development only: accept plain http mailboxes for the log grant (off by default; a test stack only)")
 	logsFlag := flags.Bool("logs", false, "give the workload's log objects a write grant at submit (refused until the log reader's checks are merged)")
 	logDayBytes := flags.Uint64("log-day-bytes", 0, "with --logs: the most bytes the logs may write per day (required, above zero; writing stops at the limit, the workload goes on)")
 	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
@@ -255,6 +256,12 @@ func run(args []string) error {
 		}
 		if *workloadID == "" || *saltHex == "" {
 			return errors.New("--logs needs --workload-id and --salt-hex: the record of the submit holds them, so a rerun is the same request")
+		}
+		if err := logsMailboxCheck(*mailboxesRaw, *allowHTTPMailboxes); err != nil {
+			return err
+		}
+		if _, err := os.Stat(*logKey); err != nil {
+			return fmt.Errorf("--log-key: %w (refused before paying)", err)
 		}
 		fingerprint, err := logsFingerprint(map[string]any{
 			"image": *image, "vm_image_url": *vmImageURL, "image_layers": *imageLayers,
@@ -637,11 +644,16 @@ func run(args []string) error {
 		grant := logsGrantOptions{
 			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
 			lease: result.LeaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+			allowHTTP: *allowHTTPMailboxes,
 		}
 		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", result.LeaseID, err)
-			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d\n",
-				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes)
+			devFlag := ""
+			if *allowHTTPMailboxes {
+				devFlag = " --allow-http-mailboxes"
+			}
+			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d%s\n",
+				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes, devFlag)
 			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", result.LeaseID)}
 		}
 	}
