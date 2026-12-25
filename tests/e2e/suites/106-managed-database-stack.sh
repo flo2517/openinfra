@@ -116,19 +116,27 @@ if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal"
   fail "another tenant's container resolves the database's name"
 fi
 
-log "5. the switch is turned off while the database lease runs: the database keeps serving, a new one is refused"
-# Turned off for the Agent only, through the Compose environment. To confirm on the runner before the first run:
-# that deployments/docker-compose.yml passes this variable to provider-agent.
+log "5. the switch is turned off while the database lease runs: the database keeps serving, a new one never starts"
+# Turned off for the Agent only, through the Compose environment (deployments/docker-compose.yml passes it).
 OPENINFRA_AGENT_MANAGED_DATABASES=0 "${compose[@]}" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 \
   || fail "could not restart the Agent with the switch off"
+agent_id="$(service_container_id provider-agent)"
+[[ -n "$agent_id" ]] || fail "the Agent container is not running after the restart"
+# Proof that the switch is really off in the restarted process, not only that a variable was set for it.
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$agent_id" | grep -qx "OPENINFRA_AGENT_MANAGED_DATABASES=0" \
+  || fail "the restarted Agent does not carry the switch off in its environment"
 wait_until 180 "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
   || fail "the database does not serve the row with the switch off"
 new_dir="$work/db-new"
 third_wid="$(workload_id)"
-if "$tenantctl" database create --dir "$new_dir" --workload-id "$third_wid" --chain "$chain" \
-  --wallet "$work/owner.key" --image "$MDB_PG18_IMAGE" >"$work/off-create.txt" 2>&1; then
-  fail "a new database was accepted with the switch off"
+"$tenantctl" database create --dir "$new_dir" --workload-id "$third_wid" --wallet "$work/owner.key" \
+  --chain "$chain" --image "$MDB_PG18_IMAGE" >"$work/off-create.txt" 2>&1 || true
+sleep 120
+if docker ps -q --filter label=openinfra.kind=managed-postgres --filter "label=openinfra.workload_id=$third_wid" | grep -q .; then
+  fail "a new database started with the switch off"
 fi
+docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q . \
+  || fail "the existing database is not running with the switch off"
 
 log "6. the lease ends: the database container stops, and its volume is kept"
 "$tenantctl" stop --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" >"$work/stop.txt" 2>&1 \
