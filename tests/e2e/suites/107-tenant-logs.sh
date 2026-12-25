@@ -114,7 +114,7 @@ row1_submit_with_logs() {
       --mailboxes "$mailbox" --image "$image" --workload-id "$workload_id" --salt-hex "$salt" \
       --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --duration-blocks 300 --wait-secs 120 \
       --logs --log-key "$test_dir/storage.key" --log-day-bytes 1000000 --log-total-bytes 10000000 \
-      --log-copy "$copy" >"$out" 2>&1
+      --log-copy "$copy" --allow-http-mailboxes >"$out" 2>&1
   ) || { cat "$out" >&2; log "row 1: submit --logs exited non-zero"; return 1; }
   lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
   [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$out" >&2; log "row 1: no lease in the output"; return 1; }
