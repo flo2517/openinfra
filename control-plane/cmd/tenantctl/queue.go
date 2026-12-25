@@ -442,7 +442,12 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex)")
 	src := quorumSource{timeout: defaultReplicaTimeout}
 	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
-	fs.Var(&src.addresses, "replica", "a replica of the policy: provider-hex@host:port (one per replica; without it, --agent is asked)")
+	var addresses remoteReplicaList
+	fs.Var(&addresses, "replica", "a replica of the policy: provider-hex@host:port (one per replica; without it, --agent is asked)")
+	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: its replica list is checked against the finalized chain (needed for replicas off loopback)")
+	fs.StringVar(&src.chainURL, "chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head (needed for replicas off loopback)")
+	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	fs.StringVar(&src.replicasPath, "replicas-file", "", "the queue's replicas, each with its own lease (as for send); needs --bundle and --chain-rpc")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -455,11 +460,20 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 		queueBytes = b
 		f.queueID = *queueIDHex
 	}
-	if err := f.check(); err != nil {
+	if src.replicasPath != "" {
+		// the file names each replica's address, provider and lease, so the Agent flags are not asked for.
+		if err := f.checkQuorum(); err != nil {
+			return err
+		}
+	} else if err := f.check(); err != nil {
 		return err
 	}
 	if *consumerPrivate == "" || *producerPub == "" {
 		return errors.New("reading dead letters opens them: pass --consumer-private-file and --producer-pub-file")
+	}
+	replicas, err := deadLetterReplicas(&f, src, replicaList(addresses))
+	if err != nil {
+		return err
 	}
 	producer, err := hexBytes32(f.producerHex, "--producer-hex")
 	if err != nil {
@@ -473,7 +487,7 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return readDeadLetters(out, &f, queueBytes, [32]byte(producer), sk, pinned, src.addresses)
+	return readDeadLetters(out, &f, queueBytes, [32]byte(producer), sk, pinned, replicas)
 }
 
 // readDeadLetters asks each replica (or, with none, the agent in f) for the
@@ -491,6 +505,7 @@ func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [
 		fr := *f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
+		fr.leaseID = replicaLease(r, f.leaseID)
 		targets = append(targets, target{fr})
 	}
 	seen := map[uint64]bool{}
@@ -542,4 +557,45 @@ func nextDeadLetterPage(after uint64, resp *queuev1.DeadLetterReadResponse) (nex
 		return 0, false, errors.New("the page did not advance")
 	}
 	return resp.NextAfter, false, nil
+}
+
+// deadLetterReplicas sets up the replicas of a dead-letter read. On loopback the read needs neither --bundle nor
+// --chain-rpc. A replica off loopback is dialed over TLS, checked against the finalized chain, so both flags are
+// required then; without them the read refuses, and it never dials plaintext off loopback.
+func deadLetterReplicas(f *queueFlags, src quorumSource, addrs replicaList) ([]replicaRef, error) {
+	if src.replicasPath != "" && len(addrs) > 0 {
+		return nil, errors.New("use either --replicas-file or --replica, not both")
+	}
+	if src.replicasPath != "" && (src.bundlePath == "" || src.chainURL == "") {
+		return nil, errors.New("--replicas-file needs --bundle and --chain-rpc: the replicas it names are confirmed by the bundle")
+	}
+	remote := anyRemote([]replicaRef(addrs))
+	if src.replicasPath == "" && !remote && src.bundlePath == "" && src.chainURL == "" {
+		return []replicaRef(addrs), nil
+	}
+	if src.bundlePath == "" || src.chainURL == "" {
+		if !remote {
+			return nil, errors.New("--bundle and --chain-rpc are optional here, but give both or neither")
+		}
+		return nil, errors.New("a replica off loopback needs --bundle and --chain-rpc: the replica's certificate is checked against the finalized chain; the read refuses without them and never dials plaintext")
+	}
+	queueBytes, err := hex.DecodeString(f.queueID)
+	if err != nil || len(queueBytes) == 0 {
+		return nil, errors.New("--queue-id-hex must be hex")
+	}
+	pol, err := recoverPolicyLoader(src.bundlePath, src.chainURL, src.pallet, queueBytes)
+	if err != nil {
+		return nil, fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
+	}
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return nil, fmt.Errorf("refusing: %w", err)
+	}
+	if src.replicasPath != "" {
+		routes, err := loadReplicasFile(src.replicasPath)
+		if err != nil {
+			return nil, fmt.Errorf("refusing: %w", err)
+		}
+		return bindRoutes(pol.replicas, routes)
+	}
+	return bindReplicas(pol.replicas, addrs)
 }
