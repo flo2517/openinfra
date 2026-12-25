@@ -43,7 +43,7 @@ func TestAnOwnLeaseNeedsTheDeclaringAccountAndAVerifiedRecord(t *testing.T) {
 	}
 }
 
-// DN69: one account's many leases cannot keep another account's lease out of the reads. The
+// One account's many leases cannot keep another account's lease out of the reads. The
 // account with 65 leases and the one with a single lease are read in turn, so the single one is
 // in the first refresh's view.
 func TestOneAccountsLeasesDoNotKeepAnotherOut(t *testing.T) {
@@ -78,7 +78,7 @@ func TestOneAccountsLeasesDoNotKeepAnotherOut(t *testing.T) {
 	}
 }
 
-// DN72: a lease whose read fails keeps its last target; it is not cut at once.
+// A lease whose read fails keeps its last target; it is not cut at once.
 func TestAFailedOwnReadKeepsTheLastTarget(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	genesis := [32]byte{0x6e}

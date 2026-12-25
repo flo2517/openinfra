@@ -83,7 +83,7 @@ func startAgent(t *testing.T) string {
 // refused and the open connection is cut.
 func TestOwnNameFromTheCommandReachesTheAgentAndIsRefusedAfterWithdrawal(t *testing.T) {
 	t.Run("no group", func(t *testing.T) { runOwnNameEndToEnd(t, true) })
-	// DN73: the lease is already in the group and also declares its own name.
+	// The lease is already in the group and also declares its own name.
 	t.Run("lease also in the group", func(t *testing.T) { runOwnNameEndToEnd(t, false) })
 }
 

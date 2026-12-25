@@ -11,13 +11,13 @@ import (
 )
 
 // maxOwnPerRefresh bounds the own-domain leases read in one refresh. The reads start at a
-// cursor that moves on each refresh, so every lease is read in turn (DN69).
+// cursor that moves on each refresh, so every lease is read in turn.
 const maxOwnPerRefresh = 256
 
 // OwnRouteSource is the route source of the own-domain gateway. It reads the own leases of
 // the table at the pinned head, with the chain, records and clock of the group's source (Base),
 // and it keeps its own state: its own cursor and its last targets. A group that is missing or
-// slow cannot touch it, and it cannot touch the group (DN71, DN75).
+// slow cannot touch it, and it cannot touch the group.
 type OwnRouteSource struct {
 	// Base is the group's source: the same chain, records, genesis and clock.
 	Base *RouteSource
