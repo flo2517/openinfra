@@ -56,7 +56,7 @@ use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
     local_state::{docker_volume_name, LocalState, LocalStateError},
-    AgentConfig, ChainMode,
+    AgentConfig, ChainMode, PortalKeys, PortalRight,
 };
 use agent_inventory::InventoryManager;
 use async_trait::async_trait;
@@ -74,6 +74,10 @@ use tracing::{error, info, warn};
 
 /// The Control Plane takes "not found" for a workload that is stopped, so only a
 /// record that does not exist is answered that way.
+fn not_pinned() -> Status {
+    Status::permission_denied("this caller is not a pinned Portal")
+}
+
 fn record_read_error(error: LocalStateError) -> Status {
     match error {
         LocalStateError::WorkloadNotFound(_) => Status::not_found("workload not found"),
@@ -302,6 +306,14 @@ pub trait Executor: Send + Sync {
     async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
+    /// Whether a container of this workload exists, with or without a record.
+    async fn has_container(&self, _workload_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Whether the volume of this `volume_id` exists on the host.
+    async fn has_volume(&self, _volume_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// `stop` for a lease whose term is over. A workload that runs is first
     /// marked, so that its signed STOPPED entry is written once the finalized
     /// chain shows the end (ADR-039 Amendment 7). The default marks nothing.
@@ -388,7 +400,7 @@ pub struct AgentGrpcServer {
     pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
     /// How many Portal keys are pinned now. With several, a stop names its
     /// lease. `None` counts as one.
-    pub pinned_portals: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
+    pub pinned_portals: Option<Arc<dyn Fn() -> PortalKeys + Send + Sync>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -553,6 +565,112 @@ const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// ADR-064 Amendment 2: what the caller's pinned key may act on.
+    fn portal_right<T>(&self, request: &Request<T>) -> PortalRight {
+        match self.pinned_portals.as_ref() {
+            Some(keys) => keys().right_of(&caller_public_key(request)),
+            None => PortalRight::Any,
+        }
+    }
+
+    /// The consumer account of a lease of this Agent. It never changes, so a
+    /// kept one is used before the chain is read.
+    async fn consumer_of_lease(&self, lease_id: &str) -> Result<[u8; 32], Status> {
+        let failed =
+            |error: LocalStateError| Status::internal(format!("local state failed: {error}"));
+        if let Some(consumer) = self.local_state.lease_consumer(lease_id).map_err(failed)? {
+            return Ok(consumer);
+        }
+        let not_ours = || Status::permission_denied("the chain has no such lease for this Agent");
+        let id: u64 = lease_id.parse().map_err(|_| not_ours())?;
+        let chain = self.chain.as_ref().ok_or_else(|| {
+            Status::failed_precondition("this Agent has no chain to read the lease from")
+        })?;
+        let account = self.chain_account().await?;
+        let timeout = Duration::from_secs(self.config.chain.verification_timeout_secs);
+        let lease = tokio::time::timeout(timeout, chain.read_lease(id))
+            .await
+            .map_err(|_| Status::unavailable("reading the chain timed out"))?
+            .map_err(|error| Status::unavailable(format!("could not read lease {id}: {error}")))?
+            .filter(|lease| lease.provider == account)
+            .ok_or_else(not_ours)?;
+        self.local_state
+            .note_lease_consumer(lease_id, lease.consumer)
+            .map_err(failed)?;
+        Ok(lease.consumer)
+    }
+
+    /// Refuses a workload held for another account, or with nothing that says
+    /// whose it is. Returns whether anything of it is held here.
+    async fn check_held_by(&self, account: [u8; 32], workload_id: &str) -> Result<bool, Status> {
+        let internal = |error: String| Status::internal(error);
+        let lease = match self.local_state.workload(workload_id) {
+            Ok(record) if self.local_state.is_named(&record) => record.lease_id,
+            Ok(_) => {
+                return Err(Status::permission_denied(
+                    "the workload is of another chain, and no Portal may act on it",
+                ))
+            }
+            Err(LocalStateError::WorkloadNotFound(_)) => {
+                if !self
+                    .executor
+                    .has_container(workload_id)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?
+                {
+                    return Ok(false);
+                }
+                self.executor
+                    .unrecorded_lease(workload_id)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?
+                    .unwrap_or_default()
+            }
+            Err(error) => return Err(internal(error.to_string())),
+        };
+        if self.consumer_of_lease(&lease).await? != account {
+            return Err(Status::permission_denied(
+                "the workload is held for another account",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Whether this caller may stop the workload. `false`: nothing of it is
+    /// held, and there is nothing to stop.
+    async fn check_portal_stop(
+        &self,
+        right: PortalRight,
+        workload_id: &str,
+        lease_id: &str,
+    ) -> Result<bool, Status> {
+        let account = match right {
+            PortalRight::Any => {
+                self.check_stop_lease(workload_id, lease_id).await?;
+                return Ok(true);
+            }
+            PortalRight::Account(account) => account,
+            PortalRight::Nobody => return Err(not_pinned()),
+        };
+        if lease_id.is_empty() {
+            return Err(Status::failed_precondition(
+                "name the workload's lease: this Agent serves several Portals",
+            ));
+        }
+        self.check_stop_lease(workload_id, lease_id).await?;
+        if self.consumer_of_lease(lease_id).await? != account {
+            return Err(Status::permission_denied(
+                "the lease is not one of this Portal's account",
+            ));
+        }
+        // Marked before what is held is read: from here on no deployment under
+        // this lease takes the workload.
+        self.local_state
+            .give_up_lease_workload(lease_id, workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        self.check_held_by(account, workload_id).await
+    }
+
     /// The executor mounts a volume only for the account it was made for.
     /// Keeps the account of this lease, and reads it for the records that
     /// mounted a volume of this request before it was kept. A chain that
@@ -615,7 +733,7 @@ impl AgentGrpcServer {
             if self
                 .pinned_portals
                 .as_ref()
-                .is_some_and(|count| count() > 1)
+                .is_some_and(|keys| keys().len() > 1)
             {
                 return Err(Status::failed_precondition(
                     "name the workload's lease: this Agent serves several Portals",
@@ -949,6 +1067,16 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             ));
         }
 
+        let right = self.portal_right(&request);
+        match right {
+            PortalRight::Nobody => return Err(not_pinned()),
+            PortalRight::Account(_) if self.chain.is_none() => {
+                return Err(Status::failed_precondition(
+                    "this Agent serves several Portals and has no chain to tell their leases apart",
+                ))
+            }
+            _ => {}
+        }
         let req = request.into_inner();
         info!(
             "gRPC: DeployRequest received for workload {}",
@@ -1039,6 +1167,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                         workload_id = %req.workload_id,
                         "deploy passed chain verification (check 0 readiness + checks 1-4)"
                     );
+                    if let PortalRight::Account(own) = right {
+                        if consumer != own {
+                            return Err(Status::permission_denied(
+                                "the lease is not one of this Portal's account",
+                            ));
+                        }
+                        self.check_held_by(own, &req.workload_id).await?;
+                    }
                     let noted = self.note_consumers(&**chain, &req, consumer, &account);
                     tokio::time::timeout(timeout, noted)
                         .await
@@ -1380,9 +1516,36 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<DeleteVolumeRequest>,
     ) -> Result<Response<DeleteVolumeResponse>, Status> {
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         if req.volume_id.is_empty() || req.volume_id.len() > MAX_CHALLENGE_ID {
             return Err(Status::invalid_argument("volume_id is empty or too long"));
+        }
+        if right == PortalRight::Nobody {
+            return Err(not_pinned());
+        }
+        if let PortalRight::Account(own) = right {
+            let name = docker_volume_name(&req.volume_id);
+            let owner = self
+                .local_state
+                .volume_consumer(&name)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            if owner != Some(own) {
+                let exists = self
+                    .executor
+                    .has_volume(&req.volume_id)
+                    .await
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                if owner.is_some() || exists {
+                    return Err(Status::permission_denied(
+                        "the volume is not one of this Portal's account",
+                    ));
+                }
+                return Ok(Response::new(DeleteVolumeResponse {
+                    success: true,
+                    error: String::new(),
+                }));
+            }
         }
         match self.executor.delete_volume(&req.volume_id).await {
             Ok(()) => Ok(Response::new(DeleteVolumeResponse {
@@ -1405,6 +1568,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // Control Plane can still open an inbound connection to this
         // server). agent-executor::DockerExecutor::stop is idempotent for
         // an already-Stopped/Failed/unknown workload_id (ADR-028 §4).
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         info!(
             "gRPC: StopRequest received for workload {}",
@@ -1414,8 +1578,15 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         if req.workload_id.is_empty() || req.workload_id.len() > 64 {
             return Err(Status::invalid_argument("invalid workload id"));
         }
-        self.check_stop_lease(&req.workload_id, &req.lease_id)
-            .await?;
+        if !self
+            .check_portal_stop(right, &req.workload_id, &req.lease_id)
+            .await?
+        {
+            return Ok(Response::new(StopResponse {
+                success: true,
+                error: "".to_string(),
+            }));
+        }
         // As for `stop_keeping_data`: no deployment that comes later, or that
         // was still waiting, starts it.
         self.local_state
@@ -1478,6 +1649,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<StopKeepingDataRequest>,
     ) -> Result<Response<StopKeepingDataResponse>, Status> {
+        let right = self.portal_right(&request);
         let StopKeepingDataRequest {
             workload_id,
             lease_id,
@@ -1485,7 +1657,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         if workload_id.is_empty() || workload_id.len() > 64 {
             return Err(Status::invalid_argument("invalid workload id"));
         }
-        self.check_stop_lease(&workload_id, &lease_id).await?;
+        if !self
+            .check_portal_stop(right, &workload_id, &lease_id)
+            .await?
+        {
+            return Err(record_read_error(LocalStateError::WorkloadNotFound(
+                workload_id,
+            )));
+        }
         // Before the record is read: from here on, one that is missing stays so.
         self.local_state
             .give_up_workload(&workload_id)
@@ -2687,13 +2866,178 @@ mod tests {
             assert!(!server.local_state.is_given_up(workload_id).expect("read"));
         }
         // With one Portal key, a Control Plane that names no lease is still obeyed.
-        server.pinned_portals = Some(Arc::new(|| 2));
+        server.pinned_portals = Some(flat_keys(&[1, 2]));
         assert_eq!(stop(&server, "w1", "").await, refused);
         assert!(!server.local_state.is_given_up("w1").expect("read"));
         assert_eq!(stop(&server, "w1", "9").await, tonic::Code::Ok);
         assert_eq!(stop(&server, "forgotten", "5").await, tonic::Code::Ok);
-        server.pinned_portals = Some(Arc::new(|| 1));
+        server.pinned_portals = Some(flat_keys(&[1]));
         assert_eq!(stop(&server, "w1", "").await, tonic::Code::Ok);
+    }
+
+    type KeysView = Arc<dyn Fn() -> PortalKeys + Send + Sync>;
+
+    fn flat_keys(keys: &[u8]) -> KeysView {
+        let keys: PortalKeys = keys.iter().map(|byte| [*byte; 32]).collect();
+        Arc::new(move || keys.clone())
+    }
+
+    /// Two Portals. A request with no certificate, as here, is the first one's.
+    fn two_portals(first: [u8; 32], second: [u8; 32]) -> KeysView {
+        let group = |account: [u8; 32], key: [u8; 32]| agent_core::PortalGroup {
+            account: hex::encode(account),
+            keys: vec![hex::encode(key)],
+        };
+        let keys = PortalKeys::load_with_groups(
+            &[],
+            None,
+            &[group(first, UNKNOWN_CALLER), group(second, [9; 32])],
+        )
+        .expect("groups");
+        Arc::new(move || keys.clone())
+    }
+
+    #[tokio::test]
+    async fn a_portal_acts_only_on_its_accounts_workloads_and_volumes() {
+        use provider_agent_service_server::ProviderAgentService as Service;
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events);
+        let (own, other) = ([1u8; 32], [2u8; 32]);
+        server.pinned_portals = Some(two_portals(own, other));
+        for (workload_id, lease_id) in [("mine", "8"), ("theirs", "9")] {
+            server
+                .local_state
+                .reserve_workload(
+                    &workload_record(workload_id, lease_id, WorkloadPhase::Running),
+                    8,
+                )
+                .expect("reserve workload");
+        }
+        for (lease_id, consumer) in [("8", own), ("9", other), ("10", own)] {
+            server
+                .local_state
+                .note_lease_consumer(lease_id, consumer)
+                .expect("note");
+        }
+        tokio::spawn(async move {
+            while let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let stop = |workload_id: &str, lease_id: &str| {
+            Service::stop(
+                &server,
+                Request::new(StopRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+        };
+        let code = |result: Result<Response<StopResponse>, Status>| {
+            result.map_or_else(|status| status.code(), |_| tonic::Code::Ok)
+        };
+
+        // Another account's workload, under its lease or under one of one's own.
+        assert_eq!(
+            code(stop("theirs", "9").await),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(stop("theirs", "10").await),
+            tonic::Code::FailedPrecondition
+        );
+        let kept = Service::stop_keeping_data(
+            &server,
+            Request::new(StopKeepingDataRequest {
+                workload_id: "theirs".to_string(),
+                lease_id: "9".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            kept.expect_err("refused").code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(!server.local_state.is_given_up("theirs").expect("read"));
+        assert_eq!(
+            code(stop("mine", "").await),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(code(stop("mine", "8").await), tonic::Code::Ok);
+
+        // Giving up a workload not held yet closes it under that lease only.
+        assert_eq!(code(stop("later", "10").await), tonic::Code::Ok);
+        assert!(!server.local_state.is_given_up("later").expect("read"));
+        let under = |lease_id: &str| {
+            server.local_state.reserve_workload(
+                &workload_record("later", lease_id, WorkloadPhase::Provisioning),
+                8,
+            )
+        };
+        assert!(under("10").is_err());
+        under("9").expect("another lease takes the workload id");
+
+        let delete = |volume_id: &str| {
+            Service::delete_volume(
+                &server,
+                Request::new(DeleteVolumeRequest {
+                    volume_id: volume_id.to_string(),
+                }),
+            )
+        };
+        let volume = "33333333-3333-3333-3333-333333333333";
+        server
+            .local_state
+            .claim_volume(&docker_volume_name(volume), other)
+            .expect("claim");
+        assert_eq!(
+            delete(volume).await.expect_err("refused").code(),
+            tonic::Code::PermissionDenied
+        );
+        // One that is nowhere is deleted already.
+        let gone = delete("44444444-4444-4444-4444-444444444444")
+            .await
+            .expect("answered");
+        assert!(gone.into_inner().success);
+    }
+
+    #[tokio::test]
+    async fn a_portal_deploys_only_under_its_accounts_leases() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        let lease = lease_for(account, &definition, image);
+        chain.with_lease(7, &lease);
+        let (mut server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let request = || {
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                image,
+                definition.clone(),
+                None,
+            ))
+        };
+
+        server.pinned_portals = Some(two_portals([0x55; 32], lease.consumer));
+        let status = server.deploy(request()).await.expect_err("refused");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status:?}");
+        assert!(receiver.try_recv().is_err());
+
+        server.pinned_portals = Some(two_portals(lease.consumer, [0x55; 32]));
+        let response = drive_deploy(server, receiver, request())
+            .await
+            .expect("its own lease");
+        assert!(response.success);
     }
 
     #[tokio::test]
