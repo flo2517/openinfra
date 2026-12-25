@@ -471,6 +471,29 @@ impl PgDatabaseAdmission {
                 Ok(_) => {}
                 Err(_) => continue,
             }
+            // DP50 / A: the write fence's own record is read here, under the operation lock, right before the
+            // start. A record that says the database must stay stopped starts nothing, and a record that
+            // cannot be read starts nothing either. Only the fence clears the record.
+            match self.state.gate_stopped_ids() {
+                Ok(held) if !held.contains(&id) => {}
+                Ok(_) => {
+                    pass.refused.push((
+                        id.clone(),
+                        "the write fence holds it stopped: it is started only by the fence"
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    pass.refused.push((
+                        id.clone(),
+                        format!(
+                            "the write fence record is not read, so nothing is started: {error}"
+                        ),
+                    ));
+                    continue;
+                }
+            }
             // the write fence must allow writes now.
             if !crate::caller::gate_allows_writes(gate, &id, now_ms) {
                 pass.refused.push((
@@ -929,6 +952,70 @@ impl agent_api::specdelivery::DatabaseAdmission for GatedAdmission {
     }
 }
 
+/// DP126: the admission of new databases, held until the managed database path has started. Until then
+/// nothing is admitted and nothing is maintained; the Agent keeps trying to start the path, so it starts by
+/// itself when the chain and Docker answer, without a restart.
+#[derive(Default)]
+pub struct DeferredAdmission {
+    inner:
+        std::sync::RwLock<Option<std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>>>,
+}
+
+impl DeferredAdmission {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts the path: from now on new databases and the maintenance of the held ones go to `inner`.
+    pub fn set(&self, inner: std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>) {
+        if let Ok(mut slot) = self.inner.write() {
+            *slot = Some(inner);
+        }
+    }
+
+    /// Whether the path has started.
+    pub fn started(&self) -> bool {
+        self.current().is_some()
+    }
+
+    fn current(&self) -> Option<std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
+        self.inner.read().ok().and_then(|slot| slot.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for DeferredAdmission {
+    async fn admit(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        secrets: &[agent_api::proto::SecretFile],
+    ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+        match self.current() {
+            Some(inner) => inner.admit(block, lease, secrets).await,
+            None => {
+                Err("the managed database path has not started yet: nothing was created".into())
+            }
+        }
+    }
+
+    async fn withdraw(
+        &self,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        match self.current() {
+            Some(inner) => inner.withdraw(lease).await,
+            None => {
+                Err("the managed database path has not started yet: nothing is withdrawn".into())
+            }
+        }
+    }
+
+    fn accepting_new(&self) -> bool {
+        self.current().is_some_and(|inner| inner.accepting_new())
+    }
+}
+
 /// ADR-058: whether the database maintenance runs (the epoch timer, the start loop, the fence and
 /// the erase of databases already held). It runs with the switch on, and also with it off while a
 /// database is still held: off means no new ones, never abandoned data.
@@ -1010,6 +1097,43 @@ mod prerequisite_tests {
         assert!(!wrapped.accepting_new());
         gate.update(Vec::new());
         assert!(wrapped.accepting_new());
+    }
+
+    struct AcceptsNew;
+
+    #[async_trait::async_trait]
+    impl agent_api::specdelivery::DatabaseAdmission for AcceptsNew {
+        async fn admit(
+            &self,
+            _block: &agent_api::proto::DatabaseBlock,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+            _secrets: &[agent_api::proto::SecretFile],
+        ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+            Err("not used by this test".into())
+        }
+        async fn withdraw(
+            &self,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dp126_a_path_that_has_not_started_admits_nothing_and_starts_when_set() {
+        use agent_api::specdelivery::DatabaseAdmission;
+        let deferred = super::DeferredAdmission::new();
+        assert!(!deferred.started());
+        assert!(
+            !deferred.accepting_new(),
+            "nothing is accepted before the path starts"
+        );
+        deferred.set(std::sync::Arc::new(AcceptsNew));
+        assert!(deferred.started());
+        assert!(
+            deferred.accepting_new(),
+            "new databases open once the path has started"
+        );
     }
 
     #[test]

@@ -788,6 +788,7 @@ pub async fn withdraw(
 /// runs this periodically and once after a restart. Returns the stopped database record ids.
 /// One database's gate memory: its fence. Whether the gate stopped it is kept on disk
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
+#[derive(Clone)]
 pub struct GateState {
     pub fence: EpochFence<String>,
     /// failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
@@ -919,13 +920,9 @@ pub async fn recheck_write_gate_with_clock(
                 }
                 // the mark is written first, so a crash in between leaves a gate stop that is
                 // known to be the gate's, never a tenant's stop that the gate would later undo.
-                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
-                    failures.push(format!(
-                        "{}: stop not recorded: {error}",
-                        record.workload_id
-                    ));
-                    continue;
-                }
+                // DP50 / A, point 2: a record that cannot be written does not keep the container running. The
+                // container is stopped anyway, and the error is reported; the pause is kept as far as it can be.
+                let mark_error = path.state.mark_gate_stop(&record.workload_id).err();
                 if let Some(container) = record.container_id.clone() {
                     if let Err(error) = engine.stop(&container).await {
                         failures.push(format!(
@@ -934,6 +931,16 @@ pub async fn recheck_write_gate_with_clock(
                         ));
                         continue;
                     }
+                }
+                if let Some(error) = mark_error {
+                    failures.push(format!(
+                        "{}: stop not recorded: {error}",
+                        record.workload_id
+                    ));
+                    // the phase is still set to paused below, as far as it can be written.
+                    record.phase = WorkloadPhase::Fenced;
+                    let _ = path.state.store_workload(&record);
+                    continue;
                 }
                 // the record is read again after the engine call. A lease end or a tenant's stop
                 // that happened meanwhile is final and is not overwritten by this pause.
