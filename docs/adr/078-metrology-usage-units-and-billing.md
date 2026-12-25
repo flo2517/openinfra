@@ -78,6 +78,7 @@ Item 2 of the settled decisions says the owner sets the epoch. This says how.
 - The Control Plane reads `OPENINFRA_METERING_EPOCH`, an RFC 3339 date in whole seconds. Empty, the default, leaves the epoch unset.
 - The first date is accepted only if it is not in the past. It is then stored in PostgreSQL, so that a restart after the date works.
 - A stored date is final. A Control Plane given another date, or none, refuses to start.
-- Replicas share the stored date: of two that start with different dates, one is refused.
+- Replicas share the stored date: of two that start with different dates, one is refused. The collector reads the stored date for each statement, so a replica that was started before the date was accepted prices from it too.
+- Anyone reads the accepted date at `GET /api/v1/metering/epoch`, and tenants also with their invoice lines (`metering_epoch`, `null` while unset). Usage before it is not priced and makes no invoice line. Marking such periods `metering_unavailable` (§4) is not built.
 
 Changing an accepted date changes what is billed. It needs a decision of the owner and a change of the stored row by hand.
