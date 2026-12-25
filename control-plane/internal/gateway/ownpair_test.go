@@ -399,3 +399,27 @@ func TestTheOwnIntakeStopsWithItsContext(t *testing.T) {
 		t.Fatal("the own intake did not stop when its context ended")
 	}
 }
+
+// A version 1 withdrawal with an expiry of 1 is a withdrawal at any head, so a gateway whose
+// head is behind the tool's does not read it as an opening. The answer names the act, and a repeat of it
+// answers the same way.
+func TestAWithdrawalWithAnExpiryOfOneIsWithdrawnAtAnyHead(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4000, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	withdrawal := pairOf(t, f, name, 3, 1, 3, 5000)
+	for i := 0; i < 2; i++ {
+		w := httptest.NewRecorder()
+		in.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v2/pair", bytes.NewReader(withdrawal)))
+		if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), "withdrawn") {
+			t.Fatalf("withdrawal %d: want 202 naming the withdrawal, got %d %q", i+1, w.Code, w.Body.String())
+		}
+	}
+	if _, _, _, ok := in.OwnDeclaration(name, 7); ok {
+		t.Fatal("the name is open after the withdrawal with an expiry of 1")
+	}
+}

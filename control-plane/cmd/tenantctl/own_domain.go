@@ -449,6 +449,22 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		return err
 	}
 	rev := nextRevision(last, time.Now())
+	// A renewal saved for another expiry is finished first: it is rebuilt with its own expiry and
+	// revision (the gateway ties the version 2 record to the saved version 1), and this run then ends
+	// with ownRenewalFinishedCode, so a script runs again for the new expiry.
+	finishing := false
+	if *f.mailbox != "" && *f.ingressState != "" {
+		saved, pending, err := pendingRenewalFirst(*f.ingressState, *f.lease, hex.EncodeToString(gateway[:]), *f.expiry, ls.Number)
+		if err != nil {
+			return err
+		}
+		if pending {
+			finishing = true
+			rev = saved.Revision
+			*f.expiry = saved.Expiry
+			fmt.Fprintf(out, "a renewal for expiry %d is saved: finishing it before a new expiry\n", saved.Expiry)
+		}
+	}
 	sealed, h, err := ownDeclaration(ck, *f.name, saltB, *f.lease, uint16(*f.port), gateway, genesis, rev, *f.expiry)
 	if err != nil {
 		return err
@@ -491,7 +507,13 @@ func runOwnDeclare(args []string, out io.Writer) error {
 				fmt.Fprintf(out, "the gateway has the new string: remove the older string of lease %s: %s\n", other, ownTXTPrefix+e.H)
 			}
 		}
-		return saveOwnState(path, st)
+		if err := saveOwnState(path, st); err != nil {
+			return err
+		}
+		if finishing {
+			return exitCodeError{code: ownRenewalFinishedCode, msg: fmt.Sprintf("the renewal for expiry %d is finished; run again for the new expiry", *f.expiry)}
+		}
+		return nil
 	case status == http.StatusAccepted:
 		// DN58: 202 is not open. Nothing is stored, so a later run goes on from the same state.
 		fmt.Fprintln(out, "not open yet: publish the string above, then run again. Nothing is stored, and the older string stays.")

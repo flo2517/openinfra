@@ -106,6 +106,14 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 		{"a log key with no grant key", func(t *testing.T, dir string) (string, string, []string) {
 			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-key-missing"}
 		}},
+		{"a valid grant copy from an earlier lease", func(t *testing.T, dir string) (string, string, []string) {
+			earlier := filepath.Join(dir, "earlier.json")
+			if err := os.WriteFile(earlier, []byte(`{"lease":1}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
+			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", earlier}
+		}},
 		{"a damaged grant copy", func(t *testing.T, dir string) (string, string, []string) {
 			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
 			damaged := filepath.Join(dir, "damaged.json")

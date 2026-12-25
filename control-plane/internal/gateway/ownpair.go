@@ -142,7 +142,13 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if withdrawal {
-		w.WriteHeader(in.withdrawV1(d1, digest1))
+		// The answer names the act, so the tool can tell a withdrawal from an opening or a
+		// lease that holds nothing.
+		code, acted := in.withdrawV1(d1, digest1)
+		w.WriteHeader(code)
+		if acted {
+			io.WriteString(w, "withdrawn\n")
+		}
 		return
 	}
 	// The version 1 declaration is kept inside the same locked step as the name.
@@ -201,8 +207,9 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 			return http.StatusAccepted, "withdrawal of a lease with no version 1 declaration: nothing written", false
 		}
 		if d1.Revision == cur.Revision && hex.EncodeToString(digest1[:]) == cur.Digest {
-			// The same withdrawal again (a rerun of the tool) is settled, not refused.
-			return http.StatusAccepted, "withdrawal already settled: nothing written", false
+			// The same withdrawal again (a rerun of the tool) is settled, not refused: the
+			// withdrawal is handled by withdrawV1, which answers it as withdrawn.
+			return 0, "", true
 		}
 		if d1.Revision <= cur.Revision {
 			return http.StatusConflict, "withdrawal is not above the revision floor", false
@@ -300,20 +307,20 @@ func (in *OwnIntake) putV1(d IngressDeclaration, digest [32]byte) {
 // withdrawV1 records a withdrawal above the floor: it closes every own name of the lease and keeps
 // the withdrawn revision as the floor. It writes only for a lease that holds a version 1 declaration,
 // and it checks the floor under decideMu, after the lookups.
-func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) int {
+func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) (int, bool) {
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
 	in.mu.Lock()
 	cur, held := in.v1[d.Lease]
 	in.mu.Unlock()
 	if !held {
-		return http.StatusAccepted
+		return http.StatusAccepted, false // nothing to withdraw: the lease holds no version 1
 	}
 	if d.Revision == cur.Revision && hex.EncodeToString(digest[:]) == cur.Digest {
-		return http.StatusAccepted // the same withdrawal again is settled
+		return http.StatusAccepted, true // the same withdrawal again is settled: withdrawn
 	}
 	if d.Revision <= cur.Revision {
-		return http.StatusConflict
+		return http.StatusConflict, false
 	}
 	in.closeLeaseNamesLocked(d.Lease)
 	in.mu.Lock()
@@ -321,7 +328,7 @@ func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) int {
 		Account: hex.EncodeToString(d.Account[:]), Port: d.Port}
 	in.saveLocked()
 	in.mu.Unlock()
-	return http.StatusAccepted
+	return http.StatusAccepted, true
 }
 
 // closeLeaseNamesLocked closes the own names a lease serves, keeping the revision floor. The caller
