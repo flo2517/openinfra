@@ -1,0 +1,87 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/openinfra/network/internal/gateway"
+	"github.com/openinfra/network/internal/ownname"
+)
+
+// pairV1Bytes signs one version 1 declaration and returns it as the tenant tool stores it. The tool
+// sends these same bytes on every call while the version 1 is held.
+func (f *ownFixture) pairV1Bytes(t *testing.T, revision, expiry uint64) []byte {
+	t.Helper()
+	d1, err := gateway.Sign(f.tenant, gateway.IngressDeclaration{
+		Label: "own-pair", Lease: 7, Port: 443, Genesis: f.genesis, Gateway: f.gwAcct, Revision: revision, Expiry: expiry,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1, err := json.Marshal(pairFile{
+		Label: d1.Label, Suffix: hex.EncodeToString(d1.Suffix[:]), Lease: d1.Lease, Port: d1.Port,
+		Genesis: hex.EncodeToString(d1.Genesis[:]), Account: hex.EncodeToString(d1.Account[:]),
+		Gateway: hex.EncodeToString(d1.Gateway[:]), Revision: d1.Revision, Expiry: d1.Expiry,
+		CompositeKey: hex.EncodeToString(d1.CompositeKey), Signature: hex.EncodeToString(d1.Signature),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f1
+}
+
+// pairSend sends a pair: the held version 1 bytes, and a version 2 at the given revision.
+func (f *ownFixture) pairSend(t *testing.T, f1 []byte, name string, rev, expiry uint64) int {
+	t.Helper()
+	d2 := ownname.Declaration{
+		FullName: name, Lease: 7, Port: 443, Genesis: f.genesis, Key: f.tenant.PublicKey(),
+		Gateway: f.gwAcct, Revision: rev, Expiry: expiry,
+	}
+	for i := range d2.Salt {
+		d2.Salt[i] = 0x9
+	}
+	msg, err := d2.SignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.Signature, err = f.tenant.Sign(ownname.DeclarationContext, msg); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := d2.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := gateway.EncodeOwnPair(f1, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	f.app.own.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v2/pair", bytes.NewReader(body)))
+	t.Logf("pair v2 revision %d answered %d %q", rev, rec.Code, rec.Body.String())
+	return rec.Code
+}
+
+// The suite's sequence on one held version 1: a 202 (the record is not seen), the record is published,
+// the same bytes again with a later revision, and the answer must be 204, not 409.
+func TestPairSequenceOnHeldVersionOneIsNotRefusedAfterAccept(t *testing.T) {
+	unseen := &atomic.Bool{}
+	unseen.Store(true)
+	f := newOwnFixtureOpts(t, "127.0.0.1:443", false, ownOpts{pair: true, unseen: unseen})
+	f1 := f.pairV1Bytes(t, 1, 1500)
+	const name = "shop.example.com"
+	if code := f.pairSend(t, f1, name, 1, 1500); code != http.StatusAccepted {
+		t.Fatalf("call 1 answered %d, want 202", code)
+	}
+	if code := f.pairSend(t, f1, name, 2, 1500); code != http.StatusAccepted {
+		t.Fatalf("call 2 answered %d, want 202", code)
+	}
+	unseen.Store(false)
+	if code := f.pairSend(t, f1, name, 3, 1500); code != http.StatusNoContent {
+		t.Fatalf("call 3 answered %d, want 204", code)
+	}
+}
