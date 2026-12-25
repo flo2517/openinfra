@@ -136,14 +136,13 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 		keys, providers map[[32]byte]bool
 	}
 	byHash := map[[32]byte]*votes{}
-	for i, rp := range replies {
+	for _, rp := range replies {
 		if !rp.checked {
 			continue
 		}
 		check := queuestore.RepairCheck{Genesis: r.Genesis, Self: r.Self, QueueID: queueID, Producer: producer,
 			Challenge: challenge, Sequence: seq, Head: head, ReplicaSet: []queuestore.ReplicaRef{rp.member}, W: r.W}
 		if err := queuestore.CheckRepairAnswer(check, rp.a); err != nil {
-			_ = i
 			continue
 		}
 		v := byHash[rp.a.EntryHash]
@@ -197,9 +196,6 @@ func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byt
 	if farV == probeHeld {
 		return far, nil
 	}
-	if farV == probeGone {
-		return tip, fmt.Errorf("%w (removed beyond sequence %d)", ErrRepairGap, far)
-	}
 	nextV, err := probeAt(tip + 1)
 	if err != nil {
 		return tip, err
@@ -218,7 +214,8 @@ func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byt
 		if nextV == probeGone {
 			return tip, fmt.Errorf("%w (sequence %d)", ErrRepairGap, tip+1)
 		}
-		if nextV == probeAbsent && farV == probeAbsent {
+		// An honest node that has swept far has swept tip+1 too, so the word at tip+1 is enough.
+		if nextV == probeAbsent && farV != probeUnknown {
 			return tip, nil
 		}
 		return tip, ErrRepairUndecided

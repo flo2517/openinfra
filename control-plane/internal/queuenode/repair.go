@@ -141,11 +141,12 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, b.ReplicaCertificate, caller); err != nil {
 		return nil, err
 	}
-	// QG85: an expired certificate answers nothing, as it confirms nothing.
+	// An expired certificate answers nothing, as it confirms nothing. That is an error, not
+	// "not held": three such peers must not make the end of a chain.
 	cert := n.cert.Load()
 	if n.cfg.Signer == nil || cert == nil || !n.cfg.Store.CaughtUp() ||
 		uint64(n.cfg.Now().Unix()) >= cert.NotAfter {
-		return &queuev1.RepairAnswerResponse{Found: false}, nil
+		return nil, status.Error(codes.Unavailable, "this replica cannot answer for the chain now; the asker counts it as undecided")
 	}
 	var pk, challenge [32]byte
 	copy(pk[:], b.ProducerKey)

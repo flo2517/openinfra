@@ -301,7 +301,7 @@ func TestAnEntryStoredDuringTheReadIsNotAFailure(t *testing.T) {
 	}
 }
 
-//the start-up walk from an empty replica meets removed entries that every peer says are removed. The walk
+// the start-up walk from an empty replica meets removed entries that every peer says are removed. The walk
 // reports a gap; it never takes them for the end of the chain.
 func TestRemovedBottomIsAGapNotTheEnd(t *testing.T) {
 	w := newRepairWorld(t, 40)
