@@ -131,6 +131,7 @@ pub fn spec_from_block(
         },
         username: block.username.clone(),
         database: block.database.clone(),
+        name_id: None,
     })
 }
 
@@ -186,6 +187,7 @@ pub async fn place(
         path,
         block,
         lease_id,
+        None,
         lease_end,
         false,
         resource_hash,
@@ -197,6 +199,8 @@ pub async fn place(
 }
 
 /// `place` with the tenant's database files from the sealed spec (see `provision_with_material`).
+/// `customer_workload_id` is the workload id of the verified spec: it names the database on its network. `None`
+/// (tests) gives it no name.
 #[allow(clippy::too_many_arguments)]
 pub async fn place_with_material(
     engine: &dyn ContainerEngine,
@@ -204,6 +208,7 @@ pub async fn place_with_material(
     path: &DatabasePath<'_>,
     block: Option<&DatabaseBlock>,
     lease_id: &str,
+    customer_workload_id: Option<&str>,
     lease_end: i64,
     lease_active: bool,
     resource_hash: [u8; 32],
@@ -222,7 +227,14 @@ pub async fn place_with_material(
     };
     gate(path, Some(block))?;
     let key = database_key(&tenant, lease_id);
-    let spec = spec_from_block(block, key, path.container_bytes)?;
+    let mut spec = spec_from_block(block, key, path.container_bytes)?;
+    if let Some(id) = customer_workload_id {
+        let name_id = crate::database_name_id(id)?;
+        if let Some(cert) = material.iter().find(|f| f.name == crate::SERVER_CERT_NAME) {
+            crate::check_server_name(&cert.value, name_id)?;
+        }
+        spec.name_id = Some(name_id);
+    }
     let observed = path.epochs.finalized()?;
     let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
     fence

@@ -426,6 +426,7 @@ fn spec() -> PgSpec {
         },
         username: "tenant".into(),
         database: "app".into(),
+        name_id: Some(Uuid::new_v4()),
     }
 }
 
@@ -456,6 +457,28 @@ fn identifiers_are_plain_sql_names() {
     assert!(validate_ident("username", "1tenant").is_err());
     assert!(validate_ident("username", "ten\"ant").is_err());
     assert!(validate_ident("username", "").is_err());
+}
+
+/// DP16: the serving container is named on its tenant network, from its own workload label; the
+/// setup run has no network and so no name.
+#[test]
+fn dp16_the_serving_container_is_named_by_its_label_and_the_setup_run_is_not() {
+    let s = spec();
+    let serving = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
+    // DP119: the alias is the certificate's name, `<customer's workload uuid>.pgdb.openinfra.internal`.
+    assert_eq!(
+        serving.network_alias.as_deref(),
+        Some(format!("{}.pgdb.openinfra.internal", s.name_id.unwrap()).as_str())
+    );
+    let setup = setup_container_spec(
+        &s,
+        "/tmp/x".into(),
+        std::path::PathBuf::from("/tmp/init"),
+        &granted_network(),
+        "999:999",
+    );
+    assert!(setup.network.is_none());
+    assert!(setup.network_alias.is_none());
 }
 
 #[test]
@@ -1340,6 +1363,68 @@ mod caller_tests {
             "the server did not answer within a minute: {}",
             server_report(id)
         );
+    }
+
+    /// DP119: from the customer's workload id to Docker. The shared vectors give the name `tenantctl` writes in the
+    /// certificate; the placement must give the container that name and refuse a certificate for another one.
+    #[tokio::test]
+    async fn dp119_the_placement_gives_the_container_the_name_in_the_customers_certificate() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../agent-executor/testdata/database-name-vectors.json"
+        ))
+        .unwrap();
+        for (n, case) in doc["cases"].as_array().unwrap().iter().enumerate() {
+            let id = case["workload_id"].as_str().unwrap();
+            for certified in [
+                case["dns_name"].as_str(),
+                Some("other.pgdb.openinfra.internal"),
+            ] {
+                let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
+                let cert =
+                    rcgen::CertificateParams::new(vec![certified.unwrap_or("x").to_string()])
+                        .expect("params")
+                        .self_signed(&key)
+                        .expect("cert");
+                let mut files = tenant_files();
+                files
+                    .iter_mut()
+                    .find(|f| f.name == crate::SERVER_CERT_NAME)
+                    .unwrap()
+                    .value = cert.pem().into_bytes();
+                let engine = FakeEngine::default();
+                let state = agent_core::local_state::LocalState::open(
+                    std::env::temp_dir().join(format!("pgdb-name-{}", Uuid::new_v4())),
+                )
+                .unwrap();
+                let (epochs, policy) = (live_epoch(), policy_on());
+                let placed = crate::caller::place_with_material(
+                    &engine,
+                    &store("name"),
+                    &path_on(&state, &epochs, &policy),
+                    Some(&block()),
+                    "lease-name",
+                    Some(id),
+                    LEASE_END,
+                    [n as u8; 32],
+                    TenantAccount::from_committed_lease([61u8; 32]),
+                    1,
+                    &files,
+                )
+                .await;
+                let made = engine.created.lock().unwrap();
+                if case["valid"] == true && certified == case["dns_name"].as_str() {
+                    placed.expect("placed");
+                    let serving = made.last().expect("a serving container");
+                    assert_eq!(serving.network_alias.as_deref(), certified);
+                } else {
+                    assert!(
+                        matches!(placed, Err(PgError::Refused(_))),
+                        "{id}: {placed:?}"
+                    );
+                    assert!(made.is_empty(), "{id}: nothing is created");
+                }
+            }
+        }
     }
 
     /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
@@ -5568,6 +5653,7 @@ async fn place(
         path,
         block,
         lease_id,
+        None,
         lease_end,
         true,
         resource_hash,
@@ -5597,6 +5683,7 @@ async fn place_real(
         path,
         block,
         lease_id,
+        None,
         lease_end,
         true,
         resource_hash,
@@ -6735,6 +6822,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
     let volume = format!("oi-run-setup-{tag}");
     engine.ensure_volume(&volume, None).await.expect("volume");
     let run = |name: &str, cmd: &[&str]| ContainerSpec {
+        network_alias: None,
         network: None,
         isolated: true,
         user: None,

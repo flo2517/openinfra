@@ -152,14 +152,20 @@ impl Default for HttpsImageFetcher {
 impl ImageFetcher for HttpsImageFetcher {
     async fn fetch_to_file(&self, url: &str, dest: &Path) -> Result<String, ExecutorError> {
         let client = self.pinned_client(url).await?;
+        // The customer gets a short message; the full chain of the cause stays in the provider's log.
         let mut response = client.get(url).send().await.map_err(|error| {
-            ExecutorError::Engine(format!("fetching VM image {url}: {}", error_chain(&error)))
+            tracing::warn!(
+                url = %log_text(url),
+                cause = %log_text(&error_chain(&error)),
+                "fetching a VM image failed"
+            );
+            ExecutorError::Engine("the VM image could not be fetched".to_string())
         })?;
         if !response.status().is_success() {
-            return Err(ExecutorError::Engine(format!(
-                "fetching VM image {url}: HTTP {}",
-                response.status()
-            )));
+            tracing::warn!(url = %log_text(url), status = %response.status(), "fetching a VM image failed");
+            return Err(ExecutorError::Engine(
+                "the VM image could not be fetched".to_string(),
+            ));
         }
         // Checked before a byte is written: the length the server gives, or
         // the whole limit when it gives none, must fit on the disk.
@@ -269,6 +275,15 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// Text from the customer (the URL) or from the server it names (the names in its certificate) as it goes in the
+/// provider's log: at most 512 characters, with line breaks and other control characters escaped.
+fn log_text(text: &str) -> String {
+    text.chars()
+        .take(512)
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 /// `vm_image_sha256` must be exactly 64 lowercase hex characters --
@@ -549,6 +564,15 @@ mod tests {
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"image");
     }
 
+    #[test]
+    fn a_url_cannot_write_lines_of_its_own_in_the_log() {
+        // The URL parser drops line breaks, so this one is fetched like any other.
+        let url = "https://images.test/a\nWARN forged\u{1b}[31m";
+        assert!(reqwest::Url::parse(url).is_ok());
+        assert!(!log_text(url).chars().any(char::is_control));
+        assert_eq!(log_text(&"a".repeat(9_000)).len(), 512);
+    }
+
     #[tokio::test]
     async fn a_redirect_is_not_followed() {
         let directory = tempfile::tempdir().expect("dir");
@@ -562,7 +586,14 @@ mod tests {
             .fetch_to_file(&url, &dest)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("HTTP 302"), "got: {error}");
+        assert!(
+            error.to_string().contains("could not be fetched"),
+            "got: {error}"
+        );
+        assert!(
+            !error.to_string().contains("302"),
+            "the status stays in the provider's log: {error}"
+        );
         assert!(!dest.exists(), "nothing is written for a refused fetch");
     }
 

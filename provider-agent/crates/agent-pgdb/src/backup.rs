@@ -57,6 +57,7 @@ pub async fn backup_job(
         crate::database_secret_key(spec.workload_id),
     );
     Ok(ContainerSpec {
+        network_alias: None,
         name: format!("openinfra-pgbackup-{}", spec.workload_id),
         image: spec.image.clone(),
         labels,

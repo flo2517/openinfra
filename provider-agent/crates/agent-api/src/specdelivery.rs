@@ -81,6 +81,9 @@ fn lease_is_active(lease: &agent_chain::codec::Lease, head_number: u64) -> bool 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDatabaseLease {
     pub lease_id: String,
+    /// The workload id the customer signed in the spec: the database's name on its network is made from it, as
+    /// the name in the customer's certificate is.
+    pub workload_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
     /// The lease is live (Created or Active, before its end) on the finalized chain at the head this spec
@@ -965,6 +968,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // decided only for a spec that passed them, so nothing is created for a refused spec.
         let database_lease = VerifiedDatabaseLease {
             lease_id: lease_id.to_string(),
+            workload_id: request.workload_id.clone(),
             tenant,
             lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
             lease_active: lease_is_active(&lease, head_number),
