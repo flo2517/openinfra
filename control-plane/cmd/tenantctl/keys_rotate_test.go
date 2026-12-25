@@ -354,3 +354,30 @@ func TestRotationAroundADamagedQueueStateFile(t *testing.T) {
 		t.Fatalf("the rotation must go ahead once: %d", chain.rotates)
 	}
 }
+
+// A reader's record beside the wallet is named in the warning, and the warning says to read and acknowledge before
+// rotating: the new key has no record, so it cannot read what is still waiting.
+func TestRotationWarnsAReaderToReadBeforeRotating(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x54), write("n1.seed", 0x55)
+	qid := strings.Repeat("78", 32)
+	if err := os.WriteFile(w0+".queue-"+qid+".consumer", []byte(`{"sequence":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	opts := keysRotateOptions{walletPath: w0, newPath: n1, yes: true, genesis: &genesisOptions{}}
+	var out bytes.Buffer
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("a reader's record must not stop the rotation: %v", err)
+	}
+	if !strings.Contains(out.String(), "this key reads 1 queue(s): "+qid) || !strings.Contains(out.String(), "BEFORE rotating") {
+		t.Fatalf("the warning must name the queue and say to read before rotating, got:\n%s", out.String())
+	}
+}
