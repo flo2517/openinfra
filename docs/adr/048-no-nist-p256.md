@@ -182,3 +182,24 @@ Checked on `main`:
 - `blockchain/node/src/command.rs`.
 - `blockchain/Cargo.lock` (`libp2p-quic`, `libp2p-tls`, `litep2p`).
 - `control-plane/go.mod` (Go 1.25, where `tls.X25519MLKEM768` is available).
+
+## Amendment 1: public image hosts (Proposed)
+
+Status: Proposed, for the repository owner. Not in force until accepted. Security reviews the text before the owner decides.
+
+**Scope.** This amendment changes one client only: the TLS client that fetches a VM image from the URL a customer names (`provider-agent/crates/agent-executor/src/vm/image.rs`). It changes nothing for the Agent's other connections (mTLS, the Control Plane, the chain, the operator node, the dashboard), which keep §1 and §2 as written, including the ED25519-only signature rule.
+
+**What the client may verify, and only for that client:**
+- handshake signatures: RSA-PSS with SHA-256, with RSA keys of 2048 bits or more;
+- certificate chains: RSA with SHA-256, keys of 2048 bits or more, and ECDSA on the P-384 curve for an intermediate or root certificate only, never a leaf key the Agent holds or generates;
+- P-256 and P-521 stay prohibited everywhere, and the Agent generates no RSA or P-384 key.
+
+**Why.** Four public image hosts were read on 25 Dec 2026 from a CI runner (`/mnt/project-files/audit-341/image-tls-facts-2026-12-25.md`). Each one serves TLS 1.3 to a normal client and fails the handshake when the offer is ED25519 only (alert 40). Their chains are RSA 2048 (Let's Encrypt), or RSA 4096 with an ECDSA P-384 intermediate (DigiCert, on the Fedora host). An RSA 3072 floor would not reach the Ubuntu, Debian or GitHub hosts.
+
+**Why this is bounded.** The image's content is never trusted through TLS. The lease carries the image's sha256 digest, and the Agent checks the downloaded file against that digest before it uses a byte. A TLS failure, or a wrong certificate, can only stop a fetch; it cannot change which image runs.
+
+**What stays exposed.** The host name and the URL of the image are visible to the network path and to the site. The download's size and timing are visible too. The fetch is made by the provider's Agent, which the site can see. None of this exposes the Agent's keys or the lease.
+
+**Alternative C (not chosen here).** Refuse public image URLs. Customers then use an image from a provider's own mirror with an Ed25519 certificate, which an operator names with `OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT` (PR #1611). Nothing in §2 changes, but public Ubuntu, Debian and Fedora images cannot be used.
+
+**Test consequence.** Suite 108 serves its image from its own server with an Ed25519 certificate. It does not cover public image hosts. Public hosts are covered only by a run under this amendment, once accepted.
