@@ -353,6 +353,8 @@ fn run_pump(
         Ok(runtime) => runtime,
         Err(error) => {
             tracing::warn!(container_id = container.as_str(), %error, "tenant logs: no runtime for the pump");
+            // The pump never ran: the container's logs are not read, so its lease's heads are held (SG88).
+            session.note_unreadable();
             return;
         }
     };
@@ -484,6 +486,8 @@ async fn pump_container<F, S, R, Fut>(
         for (stream, restart) in SLOTS.iter().zip(restarts.iter()) {
             if *restart == Restart::Gap && !session.declare_gap(*stream) {
                 tracing::warn!(container_id = container, "tenant logs: the restart gap was not queued; this container's logs do not resume");
+                // Gave up while the container runs: the heads stay held (SG88).
+                mark.hold();
                 return;
             }
         }
@@ -552,6 +556,9 @@ async fn pump_container<F, S, R, Fut>(
         };
         // The session ended the pump (the lease went terminal): nothing more is offered (SG59).
         if matches!(result, Ok(PumpEnd::Terminated)) {
+            // The session refused a line while the container runs: the logs are not kept, so the heads
+            // stay held (SG88). A stopped session changes nothing.
+            mark.hold();
             return;
         }
         // Attempts that fail in a row hold the mark and warn (SG80). An attempt that ends with no line in
@@ -1459,6 +1466,34 @@ mod tests {
         assert!(
             !session.heads_held(),
             "the stopped container releases them once its log is read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pump_that_gives_up_while_the_container_runs_holds_the_heads() {
+        // SG88: the marker's folder is gone, so the session refuses every line. The pump ends while the
+        // container runs, and the lease's heads must stay held, with no line kept.
+        let dir = tempfile::tempdir().unwrap();
+        let marker_dir = dir.path().join("gone");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let session = pump_session(&marker_dir);
+        std::fs::remove_dir_all(&marker_dir).unwrap();
+        let lines: Vec<i64> = (1..=2).collect();
+        let open = |since: i64| tokio_stream::iter(docker_lines(&lines, since));
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Running },
+            TINY,
+            stop,
+        )
+        .await;
+        assert_eq!(session.issued(Stream::Stdout), 0, "no line is kept");
+        assert!(
+            session.heads_held(),
+            "a pump that gives up while the container runs holds the heads"
         );
     }
 
