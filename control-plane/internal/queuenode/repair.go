@@ -141,16 +141,21 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, b.ReplicaCertificate, caller); err != nil {
 		return nil, err
 	}
-	// QG85: an expired certificate answers nothing, as it confirms nothing.
+	// An expired certificate answers nothing, as it confirms nothing. That is an error, not
+	// "not held": three such peers must not make the end of a chain.
 	cert := n.cert.Load()
 	if n.cfg.Signer == nil || cert == nil || !n.cfg.Store.CaughtUp() ||
 		uint64(n.cfg.Now().Unix()) >= cert.NotAfter {
-		return &queuev1.RepairAnswerResponse{Found: false}, nil
+		return nil, status.Error(codes.Unavailable, "this replica cannot answer for the chain now; the asker counts it as undecided")
 	}
 	var pk, challenge [32]byte
 	copy(pk[:], b.ProducerKey)
 	copy(challenge[:], b.Challenge)
 	st, err := n.cfg.Store.Get(b.QueueId, pk, b.Sequence)
+	// An entry removed by retention is not held, and the answer says so: it is a gap, not the end of the chain.
+	if errors.Is(err, queuestore.ErrExpired) {
+		return &queuev1.RepairAnswerResponse{Found: false, Expired: true}, nil
+	}
 	if errors.Is(err, queuestore.ErrNotFound) {
 		return &queuev1.RepairAnswerResponse{Found: false}, nil
 	}
@@ -208,7 +213,7 @@ func (n *Node) doRepairRead(msg []byte, caller callerauth.Request) (proto.Messag
 	total := 0
 	for seq := b.FromSequence; len(out.Bodies) < maxEntries; seq++ {
 		st, err := n.cfg.Store.Get(b.QueueId, pk, seq)
-		if errors.Is(err, queuestore.ErrNotFound) {
+		if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
 			break
 		}
 		if err != nil {
