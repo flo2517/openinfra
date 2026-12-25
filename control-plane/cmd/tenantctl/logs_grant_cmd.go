@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -112,7 +114,6 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	o.streams = streams
-	warnMetricsShareLimits(streams, stderr)
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
@@ -201,8 +202,18 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 	if expiry := tenantobjects.ExpiryForLeaseEnd(lease.End); finalized >= expiry {
 		return fmt.Errorf("lease %d has ended (its grant would expire at block %d, the chain is at %d): no grant made", o.lease, expiry, finalized)
 	}
+	var blocksLeft uint64
+	if lease.End > finalized {
+		blocksLeft = lease.End - finalized
+	}
+	if err := checkMetricsRoom(o.streams, o.dayBytes, o.totalBytes, blocksLeft, stderr); err != nil {
+		return err
+	}
 	resend, prevNotAfter, err := copyToResend(o.copyPath, finalized, o.renew)
 	if err != nil {
+		return err
+	}
+	if err := checkCopyStreams(o.copyPath, resend != nil, grantStreams(o.streams), stderr); err != nil {
 		return err
 	}
 
@@ -275,20 +286,77 @@ type logsGrantRetry struct {
 	copyPath string
 }
 
-// warnMetricsShareLimits says at the flag what metrics cost: their objects count in the same day and total byte
-// limits as the logs, so a customer near the limit gets fewer log bytes once metrics are granted.
-func warnMetricsShareLimits(mask uint8, w io.Writer) {
-	if mask&tenantobjects.WriteStreamMetrics != 0 {
-		fmt.Fprintln(w, "note: metrics share the day and total byte limits with the logs: their samples (one per counter a minute) use part of the limits the logs have")
+// metricsBytesPerDay is what a metrics stream writes in a day on each node: once a minute, a sealed batch (about
+// 4.7 kB, most of it keys and signature) and a signed head (about 3.6 kB), rounded up.
+const metricsBytesPerDay = 13_000_000
+
+// checkMetricsRoom says at the flag what metrics cost: their objects count in the same day and total byte limits as
+// the logs. Limits that metrics alone would use up over the blocks left are refused: once a limit is reached, the
+// logs stop too, and a quiet workload's customer would find out by missing them.
+func checkMetricsRoom(mask uint8, dayBytes, totalBytes, blocks uint64, w io.Writer) error {
+	if mask&tenantobjects.WriteStreamMetrics == 0 {
+		return nil
 	}
+	days := float64(blocks) * logGrantBlockSeconds / (24 * 60 * 60)
+	need := metricsBytesPerDay * days
+	if dayBytes <= metricsBytesPerDay || float64(totalBytes) <= need {
+		return fmt.Errorf("metrics write about %d MB a day, %.0f MB until the lease ends, inside the same limits as the logs: --log-day-bytes and --log-total-bytes must be above that, or leave metrics out",
+			metricsBytesPerDay/1_000_000, need/1_000_000)
+	}
+	fmt.Fprintf(w, "note: metrics share the day and total byte limits with the logs: they use about %d MB a day, %.0f MB until the lease ends\n",
+		metricsBytesPerDay/1_000_000, need/1_000_000)
+	return nil
+}
+
+// streamNames is the --streams value of a mask.
+func streamNames(mask uint8) string {
+	var names []string
+	for _, s := range []struct {
+		bit  uint8
+		name string
+	}{
+		{tenantobjects.WriteStreamStdout, "stdout"},
+		{tenantobjects.WriteStreamStderr, "stderr"},
+		{tenantobjects.WriteStreamMetrics, "metrics"},
+	} {
+		if mask&s.bit != 0 {
+			names = append(names, s.name)
+		}
+	}
+	return strings.Join(names, ",")
 }
 
 // retryStreams is the --streams value a retry command must repeat: empty when it is the default.
-func retryStreams(value string) string {
-	if value == "stdout,stderr" {
+func retryStreams(mask uint8) string {
+	if mask == grantStreams(0) {
 		return ""
 	}
-	return value
+	return streamNames(mask)
+}
+
+// checkCopyStreams compares the streams asked for with those of the grant the copy holds. A grant sent again covers
+// what it was signed for, so other streams need --renew; a renewal that changes them says so.
+func checkCopyStreams(copyPath string, resend bool, asked uint8, w io.Writer) error {
+	prev, found, err := readGrantCopy(copyPath)
+	if err != nil || !found {
+		return err
+	}
+	body, err := hex.DecodeString(prev.Body)
+	if err != nil {
+		return fmt.Errorf("the grant copy %s is not valid: %w", copyPath, err)
+	}
+	held, err := tenantobjects.WriteBodyStreams(body)
+	if err != nil {
+		return fmt.Errorf("the grant copy %s is not valid: %w", copyPath, err)
+	}
+	if held == asked {
+		return nil
+	}
+	if resend {
+		return fmt.Errorf("%s holds a valid grant for %s, not for %s: pass --renew to sign a new one", copyPath, streamNames(held), streamNames(asked))
+	}
+	fmt.Fprintf(w, "note: the grant in %s covers %s; the new one covers %s\n", copyPath, streamNames(held), streamNames(asked))
+	return nil
 }
 
 // logsGrantRetryCommand is the command that issues the grant again after a failed PUT. It carries --renew: the copy

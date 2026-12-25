@@ -254,7 +254,17 @@ func run(args []string) error {
 		return err
 	}
 	var heldRerun *heldLeaseError
+	var logStreamsMask uint8
 	if *logsFlag {
+		// Before anything is paid: a wrong name or limits without room must not leave a paid lease without its grant.
+		mask, err := parseStreams(*logStreams)
+		if err != nil {
+			return fmt.Errorf("--log-streams: %w", err)
+		}
+		logStreamsMask = mask
+		if err := checkMetricsRoom(mask, *logDayBytes, *logTotalBytes, uint64(*durationBlocks), io.Discard); err != nil {
+			return err
+		}
 		if err := logsGrantLimits(*logDayBytes, *logTotalBytes); err != nil {
 			return err
 		}
@@ -517,21 +527,16 @@ func run(args []string) error {
 		if copyPath == "" {
 			copyPath = fmt.Sprintf("logs-grant-%d.json", leaseID)
 		}
-		streamsMask, err := parseStreams(*logStreams)
-		if err != nil {
-			return err
-		}
-		warnMetricsShareLimits(streamsMask, os.Stderr)
 		grant := logsGrantOptions{
 			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
 			lease: leaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
-			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC, streams: streamsMask,
+			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC, streams: logStreamsMask,
 		}
 		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", leaseID, err)
 			fmt.Fprintf(os.Stderr, "issue it again with: %s\n", logsGrantRetryCommand(leaseID, logsGrantRetry{
 				logKey: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
-				streams:   retryStreams(*logStreams),
+				streams:   retryStreams(logStreamsMask),
 				allowHTTP: *allowHTTPMailboxes, trustRPC: *trustRPC, mailboxCA: *mailboxCA, genesis: genesisOpts.Explicit,
 				copyPath: copyPath,
 			}))
