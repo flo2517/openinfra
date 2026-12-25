@@ -293,6 +293,29 @@ pub enum PgError {
     Engine(#[from] ExecutorError),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// The setup run exited with a status other than 0. Display carries the status only; the masked tail of
+    /// its output is in the Debug form, which the test output prints, never the provider's message.
+    #[error("the database setup exited with status {code}: nothing is served")]
+    SetupExited { code: i64, tail: String },
+}
+
+/// The masked, shortened output of a setup run: lines that could hold a secret are replaced, and each line
+/// and the whole are cut, so a provider's logs never carry a secret or an unbounded text.
+pub(crate) fn masked_tail(output: &str) -> String {
+    const SECRET_WORDS: [&str; 6] = ["password", "secret", "key", "scram", "token", "passwd"];
+    let lines: Vec<String> = output
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if SECRET_WORDS.iter().any(|word| lower.contains(word)) {
+                "[masked]".to_string()
+            } else {
+                line.chars().take(200).collect()
+            }
+        })
+        .collect();
+    let start = lines.len().saturating_sub(40);
+    lines[start..].join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,8 +396,25 @@ pub async fn run_setup(
             return Err(PgError::Refused(UNCONFIRMED_SETUP.into()));
         }
     }
+    // The output is read before the container is removed, and only for a run that failed.
+    let failure = match &status {
+        Ok(Some(code)) if *code != 0 => Some((
+            *code,
+            engine
+                .log_tail(&setup_id, 40)
+                .await
+                .unwrap_or_else(|error| format!("(logs unavailable: {error})")),
+        )),
+        _ => None,
+    };
     // FS11: a removal that fails is not hidden: nothing else touches the volume while the run may exist.
     engine.remove(&setup_id).await?;
+    if let Some((code, output)) = failure {
+        return Err(PgError::SetupExited {
+            code,
+            tail: masked_tail(&output),
+        });
+    }
     match status {
         Ok(Some(0)) => Ok(()),
         Ok(Some(_)) => Err(PgError::Refused(
@@ -1264,6 +1304,25 @@ mod reserved_names_tests {
         assert_eq!(
             crate::ca::database_ca_secret_key(uuid),
             agent_core::local_state::database_ca_folder(&uuid.to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod setup_failure_tests {
+    use super::{masked_tail, PgError};
+
+    #[test]
+    fn a_setup_failure_names_its_status_and_masks_lines_that_could_hold_a_secret() {
+        let tail = masked_tail("initdb ok\nPASSWORD_FILE=/run/x\nsecond line");
+        assert_eq!(tail, "initdb ok\n[masked]\nsecond line");
+        let error = PgError::SetupExited {
+            code: 3,
+            tail: "a line the provider must never see".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the database setup exited with status 3: nothing is served"
         );
     }
 }

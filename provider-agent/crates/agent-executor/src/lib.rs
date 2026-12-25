@@ -310,6 +310,12 @@ pub trait ContainerEngine: Send + Sync {
             "this engine cannot wait for a container".to_string(),
         ))
     }
+    /// The last lines of a container's output, stdout and stderr together. The default refuses.
+    async fn log_tail(&self, _container_id: &str, _lines: usize) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a container's logs".to_string(),
+        ))
+    }
     /// The ids of containers as they stop, for whatever reason. The stream may
     /// end or miss some: [`DockerExecutor::watch_containers`] also looks on its
     /// own. The default never yields.
@@ -2669,6 +2675,21 @@ impl ContainerEngine for BollardEngine {
             .host_config
             .and_then(|host| host.network_mode)
             .unwrap_or_default())
+    }
+
+    async fn log_tail(&self, container_id: &str, lines: usize) -> Result<String, ExecutorError> {
+        let options = bollard::container::LogsOptions::<String> {
+            stdout: true,
+            stderr: true,
+            tail: lines.to_string(),
+            ..Default::default()
+        };
+        let mut stream = self.docker.logs(container_id, Some(options));
+        let mut out = String::new();
+        while let Some(item) = stream.next().await {
+            out.push_str(&item.map_err(container_error)?.to_string());
+        }
+        Ok(out)
     }
 
     async fn wait_exit(
