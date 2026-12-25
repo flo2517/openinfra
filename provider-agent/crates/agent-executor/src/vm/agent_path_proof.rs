@@ -1213,6 +1213,22 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
     );
     eprintln!("proof: after a flush, the table and VM {vm_table} are back; VMM {vmm} still runs");
 
+    // Reachability after the reload: the saved list is empty, so a fresh guest must still be refused
+    // by the host's own listener, as it was before the flush.
+    let _host_listener = TcpListener::bind(("0.0.0.0", HOST_PORT)).expect("host listener");
+    let after_reload = probe_a_fresh_guest(
+        &executor,
+        &sockets,
+        &sha256,
+        "5f0c2a10-0000-4000-8000-000000000012",
+    )
+    .await;
+    eprintln!("proof: after the reload, {after_reload}");
+    assert!(
+        after_reload.contains(&format!("host_{HOST_PORT}=blocked")),
+        "after a flush and reload the host was reached: {after_reload}"
+    );
+
     executor.stop(id).await.expect("stop the VM");
     let left = traces_left(&sockets, id, slot, &key_of(id));
     assert!(left.is_empty(), "after the stop: {left:?}");
