@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/internal/providerkey"
 )
 
@@ -21,7 +22,7 @@ func TestAnOlderKeyCounterCannotSignAfterANewerOne(t *testing.T) {
 		{sealed: v.sealed(t, 0), signer: keyedSigner{composite: signer, counter: 1}},
 		{sealed: v.sealed(t, 2), signer: keyedSigner{composite: signer, counter: 0}},
 	}
-	if _, err := reportSignedLogs(&out, &out, sk, genesis, batches, time.Now(), false); err == nil || !strings.Contains(err.Error(), "older key signs nothing after a rotation") {
+	if _, err := reportSignedLogs(&out, &out, sk, genesis, batches, 1, time.Now(), false); err == nil || !strings.Contains(err.Error(), "older key signs nothing after a rotation") {
 		t.Fatalf("an older counter after a newer one must be refused, got %v", err)
 	}
 }
@@ -34,7 +35,7 @@ func TestReportSaysWhichKeyCounterSignedEachRun(t *testing.T) {
 		{sealed: v.sealed(t, 0), signer: keyedSigner{composite: signer, counter: 0}},
 		{sealed: v.sealed(t, 2), signer: keyedSigner{composite: signer, counter: 1}},
 	}
-	if _, err := reportSignedLogs(&out, &report, sk, genesis, batches, time.Now(), false); err != nil {
+	if _, err := reportSignedLogs(&out, &report, sk, genesis, batches, 1, time.Now(), false); err != nil {
 		t.Fatalf("report: %v", err)
 	}
 	for _, want := range []string{"batches from sequence 0 are signed under key counter 0", "batches from sequence 3 are signed under key counter 1"} {
@@ -84,5 +85,48 @@ func TestAnOlderStatementIsCheckedOnlyAgainstItsPin(t *testing.T) {
 	}
 	if _, err := olderSigner(path, genesis, account, pinPath, 0); err == nil || !strings.Contains(err.Error(), "not earlier") {
 		t.Fatalf("a statement that is not older than the key in force must be refused, got %v", err)
+	}
+}
+
+// A batch under a key no longer in force is named with its counter, and the tail only that key vouches for is
+// not shown as confirmed: the strict exit says so.
+func TestABatchUnderARetiredKeyIsNamedAndNotConfirmed(t *testing.T) {
+	v, sk, genesis, signer := loadLogsVector(t)
+	var out, report bytes.Buffer
+	batches := []signedBatch{{sealed: v.sealed(t, 0), signer: keyedSigner{composite: signer, counter: 0}}}
+	found, err := reportSignedLogs(&out, &report, sk, genesis, batches, 1, time.Now(), false)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if !found.Unconfirmed || found.UnconfirmedFrom != 0 {
+		t.Fatalf("the batch under the retired key must be unconfirmed from its sequence, got %+v", found)
+	}
+	if !strings.Contains(report.String(), "signed under key counter 0, which is no longer in force; no later key confirms them") {
+		t.Fatalf("the retired key must be named:\n%s", report.String())
+	}
+	strict := logReport{Unconfirmed: true, UnconfirmedFrom: found.UnconfirmedFrom, ClosingRecord: true}
+	if err := strict.strictError(); err == nil || !strings.Contains(err.Error(), "no later key confirms them") {
+		t.Fatalf("the strict read must refuse an unconfirmed tail, got %v", err)
+	}
+}
+
+// A head under an earlier counter is counted as retired, not as one that did not verify, so no tampering is
+// reported for it.
+func TestAHeadUnderARetiredKeyIsNotCountedAsTampering(t *testing.T) {
+	blob, pub := headRustVector(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, headFileName(t, blob)), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	current, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heads, refused, retired, err := readHeadsKeyed(dir, 42, observationbatch.StreamStdout, current.PublicKey(), filled(0xaa), []keyedSigner{{composite: pub, counter: 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(heads) != 0 || refused != 0 || retired != 1 {
+		t.Fatalf("a head under a retired key: heads %d refused %d retired %d, want 0 0 1", len(heads), refused, retired)
 	}
 }

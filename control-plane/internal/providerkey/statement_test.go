@@ -196,8 +196,8 @@ func TestEachCounterHasItsOwnPin(t *testing.T) {
 	if got, ok, err := PinnedKey(path, genesis, provider, 1); err != nil || !ok || !bytes.Equal(got, after) {
 		t.Fatalf("the counter after the rotation has its own pin: ok=%v err=%v", ok, err)
 	}
-	if err := CheckPin(path, genesis, provider, 0, after, false); !errors.Is(err, ErrPinChanged) {
-		t.Fatalf("a different key under an old counter must still be refused, got %v", err)
+	if err := CheckPin(path, genesis, provider, 0, after, false); !errors.Is(err, ErrPinBehind) {
+		t.Fatalf("a counter below the pinned one must be refused, got %v", err)
 	}
 	if _, ok, err := PinnedKey(path, genesis, provider, 2); err != nil || ok {
 		t.Fatalf("a counter never seen has no pin: ok=%v err=%v", ok, err)
@@ -213,5 +213,30 @@ func TestPinVersionTwoIsRefusedWithItsCounterMessage(t *testing.T) {
 	}
 	if err := CheckPin(path, [32]byte{}, []byte{0}, 0, []byte{1}, false); err == nil || !strings.Contains(err.Error(), "per counter") {
 		t.Fatalf("a version 2 pin must be refused with the counter message: %v", err)
+	}
+}
+
+// A node that reports a counter below the highest one pinned is refused, and accepting a change does not lift
+// it, so a retired key cannot be put back in force by a late or lying node.
+func TestAPinNeverGoesBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.pin")
+	genesis := [32]byte{1}
+	provider := []byte{5}
+	newer := newKey(t).PublicKey()
+	retired := newKey(t).PublicKey()
+	if err := CheckPin(path, genesis, provider, 1, newer, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPin(path, genesis, provider, 0, retired, false); !errors.Is(err, ErrPinBehind) {
+		t.Fatalf("a counter below the pinned one must be refused, got %v", err)
+	}
+	if err := CheckPin(path, genesis, provider, 0, retired, true); !errors.Is(err, ErrPinBehind) {
+		t.Fatalf("accepting a change must not lift the refusal, got %v", err)
+	}
+	if got, ok, err := PinnedKey(path, genesis, provider, 0); err != nil || ok {
+		t.Fatalf("the retired counter must not be pinned: ok=%v err=%v got=%x", ok, err, got)
+	}
+	if highest, ok, err := HighestPinnedCounter(path, genesis, provider); err != nil || !ok || highest != 1 {
+		t.Fatalf("the highest pinned counter is 1: %d %v %v", highest, ok, err)
 	}
 }

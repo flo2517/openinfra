@@ -23,6 +23,11 @@ const pinVersion = 3
 // pinned on first use. Accepting a change is an explicit choice by the tenant.
 var ErrPinChanged = errors.New("providerkey: this provider's key on this chain differs from the pinned key; pass the accept-changed-key flag only if the provider rotated it")
 
+// ErrPinBehind is returned when a node reports a key counter below the highest one pinned for the provider on this chain.
+// The node is behind, or was rolled back, so the retired key must not be taken for the one in force. Accepting a
+// change does not lift it.
+var ErrPinBehind = errors.New("providerkey: this node reports a key counter below the one pinned for this provider: it is behind, or was rolled back")
+
 // ErrOldPinFormat is returned for a pin file in the old single-key format. That format
 // does not say which chain or provider its key is for, so it is not guessed at.
 var ErrOldPinFormat = errors.New("providerkey: the pin file is in the old single-key format, which does not say which chain or provider it is for; move it aside and read again to pin per chain and provider")
@@ -67,6 +72,9 @@ func CheckPin(path string, genesis [32]byte, provider []byte, counter uint64, pu
 	if !found {
 		file = pinFile{Version: pinVersion}
 	}
+	if highest, ok := highestCounter(file, genesisHex, providerHex); ok && counter < highest {
+		return fmt.Errorf("%w (pinned counter %d, reported %d)", ErrPinBehind, highest, counter)
+	}
 	for i, entry := range file.Pins {
 		if entry.GenesisHex != genesisHex || entry.ProviderAccountHex != providerHex || entry.Counter != counter {
 			continue
@@ -82,6 +90,30 @@ func CheckPin(path string, genesis [32]byte, provider []byte, counter uint64, pu
 	}
 	file.Pins = append(file.Pins, pinEntry{GenesisHex: genesisHex, ProviderAccountHex: providerHex, Counter: counter, CompositePublicKeyHex: current})
 	return writePin(path, file)
+}
+
+// HighestPinnedCounter returns the highest key counter pinned for (genesis, provider) at path, and found false when none is.
+func HighestPinnedCounter(path string, genesis [32]byte, provider []byte) (uint64, bool, error) {
+	pinMu.Lock()
+	defer pinMu.Unlock()
+	file, found, err := readPin(path)
+	if err != nil || !found {
+		return 0, false, err
+	}
+	highest, ok := highestCounter(file, hex.EncodeToString(genesis[:]), hex.EncodeToString(provider))
+	return highest, ok, nil
+}
+
+// highestCounter is the highest counter pinned for one (genesis, provider) in file.
+func highestCounter(file pinFile, genesisHex, providerHex string) (uint64, bool) {
+	var highest uint64
+	found := false
+	for _, entry := range file.Pins {
+		if entry.GenesisHex == genesisHex && entry.ProviderAccountHex == providerHex && (!found || entry.Counter > highest) {
+			highest, found = entry.Counter, true
+		}
+	}
+	return highest, found
 }
 
 // PinnedKey returns the composite key pinned for (genesis, provider, counter) at path, and found false when there is

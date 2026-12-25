@@ -128,6 +128,10 @@ func runLogs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
 	}
+	highest, hadPin, err := providerkey.HighestPinnedCounter(*pinPath, genesis, lease.Provider[:])
+	if err != nil {
+		return err
+	}
 	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], statement.Rotations, composite, *acceptChangedKey); err != nil {
 		if errors.Is(err, providerkey.ErrPinChanged) {
 			pinned, _, perr := providerkey.PinnedKey(*pinPath, genesis, lease.Provider[:], statement.Rotations)
@@ -137,6 +141,10 @@ func runLogs(args []string) error {
 			return pinChangedError(pinned, inForce)
 		}
 		return err
+	}
+	// A counter pinned after an earlier one is a rotation, and the tenant is told so.
+	if hadPin && statement.Rotations > highest {
+		fmt.Fprintf(os.Stderr, "the provider rotated its key: counter %d, now pinned\n", statement.Rotations)
 	}
 	// The batches each key counter signed are checked under that counter's pin.
 	signers := []keyedSigner{{composite: composite, counter: statement.Rotations}}
@@ -183,11 +191,12 @@ func runLogs(args []string) error {
 		reportForks(os.Stderr, forks)
 		return errors.New("the stream forks, and the records of a forked stream are not printed yet: nothing is shown as complete")
 	}
-	report, err := reportSignedLogs(os.Stdout, os.Stderr, observationKey, genesis, batches, time.Now(), *raw)
+	report, err := reportSignedLogs(os.Stdout, os.Stderr, observationKey, genesis, batches, statement.Rotations, time.Now(), *raw)
 	if err != nil {
 		return err
 	}
-	heads, refusedHeads, err := readHeads(dir, *leaseID, stream, composite, genesis)
+	// A head under an earlier counter is counted as retired, not refused.
+	heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, *leaseID, stream, composite, genesis, signers[1:])
 	if err != nil {
 		return err
 	}
@@ -203,7 +212,12 @@ func runLogs(args []string) error {
 	if unchecked > 0 {
 		fmt.Fprintf(os.Stderr, "%d head(s) are newer than the reader's finalized height and cannot be checked yet; the age shown is from the newest checked head\n", unchecked)
 	}
-	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
+	if retiredHeads > 0 {
+		fmt.Fprintf(os.Stderr, "%d signed head(s) under a key that is no longer in force are not used: no later key confirms the batches they cover\n", retiredHeads)
+	}
+	if len(heads) > 0 || retiredHeads == 0 {
+		reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
+	}
 	report.HeadHeight = newestHeight(heads)
 	var deleteNames []string
 	if *oldHeads || *deleteOldHeads {
@@ -253,6 +267,10 @@ type logReport struct {
 	HeadHeight uint64
 	From       uint64
 	Last       uint64
+	// Unconfirmed is set when the newest verified batches were signed under a key no longer in force; the tail
+	// from UnconfirmedFrom is then vouched for by a retired key alone.
+	Unconfirmed     bool
+	UnconfirmedFrom uint64
 	// ClosingRecord is whether the stream says it ended. The batch format has no
 	// closing record yet (ADR-053 Amendment 4), so it is always false.
 	ClosingRecord bool
@@ -274,6 +292,9 @@ func (r logReport) strictError() error {
 	}
 	if !r.ClosingRecord {
 		return exitCodeError{code: 4, msg: "the stream has no closing record, so it is not complete"}
+	}
+	if r.Unconfirmed {
+		return exitCodeError{code: 6, msg: fmt.Sprintf("the batches from sequence %d are signed under a key no longer in force, and no later key confirms them", r.UnconfirmedFrom)}
 	}
 	return nil
 }
@@ -307,28 +328,38 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 	for i, sealed := range batches {
 		signed[i] = signedBatch{sealed: sealed, signer: keyedSigner{composite: signer}}
 	}
-	return reportSignedLogs(out, report, key, genesis, signed, now, raw)
+	var newest uint64
+	for _, b := range signed {
+		if b.signer.counter > newest {
+			newest = b.signer.counter
+		}
+	}
+	return reportSignedLogs(out, report, key, genesis, signed, newest, now, raw)
 }
 
 // reportSignedLogs verifies and prints the batches, each under the key that signed it. A batch under an
 // older key counter may not come after one under a newer counter: an older key signs nothing after a rotation.
 // When the batches span more than one counter, the report says which counter each run of batches was signed under.
-func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, batches []signedBatch, now time.Time, raw bool) (logReport, error) {
+func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, batches []signedBatch, inForce uint64, now time.Time, raw bool) (logReport, error) {
 	var chain observationbatch.Chain
 	var breakErr error
 	var found logReport
 	var timeline []timedRecord
 	var unknownGaps []observationbatch.Gap
 	multi := spansCounters(batches)
-	var lastCounter uint64
+	var lastCounter, runFrom uint64
 	for i, batch := range batches {
 		sealed, signer := batch.sealed, batch.signer.composite
 		if i > 0 && batch.signer.counter < lastCounter {
 			breakErr = fmt.Errorf("batch starting at sequence %d is signed under key counter %d, after a batch under counter %d: an older key signs nothing after a rotation", sealed.Header.FirstSequence, batch.signer.counter, lastCounter)
 			break
 		}
-		if multi && (i == 0 || batch.signer.counter != lastCounter) {
+		// A batch under a key that is no longer in force is always named with its counter.
+		if (multi || batch.signer.counter < inForce) && (i == 0 || batch.signer.counter != lastCounter) {
 			fmt.Fprintf(report, "batches from sequence %d are signed under key counter %d\n", sealed.Header.FirstSequence, batch.signer.counter)
+		}
+		if i == 0 || batch.signer.counter != lastCounter {
+			runFrom = sealed.Header.FirstSequence
 		}
 		lastCounter = batch.signer.counter
 		// Advance a copy, and keep it only when the batch also covers its range exactly.
@@ -362,6 +393,13 @@ func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis 
 	for _, gap := range unknownGaps {
 		fmt.Fprintf(report, "declared gap: sequences %d through %d: %s\n",
 			gap.FirstSequence, gap.LastSequence, unknownGapWording(timeline, gap))
+	}
+	// The newest batches are signed under a key that is no longer in force, and no later key confirms them: a
+	// retired key can extend the tail, so the tail is not shown as confirmed.
+	if breakErr == nil && len(batches) > 0 && lastCounter < inForce {
+		found.Unconfirmed = true
+		found.UnconfirmedFrom = runFrom
+		fmt.Fprintf(report, "batches from sequence %d are signed under key counter %d, which is no longer in force; no later key confirms them\n", runFrom, lastCounter)
 	}
 	from, fromStart, started := chain.Coverage()
 	last, receivedAtMs, hasRecords := chain.Verified()
@@ -506,9 +544,17 @@ var headHeightInName = regexp.MustCompile(`head-(\d{20})-`)
 // the head domain with the provider's key and against the chain's genesis (SG15). A head that
 // fails is counted, never used, and the reader says so.
 func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte) ([]observationbatch.Head, int, error) {
+	heads, refused, _, err := readHeadsKeyed(dir, leaseID, stream, signer, genesis, nil)
+	return heads, refused, err
+}
+
+// readHeadsKeyed is readHeads with the keys of earlier counters. A head that does not verify under the key in
+// force but verifies under one of them is counted as retired and not used: nothing here says where that key was
+// retired, so the head proves nothing about the tail, and it is not a head that was changed.
+func readHeadsKeyed(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, retired []keyedSigner) ([]observationbatch.Head, int, int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read the batches directory: %w", err)
+		return nil, 0, 0, fmt.Errorf("read the batches directory: %w", err)
 	}
 	type candidate struct {
 		name   string
@@ -529,7 +575,7 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 		bySegment[group] = append(bySegment[group], candidate{name: name, height: height})
 	}
 	var heads []observationbatch.Head
-	refused := 0
+	refused, retiredCount := 0, 0
 	for _, list := range bySegment {
 		heightsDone := map[uint64]bool{}
 		// The height in a name is a hint: nobody signed it (SG19). Go down the list, newest name
@@ -542,7 +588,17 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 			}
 			head, ok, err := readVerifiedHead(dir, c.name, signer, genesis, leaseID, stream)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
+			}
+			if !ok {
+				under, err := headUnderRetiredKey(dir, c.name, retired, genesis, leaseID, stream)
+				if err != nil {
+					return nil, 0, 0, err
+				}
+				if under {
+					retiredCount++
+					continue
+				}
 			}
 			if !ok || !headNameMatches(c.name, head, stream) {
 				refused++
@@ -556,7 +612,21 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 			kept++
 		}
 	}
-	return heads, refused, nil
+	return heads, refused, retiredCount, nil
+}
+
+// headUnderRetiredKey reports whether a head verifies under one of the keys of earlier counters.
+func headUnderRetiredKey(dir, name string, retired []keyedSigner, genesis [32]byte, leaseID uint64, stream observationbatch.Stream) (bool, error) {
+	for _, r := range retired {
+		_, ok, err := readVerifiedHead(dir, name, r.composite, genesis, leaseID, stream)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // readVerifiedHead reads one head file and reports whether it verifies for this stream and chain.
