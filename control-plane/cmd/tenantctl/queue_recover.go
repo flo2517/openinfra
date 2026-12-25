@@ -222,11 +222,15 @@ func runQueueRecover(args []string, out io.Writer) error {
 	ttl := fs.Duration("ttl", defaultRecoverTTL, "how long each signed request may live (at most 300 seconds)")
 	var addresses remoteReplicaList
 	fs.Var(&addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (one per replica; no quorum or list here)")
+	replicasPath := fs.String("replicas-file", "", "the queue's replicas, each with its own lease (as for send); use instead of --replica and --lease-id")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *queueIDHex == "" || *genesisHex == "" || *leaseID == 0 || *bundlePath == "" || *chainURL == "" {
-		return errors.New("missing required flags: --wallet, --queue-id-hex, --genesis-hex, --lease-id, --bundle and --chain-rpc")
+	if *walletPath == "" || *queueIDHex == "" || *genesisHex == "" || (*leaseID == 0 && *replicasPath == "") || *bundlePath == "" || *chainURL == "" {
+		return errors.New("missing required flags: --wallet, --queue-id-hex, --genesis-hex, --lease-id (or --replicas-file), --bundle and --chain-rpc")
+	}
+	if *replicasPath != "" && len(addresses) > 0 {
+		return errors.New("use either --replicas-file or --replica, not both")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
@@ -246,9 +250,21 @@ func runQueueRecover(args []string, out io.Writer) error {
 	if pol.quorum < 1 || pol.quorum > len(pol.replicas) {
 		return fmt.Errorf("refusing: the policy's write quorum %d must satisfy 1 <= W <= %d", pol.quorum, len(pol.replicas))
 	}
-	replicas, err := bindReplicas(pol.replicas, replicaList(addresses))
-	if err != nil {
-		return fmt.Errorf("refusing: %w", err)
+	var replicas []replicaRef
+	if *replicasPath != "" {
+		routes, err := loadReplicasFile(*replicasPath)
+		if err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
+		replicas, err = bindRoutes(pol.replicas, routes)
+		if err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
+	} else {
+		replicas, err = bindReplicas(pol.replicas, replicaList(addresses))
+		if err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
 	}
 	var dial replicaDial
 	if anyRemote(replicas) {
@@ -352,8 +368,12 @@ func runQueueRecover(args []string, out io.Writer) error {
 		case queuerecovery.Resend:
 			for _, name := range d.Nothing {
 				r := byName[name]
+				lease := *leaseID
+				if r.lease != 0 {
+					lease = r.lease
+				}
 				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis, providerHex: r.providerHex,
-					leaseID: *leaseID, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial}
+					leaseID: lease, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial}
 				var resp queuev1.AppendResponse
 				if err := callQueue(f, "Append", &pending, &resp); err != nil {
 					fmt.Fprintf(out, "resend to %s: %v\n", name, err)
