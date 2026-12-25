@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuestore"
@@ -118,6 +121,16 @@ func decideSettled(held [32]byte, votes []settledVote) (state byte, ok bool) {
 	return 0, false
 }
 
+// providerList names the providers of a set, in hex, sorted, for a log line.
+func providerList(set map[[32]byte]bool) string {
+	ids := make([]string, 0, len(set))
+	for p := range set {
+		ids = append(ids, hex.EncodeToString(p[:]))
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ", ")
+}
+
 // verifySettledAnswer checks one answer under the peer's provider and the present key, as a repair answer
 // is checked: the provider and the node key of its certificate, the certificate under the present key at this
 // head, the height window, and the signature over the exact lines asked.
@@ -199,6 +212,7 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 	keyOwner := map[[32]byte][32]byte{}
 	valid := 0
 	votes := map[[2]uint64][]settledVote{} // (sequence, consumer index) -> votes
+	gone := map[uint64]map[[32]byte]bool{} // sequence -> providers that say it is gone from their replica (rule 4)
 	for i := range peers {
 		if replies[i].err != nil {
 			continue
@@ -212,6 +226,15 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 		}
 		keyOwner[a.Key] = provs[i]
 		valid++
+		for _, l := range a.Lines {
+			if l.Held || l.Sequence < from || l.Sequence >= from+uint64(count) || a.First <= l.Sequence {
+				continue
+			}
+			if gone[l.Sequence] == nil {
+				gone[l.Sequence] = map[[32]byte]bool{}
+			}
+			gone[l.Sequence][provs[i]] = true
+		}
 		for _, l := range a.Lines {
 			if !l.Held {
 				continue
@@ -236,6 +259,21 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 		}
 		held, err := queueentry.EntryHash(st.Entry)
 		if err != nil {
+			continue
+		}
+		if len(gone[seq]) >= settledQuorum {
+			// Rule 4: three providers say it is gone from their replicas. It is freed here once retention
+			// has passed, and no consumer state is written for it.
+			fresh, err := r.Store.MarkFreedElsewhere(queueID, producer, seq)
+			if err != nil {
+				return written, err
+			}
+			// QG228: log the mark once, when it is new; later passes over the same entry say nothing.
+			if fresh && r.Logf != nil {
+				// QG226: say which providers allowed the deletion, so the operator can check them.
+				r.Logf("queue settle: sequence %d is gone at %d providers (%s); freed here once retention passes",
+					seq, len(gone[seq]), providerList(gone[seq]))
+			}
 			continue
 		}
 		for j, con := range consumers {
