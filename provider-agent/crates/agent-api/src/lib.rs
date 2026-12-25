@@ -1042,6 +1042,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
             ));
         }
+        // ADR-052 amendment 2: a signer policy is checked only in a verified spec, so the push path
+        // refuses it: a policy that nothing checked must not run.
+        if request.get_ref().image_signer_policy.is_some() {
+            return Err(Status::failed_precondition(
+                "an image signer policy (field 14) is accepted only in a verified spec, not on the push path",
+            ));
+        }
         if let Err(message) = refuse_unmounted_volumes(request.get_ref()) {
             return Err(Status::failed_precondition(message));
         }

@@ -3318,7 +3318,9 @@ fn enforce_signer_policy(request: &DeployRequest, enforcing: bool) -> Result<(),
     let Some(policy) = request.image_signer_policy.as_ref() else {
         return Ok(());
     };
-    if request.database.is_some() {
+    // A VM workload's image is a qcow2 reference this Agent does not check against a signature yet,
+    // so a policy on it is refused whether or not the provider enforces (never report-only).
+    if request.database.is_some() || request.runtime == crate::proto::Runtime::Vm as i32 {
         return refuse("image signatures are not checked for this kind of workload");
     }
     if !enforcing {
@@ -3444,6 +3446,21 @@ mod signer_policy_tests {
     fn a_spec_without_a_policy_is_never_refused() {
         assert_eq!(refusal(&request(None, vec![]), true), None);
         assert_eq!(refusal(&request(None, vec![]), false), None);
+    }
+
+    #[test]
+    fn a_vm_or_database_workload_with_a_policy_is_refused_either_way() {
+        let signer = key();
+        let mut vm = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        vm.runtime = crate::proto::Runtime::Vm as i32;
+        for enforcing in [true, false] {
+            assert!(refusal(&vm, enforcing)
+                .expect("refused")
+                .contains("image signatures are not checked for this kind of workload"));
+        }
     }
 
     #[test]

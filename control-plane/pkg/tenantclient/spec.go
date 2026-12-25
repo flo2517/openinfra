@@ -110,6 +110,9 @@ type SpecInputs struct {
 	// (ADR-052 §4). They ride in the sealed spec, so the spec_hash commits to
 	// them. Optional: an unsigned spec encodes to its pre-change bytes.
 	ImageSignatures []*agentv1.ImageSignature
+	// ImageSignerPolicy, when set, is the signer policy of ADR-052 amendment 2. The caller checks it
+	// before payment (CheckSignerPolicy); the Agent checks it again at deployment.
+	ImageSignerPolicy *agentv1.ImageSignerPolicy
 	// Function, when set, makes this a serverless function spec (ADR-045 Amendment 5,
 	// ADR-061 Stage 1): one function under one reserved lease. The image is then
 	// carried by the function block, so Image must be empty, and deploy-time secrets
@@ -359,9 +362,10 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 			EgressMbps: inputs.EgressMbps,
 			GpuCount:   inputs.GPUCount,
 		},
-		Runtime:         inputs.Runtime,
-		ImageSignatures: inputs.ImageSignatures,
-		Volumes:         inputs.Volumes,
+		Runtime:           inputs.Runtime,
+		ImageSignatures:   inputs.ImageSignatures,
+		ImageSignerPolicy: inputs.ImageSignerPolicy,
+		Volumes:           inputs.Volumes,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
