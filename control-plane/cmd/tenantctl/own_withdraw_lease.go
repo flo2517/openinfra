@@ -112,8 +112,18 @@ func runOwnWithdrawLease(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "lease %d: gateway answered %d to the version 1 withdrawal (name %s): %s\n", *f.lease, status, first, reply)
-	if !ownAnswerOK(status) || !strings.Contains(reply, "withdrawn") {
+	if !ownAnswerOK(status) {
 		return fmt.Errorf("lease %d: the gateway did not withdraw the lease (%d: %q); the slot is not withdrawn", *f.lease, status, strings.TrimSpace(reply))
+	}
+	if !strings.Contains(reply, "withdrawn") {
+		// The gateway accepted without closing anything: it holds no version 1 declaration of this
+		// lease, so there is no route to close here. The mailbox slot can still be withdrawn on its own.
+		next := "the mailbox slot is already withdrawn, so nothing else is needed"
+		if !plan.done {
+			next = fmt.Sprintf("withdraw the mailbox slot with `tenantctl ingress withdraw --slot %d`", plan.slot)
+		}
+		return fmt.Errorf("lease %d: the gateway holds no version 1 declaration for this lease (it answered %d without a withdrawal), so no route is open for it here; %s. "+
+			"The version 1 declaration ends on its own at its expiry", *f.lease, status, next)
 	}
 	if !plan.done {
 		if err := commitIngressSend(ctx, plan); err != nil {
