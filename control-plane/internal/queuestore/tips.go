@@ -2,6 +2,7 @@ package queuestore
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"hash/crc32"
 	"io/fs"
@@ -238,7 +239,20 @@ func (s *Store) checkTips() error {
 			if r.seq == 0 {
 				continue // QG39: the first record of a chain whose segment was never written
 			}
+			// an emptied chain (every entry swept, its last segment freed) keeps its tip record and no
+			// file. It goes back in memory with its tip, so the node still confirms for its other queues.
+			if r.first == r.seq+1 {
+				qh, _ := chainKey(r.queueID, r.producer)
+				s.chains[key] = &chain{firstSeq: r.first, tipSeq: r.seq, tipHash: r.hash,
+					queueHex: qh, producerHex: hex.EncodeToString(r.producer[:])}
+				continue
+			}
 			return s.markLost()
+		}
+		// An emptied chain whose next segment file is empty or torn: the store holds no record of it, but the
+		// tip record says it was emptied (first = seq + 1). It goes back to its tip, and the file is kept.
+		if c.tipSeq == 0 && c.firstSeq <= 1 && r.first == r.seq+1 && r.seq > 0 {
+			c.firstSeq, c.tipSeq, c.tipHash = r.first, r.seq, r.hash
 		}
 		if c.tipSeq < r.seq {
 			return s.markLost() // the chain is shorter than its tip

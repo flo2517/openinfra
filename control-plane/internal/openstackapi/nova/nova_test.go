@@ -85,6 +85,7 @@ func testProvider() agentmanager.SchedulableProvider {
 		RegisteredProvider: agentmanager.RegisteredProvider{
 			ProviderID:    "provider-1",
 			AgentEndpoint: "https://agent:50052",
+			Account:       make([]byte, 32),
 			PublicKey:     make([]byte, 32),
 		},
 		Capabilities: &sharedv1.ResourceCapability{
@@ -113,7 +114,7 @@ func (successfulLeases) EnsureLeaseCreated(_ context.Context, leaseID uint64, pr
 func (successfulLeases) WaitLeaseActive(_ context.Context, leaseID uint64, provider, resourceHash [32]byte, _ uint32) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID, Provider: provider, ResourceHash: resourceHash, State: 1}, nil
 }
-func (successfulLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64) (blockchainbridge.FinalizedLease, error) {
+func (successfulLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64, _ [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID}, nil
 }
 

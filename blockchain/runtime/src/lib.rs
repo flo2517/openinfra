@@ -500,7 +500,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // seat counts for the score held (ADR-011 Amendment 3), and an ended lease
     // says why (ADR-045 Amendment 10), in new storage. A lease of create_lease
     // that never started can be closed (ADR-045 Amendment 11). No migration.
-    spec_version: 45,
+    // 45 -> 46, transaction_version stays 29: a ruling that upholds a dispute
+    // sets the provider's score and judges a storage challenge round again
+    // (ADR-018 Amendment 3). No call, event or storage changes.
+    spec_version: 46,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -2031,10 +2034,11 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // Measured over the full candidate mirror with two locators per
         // replica and a GPU in each request. A candidate is read from the
         // database once however many replicas scan it. The reads assume the
-        // candidate bound the suite runs at.
+        // candidate bound the suite runs at. The time per replica is 10% above
+        // the slowest Benchmarks job seen, at eight replicas (364 ms).
         let n = u64::from(n);
         measured(45_389_477_000, 3_439_529, 6_154 + 2 * n, 6 + 8 * n)
-            .saturating_add(Weight::from_parts(38_056_294_016, 2_475).saturating_mul(n))
+            .saturating_add(Weight::from_parts(44_500_000_000, 2_475).saturating_mul(n))
     }
     fn schedule_workload() -> Weight {
         // Measured on the heaviest path (a version 2 spec, two locators, a
@@ -2593,13 +2597,13 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
 
     // One read above the measured 47, for a caller that is exiting.
     fn dispute_round() -> Weight {
-        measured(525_200_000, 19_026, 49, 40)
+        measured(525_200_000, 19_062, 49, 40)
     }
 
-    // One write per counted validator (30) above the measured 105: each may be
+    // One write per counted validator (30) above the measured 106: each may be
     // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(2_300_000_000, 29_073, 111, 135)
+        measured(2_300_000_000, 29_277, 112, 136)
     }
 
     fn expire_dispute() -> Weight {
@@ -2901,8 +2905,13 @@ impl pallet_network_validator::StorageRounds<interface::AccountId> for StorageRo
         BucketStorage::round_disputed(provider, round);
     }
 
-    fn settled(provider: &interface::AccountId, round: u64, overturned: bool) {
-        BucketStorage::round_settled(provider, round, overturned);
+    fn settled(
+        provider: &interface::AccountId,
+        round: u64,
+        overturned: bool,
+        corrected_score_bps: Option<u16>,
+    ) {
+        BucketStorage::round_settled(provider, round, overturned, corrected_score_bps);
     }
 }
 

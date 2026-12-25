@@ -41,6 +41,8 @@ type SubmitOptions struct {
 	NoDeliver bool
 	// HTTPClient is the mailbox PUT transport (the default client when nil).
 	HTTPClient *http.Client
+	// LocatorClients gives a locator its own client (an https mailbox verified against its certificate).
+	LocatorClients map[string]*http.Client
 }
 
 // LocatorResult is one delivery locator's outcome.
@@ -218,7 +220,11 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	}
 	for _, locator := range opts.Params.DeliveryLocators {
 		locatorResult := LocatorResult{Locator: locator}
-		locatorResult.StatusCode, locatorResult.Err = PutEnvelope(ctx, httpClient, locator, leaseID, envelope, result.Signature)
+		client := httpClient
+		if own := opts.LocatorClients[locator]; own != nil {
+			client = own
+		}
+		locatorResult.StatusCode, locatorResult.Err = PutEnvelope(ctx, client, locator, leaseID, envelope, result.Signature)
 		result.Locators = append(result.Locators, locatorResult)
 	}
 	return result, nil

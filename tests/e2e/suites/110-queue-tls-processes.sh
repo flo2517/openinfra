@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# Suite 110: one queue on a live chain, five queuenode processes, one send, receive and ack, then one node
+# stopped and started again (ADR-060 Amendment 5, ADR-084 rule 6, W=3 of R=5).
+#
+# What is real: the chain (QueueRegistry pallet), five bonded providers and their replica certificates
+# (as suite 103), the queue's create and setup on the chain, five queuenode processes that admit the queue
+# from the finalized chain, and the tenant's send, receive and ack over the replicas.
+#
+# Receive and ack run ONLY from this machine: every replica is on loopback, plain TCP. The tenant path has no
+# TLS yet, so a replica on another machine is refused by design. Receive and ack from another machine are not
+# tested here (see the design page on receive and ack over TLS, audit-341/designs).
+#
+# Step A (this dispatch): five pull-mode Agents, each in its own zone, each running one tenant workload from the
+# queue owner's wallet with a real lease (escrow funded). Those five real lease ids go into the replicas file,
+# and one send must reach its write quorum. Each row prints PASS on its own, so a run says how far it got.
+# On failure every node's log and each lease's state and provider are printed.
+#
+# Rows reported in order: chain, funds, providers, leases, queue, admission, send, receive, ack, one node down,
+# send with it down, node back and caught up. On failure every node's log is printed.
+#
+# Skips cleanly (exit 0, a SKIPPED line) when the chain has no QueueRegistry pallet.
+# Needs a chain node at SUBSTRATE_RPC_URL (default http://127.0.0.1:9944).
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+chain="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+pallet_hex="$(printf QueueRegistry | xxd -p)"
+metadata="$(curl -fsS -m 20 -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"state_getMetadata","params":[]}' "$chain")" \
+  || fail "no chain answers at $chain"
+if ! grep -qi "$pallet_hex" <<<"$metadata"; then
+  log "SKIPPED: the runtime at $chain has no QueueRegistry pallet"
+  exit 0
+fi
+
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
+ensure_shared_binaries
+ensure_chainverify_tool
+
+# The delivery runtime must be the pair tenantctl encodes against (as suite 112).
+tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+')"
+tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+')"
+chain_version_json="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' "$chain")"
+chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
+chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
+if [[ "$chain_spec_version" != "$tenant_spec_version" || "$chain_tx_version" != "$tenant_tx_version" ]]; then
+  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version)"
+fi
+log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version)"
+log "building tenantctl, queuenode and agent-cli"
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
+tenantctl="$E2E_BIN_DIR/tenantctl"
+queuenode="$E2E_BIN_DIR/queuenode"
+
+work="$(mktemp -d)"
+replicas=5
+# Processes this suite started. Two arrays, so the five node pids never overwrite the five Agent pids.
+started_pids=()
+node_pids=()
+row() { log "ROW $1: $2"; }
+node_log() { echo "--- node $1 log"; cat "$work/replica-$1/node.log" 2>/dev/null || true; }
+# Registered with common.sh's run_cleanups before anything starts, so it runs on every exit, pass or fail.
+# It stops only what this suite started (by pid); the shared cleanup list and its trap stay as they are.
+stop_started() {
+  local p
+  for p in "${started_pids[@]:-}" "${node_pids[@]:-}"; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+  done
+}
+for i in $(seq 1 "$replicas"); do remember_work_log "$work/replica-$i/node.log"; done
+# The work folder holds the test wallet's key: it is removed after the processes are stopped (cleanups run last-in first).
+register_cleanup "rm -rf \"$work\""
+register_cleanup "stop_started"
+
+genesis="$(node_genesis_hash)"
+[[ "$genesis" =~ ^0x[0-9a-f]{64}$ ]] || fail "no genesis hash from $chain"
+genesis_hex="${genesis#0x}"
+not_after=$(( $(date +%s) + 3600 ))
+
+# Row: funds. The tenant (the queue owner) is funded; its lease escrows come from the same wallet.
+tenant_seed="$work/tenant.key"
+(umask 077 && head -c 32 /dev/urandom >"$tenant_seed")
+owner="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
+[[ "$owner" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex: '$owner'"
+producer_info="$("$tenantctl" account public-key --wallet "$tenant_seed")"
+producer_pub_hex="$(sed -n 's/^composite_public_key: //p' <<<"$producer_info")"
+producer_short="$(sed -n 's/^producer_id: //p' <<<"$producer_info")"
+[[ "$producer_pub_hex" =~ ^[0-9a-f]+$ ]] || fail "the producer's composite public key was not printed by account public-key"
+fund_out="$(SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110" 2>&1)" \
+  || fail "the tenant account could not be funded: $fund_out"
+row funds "PASS: the queue owner is funded: $owner"
+
+# One mailbox serves all five Agents (as suite 99 and suite 112 do).
+mailbox_port=$((28110 + ${OPENINFRA_PORT_OFFSET:-0}))
+mailbox_log="$work/mailbox.log"
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 \
+  >"$mailbox_log" 2>&1 &
+started_pids+=("$!")
+mailbox_ready=0
+for _ in $(seq 1 15); do
+  if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+    mailbox_ready=1; break
+  fi
+  sleep 1
+done
+[[ "$mailbox_ready" == "1" ]] || fail "the mailbox never answered (see $mailbox_log)"
+
+# The chain spec of this dev chain, for the Agents (as suite 112).
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$work/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
+  || fail "chain spec export failed"
+
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+
+# Row: providers. Five pull-mode Agents, each joined through the Control Plane in its own zone, each with its node
+# key and replica certificate. The Agent's chain account is the provider's account.
+declare -a zones=() accounts=() provider_ids=() leases=()
+for i in $(seq 1 "$replicas"); do
+  dir="$work/provider-$i"; mkdir -p "$dir"
+  zones[$i]="e2e-110-$i-$(date +%s)-$RANDOM"
+  provider_ids[$i]="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="${zones[$i]}" E2E_AGENT_ENROLL=1 \
+    start_chain_mode_agent "$dir" "$((50190 + i))" "$chain_spec_path" "$dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+    || fail "provider $i: the Agent did not join and start (see $dir/start.log)"
+  started_pids+=("$(cat "$dir/agent.pid" 2>/dev/null || true)")
+  wait_until 120 2 "provider $i's encryption key publication" \
+    grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$dir/start.log" \
+    || fail "provider $i never published its encryption key (see $dir/start.log)"
+  account="$(cd "$dir" && "$E2E_BIN_DIR/agent-cli" account)" || fail "agent-cli account failed for provider $i"
+  [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "provider $i: account is not 64 hex: '$account'"
+  accounts[$i]="$account"
+  echo "$account" >"$dir/account"
+  wait_until_reporting 180 5 "provider $i's on-chain resource offer in ${zones[$i]}" --fatal 3 -- \
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain" --account "$account" \
+    || fail "provider $i: the on-chain resource offer never landed (account $account)"
+  rdir="$work/replica-$i"
+  node_out="$("$queuenode" init-replica --store-dir "$rdir/store" --state-dir "$rdir/state")" \
+    || fail "queuenode init-replica failed for replica $i"
+  node_key="$(sed -n 's/^node key: //p' <<<"$node_out")"
+  [[ "$node_key" =~ ^[0-9a-f]{64}$ ]] || fail "replica $i: no node key printed"
+  echo "$node_key" >"$rdir/node_key"
+  (cd "$dir" && "$E2E_BIN_DIR/agent-cli" replica-certificate \
+      --genesis-hex "$genesis_hex" --account-hex "$account" --node-key-hex "$node_key" \
+      --not-after "$not_after" --out "$rdir/certificate.json") >/dev/null \
+    || fail "agent-cli replica-certificate failed for provider $i"
+done
+row providers "PASS: five pull-mode Agents joined, each in its own zone, with its offer on chain and its replica certificate written"
+
+# Row: leases. One tiny workload per zone, from the owner's wallet, with its escrow funded. The lease id printed by
+# submit is the lease the replicas file names. Each lease must be on its own provider and be running there.
+# workload_active_on <provider id> <workload id>: true when the Agent's heartbeat lists the workload as using capacity.
+# A function, not a bash -c string: agent_active_workloads exists only in this shell (as suite 112's runs_on_agent).
+workload_active_on() {
+  agent_active_workloads "$1" 2>/dev/null | grep -qxF "$2"
+}
+
+# diagnose_inactive <provider index> <workload id>: what the Agent logged, what Docker holds, and what the heartbeat
+# payload lists. Prints no secrets: only log lines that name the workload or a warning or an error, and counts.
+diagnose_inactive() {
+  local i="$1" wid="$2" dir="$work/provider-$1"
+  echo "--- provider $i start.log (lines about $wid, warnings, errors, and the last 30 lines)"
+  { grep -aE "$wid|WARN|ERROR|warn|error" "$dir/start.log" 2>/dev/null | tail -n 60; tail -n 30 "$dir/start.log" 2>/dev/null; } || true
+  echo "--- provider $i containers named for $wid (with exit state)"
+  docker ps -a --filter "name=openinfra-$wid" --format '{{.Names}} | {{.Status}}' 2>/dev/null || true
+  echo "--- provider $i heartbeat payload: bytes, and how often the workload id appears in it"
+  local payload
+  payload="$(redis_exec --raw HGET "openinfra:heartbeat:${provider_ids[$i]}" payload 2>/dev/null | head -c -1 || true)"
+  echo "payload bytes: ${#payload}"
+  echo "workload id occurrences: $(printf '%s' "$payload" | grep -ac "$wid" || true)"
+  echo "active workloads read by agent-active: $(agent_active_workloads "${provider_ids[$i]}" 2>&1 | tr '\n' ' ' || true)"
+}
+
+submit_lease() { # provider index, workload id, output file
+  local i="$1" wid="$2" out="$3"
+  # Each escrow reserves its max charge from the tenant, so the tenant is funded for this lease first (as suite 112 does).
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110-lease-$i" >/dev/null \
+    || fail "could not fund the tenant for lease $i"
+  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$image_ref" --workload-id "$wid" --cpu-millicores 250 --ram-mb 64 --storage-gb 1 \
+    --zone "${zones[$i]}" --duration-blocks 20000 --wait-secs 120 >"$out" 2>&1 \
+    || { cat "$out" >&2; fail "lease submission for provider $i failed"; }
+  leases[$i]="$(sed -n 's/^lease: *//p' "$out" | head -1)"
+  [[ "${leases[$i]}" =~ ^[0-9]+$ ]] || { cat "$out" >&2; fail "provider $i: no lease id printed"; }
+  grep -qE "^provider: *${accounts[$i]}\$" "$out" && grep -q "delivery:.*HTTP 200" "$out" \
+    || { cat "$out" >&2; fail "provider $i: the lease ${leases[$i]} is not on its Agent, or its spec was not delivered"; }
+  "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain" --lease "${leases[$i]}" --provider "${accounts[$i]}" \
+    --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 250 --ram-mb 64 --storage-gb 1 --network-mb-per-second 0 --yes >"$out.escrow" 2>&1 \
+    || { cat "$out.escrow" >&2; fail "provider $i: the escrow of lease ${leases[$i]} could not be funded"; }
+  echo "${leases[$i]}" >"$work/provider-$i/lease"
+}
+for i in $(seq 1 "$replicas"); do
+  wid="$(uuidgen)"
+  submit_lease "$i" "$wid" "$work/submit-$i.out"
+  dir="$work/provider-$i"
+  wait_until 240 3 "provider $i: workload $wid deployed from its sealed spec" \
+    bash -c "grep 'pull-path deploy succeeded from a verified tenant-signed spec' '$dir/start.log' | grep -qF '$wid'" \
+    || fail "provider $i: workload $wid did not deploy (lease ${leases[$i]}, provider ${accounts[$i]}; see $dir/start.log)"
+  if ! wait_until 120 3 "provider $i: workload $wid active on its Agent" \
+      workload_active_on "${provider_ids[$i]}" "$wid"; then
+    diagnose_inactive "$i" "$wid"
+    fail "provider $i: workload $wid is not active on its Agent (lease ${leases[$i]})"
+  fi
+done
+for i in $(seq 1 "$replicas"); do
+  printf 'provider %s zone %s lease %s\n' "${accounts[$i]}" "${zones[$i]}" "${leases[$i]}"
+done
+row leases "PASS: five leases, one per provider, each active on its own Agent, escrow funded"
+
+# Row: queue. The tenant wallet is funded, then the queue is created on the chain and set up for the nodes.
+# Consumer keys, and the producer's composite public key (printed by account public-key).
+producer_pub="$work/producer.pub"
+echo "$producer_pub_hex" >"$producer_pub"
+consumer_key="$work/consumer.pub"
+consumer_private="$work/consumer.key"
+"$tenantctl" queue consumer-key --out "$consumer_private" >"$consumer_key" \
+  || fail "tenantctl queue consumer-key failed"
+[[ -s "$consumer_key" ]] || fail "the consumer key was not printed"
+
+python3 - "$work" "$replicas" <<'PY'
+import json, sys
+work, n = sys.argv[1], int(sys.argv[2])
+lines = []
+for i in range(1, n + 1):
+    provider = open(f"{work}/provider-{i}/account").read().strip()
+    cert = json.load(open(f"{work}/replica-{i}/certificate.json"))
+    lease = int(open(f"{work}/provider-{i}/lease").read().strip())
+    lines.append({"provider": provider, "url": f"127.0.0.1:{9400 + i}", "lease_id": lease, "certificate": cert})
+json.dump({"replicas": lines}, open(f"{work}/replicas.json", "w"), indent=2)
+ids = "\n".join(l["provider"] for l in lines) + "\n"
+open(f"{work}/replica-ids.txt", "w").write(ids)
+PY
+{
+  echo "owner=$owner"
+  echo "producer=$producer_pub_hex"
+  echo "consumer=$owner"
+  echo "replication_factor=5"
+  echo "write_quorum=3"
+  echo "retention_days=7"
+  echo "max_receives=3"
+  echo "max_bytes=2097152"
+} >"$work/policy.txt"
+nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
+"$tenantctl" queue create --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
+  --replicas-file "$work/replica-ids.txt" --policy-file "$work/policy.txt" >"$work/create.out" 2>&1 \
+  || fail "queue create failed: $(cat "$work/create.out")"
+# Setup reads the queue from the finalized chain, which takes a few blocks after create: retry until it is there.
+setup_ok=""
+for _ in $(seq 1 45); do
+  if "$tenantctl" queue setup --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
+      --replicas-file "$work/replica-ids.txt" --policy-file "$work/policy.txt" --out "$work/bundle.json" \
+      >"$work/setup.out" 2>&1; then setup_ok=yes; break; fi
+  sleep 2
+done
+[[ -n "$setup_ok" ]] || fail "queue setup failed after the create was finalized: $(cat "$work/setup.out")"
+queue_id="$(sed -n 's/^queue_id: //p' "$work/create.out" | head -1)"
+[[ "$queue_id" =~ ^[0-9a-f]{64}$ ]] || fail "queue create did not print a 64-hex queue id: $(cat "$work/create.out")"
+row queue "PASS: queue $queue_id created on the chain and its setup bundle written"
+
+# Row: admission. Five queuenode processes, each on loopback with its own store, admit the queue from the chain.
+for i in $(seq 1 "$replicas"); do
+  d="$work/replica-$i"
+  args=(--enable --chain-rpc "$chain" --listen "127.0.0.1:$((9400 + i))"
+        --store-dir "$d/store" --state-dir "$d/state" --replay-dir "$d/replay"
+        --genesis-hex "$genesis_hex" --provider-hex "$(cat "$work/provider-$i/account")"
+        --bundle "$work/bundle.json" --node-key-file "$d/state/replica.ed25519" --certificate-file "$d/certificate.json")
+  for j in $(seq 1 "$replicas"); do
+    [[ $j -ne $i ]] && args+=(--repair-peer "$(cat "$work/provider-$j/account")=127.0.0.1:$((9400 + j))")
+  done
+  "$queuenode" "${args[@]}" >"$d/node.log" 2>&1 &
+  node_pids[$i]=$!
+done
+for i in $(seq 1 "$replicas"); do
+  wait_until 60 2 "replica $i admits the queue" grep -q "admitted queue" "$work/replica-$i/node.log" \
+    || fail "replica $i did not admit the queue: $(tail -n 20 "$work/replica-$i/node.log")"
+done
+row admission "PASS: all five replicas admitted the queue from the finalized chain"
+
+# Row: send. The tenant sends one message to the five replicas; it is confirmed at a write quorum (W=3) at least.
+echo "hello from suite 110" >"$work/payload.txt"
+send_out="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload.txt" --first-send 2>&1)" \
+  || fail "send failed: $send_out"
+grep -q "confirmed by 5 of 5" <<<"$send_out" || fail "send was not confirmed by all five replicas: $send_out"
+row send "PASS: one send confirmed by 5 of 5"
+
+# Row: receive and ack, from this machine only (loopback replicas).
+recv_out="$("$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+  --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>"$work/receive.err")" \
+  || fail "receive failed: $recv_out $(grep -v 'plaintext seed' "$work/receive.err" || true)"
+seq="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <<<"$recv_out")" \
+  || fail "receive did not print a JSON sequence: $recv_out $(grep -v 'plaintext seed' "$work/receive.err" || true)"
+text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sys.stdin.read())["plaintext_base64"]).decode())' <<<"$recv_out")" \
+  || fail "receive did not print the payload: $recv_out"
+[[ "$text" == "hello from suite 110" ]] || fail "receive returned '$text', not the sent payload"
+row receive "PASS: sequence $seq came back opened with the sent payload"
+ack_out="$("$tenantctl" queue ack --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+  --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+  --queue-id-hex "$queue_id" --sequence "$seq" 2>&1)" \
+  || fail "ack failed: $ack_out"
+grep -q "acknowledged sequence $seq" <<<"$ack_out" || fail "ack did not confirm sequence $seq: $ack_out"
+row ack "PASS: sequence $seq acknowledged"
+
+# Row: one node down. Only a process this suite started is stopped, by its pid. The send still reaches W=3.
+down=3
+kill "${node_pids[$down]}" && wait "${node_pids[$down]}" 2>/dev/null || true
+echo "second message from suite 110" >"$work/payload2.txt"
+out2="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload2.txt" 2>&1)" \
+  || fail "send with one node down failed: $out2"
+grep -q "confirmed by 4 of 5" <<<"$out2" || grep -q "confirmed by 5 of 5" <<<"$out2" \
+  || fail "send with one node down was not confirmed at the quorum: $out2"
+row down "PASS: with node $down stopped the send was still confirmed: $(grep -o 'confirmed by [0-9] of 5' <<<"$out2")"
+
+# Row: node back. It starts again on the same store, and catches up to the others before the final check.
+d="$work/replica-$down"
+args=(--enable --chain-rpc "$chain" --listen "127.0.0.1:$((9400 + down))"
+      --store-dir "$d/store" --state-dir "$d/state" --replay-dir "$d/replay"
+      --genesis-hex "$genesis_hex" --provider-hex "$(cat "$work/provider-$down/account")"
+      --bundle "$work/bundle.json" --node-key-file "$d/state/replica.ed25519" --certificate-file "$d/certificate.json")
+for j in $(seq 1 "$replicas"); do
+  [[ $j -ne $down ]] && args+=(--repair-peer "$(cat "$work/provider-$j/account")=127.0.0.1:$((9400 + j))")
+done
+"$queuenode" "${args[@]}" >>"$d/node.log" 2>&1 &
+node_pids[$down]=$!
+caught=""
+for _ in $(seq 1 45); do
+  out3="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+    --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+    --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload2.txt" 2>&1 || true)"
+  if grep -q "confirmed by 5 of 5" <<<"$out3"; then caught=yes; break; fi
+  sleep 2
+done
+[[ -n "$caught" ]] || fail "node $down did not catch up and take a send at five of five: $out3"
+row back "PASS: node $down restarted and took a send at 5 of 5"
+
+log "PASS suite 110: one queue, five processes, one send, receive and ack, one node down and back"

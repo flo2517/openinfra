@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +83,8 @@ type recoverFixture struct {
 	genesis  [32]byte
 	reps     []replicaTest
 	statePth string
+	// chainURL is a chain with this genesis and no keys: the account signs as its wallet key, and a resend reads it.
+	chainURL string
 }
 
 func newRecoverFixture(t *testing.T) *recoverFixture {
@@ -103,6 +106,9 @@ func newRecoverFixture(t *testing.T) *recoverFixture {
 	}
 	f := &recoverFixture{wallet: wallet, queueID: []byte("orders-live"), genesis: [32]byte{1, 2, 3}}
 	f.statePth = wallet + ".queue-" + hex.EncodeToString(f.queueID) + ".state"
+	chain := httptest.NewServer(&chainFake{kv: map[string]string{}, gen: "0x" + hex.EncodeToString(f.genesis[:])})
+	t.Cleanup(chain.Close)
+	f.chainURL = chain.URL
 	for i := byte(1); i <= 3; i++ {
 		var provider [32]byte
 		provider[0] = 0xA0 + i
@@ -161,7 +167,7 @@ func pendingAt(t *testing.T, state string, wallet string, queueID []byte, transp
 func (f *recoverFixture) recoverArgs(addrs []replicaTest) []string {
 	args := []string{"--wallet", f.wallet, "--queue-id-hex", hex.EncodeToString(f.queueID),
 		"--genesis-hex", hex.EncodeToString(f.genesis[:]), "--lease-id", "7",
-		"--bundle", "unused.json", "--chain-rpc", "http://127.0.0.1:1"}
+		"--bundle", "unused.json", "--chain-rpc", f.chainURL}
 	for _, r := range addrs {
 		args = append(args, "--replica", r.providerHex+"@"+r.addr)
 	}

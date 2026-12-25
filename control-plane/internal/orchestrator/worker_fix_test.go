@@ -29,7 +29,7 @@ func (l activeLeases) WaitLeaseActive(ctx context.Context, leaseID uint64, _, _ 
 	<-ctx.Done()
 	return blockchainbridge.FinalizedLease{}, ctx.Err()
 }
-func (l activeLeases) EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error) {
+func (l activeLeases) EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, nil
 }
 

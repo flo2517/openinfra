@@ -28,7 +28,7 @@ func runQueueCreate(args []string, out io.Writer) error {
 	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	nonceHex := fs.String("nonce-hex", "", "optional 32-byte random nonce; generated when empty. The queue id is derived from the owner and this nonce")
 	replicasFile := fs.String("replicas-file", "", "the replica set: one provider id (64 hex chars) per line; sorted and hashed here, duplicates refused")
-	policyFile := fs.String("policy-file", "", "the policy: key=value lines for replication_factor, write_quorum, retention_days, max_receives, max_bytes (the most the queue may hold on each replica; it counts each entry with its signatures, about 3.6 KB an entry, so small messages fill it faster than their count suggests)")
+	policyFile := fs.String("policy-file", "", "the policy: key=value lines for replication_factor, write_quorum, retention_days, max_receives, max_bytes (the most the queue may hold on each replica; it counts each entry with its signatures, about 3.6 KB an entry, so small messages fill it faster than their count suggests; space comes back after the messages are acknowledged and retention has passed)")
 	waitSecs := fs.Int("wait-secs", 120, "how long to wait for the finalized chain to show the queue (its own wait, not the submit's)")
 	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
 	fs.Usage = func() {

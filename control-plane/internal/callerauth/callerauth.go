@@ -72,6 +72,8 @@ type Request struct {
 	ExpiresAt uint64 // unix seconds
 	BodyHash  [32]byte
 	Signature []byte // scheme tag || signature
+	// Source is the caller's address as the server saw it. The server sets it; it is not signed or read from the wire.
+	Source string
 }
 
 func validMethod(method string) error {
@@ -159,6 +161,12 @@ func SignSr25519(sk *schnorrkel.SecretKey, genesisHash [32]byte, provider [32]by
 // mirror of the Agent's check. The queue node runs it at runtime on its own
 // loopback listener; the Agent's verifier remains the authority for tenant RPCs.
 func Verify(req Request, genesisHash [32]byte, body []byte) error {
+	return VerifyUnder(req, genesisHash, body, req.Account)
+}
+
+// VerifyUnder checks the signature of req against key, the key in force for req's account. The account is
+// the identity; its present key can differ after a rotation, and the signature must be under that one.
+func VerifyUnder(req Request, genesisHash [32]byte, body []byte, key [32]byte) error {
 	if sha256.Sum256(body) != req.BodyHash {
 		return errors.New("callerauth: body does not match the signed hash")
 	}
@@ -171,12 +179,12 @@ func Verify(req Request, genesisHash [32]byte, body []byte) error {
 	digest := Digest(genesisHash, req.Provider, req.Method, req.LeaseID, req.Nonce, req.ExpiresAt, body)
 	switch req.Signature[0] {
 	case SchemeEd25519:
-		if !ed25519.Verify(ed25519.PublicKey(req.Account[:]), digest[:], req.Signature[1:]) {
+		if !ed25519.Verify(ed25519.PublicKey(key[:]), digest[:], req.Signature[1:]) {
 			return errors.New("callerauth: signature does not verify")
 		}
 		return nil
 	case SchemeSr25519:
-		pub, err := schnorrkel.NewPublicKey(req.Account)
+		pub, err := schnorrkel.NewPublicKey(key)
 		if err != nil {
 			return errors.New("callerauth: account is not an Sr25519 key")
 		}

@@ -1,5 +1,5 @@
 import { u8aConcat, stringToU8a } from '@polkadot/util';
-import { K, send, state, log, until, height } from './lib.mjs';
+import { K, find, send, state, log, until, height } from './lib.mjs';
 import {
   be,
   lp,
@@ -356,5 +356,27 @@ export const life = {
       log(`  slashed ${paid}, the runtime says ${slash}`);
       equal('slashed', paid.map((x) => x > 0), [false, false, true, false]);
     });
+  },
+  async 46(api) {
+    const nv = api.tx.networkValidator;
+    const rule = async (what, provider, round, dimension, corrected) => {
+      const q = api.query.networkValidator;
+      const score = async () => (await api.query.reputation.reputationVectors(provider)).toJSON();
+      const newest = (await q.latestClosedRound(provider, dimension)).toString() === String(round);
+      const was = JSON.stringify(await score());
+      const res = await execute(
+        api,
+        await govern(api, what, nv.resolveDispute(provider, round, dimension, true, corrected)),
+      );
+      const settled = find(res, 'networkValidator', 'DisputeResolved').data;
+      log(`  newest ${newest}, before ${was}, after ${JSON.stringify(await score())}`);
+      equal('the score in force', settled.effectiveScoreBps.toNumber() === corrected, newest);
+    };
+    await step('46: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[45] ?? state.get().left[38])),
+    );
+    await step('46: a dispute opened before sets the score', () =>
+      rule('the old round falls', K.p2.address, state.get().badRounds[0], DIM, 8800),
+    );
   },
 };

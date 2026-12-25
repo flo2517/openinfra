@@ -17,6 +17,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+/// IL52: a registry write lock held longer than this is logged when it is released. A disk that
+/// hangs under the lock blocks every reader of the registry, the tasks of the runtime included.
+pub const LOCK_HOLD_LOG_AFTER: Duration = Duration::from_secs(5);
+
+/// The registry's write lock, timed (IL52): dropping it logs a hold longer than
+/// [`LOCK_HOLD_LOG_AFTER`], with the place that took it.
+pub struct TimedWrite<'a> {
+    guard: std::sync::RwLockWriteGuard<'a, LeaseLayers>,
+    since: Instant,
+    place: &'static str,
+}
+
+impl std::ops::Deref for TimedWrite<'_> {
+    type Target = LeaseLayers;
+    fn deref(&self) -> &LeaseLayers {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TimedWrite<'_> {
+    fn deref_mut(&mut self) -> &mut LeaseLayers {
+        &mut self.guard
+    }
+}
+
+impl Drop for TimedWrite<'_> {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        if held > LOCK_HOLD_LOG_AFTER {
+            tracing::warn!(
+                place = self.place,
+                held_ms = held.as_millis() as u64,
+                "the layer registry's write lock was held a long time (a slow or hung disk under it)"
+            );
+        }
+    }
+}
+
+/// Takes the registry's write lock, timed (IL52). Fails when the lock is poisoned, as `write` does.
+pub fn write_timed<'a>(
+    registry: &'a RwLock<LeaseLayers>,
+    place: &'static str,
+) -> Result<TimedWrite<'a>, std::sync::PoisonError<std::sync::RwLockWriteGuard<'a, LeaseLayers>>> {
+    let guard = registry.write()?;
+    Ok(TimedWrite {
+        guard,
+        since: Instant::now(),
+        place,
+    })
+}
+
 /// ADR-077 §4 (Q6): the default cap on one image's layers, in bytes.
 pub const DEFAULT_LAYER_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -219,7 +270,7 @@ fn fetch_layer_bounded(
             // (stall, timeout, cancel, size, write error), is counted against the lease's account.
             if !helper.finished.load(Ordering::SeqCst) {
                 if let Some((registry, key)) = owner {
-                    if let Ok(mut records) = registry.write() {
+                    if let Ok(mut records) = write_timed(registry, "fetch owner ends") {
                         records
                             .fetches()
                             .note_stuck(key, Arc::clone(&helper.finished));
@@ -602,7 +653,7 @@ struct Reservation {
 
 impl Reservation {
     fn new(registry: Arc<RwLock<LeaseLayers>>, dir: PathBuf, digests: Vec<ImageDigest>) -> Self {
-        if let Ok(mut guard) = registry.write() {
+        if let Ok(mut guard) = write_timed(&registry, "fetch starts") {
             guard.register_fetch(&digests);
         }
         Self {
@@ -738,7 +789,7 @@ fn stored_bytes(dir: &Path) -> u64 {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Ok(mut guard) = self.registry.write() else {
+        let Ok(mut guard) = write_timed(&self.registry, "fetch ends") else {
             return;
         };
         if self.held_bytes > 0 {
@@ -954,8 +1005,7 @@ fn fetch_image_blobs_into(
     // IL28: the eviction plan, the give-back and the deletion of what no lease needs happen under
     // the one write lock that reads the in-use set (the rule of IW5 and IW7).
     let limit = limits.disk_bytes;
-    let mut guard = registry
-        .write()
+    let mut guard = write_timed(registry, "lease image reserve")
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
     // IL24: only the blobs this lease does not keep yet are reserved: the kept ones are already in
     // the folder, and `stored` counts them. IL30: worked out under this same guard as the eviction and
@@ -1087,12 +1137,11 @@ fn fetch_image_blobs_into(
     // out of the free space and no longer held; the room on Docker's disk is then taken and held
     // until the pull has ended.
     let need = unpacked.saturating_add(total);
-    let mut guard = registry
-        .write()
+    let mut guard = write_timed(registry, "lease image release")
         .map_err(|_| LeaseImageError::Read("records poisoned".to_string()))?;
     let written = std::mem::take(&mut reservation.held_bytes);
     guard.release_download(written);
-    take_docker_room(&mut guard, owner, dest_dir, limits.disk_floor_bytes, need)?;
+    take_docker_room(&mut guard, owner, dest_dir, need)?;
     guard.reserve_docker(need);
     reservation.hold_docker(need);
     drop(guard);
@@ -1106,18 +1155,16 @@ fn take_docker_room(
     guard: &mut LeaseLayers,
     owner: Option<LeaseKey>,
     dest_dir: &Path,
-    folder_floor: u64,
     need: u64,
 ) -> Result<(), LeaseImageError> {
-    let docker_dir = guard
-        .docker_root()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dest_dir.to_path_buf());
-    let floor = if guard.docker_root().is_some() {
-        guard.docker_floor()
-    } else {
-        folder_floor
+    // IL63: the room is checked on Docker's disk only. Without Docker's root the layers wait; they
+    // are never measured on another disk (the layer folder's).
+    let Some(docker_dir) = guard.docker_root().map(Path::to_path_buf) else {
+        return Err(LeaseImageError::Read(
+            "Docker's data root is not read yet; the layers wait until it is".to_string(),
+        ));
     };
+    let floor = guard.docker_floor();
     let (mut dfree, dtotal) =
         filesystem_space(&docker_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
     let held = guard
@@ -1158,7 +1205,6 @@ fn take_docker_room(
 fn accepted_pull_hold(
     key: LeaseKey,
     dest_dir: &Path,
-    folder_floor: u64,
     registry: &Arc<RwLock<LeaseLayers>>,
 ) -> Result<crate::function_tie::PullHold, FunctionFetch> {
     let Some(need) = registry
@@ -1171,12 +1217,10 @@ fn accepted_pull_hold(
     // Owns nothing but the Docker bytes: accepted, so its drop removes no blob.
     let mut reservation = Reservation::new(registry.clone(), dest_dir.to_path_buf(), Vec::new());
     reservation.accepted.set(true);
-    let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
-    take_docker_room(&mut guard, Some(key), dest_dir, folder_floor, need).map_err(|error| {
-        match error {
-            LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
-            _ => FunctionFetch::NotYet,
-        }
+    let mut guard = write_timed(registry, "function room").map_err(|_| FunctionFetch::NotYet)?;
+    take_docker_room(&mut guard, Some(key), dest_dir, need).map_err(|error| match error {
+        LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
+        _ => FunctionFetch::NotYet,
     })?;
     guard.reserve_docker(need);
     reservation.hold_docker(need);
@@ -1844,7 +1888,7 @@ pub fn fetch_for_function_cancellable(
         .serves_manifest(key, &digest)
     {
         // IL34: an image an earlier try accepted still needs its room on Docker's disk for its pull.
-        return accepted_pull_hold(key, dest_dir, limits.disk_floor_bytes, registry);
+        return accepted_pull_hold(key, dest_dir, registry);
     }
     // IL19: the lease is read before the first byte too. An unknown read downloads nothing, so
     // the try costs no download; a lease that ended costs none either.
@@ -1961,7 +2005,8 @@ pub fn fetch_for_function_cancellable(
             return Err(FunctionFetch::NotYet);
         }
     }
-    let mut guard = registry.write().map_err(|_| FunctionFetch::NotYet)?;
+    let mut guard =
+        write_timed(registry, "function ended check").map_err(|_| FunctionFetch::NotYet)?;
     if guard.ended_since(key.lease, since) {
         return Err(FunctionFetch::LeaseEnded);
     }
@@ -1994,10 +2039,18 @@ pub fn fetch_lease_image(
         &AtomicBool::new(false),
         Some(key),
     )?;
-    let mut guard = registry
-        .write()
+    let mut guard = write_timed(registry, "lease image accept")
         .map_err(|_| LeaseImageError::Read("the records are poisoned".to_string()))?;
     accept_fetched(key, &fetched, &mut guard, lease_live)
+}
+
+/// A registry whose Docker root is the given folder: the room is checked there, as the Agent does
+/// once Docker's root is read at start.
+#[cfg(test)]
+fn docker_layers(docker_root: &Path) -> LeaseLayers {
+    let mut layers = LeaseLayers::new();
+    layers.set_docker_root(docker_root.to_path_buf(), 0);
+    layers
 }
 
 #[cfg(test)]
@@ -2338,17 +2391,17 @@ mod lease_image_tests {
         };
         let (digest, store) = image_with_layers(std::slice::from_ref(&first));
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         assert!(
             fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(3), &registry).is_ok()
         );
         let (digest, store) = image_with_layers(&[first, second]);
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let refused = fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(3), &registry);
         assert!(matches!(refused, Err(LeaseImageError::Limit(_))));
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let (digest, store) = image_with_layers(&[dirs(&[b"a/", b"b/"]), dirs(&[b"c/", b"d/"])]);
         assert!(
             fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(4), &registry).is_ok()
@@ -2371,7 +2424,7 @@ mod lease_image_tests {
         };
         let alone_dir = tempfile::tempdir().unwrap();
         let (alone_digest, alone_store) = image_with_layers(std::slice::from_ref(&first));
-        let alone_registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let alone_registry = Arc::new(RwLock::new(docker_layers(alone_dir.path())));
         assert!(fetch_image_blobs(
             &alone_digest,
             &[src(alone_store)],
@@ -2382,7 +2435,7 @@ mod lease_image_tests {
         .is_ok());
         let both_dir = tempfile::tempdir().unwrap();
         let (both_digest, both_store) = image_with_layers(&[first, second]);
-        let both_registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let both_registry = Arc::new(RwLock::new(docker_layers(alone_dir.path())));
         let result = fetch_image_blobs(
             &both_digest,
             &[src(both_store)],
@@ -2443,7 +2496,7 @@ mod lease_image_tests {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
         let source = src(store);
-        let layers = Arc::new(RwLock::new(LeaseLayers::new()));
+        let layers = Arc::new(RwLock::new(docker_layers(dir.path())));
 
         fetch_lease_image(
             key(),
@@ -2708,7 +2761,7 @@ mod lease_image_tests {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
         let source = src(store);
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         // Lease A (7) holds the image.
         fetch_lease_image(
             key(),
@@ -2768,7 +2821,7 @@ mod lease_image_tests {
     fn a_lease_ending_in_the_middle_of_another_leases_fetch_keeps_the_blobs() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, layer) = image();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         fetch_lease_image(
             key(),
             &manifest_digest,
@@ -3086,7 +3139,7 @@ mod lease_image_tests {
     fn a_fetch_that_is_never_accepted_deletes_its_blobs() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let fetched = fetch_image_blobs(
             &manifest_digest,
             &[src(store)],
@@ -3103,10 +3156,43 @@ mod lease_image_tests {
     }
 
     #[test]
-    fn an_accepted_fetch_keeps_its_blobs() {
+    fn without_docker_root_read_the_layers_wait_and_are_never_measured_on_the_folder() {
+        // IL63: Docker's root not read yet: the fetch waits, and no other disk stands in for it.
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let answer = fetch_image_blobs(
+            &manifest_digest,
+            &[src(store.clone())],
+            dir.path(),
+            limits(),
+            &registry,
+        );
+        assert!(
+            matches!(&answer, Err(LeaseImageError::Read(reason)) if reason.contains("not read yet")),
+            "the layers were measured without Docker's root: {:?}",
+            answer.err()
+        );
+        // Once Docker's root is read, the same fetch goes on.
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), 0);
+        assert!(fetch_image_blobs(
+            &manifest_digest,
+            &[src(store)],
+            dir.path(),
+            limits(),
+            &registry
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_accepted_fetch_keeps_its_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manifest_digest, store, _) = image();
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let fetched = fetch_image_blobs(
             &manifest_digest,
             &[src(store)],
@@ -3124,7 +3210,7 @@ mod lease_image_tests {
     fn a_lease_that_ended_while_downloading_gets_no_record() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let fetched = fetch_image_blobs(
             &manifest_digest,
             &[src(store)],
@@ -3149,7 +3235,7 @@ mod lease_image_tests {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
         let source = src(store);
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let always = || LiveRead::Live;
         assert_eq!(
             (fetch_for_function(
@@ -3519,7 +3605,7 @@ mod lease_image_tests {
         // refused as "not pinned", for good.
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let adapter = LayerFunctionFetch {
             sources: fixed_sources(vec![src(store)]),
             dest_dir: dir.path().to_path_buf(),
@@ -3552,7 +3638,7 @@ mod lease_image_tests {
                 sources: fixed_sources(vec![src(store)]),
                 dest_dir: dir.path().to_path_buf(),
                 limits: limits(),
-                registry: Arc::new(RwLock::new(LeaseLayers::new())),
+                registry: Arc::new(RwLock::new(docker_layers(dir.path()))),
                 live: Arc::new(|_, _| LiveRead::Live),
             },
             mirror: "127.0.0.1:5055".to_string(),
@@ -3568,7 +3654,7 @@ mod lease_image_tests {
     fn layer_deploy_starts_from_the_lease_mirror_reference_with_a_fake_source() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
                 sources: fixed_sources(vec![src(store)]),
@@ -3602,7 +3688,7 @@ mod lease_image_tests {
     fn fetch_for_function_gives_no_record_when_the_lease_ends_between_the_read_and_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let (manifest_digest, store, _) = image();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let inner = registry.clone();
         // The read answers Live, and the sweep ends the lease right after it: the lock is
         // taken only afterwards, so the local generation check must refuse the accept.
@@ -4642,7 +4728,7 @@ mod il23_26_tests {
     #[test]
     fn il23_a_layer_left_in_the_folder_by_another_lease_is_not_read_for_this_one() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let secret = layer(1, 3000);
         let (digest, store) = image_with_layers(std::slice::from_ref(&secret));
         go(
@@ -4688,7 +4774,7 @@ mod il23_26_tests {
     #[test]
     fn il24_a_retry_reserves_only_what_it_does_not_keep() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let (digest, store) = image_with_layers(&[layer(1, 60_000), layer(2, 1000)]);
         let mut part = store.clone();
         part.remove(&format!("sha256:{}", sha256_hex(&layer(2, 1000))));
@@ -4702,7 +4788,7 @@ mod il23_26_tests {
     #[test]
     fn il25_failing_leases_cannot_fill_the_folder_for_an_honest_tenant() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         for lease in 0..5u64 {
             let small = layer(100 + lease as u8, 10);
             let (digest, mut store) =
@@ -4735,7 +4821,7 @@ mod il23_26_tests {
     #[test]
     fn il26_a_name_in_a_manifest_is_not_kept_for_the_lease() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let big = layer(1, 50_000);
         let (digest, store) = image_with_layers(std::slice::from_ref(&big));
         go(
@@ -4856,7 +4942,7 @@ mod il23_26_tests {
     #[test]
     fn il29_the_oldest_kept_set_goes_first_and_only_as_far_as_needed() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let go = |key: LeaseKey, digest: &str, store: HashMap<String, Vec<u8>>| {
             fetch_for_function_cancellable(
                 key,
@@ -5073,7 +5159,7 @@ mod unpacked_room_tests {
         // IL36: a 1 MiB image holds about 1 MiB on Docker's disk, not the whole room or the setting.
         let dir = tempfile::tempdir().unwrap();
         let (digest, store) = image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let hold = fetch(
             1,
             &digest,
@@ -5102,7 +5188,9 @@ mod unpacked_room_tests {
         let (free, _) = filesystem_space(dir.path()).unwrap();
         // The room above the floor holds one image's need with a little to spare, and no more.
         let floor = free.saturating_sub(MIB + 256 * 1024);
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let mut layers = LeaseLayers::new();
+        layers.set_docker_root(dir.path().to_path_buf(), floor);
+        let registry = Arc::new(RwLock::new(layers));
         let first = fetch(
             1,
             &digest,
@@ -5208,10 +5296,14 @@ mod unpacked_room_tests {
         // back, on the same disk, and it fits.
         let _disk = TestDisk::new();
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let (first_digest, first_store) =
             image_with_config(&[file_layer(&noise(8 * MIB as usize))], b"first");
         let (free0, _) = filesystem_space(dir.path()).unwrap();
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), free0.saturating_sub(12 * MIB));
         // The folder takes the 8 MiB download, but Docker's room (12 MiB) is less than the 16 MiB
         // the image needs once unpacked: a retry, with its blobs kept.
         let first = fetch(
@@ -5232,6 +5324,10 @@ mod unpacked_room_tests {
         let (second_digest, second_store) =
             image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
         let floor = free.saturating_sub(MIB - 64 * 1024);
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), floor);
         let second = fetch(
             2,
             &second_digest,
@@ -5252,7 +5348,7 @@ mod unpacked_room_tests {
         // try must take the room on Docker's disk again, not pass through with none.
         let dir = tempfile::tempdir().unwrap();
         let (digest, store) = image_with_config(&[file_layer(&vec![0u8; MIB as usize])], b"retry");
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let first = fetch(
             1,
             &digest,
@@ -5285,7 +5381,7 @@ mod unpacked_room_tests {
         // IL41: the lease ends while Docker pulls. When the pull ends, the blobs no lease covers go.
         let dir = tempfile::tempdir().unwrap();
         let (digest, store) = image_with_config(&[file_layer(&vec![0u8; MIB as usize])], b"ended");
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let hold = fetch(
             1,
             &digest,
@@ -5311,10 +5407,14 @@ mod unpacked_room_tests {
         // for want of room in the folder. The second image then gets through.
         let _disk = TestDisk::new();
         let dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let registry = Arc::new(RwLock::new(docker_layers(dir.path())));
         let (first_digest, first_store) =
             image_with_config(&[file_layer(&noise(8 * MIB as usize))], b"idle-first");
         let (free0, _) = filesystem_space(dir.path()).unwrap();
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), free0.saturating_sub(12 * MIB));
         let first = fetch(
             1,
             &first_digest,
@@ -5328,6 +5428,10 @@ mod unpacked_room_tests {
         let (second_digest, second_store) =
             image_with_config(&[file_layer(&noise(2 * MIB as usize))], b"idle-second");
         let floor = free.saturating_sub(MIB);
+        registry
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), floor);
         let second = fetch(
             2,
             &second_digest,
