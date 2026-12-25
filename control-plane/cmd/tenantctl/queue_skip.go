@@ -139,6 +139,10 @@ func skipUnopened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	if err := saveConsumerRecord(recPath, rec); err != nil {
 		return fmt.Errorf("record the skip; nothing was sent: %w", err)
 	}
+	if fresh && rec.StartedAt > 0 {
+		// The record names the start from now on, so no later read prints this notice: it is due here.
+		fmt.Fprint(readNoticeWriter, startNotice(recPath, producer, rec.StartedAt))
+	}
 	return settleSkip(out, recPath, &rec, replicas, pol.quorum, src, ack)
 }
 
