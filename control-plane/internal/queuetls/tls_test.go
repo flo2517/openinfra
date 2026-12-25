@@ -196,8 +196,9 @@ func TestServerAcceptsAClientWithoutACertificate(t *testing.T) {
 	}
 }
 
-// Replica to replica: the client presents its own leaf, the server checks it.
-func TestServerRefusesAPeerWithAWrongCertificate(t *testing.T) {
+// QG124: the handshake asks for no client certificate and checks none, so a peer with a wrong one still gets
+// through to the node, which checks the certificate in each signed call instead.
+func TestServerDoesNotCheckAClientCertificateAtTheHandshake(t *testing.T) {
 	w := newWorld(t)
 	leaf, err := Leaf(w.node, w.good())
 	if err != nil {
@@ -206,12 +207,11 @@ func TestServerRefusesAPeerWithAWrongCertificate(t *testing.T) {
 	_, strangerNode, _ := ed25519.GenerateKey(rand.Reader)
 	var sp [32]byte
 	copy(sp[:], strangerNode.Public().(ed25519.PublicKey))
-	// A client leaf that claims a provider outside the set.
 	badRC := w.replica(w.provKey, w.stranger, sp, w.now.Add(-time.Minute), w.now.Add(time.Hour))
 	badLeaf := tls.Certificate{Certificate: rawLeaf(t, strangerNode, badRC, w.now.Add(-time.Minute), w.now.Add(time.Hour)), PrivateKey: strangerNode}
-	_, srvErr := handshake(t, ServerConfig(leaf, w.expect(w.provider)), ClientConfig(&badLeaf, w.expect(w.provider)))
-	if srvErr == nil {
-		t.Fatal("the server accepted a peer whose provider is outside the replica set")
+	cliErr, srvErr := handshake(t, ServerConfig(leaf, w.expect(w.provider)), ClientConfig(&badLeaf, w.expect(w.provider)))
+	if cliErr != nil || srvErr != nil {
+		t.Fatalf("handshake with a wrong client certificate: client %v, server %v", cliErr, srvErr)
 	}
 }
 

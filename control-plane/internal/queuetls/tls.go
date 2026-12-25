@@ -110,8 +110,12 @@ func replicaFromLeaf(raw [][]byte, now time.Time) (queuereplica.Certificate, [32
 	found := false
 	for _, ext := range leaf.Extensions {
 		if ext.Id.Equal(ReplicaCertOID) {
-			if _, err := asn1.Unmarshal(ext.Value, &val); err != nil {
+			rest, err := asn1.Unmarshal(ext.Value, &val)
+			if err != nil {
 				return queuereplica.Certificate{}, [32]byte{}, fmt.Errorf("%w: replica extension: %v", ErrRefused, err)
+			}
+			if len(rest) != 0 {
+				return queuereplica.Certificate{}, [32]byte{}, fmt.Errorf("%w: bytes after the replica extension", ErrRefused)
 			}
 			found = true
 		}
@@ -164,30 +168,23 @@ func Check(raw [][]byte, e Expect) (provider [32]byte, notAfter time.Time, err e
 	return rc.Provider, time.Unix(int64(rc.NotAfter), 0), nil
 }
 
-// ServerConfig is the listener's TLS: TLS 1.3, the leaf above, and client certificates optional. A client
-// that presents one is checked here; one that presents none still completes the handshake.
+// ServerConfig is the listener's TLS: TLS 1.3, ALPN h2, the leaf above, and no client certificate asked for
+// (QG124). The handshake does not check a client: every call that needs a replica certificate carries it in
+// its signed message, and the node checks it there, per call. e is kept for callers that build it with the node.
 func ServerConfig(leaf tls.Certificate, e Expect) *tls.Config {
+	_ = e
 	return &tls.Config{
 		MinVersion:       tls.VersionTLS13,
+		NextProtos:       []string{"h2"}, // gRPC needs ALPN h2 on both sides
 		Certificates:     []tls.Certificate{leaf},
 		CurvePreferences: pki.CurvePreferences(),
-		ClientAuth:       tls.RequestClientCert,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 {
-				return nil
-			}
-			e2 := e
-			e2.Provider = nil
-			_, _, err := Check(raw, e2)
-			return err
-		},
+		ClientAuth:       tls.NoClientCert,
 	}
 }
 
-// ClientConfig is a replica's or a tenant's TLS for dialing a node. The node's certificate is checked by
-// Check, with the dialed provider when Expect.Provider is set. A leaf is presented when given (replica to
-// replica); a tenant or producer presents none. The standard chain check is replaced, not skipped: the
-// handshake still proves the leaf key, and Check proves the rest.
+// ClientConfig is the TLS of a dialer. The node's certificate is checked by Check, with the dialed provider
+// when Expect.Provider is set. No client certificate is presented (QG124): pass a nil leaf. The standard chain
+// check is replaced, not skipped: the handshake still proves the leaf key, and Check proves the rest.
 func ClientConfig(leaf *tls.Certificate, e Expect) *tls.Config {
 	cfg := &tls.Config{
 		MinVersion:       tls.VersionTLS13,

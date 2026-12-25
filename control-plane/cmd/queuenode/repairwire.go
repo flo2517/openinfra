@@ -117,7 +117,8 @@ func (w *repairWiring) client(p [32]byte, addr string) (*queuenode.GRPCPeer, err
 			return nil, fmt.Errorf("repair peer %s: an address off loopback needs the node's key and replica certificate (TLS)", addr)
 		}
 		pp := p
-		creds := queuetls.NewCredentials(w.tlsLeaf, queuetls.Expect{
+		// QG124: no client certificate is presented; the replica certificate travels in each signed message.
+		creds := queuetls.NewCredentials(nil, queuetls.Expect{
 			Genesis: w.genesis, ReplicaSet: w.tlsSet, Provider: &pp,
 			PresentKey: func(k [32]byte) ([32]byte, error) { return w.presentKey(context.Background(), k) },
 			Now:        time.Now,

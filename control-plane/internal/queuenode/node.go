@@ -91,6 +91,9 @@ type LeaseChecker interface {
 type Config struct {
 	// Enabled must be true for Start to bind anything (E6).
 	Enabled bool
+	// PublicListen is the separate, off-by-default option to listen beyond loopback (ADR-084 Amendment 3, QG123).
+	// Its limits and load test come first (QG96). It needs TLS as well.
+	PublicListen bool
 	// ListenAddr is a loopback address such as 127.0.0.1:0, served in plain TCP. Any other address needs TLS
 	// (ADR-084 Amendment 3): TLS must then be set.
 	ListenAddr string
@@ -242,6 +245,20 @@ func (rawCodec) Unmarshal(data []byte, v any) error {
 func RawCodec() encoding.Codec { return rawCodec{} }
 
 // New validates the config and returns a node that is not yet listening.
+// checkListenAddr refuses an address beyond loopback unless the separate PublicListen option and TLS are both
+// given (ADR-084 Amendment 3, QG123).
+func checkListenAddr(cfg Config) error {
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("queuenode: listen address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if (ip == nil || !ip.IsLoopback()) && (!cfg.PublicListen || cfg.TLS == nil) {
+		return ErrNotLoopback
+	}
+	return nil
+}
+
 func New(cfg Config) (*Node, error) {
 	if !cfg.Enabled {
 		return nil, ErrDisabled
@@ -277,13 +294,8 @@ func New(cfg Config) (*Node, error) {
 			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
 		}
 	}
-	host, _, err := net.SplitHostPort(cfg.ListenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("queuenode: listen address: %w", err)
-	}
-	ip := net.ParseIP(host)
-	if (ip == nil || !ip.IsLoopback()) && cfg.TLS == nil {
-		return nil, ErrNotLoopback
+	if err := checkListenAddr(cfg); err != nil {
+		return nil, err
 	}
 	if cfg.ReplayDir == "" {
 		return nil, ErrNoReplayDir

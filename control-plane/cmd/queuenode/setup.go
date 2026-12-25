@@ -24,16 +24,18 @@ import (
 // through openNode, so a test exercises the same start-up as the program.
 type nodeSetup struct {
 	// TLS is the listener's TLS 1.3 configuration (ADR-084 Amendment 3). Required off loopback.
-	TLS         *tls.Config
-	ListenAddr  string
-	StoreDir    string
-	StateDir    string // apart from StoreDir: a signing node refuses to share them (QG34)
-	ReplayDir   string
-	Genesis     [32]byte
-	Provider    [32]byte
-	NodeKeyFile string // with CertFile: the node signs its confirmations; empty: unsigned
-	CertFile    string
-	Registry    queueregistry.Chain
+	TLS *tls.Config
+	// PublicListen is the --listen-public option (QG123): off by default.
+	PublicListen bool
+	ListenAddr   string
+	StoreDir     string
+	StateDir     string // apart from StoreDir: a signing node refuses to share them (QG34)
+	ReplayDir    string
+	Genesis      [32]byte
+	Provider     [32]byte
+	NodeKeyFile  string // with CertFile: the node signs its confirmations; empty: unsigned
+	CertFile     string
+	Registry     queueregistry.Chain
 	// PresentKey reads the key that signs for the account at the finalized head (ADR-049
 	// Amendment 6). A signing node uses it to check its certificate (QG73); it never falls back to
 	// the account key when the read fails.
@@ -123,7 +125,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		return nil, nil, err
 	}
 	node, err := queuenode.New(queuenode.Config{
-		Enabled: true, ListenAddr: s.ListenAddr, TLS: s.TLS, Store: store, Leases: s.Leases,
+		Enabled: true, ListenAddr: s.ListenAddr, TLS: s.TLS, PublicListen: s.PublicListen, Store: store, Leases: s.Leases,
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
 		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
 		PresentKey: s.PresentKey,
