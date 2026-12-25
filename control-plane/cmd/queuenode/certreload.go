@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -28,7 +29,12 @@ type certReloader struct {
 	tls    *tlsState
 	stamp  fileStamp
 	logf   func(format string, args ...any)
+	// verify is the start's check of a certificate under the provider's present key. It must be set.
+	verify func(c queuereplica.Certificate) error
 }
+
+// errKeyUnread is a verify that could not read the present key: the file is tried again on the next period.
+var errKeyUnread = errors.New("the provider's present key cannot be read at the finalized head")
 
 type fileStamp struct {
 	mod  time.Time
@@ -36,7 +42,8 @@ type fileStamp struct {
 }
 
 // reload checks the file once. It returns an error when the file cannot be used, and the current
-// certificate stays in force.
+// certificate stays in force. The file's stamp is kept only after a definite answer: a failed read of the file
+// or of the present key is tried again on the next period.
 func (r *certReloader) reload() error {
 	info, err := os.Stat(r.path)
 	if err != nil {
@@ -46,19 +53,31 @@ func (r *certReloader) reload() error {
 	if stamp == r.stamp {
 		return nil
 	}
-	r.stamp = stamp
 	raw, err := os.ReadFile(r.path)
 	if err != nil {
 		return fmt.Errorf("certificate file: %w", err)
 	}
+	if r.verify == nil {
+		r.stamp = stamp
+		return errors.New("no check of a renewal is set: refusing")
+	}
 	rc, err := queuereplica.ParseCertificate(raw)
 	if err != nil {
+		r.stamp = stamp
 		return fmt.Errorf("certificate file: %w", err)
+	}
+	// The same check as the start, under the provider's present key at the finalized head. A refusal here
+	// depends on the key and the clock, not on the file alone, so the file is not stamped: it is checked again
+	// on the next period.
+	if err := r.verify(rc); err != nil {
+		return err
 	}
 	leaf, err := queuetls.Leaf(r.signer.PrivateKey(), rc)
 	if err != nil {
+		r.stamp = stamp
 		return err
 	}
+	r.stamp = stamp
 	if err := r.node.RenewCertificate(&rc); err != nil {
 		return err
 	}
@@ -75,12 +94,20 @@ func (r *certReloader) reload() error {
 func certReloadLoop(r *certReloader, every time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	lastRefusal := ""
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			if err := r.reload(); err != nil {
+			err := r.reload()
+			if err == nil {
+				lastRefusal = ""
+				continue
+			}
+			// A refusal is logged when its reason changes, not on every period.
+			if msg := err.Error(); msg != lastRefusal {
+				lastRefusal = msg
 				r.logf("queuenode: certificate renewal refused, keeping the current certificate: %v", err)
 			}
 		}

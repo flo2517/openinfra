@@ -220,6 +220,38 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, err
 	}
 	commitment := tenantclient.QueueCommitment(bundle.QueueID, owner, bundle.ReplicaSet, policyHash)
+	// The replicas' current certificates come from the nodes before the resolver checks the list.
+	presentKeyAt := func(ctx context.Context, p [32]byte) ([32]byte, error) {
+		head, err := reader.R.ReadHead(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return reader.R.PresentKeyAt(ctx, head, p)
+	}
+	fetch := func(ctx context.Context, addr string, provider [32]byte) (queuereplica.Certificate, error) {
+		p := provider
+		creds, err := replicaCredentials(addr, queuetls.Expect{
+			Genesis: genesis, ReplicaSet: bundle.Replicas, Provider: &p,
+			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(ctx, x) },
+			Now:        now,
+		})
+		if err != nil {
+			return queuereplica.Certificate{}, err
+		}
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		if err != nil {
+			return queuereplica.Certificate{}, err
+		}
+		defer func() { _ = conn.Close() }()
+		cctx, cancel := context.WithTimeout(ctx, replicaCertTimeout)
+		defer cancel()
+		resp, err := queuev1.NewQueueServiceClient(conn).ReplicaCertificate(cctx, &queuev1.ReplicaCertificateRequest{})
+		if err != nil {
+			return queuereplica.Certificate{}, err
+		}
+		return certificateFromResponse(resp)
+	}
+	refreshReplicaCertificates(ctx, routes, genesis, fetch, presentKeyAt, now(), os.Stderr)
 	entries := make([]queuequorum.ReplicaEntry, 0, len(routes))
 	urls := map[[32]byte]string{}
 	for _, r := range routes {
@@ -257,14 +289,8 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		provider := r.Provider
 		creds, err := replicaCredentials(addr, queuetls.Expect{
 			Genesis: genesis, ReplicaSet: bundle.Replicas, Provider: &provider,
-			PresentKey: func(p [32]byte) ([32]byte, error) {
-				head, err := reader.R.ReadHead(ctx)
-				if err != nil {
-					return [32]byte{}, err
-				}
-				return reader.R.PresentKeyAt(ctx, head, p)
-			},
-			Now: now,
+			PresentKey: func(p [32]byte) ([32]byte, error) { return presentKeyAt(ctx, p) },
+			Now:        now,
 		})
 		if err != nil {
 			setup.close()
@@ -335,7 +361,7 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 				reason = "no answer within the replica timeout, not counted"
 			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
-				reason = err.Error()
+				reason = err.Error() + proxyHint(err)
 			}
 			missing = append(missing, fmt.Sprintf("%s (%s)", r.Name, reason))
 		}

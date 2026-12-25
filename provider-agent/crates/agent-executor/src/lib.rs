@@ -69,10 +69,17 @@ const TENANT_LABEL: &str = "openinfra.tenant";
 /// On a workload's containers and on the volumes made to limit their disk.
 const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
 
-/// Whether these container labels are those an Agent gives the container of this workload.
-fn labels_of_workload(labels: &HashMap<String, String>, workload_id: &str) -> bool {
-    labels.get("openinfra.managed").map(String::as_str) == Some("true")
-        && labels.get(WORKLOAD_ID_LABEL).map(String::as_str) == Some(workload_id)
+/// The lease in these container labels, when they are those an Agent gives the container of this
+/// workload. A container without a lease label has the empty lease.
+fn lease_of_workload(labels: &HashMap<String, String>, workload_id: &str) -> Option<String> {
+    (labels.get("openinfra.managed").map(String::as_str) == Some("true")
+        && labels.get(WORKLOAD_ID_LABEL).map(String::as_str) == Some(workload_id))
+    .then(|| {
+        labels
+            .get("openinfra.lease_id")
+            .cloned()
+            .unwrap_or_default()
+    })
 }
 
 /// The name of a workload's container, by which one is found when no record names it.
@@ -253,10 +260,14 @@ pub trait ContainerEngine: Send + Sync {
     ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
-    /// Whether the container's labels say that an Agent made it for this workload. The default says
-    /// no, so that a container of unknown origin is left alone.
-    async fn made_for(&self, _name: &str, _workload_id: &str) -> Result<bool, ExecutorError> {
-        Ok(false)
+    /// The lease on the container's labels, when they say that an Agent made it for this workload.
+    /// The default says none did, so that a container of unknown origin is left alone.
+    async fn made_for(
+        &self,
+        _name: &str,
+        _workload_id: &str,
+    ) -> Result<Option<String>, ExecutorError> {
+        Ok(None)
     }
     /// Whether the container surely never started, so that nothing was written
     /// to it. `false` when in doubt, which keeps its data (ADR-079 §4).
@@ -373,6 +384,23 @@ pub trait ContainerEngine: Send + Sync {
             "this engine has no per-tenant networks".to_string(),
         ))
     }
+    /// The one IPv4 subnet Docker gave `network`, read back from the network itself. Refused unless
+    /// there is exactly one: nothing is guessed.
+    async fn tenant_network_subnet(
+        &self,
+        _network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a tenant network's subnet".to_string(),
+        ))
+    }
+    /// The one IPv4 subnet of the network `container_id` is on, read back from Docker at the moment of the call.
+    /// Refused unless the container is on exactly one network with exactly one IPv4 subnet.
+    async fn container_tenant_subnet(&self, _container_id: &str) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a container's subnet".to_string(),
+        ))
+    }
     /// Removes `tenant`'s network. Absent already is success.
     async fn remove_tenant_network(&self, _tenant: TenantAccount) -> Result<(), ExecutorError> {
         Ok(())
@@ -426,19 +454,7 @@ pub trait ContainerEngine: Send + Sync {
     }
 }
 
-/// ADR-034 §1/§7: the Docker named volume backing a Cinder block volume
-/// is named deterministically from the Cinder `volume_id` (always a
-/// UUID -- validated in `DockerExecutor::deployment` before this is ever
-/// called), so repeated calls -- a retried `deploy()`, or a fresh
-/// `ensure_volume` on every deploy that references it -- always resolve
-/// to the exact same Docker volume name for the same Cinder volume,
-/// without a separate mapping table anywhere in this crate. Prefixed to
-/// make it obviously OpenInfra-managed among unrelated Docker volumes on
-/// the same host, the same convention `ContainerSpec::name`'s
-/// `openinfra-{workload_id}` already uses.
-pub fn docker_volume_name(volume_id: &str) -> String {
-    format!("openinfra-volume-{volume_id}")
-}
+pub use agent_core::local_state::docker_volume_name;
 
 /// Container directories a volume may not cover: kernel interfaces, system
 /// configuration and the Agent's own mounts (`/var/run` is the usual alias
@@ -1937,6 +1953,34 @@ fn check_new_container(
     }
 }
 
+/// The one IPv4 subnet of the named network, read back from Docker; refused unless there is exactly one.
+async fn network_ipv4_subnet(docker: &Docker, name: &str) -> Result<String, ExecutorError> {
+    let inspected = docker
+        .inspect_network::<String>(name, None)
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("cannot read the tenant's network: {error}"))
+        })?;
+    let subnets: Vec<String> = inspected
+        .ipam
+        .and_then(|ipam| ipam.config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|config| config.subnet)
+        .filter(|subnet| !subnet.contains(':'))
+        .collect();
+    match subnets.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(ExecutorError::Engine(
+            "the tenant's network has no IPv4 subnet to write the access file with".to_string(),
+        )),
+        _ => Err(ExecutorError::Engine(
+            "the tenant's network has more than one IPv4 subnet: the access file cannot name one"
+                .to_string(),
+        )),
+    }
+}
+
 /// Refuses a network that carries a tenant's name without being the one the
 /// Agent would have created for them.
 fn check_tenant_network(
@@ -2363,6 +2407,36 @@ impl ContainerEngine for BollardEngine {
         self.probe_network(WORKLOAD_NETWORK_NAME).await
     }
 
+    async fn tenant_network_subnet(
+        &self,
+        network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        network_ipv4_subnet(&self.docker, network.name()).await
+    }
+
+    async fn container_tenant_subnet(&self, container_id: &str) -> Result<String, ExecutorError> {
+        let inspected = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|error| {
+                ExecutorError::Engine(format!("cannot read the container: {error}"))
+            })?;
+        let networks: Vec<String> = inspected
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        match networks.as_slice() {
+            [only] => network_ipv4_subnet(&self.docker, only).await,
+            _ => Err(ExecutorError::Engine(
+                "the database's container is not on exactly one network: no subnet is read"
+                    .to_string(),
+            )),
+        }
+    }
+
     async fn ensure_tenant_network(
         &self,
         grant: &TenantNetworkGrant,
@@ -2462,7 +2536,11 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
-    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+    async fn made_for(
+        &self,
+        name: &str,
+        workload_id: &str,
+    ) -> Result<Option<String>, ExecutorError> {
         let labels = self
             .docker
             .inspect_container(name, None)
@@ -2471,7 +2549,7 @@ impl ContainerEngine for BollardEngine {
             .config
             .and_then(|config| config.labels)
             .unwrap_or_default();
-        Ok(labels_of_workload(&labels, workload_id))
+        Ok(lease_of_workload(&labels, workload_id))
     }
 
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
@@ -3812,7 +3890,7 @@ impl DockerExecutor {
             Err(error) => return Err(error.into()),
         }
         // Only a container that this kind of Agent made for this workload, by its labels.
-        if !self.engine.made_for(&name, workload_id).await? {
+        if self.engine.made_for(&name, workload_id).await?.is_none() {
             return Ok(());
         }
         warn!(
@@ -5873,6 +5951,74 @@ impl DockerExecutor {
         }
     }
 
+    /// The account a deployment is for: the pull path's tenant, or the consumer
+    /// the push path's verification read for its lease. `None` where no lease
+    /// is verified (`chain_mode: off`).
+    fn consumer_of(
+        &self,
+        lease_id: &str,
+        tenant: Option<[u8; 32]>,
+    ) -> Result<Option<[u8; 32]>, ExecutorError> {
+        match tenant {
+            Some(account) => Ok(Some(account)),
+            None => Ok(self.state.lease_consumer(lease_id)?),
+        }
+    }
+
+    /// A deployment mounts only volumes that carry its own lease's consumer.
+    /// Runs before anything is reserved, under `operation_lock`. A volume that
+    /// does not exist yet takes the consumer when it is created.
+    async fn check_volume_consumers(
+        &self,
+        mounts: &[agent_core::local_state::VolumeMount],
+        consumer: Option<[u8; 32]>,
+    ) -> Result<(), ExecutorError> {
+        for mount in mounts {
+            let name = &mount.volume_name;
+            let refused = || {
+                ExecutorError::InvalidRequest(format!(
+                    "{name} does not belong to the account of this lease"
+                ))
+            };
+            if let Some(owner) = self.state.volume_consumer(name)? {
+                if Some(owner) == consumer {
+                    continue;
+                }
+                return Err(refused());
+            }
+            let Some(consumer) = consumer else {
+                continue;
+            };
+            if !self.engine.volume_exists(name).await? {
+                continue;
+            }
+            // Made before its account was recorded: the leases that mounted it say whose it is.
+            let mut recorded = Vec::new();
+            for record in self.state.workloads()? {
+                // A record of another chain names a lease number that says nothing here.
+                if self.state.is_named(&record)
+                    && record
+                        .volume_mounts
+                        .iter()
+                        .any(|used| &used.volume_name == name)
+                {
+                    recorded.push(self.consumer_of(&record.lease_id, record.tenant)?);
+                }
+            }
+            if recorded.is_empty() || recorded.iter().any(|known| *known != Some(consumer)) {
+                warn!(
+                    volume = %name,
+                    "volume refused: it was made before its account was recorded, and the records do not show that this lease's account made it. With the Agent stopped, `agent-cli volume-account` names the account"
+                );
+                return Err(refused());
+            }
+            if !self.state.claim_volume(name, consumer)? {
+                return Err(refused());
+            }
+        }
+        Ok(())
+    }
+
     async fn deploy_locked(
         &self,
         request: DeployRequest,
@@ -5883,6 +6029,9 @@ impl DockerExecutor {
         candidate.tenant = tenant.map(|tenant| tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
         self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
+        let consumer = self.consumer_of(&candidate.lease_id, candidate.tenant)?;
+        self.check_volume_consumers(&candidate.volume_mounts, consumer)
+            .await?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
@@ -6040,6 +6189,18 @@ impl DockerExecutor {
                 }
                 let volume_bytes = spec.disk_quota.map(|quota| quota.volume_bytes);
                 for mount in &spec.volume_mounts {
+                    // Recorded before the volume exists, so it never exists without it.
+                    if let Some(consumer) = consumer {
+                        if !self.state.claim_volume(&mount.volume_name, consumer)? {
+                            record.phase = WorkloadPhase::Failed;
+                            self.save_workload(&record)?;
+                            return Err(ExecutorError::InvalidRequest(format!(
+                                "{} does not belong to the account of this lease",
+                                mount.volume_name
+                            ))
+                            .into());
+                        }
+                    }
                     if let Err(error) = self
                         .engine
                         .ensure_volume(&mount.volume_name, volume_bytes)
@@ -6386,6 +6547,22 @@ impl DockerExecutor {
         }
     }
 
+    async fn check_request_volumes(
+        &self,
+        request: &DeployRequest,
+        tenant: Option<TenantAccount>,
+    ) -> Result<()> {
+        if request.volumes.is_empty() {
+            return Ok(());
+        }
+        let (candidate, _spec) = self.deployment(request)?;
+        let tenant = tenant.map(|tenant| tenant.account());
+        let consumer = self.consumer_of(&candidate.lease_id, tenant)?;
+        self.check_volume_consumers(&candidate.volume_mounts, consumer)
+            .await?;
+        Ok(())
+    }
+
     async fn deploy_and_tidy(
         &self,
         request: DeployRequest,
@@ -6412,6 +6589,7 @@ impl DockerExecutor {
         let image_held = self.image_held_locally(&request).await;
         let pull = {
             let _guard = self.operation_lock.lock().await;
+            self.check_request_volumes(&request, tenant).await?;
             self.reserve_before_pull(&request, tenant, image_held)?
         };
         self.finish_deploy(request, tenant, pull).await
@@ -7179,7 +7357,10 @@ impl Executor for DockerExecutor {
         let image_held = self.image_held_locally(&req).await;
         let reserved = {
             let _guard = self.operation_lock.lock().await;
-            self.reserve_before_pull(&req, None, image_held)
+            match self.check_request_volumes(&req, None).await {
+                Ok(()) => self.reserve_before_pull(&req, None, image_held),
+                Err(error) => Err(error),
+            }
         };
         match reserved {
             // CP2: a deploy that needs its pull answers at once; the pull and the deploy go on in the
@@ -7237,6 +7418,8 @@ impl Executor for DockerExecutor {
         let (mut candidate, _spec) = self.deployment(request)?;
         candidate.tenant = Some(tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
+        self.check_volume_consumers(&candidate.volume_mounts, Some(tenant.account()))
+            .await?;
         self.state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         self.state
@@ -7247,6 +7430,19 @@ impl Executor for DockerExecutor {
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
         let _guard = self.operation_lock.lock().await;
         self.restart_locked(workload_id, consumer).await
+    }
+
+    async fn unrecorded_lease(&self, workload_id: &str) -> Result<Option<String>> {
+        if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
+            return Ok(None);
+        }
+        let name = workload_container_name(workload_id);
+        match self.engine.inspect(&name).await {
+            Err(ExecutorError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        Ok(self.engine.made_for(&name, workload_id).await?)
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
@@ -7514,9 +7710,12 @@ impl Executor for DockerExecutor {
         // Its own task: a cancelled caller must not release the name while
         // the wipe is still running.
         let engine = Arc::clone(&self.engine);
+        let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             let _deletion = deletion;
-            engine.remove_volume_securely(&volume_name).await
+            engine.remove_volume_securely(&volume_name).await?;
+            state.forget_volume(&volume_name)?;
+            Ok::<(), ExecutorError>(())
         })
         .await
         .map_err(|error| {
@@ -7526,7 +7725,7 @@ impl Executor for DockerExecutor {
     }
 }
 
-/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// The VM executor, bound once the Agent has started. Until one is set, every VM request
 /// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
 /// retries the VM backend at each pass, and sets it here when it comes up.
 #[derive(Clone, Default)]
@@ -7665,6 +7864,8 @@ pub struct RoutingExecutor {
     docker: Arc<dyn Executor>,
     vm: Option<Arc<dyn Executor>>,
     state: Arc<LocalState>,
+    /// The VM folder the Agent is configured with, used when no VM settings are recorded.
+    vm_folder: std::path::PathBuf,
 }
 
 impl RoutingExecutor {
@@ -7673,7 +7874,18 @@ impl RoutingExecutor {
         vm: Option<Arc<dyn Executor>>,
         state: Arc<LocalState>,
     ) -> Self {
-        Self { docker, vm, state }
+        Self {
+            docker,
+            vm,
+            state,
+            vm_folder: ExecutorSettings::default().vm_sockets_dir,
+        }
+    }
+
+    /// The router looks for a VM's name file in this folder when no VM settings are recorded.
+    pub fn with_vm_folder(mut self, folder: std::path::PathBuf) -> Self {
+        self.vm_folder = folder;
+        self
     }
 
     /// The runtime a previously-persisted workload_id was deployed under,
@@ -7689,6 +7901,40 @@ impl RoutingExecutor {
     /// idempotent no-op for one; `get_status`/`usage_summary` surface the
     /// identical `WorkloadNotFound` from either executor), so which one
     /// answers does not change the outcome.
+    /// The answer to a stop for a workload with no record. The VM executor, when bound, has already
+    /// looked for a VM under the workload's key (NS5). While it is not bound, a VM may still run
+    /// under that key: if its name file is there, or cannot be read, the stop fails honestly.
+    /// Otherwise the Docker answer stands, as it does for an Agent without VMs.
+    fn no_record_answer(
+        &self,
+        workload_id: &str,
+        docker: Result<()>,
+        vm: Result<()>,
+    ) -> Result<()> {
+        docker?;
+        match vm {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ExecutorError>(),
+                    Some(ExecutorError::VmDisabled)
+                ) =>
+            {
+                let root = match self.state.vm_settings() {
+                    Ok(Some(recorded)) => std::path::PathBuf::from(recorded.sockets_dir),
+                    Ok(None) => self.vm_folder.clone(),
+                    Err(error) => return Err(error.into()),
+                };
+                match crate::vm::name_file_of_workload_present(&root, workload_id) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err(ExecutorError::VmDisabled.into()),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn executor_for(&self, runtime: Option<WorkloadRuntime>) -> Result<&Arc<dyn Executor>> {
         match runtime {
             Some(WorkloadRuntime::Vm) => self
@@ -7778,14 +8024,42 @@ impl Executor for RoutingExecutor {
         self.docker.restart_kept(workload_id, consumer).await
     }
 
+    async fn unrecorded_lease(&self, workload_id: &str) -> Result<Option<String>> {
+        // As `stop` does for a workload with no record: the containers answer.
+        self.docker.unrecorded_lease(workload_id).await
+    }
+
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => self.executor_for(Some(runtime))?.stop(workload_id).await,
+            None => {
+                // No record: a VM under this workload's key may still run, so the VM executor is asked too.
+                let docker = self.docker.stop(workload_id).await;
+                let vm = match &self.vm {
+                    Some(vm) => vm.stop(workload_id).await,
+                    None => Ok(()),
+                };
+                self.no_record_answer(workload_id, docker, vm)
+            }
+        }
     }
 
     async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop_at_term(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => {
+                self.executor_for(Some(runtime))?
+                    .stop_at_term(workload_id)
+                    .await
+            }
+            None => {
+                let docker = self.docker.stop_at_term(workload_id).await;
+                let vm = match &self.vm {
+                    Some(vm) => vm.stop_at_term(workload_id).await,
+                    None => Ok(()),
+                };
+                self.no_record_answer(workload_id, docker, vm)
+            }
+        }
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -8266,13 +8540,17 @@ mod tests {
             Ok(!started.iter().any(|id| id == container_id))
         }
 
-        async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+        async fn made_for(
+            &self,
+            name: &str,
+            workload_id: &str,
+        ) -> Result<Option<String>, ExecutorError> {
             Ok(self
                 .labels
                 .lock()
                 .expect("labels lock")
                 .get(name)
-                .is_some_and(|labels| labels_of_workload(labels, workload_id)))
+                .and_then(|labels| lease_of_workload(labels, workload_id)))
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -10977,6 +11255,12 @@ mod tests {
         FixedClock::at(Some(now_unix()))
     }
 
+    /// The fake chain clock at the second the database ended. The host's time now can be a second
+    /// past it, and an anchor taken there puts the chain's date after the host's `deadline`.
+    fn chain_clock_at_the_end(deadline: i64) -> Arc<FixedClock> {
+        FixedClock::at(Some(deadline - retention_secs()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11061,7 +11345,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = host_time_chain_clock();
+        let clock = chain_clock_at_the_end(deadline);
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11366,7 +11650,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = host_time_chain_clock();
+        let clock = chain_clock_at_the_end(deadline);
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -15413,6 +15697,164 @@ mod tests {
         );
     }
 
+    /// A deploy request for `lease` that mounts the volume.
+    fn mounting(volume_id: &str, lease: u64) -> DeployRequest {
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_id = lease.to_string();
+        request.volumes = vec![agent_api::proto::VolumeAttachment {
+            volume_id: volume_id.to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+        request
+    }
+
+    fn assert_refused(result: Result<String>) {
+        let error = result.expect_err("refused").to_string();
+        assert!(
+            error.contains("does not belong to the account of this lease"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deployment_mounts_only_its_leases_consumers_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        let volume_id = Uuid::new_v4().to_string();
+        let owner = tenant(1);
+        Executor::deploy_for_tenant(&executor, mounting(&volume_id, 1), owner)
+            .await
+            .expect("the first deployment creates the volume");
+
+        // Another tenant, on the pull path: nothing is reserved or recorded.
+        let other = mounting(&volume_id, 2);
+        let other_id = other.workload_id.clone();
+        assert_refused(Executor::deploy_for_tenant(&executor, other, tenant(2)).await);
+        assert!(executor.state.workload(&other_id).is_err());
+
+        // On the push path, the consumer is the one read for the lease.
+        executor
+            .state
+            .note_lease_consumer("3", tenant(2).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&volume_id, 3)).await);
+        // With no lease verified, a volume that has an account is not mounted.
+        assert_refused(Executor::deploy(&executor, mounting(&volume_id, 4)).await);
+
+        // The owner deploys again, under another lease, on either path.
+        Executor::deploy_for_tenant(&executor, mounting(&volume_id, 5), owner)
+            .await
+            .expect("the owner's redeploy");
+        executor
+            .state
+            .note_lease_consumer("6", owner.account())
+            .expect("note");
+        Executor::deploy(&executor, mounting(&volume_id, 6))
+            .await
+            .expect("the owner's pushed redeploy");
+
+        // A deleted volume has no account left.
+        Executor::delete_volume(&executor, &Uuid::new_v4().to_string())
+            .await
+            .expect("another volume");
+        assert_eq!(
+            executor
+                .state
+                .volume_consumer(&docker_volume_name(&volume_id))
+                .expect("read"),
+            Some(owner.account())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_volume_made_before_its_account_was_recorded_goes_by_the_records() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        let [mine, unknown] = [(); 2].map(|()| Uuid::new_v4().to_string());
+        // Made with no lease verified: the volume has no account, as before.
+        Executor::deploy(&executor, mounting(&mine, 1))
+            .await
+            .expect("no lease is verified");
+        engine
+            .volumes
+            .lock()
+            .expect("volumes lock")
+            .insert(docker_volume_name(&unknown));
+        executor
+            .state
+            .note_lease_consumer("2", tenant(2).account())
+            .expect("note");
+
+        // The record's lease is not read yet: nothing is guessed.
+        executor
+            .state
+            .note_lease_consumer("3", tenant(1).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&mine, 3)).await);
+        executor
+            .state
+            .note_lease_consumer("1", tenant(1).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&mine, 2)).await);
+        Executor::deploy(&executor, mounting(&mine, 3))
+            .await
+            .expect("the account of the lease that made it");
+
+        // No record names this one.
+        assert_refused(Executor::deploy(&executor, mounting(&unknown, 3)).await);
+        Executor::deploy(&executor, mounting(&unknown, 9))
+            .await
+            .expect("with no lease verified, as before");
+    }
+
+    #[tokio::test]
+    async fn a_record_of_another_chain_gives_a_volume_no_account() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let volume_id = Uuid::new_v4().to_string();
+        engine
+            .volumes
+            .lock()
+            .expect("volumes lock")
+            .insert(docker_volume_name(&volume_id));
+        let deployment = |genesis: [u8; 32]| {
+            let state = open_local_state(directory.path());
+            state.bind_chain(genesis).expect("bind");
+            let settings = ExecutorSettings {
+                max_workloads: 8,
+                ..Default::default()
+            };
+            DockerExecutor::with_engine(engine.clone(), state, settings).expect("executor")
+        };
+        {
+            // Lease 5 of the first chain mounted the volume.
+            let executor = deployment([0xaa; 32]);
+            let (mut record, _) = executor
+                .deployment(&mounting(&volume_id, 5))
+                .expect("record");
+            record.phase = WorkloadPhase::Stopped;
+            executor
+                .state
+                .reserve_workload(&record, 8)
+                .expect("reserve");
+            executor
+                .state
+                .note_lease_consumer("5", tenant(1).account())
+                .expect("note");
+        }
+        // Lease 5 of the second chain is somebody else's.
+        let executor = deployment([0xbb; 32]);
+        assert_eq!(executor.state.lease_consumer("5").expect("read"), None);
+        executor
+            .state
+            .note_lease_consumer("5", tenant(2).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&volume_id, 5)).await);
+    }
+
     #[tokio::test]
     async fn delete_volume_is_idempotent_for_an_unknown_volume() {
         // ADR-034 §6 / agent.proto's DeleteVolumeRequest doc comment: a
@@ -16909,12 +17351,52 @@ mod tests {
             HashMap::from([
                 ("openinfra.managed".to_string(), managed.to_string()),
                 (WORKLOAD_ID_LABEL.to_string(), id.to_string()),
+                ("openinfra.lease_id".to_string(), "7".to_string()),
             ])
         };
-        assert!(labels_of_workload(&labels("true", "w"), "w"));
-        assert!(!labels_of_workload(&labels("false", "w"), "w"));
-        assert!(!labels_of_workload(&labels("true", "x"), "w"));
-        assert!(!labels_of_workload(&HashMap::new(), "w"));
+        assert_eq!(
+            lease_of_workload(&labels("true", "w"), "w").as_deref(),
+            Some("7")
+        );
+        assert_eq!(lease_of_workload(&labels("false", "w"), "w"), None);
+        assert_eq!(lease_of_workload(&labels("true", "x"), "w"), None);
+        assert_eq!(lease_of_workload(&HashMap::new(), "w"), None);
+    }
+
+    /// The lease of a container that no record names comes from its labels, only for its own
+    /// workload, so that a stop under another lease is refused.
+    #[tokio::test]
+    async fn an_unrecorded_workload_has_the_lease_of_its_container() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload_id = Uuid::new_v4().to_string();
+        let name = format!("openinfra-{workload_id}");
+        assert_eq!(
+            executor.unrecorded_lease(&workload_id).await.expect("read"),
+            None
+        );
+        observed(&engine, &name, true);
+        labelled(&engine, &name, &workload_id);
+        engine
+            .labels
+            .lock()
+            .expect("labels")
+            .get_mut(&name)
+            .expect("labelled")
+            .insert("openinfra.lease_id".to_string(), "7".to_string());
+        assert_eq!(
+            executor
+                .unrecorded_lease(&workload_id)
+                .await
+                .expect("read")
+                .as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            executor.unrecorded_lease("postgres-1").await.expect("read"),
+            None
+        );
     }
 
     /// ADR-028 §4 "duplicate command" acceptance test, unknown-workload
@@ -20358,7 +20840,7 @@ mod routing_tests {
     }
 
     #[tokio::test]
-    async fn stop_and_status_for_an_unknown_workload_default_to_docker() {
+    async fn stop_for_an_unknown_workload_asks_docker_and_the_vm_executor() {
         let directory = tempfile::tempdir().expect("dir");
         let state = Arc::new(LocalState::open(directory.path()).expect("state"));
         let docker = Arc::new(FakeExecutor::default());
@@ -20371,7 +20853,89 @@ mod routing_tests {
             .expect("stop of an unknown id");
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
-        assert!(vm.stopped.lock().expect("lock").is_empty());
+        // A VM under the id's key may run although its record is lost, so the VM executor is asked too.
+        assert_eq!(vm.stopped.lock().expect("lock").len(), 1);
+    }
+
+    /// With the VM option off, agent-cli binds no VM executor yet: the late one answers `VmDisabled`.
+    /// A stop with no record must then answer as Docker does (as on main), not fail.
+    #[tokio::test]
+    async fn a_stop_with_no_record_succeeds_when_the_vm_option_is_off() {
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state);
+
+        router
+            .stop("never-heard-of-this-workload")
+            .await
+            .expect("stop");
+        router
+            .stop_at_term("never-heard-of-this-workload")
+            .await
+            .expect("stop at term");
+        assert_eq!(docker.stopped.lock().expect("lock").len(), 2);
+    }
+
+    /// With no VM settings recorded, the router looks in the Agent's configured VM folder.
+    #[tokio::test]
+    async fn a_stop_with_no_record_looks_in_the_configured_vm_folder() {
+        let directory = tempfile::tempdir().expect("dir");
+        let vm_folder = directory.path().join("configured-vms");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state)
+            .with_vm_folder(vm_folder.clone());
+        let orphan = "orphan-in-the-configured-folder";
+        crate::vm::write_name_file_for_tests(&vm_folder, orphan);
+
+        assert!(
+            router.stop(orphan).await.is_err(),
+            "an orphan VM in the configured folder is not answered as stopped"
+        );
+    }
+
+    /// A VM that ran once and is stopped leaves a record, but no VM under its key: the stop with no
+    /// record of another workload still answers as Docker does.
+    #[tokio::test]
+    async fn a_stopped_vm_record_does_not_fail_a_stop_with_no_record() {
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state.clone());
+        let vm_record = agent_core::local_state::WorkloadRecord {
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: Uuid::new_v4().to_string(),
+            lease_id: Uuid::new_v4().to_string(),
+            image: "registry.example/image:tag".to_string(),
+            spec_hash: [0u8; 32],
+            container_id: None,
+            vm_handle: Some("oinfra00000001".to_string()),
+            runtime: agent_core::local_state::WorkloadRuntime::Vm,
+            phase: agent_core::local_state::WorkloadPhase::Stopped,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: None,
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        };
+        state.reserve_workload(&vm_record, 1).expect("record");
+
+        router
+            .stop("never-heard-of-this-workload")
+            .await
+            .expect("a stopped VM record is no VM under another key");
     }
 }
 
@@ -20905,5 +21469,69 @@ mod docker_room_guide_tests {
             docker_room_needed(2 << 30, 1 << 30),
             (2 << 30) + 4 * one_pull + (1 << 30)
         );
+    }
+}
+
+#[cfg(test)]
+mod subnet_docker_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon: it makes a network and a container, then removes them"]
+    async fn a_containers_subnet_is_read_back_from_docker() {
+        let engine = BollardEngine::connect().expect("the Docker daemon");
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let network = format!("oi-subnet-{tag}");
+        let container = format!("oi-subnet-{tag}-c");
+        engine
+            .docker
+            .create_network(CreateNetworkOptions {
+                name: network.clone(),
+                driver: "bridge".to_string(),
+                ipam: bollard::models::Ipam {
+                    config: Some(vec![bollard::models::IpamConfig {
+                        subnet: Some("10.250.7.0/24".to_string()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("the test network");
+        let made = engine
+            .docker
+            .create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: container.clone(),
+                    ..Default::default()
+                }),
+                bollard::container::Config {
+                    image: Some("alpine:3.20".to_string()),
+                    cmd: Some(vec!["sleep".to_string(), "60".to_string()]),
+                    host_config: Some(bollard::models::HostConfig {
+                        network_mode: Some(network.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let subnet = match made {
+            Ok(_) => engine.container_tenant_subnet(&container).await,
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        };
+        let _ = engine
+            .docker
+            .remove_container(
+                &container,
+                Some(bollard::container::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let _ = engine.docker.remove_network(&network).await;
+        assert_eq!(subnet.expect("the subnet"), "10.250.7.0/24");
     }
 }
