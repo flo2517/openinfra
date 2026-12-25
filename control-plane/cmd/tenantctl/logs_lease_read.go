@@ -347,9 +347,9 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []strin
 		}
 		report.HeadHeight = newestHeight(heads)
 		if len(headGaps) > 0 {
-			incomplete = append(incomplete, fmt.Sprintf("%s: progress not checked, the nodes did not serve their heads: %s", label, strings.Join(headGaps, ", ")))
-			continue
+			incomplete = append(incomplete, fmt.Sprintf("%s: the nodes did not serve their heads: %s; progress is saved with the others' heads and the nodes are named", label, strings.Join(headGaps, ", ")))
 		}
+		report.SilentNodes = headGaps
 		if err := applyProgress(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr); err != nil {
 			hard = keepFirst(hard, err)
 		}
