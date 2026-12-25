@@ -29,7 +29,9 @@ use agent_core::local_state::LocalState;
 use agent_executor::LeaseContainers;
 use tracing::{info, warn};
 
-use crate::lease_records::{local_lease_ids, publish_relay_endpoints};
+use crate::lease_records::{
+    clear_no_free_port, local_lease_ids, note_no_free_port, publish_relay_endpoints,
+};
 
 pub const PORT_RANGE_ENV: &str = "OPENINFRA_AGENT_INGRESS_PORT_RANGE";
 pub const PUBLIC_IP_ENV: &str = "OPENINFRA_AGENT_INGRESS_PUBLIC_IP";
@@ -403,6 +405,7 @@ pub fn spawn(
                 let fetched = match outcome {
                     Ok(Some(fetched)) => fetched,
                     Ok(None) => {
+                        clear_no_free_port(lease);
                         if let Err(e) = end_lease(lease, &relay, &mut ports, &mut floors) {
                             warn!(lease, error = %e, "ingress: the ended lease could not be cleared");
                         }
@@ -445,6 +448,16 @@ pub fn spawn(
                     Ok(plan) => {
                         // Each refusal is said once per lease, not on every pass (the reason
                         // is kept until the lease is given a new one).
+                        let range = format!("{}-{}", config.range.low, config.range.high);
+                        if plan
+                            .refused
+                            .iter()
+                            .any(|why| why.ends_with(&PortError::Exhausted.to_string()))
+                        {
+                            note_no_free_port(lease, &range);
+                        } else {
+                            clear_no_free_port(lease);
+                        }
                         for why in plan.refused {
                             if !said.insert((lease, why.clone())) {
                                 continue;
@@ -452,7 +465,7 @@ pub fn spawn(
                             if why.ends_with(&PortError::Exhausted.to_string()) {
                                 warn!(
                                     lease,
-                                    range = format!("{}-{}", config.range.low, config.range.high),
+                                    range = %range,
                                     "ingress: the lease has no published port: {why}; no endpoint is given to it, and its order should have been refused at acceptance"
                                 );
                             } else {

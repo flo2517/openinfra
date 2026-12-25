@@ -86,6 +86,32 @@ pub fn publish_relay_endpoints(
     let _ = RELAY_ENDPOINTS.set(Box::new(source));
 }
 
+/// The leases the ingress pass could not give a published port, with the range it searched. Set by
+/// the pass, cleared when the lease gets one; it names the cause in the lease record's skip reason.
+static NO_FREE_PORT: std::sync::Mutex<BTreeMap<u64, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Records that the range `range` has no free port for `lease`.
+pub fn note_no_free_port(lease: u64, range: &str) {
+    if let Ok(mut m) = NO_FREE_PORT.lock() {
+        m.insert(lease, range.to_string());
+    }
+}
+
+/// Clears the note for `lease` once it has a port, or its lease has ended.
+pub fn clear_no_free_port(lease: u64) {
+    if let Ok(mut m) = NO_FREE_PORT.lock() {
+        m.remove(&lease);
+    }
+}
+
+fn no_free_port_range(lease: u64) -> Option<String> {
+    NO_FREE_PORT
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&lease).cloned())
+}
+
 /// A lease the relay serves is signed as version 2: the relay's `public_ip:P`, its port, and C
 /// (ADR-069 Amendment 5). The others keep the Agent's own endpoint, as version 1.
 fn served_by_relay(spec: &mut LeaseSpec, endpoint: Option<(String, u16)>) {
@@ -250,11 +276,19 @@ async fn run(
         });
         for (lease, endpoint) in &skipped_now {
             if logged_skip.get(lease) != Some(endpoint) {
-                warn!(
-                    lease = *lease,
-                    endpoint = %endpoint,
-                    "lease record: skipped: the lease has no relay endpoint and the advertised endpoint is not a literal address:port, so no record can name it; the record is not renewed (logged once until it changes)"
-                );
+                if let Some(range) = no_free_port_range(*lease) {
+                    warn!(
+                        lease = *lease,
+                        range = %range,
+                        "lease record: skipped: no free port is left in the published range {range}; the lease has no endpoint, and a port stays reserved one hour after a lease ends, so the range needs one more port per lease kept in that hour"
+                    );
+                } else {
+                    warn!(
+                        lease = *lease,
+                        endpoint = %endpoint,
+                        "lease record: skipped: the lease has no relay endpoint and the advertised endpoint is not a literal address:port, so no record can name it; the record is not renewed (logged once until it changes)"
+                    );
+                }
                 logged_skip.insert(*lease, endpoint.clone());
             }
         }
