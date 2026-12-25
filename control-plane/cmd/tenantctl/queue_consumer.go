@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 
 	"github.com/openinfra/network/internal/queueentry"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -56,6 +57,38 @@ type owedAck struct {
 type consumerEntry struct {
 	Sequence  uint64 `json:"sequence"`
 	EntryHash string `json:"entry_hash"`
+}
+
+// holdsNothing reports a record that names only its queue and producer: nothing acknowledged, nothing delivered, nothing
+// owed, no quorum flag (QG243).
+func (r consumerRecord) holdsNothing() bool {
+	c := r
+	c.QueueID, c.ProducerKey, c.Owed = "", "", nil
+	return reflect.DeepEqual(c, consumerRecord{})
+}
+
+// requireRecordAfterRotation refuses a read or an ack with a keystore that a rotation made when that keystore has no
+// read record: a new record would forget what was acknowledged and the quorum. The refusal names the missing file.
+// --first-read says this queue has never been read with this keystore (QG243).
+func requireRecordAfterRotation(walletPath, recPath string, firstRead bool) error {
+	if firstRead {
+		return nil
+	}
+	_, err := os.Stat(recPath)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	marker, err := readRotationMarker(walletPath)
+	if err != nil {
+		return err
+	}
+	if marker == nil {
+		return nil
+	}
+	return fmt.Errorf("refused: there is no read record for this queue at %s, and this keystore came from a rotation. Move the record from the old keystore (keys rotate names it), or pass --first-read if this queue has never been read with this keystore", recPath)
 }
 
 // consumerRecordPath names the record beside the wallet, per queue, as the

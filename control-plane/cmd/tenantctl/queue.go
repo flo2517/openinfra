@@ -36,6 +36,8 @@ import (
 const queueFullMethodPrefix = "/openinfra.queue.v1.QueueService/"
 
 type queueFlags struct {
+	// firstRead lets a read or ack with a keystore that a rotation made start a new read record (QG243).
+	firstRead bool
 	// signChainURL, set on the replicas-file path, is the chain whose finalized head gives the account and the key
 	// in force for each call (ADR-067 rotation). Empty: the signing key is the account, as before.
 	signChainURL  string
@@ -149,6 +151,7 @@ func runQueueReceive(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue receive", flag.ContinueOnError)
 	var f queueFlags
 	registerQueueFlags(fs, &f)
+	fs.BoolVar(&f.firstRead, "first-read", false, "this queue has never been read with this keystore: start a new read record (a keystore a rotation made needs its record moved first)")
 	visibility := fs.Uint64("visibility-blocks", 10, "blocks a received message stays hidden")
 	maxReceives := fs.Uint64("max-receives", 3, "receives before the message is dead-lettered")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
@@ -197,6 +200,11 @@ func runQueueReceive(args []string, out io.Writer) error {
 	}
 	var sk *hybridkem.PrivateKey
 	var pinned []byte
+	if open && src.bundlePath == "" {
+		if err := requireRecordAfterRotation(f.wallet, consumerRecordPath(f.wallet, queueBytes), f.firstRead); err != nil {
+			return err
+		}
+	}
 	if open {
 		// Read the keys before the node is asked: a bad key file refuses first.
 		if sk, err = readConsumerPrivateKey(*consumerPrivate); err != nil {
@@ -275,6 +283,7 @@ func runQueueAck(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue ack", flag.ContinueOnError)
 	var f queueFlags
 	registerQueueFlags(fs, &f)
+	fs.BoolVar(&f.firstRead, "first-read", false, "this queue has never been read with this keystore: start a new read record (a keystore a rotation made needs its record moved first)")
 	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
 	deadLetter := fs.Bool("dead-letter", false, "settle the opened sequence as a dead letter instead of acknowledging it (ADR-060 Amendment 7); single-node only")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
@@ -322,6 +331,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	// Only an entry this consumer opened (and verified against its record) can
 	// be acknowledged. The check comes before the node is asked.
 	recPath := consumerRecordPath(f.wallet, queueBytes)
+	if err := requireRecordAfterRotation(f.wallet, recPath, f.firstRead); err != nil {
+		return err
+	}
 	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
 	if err != nil {
 		return err
