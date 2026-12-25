@@ -4157,6 +4157,101 @@ mod caller_tests {
         assert!(crashed_runs > 0, "the loop stopped at least one run");
     }
 
+    /// DP20: a database withdrawn before it ran had its volume removed, so a redelivery of the same spec
+    /// places it again. Nothing is answered as placed when nothing exists.
+    #[tokio::test]
+    async fn dp20_a_withdrawn_database_that_never_ran_is_placed_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp20-a");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([38u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-dp20a",
+            LEASE_END,
+            [0x38u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_ok(), "{:?}", first.err());
+        withdraw(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            &tenant,
+            "lease-dp20a",
+        )
+        .await
+        .expect("the withdraw");
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-dp20a",
+            LEASE_END,
+            [0x38u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            again.is_ok(),
+            "a withdrawn database with nothing behind it is placed again: {:?}",
+            again.err()
+        );
+    }
+
+    /// DP20: a database withdrawn after it ran keeps its volume, so a redelivery is refused, not served again.
+    #[tokio::test]
+    async fn dp20_a_withdrawn_database_that_ran_is_not_served_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp20-b");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([39u8; 32]);
+        let _ = placed_and_running(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            tenant,
+            "lease-dp20b",
+            7,
+        )
+        .await;
+        withdraw(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            &tenant,
+            "lease-dp20b",
+        )
+        .await
+        .expect("the withdraw");
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-dp20b",
+            LEASE_END,
+            [0x39u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            again.is_err(),
+            "a database that ran and was withdrawn is not served again: {:?}",
+            again.ok().map(|o| o.is_some())
+        );
+    }
+
     fn wipes(engine: &FakeEngine) -> usize {
         engine
             .calls

@@ -324,7 +324,13 @@ pub async fn place_with_material(
                     })?;
                     return Ok(Some((instance, fence)));
                 }
-                Recovered::Fresh => {}
+                // DP20: placed again as new, the record is written as new too, so the setup's own
+                // re-check reads Provisioning, not the phase the withdraw left.
+                Recovered::Fresh => {
+                    path.state.store_workload(&record).map_err(|error| {
+                        PgError::Refused(format!("the database is not recorded: {error}"))
+                    })?;
+                }
             }
         }
     }
@@ -476,11 +482,13 @@ async fn recover_unfinished(
         .await
         .map_err(PgError::Engine)?;
     // The container id as the Agent stored it. The record passed in is the new one, with no id yet.
-    let stored_container = path
+    let stored = path
         .state
         .workload(&record.workload_id)
-        .map_err(state_error)?
-        .container_id;
+        .map_err(state_error)?;
+    let stored_container = stored.container_id;
+    // DP20: a database its withdraw ended keeps that phase; a retry is answered as placed, not served again.
+    let withdrawn = stored.phase == WorkloadPhase::Stopped;
     let setup =
         match path
             .state
@@ -500,7 +508,7 @@ async fn recover_unfinished(
         };
     // FS15 (b): a completed setup whose serving container id was never stored goes on to the
     // marker check and the serve below. A stored id means the database is already served.
-    if setup.complete && stored_container.is_some() {
+    if setup.complete && (stored_container.is_some() || withdrawn) {
         return Err(PgError::AlreadyPlaced);
     }
     let marker_read = if volume_present {
@@ -687,6 +695,10 @@ pub async fn withdraw(
         path.state
             .forget_container_created(&id)
             .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
+        // DP20: the volume is gone, so the setup record goes with it; a retry places it again as new.
+        path.state.forget_setup_record(&id).map_err(|error| {
+            PgError::Refused(format!("the setup record is not cleared: {error}"))
+        })?;
     }
     // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
     // the CA key goes with the database, at its withdraw.
