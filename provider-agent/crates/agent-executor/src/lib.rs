@@ -358,6 +358,16 @@ pub trait ContainerEngine: Send + Sync {
             "this engine cannot read the users of an image".to_string(),
         ))
     }
+    /// The primary gid of a user of an image. `None` when the image has no such user. The default refuses.
+    async fn image_user_gid(
+        &self,
+        _image: &str,
+        _user: &str,
+    ) -> Result<Option<u32>, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read the users of an image".to_string(),
+        ))
+    }
     /// Removes the quota volumes a workload's containers left behind: a
     /// container removed by someone else does not take them with it.
     async fn remove_workload_volumes(&self, _workload_id: &str) -> Result<(), ExecutorError> {
@@ -1733,6 +1743,14 @@ impl BollardEngine {
     /// so nothing of the tenant's image runs. A missing user is `None`. A symlink, a file over
     /// 64 KiB, a non-text file, or a user name on two lines is refused.
     async fn read_image_user(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok(self.read_image_ids(image, user).await?.map(|(uid, _)| uid))
+    }
+
+    async fn read_image_ids(
+        &self,
+        image: &str,
+        user: &str,
+    ) -> Result<Option<(u32, u32)>, ExecutorError> {
         let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
         if user.is_empty()
             || !user
@@ -1795,7 +1813,7 @@ impl BollardEngine {
                     ));
                 }
             }
-            passwd_uid(&bytes, user).map_err(ExecutorError::Engine)
+            passwd_ids(&bytes, user).map_err(ExecutorError::Engine)
         };
         let outcome = tokio::time::timeout(Duration::from_secs(30), outcome)
             .await
@@ -2308,6 +2326,10 @@ impl ContainerEngine for BollardEngine {
 
     async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         self.read_image_user(image, user).await
+    }
+
+    async fn image_user_gid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok(self.read_image_ids(image, user).await?.map(|(_, gid)| gid))
     }
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -8418,7 +8440,13 @@ const PASSWD_ARCHIVE_LIMIT: usize = 64 * 1024 + 2 * 512;
 /// Parses the single-file tar that Docker returns for `/etc/passwd` and finds the user's uid.
 /// `Ok(None)` when the user is not listed; an error for a link, a non-regular entry, an oversized
 /// or non-text file, or a user listed on more than one line.
+#[cfg(test)]
 fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
+    passwd_ids(archive, user).map(|ids| ids.map(|(uid, _)| uid))
+}
+
+/// The uid and primary gid of a user in the image's passwd file.
+fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> {
     if archive.len() < 512 {
         return Err("the passwd archive is truncated".to_string());
     }
@@ -8446,7 +8474,7 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
         .get(512..512 + size)
         .ok_or_else(|| "the passwd archive is truncated".to_string())?;
     let text = std::str::from_utf8(data).map_err(|_| "the passwd file is not text".to_string())?;
-    let mut found: Option<u32> = None;
+    let mut found: Option<(u32, u32)> = None;
     let mut lines = 0;
     for line in text.lines() {
         let mut fields = line.split(':');
@@ -8458,7 +8486,11 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
             .nth(1)
             .and_then(|field| field.parse::<u32>().ok())
             .ok_or_else(|| "the passwd line has no numeric uid".to_string())?;
-        found = Some(uid);
+        let gid = fields
+            .next()
+            .and_then(|field| field.parse::<u32>().ok())
+            .ok_or_else(|| "the passwd line has no numeric gid".to_string())?;
+        found = Some((uid, gid));
     }
     match lines {
         0 => Ok(None),

@@ -400,10 +400,14 @@ pub async fn run_setup(
     let failure = match &status {
         Ok(Some(code)) if *code != 0 => Some((
             *code,
-            engine
-                .log_tail(&setup_id, 40)
-                .await
-                .unwrap_or_else(|error| format!("(logs unavailable: {error})")),
+            format!(
+                "run as {}\n{}",
+                setup.user.as_deref().unwrap_or("the image's default user"),
+                engine
+                    .log_tail(&setup_id, 40)
+                    .await
+                    .unwrap_or_else(|error| format!("(logs unavailable: {error})")),
+            ),
         )),
         _ => None,
     };
@@ -461,18 +465,28 @@ pub struct PreparedDatabase {
     pub owner_uid: u32,
 }
 
-/// The user a database container runs as, from the image's postgres user read by its numeric id. Its
+/// The user a database container runs as, from the image's postgres user read by its numeric ids. Its
 /// entrypoint then skips the root-only steps, so no container needs a capability. Root is refused.
-pub(crate) fn run_as(uid: Option<u32>) -> Result<String, PgError> {
-    match uid {
-        Some(0) => Err(PgError::Refused(
+pub(crate) fn run_as(ids: Option<(u32, u32)>) -> Result<String, PgError> {
+    match ids {
+        Some((0, _)) | Some((_, 0)) => Err(PgError::Refused(
             "the image's postgres user is root: nothing is created".into(),
         )),
-        Some(uid) => Ok(format!("{uid}:{uid}")),
+        Some((uid, gid)) => Ok(format!("{uid}:{gid}")),
         None => Err(PgError::Refused(
             "the image has no postgres user: nothing is created".into(),
         )),
     }
+}
+
+/// The run-as user of an image's postgres user, read by both ids. A missing id refuses.
+pub(crate) async fn database_run_as(
+    engine: &dyn ContainerEngine,
+    image: &str,
+) -> Result<String, PgError> {
+    let uid = engine.image_user_uid(image, DATABASE_SERVER_USER).await?;
+    let gid = engine.image_user_gid(image, DATABASE_SERVER_USER).await?;
+    run_as(uid.zip(gid))
 }
 
 /// Runs the setup of a prepared database. The init folder is erased whatever the outcome.
@@ -795,7 +809,7 @@ pub(crate) async fn create_database_stepped<'a>(
         .ok_or_else(|| {
             PgError::Refused("the image has no postgres user: nothing is created".into())
         })?;
-    let run_as = run_as(Some(server_uid))?;
+    let run_as = database_run_as(engine, &spec.image).await?;
     let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
     // DP103: the access file names the subnet Docker gave the tenant's network, read back from the network.
@@ -1358,8 +1372,8 @@ mod run_as_tests {
 
     #[test]
     fn a_database_runs_as_its_numeric_image_uid_and_never_as_root() {
-        assert_eq!(run_as(Some(999)).unwrap(), "999:999");
-        assert!(run_as(Some(0)).is_err(), "root is refused");
+        assert_eq!(run_as(Some((999, 999))).unwrap(), "999:999");
+        assert!(run_as(Some((0, 999))).is_err(), "root is refused");
         assert!(
             run_as(None).is_err(),
             "an image with no postgres user is refused"

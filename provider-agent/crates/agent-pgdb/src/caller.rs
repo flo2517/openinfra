@@ -486,12 +486,9 @@ async fn existing_database(
         Err(error) => return PgError::Engine(error),
     };
     let volume = spec.volume_name.clone();
-    let run_as = match engine.image_user_uid(&spec.image, "postgres").await {
-        Ok(uid) => match crate::run_as(uid) {
-            Ok(run_as) => run_as,
-            Err(error) => return error,
-        },
-        Err(error) => return PgError::Engine(error),
+    let run_as = match crate::database_run_as(engine, &spec.image).await {
+        Ok(run_as) => run_as,
+        Err(error) => return error,
     };
     let check = marker::check_spec(
         &spec.image,
