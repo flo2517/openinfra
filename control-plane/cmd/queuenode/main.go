@@ -172,7 +172,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
-	tlsServer, tlsLeaf, tlsSet, err := nodeTLS(signerAll, certAll, genesis, bundleByQueue, presentKey)
+	tlsServer, tlsSt, err := nodeTLS(signerAll, certAll, genesis, bundleByQueue)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		wiring = &repairWiring{genesis: genesis, provider: provider, signer: signer, certRaw: certRaw,
 			bundles: bundleByQueue, peerAddrs: peerAddrs, presentKey: presentKey,
 			head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{},
-			tlsLeaf: tlsLeaf, tlsSet: tlsSet}
+			tls: tlsSt}
 		auto = &queuenode.AutoRepair{Log: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
 		auto.Repairer = func(queueID []byte, producer [32]byte) (*queuenode.Repairer, error) {
 			return wiring.repairer(auto.Store, queueID, producer)
@@ -231,6 +231,11 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	if *sweepEvery > 0 {
 		go sweepLoop(store, *sweepEvery, out, stop)
+	}
+	if tlsSt != nil && signerAll != nil {
+		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
+			logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop
 	return nil

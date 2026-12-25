@@ -85,6 +85,29 @@ func CheckPin(path string, genesis [32]byte, provider []byte, pub []byte, accept
 	return writePin(path, file)
 }
 
+// PinnedKey returns the composite key pinned for (genesis, provider) at path, and found false when there is none.
+// It reads the pin only; a caller that needs the pin to be checked uses CheckPin.
+func PinnedKey(path string, genesis [32]byte, provider []byte) ([]byte, bool, error) {
+	pinMu.Lock()
+	defer pinMu.Unlock()
+	file, found, err := readPin(path)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	genesisHex := hex.EncodeToString(genesis[:])
+	providerHex := hex.EncodeToString(provider)
+	for _, entry := range file.Pins {
+		if entry.GenesisHex == genesisHex && entry.ProviderAccountHex == providerHex {
+			key, err := hex.DecodeString(entry.CompositePublicKeyHex)
+			if err != nil {
+				return nil, false, fmt.Errorf("key pin %s: %w", path, err)
+			}
+			return key, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
 // readPin returns the pin file, or found false when there is none yet. A file in the old
 // single-key format is migrated only when its key is the one just verified: then it is
 // this provider's key on this chain. Any other old file is refused.

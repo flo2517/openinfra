@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openinfra/network/internal/queuenode"
@@ -23,9 +24,11 @@ import (
 // repairWiring is what a repairer needs from the program: the replica sets from the owners'
 // bundles, the peers' addresses, this node's key and certificate, and the present-key reader.
 type repairWiring struct {
-	genesis    [32]byte
-	provider   [32]byte
-	signer     *queuereplica.NodeSigner
+	genesis  [32]byte
+	provider [32]byte
+	signer   *queuereplica.NodeSigner
+	// certMu guards certRaw, which the reloader swaps on a renewal.
+	certMu     sync.RWMutex
 	certRaw    []byte
 	bundles    map[string]*queueregistry.Bundle // by queue id, hex
 	peerAddrs  map[[32]byte]string              // provider -> address
@@ -33,10 +36,29 @@ type repairWiring struct {
 	head       func() (uint64, error)
 	clients    map[[32]byte]*queuenode.GRPCPeer
 	clientMu   sync.Mutex // QG136: the behind check and the repair loop dial peers at the same time
-	// tlsLeaf and tlsSet are the node's TLS material for peers off loopback (ADR-084 Amendment 3): the leaf
-	// the node presents, and the union of the replica sets its bundles name. Nil when the node has no key.
-	tlsLeaf *tls.Certificate
-	tlsSet  [][32]byte
+	// tls is the node's TLS material for peers off loopback (ADR-084 Amendment 3). Nil when the node has no key.
+	tls *tlsState
+}
+
+// tlsState is the node's TLS material: the leaf it presents (renewed in place) and the union of the
+// replica sets its bundles name.
+type tlsState struct {
+	leaf atomic.Pointer[tls.Certificate]
+	set  [][32]byte
+}
+
+// cert returns the replica certificate the repair signs with now.
+func (w *repairWiring) cert() []byte {
+	w.certMu.RLock()
+	defer w.certMu.RUnlock()
+	return w.certRaw
+}
+
+// setCert replaces the replica certificate after a renewal has been checked.
+func (w *repairWiring) setCert(raw []byte) {
+	w.certMu.Lock()
+	defer w.certMu.Unlock()
+	w.certRaw = raw
 }
 
 // parsePeers reads --repair-peer flags: provider_hex=host:port.
@@ -68,7 +90,7 @@ func (w *repairWiring) repairer(store *queuestore.Store, queueID []byte, produce
 	if len(b.Replicas) == 0 {
 		return nil, errors.New("repair: the bundle does not list its replicas")
 	}
-	if w.signer == nil || len(w.certRaw) == 0 {
+	if w.signer == nil || len(w.cert()) == 0 {
 		return nil, errors.New("repair: the node needs its node key and certificate")
 	}
 	var set [][]byte
@@ -101,7 +123,7 @@ func (w *repairWiring) repairer(store *queuestore.Store, queueID []byte, produce
 		},
 		Producers:  producers,
 		Head:       w.head,
-		CallerCert: w.certRaw,
+		CallerCert: w.cert(),
 	}, nil
 }
 
@@ -117,13 +139,13 @@ func (w *repairWiring) client(p [32]byte, addr string) (*queuenode.GRPCPeer, err
 	if localAddress(addr) {
 		c, err = queuenode.DialGRPCPeer(addr, p, w.signer.PrivateKey(), w.genesis)
 	} else {
-		if w.tlsLeaf == nil {
+		if w.tls == nil {
 			return nil, fmt.Errorf("repair peer %s: an address off loopback needs the node's key and replica certificate (TLS)", addr)
 		}
 		pp := p
 		// QG124: no client certificate is presented; the replica certificate travels in each signed message.
 		creds := queuetls.NewCredentials(nil, queuetls.Expect{
-			Genesis: w.genesis, ReplicaSet: w.tlsSet, Provider: &pp,
+			Genesis: w.genesis, ReplicaSet: w.tls.set, Provider: &pp,
 			PresentKey: func(k [32]byte) ([32]byte, error) { return w.presentKey(context.Background(), k) },
 			Now:        time.Now,
 		}, 0)
@@ -170,21 +192,19 @@ func localAddress(addr string) bool {
 }
 
 // nodeTLS builds the node's TLS material from its node key and replica certificate (ADR-084 Amendment 3):
-// the listener's configuration, the leaf the node presents to other replicas, and the union of the
-// replica sets its bundles name. The handshake checks a peer's replica certificate against that union;
-// the repair handler still checks the queue's own set per call. Nil values when there is no key.
-func nodeTLS(signer *queuereplica.NodeSigner, certRaw []byte, genesis [32]byte, bundles map[string]*queueregistry.Bundle,
-	presentKey func(context.Context, [32]byte) ([32]byte, error)) (*tls.Config, *tls.Certificate, [][32]byte, error) {
+// the listener's configuration, which takes the leaf current at each handshake, and that leaf's state.
+// The handshake checks nothing about the client. Nil values when there is no key.
+func nodeTLS(signer *queuereplica.NodeSigner, certRaw []byte, genesis [32]byte, bundles map[string]*queueregistry.Bundle) (*tls.Config, *tlsState, error) {
 	if signer == nil || len(certRaw) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	rc, err := queuereplica.ParseCertificate(certRaw)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("--certificate-file: %w", err)
+		return nil, nil, fmt.Errorf("--certificate-file: %w", err)
 	}
 	leaf, err := queuetls.Leaf(signer.PrivateKey(), rc)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	var set [][32]byte
 	seen := map[[32]byte]bool{}
@@ -196,10 +216,7 @@ func nodeTLS(signer *queuereplica.NodeSigner, certRaw []byte, genesis [32]byte, 
 			}
 		}
 	}
-	e := queuetls.Expect{
-		Genesis: genesis, ReplicaSet: set,
-		PresentKey: func(p [32]byte) ([32]byte, error) { return presentKey(context.Background(), p) },
-		Now:        time.Now,
-	}
-	return queuetls.ServerConfig(leaf, e), &leaf, set, nil
+	st := &tlsState{set: set}
+	st.leaf.Store(&leaf)
+	return queuetls.ReloadingServerConfig(st.leaf.Load), st, nil
 }

@@ -7463,6 +7463,123 @@ impl Executor for DockerExecutor {
     }
 }
 
+/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
+/// retries the VM backend at each pass, and sets it here when it comes up.
+#[derive(Clone, Default)]
+pub struct LateVmExecutor {
+    slot: Arc<std::sync::RwLock<Option<Arc<dyn Executor>>>>,
+}
+
+impl LateVmExecutor {
+    /// Binds the VM executor; from now on VM requests reach it.
+    pub fn set(&self, vm: Arc<dyn Executor>) {
+        if let Ok(mut slot) = self.slot.write() {
+            *slot = Some(vm);
+        }
+    }
+
+    /// Whether a VM executor is bound (the VM backend has started).
+    pub fn is_up(&self) -> bool {
+        self.slot.read().map(|slot| slot.is_some()).unwrap_or(false)
+    }
+
+    fn inner(&self) -> Result<Arc<dyn Executor>> {
+        self.slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| ExecutorError::VmDisabled.into())
+    }
+}
+
+#[async_trait]
+impl Executor for LateVmExecutor {
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        match self.inner() {
+            Ok(vm) => vm.begin_deploy(req).await,
+            Err(error) => {
+                let refused: DeployFinish =
+                    Box::pin(async move { Err::<String, anyhow::Error>(error) });
+                refused
+            }
+        }
+    }
+
+    async fn deploy(&self, req: DeployRequest) -> Result<String> {
+        self.inner()?.deploy(req).await
+    }
+
+    async fn deploy_for_tenant(&self, req: DeployRequest, tenant: TenantAccount) -> Result<String> {
+        self.inner()?.deploy_for_tenant(req, tenant).await
+    }
+
+    async fn attach_managed_container(
+        &self,
+        req: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        self.inner()?
+            .attach_managed_container(req, tenant, container_id)
+            .await
+    }
+
+    async fn check_deploy(&self, req: &DeployRequest) -> Result<()> {
+        self.inner()?.check_deploy(req).await
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        match self.inner() {
+            Ok(vm) => vm.refused_for_good(error),
+            Err(_) => true,
+        }
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        self.inner()?.restart_kept(workload_id, consumer).await
+    }
+
+    async fn stop(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop_at_term(workload_id).await
+    }
+
+    async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
+        self.inner()?.get_status(workload_id).await
+    }
+
+    async fn usage_summary(
+        &self,
+        workload_id: &str,
+        now: u64,
+        max_period_seconds: u64,
+    ) -> Result<UsageSample> {
+        self.inner()?
+            .usage_summary(workload_id, now, max_period_seconds)
+            .await
+    }
+
+    async fn delete_volume(&self, volume_id: &str) -> Result<()> {
+        self.inner()?.delete_volume(volume_id).await
+    }
+
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.stop_keeping_volumes(workload_id).await
+    }
+
+    async fn retire(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.retire(workload_id).await
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.remove_retired(workload_id).await
+    }
+}
+
 /// ADR-033 §9 / issue #168 point 3: routes a `DeployRequest` to
 /// `DockerExecutor` or `VmExecutor` based on its `runtime` field, and
 /// routes `stop`/`get_status`/`usage_summary` (which carry only a
@@ -7550,7 +7667,7 @@ impl Executor for RoutingExecutor {
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        // VH47: VmDisabled is final for this Agent's configuration; a retry changes nothing.
+        // VmDisabled is the answer while the VM option is off or the backend has not started.
         if matches!(
             error.downcast_ref::<ExecutorError>(),
             Some(ExecutorError::VmDisabled)
