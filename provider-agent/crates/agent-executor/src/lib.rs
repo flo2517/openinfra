@@ -4635,14 +4635,14 @@ impl DockerExecutor {
         Ok(removed)
     }
 
-    /// Makes the enumerated GPUs assignable. Ignored unless
-    /// `gpu_passthrough` is set.
     /// The disk the Agent offers, in bytes: kept volumes are counted against it.
     pub fn with_offered_disk(mut self, bytes: i64) -> Self {
         self.offered_disk = Some(bytes);
         self
     }
 
+    /// Makes the enumerated GPUs assignable. Ignored unless
+    /// `gpu_passthrough` is set.
     pub fn with_gpu_devices(mut self, device_refs: Vec<String>) -> Self {
         if self.settings.gpu_passthrough {
             self.gpu_devices = device_refs;
@@ -5143,13 +5143,6 @@ impl DockerExecutor {
         // scheme check above already applies. Two attachments requesting
         // the same in-container mount_path is rejected outright: Docker
         // itself would only silently honor one of them.
-        let most = self.settings.max_volumes_per_deployment;
-        if request.volumes.len() > most {
-            return Err(ExecutorError::InvalidRequest(format!(
-                "volumes[] names {} volumes, and the most for one deployment is {most}",
-                request.volumes.len()
-            )));
-        }
         let mut mount_paths = HashSet::with_capacity(request.volumes.len());
         let mut volume_mounts = Vec::with_capacity(request.volumes.len());
         for attachment in &request.volumes {
@@ -5998,9 +5991,24 @@ impl DockerExecutor {
     /// does not exist yet takes the consumer when it is created.
     async fn check_volume_consumers(
         &self,
-        mounts: &[agent_core::local_state::VolumeMount],
+        candidate: &WorkloadRecord,
         consumer: Option<[u8; 32]>,
     ) -> Result<(), ExecutorError> {
+        let mounts = &candidate.volume_mounts;
+        let most = self.settings.max_volumes_per_deployment;
+        // A workload that has its record was counted already: the same request
+        // sent again is not refused when the setting is lower now.
+        if mounts.len() > most
+            && matches!(
+                self.state.workload(&candidate.workload_id),
+                Err(LocalStateError::WorkloadNotFound(_))
+            )
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "volumes[] names {} volumes, and the most for one deployment is {most}",
+                mounts.len()
+            )));
+        }
         for mount in mounts {
             let name = &mount.volume_name;
             let refused = || {
@@ -6129,8 +6137,7 @@ impl DockerExecutor {
         candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
         self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
         let consumer = self.consumer_of(&candidate.lease_id, candidate.tenant)?;
-        self.check_volume_consumers(&candidate.volume_mounts, consumer)
-            .await?;
+        self.check_volume_consumers(&candidate, consumer).await?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
@@ -6657,8 +6664,7 @@ impl DockerExecutor {
         let (candidate, _spec) = self.deployment(request)?;
         let tenant = tenant.map(|tenant| tenant.account());
         let consumer = self.consumer_of(&candidate.lease_id, tenant)?;
-        self.check_volume_consumers(&candidate.volume_mounts, consumer)
-            .await?;
+        self.check_volume_consumers(&candidate, consumer).await?;
         Ok(())
     }
 
@@ -7517,7 +7523,7 @@ impl Executor for DockerExecutor {
         let (mut candidate, _spec) = self.deployment(request)?;
         candidate.tenant = Some(tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
-        self.check_volume_consumers(&candidate.volume_mounts, Some(tenant.account()))
+        self.check_volume_consumers(&candidate, Some(tenant.account()))
             .await?;
         self.state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
@@ -15850,6 +15856,38 @@ mod tests {
             "{error}"
         );
         assert!(engine.volumes.lock().expect("volumes lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_sent_again_is_not_counted_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let mut request = mounting(&Uuid::new_v4().to_string(), 1);
+        request.volumes.push(agent_api::proto::VolumeAttachment {
+            volume_id: Uuid::new_v4().to_string(),
+            mount_path: "/b".to_string(),
+            ..Default::default()
+        });
+        let executor = limited(engine.clone(), directory.path());
+        Executor::deploy_for_tenant(&executor, request.clone(), tenant(1))
+            .await
+            .expect("two volumes");
+        drop(executor);
+
+        // The operator lowers the setting while the workload runs.
+        let settings = ExecutorSettings {
+            max_volumes_per_deployment: 1,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::with_engine(
+            engine.clone(),
+            open_local_state(directory.path()),
+            settings,
+        )
+        .expect("executor");
+        Executor::deploy_for_tenant(&executor, request, tenant(1))
+            .await
+            .expect("the same request again");
     }
 
     #[tokio::test]

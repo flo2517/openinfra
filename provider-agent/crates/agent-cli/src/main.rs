@@ -2112,7 +2112,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
         ))
-        // Unreadable, no room is offered: a new volume is refused until the Agent can read it.
+        // Unreadable at start, no room is offered: no new volume until a restart.
         .with_offered_disk(match storage::host_inventory(&inventory_manager, &config) {
             Ok(inventory) => inventory.total_storage_gb.saturating_mul(1 << 30),
             Err(error) => {
