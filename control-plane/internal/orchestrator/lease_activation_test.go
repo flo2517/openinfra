@@ -69,7 +69,7 @@ func (l *activationLeases) WaitLeaseActive(_ context.Context, leaseID uint64, pr
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID, Provider: provider, ResourceHash: resourceHash, State: 1}, nil
 }
 
-func (l *activationLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64) (blockchainbridge.FinalizedLease, error) {
+func (l *activationLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64, _ [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID, State: 2}, nil
 }
 
