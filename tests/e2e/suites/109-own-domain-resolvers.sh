@@ -33,6 +33,16 @@ register_cleanup "own_resolvers_stop; rm -rf \"$stack_dir\""
 zone="e2e109$RANDOM.example"
 
 own_resolvers_start "$stack_dir/res" "$zone" || fail "the local resolvers did not start (see $stack_dir/res)"
+# The gateway checks its DNS-over-TLS resolvers against the system roots (no test flag, verification on).
+# The throwaway test CA of this run is added to the runner's system roots for this suite only, and removed
+# at the end; the runner is not used by any other suite in this job.
+own_trust_test_ca() {
+  sudo cp "$own_ca_file" /usr/local/share/ca-certificates/e2e-own-test-ca.crt \
+    && sudo update-ca-certificates >/dev/null \
+    && openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$own_resolvers_dir/tls.crt" >/dev/null 2>&1
+}
+own_trust_test_ca || fail "the test CA could not be added to the system roots"
+register_cleanup "sudo rm -f /usr/local/share/ca-certificates/e2e-own-test-ca.crt && sudo update-ca-certificates --fresh >/dev/null 2>&1 || true"
 
 check_resolver() {
   local addr="$1" port="$2" server="$3" name="$4" out
