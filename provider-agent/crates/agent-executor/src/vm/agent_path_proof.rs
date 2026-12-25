@@ -626,6 +626,7 @@ async fn agent_process_for_the_proof() {
         confirmations: None,
         local_state: state,
         provider_events: None,
+        pinned_portals: None,
     };
     let service =
         agent_api::proto::provider_agent_service_server::ProviderAgentServiceServer::new(server);
@@ -844,6 +845,7 @@ async fn the_agent_process_serves_a_vm_over_grpc_through_kill_and_term() {
     let stop = client2
         .stop(agent_api::proto::StopRequest {
             workload_id: id.to_string(),
+            ..Default::default()
         })
         .await
         .expect("the stop RPC")

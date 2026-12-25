@@ -92,7 +92,11 @@ impl ContainerEngine for GuardedEngine {
         self.inner.inspect(container_id).await
     }
 
-    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+    async fn made_for(
+        &self,
+        name: &str,
+        workload_id: &str,
+    ) -> Result<Option<String>, ExecutorError> {
         self.inner.made_for(name, workload_id).await
     }
 

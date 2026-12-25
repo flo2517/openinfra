@@ -88,7 +88,7 @@ func (d hangingDispatcher) DeployAndConfirm(ctx context.Context, _ agentmanager.
 	return "", ctx.Err()
 }
 
-func (hangingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (hangingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 

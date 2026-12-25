@@ -417,6 +417,9 @@ message DeployResponse {
 
 message StopRequest {
   string workload_id = 1;
+  // The lease the caller stops the workload under. The Agent refuses another
+  // one. It may be empty only while the Agent pins a single Portal key.
+  string lease_id = 2;
 }
 
 message StopResponse {
@@ -426,6 +429,9 @@ message StopResponse {
 
 message StopKeepingDataRequest {
   string workload_id = 1;
+  // The lease the caller stops the workload under. The Agent refuses another
+  // one. It may be empty only while the Agent pins a single Portal key.
+  string lease_id = 2;
 }
 
 message StopKeepingDataResponse {
