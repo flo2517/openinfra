@@ -23,8 +23,8 @@ export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
-FEE_BUDGET_UNITS="${FEE_BUDGET_UNITS:-10000000}"
-MAX_CHARGE=100000000  # far above any fee, so a lost escrow cannot pass as a fee
+FEE_BUDGET_UNITS="${FEE_BUDGET_UNITS:-100}"
+MAX_CHARGE=300  # the dev tenant holds about 1100 free (fund-dev-providers gives a provider float); above the fee budget, so a lost escrow cannot pass as a fee
 
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane
