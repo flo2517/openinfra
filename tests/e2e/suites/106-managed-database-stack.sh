@@ -75,7 +75,7 @@ db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' |
 [[ -n "$db_lease" ]] || fail "the order does not name its lease (see $work/order.txt)"
 
 log "2. the lease is active; a customer container of the same tenant connects by name, certificate checked"
-wait_until 300 "$tenantctl status --chain $chain --lease-id $db_lease | grep -qi active" \
+wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qi active" \
   || fail "the database lease did not become active"
 conn="$work/connect.txt"
 "$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
@@ -107,9 +107,9 @@ docker restart "$(service_container_id provider-agent)" >/dev/null || fail "coul
 sleep 60
 docker start "$chain_node" >/dev/null || fail "could not start the chain node"
 rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
-wait_until 300 "curl -sf -H 'content-type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system_health\",\"params\":[]}' http://127.0.0.1:$rpc_port/ | grep -q '\"isSyncing\":false'" \
+wait_until 300 5 "the chain node reports it is synced again" bash -c "curl -sf -H 'content-type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system_health\",\"params\":[]}' http://127.0.0.1:$rpc_port/ | grep -q '\"isSyncing\":false'" \
   || fail "the chain node did not sync again"
-wait_until 300 "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+wait_until 300 5 "the existing database serves its row again" bash -c "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
   || fail "the existing database did not start again by itself once the chain was synced"
 
 log "4. another tenant cannot reach the database: its lease lookup refuses it, and its name does not resolve"
@@ -120,7 +120,7 @@ fi
 other_wid="$(workload_id)"
 "$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --image "$MDB_PG18_IMAGE" \
   --workload-id "$other_wid" >"$work/other-submit.txt" 2>&1 || fail "the other tenant's container was refused"
-wait_until 300 "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
+wait_until 300 5 "the other tenant container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
   || fail "the other tenant's container is not running"
 other_container="$(docker ps -q --filter label=openinfra.workload_id=$other_wid | head -1)"
 if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null 2>&1; then
@@ -136,7 +136,7 @@ agent_id="$(service_container_id provider-agent)"
 # Proof that the switch is really off in the restarted process, not only that a variable was set for it.
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$agent_id" | grep -qx "OPENINFRA_AGENT_MANAGED_DATABASES=0" \
   || fail "the restarted Agent does not carry the switch off in its environment"
-wait_until 180 "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+wait_until 180 5 "the database serves its row with the switch off" bash -c "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
   || fail "the database does not serve the row with the switch off"
 new_dir="$work/db-new"
 third_wid="$(workload_id)"
@@ -152,7 +152,7 @@ docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q . \
 log "6. the lease ends: the database container stops, and its volume is kept"
 "$tenantctl" stop --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" >"$work/stop.txt" 2>&1 \
   || fail "the stop was refused (see $work/stop.txt)"
-wait_until 180 "! docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q ." \
+wait_until 180 5 "the database container has stopped" bash -c "! docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q ." \
   || fail "the database container is still running after its lease ended"
 volume="$(docker volume ls -q | grep '^openinfra-pgdata-' | head -1)"
 [[ -n "$volume" ]] || fail "the kept volume is gone before its 7 days"
