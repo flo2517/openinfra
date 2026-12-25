@@ -104,13 +104,19 @@ func OpeningMessage(genesis, gatewayAccount, provider [32]byte, lease uint64, ho
 // performOpening runs the opening on a dialled connection to P: it sends the head, reads the
 // Agent's nonce, and answers with the transport key's signature. The deadline covers all three.
 func performOpening(conn net.Conn, transportKey ed25519.PrivateKey, gatewayAccount, genesis [32]byte, lease uint64, t Target) error {
+	return performOpeningUntil(conn, transportKey, gatewayAccount, genesis, lease, t, time.Now().Add(OpeningAccept))
+}
+
+// performOpeningUntil is performOpening with the answer due by until, so a caller can put the
+// opening under a budget shared with its other steps
+func performOpeningUntil(conn net.Conn, transportKey ed25519.PrivateKey, gatewayAccount, genesis [32]byte, lease uint64, t Target, until time.Time) error {
 	if len(transportKey) != ed25519.PrivateKeySize {
 		return fmt.Errorf("%w: no transport key", ErrOpening)
 	}
 	if t.ContainerPort == 0 || t.Digest == ([32]byte{}) {
 		return fmt.Errorf("%w: the route names no declaration", ErrOpening)
 	}
-	if err := conn.SetDeadline(time.Now().Add(OpeningAccept)); err != nil {
+	if err := conn.SetDeadline(until); err != nil {
 		return err
 	}
 	defer conn.SetDeadline(time.Time{})

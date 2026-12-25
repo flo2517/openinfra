@@ -256,17 +256,21 @@ impl OperatorNodeSource {
             tracker: Arc::new(Mutex::new(FinalityTracker::new())),
             submit_ledger: crate::submit::SubmitLedger::default(),
         };
-        let genesis = source
+        let genesis_hash = source.read_genesis_hash().await?;
+        Ok(Self {
+            genesis_hash,
+            ..source
+        })
+    }
+
+    async fn read_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        let genesis = self
             .rpc("chain_getBlockHash", serde_json::json!([0]))
             .await?;
         let genesis_hex = genesis.as_str().ok_or_else(|| {
             ChainError::MalformedResponse("chain_getBlockHash(0): expected a hex string".into())
         })?;
-        let genesis_hash = parse_hash32(genesis_hex)?;
-        Ok(Self {
-            genesis_hash,
-            ..source
-        })
+        parse_hash32(genesis_hex)
     }
 
     /// One JSON-RPC call over the fenced transport.
@@ -654,6 +658,10 @@ impl ChainVerifier for OperatorNodeSource {
         // Bound at construction from the node's own chain_getBlockHash(0)
         // (fail-closed): always available here (design §4.2).
         Ok(self.genesis_hash)
+    }
+
+    async fn current_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        self.read_genesis_hash().await
     }
 
     async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError> {

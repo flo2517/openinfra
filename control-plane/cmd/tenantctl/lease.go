@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
@@ -80,8 +81,19 @@ func runStatus(args []string) error {
 	fmt.Printf("provider:     %x\n", lease.Provider)
 	fmt.Printf("start_block:  %d\n", lease.Start)
 	fmt.Printf("end_block:    %d\n", lease.End)
+	fmt.Println(volumeRetentionNotice)
+	if lease.State == 0 {
+		// A lease that has not started: say what it means and the free way out, from the chain.
+		if state, err := blockchainbridge.ReadUnstartedLease(ctx, client.RPC(), *leaseID); err == nil {
+			printNotStartedAdvice(state, *leaseID, *chainRPC)
+		}
+	}
 	return nil
 }
+
+// volumeRetentionNotice is said where a customer stops a lease or sees when it ends (ADR-034
+// Amendment 1). The chain does not say whether a lease mounted a volume, so it is always said.
+const volumeRetentionNotice = "volumes:      a volume (--volume) is erased 7 days after your last lease that mounted it is over; mount it in a new lease before then to keep it"
 
 func runStop(args []string) error {
 	flags := flag.NewFlagSet("tenantctl stop", flag.ContinueOnError)
@@ -135,8 +147,10 @@ func runStop(args []string) error {
 	}
 	if outcome == tenantclient.StopCancelled {
 		fmt.Printf("lease %d: cancelled before it started (finalized). Within %d blocks of scheduling, the base scheduling deposit is burned; later the whole deposit is returned.\n", *leaseID, tenantclient.CancelFeeWindowBlocks)
+		fmt.Println(volumeRetentionNotice)
 		return nil
 	}
 	fmt.Printf("lease %d: Completed on the finalized head\n", *leaseID)
+	fmt.Println(volumeRetentionNotice)
 	return nil
 }

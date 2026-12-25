@@ -86,9 +86,6 @@ func run() error {
 	if err := migrations.Apply(pingCtx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
-	if err := workloadapi.NewPostgresRepository(pool).StartLeaseNumbers(pingCtx); err != nil {
-		return err
-	}
 	// ADR-078: the date from which collected usage is priced, unset by default.
 	// Checked at every start, whether or not the collector runs, and before
 	// anything is started.
