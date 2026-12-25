@@ -137,7 +137,7 @@ impl EventSubmitter for ControlPlaneSubmitter {
         let dev = self.dev;
         let account = entry_account(&self.config, &self.state, &envelope.subject_id)?;
         self.silent.check(account, Instant::now())?;
-        let identity_override = control_plane_client_identity(&self.state)?;
+        let identity_override = control_plane_client_identity(&self.state, account)?;
         let sent = async {
             let (channel, _index) = connect_control_plane_of(&self.config, account, |url| {
                 let identity_override = identity_override.clone();
@@ -193,7 +193,7 @@ impl ControlPlaneHeadSource {
             .clone()
             .context("provider is not joined; no provider id to read under")?;
         let dev = self.dev;
-        let identity_override = control_plane_client_identity(&self.state)?;
+        let identity_override = control_plane_client_identity(&self.state, account)?;
         let (channel, _index) = connect_control_plane_of(&self.config, account, |url| {
             let identity_override = identity_override.clone();
             let settings = &self.config.control_plane;

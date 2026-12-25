@@ -1074,15 +1074,18 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // returns `Some` for `Pull` or its error fails startup); the unit
         // test below builds that combination deliberately as a seam isolating
         // THIS gate, not as a production shape.
-        if self.config.chain.chain_mode != ChainMode::Pull
-            && self.disconnect_state.is_disconnected()
-        {
+        let right = self.portal_right(&request);
+        // With several Portals, the caller's own heartbeat decides.
+        let link = match right {
+            PortalRight::Account(account) => self.disconnect_state.portal(account),
+            PortalRight::Any | PortalRight::Nobody => self.disconnect_state.clone(),
+        };
+        if self.config.chain.chain_mode != ChainMode::Pull && link.is_disconnected() {
             return Err(Status::failed_precondition(
                 "agent is disconnected from the Control Plane, refusing new work",
             ));
         }
 
-        let right = self.portal_right(&request);
         match right {
             PortalRight::Nobody => return Err(not_pinned()),
             PortalRight::Account(_) if self.chain.is_none() => {
