@@ -186,6 +186,21 @@ async fn run_in(ns: &Namespace, argv: &[&str], stdin: Option<&[u8]>) -> Result<S
     run(&full, stdin).await
 }
 
+/// Turns IP forwarding off in the namespace it runs in, and prints the value it then has.
+const FORWARDING_OFF: &[&str] = &[
+    "sh",
+    "-c",
+    "echo 0 > /proc/sys/net/ipv4/ip_forward && cat /proc/sys/net/ipv4/ip_forward",
+];
+
+/// Prints the value of IP forwarding in the namespace it runs in.
+const FORWARDING_READ: &[&str] = &["cat", "/proc/sys/net/ipv4/ip_forward"];
+
+/// Whether the output of FORWARDING_READ says forwarding is off.
+fn forwarding_is_off(output: &str) -> bool {
+    output.trim() == "0"
+}
+
 fn check_container_id(id: &str) -> Result<(), String> {
     if (12..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(())
@@ -478,6 +493,25 @@ impl<C: Containers> Helper<C> {
             .namespace(lease_id, container_id, Purpose::Configure)
             .await?
             .ok_or("container is not running")?;
+        // The attach needs IP forwarding off in the container.
+        // The value is read first, and written only when it is not already off: the setting is read-only in
+        // some containers, where a write fails even though the value is right.
+        let current = run_in(&ns, FORWARDING_READ, None)
+            .await
+            .map_err(|error| format!("cannot read IP forwarding in the container: {error}"))?;
+        if !forwarding_is_off(&current) {
+            run_in(&ns, FORWARDING_OFF, None).await.map_err(|error| {
+                format!("cannot turn IP forwarding off in the container: {error}")
+            })?;
+            let after = run_in(&ns, FORWARDING_READ, None)
+                .await
+                .map_err(|error| format!("cannot read IP forwarding in the container: {error}"))?;
+            if !forwarding_is_off(&after) {
+                return Err(
+                    "IP forwarding is still on in the container: the tunnel is not attached".into(),
+                );
+            }
+        }
         let name = interface_name(lease_id);
         let address = format!("{address}/{PREFIX_LEN}");
         let port = listen_port.to_string();
@@ -757,6 +791,14 @@ mod tests {
         assert!(error.contains("old container"), "{error}");
         let later = Instant::now() + 2 * crate::watch::SILENT_AFTER;
         assert_eq!(helper.watch().silent(later), [(7, OLD_ID.to_string())]);
+    }
+
+    /// The attach reads the value back; only a "0" lets it go on.
+    #[test]
+    fn forwarding_must_read_back_off() {
+        assert!(forwarding_is_off("0\n"));
+        assert!(!forwarding_is_off("1\n"));
+        assert!(!forwarding_is_off(""));
     }
 
     #[tokio::test]

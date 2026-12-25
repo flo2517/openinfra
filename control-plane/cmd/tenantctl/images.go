@@ -158,12 +158,8 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		if warning := unpackedWarning(total); warning != "" {
 			fmt.Fprintln(stderr, warning)
 		}
-		entries, err := entryCount(ordered)
-		if err != nil {
-			return err
-		}
-		if warning := entriesWarning(entries); warning != "" {
-			fmt.Fprintln(stderr, warning)
+		if note := entriesNote(ordered); note != "" {
+			fmt.Fprintln(stderr, note)
 		}
 		pushed = append([]imagelayers.Layer{*configLayer}, uniqueLayers(ordered)...)
 	}

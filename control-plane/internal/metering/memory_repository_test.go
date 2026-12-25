@@ -28,6 +28,7 @@ type memoryRepository struct {
 
 	cursors        map[string]uint64 // key: providerID+"/"+workloadID
 	totals         map[string]Usage  // key: providerID+"/"+leaseID+"/"+workloadID
+	billed         map[string]Usage  // same key: what was billed in all
 	lastPeriodEnd  map[string]*time.Time
 	lastAccepted   map[string]*time.Time
 	evidenceBySeq  map[string]storedEvidence
@@ -55,6 +56,7 @@ func newMemoryRepository() *memoryRepository {
 		workloads:           make(map[string]WorkloadRef),
 		cursors:             make(map[string]uint64),
 		totals:              make(map[string]Usage),
+		billed:              make(map[string]Usage),
 		lastPeriodEnd:       make(map[string]*time.Time),
 		lastAccepted:        make(map[string]*time.Time),
 		evidenceBySeq:       make(map[string]storedEvidence),
@@ -121,6 +123,10 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	if prevEnd != nil && added.IsZero() && !request.FinalStatement {
 		return Result{Outcome: OutcomeUnchanged}, nil
 	}
+	billed := r.billed[totalsKey]
+	if request.Limit != nil {
+		added = request.Totals.Billable(*request.Limit, billed)
+	}
 	// MU7: the baseline is the time the previous statement was accepted, never
 	// the provider's period end.
 	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: r.lastAccepted[totalsKey], WorkloadCreatedAt: request.WorkloadCreatedAt})
@@ -128,6 +134,11 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
 	r.totals[totalsKey] = request.Totals
+	r.billed[totalsKey] = Usage{
+		CPUCoreSeconds: billed.CPUCoreSeconds + added.CPUCoreSeconds, RAMMBSeconds: billed.RAMMBSeconds + added.RAMMBSeconds,
+		StorageGBSeconds: billed.StorageGBSeconds + added.StorageGBSeconds, NetworkEgressMB: billed.NetworkEgressMB + added.NetworkEgressMB,
+		NetworkIngressMB: billed.NetworkIngressMB + added.NetworkIngressMB, GPUSeconds: billed.GPUSeconds + added.GPUSeconds,
+	}
 	periodEnd := request.PeriodEnd
 	r.lastPeriodEnd[totalsKey] = &periodEnd
 	// MU7b: the earlier of the provider's period end and the receipt time.

@@ -65,15 +65,22 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 	var leaseID *int64
 	var consumerID *string
 	var createdAt time.Time
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID, &createdAt)
+	var cpuMillicores, ramMB, storageGB, ingressMbps, egressMbps int64
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at,
+		reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps
+		FROM workloads WHERE workload_id = $1`, workloadID).
+		Scan(&providerID, &leaseID, &consumerID, &createdAt, &cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
 	if err != nil {
 		return WorkloadRef{}, err
 	}
-	ref := WorkloadRef{ConsumerID: consumerID, CreatedAt: createdAt}
+	// The columns are never negative (migrations 000008 and 000010).
+	ref := WorkloadRef{ConsumerID: consumerID, CreatedAt: createdAt, Reservation: Reservation{
+		CPUMillicores: uint64(cpuMillicores), RAMMB: uint64(ramMB), StorageGB: uint64(storageGB),
+		IngressMbps: uint64(ingressMbps), EgressMbps: uint64(egressMbps),
+	}}
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -176,6 +183,30 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	// cursor does not move and the statement is not a rejection.
 	if previousAcceptedAt != nil && added.IsZero() && !request.FinalStatement {
 		return Result{Outcome: OutcomeUnchanged}, nil
+	}
+	// What is billed stays within the limit on the lease's totals. The signed
+	// totals are stored as they are; the billed counters can be below what
+	// they added. A row written before statements carried totals has zero
+	// totals and counts as nothing billed.
+	if request.Limit != nil {
+		var billedCPU, billedRAM, billedStorage, billedNetwork, billedEgress, billedGPU int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(LEAST(cpu_core_seconds, total_cpu_core_seconds)), 0)::bigint,
+			       COALESCE(SUM(LEAST(ram_mb_seconds, total_ram_mb_seconds)), 0)::bigint,
+			       COALESCE(SUM(LEAST(storage_gb_seconds, total_storage_gb_seconds)), 0)::bigint,
+			       COALESCE(SUM(LEAST(network_egress_mb + network_ingress_mb, total_network_egress_mb + total_network_ingress_mb)), 0)::bigint,
+			       COALESCE(SUM(LEAST(network_egress_mb, total_network_egress_mb)), 0)::bigint,
+			       COALESCE(SUM(LEAST(gpu_seconds, total_gpu_seconds)), 0)::bigint
+			FROM metering_evidence
+			WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
+			request.ProviderID, request.LeaseID, request.WorkloadID,
+		).Scan(&billedCPU, &billedRAM, &billedStorage, &billedNetwork, &billedEgress, &billedGPU); err != nil {
+			return Result{}, err
+		}
+		added = request.Totals.Billable(*request.Limit, Usage{
+			CPUCoreSeconds: uint64(billedCPU), RAMMBSeconds: uint64(billedRAM), StorageGBSeconds: uint64(billedStorage),
+			NetworkEgressMB: uint64(billedEgress), NetworkIngressMB: uint64(billedNetwork - billedEgress), GPUSeconds: uint64(billedGPU),
+		})
 	}
 	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: previousAcceptedAt, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {

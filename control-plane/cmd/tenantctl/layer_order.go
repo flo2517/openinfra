@@ -222,3 +222,14 @@ func entriesWarning(entries int64) string {
 	}
 	return fmt.Sprintf("warning: the image holds %d tar entries (about). An Agent refuses an image above %d entries unless its provider raised the limit, so a provider may refuse this image: merge the small files into fewer layers.", entries, maxImageEntries)
 }
+
+// entriesNote is the publish line about the image's tar entries: a warning above the limit, or a
+// note that they could not be counted. The count is a warning, not a check, so publish goes on:
+// a layer that is not a tar archive is counted as unreadable, and the Agent refuses it on its own.
+func entriesNote(ordered []imagelayers.Layer) string {
+	entries, err := entryCount(ordered)
+	if err != nil {
+		return fmt.Sprintf("note: the tar entries were not counted: %v", err)
+	}
+	return entriesWarning(entries)
+}
