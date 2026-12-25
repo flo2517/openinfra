@@ -4164,7 +4164,8 @@ impl DockerExecutor {
             // chain, the leases and the clocks say now.
             let deletion = {
                 let _guard = self.operation_lock.lock().await;
-                if self.volume_is_held(name)? {
+                // Read again: a delete and a new volume of the same name may have come between.
+                if self.volume_is_held(name)? || self.state.volume_lifetime(name)? != seen {
                     return Ok(false);
                 }
                 VolumeDeletion::begin(&self.deleting_volumes, name)?
