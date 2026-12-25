@@ -69,7 +69,10 @@ echo "[93] real path: uid $(id -u), capabilities of the test binary: $(getcap "$
 # shows all of them. A failed row prints its own last lines: the server's state and masked log lines are in them.
 real_rows="tests::real_path_create_attach_remove
 tests::caller_tests::real_path_restart_runs_without_root_and_without_a_capability
-tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again"
+tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again
+tests::real_path_name_reaches_the_database_only_from_its_own_tenant
+tests::real_path_erase_with_a_leftover_stopped_container
+tests::real_path_erase_refuses_while_a_container_runs_on_the_volume"
 real_failed=""
 while read -r row; do
   real_log="$(mktemp)"
@@ -85,6 +88,13 @@ while read -r row; do
   rm -f "$real_log"
 done <<<"$real_rows"
 [ -z "$real_failed" ] || fail "real path rows failed:$real_failed"
+# DP130 (a plain unit test, not a daemon row): a failed database keeps its volume while its lease runs. It must
+# run, so the block fails when no test matched (a filter that matches nothing would pass silently).
+dp130_out="$(cd "$repo_root/provider-agent" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/provider-agent/target}" \
+  cargo test -p agent-pgdb --lib dp130_a_failed_database_keeps_its_volume_while_its_lease_runs -- --exact 2>&1)" \
+  || fail "DP130 row failed"
+grep -q "1 passed" <<<"$dp130_out" || fail "DP130 row did not run exactly one test"
+echo "[93] row ok: dp130 (unit)"
 
 log "4. Source database on the tenant network, then a consistent base backup"
 docker network create "$net" >/dev/null

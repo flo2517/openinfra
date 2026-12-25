@@ -7933,3 +7933,163 @@ mod stop_matrix_tests {
         assert!(sim.cs.lock().unwrap().is_empty());
     }
 }
+
+/// DP21, real daemon (suite 93, row d): a database's volume is erased after its container was stopped
+/// and not removed. The stopped container goes with its database's volume; the volume and its data
+/// go; a running container that mounts the volume keeps both. Ignored by default; the same Docker
+/// host and image as `real_path_create_attach_remove`.
+#[tokio::test]
+#[ignore]
+async fn real_path_erase_with_a_leftover_stopped_container() {
+    use agent_executor::{BollardEngine, ContainerEngine};
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let tenant = TenantAccount::from_committed_lease([9u8; 32]);
+    let mut s = spec();
+    s.image = image;
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let inst = provision_with_material(
+        &engine,
+        &store("real-erase"),
+        &s,
+        "pw-real-erase",
+        &placement,
+        &real_tenant_files("pw-real-erase"),
+    )
+    .await
+    .unwrap();
+    engine.stop(&inst.container_id).await.unwrap();
+    engine
+        .remove_volume_securely(&inst.volume_name)
+        .await
+        .expect("a stopped database container does not keep its volume");
+    let container = std::process::Command::new("docker")
+        .args(["inspect", &inst.container_id])
+        .output()
+        .unwrap();
+    assert!(
+        !container.status.success(),
+        "the stopped container is still there"
+    );
+    let volume = std::process::Command::new("docker")
+        .args(["volume", "inspect", &inst.volume_name])
+        .output()
+        .unwrap();
+    assert!(!volume.status.success(), "the volume is still there");
+}
+
+/// DP21, real daemon: a running container that mounts a database's volume keeps the volume and its
+/// data, and the erase refuses. Suite 93, row d (the refusal half).
+#[tokio::test]
+#[ignore]
+async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
+    use agent_executor::{BollardEngine, ContainerEngine};
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let tenant = TenantAccount::from_committed_lease([10u8; 32]);
+    let mut s = spec();
+    s.image = image;
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let inst = provision_with_material(
+        &engine,
+        &store("real-erase-running"),
+        &s,
+        "pw-real-erase-running",
+        &placement,
+        &real_tenant_files("pw-real-erase-running"),
+    )
+    .await
+    .unwrap();
+    let refused = engine.remove_volume_securely(&inst.volume_name).await;
+    assert!(refused.is_err(), "a running database's volume was erased");
+    let volume = std::process::Command::new("docker")
+        .args(["volume", "inspect", &inst.volume_name])
+        .output()
+        .unwrap();
+    assert!(
+        volume.status.success(),
+        "the volume of a running database is gone"
+    );
+    engine.stop(&inst.container_id).await.unwrap();
+    engine.remove(&inst.container_id).await.unwrap();
+}
+
+/// Suite 93, rows a and b: a database is reached by its name from its own tenant's network, and not
+/// from another tenant's network. Ignored by default; the same host as the other real-daemon rows.
+#[tokio::test]
+#[ignore]
+async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
+    use agent_executor::{BollardEngine, ContainerEngine};
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let own = TenantAccount::from_committed_lease([11u8; 32]);
+    let other = TenantAccount::from_committed_lease([12u8; 32]);
+    let mut s = spec();
+    s.image = image.clone();
+    let placement = Placement {
+        grant: grant_for(own, true).expect("grant"),
+    };
+    let inst = provision_with_material(
+        &engine,
+        &store("real-name"),
+        &s,
+        "pw-real-name",
+        &placement,
+        &real_tenant_files("pw-real-name"),
+    )
+    .await
+    .unwrap();
+    let name = format!("{}.pgdb.openinfra.internal", s.workload_id);
+    let own_net = {
+        let out = std::process::Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                &inst.container_id,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .find(|n| n.starts_with("openinfra-tenant-"))
+            .expect("the database is on a tenant network")
+            .to_string()
+    };
+    let other_net = engine
+        .ensure_tenant_network(&grant_for(other, true).expect("grant"))
+        .await
+        .expect("the other tenant's network");
+    let probe = |network: &str| {
+        std::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--network",
+                network,
+                "--entrypoint",
+                "bash",
+                &image,
+                "-c",
+                &format!("getent hosts {name} >/dev/null && echo resolved"),
+            ])
+            .output()
+            .unwrap()
+    };
+    let from_own = probe(&own_net);
+    assert!(
+        String::from_utf8_lossy(&from_own.stdout).contains("resolved"),
+        "the name does not resolve from the database's own tenant network"
+    );
+    let from_other = probe(other_net.name());
+    assert!(
+        !String::from_utf8_lossy(&from_other.stdout).contains("resolved"),
+        "the name resolves from another tenant's network"
+    );
+    engine.stop(&inst.container_id).await.unwrap();
+    engine.remove(&inst.container_id).await.unwrap();
+}
