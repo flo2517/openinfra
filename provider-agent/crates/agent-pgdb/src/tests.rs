@@ -7837,7 +7837,6 @@ mod stop_matrix_tests {
     }
 }
 
-
 /// Suite 93, rows a and b: a database is reached by its name from its own tenant's network, and not
 /// from another tenant's network. Ignored by default; the same host as the other real-daemon rows.
 #[tokio::test]
