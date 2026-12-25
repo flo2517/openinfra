@@ -34,7 +34,7 @@ log "row 0: /dev/kvm, cloud-hypervisor and the firmware are in place"
 # --- the isolation table, loaded for this Agent's VM range (once, before it starts) -------------
 export OPENINFRA_AGENT_VM_ENABLED=true
 export OPENINFRA_AGENT_VM_SUBNET=10.203.0.0/24
-export OPENINFRA_AGENT_VM_ID_RANGE=61000-61007
+export OPENINFRA_AGENT_VM_ID_RANGE=61000-61063
 export OPENINFRA_AGENT_VM_FIRMWARE=/usr/local/share/openinfra-vm/hypervisor-fw
 sudo -E "$E2E_BIN_DIR/agent-cli" network-policy apply --allow 10.0.0.0/8 \
   >"$test_dir/policy.out" 2>&1 || { cat "$test_dir/policy.out" >&2; fail "row 0: network-policy apply failed"; }
@@ -62,7 +62,7 @@ provider_id="$(start_provider_agent "$agent_dir" 18108)" \
 log "row 1: the host Agent joined as provider $provider_id with the VM option on"
 
 # --- row 2: the plain VM start through the tenant's signed lease --------------------------------
-workload="suite108-vm-$RANDOM"
+workload="$(uuidgen)"
 vm_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
 vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
 submit_out="$test_dir/tenant-submit.out"
