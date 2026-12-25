@@ -30,6 +30,9 @@ type replicaRef struct {
 	providerHex string
 	provider    [32]byte
 	addr        string
+	// lease is the lease the tenant holds on this replica's provider, from --replicas-file. Zero means the
+	// read or ack uses the one --lease-id.
+	lease uint64
 }
 
 func (r *replicaList) String() string { return fmt.Sprint(len(*r)) }

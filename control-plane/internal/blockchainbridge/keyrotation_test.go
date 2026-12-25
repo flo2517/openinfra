@@ -149,3 +149,19 @@ func TestARotatedKeyIsRefusedApplyUpgrade(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// Keys::Rotations is a u32 little-endian; no value is 0, and any other length is refused.
+func TestDecodeRotationsReadsFourBytesLittleEndian(t *testing.T) {
+	if n, err := decodeRotations([]byte{3, 0, 0, 0}); err != nil || n != 3 {
+		t.Fatalf("want 3, got %d, %v", n, err)
+	}
+	if n, err := decodeRotations([]byte{0x01, 0x02, 0, 0}); err != nil || n != 0x0201 {
+		t.Fatalf("little-endian: want 0x0201, got %#x, %v", n, err)
+	}
+	if n, err := decodeRotations(nil); err != nil || n != 0 {
+		t.Fatalf("no value is counter 0, got %d, %v", n, err)
+	}
+	if _, err := decodeRotations([]byte{1, 2, 3}); err == nil {
+		t.Fatal("a value of the wrong length must be an error")
+	}
+}

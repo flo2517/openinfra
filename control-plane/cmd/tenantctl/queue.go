@@ -44,6 +44,8 @@ type queueFlags struct {
 	producerHex   string
 	ttl           time.Duration
 	acceptGenesis bool
+	// perReplicaLease is set with --replicas-file: each replica is asked with its own lease, so --lease-id is not needed.
+	perReplicaLease bool
 }
 
 func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
@@ -59,7 +61,7 @@ func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
 }
 
 func (f *queueFlags) check() error {
-	if f.wallet == "" || f.agent == "" || f.genesisHex == "" || f.providerHex == "" || f.leaseID == 0 || f.queueID == "" || f.producerHex == "" {
+	if f.wallet == "" || f.agent == "" || f.genesisHex == "" || f.providerHex == "" || (f.leaseID == 0 && !f.perReplicaLease) || f.queueID == "" || f.producerHex == "" {
 		return errors.New("--wallet, --agent, --genesis-hex, --provider-hex, --lease-id, --queue-id and --producer-hex are required")
 	}
 	host, _, err := net.SplitHostPort(f.agent)
@@ -129,6 +131,7 @@ func runQueueReceive(args []string, out io.Writer) error {
 	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica in a quorum read")
 	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum read; one per replica)")
+	fs.StringVar(&src.replicasPath, "replicas-file", "", "the queue's replicas, as for send: each replica is asked with its own lease (instead of --lease-id and --replica)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -140,6 +143,9 @@ func runQueueReceive(args []string, out io.Writer) error {
 		}
 		queueBytes = b
 		f.queueID = *queueIDHex
+	}
+	if err := src.useReplicasFile(&f); err != nil {
+		return err
 	}
 	if err := f.check(); err != nil {
 		return err
@@ -249,6 +255,7 @@ func runQueueAck(args []string, out io.Writer) error {
 	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
 	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum ack; one per replica)")
+	fs.StringVar(&src.replicasPath, "replicas-file", "", "the queue's replicas, as for send: each replica is acked with its own lease (instead of --lease-id and --replica)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -261,11 +268,17 @@ func runQueueAck(args []string, out io.Writer) error {
 		queueBytes = b
 		f.queueID = *queueIDHex
 	}
+	if err := src.useReplicasFile(&f); err != nil {
+		return err
+	}
 	if err := f.check(); err != nil {
 		return err
 	}
 	if *sequence == 0 {
 		return errors.New("--sequence is required")
+	}
+	if *deadLetter && src.replicasPath != "" {
+		return errors.New("--dead-letter cannot be used with --replicas-file: the quorum ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --replicas-file")
 	}
 	if err := checkDeadLetterAckFlags(*deadLetter, src.bundlePath, len(src.addresses)); err != nil {
 		return err

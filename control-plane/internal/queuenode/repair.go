@@ -142,8 +142,9 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 		return nil, err
 	}
 	// QG85: an expired certificate answers nothing, as it confirms nothing.
-	if n.cfg.Signer == nil || n.cfg.Certificate == nil || !n.cfg.Store.CaughtUp() ||
-		uint64(n.cfg.Now().Unix()) >= n.cfg.Certificate.NotAfter {
+	cert := n.cert.Load()
+	if n.cfg.Signer == nil || cert == nil || !n.cfg.Store.CaughtUp() ||
+		uint64(n.cfg.Now().Unix()) >= cert.NotAfter {
 		return &queuev1.RepairAnswerResponse{Found: false}, nil
 	}
 	var pk, challenge [32]byte
@@ -164,12 +165,12 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
 	}
-	provider := n.cfg.Certificate.Provider
+	provider := cert.Provider
 	sig := n.cfg.Signer.SignRepairAnswer(queuestore.RepairAnswerMessage(n.cfg.Genesis, provider, b.QueueId, challenge, hash, b.Sequence, height))
 	key := n.cfg.Signer.PublicKey()
 	// QG99: the answer carries the certificate that names this node key, so the asker can check it
 	// under the provider's present key. Nothing else proves the node key belongs to the provider.
-	certRaw, err := queuereplica.MarshalCertificate(*n.cfg.Certificate)
+	certRaw, err := queuereplica.MarshalCertificate(*cert)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

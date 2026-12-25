@@ -393,6 +393,10 @@ pub async fn withdraw_and_confirm_while(
                 // A stopped Agent's last extrinsic can still be in the best block: the nonce read from the
                 // finalized head is then stale, and the chain never answers, or answers "Stale". The next
                 // try reads the offer and the nonce again, after the wait that finality needs.
+                warn!(
+                    retry_in_secs = timing.finality_wait.as_secs(),
+                    "the offer may still stand on the chain: the withdrawal is tried again after this wait"
+                );
                 tokio::time::sleep(timing.finality_wait).await;
                 if !still_wanted() {
                     return Err(OfferError::WithdrawAbandoned);
@@ -598,6 +602,28 @@ pub fn spawn_offer_loop(
     state_path: PathBuf,
     can_start: watch::Receiver<bool>,
 ) {
+    spawn_offer_loop_live(
+        verifier,
+        identity,
+        account,
+        move || desired.clone(),
+        local_state,
+        state_path,
+        can_start,
+    );
+}
+
+/// As `spawn_offer_loop`, but the offer is read at each pass: a fact that is only known after the
+/// Agent started (VH50: the VM backend has started) reaches the chain without a restart.
+pub fn spawn_offer_loop_live(
+    verifier: Arc<dyn ChainVerifier>,
+    identity: Arc<dyn IdentityManager>,
+    account: [u8; 32],
+    desired: impl Fn() -> DesiredOffer + Send + 'static,
+    local_state: Arc<LocalState>,
+    state_path: PathBuf,
+    can_start: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
         let mut last_quiet: Option<&'static str> = None;
@@ -629,6 +655,7 @@ pub fn spawn_offer_loop(
             // The next sleep: 1 s after a published step (announce is followed
             // at once by declare_offer_attributes), the short retry interval
             // while the offer is not yet published, the steady one when in sync.
+            let desired = desired();
             let wanted = (!paused).then_some(&desired);
             let next = match one_step(&*verifier, &*identity, &account, wanted, &timing).await {
                 // The short cadence, so that `resume` is seen within seconds.

@@ -466,7 +466,7 @@ mod shared_vector_tests {
             parse_statement(br#"{"op":"answer","id":4}"#).is_none(),
             "another op is not a statement"
         );
-        let statement = vec![0xab; 5389];
+        let statement = vec![0xab; 5433];
         let reply = statement_frame(4, Some(&statement));
         let length = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
         assert_eq!(length, reply.len() - 4);
