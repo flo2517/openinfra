@@ -98,7 +98,7 @@ func (r *certReloader) reload() error {
 }
 
 // certFileStamp is the stamp of a certificate file now. The start takes it before the first read of the
-// file, so a replacement made during the start differs from the stamp and is taken at the next round (QG206).
+// file, so a replacement made during the start differs from the stamp and is taken at the next round.
 func certFileStamp(path string) (fileStamp, error) {
 	info, err := os.Stat(path)
 	if err != nil {

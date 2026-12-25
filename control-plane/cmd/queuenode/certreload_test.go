@@ -286,7 +286,7 @@ func TestCertReloaderTakesTheSameFileOnceTheKeyMatches(t *testing.T) {
 	}
 }
 
-// QG206: a certificate replaced between the start's stamp and its first read is taken at the next round. The
+// A certificate replaced between the start's stamp and its first read is taken at the next round. The
 // stamp is taken before the read, so the replacement differs from it.
 func TestCertReloaderTakesAFileReplacedDuringTheStart(t *testing.T) {
 	dir := t.TempDir()

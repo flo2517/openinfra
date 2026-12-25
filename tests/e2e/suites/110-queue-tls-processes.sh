@@ -60,7 +60,7 @@ queuenode="$E2E_BIN_DIR/queuenode"
 
 work="$(mktemp -d)"
 replicas=5
-# Processes this suite started. Two arrays, so the five node pids never overwrite the five Agent pids (QG208).
+# Processes this suite started. Two arrays, so the five node pids never overwrite the five Agent pids.
 started_pids=()
 node_pids=()
 row() { log "ROW $1: $2"; }
@@ -74,6 +74,8 @@ stop_started() {
   done
 }
 for i in $(seq 1 "$replicas"); do remember_work_log "$work/replica-$i/node.log"; done
+# The work folder holds the test wallet's key: it is removed after the processes are stopped (cleanups run last-in first).
+register_cleanup "rm -rf \"$work\""
 register_cleanup "stop_started"
 
 genesis="$(node_genesis_hash)"
