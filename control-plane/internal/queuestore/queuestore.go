@@ -125,6 +125,7 @@ type Store struct {
 	tips   map[string]tipRec // QG31: the durable tip per chain, from the state directory
 	lost   bool              // QG31: the tips show entries this directory does not hold
 	queues map[string]int64  // queueHex -> bytes
+	limits map[string]int64  // queueHex -> most bytes this replica holds for the queue (the owner's policy)
 	leases map[leaseKey]*leaseState
 	lfiles map[string]fsFile // queueHex -> leases.log
 	trunc  []TruncationReport
@@ -165,7 +166,7 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
+	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{}, limits: map[string]int64{},
 		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{}}
 	// QG121: the binding is checked before anything is read or cut. A store opened beside another state
 	// folder must not repair its own files on the way to the refusal.
@@ -262,8 +263,13 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 
 	now := s.cfg.Now()
 	frame := encodeFrame(e, signature, ciphertext, now.Unix())
-	if s.queues[qh]+int64(len(frame)) > s.cfg.MaxQueueBytes {
-		return ErrResourceExhausted
+	limit, ok := s.limits[qh]
+	if !ok {
+		limit = s.cfg.MaxQueueBytes
+	}
+	if s.queues[qh]+int64(len(frame)) > limit {
+		return fmt.Errorf("%w: this replica holds %d of its %d bytes for the queue; space comes back once entries are acknowledged",
+			ErrResourceExhausted, s.queues[qh], limit)
 	}
 	if tip == 0 {
 		// QG39: the chain's first record (sequence 0) is durable before its first
@@ -821,4 +827,19 @@ func readWhole(f fsFile) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:n], nil
+}
+
+// SetQueueLimit sets the most bytes this replica holds for a queue: the owner's size from the signed policy.
+// A lower limit stops new entries only; entries already stored are never deleted for it.
+func (s *Store) SetQueueLimit(queueID []byte, max int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.limits[hex.EncodeToString(queueID)] = max
+}
+
+// QueueBytes is what this replica stores for a queue, in bytes.
+func (s *Store) QueueBytes(queueID []byte) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queues[hex.EncodeToString(queueID)]
 }

@@ -175,7 +175,7 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 7, MaxReceives: 5,
+	pol := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 7, MaxReceives: 5, MaxBytes: 1 << 20,
 		Producers: [][]byte{prodPub}, Consumers: [][32]byte{{1}}}
 	copy(pol.Owner[:], owner.PublicKey()[:32])
 	accountKeys := make([]ed25519.PrivateKey, 5)

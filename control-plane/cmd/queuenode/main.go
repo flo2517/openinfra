@@ -79,6 +79,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	chainRPC := fs.String("chain-rpc", "", "the chain's JSON-RPC URL (required)")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
+	maxQueueBytes := fs.Int64("max-queue-bytes", 1<<30, "the most this node accepts for one queue; a queue whose owner states more is refused at admission")
+	maxTotalBytes := fs.Int64("max-total-bytes", 8<<30, "the most this node accepts for all queues together, counting what it has promised")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")
 	stateDir := fs.String("state-dir", "", "the node's state directory, apart from --store-dir (required when signing)")
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
@@ -198,11 +200,19 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
+		MaxQueueBytes: *maxQueueBytes, MaxTotalBytes: *maxTotalBytes,
 	})
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	// The node promises each queue its owner's size before it serves anything: a queue that does not fit is a
+	// refusal at start, named, not a queue that fails later in the middle of its life.
+	for _, b := range bundleByQueue {
+		if err := node.ReserveQueue(b.QueueID, b.Policy.MaxBytes); err != nil {
+			return fmt.Errorf("queue %s: %w", hex.EncodeToString(b.QueueID), err)
+		}
+	}
 	if err := node.Start(); err != nil {
 		return err
 	}
