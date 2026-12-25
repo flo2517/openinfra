@@ -525,11 +525,11 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// deployment from its persisted mapping), never a RUNNING report.
 		activeCtx, activeCancel := context.WithTimeout(ctx, w.activationBudget)
 		defer activeCancel()
-		if len(provider.PublicKey) != 32 {
-			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider public key is invalid"))
+		if len(provider.Account) != 32 {
+			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider account is invalid"))
 		}
 		var providerKey [32]byte
-		copy(providerKey[:], provider.PublicKey)
+		copy(providerKey[:], provider.Account)
 		activeLeaseID, err := strconv.ParseUint(item.LeaseID, 10, 64)
 		if err != nil {
 			return fmt.Errorf("parse persisted lease id: %w", err)
@@ -761,11 +761,11 @@ func (w *Worker) providerKey(ctx context.Context, id string) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	if len(provider.PublicKey) != 32 {
-		return [32]byte{}, errors.New("provider public key is invalid")
+	if len(provider.Account) != 32 {
+		return [32]byte{}, errors.New("provider account is invalid")
 	}
 	var key [32]byte
-	copy(key[:], provider.PublicKey)
+	copy(key[:], provider.Account)
 	return key, nil
 }
 func (w *Worker) provider(ctx context.Context, id string) (agentmanager.SchedulableProvider, error) {
@@ -837,9 +837,9 @@ func (w *Worker) rankableCandidates(ctx context.Context, providers []agentmanage
 				TotalEgressMbps:    capacityEgressMbps,
 			}
 		}
-		if w.reputation != nil && len(p.PublicKey) == 32 {
+		if w.reputation != nil && len(p.Account) == 32 {
 			var key [32]byte
-			copy(key[:], p.PublicKey)
+			copy(key[:], p.Account)
 			if vector, found, err := w.reputation.LatestReputationVector(ctx, key); err == nil {
 				candidate.Reputation = scheduler.ReputationVector{
 					Compute: vector.Compute, Storage: vector.Storage, Network: vector.Network,

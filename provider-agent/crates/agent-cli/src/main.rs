@@ -799,6 +799,12 @@ async fn handle_account() -> Result<()> {
     Ok(())
 }
 
+/// Whether `rotate-key` may run: an Agent with a Control Plane rotates only in pull or verify mode (ADR-045
+/// Amendment 9 §3). An Agent without one rotates in any mode.
+fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMode) -> bool {
+    !enrolled || mode != agent_core::ChainMode::Off
+}
+
 /// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
@@ -806,8 +812,17 @@ async fn handle_rotate_key() -> Result<()> {
     let config = load_config()?;
     // Held for the whole rotation: a running Agent has this lock, and would go
     // on signing with the key the chain is about to refuse.
-    let _state = LocalState::open(&config.executor.state_path)
+    let state = LocalState::open(&config.executor.state_path)
         .context("open the Agent's state: stop the Agent before rotating its key")?;
+    let enrolled = config.agent.id.is_some()
+        || !config.control_plane.portal_keys.is_empty()
+        || config.control_plane.portal_keys_file.is_some()
+        || state.leaf_certificate()?.is_some();
+    anyhow::ensure!(
+        rotation_allowed_with_control_plane(enrolled, config.chain.chain_mode),
+        "this Agent is set up with a Control Plane and its chain mode is off: a rotation is accepted there only \
+         in pull or verify mode (ADR-045 Amendment 9 §3)"
+    );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
     // RA14 (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
@@ -7618,6 +7633,28 @@ mod join_probe_order {
         assert!(!crate::stored_leaf_is_used(true, false));
         assert!(!crate::stored_leaf_is_used(false, true));
         assert!(!crate::stored_leaf_is_used(true, true));
+    }
+
+    // A rotation with a Control Plane needs pull or verify mode; without one, any mode.
+    #[test]
+    fn rotate_key_with_a_control_plane_needs_pull_or_verify() {
+        use agent_core::ChainMode;
+        assert!(!crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Off
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Pull
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Verify
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            false,
+            ChainMode::Off
+        ));
     }
 
     // An expired leaf asks for a join again too, though no trailer can come back for it.
