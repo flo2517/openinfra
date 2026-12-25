@@ -1319,9 +1319,10 @@ mod caller_tests {
         let tenant = TenantAccount::from_committed_lease([11u8; 32]);
         let _ = engine.remove_tenant_network(TenantAccount::from_committed_lease([11u8; 32])).await;
         let (e, a) = (live_epoch(), policy_on());
-        let (inst, _fence) = place_real(
+        let st = store("real-restart");
+        let (inst, fence) = place_real(
             &engine,
-            &store("real-restart"),
+            &st,
             &path_on(&state, &e, &a),
             Some(&real_block()),
             "lease-real-restart",
@@ -1333,6 +1334,9 @@ mod caller_tests {
         .await
         .expect("placed")
         .expect("a database");
+        // The Agent starts a database through its start, not at placement: placement only creates it.
+        start(&engine, &st, &fence, &inst, 1).await.expect("the server starts");
+        
         wait_server_ready(&inst.container_id);
         assert_server_is_unprivileged(&inst.container_id);
         let restarted = std::process::Command::new("docker")
@@ -1400,7 +1404,7 @@ mod caller_tests {
             !matches!(first, Ok(Some(_))),
             "a killed setup must not serve"
         );
-        let (inst, _fence) = place_real(
+        let (inst, fence) = place_real(
             &engine,
             &st,
             &path,
@@ -1414,6 +1418,9 @@ mod caller_tests {
         .await
         .expect("the killed setup is set up again")
         .expect("a database");
+        // The Agent starts a database through its start, not at placement: placement only creates it.
+        start(&engine, &st, &fence, &inst, 1).await.expect("the server starts");
+        
         wait_server_ready(&inst.container_id);
         assert_server_is_unprivileged(&inst.container_id);
         engine.remove(&inst.container_id).await.unwrap();
