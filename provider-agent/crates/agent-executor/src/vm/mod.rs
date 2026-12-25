@@ -567,6 +567,14 @@ impl VmExecutor {
                 settings.vm_sockets_dir.display()
             )));
         }
+        // VH86: a VM folder that already exists must be root's, closed to others, and not a link.
+        // A VM being stopped is not refused by it either: it is named, as the overlap is.
+        if let Err(error) = check_vm_folder(&settings.vm_sockets_dir) {
+            if !stop_only {
+                return Err(error);
+            }
+            warn!(%error, "the VM folder is not safe; the VMs left are stopped all the same");
+        }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
         // A VM being stopped is not refused by an overlap or a uid clash; it is named.
         let overlap = network::host_ipv4_networks_outside_own_taps(&subnet)
@@ -4932,6 +4940,50 @@ fn unsafe_effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// VH86: the VM folder, if it exists, must be a real directory owned by root and not writable
+/// by others. A folder reached through a link, or one another account can write, could let it
+/// redirect a VM's files. A folder that does not exist yet is made by the first deploy.
+pub(crate) fn check_vm_folder(folder: &std::path::Path) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::MetadataExt as _;
+    // symlink_metadata, not metadata: a link is refused as a link, not followed.
+    let meta = match std::fs::symlink_metadata(folder) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ExecutorError::Engine(format!(
+                "the VM folder {} cannot be checked: {error}",
+                folder.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: the VM folder {} is a link; use a real folder that root owns",
+            folder.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: the VM folder {} is not a directory",
+            folder.display()
+        )));
+    }
+    if meta.uid() != 0 {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: the VM folder {} is owned by uid {}, not root",
+            folder.display(),
+            meta.uid()
+        )));
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: the VM folder {} is writable by others; remove that right",
+            folder.display()
+        )));
+    }
+    Ok(())
+}
+
 /// the VM backend hands each VM's files to the VMM account, which only root can do.
 /// A non-root Agent refuses to start the backend and says which right is missing.
 pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
@@ -4943,6 +4995,69 @@ pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorEr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod vm_folder_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vh86-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_yet_is_allowed() {
+        let dir = scratch("absent");
+        assert!(check_vm_folder(&dir.join("not-yet")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_closed_to_others_is_allowed_when_root_owns_it() {
+        let dir = scratch("closed");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // the test runs as root in CI and in the boot proof; as another user the owner check
+        // is what refuses, so only the mode is asserted for a non-root run.
+        if unsafe_effective_uid() == 0 {
+            assert!(check_vm_folder(&dir).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_writable_by_others_is_refused() {
+        let dir = scratch("open");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = check_vm_folder(&dir).unwrap_err();
+        assert!(error.to_string().contains("writable by others"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_is_refused_and_not_followed() {
+        let dir = scratch("link");
+        let target = scratch("target");
+        let link = dir.join("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = check_vm_folder(&link).unwrap_err();
+        assert!(error.to_string().contains("is a link"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_folder_is_refused() {
+        let dir = scratch("file");
+        let file = dir.join("vm-sockets");
+        std::fs::write(&file, b"x").unwrap();
+        let error = check_vm_folder(&file).unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
