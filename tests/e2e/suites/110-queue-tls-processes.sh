@@ -10,11 +10,6 @@
 # TLS yet, so a replica on another machine is refused by design. Receive and ack from another machine are not
 # tested here (see the design page on receive and ack over TLS, audit-341/designs).
 #
-# NOT YET CONFIRMED against the code (the first CI run decides):
-#  - the producer's composite public key: the `account --producer-pub-hex` call is a placeholder for the real source;
-#  - the "queue id:" line that queue create prints, and the "sequence:" line that receive prints;
-#  - the policy keys owner, producer, consumer and the limits (taken from tenantclient's ParsePolicyList).
-#
 # Rows reported in order: chain, providers, queue, admission, send, receive, ack, one node down, send with it
 # down, node back and caught up. On failure every node's log is printed.
 #
@@ -90,20 +85,18 @@ tenant_seed="$work/tenant.key"
 (umask 077 && head -c 32 /dev/urandom >"$tenant_seed")
 owner="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
 [[ "$owner" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex: '$owner'"
+producer_pub_hex="$("$tenantctl" account public-key --wallet "$tenant_seed" | sed -n 's/^composite_public_key: //p')"
+[[ "$producer_pub_hex" =~ ^[0-9a-f]+$ ]] || fail "the producer's composite public key was not printed by account public-key"
 fund_out="$(SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110" 2>&1)" \
   || fail "the tenant account could not be funded: $fund_out"
-# Consumer and producer keys. The producer's composite public key is the wallet's key as a composite (ADR-050).
-# UNCONFIRMED in code: the command that prints that key is not in tenantctl's queue commands; this step fails loudly
-# with the account output until the first CI run shows the right source.
+# Consumer keys, and the producer's composite public key (printed by account public-key).
 producer_pub="$work/producer.pub"
+echo "$producer_pub_hex" >"$producer_pub"
 consumer_key="$work/consumer.pub"
 consumer_private="$work/consumer.key"
 "$tenantctl" queue consumer-key --out "$consumer_private" >"$consumer_key" \
   || fail "tenantctl queue consumer-key failed"
 [[ -s "$consumer_key" ]] || fail "the consumer key was not printed"
-if ! "$tenantctl" account --wallet "$tenant_seed" --producer-pub-hex >"$producer_pub" 2>"$work/producer.err"; then
-  fail "the producer's composite public key could not be read (source to confirm): $(cat "$work/producer.err")"
-fi
 
 python3 - "$work" "$replicas" <<'PY'
 import json, sys
@@ -119,7 +112,7 @@ open(f"{work}/replica-ids.txt", "w").write(ids)
 PY
 {
   echo "owner=$owner"
-  for i in $(seq 1 "$replicas"); do echo "producer=$(cat "$work/provider-$i/account")"; done
+  echo "producer=$producer_pub_hex"
   echo "consumer=$(cat "$consumer_key")"
   echo "replication_factor=5"
   echo "write_quorum=3"
@@ -134,7 +127,7 @@ nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
 "$tenantctl" queue setup --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
   --replicas-file "$work/replica-ids.txt" --policy-file "$work/policy.txt" --out "$work/bundle.json" \
   >"$work/setup.out" 2>&1 || fail "queue setup failed: $(cat "$work/setup.out")"
-queue_id="$(sed -n 's/^queue id: //p' "$work/create.out" "$work/setup.out" | head -1)"
+queue_id="$(sed -n 's/^queue_id: //p' "$work/create.out" | head -1)"
 [[ "$queue_id" =~ ^[0-9a-f]{64}$ ]] || fail "queue create did not print a 64-hex queue id: $(cat "$work/create.out")"
 row queue "PASS: queue $queue_id created on the chain and its setup bundle written"
 
@@ -167,16 +160,19 @@ grep -q "confirmed by 5 of 5" <<<"$send_out" || fail "send was not confirmed by 
 row send "PASS: one send confirmed by 5 of 5"
 
 # Row: receive and ack, from this machine only (loopback replicas).
-recv_out="$("$tenantctl" queue receive --bundle "$work/bundle.json" --chain-rpc "$chain" \
+recv_out="$("$tenantctl" queue receive --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>&1)" \
   || fail "receive failed: $recv_out"
-grep -q "hello from suite 110" <<<"$recv_out" || fail "receive did not return the sent payload: $recv_out"
-row receive "PASS: the payload came back opened"
-seq="$(sed -n 's/^sequence: //p' <<<"$recv_out" | head -1)"
-[[ "$seq" =~ ^[0-9]+$ ]] || fail "receive did not print the sequence: $recv_out"
-ack_out="$("$tenantctl" queue ack --bundle "$work/bundle.json" --chain-rpc "$chain" --queue-id-hex "$queue_id" \
-  --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" --sequence "$seq" 2>&1)" \
+seq="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <<<"$recv_out")" \
+  || fail "receive did not print a JSON sequence: $recv_out"
+text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sys.stdin.read())["plaintext_base64"]).decode())' <<<"$recv_out")" \
+  || fail "receive did not print the payload: $recv_out"
+[[ "$text" == "hello from suite 110" ]] || fail "receive returned '$text', not the sent payload"
+row receive "PASS: sequence $seq came back opened with the sent payload"
+ack_out="$("$tenantctl" queue ack --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" --sequence "$seq" 2>&1)" \
   || fail "ack failed: $ack_out"
+grep -q "acknowledged sequence $seq" <<<"$ack_out" || fail "ack did not confirm sequence $seq: $ack_out"
 row ack "PASS: sequence $seq acknowledged"
 
 # Row: one node down. Only a process this suite started is stopped, by its pid. The send still reaches W=3.
