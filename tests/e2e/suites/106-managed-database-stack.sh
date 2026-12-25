@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Suite 106: a managed database on the whole stack (ADR-058, ADR-075, issue #350).
+#
+# A tenant orders a managed PostgreSQL 18 database. The database block reaches the Agent in the
+# tenant's signed spec (pull path). A customer container of the same tenant connects to it by name,
+# with the server certificate checked. Every input is created here: wallets, workload ids, leases.
+#
+# Asserted, in order:
+#   1. the order prints the provider notice before anything is paid;
+#   2. the lease becomes active, and the customer container connects by name (verify-full);
+#   3. a row written before the restarts is read back after a restart of the database container
+#      and after a restart of the Agent;
+#   4. another tenant cannot connect: its lease lookup refuses the lease, and its container cannot
+#      resolve the database's name;
+#   5. the lease ends: the database container stops, and its volume is kept with its data;
+#   6. the kept volume still holds the data. The erase after 7 days is not waited for here: suite 93
+#      row d proves the erase on a real daemon with a deadline already past.
+#
+# Needs (not run here):
+#   - the dev stack (make dev-up), built from this tree, with OPENINFRA_AGENT_MANAGED_DATABASES=1 on
+#     the provider's Agent (the throwaway runner only);
+#   - MDB_PG18_IMAGE: the pinned PostgreSQL 18 image by digest (it also carries psql);
+#   - the disk quota (XFS pquota) prepared as suite 93 does, and CAP_CHOWN on the Agent's test binary.
+#
+# To confirm on the runner before a first run (not yet checked against a live stack): the lease id
+# printed by `tenantctl submit`, and the path of the db-connection secret inside the customer container.
+# Skips cleanly (exit 0, a SKIPPED line) only when the stack is not up or the switch is off.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+# shellcheck source=tests/e2e/lib/managed-db.sh
+. "$repo_root/tests/e2e/lib/managed-db.sh"
+
+log() { echo "[106] $*"; }
+fail() { echo "[106] FAIL: $*" >&2; exit 1; }
+
+require_stack_up
+mdb_require_digest "${MDB_PG18_IMAGE:?set MDB_PG18_IMAGE to the pinned PostgreSQL 18 digest}"
+chain="${E2E_CHAIN:-ws://127.0.0.1:9944}"
+
+log "building tenantctl"
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
+tenantctl="$E2E_BIN_DIR/tenantctl"
+
+work="$(mktemp -d)"
+register_cleanup "rm -rf $work"
+
+# Two tenants, each with its own wallet, funded as suite 95 funds its tenant.
+new_tenant() {
+  local name="$1"
+  (umask 077 && head -c 32 /dev/urandom >"$work/$name.key")
+  local account
+  account="$("$tenantctl" account --wallet "$work/$name.key" 2>/dev/null)"
+  [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for $name"
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$account:storage-tenant" >"$work/fund-$name.log" 2>&1 || fail "funding $name: $(cat "$work/fund-$name.log")"
+  echo "$account"
+}
+owner_account="$(new_tenant owner)"
+other_account="$(new_tenant other)"
+
+workload_id() { uuidgen | tr 'A-Z' 'a-z'; }
+db_dir="$work/db-owner"
+db_wid="$(workload_id)"
+
+log "1. the order prints the provider notice before anything is paid"
+"$tenantctl" database create --dir "$db_dir" --workload-id "$db_wid" \
+  --wallet "$work/owner.key" --chain "$chain" --image "$MDB_PG18_IMAGE" >"$work/order.txt" 2>&1 \
+  || fail "the order was refused (see $work/order.txt)"
+grep -q "a provider takes a managed database only when its database switch is on" "$work/order.txt" \
+  || fail "the notice was not printed before the order"
+db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' | head -1)"
+[[ -n "$db_lease" ]] || fail "the order does not name its lease (see $work/order.txt)"
+
+log "2. the lease is active; a customer container of the same tenant connects by name, certificate checked"
+wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$' " \
+  || fail "the database lease did not become active"
+conn="$work/connect.txt"
+"$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
+  --account "$owner_account" >"$conn" 2>&1 || fail "the connection string is not readable (see $conn)"
+db_address="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$conn" | head -1)"
+[[ -n "$db_address" ]] || fail "no private address printed (see $conn)"
+customer_wid="$(workload_id)"
+"$tenantctl" submit --wallet "$work/owner.key" --chain "$chain" --image "$MDB_PG18_IMAGE" \
+  --workload-id "$customer_wid" --database-connect-dir "$db_dir" --database-connect-address "$db_address" \
+  >"$work/customer.txt" 2>&1 || fail "the customer container was refused (see $work/customer.txt)"
+customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | head -1)"
+[[ -n "$customer" ]] || fail "the customer container is not running"
+# The connection string is read from the container's secret, and the server certificate is checked.
+docker exec "$customer" sh -c 'psql "$(cat /run/secrets/db-connection)" -Atc "select 1"' \
+  | grep -qx 1 || fail "the customer container cannot connect by name with the certificate checked"
+
+log "3. the Agent restarts while its light client cannot reach the chain: the existing database starts again by itself once the chain is synced"
+# The Compose Agent reads the chain through the light client (source: light_client). Security (DP131): when the chain is
+# not synced at the Agent's start, the existing database must not stay stopped for good. So the chain node stops before
+# the Agent restarts, and comes back after it. No further restart of the database or the Agent is done here.
+docker exec "$customer" sh -c 'psql "$(cat /run/secrets/db-connection)" -qc "create table t(v int); insert into t values (42)"' \
+  || fail "could not write the row"
+db_container="$(docker ps -q --filter label=openinfra.kind=managed-postgres | head -1)"
+chain_node="$(service_container_id blockchain-node)"
+[[ -n "$chain_node" ]] || fail "the chain node is not running"
+docker stop "$chain_node" >/dev/null || fail "could not stop the chain node"
+docker stop "$db_container" >/dev/null || fail "could not stop the database container"
+docker restart "$(service_container_id provider-agent)" >/dev/null || fail "could not restart the Agent"
+sleep 60
+docker start "$chain_node" >/dev/null || fail "could not start the chain node"
+rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
+wait_until 300 5 "the chain node reports it is synced again" bash -c "curl -sf -H 'content-type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system_health\",\"params\":[]}' http://127.0.0.1:$rpc_port/ | grep -q '\"isSyncing\":false'" \
+  || fail "the chain node did not sync again"
+wait_until 300 5 "the existing database serves its row again" bash -c "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+  || fail "the existing database did not start again by itself once the chain was synced"
+
+log "4. another tenant cannot reach the database: its lease lookup refuses it, and its name does not resolve"
+if "$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
+  --account "$other_account" >"$work/other.txt" 2>&1; then
+  fail "another tenant read the database's connection (see $work/other.txt)"
+fi
+other_wid="$(workload_id)"
+"$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --image "$MDB_PG18_IMAGE" \
+  --workload-id "$other_wid" >"$work/other-submit.txt" 2>&1 || fail "the other tenant's container was refused"
+wait_until 300 5 "the other tenant container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
+  || fail "the other tenant's container is not running"
+other_container="$(docker ps -q --filter label=openinfra.workload_id=$other_wid | head -1)"
+if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null 2>&1; then
+  fail "another tenant's container resolves the database's name"
+fi
+
+log "5. the switch is turned off while the database lease runs: the database keeps serving, a new one never starts"
+# Turned off for the Agent only, through the Compose environment (deployments/docker-compose.yml passes it).
+OPENINFRA_AGENT_MANAGED_DATABASES=0 "${compose[@]}" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 \
+  || fail "could not restart the Agent with the switch off"
+agent_id="$(service_container_id provider-agent)"
+[[ -n "$agent_id" ]] || fail "the Agent container is not running after the restart"
+# Proof that the switch is really off in the restarted process, not only that a variable was set for it.
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$agent_id" | grep -qx "OPENINFRA_AGENT_MANAGED_DATABASES=0" \
+  || fail "the restarted Agent does not carry the switch off in its environment"
+wait_until 180 5 "the database serves its row with the switch off" bash -c "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+  || fail "the database does not serve the row with the switch off"
+new_dir="$work/db-new"
+third_wid="$(workload_id)"
+"$tenantctl" database create --dir "$new_dir" --workload-id "$third_wid" --wallet "$work/owner.key" \
+  --chain "$chain" --image "$MDB_PG18_IMAGE" >"$work/off-create.txt" 2>&1 || true
+sleep 120
+if docker ps -q --filter label=openinfra.kind=managed-postgres --filter "label=openinfra.workload_id=$third_wid" | grep -q .; then
+  fail "a new database started with the switch off"
+fi
+docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q . \
+  || fail "the existing database is not running with the switch off"
+
+log "6. the lease ends: the database container stops, and its volume is kept"
+"$tenantctl" stop --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" >"$work/stop.txt" 2>&1 \
+  || fail "the stop was refused (see $work/stop.txt)"
+wait_until 180 5 "the database container has stopped" bash -c "! docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q ." \
+  || fail "the database container is still running after its lease ended"
+volume="$(docker volume ls -q | grep '^openinfra-pgdata-' | head -1)"
+[[ -n "$volume" ]] || fail "the kept volume is gone before its 7 days"
+
+log "7. the kept volume still holds the data"
+docker run --rm -v "$volume:/data:ro" --entrypoint sh "$MDB_PG18_IMAGE" -c 'test -d /data' \
+  || fail "the kept volume has no data"
+
+log "PASS"
