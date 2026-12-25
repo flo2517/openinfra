@@ -1039,7 +1039,9 @@ fn parse_security_group_rule(
 // which this dispatches to `connect_with_http_defaults()`
 // (bollard.rs's own doc comment: "sourced from the DOCKER_HOST
 // environment variable") instead.
-fn connect_docker() -> Result<Docker, bollard::errors::Error> {
+/// The Docker client the executor uses. The log path uses the same one: bollard's local defaults
+/// ignore a DOCKER_HOST that names a socket proxy (SG80).
+pub fn connect_docker() -> Result<Docker, bollard::errors::Error> {
     let uses_tcp = std::env::var("DOCKER_HOST")
         .map(|host| host.starts_with("tcp://") || host.starts_with("http://"))
         .unwrap_or(false);
