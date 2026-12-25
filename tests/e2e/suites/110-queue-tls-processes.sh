@@ -126,9 +126,15 @@ nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
 "$tenantctl" queue create --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
   --replicas-file "$work/replica-ids.txt" --policy-file "$work/policy.txt" >"$work/create.out" 2>&1 \
   || fail "queue create failed: $(cat "$work/create.out")"
-"$tenantctl" queue setup --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
-  --replicas-file "$work/replica-ids.txt" --policy-file "$work/policy.txt" --out "$work/bundle.json" \
-  >"$work/setup.out" 2>&1 || fail "queue setup failed: $(cat "$work/setup.out")"
+# Setup reads the queue from the finalized chain, which takes a few blocks after create: retry until it is there.
+setup_ok=""
+for _ in $(seq 1 45); do
+  if "$tenantctl" queue setup --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
+      --replicas-file "$work/replica-ids.txt" --policy-file "$work/policy.txt" --out "$work/bundle.json" \
+      >"$work/setup.out" 2>&1; then setup_ok=yes; break; fi
+  sleep 2
+done
+[[ -n "$setup_ok" ]] || fail "queue setup failed after the create was finalized: $(cat "$work/setup.out")"
 queue_id="$(sed -n 's/^queue_id: //p' "$work/create.out" | head -1)"
 [[ "$queue_id" =~ ^[0-9a-f]{64}$ ]] || fail "queue create did not print a 64-hex queue id: $(cat "$work/create.out")"
 row queue "PASS: queue $queue_id created on the chain and its setup bundle written"
