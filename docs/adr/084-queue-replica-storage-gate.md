@@ -104,7 +104,7 @@ The tip file is compacted to one record per chain at open (QG36). A size-trigger
 
 `AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32). The `queuenode` binary takes `--node-key-file` and `--certificate-file` together: with both the node signs and serves its certificate; with neither its replies are unsigned and never vote. It refuses to start with an expired certificate, and stops signing when the certificate ends while it runs.
 
-Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl queue send` asks for TLS 1.3 at any other address. Nothing in the repository yet connects the two: the Agent does not serve the queue. Before a real network, a TLS listener on each replica and the matching client setting must both land. The TLS connection of the queue nodes is the next step of this ADR, required before the queues are switched on.
+Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl queue send` asks for TLS 1.3 at any other address. Nothing in the repository yet connects the two: the Agent does not serve the queue. Before a real network, a TLS listener on each replica and the matching client setting must both land, and this ADR must name the owner of that step.
 
 **Not yet built.** The `agent-cli` command that writes a certificate, the repair path that brings a replica that lost its state back to caught up, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).
 
@@ -113,10 +113,14 @@ Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl
 A replica that missed entries refuses the next send (its store has a hole), and stays behind until repaired. The repair replays
 the missing entries from healthy replicas, in order, and each replayed entry is checked before it is stored.
 
-- Who asks: only a provider of the queue's replica set. The request is signed by that provider's account key (the caller
-  account on the chain), and the replica checks that the account is in the admitted replica set. The producer does not ask
-  and is not named here. A healthy replica answers only those callers, and only within a limit on entries and bytes per answer.
-  No lease is checked: membership of the set replaces it.
+- Who asks: only a provider of the queue's replica set. The request is signed by the caller's node key, and the caller attaches
+  its replica certificate (provider-signed, naming that node key). The answering node checks, in this order: the certificate's
+  provider is in the admitted replica set (no chain read); the caller's limit and replay record (QG83, QG91); then the chain read,
+  where the certificate must verify under the provider's present key at the finalized head, must be unexpired, and the
+  request's node key must be the certificate's. The provider's account key never signs a request and never sits on a queue node.
+  The signed request names the answering node's provider as its audience and holds the challenge and a time, so another node
+  cannot reuse it. The producer does not ask and is not named here. A healthy replica answers only those callers, and only within
+  a limit on entries and bytes per answer. No lease is checked: membership of the set replaces it.
 - Entries: the behind replica sends a challenge (random nonce, its own provider account, the queue id, the range [from, to]).
   Each healthy replica answers with its present key: "I hold entry N with body hash H", the block height it read at (within a
   fixed window of the finalized head), the challenge and the range in the signed bytes. The answer does not carry the body.
@@ -131,3 +135,88 @@ the missing entries from healthy replicas, in order, and each replayed entry is 
 
 Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
 answer or only as a source.
+
+### Chain reads for a repair certificate are bounded (QG98, amendment 2)
+
+The repair caller's certificate is checked against the provider's present key, read from the chain. To keep strangers from
+making the node ask the chain without end:
+
+- A request whose certificate names no member of the replica set is refused with no read.
+- The present key of each member is read at most once every five seconds, shared by all requests, with one read in flight at a time.
+- A cached key is used only while its last successful read is no older than 60 seconds. When a read fails and the last key is
+  older than that, the repair is refused.
+- Test: a thousand forged certificates that name a member cause one read, and a real member still gets through.
+
+### A replica that lost its disk does not vote again (QG89, QG100, QG101, amendment 2, proposed)
+
+A replica whose disk was lost stays out of the vote. The node has no code that writes its caught-up marker again, and
+the restore code that would have done so was removed (QG100, QG101): a replica that lost its disk cannot get its vote back
+by repairing itself. The first version gives one way only:
+
+- The owner replaces such a replica with another one: a new provider and node key, a new certificate, and the replica set
+  committed on chain (a new queue or a new bundle version, as the owner's admission requires). The lost replica is no longer
+  in the set and never votes again. A replica that is only behind is repaired by the repair loop, not replaced.
+- A replica that was lost is never signed up again under its old key or old certificate.
+- Until the owner replaces it, the replica answers repair requests (it holds entries) and signs no confirmation.
+
+Open: no `tenantctl` command does this replacement today. The owner's step is to publish the new commitment, and that command
+does not exist yet, so the replacement is a manual, not a supported, step until it is built. This is the QG89 answer for the
+first version.
+
+## Amendment 3: TLS for the queue nodes (QG77, design, proposed)
+
+The queue node listens on loopback without TLS (QG77). This amendment is the design for the first real network. No code follows
+until it is accepted.
+
+Decisions:
+
+- **TLS 1.3 on both sides** (QG92). Both the node and its client require TLS 1.3. The TLS session ends in the node itself. The
+  node key is never given to a proxy or a sidecar.
+- **The replica certificate travels inside the TLS handshake** (QG93). The node's certificate chain carries the replica certificate
+  (provider-signed, naming the node key, purpose and expiry). The client checks everything before it sends a request: the chain
+  names the provider it expects, not just any member of the replica set. There is no fallback to a plain connection.
+- **No rotation counter.** The replica certificate is signed by the provider's present key. A retired key can never sign again, so a
+  certificate under it can never become valid again, and the format does not change.
+- **Renewal by the Agent** (QG94). The certificate ends after seven days at most. The Agent renews it itself, only for the node key the
+  operator chose, and never automatically after a key theft. A theft is handled by the operator.
+- **Check after connecting** (QG95). The client checks the certificate again once the connection is up, so a connection does not
+  outlive a rotation. If the chain cannot be read at that point, the client refuses.
+- **Check at an interval** (QG103). The client also checks the certificate again at a regular interval while the connection is
+  open, not only on connecting. The interval is set by the design before the first real network; a certificate that fails the
+  check closes the connection.
+- **Public listening** (QG96) is a separate option, off by default, with per-caller and per-node limits and a load test before it
+  is switched on. Opening a port is the owner's decision.
+- **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
+
+Repair answers carry the certificate (QG99, amendment 3):
+
+- A repair answer carries the answering node's replica certificate (field 7 of RepairAnswerResponse). An answer without one
+  is refused, and it counts for nothing.
+- The asker accepts an answer only when the certificate is at most 4096 bytes (checked before it is parsed), names the provider
+  the asker dialed, names the queue's genesis as its group, carries the node key the answer is signed with, and verifies under
+  that provider's present key at the asker's own head.
+- The members of a repair are the node keys these certificates prove, not the provider keys. Before this rule the repairer
+  compared answers with the account key, so no real repair could succeed; the tests passed only because they supplied the node
+  key as the present key.
+- The five-node tests use the account key as the present key, as the chain does, and a rotated provider's old certificate does
+  not verify.
+
+Start-up repair and the repair command (QG102, QG99 proof):
+
+- After it starts, a node asks each chain of its bundles for the sequence after its tip once. A replica that restarted behind
+  has no append to refuse, so without this it would wait for traffic. A quorum that holds nothing there ends the chain at once.
+- The repair command refuses to run unless its store and state directories already exist, every option is given (the state
+  directory included), and no running node holds the state directory's lock. Each of these removes a vote for good otherwise.
+- Proof, with five real queuenode processes built from this tree and real keys: TestQueueRepairAcrossRealProcesses (in
+  cmd/tenantctl). A replica stopped during two sends comes back with no new traffic, repairs itself, and confirms the next send
+  with all five.
+
+Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
+
+## Required before the queues are switched on
+
+- The replacement command (QG100, QG101): the owner replaces a replica that lost its disk with a new provider and key, a new
+  certificate and a new committed replica set. It is a supported command, not a manual step. It is built after the runtime
+  branch, and it is not needed for the repair PRs.
+- TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
+- The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.

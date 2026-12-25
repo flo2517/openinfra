@@ -5,6 +5,8 @@ edition = "2021"
 
 [features]
 fast-challenges = ["agent-chain/fast-challenges"]
+# Test-only: forwards agent-core's short retention for the host test suite (see agent-core).
+test-short-retention = ["agent-core/test-short-retention"]
 
 [dependencies]
 ed25519-dalek = { version = "2.1" }

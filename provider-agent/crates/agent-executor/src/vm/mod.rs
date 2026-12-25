@@ -24,7 +24,10 @@
 /// VH37: refuses to start the VM backend under settings other than the ones its VMs were started
 /// under, while one of them still holds capacity (it may still run). With no such VM, the new
 /// settings are recorded.
-fn check_vm_settings(state: &LocalState, settings: &ExecutorSettings) -> Result<(), ExecutorError> {
+fn effective_vm_settings(
+    state: &LocalState,
+    settings: &ExecutorSettings,
+) -> Result<ExecutorSettings, ExecutorError> {
     let wanted = agent_core::local_state::VmSettingsRecord {
         id_range: settings.vm_id_range.clone(),
         subnet: settings.vm_subnet.clone(),
@@ -33,25 +36,35 @@ fn check_vm_settings(state: &LocalState, settings: &ExecutorSettings) -> Result<
     let recording = |error: LocalStateError| {
         ExecutorError::Engine(format!("recording the VM settings: {error}"))
     };
-    match state
+    let stored = state
         .vm_settings()
-        .map_err(|error| ExecutorError::Engine(format!("reading the VM settings: {error}")))?
-    {
-        Some(stored) if stored == wanted => Ok(()),
-        Some(_) => {
+        .map_err(|error| ExecutorError::Engine(format!("reading the VM settings: {error}")))?;
+    match stored {
+        None => {
+            state.store_vm_settings(&wanted).map_err(recording)?;
+            Ok(settings.clone())
+        }
+        Some(stored) if stored == wanted => Ok(settings.clone()),
+        Some(stored) => {
             let holding = vms_holding_capacity(state).map_err(|error| {
                 ExecutorError::Engine(format!("reading the VM records: {error}"))
             })?;
-            if !holding.is_empty() {
-                return Err(ExecutorError::InvalidRequest(format!(
-                    "the VM settings (uid range, subnet or sockets folder) changed, while these VMs \
-                     are not stopped: {}; restore the settings, or stop them first",
-                    holding.join(", ")
-                )));
+            if holding.is_empty() {
+                state.store_vm_settings(&wanted).map_err(recording)?;
+                return Ok(settings.clone());
             }
-            state.store_vm_settings(&wanted).map_err(recording)
+            // VH43: the VMs that run keep the settings they were started with; the Agent goes on with
+            // the recorded ones and says so at each start, until no VM is left.
+            error!(
+                ?holding,
+                "the VM settings in the configuration differ from the ones these VMs run under; the recorded settings are used until they are stopped"
+            );
+            let mut effective = settings.clone();
+            effective.vm_id_range = stored.id_range;
+            effective.vm_subnet = stored.subnet;
+            effective.vm_sockets_dir = PathBuf::from(stored.sockets_dir);
+            Ok(effective)
         }
-        None => state.store_vm_settings(&wanted).map_err(recording),
     }
 }
 
@@ -61,7 +74,11 @@ pub fn vms_holding_capacity(state: &LocalState) -> Result<Vec<String>, LocalStat
     Ok(state
         .workloads()?
         .into_iter()
-        .filter(|record| record.runtime == WorkloadRuntime::Vm && record.holds_slot())
+        // VH44: every VM record that is not Stopped counts (room and disk): a Failed one may still run
+        // its VMM or keep its disk until its term.
+        .filter(|record| {
+            record.runtime == WorkloadRuntime::Vm && record.phase != WorkloadPhase::Stopped
+        })
         .map(|record| record.workload_id)
         .collect())
 }
@@ -189,17 +206,31 @@ pub struct VmExecutor {
     settings: ExecutorSettings,
     image_fetcher: Arc<dyn ImageFetcher>,
     operation_lock: Mutex<()>,
+    /// VH43: false when the VM option is off and VMs are left: the executor stops them and ends
+    /// their leases, and refuses every new VM.
+    accepts_new: bool,
 }
 
 impl VmExecutor {
+    /// VH43: with the VM option off but VMs left, the executor only stops them and ends their
+    /// leases; it refuses any new VM.
+    pub async fn connect_stop_only(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+    ) -> Result<Self, ExecutorError> {
+        let mut executor = Self::connect(state, settings).await?;
+        executor.accepts_new = false;
+        Ok(executor)
+    }
+
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,
     ) -> Result<Self, ExecutorError> {
         // VH2: hands each VM's files to the VMM account, which only root can do.
         check_agent_privilege(unsafe_effective_uid())?;
-        // VH37: the settings the VMs run under must not change while one of them is not stopped.
-        check_vm_settings(&state, &settings)?;
+        // VH37, VH43: the settings the VMs run under must not change while one of them is not stopped.
+        let settings = effective_vm_settings(&state, &settings)?;
         // ADR-079 amendment 1: the VMs' addresses come from an operator subnet, and their
         // traffic is confined by the shared isolation table, which must be loaded.
         let vm_subnet = settings.vm_subnet.as_deref().ok_or_else(|| {
@@ -305,6 +336,7 @@ impl VmExecutor {
             settings,
             image_fetcher,
             operation_lock: Mutex::new(()),
+            accepts_new: true,
         })
     }
 
@@ -465,7 +497,11 @@ impl VmExecutor {
             .workloads()?
             .iter()
             // VH34: a Lost VM with a handle still holds its disk, as holds_slot says.
-            .filter(|record| record.runtime == WorkloadRuntime::Vm && record.holds_slot())
+            // VH44: every VM record that is not Stopped counts (room and disk): a Failed one may still run
+            // its VMM or keep its disk until its term.
+            .filter(|record| {
+                record.runtime == WorkloadRuntime::Vm && record.phase != WorkloadPhase::Stopped
+            })
             .count() as u64;
         let limit = self.settings.vm_disk_limit_bytes;
         let needed = active.saturating_mul(limit);
@@ -490,6 +526,9 @@ impl VmExecutor {
 
     pub async fn deploy(&self, request: VmDeployRequest) -> Result<String, ExecutorError> {
         self.check_vm_workloads_enabled()?;
+        if !self.accepts_new {
+            return Err(ExecutorError::VmDisabled);
+        }
         let _guard = self.operation_lock.lock().await;
         let candidate = self.validate(&request)?;
         let reservation = self
@@ -1057,14 +1096,6 @@ impl VmExecutor {
                 self.state.store_workload(&record)?;
                 continue;
             }
-            // VH42: a given-up workload keeps its disk until its term, so it is never set to Stopping
-            // (that removes the disk). A VM still running is shut down with its disk kept.
-            if self.state.is_given_up(&record.workload_id)? {
-                if record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost {
-                    self.stop_keeping_volumes(&record.workload_id).await?;
-                }
-                continue;
-            }
             // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
             // containers, KC12), so a VM already shut down is removed, and a running one is shut down.
             if record.phase == WorkloadPhase::Stopping {
@@ -1105,6 +1136,20 @@ impl VmExecutor {
                 }
                 continue;
             };
+            // VH42, VH45, VH46: a given-up workload keeps its disk until its term, so it is never set to
+            // Stopping here (that removes the disk). A VMM still running is shut down with the disk kept,
+            // and a Failed record stays Failed. A failure is logged and the restart goes on: the Control
+            // Plane asks again, and the lease end removes the VM.
+            if self.state.is_given_up(&record.workload_id)? {
+                if let Err(error) = self.stop_keeping_volumes(&record.workload_id).await {
+                    warn!(workload_id = %record.workload_id, %error, "a given-up VM could not be stopped at restart; it is kept and retried");
+                    if record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost {
+                        record.phase = WorkloadPhase::Lost;
+                        self.state.store_workload(&record)?;
+                    }
+                }
+                continue;
+            }
             match self.engine.inspect(&handle).await {
                 Ok(observation) => {
                     if observation.running {
@@ -1537,6 +1582,8 @@ mod tests {
         // Set to make create() / stop() fail.
         fail_create: std::sync::atomic::AtomicBool,
         fail_stop: std::sync::atomic::AtomicBool,
+        // VH46: set to make kill() fail.
+        fail_kill: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -1640,6 +1687,9 @@ mod tests {
         }
 
         async fn kill(&self, handle: &str) -> Result<(), ExecutorError> {
+            if self.fail_kill.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ExecutorError::Engine("VMM cannot be killed".to_string()));
+            }
             self.killed
                 .lock()
                 .expect("killed lock")
@@ -2710,6 +2760,225 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_given_up_vm_that_still_runs_is_stopped_at_restart_and_keeps_its_disk() {
+        // VH42, rows 6 and 8 of the restart table: a given-up VM whose VMM runs is shut down, its
+        // record is Failed, and nothing is removed.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+        vm_executor
+            .state
+            .give_up_workload(&request.workload_id)
+            .expect("give up");
+        engine.stopped.lock().expect("stopped").clear();
+        engine.removed.lock().expect("removed").clear();
+
+        vm_executor.recover().await.expect("recover");
+
+        assert_eq!(*engine.stopped.lock().expect("stopped"), vec![handle]);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        let record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_given_up_vm_that_cannot_be_stopped_does_not_stop_the_restart() {
+        // VH46: a given-up VM whose VMM cannot be stopped or killed is kept as Lost, and the restart
+        // goes on with the other workloads; the lease end removes it later.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            2,
+            cache.path().to_path_buf(),
+        );
+        let stuck = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(stuck.clone()).await.expect("deploy");
+        vm_executor
+            .state
+            .give_up_workload(&stuck.workload_id)
+            .expect("give up");
+        let other = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor
+            .deploy(other.clone())
+            .await
+            .expect("deploy other");
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        engine
+            .fail_kill
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        vm_executor.recover().await.expect("the restart goes on");
+
+        let record = vm_executor
+            .state
+            .workload(&stuck.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Lost);
+        let other_record = vm_executor
+            .state
+            .workload(&other.workload_id)
+            .expect("other record");
+        assert_eq!(other_record.phase, WorkloadPhase::Running);
+    }
+
+    #[tokio::test]
+    async fn a_given_up_workload_without_a_handle_has_its_orphan_removed() {
+        // VH45: an Agent killed between the spawn and the record, after the workload was given up.
+        // The orphan is removed by its name, as for a workload that was not given up.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let key = handle_for_workload(&request.workload_id);
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.vm_handle = None;
+        record.phase = WorkloadPhase::Starting;
+        vm_executor.state.store_workload(&record).expect("store");
+        vm_executor
+            .state
+            .give_up_workload(&request.workload_id)
+            .expect("give up");
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &key),
+            format!("openinfra-{}", request.workload_id),
+        )
+        .expect("name record");
+        engine.removed.lock().expect("removed").clear();
+
+        vm_executor.recover().await.expect("recover");
+
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
+    }
+
+    #[tokio::test]
+    async fn a_retired_vm_that_is_gone_is_stopping_at_restart() {
+        // Row 5 of the restart table: a retired workload whose VMM is gone is Stopping, so the lease
+        // pass finishes its stop.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+        vm_executor
+            .state
+            .retire_workload(&request.workload_id)
+            .expect("retire");
+        engine
+            .observations
+            .lock()
+            .expect("observations")
+            .remove(&handle);
+
+        vm_executor.recover().await.expect("recover");
+
+        let record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopping);
+    }
+
+    #[tokio::test]
+    async fn a_failed_vm_record_counts_for_room_until_it_is_stopped() {
+        // VH44, row 9: a Failed VM record that keeps its disk or its VMM holds room; Stopped does not.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Failed;
+        vm_executor.state.store_workload(&record).expect("store");
+        assert_eq!(
+            vms_holding_capacity(&vm_executor.state).expect("room"),
+            vec![request.workload_id.clone()]
+        );
+        record.phase = WorkloadPhase::Stopped;
+        vm_executor.state.store_workload(&record).expect("store");
+        assert!(vms_holding_capacity(&vm_executor.state)
+            .expect("room")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_only_executor_takes_no_new_vm() {
+        // VH43: with the VM option off but VMs left, the executor refuses every new VM.
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let mut vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        vm_executor.accepts_new = false;
+        let refused = vm_executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
+            .await;
+        assert!(
+            matches!(refused, Err(ExecutorError::VmDisabled)),
+            "{refused:?}"
+        );
+        assert!(engine.created.lock().expect("created").is_empty());
+    }
+
+    #[tokio::test]
     async fn a_given_up_workload_keeps_its_disk_across_a_restart() {
         // VH42: give up with the disk kept, restart, and a lease pass: the record stays Failed and
         // is not taken to Stopping, so its disk is not removed.
@@ -2749,8 +3018,9 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_the_vm_settings_is_refused_while_a_vm_holds_capacity() {
-        // VH37: the uid range, subnet and sockets folder a VM runs under must not change under it.
+    fn a_running_vm_keeps_the_settings_it_started_with() {
+        // VH43: the uid range, subnet and sockets folder of a VM that is not stopped are not changed
+        // under it. The Agent goes on with the recorded settings.
         let directory = tempfile::tempdir().expect("directory");
         let state = LocalState::open(directory.path()).expect("state");
         let settings = |range: &str| ExecutorSettings {
@@ -2759,10 +3029,13 @@ mod tests {
             vm_sockets_dir: directory.path().join("sockets"),
             ..ExecutorSettings::default()
         };
-        check_vm_settings(&state, &settings("1500000000-1500000063")).expect("first start");
-        // With no VM holding capacity, the new settings are taken.
-        check_vm_settings(&state, &settings("1600000000-1600000063")).expect("no VM yet");
-        // A VM holding capacity, with the settings moved: refused.
+        let first =
+            effective_vm_settings(&state, &settings("1500000000-1500000063")).expect("first");
+        assert_eq!(first.vm_id_range.as_deref(), Some("1500000000-1500000063"));
+        // With no VM holding capacity, the new settings are taken and recorded.
+        let moved =
+            effective_vm_settings(&state, &settings("1600000000-1600000063")).expect("no VM");
+        assert_eq!(moved.vm_id_range.as_deref(), Some("1600000000-1600000063"));
         let mut record = WorkloadRecord {
             tenant: None,
             tenant_network: false,
@@ -2788,15 +3061,14 @@ mod tests {
             chain: None,
         };
         state.reserve_workload(&record, 4).expect("reserve the VM");
-        let refused = check_vm_settings(&state, &settings("1500000000-1500000063"));
-        assert!(
-            matches!(refused, Err(ExecutorError::InvalidRequest(ref m)) if m.contains("vm-holding")),
-            "{refused:?}"
-        );
-        // Stopped, the same change is taken.
+        let kept = effective_vm_settings(&state, &settings("1500000000-1500000063")).expect("kept");
+        assert_eq!(kept.vm_id_range.as_deref(), Some("1600000000-1600000063"));
+        // Stopped, the new settings are taken again.
         record.phase = WorkloadPhase::Stopped;
         state.store_workload(&record).expect("stop the VM");
-        check_vm_settings(&state, &settings("1500000000-1500000063")).expect("stopped VM");
+        let taken =
+            effective_vm_settings(&state, &settings("1500000000-1500000063")).expect("taken");
+        assert_eq!(taken.vm_id_range.as_deref(), Some("1500000000-1500000063"));
     }
 
     #[tokio::test]

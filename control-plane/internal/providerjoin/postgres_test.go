@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -63,11 +64,11 @@ func TestRenewCertificateRecordStoresTheAskingCounter(t *testing.T) {
 	repository := NewPostgresRepository(pool)
 	providerID := strings.Repeat("ab", 32)
 	seedRotatedProvider(t, ctx, pool, providerID, 2)
-	if err := repository.RecordCertificate(ctx, "serial-old", providerID, 2); err != nil {
+	if err := repository.RecordCertificate(ctx, "serial-old", providerID, 2, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := repository.RenewCertificateRecord(ctx, providerID, "serial-old", "serial-new"); err != nil {
+	if err := repository.RenewCertificateRecord(ctx, providerID, "serial-old", "serial-new", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("renewal with the current counter: %v", err)
 	}
 	owner, rotations, found, err := repository.CertificateRecord(ctx, "serial-new")
@@ -81,11 +82,11 @@ func TestRenewCertificateRecordRefusesAStaleCounter(t *testing.T) {
 	repository := NewPostgresRepository(pool)
 	providerID := strings.Repeat("ab", 32)
 	seedRotatedProvider(t, ctx, pool, providerID, 3)
-	if err := repository.RecordCertificate(ctx, "serial-old", providerID, 2); err != nil {
+	if err := repository.RecordCertificate(ctx, "serial-old", providerID, 2, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
-	err := repository.RenewCertificateRecord(ctx, providerID, "serial-old", "serial-new")
+	err := repository.RenewCertificateRecord(ctx, providerID, "serial-old", "serial-new", time.Now().Add(time.Hour))
 	if !errors.Is(err, ErrCertificateStale) {
 		t.Fatalf("renewal of a certificate issued before a rotation: err = %v, want ErrCertificateStale", err)
 	}
@@ -101,14 +102,14 @@ func TestRenewCertificateRecordRefusesAnUnrecordedOrForeignSerial(t *testing.T) 
 	other := strings.Repeat("cd", 32)
 	seedRotatedProvider(t, ctx, pool, providerID, 0)
 	seedRotatedProvider(t, ctx, pool, other, 0)
-	if err := repository.RecordCertificate(ctx, "serial-of-other", other, 0); err != nil {
+	if err := repository.RecordCertificate(ctx, "serial-of-other", other, 0, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := repository.RenewCertificateRecord(ctx, providerID, "serial-unknown", "serial-new"); !errors.Is(err, ErrCertificateNotRecorded) {
+	if err := repository.RenewCertificateRecord(ctx, providerID, "serial-unknown", "serial-new", time.Now().Add(time.Hour)); !errors.Is(err, ErrCertificateNotRecorded) {
 		t.Fatalf("unrecorded serial: err = %v, want ErrCertificateNotRecorded", err)
 	}
-	if err := repository.RenewCertificateRecord(ctx, providerID, "serial-of-other", "serial-new"); !errors.Is(err, ErrCertificateNotRecorded) {
+	if err := repository.RenewCertificateRecord(ctx, providerID, "serial-of-other", "serial-new", time.Now().Add(time.Hour)); !errors.Is(err, ErrCertificateNotRecorded) {
 		t.Fatalf("serial of another provider: err = %v, want ErrCertificateNotRecorded", err)
 	}
 }
@@ -118,10 +119,30 @@ func TestRecordCertificateRefusesADuplicateSerial(t *testing.T) {
 	repository := NewPostgresRepository(pool)
 	providerID := strings.Repeat("ab", 32)
 	seedRotatedProvider(t, ctx, pool, providerID, 0)
-	if err := repository.RecordCertificate(ctx, "serial-1", providerID, 0); err != nil {
+	if err := repository.RecordCertificate(ctx, "serial-1", providerID, 0, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.RecordCertificate(ctx, "serial-1", providerID, 0); err == nil {
+	if err := repository.RecordCertificate(ctx, "serial-1", providerID, 0, time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("a serial must be recorded once")
+	}
+}
+
+// a row whose certificate has expired is pruned when a new certificate is recorded.
+func TestRecordCertificatePrunesExpiredRows(t *testing.T) {
+	ctx, pool := newProviderJoinTestPool(t)
+	repository := NewPostgresRepository(pool)
+	providerID := strings.Repeat("ab", 32)
+	seedRotatedProvider(t, ctx, pool, providerID, 0)
+	if err := repository.RecordCertificate(ctx, "serial-expired", providerID, 0, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecordCertificate(ctx, "serial-current", providerID, 0, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, found, _ := repository.CertificateRecord(ctx, "serial-expired"); found {
+		t.Fatal("an expired certificate's row must be pruned")
+	}
+	if _, _, found, _ := repository.CertificateRecord(ctx, "serial-current"); !found {
+		t.Fatal("a current certificate's row must be kept")
 	}
 }
