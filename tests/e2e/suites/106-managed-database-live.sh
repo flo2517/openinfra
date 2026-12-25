@@ -71,8 +71,17 @@ wait_until 120 2 "the Agent's encryption key" \
   grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
   || fail "the Agent never published its encryption key"
 account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)"
-wait_until 180 5 "the Agent's on-chain offer" "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$account" \
-  || fail "the Agent's offer never landed"
+# The offer check is the chain verifier: built into this suite's binary folder (suites 101 and 104 do the same).
+ensure_chainverify_tool
+wait_until_reporting 180 5 "the Agent's on-chain offer" --fatal 3 -- \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$account" \
+  || {
+    log "the Agent's offer lines (publish, refusal, funds, capabilities, databases):"
+    log_grep "$agent_dir/start.log" -iE "offer|publish|refus|fund|capab|database" | tail -n 30 | sed 's/^/  | /' >&2
+    log "the chain verifier's last answer:"
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$account" 2>&1 | tail -n 5 | sed 's/^/  | /' >&2 || true
+    fail "the Agent's offer never landed"
+  }
 
 # Row 1 (create and start): the tenant creates the database; its lease is on chain; the server runs.
 workload="$(uuidgen)"
