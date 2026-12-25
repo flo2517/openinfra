@@ -129,16 +129,19 @@ SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-provider
 "$stack_dir/gwtool" register "$chain_rpc" "$gw9_dir/gw-key.pem" "$gw9_dir/transport-public.bin" "127.0.0.1:$own_intake_port" \
   || fail "the own-domain gateway did not register"
 gw9_log="$stack_dir/gateway9.log"
-"$stack_dir/gateway" --enable --chain "$chain_rpc" --account "$gw9_account" --transport-key "$gw9_dir/transport.seed" \
-  --consumer "$tenant_account" --commitment "$commitment" --mailbox "$mailbox_url" \
-  --own-domain --own-addr "127.0.0.1:$own_intake_port" --own-suffix "$zone" \
-  --own-dot "127.0.0.1:8530@${own_server_names[0]}" --own-dot "127.0.0.2:8531@${own_server_names[1]}" --own-dot "127.0.0.3:8532@${own_server_names[2]}" \
-  --own-operator "127.0.0.1=op-alpha" --own-operator "127.0.0.2=op-beta" --own-operator "127.0.0.3=op-gamma" \
-  --own-check-good "good.$zone" --own-check-bad "bad.$zone" --own-state "$stack_dir/own-gateway-state.json" \
-  --listen "127.0.0.1:$((gateway_port + 10))" --sni-listen "127.0.0.1:$((gateway_sni_port + 10))" \
-  --statement-pins "$stack_dir/statement-pins9.json" --dev-loopback >"$gw9_log" 2>&1 &
-gw9_pid=$!
-register_cleanup "kill $gw9_pid >/dev/null 2>&1 || true; wait $gw9_pid 2>/dev/null || true"
+gw9_start() {
+  "$stack_dir/gateway" --enable --chain "$chain_rpc" --account "$gw9_account" --transport-key "$gw9_dir/transport.seed" \
+    --consumer "$tenant_account" --commitment "$commitment" --mailbox "$mailbox_url" \
+    --own-domain --own-addr "127.0.0.1:$own_intake_port" --own-suffix "$zone" \
+    --own-dot "127.0.0.1:8530@${own_server_names[0]}" --own-dot "127.0.0.2:8531@${own_server_names[1]}" --own-dot "127.0.0.3:8532@${own_server_names[2]}" \
+    --own-operator "127.0.0.1=op-alpha" --own-operator "127.0.0.2=op-beta" --own-operator "127.0.0.3=op-gamma" \
+    --own-check-good "good.$zone" --own-check-bad "bad.$zone" --own-state "$stack_dir/own-gateway-state.json" \
+    --listen "127.0.0.1:$((gateway_port + 10))" --sni-listen "127.0.0.1:$((gateway_sni_port + 10))" \
+    --statement-pins "$stack_dir/statement-pins9.json" --dev-loopback >>"$gw9_log" 2>&1 &
+  gw9_pid=$!
+}
+gw9_start
+register_cleanup 'kill $gw9_pid >/dev/null 2>&1 || true; wait $gw9_pid 2>/dev/null || true'
 wait_until 60 1 "the own-domain gateway's intake listens" bash -c "exec 3<>/dev/tcp/127.0.0.1/$own_intake_port" \
   || { tail -n 40 "$gw9_log" >&2; fail "the own-domain gateway's intake did not start"; }
 log "own-domain gateway $gw9_account listens on its own intake 127.0.0.1:$own_intake_port"
@@ -205,4 +208,54 @@ if wait_until 150 5 "the TLS page of $own_tls_name through the gateway" tls_page
   row_result 3 "TLS page" "PASS: https://$own_tls_name answers through the gateway, certificate checked against the test CA, body shop-tls-page"
 else
   row_result 3 "TLS page" "FAIL: body was '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
+fi
+
+# --- row 4: renewal. The same name with a later expiry is a new revision: its record is published, and the page
+# still answers through the gateway (the gateway moves to the new declaration).
+declare9() {
+  "$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" --mailbox "$mailbox_url" \
+    --ingress-state "$own_ingress9" --intake "$own_intake9" --lease "$lease" --name "$name" --gateway "$gw9_account" \
+    --genesis "$genesis9" --port 8443 --expiry "$1" --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1
+}
+renew_out="$(declare9 $((expiry9 + 300)))" && renew_rc=0 || renew_rc=$?
+txt_renew="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$renew_out" | head -1)"
+if [[ "$renew_rc" == 0 && -n "$txt_renew" ]]; then
+  own_publish_txt "_openinfra.$name." "$txt_renew" || fail "could not publish the renewed record of $name"
+  if wait_until 150 5 "the TLS page after the renewal" tls_page_ok; then
+    row_result 4 renewal "PASS: renewed to a later expiry (record $txt_renew); the page still answers"
+  else
+    row_result 4 renewal "FAIL: the page after the renewal is '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
+  fi
+else
+  row_result 4 renewal "FAIL: declare rc=$renew_rc, output: $(head -c 300 <<<"$renew_out")"
+fi
+
+# --- row 5: two leases for one name. Not run here: the shared stack starts one lease and one relay port;
+# a second lease needs its own replica group and relay, which suite 109 does not start yet.
+row_result 5 "two leases" "NOT RUN: the shared stack starts one lease; a second lease needs its own group and relay port"
+
+# --- row 6: withdrawal of the lease and its names. The page is gone, and it stays gone after the gateway restarts.
+tls_page_gone() {
+  tls_body="$(curl -s --max-time 15 --cacert "$own_ca_file" --resolve "$own_tls_name:$tls_sni_port:127.0.0.1" \
+    "https://$own_tls_name:$tls_sni_port/" || true)"
+  [[ "$tls_body" != "shop-tls-page" ]]
+}
+wd_out="$("$stack_dir/tenantctl" own-domain withdraw-lease --wallet "$tenant_seed" --genesis "$genesis9" \
+  --chain "$chain_rpc" --lease "$lease" --mailbox "$mailbox_url" --ingress-state "$own_ingress9" \
+  --intake "$own_intake9" --state-dir "$own_state9" 2>&1)" && wd_rc=0 || wd_rc=$?
+if [[ "$wd_rc" == 0 ]] && wait_until 150 5 "the page of $own_tls_name to be gone after the withdrawal" tls_page_gone; then
+  kill "$gw9_pid" 2>/dev/null || true
+  wait "$gw9_pid" 2>/dev/null || true
+  gw9_start
+  wait_until 60 1 "the restarted own-domain gateway's intake" bash -c "exec 3<>/dev/tcp/127.0.0.1/$own_intake_port" \
+    || fail "the restarted own-domain gateway did not listen"
+  # A negative check has no condition to wait for: the page must stay gone for a window after the restart.
+  sleep 60
+  if tls_page_gone; then
+    row_result 6 withdrawal "PASS: the lease and its name are withdrawn (page gone), and still gone after a gateway restart"
+  else
+    row_result 6 withdrawal "FAIL: the page is back after the gateway restart: '$tls_body'"
+  fi
+else
+  row_result 6 withdrawal "FAIL: withdraw-lease rc=$wd_rc: $(head -c 300 <<<"$wd_out"); the page body is '$tls_body'"
 fi
