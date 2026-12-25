@@ -220,6 +220,38 @@ pub struct VmDeployRequest {
 }
 
 /// VH12: the handle a VM of this workload has, from the workload id alone: the VM key of its name.
+/// Whether the name file of this workload's VM is there under the VM folder. A file that cannot be
+/// read is an error: a VMM may run under that key. Used where no VM executor is bound.
+pub(crate) fn name_file_of_workload_present(
+    root: &std::path::Path,
+    workload_id: &str,
+) -> std::io::Result<bool> {
+    let key = handle_for_workload(workload_id);
+    match std::fs::metadata(cloud_hypervisor::name_file(root, &key)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The operation lock of a LocalState: every VM executor on the same state takes the same lock.
+fn lock_for_state(state: &Arc<LocalState>) -> Arc<Mutex<()>> {
+    type Registry = std::sync::Mutex<Vec<(std::sync::Weak<LocalState>, Arc<Mutex<()>>)>>;
+    static LOCKS: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut locks = locks.lock().expect("operation locks");
+    locks.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, lock)) = locks
+        .iter()
+        .find(|(weak, _)| weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, state)))
+    {
+        return Arc::clone(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.push((Arc::downgrade(state), Arc::clone(&lock)));
+    lock
+}
+
 fn handle_for_workload(workload_id: &str) -> String {
     cloud_hypervisor::vm_key(&format!("openinfra-{workload_id}"))
 }
@@ -229,7 +261,9 @@ pub struct VmExecutor {
     state: Arc<LocalState>,
     settings: ExecutorSettings,
     image_fetcher: Arc<dyn ImageFetcher>,
-    operation_lock: Mutex<()>,
+    /// One lock per LocalState, shared by every VM executor on it (VH57): a full start that
+    /// replaces the stop-only executor cannot run beside it.
+    operation_lock: Arc<Mutex<()>>,
     /// VH43: false when the VM option is off and VMs are left: the executor stops them and ends
     /// their leases, and refuses every new VM.
     accepts_new: bool,
@@ -296,7 +330,7 @@ impl VmExecutor {
         }
         let mut guard_failed = Vec::new();
         if missing.is_none() {
-            match self.reload_guards(watch) {
+            match self.reload_guards(watch).await {
                 Ok(failed) => guard_failed = failed,
                 Err(error) => missing = Some(format!("a VM guard is not loaded again: {error}")),
             }
@@ -368,11 +402,13 @@ impl VmExecutor {
 
     /// Loads again the guard tables of each VM that holds one and has lost it. Every VM is tried:
     /// the ones that fail are returned with their reason, and the others are not held up by them.
-    fn reload_guards(&self, watch: &IsolationWatch) -> Result<Vec<(String, String)>, String> {
+    async fn reload_guards(&self, watch: &IsolationWatch) -> Result<Vec<(String, String)>, String> {
         let root = self.settings.vm_sockets_dir.as_path();
         let held = vms_holding_capacity(&self.state, root).map_err(|error| error.to_string())?;
         let mut failed = Vec::new();
         for workload_id in held {
+            // The operation lock is taken for this one VM, and its record is read under it.
+            let _guard = self.operation_lock.lock().await;
             if let Err(reason) = self.reload_guard_of(watch, root, &workload_id) {
                 failed.push((workload_id, reason));
             }
@@ -388,10 +424,12 @@ impl VmExecutor {
         workload_id: &str,
     ) -> Result<(), String> {
         {
-            let record = self
-                .state
-                .workload(workload_id)
-                .map_err(|error| error.to_string())?;
+            let record = match self.state.workload(workload_id) {
+                Ok(record) => record,
+                // Stopped or given up since the list was read: there is no guard to put back.
+                Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+                Err(error) => return Err(error.to_string()),
+            };
             let Some(key) = record.vm_handle.clone() else {
                 return Ok(());
             };
@@ -615,12 +653,13 @@ impl VmExecutor {
         settings: ExecutorSettings,
         image_fetcher: Arc<dyn ImageFetcher>,
     ) -> Result<Self, ExecutorError> {
+        let operation_lock = lock_for_state(&state);
         Ok(Self {
             engine,
             state,
             settings,
             image_fetcher,
-            operation_lock: Mutex::new(()),
+            operation_lock,
             accepts_new: true,
             isolation: None,
         })
@@ -3732,6 +3771,42 @@ mod tests {
                 .missing_passes
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
+        );
+    }
+
+    /// VH57: every VM executor on one LocalState takes the same operation lock; another state has its own.
+    #[test]
+    fn one_operation_lock_per_state() {
+        let first = tempfile::tempdir().expect("dir");
+        let second = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(first.path()).expect("state"));
+        let other = Arc::new(LocalState::open(second.path()).expect("state"));
+        let a = lock_for_state(&state);
+        let b = lock_for_state(&state);
+        assert!(Arc::ptr_eq(&a, &b), "the same state has one lock");
+        assert!(
+            !Arc::ptr_eq(&a, &lock_for_state(&other)),
+            "another state has its own lock"
+        );
+    }
+
+    /// The name file under a workload's own key decides a stop with no record while no VM backend is
+    /// bound: present or unreadable is the error, absent is no VM.
+    #[test]
+    fn a_name_file_under_the_workloads_key_is_what_a_stop_with_no_record_looks_for() {
+        let directory = tempfile::tempdir().expect("dir");
+        let workload_id = Uuid::new_v4().to_string();
+        assert!(!name_file_of_workload_present(directory.path(), &workload_id).expect("read"));
+        let key = handle_for_workload(&workload_id);
+        std::fs::write(
+            cloud_hypervisor::name_file(directory.path(), &key),
+            format!("openinfra-{workload_id}"),
+        )
+        .expect("name file");
+        assert!(name_file_of_workload_present(directory.path(), &workload_id).expect("read"));
+        assert!(
+            !name_file_of_workload_present(directory.path(), &Uuid::new_v4().to_string())
+                .expect("read")
         );
     }
 

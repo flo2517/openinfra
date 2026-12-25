@@ -53,6 +53,11 @@ func TestPeriodsOfNeverShowsAZeroOrAnInventedFigure(t *testing.T) {
 	check("a page that is not the last", periodsOf(running, rows, nil, false, at(900)), before, measured)
 	check("never ran", periodsOf(nil, nil, nil, true, at(900)))
 
+	// An Agent with a late clock: the statement is dated before the one it follows.
+	late := append(rows[:2:2], statementRow{sequence: 3, previous: pointer(at(55)), at: at(52), cpu: 1, invoiceLineID: "line"})
+	check("dated before the previous one", periodsOf(running, late, nil, false, at(100)),
+		before, measured, span{55, 55, StatusMeasured})
+
 	// Read after it was marked failed: the measured span keeps its end.
 	check("read after the failure", periodsOf([]Run{{From: at(0), To: at(20)}}, rows, nil, true, at(900)), before, measured)
 	// Waiting before it ran, and the time between two runs, are not usage that was not read.

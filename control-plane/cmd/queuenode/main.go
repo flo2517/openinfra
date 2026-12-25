@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/openinfra/network/internal/queuereplica"
 	"io"
 	"net/http"
 	"os"
@@ -253,8 +254,17 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		go sweepLoop(store, *sweepEvery, out, stop)
 	}
 	if tlsSt != nil && signerAll != nil {
+		// a renewal gets the start's check, under the provider's present key at the finalized head.
+		verify := func(c queuereplica.Certificate) error {
+			pk, err := presentKey(context.Background(), provider)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errKeyUnread, err)
+			}
+			return queuereplica.Verify(c, genesis, provider, pk, time.Now())
+		}
 		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
-			logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+			logf:   func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
+			verify: verify}
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop
