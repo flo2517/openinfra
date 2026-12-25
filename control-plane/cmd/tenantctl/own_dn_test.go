@@ -36,8 +36,9 @@ func TestDN58A202IsNotDone(t *testing.T) {
 	r := newOwnTestRig(t)
 	r.noRecordAgreement = true
 	var out bytes.Buffer
-	if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
-		t.Fatalf("declare: %v\n%s", err, out.String())
+	err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out)
+	if exit, ok := err.(exitCodeError); !ok || exit.code != ownNotOpenCode {
+		t.Fatalf("declare: a 202 exits with code %d, got %v\n%s", ownNotOpenCode, err, out.String())
 	}
 	if !strings.Contains(out.String(), "not open yet") || strings.Contains(out.String(), "remove") {
 		t.Fatalf("a 202 must say it is not open, and remove nothing:\n%s", out.String())
