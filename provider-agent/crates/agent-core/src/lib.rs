@@ -52,7 +52,7 @@ pub mod trusted_file;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub use portal_keys::{PortalKeyError, PortalKeys};
+pub use portal_keys::{PortalGroup, PortalKeyError, PortalKeys, PortalRight};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -545,12 +545,22 @@ pub struct ControlPlaneSettings {
     /// An optional file with one more such key per line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_keys_file: Option<PathBuf>,
+    /// ADR-064 Amendment 2: several Portals of different owners, each with its
+    /// keys and the chain account that signs its leases. Set this instead of
+    /// `portal_keys` and `portal_keys_file`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portals: Vec<PortalGroup>,
 }
 
 impl ControlPlaneSettings {
-    /// The pinned Portal keys from `portal_keys` and `portal_keys_file`.
+    /// The pinned Portal keys from `portals`, or else from `portal_keys` and
+    /// `portal_keys_file`.
     pub fn load_portal_keys(&self) -> Result<PortalKeys, PortalKeyError> {
-        PortalKeys::load(&self.portal_keys, self.portal_keys_file.as_deref())
+        PortalKeys::load_with_groups(
+            &self.portal_keys,
+            self.portal_keys_file.as_deref(),
+            &self.portals,
+        )
     }
 
     /// The ordered endpoint list the Agent tries. `endpoints` wins when set;
@@ -1293,6 +1303,7 @@ impl Default for AgentConfig {
                 endpoints: Vec::new(),
                 portal_keys: Vec::new(),
                 portal_keys_file: None,
+                portals: Vec::new(),
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
@@ -1356,6 +1367,7 @@ mod control_plane_settings_tests {
             endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
             portal_keys: Vec::new(),
             portal_keys_file: None,
+            portals: Vec::new(),
         }
     }
 

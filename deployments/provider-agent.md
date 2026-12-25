@@ -18,7 +18,18 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 - `config.yaml` and the key file must belong to the Agent's user or root, and group and others must not be able to write them (`chmod go-w`). Otherwise the Agent refuses to start, or drops its keys while running. Files on a Windows drive mounted in WSL (`/mnt/c`) are writable by everyone by default, so keep them on the Linux file system. An existing `config.yaml` written under a umask such as `002` needs that `chmod go-w` once when upgrading.
 - While the key file is being written in place, a read can catch it half-written; the Agent may then refuse Portals until the next read, a few seconds later. The Control Plane retries a refused deployment.
 - To stop trusting a Portal altogether, remove its key **and** its address from `control_plane.endpoints`: the Portal the Agent heartbeats to supplies the validator list.
-- Every listed Portal has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed.
+- Every key in `portal_keys` has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed. For Portals of different owners, list them under `control_plane.portals` instead, each with the chain account that signs its leases:
+
+  ```yaml
+  control_plane:
+    portals:
+      - account: "<64 hex digits>"
+        keys: ["<Portal key>"]
+      - account: "<64 hex digits>"
+        keys: ["<Portal key>"]
+  ```
+
+  A Portal then deploys, stops and deletes volumes only for leases of its account, and none may stop a workload a tenant leased on chain itself. It needs `chain_mode: verify` or `pull`, does not yet work with `executor.vm_enabled`, and cannot be set beside `portal_keys` or `portal_keys_file` ([ADR-064 Amendment 2](../docs/adr/064-multiple-independent-portals.md)).
 - A stop names the workload's lease, and the Agent refuses another one ([ADR-064 Amendment 1](../docs/adr/064-multiple-independent-portals.md)). While it pins several keys, it also refuses a stop that names no lease. So upgrade in this order: the Agents while each pins one key, then the Control Plane, then add the second key (the new key of a rotation included). Do not upgrade an Agent in the middle of a rotation while its Control Plane is older: its stops would be refused.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.

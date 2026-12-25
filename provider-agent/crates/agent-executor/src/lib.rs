@@ -7537,6 +7537,28 @@ impl Executor for DockerExecutor {
         self.restart_locked(workload_id, consumer).await
     }
 
+    async fn has_container(&self, workload_id: &str) -> Result<bool> {
+        if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
+            return Ok(false);
+        }
+        match self
+            .engine
+            .inspect(&workload_container_name(workload_id))
+            .await
+        {
+            Err(ExecutorError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    async fn has_volume(&self, volume_id: &str) -> Result<bool> {
+        Ok(self
+            .engine
+            .volume_exists(&docker_volume_name(volume_id))
+            .await?)
+    }
+
     async fn unrecorded_lease(&self, workload_id: &str) -> Result<Option<String>> {
         if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
             return Ok(None);
@@ -8127,6 +8149,14 @@ impl Executor for RoutingExecutor {
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
         self.docker.restart_kept(workload_id, consumer).await
+    }
+
+    async fn has_container(&self, workload_id: &str) -> Result<bool> {
+        self.docker.has_container(workload_id).await
+    }
+
+    async fn has_volume(&self, volume_id: &str) -> Result<bool> {
+        self.docker.has_volume(volume_id).await
     }
 
     async fn unrecorded_lease(&self, workload_id: &str) -> Result<Option<String>> {

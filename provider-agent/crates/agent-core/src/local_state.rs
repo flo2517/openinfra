@@ -64,6 +64,7 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
+const GIVEN_UP_LEASE_TREE: &str = "given-up-lease-workloads-v1";
 const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
 const LEASE_CONSUMER_TREE: &str = "lease_consumers";
 /// VH37: the key of the VM settings record in the database.
@@ -783,6 +784,7 @@ pub struct LocalState {
     retired: sled::Tree,
     running_since: sled::Tree,
     given_up: sled::Tree,
+    given_up_leases: sled::Tree,
     /// Volume name to the consumer account of the lease it was created under.
     volume_consumers: sled::Tree,
     /// Lease id to the consumer account a verification read from the chain.
@@ -833,6 +835,7 @@ impl LocalState {
         let retired = database.open_tree(RETIRED_TREE)?;
         let running_since = database.open_tree(RUNNING_SINCE_TREE)?;
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
+        let given_up_leases = database.open_tree(GIVEN_UP_LEASE_TREE)?;
         let volume_consumers = database.open_tree(VOLUME_CONSUMER_TREE)?;
         let lease_consumers = database.open_tree(LEASE_CONSUMER_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
@@ -865,6 +868,7 @@ impl LocalState {
             retired,
             running_since,
             given_up,
+            given_up_leases,
             volume_consumers,
             lease_consumers,
             payouts,
@@ -1766,6 +1770,35 @@ impl LocalState {
         Ok(())
     }
 
+    /// As [`Self::give_up_workload`], for this lease only: the same workload id
+    /// under another lease is not refused (ADR-064 Amendment 2).
+    pub fn give_up_lease_workload(
+        &self,
+        lease_id: &str,
+        workload_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let key = self.lease_key(format!("{lease_id}/{workload_id}").as_bytes())?;
+        self.given_up_leases.insert(key, &[1u8])?;
+        self.given_up_leases.flush()?;
+        Ok(())
+    }
+
+    fn is_given_up_for_lease(
+        &self,
+        lease_id: &str,
+        workload_id: &str,
+    ) -> Result<bool, LocalStateError> {
+        if self.given_up_leases.is_empty() {
+            return Ok(false);
+        }
+        let key = self.lease_key(format!("{lease_id}/{workload_id}").as_bytes())?;
+        Ok(self.given_up_leases.contains_key(key)?)
+    }
+
     pub fn is_given_up(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.given_up.contains_key(workload_id.as_bytes())?)
     }
@@ -2101,7 +2134,9 @@ impl LocalState {
                 candidate.workload_id.clone(),
             ));
         }
-        if self.is_given_up(&candidate.workload_id)? {
+        if self.is_given_up(&candidate.workload_id)?
+            || self.is_given_up_for_lease(&candidate.lease_id, &candidate.workload_id)?
+        {
             return Err(LocalStateError::WorkloadGivenUp(
                 candidate.workload_id.clone(),
             ));
