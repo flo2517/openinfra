@@ -984,6 +984,16 @@ echo "row 3  withheld spec fails closed: PASS within budget (awaiting tracked; n
 if [[ "${E2E_SUITE70_ROTATE_KEY:-}" == "1" ]]; then
   echo "row R1  join again on a certificate not on record: SKIPPED (the join still refuses a rotated key)"
 else
+  # The Control Plane is stopped for this suite's submission rows, and the refusal R1 waits for is one
+  # the Control Plane sends. Start it again, and wait until it is healthy, before R1 begins. The cleanup
+  # restores it in any case.
+  "${compose[@]}" start control-plane >/dev/null \
+    || fail "row R1: could not start the Control Plane for the refusal"
+  r1_cp_healthy() {
+    [[ "$(docker inspect --format '{{.State.Health.Status}}' "$("${compose[@]}" ps -q control-plane)" 2>/dev/null)" == "healthy" ]]
+  }
+  wait_until 180 3 "row R1: the Control Plane to be healthy" r1_cp_healthy \
+    || fail "row R1: the Control Plane did not become healthy"
   r1_seed="$test_dir/tenant-r1.key"
   (umask 077 && head -c 32 /dev/urandom >"$r1_seed")
   r1_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$r1_seed")" \
