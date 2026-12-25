@@ -330,6 +330,57 @@ pub fn database_secret_key(workload: Uuid) -> String {
 /// The time limit of the one-shot setup run (design revision 2, FS2).
 pub const SETUP_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Runs a one-shot setup container to its end and removes it. Exit status 0 is the only success: a run
+/// that exits otherwise, or outlives `limit` (it is then stopped), is refused. The volume is mounted for the run.
+pub async fn run_setup(
+    engine: &dyn ContainerEngine,
+    setup: &ContainerSpec,
+    volume: &str,
+    limit: std::time::Duration,
+) -> Result<(), PgError> {
+    let setup_id = engine.create(setup).await?;
+    let status = async {
+        engine
+            .start(&setup_id, agent_core::gate::StartMounts::Volumes(&[volume]))
+            .await?;
+        engine.wait_exit(&setup_id, limit).await
+    }
+    .await;
+    if matches!(status, Ok(None)) {
+        // FS11: a run that outlived its limit may still write to the volume. Stop it, then confirm it is
+        // not running before the volume is touched by anything else.
+        let _ = engine.stop(&setup_id).await;
+        let mut confirmed = false;
+        for _ in 0..30 {
+            match engine.inspect(&setup_id).await {
+                Ok(observed) if !observed.running => {
+                    confirmed = true;
+                    break;
+                }
+                _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            }
+        }
+        if !confirmed {
+            return Err(PgError::Refused(
+                "the database setup could not be confirmed stopped: the volume is not touched"
+                    .into(),
+            ));
+        }
+    }
+    // FS11: a removal that fails is not hidden: nothing else touches the volume while the run may exist.
+    engine.remove(&setup_id).await?;
+    match status {
+        Ok(Some(0)) => Ok(()),
+        Ok(Some(_)) => Err(PgError::Refused(
+            "the database setup exited without success: nothing is served".into(),
+        )),
+        Ok(None) => Err(PgError::Refused(
+            "the database setup outlived its time limit: nothing is served".into(),
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The one-shot setup run of a database: the image's own `docker-enforce-initdb.sh` with the server's
 /// arguments, no network, no published port, restart never. It exits 0 only once the init has finished.
 fn setup_container_spec(
@@ -630,30 +681,10 @@ async fn create_database(
         // Setup first (design revision 2): a one-shot run with no network. The serving container is
         // created only when that run exited 0; any other end refuses, and nothing is served.
         let setup = setup_container_spec(spec, secrets_dir.clone(), init_dir, &network);
-        let setup_id = engine.create(&setup).await?;
-        let status = async {
-            engine
-                .start(
-                    &setup_id,
-                    agent_core::gate::StartMounts::Volumes(&[spec.volume_name.as_str()]),
-                )
-                .await?;
-            engine.wait_exit(&setup_id, SETUP_TIME_LIMIT).await
-        }
-        .await;
-        // The run's container and its init folder go whatever the outcome.
-        let _ = engine.remove(&setup_id).await;
+        let run = run_setup(engine, &setup, &spec.volume_name, SETUP_TIME_LIMIT).await;
+        // The init folder goes whatever the outcome.
         let _ = store.erase(&database_init_secret_key(spec.workload_id));
-        match status {
-            Ok(Some(0)) => {}
-            Ok(_) => {
-                return Err(PgError::Refused(
-                    "the database setup did not complete (exit status or time limit): nothing is served"
-                        .into(),
-                ))
-            }
-            Err(error) => return Err(error.into()),
-        }
+        run?;
         Ok(engine
             .create(&container_spec(spec, secrets_dir, &network))
             .await?)

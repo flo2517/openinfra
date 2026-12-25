@@ -4465,3 +4465,72 @@ fn real_init_script_on_the_pinned_image() {
         "the server answers again after the restart, on the same data"
     );
 }
+
+/// The setup run through the Rust code on a real daemon: a run that exits 3 is refused; a run over a short
+/// time limit is refused and stopped; a clean run is accepted; each run's container is gone afterwards.
+/// `cargo test -p agent-pgdb run_setup_on_a_real_daemon -- --ignored` (needs dockerd and the pinned image).
+const PINNED: &str =
+    "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579";
+
+#[tokio::test]
+#[ignore = "needs dockerd and the pinned image"]
+async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
+    use std::process::Command;
+    let engine = agent_executor::BollardEngine::connect().expect("docker");
+    engine.prepare_image(PINNED).await.expect("image");
+    let tag = Uuid::new_v4().simple().to_string();
+    let volume = format!("oi-run-setup-{tag}");
+    engine.ensure_volume(&volume, None).await.expect("volume");
+    let run = |name: &str, cmd: &[&str]| ContainerSpec {
+        network: None,
+        isolated: true,
+        name: format!("{name}-{tag}"),
+        image: PINNED.into(),
+        labels: HashMap::new(),
+        memory_bytes: 64 << 20,
+        nano_cpus: 500_000_000,
+        pids_limit: 64,
+        egress_mbps: 0,
+        volume_mounts: Vec::new(),
+        disk_quota: None,
+        security_group_rules: None,
+        secrets_dir: None,
+        init_dir: None,
+        gpu_device_ids: Vec::new(),
+        env: Vec::new(),
+        cmd: cmd.iter().map(|c| c.to_string()).collect(),
+    };
+    let minute = std::time::Duration::from_secs(60);
+
+    let failed = run("oi-setup-fail", &["sh", "-c", "exit 3"]);
+    let refused = run_setup(&engine, &failed, &volume, minute).await;
+    assert!(refused.is_err(), "a run that exits 3 is refused");
+
+    let slow = run("oi-setup-slow", &["sleep", "60"]);
+    let started = std::time::Instant::now();
+    let over = run_setup(&engine, &slow, &volume, std::time::Duration::from_secs(3)).await;
+    assert!(over.is_err(), "a run over its limit is refused");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the limit is applied"
+    );
+
+    let clean = run("oi-setup-ok", &["true"]);
+    assert!(
+        run_setup(&engine, &clean, &volume, minute).await.is_ok(),
+        "a clean run is accepted"
+    );
+
+    let left = Command::new("docker")
+        .args(["ps", "-a", "-q", "--filter", &format!("name=oi-setup-")])
+        .output()
+        .expect("docker runs");
+    let left_text = String::from_utf8_lossy(&left.stdout).to_string();
+    let _ = Command::new("docker")
+        .args(["volume", "rm", "-f", &volume])
+        .output();
+    assert!(
+        left_text.trim().is_empty(),
+        "no setup container is left: {left_text}"
+    );
+}
