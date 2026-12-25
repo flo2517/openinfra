@@ -800,8 +800,8 @@ impl VmExecutor {
             // ADR-034 §5: Cinder volumes and VM boot disks are
             // deliberately separate mechanisms -- attaching a Cinder
             // volume to a VM workload is out of scope (ADR-034 §8), and
-            // `DeployRequest.volumes` is ignored entirely on this path,
-            // the same way `vm` is already ignored on the Docker path.
+            // a VM request with `DeployRequest.volumes` is refused before
+            // it reaches this path.
             volume_mounts: Vec::new(),
             // ADR-035 §5: this ADR says nothing about VM-workload
             // security groups (out of scope); a VM record never carries

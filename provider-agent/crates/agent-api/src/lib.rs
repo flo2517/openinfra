@@ -909,6 +909,9 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
             ));
         }
+        if let Err(message) = refuse_unmounted_volumes(request.get_ref()) {
+            return Err(Status::failed_precondition(message));
+        }
         // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
         if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
             return Err(Status::failed_precondition(message));
@@ -1577,6 +1580,27 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 //     (verification_timeout_secs, default 10 s); expiry = refusal, never a
 //     hang and never a pass.
 // ---------------------------------------------------------------------------
+
+/// Volumes are mounted in a container only. With a VM, a function or a database they would be
+/// signed and then not mounted, and what the tenant meant to keep would be lost, so such a request
+/// is refused.
+pub(crate) fn refuse_unmounted_volumes(req: &DeployRequest) -> Result<(), String> {
+    if req.volumes.is_empty() {
+        return Ok(());
+    }
+    let what = if req.runtime == proto::Runtime::Vm as i32 {
+        "a VM"
+    } else if req.function.is_some() {
+        "a function"
+    } else if req.database.is_some() {
+        "a database"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "volumes are not mounted in {what}, so this DeployRequest is refused and nothing was created"
+    ))
+}
 
 /// What a deploy asks for, in the units of the escrow's usage limits: the
 /// committed definition's requirements, or the pushed limits where higher.
@@ -2921,6 +2945,44 @@ mod tests {
             "{}",
             status.message()
         );
+    }
+
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_volumes_that_would_not_be_mounted() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let volumes = vec![proto::VolumeAttachment {
+            volume_id: "33333333-3333-3333-3333-333333333333".to_string(),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        let base = DeployRequest {
+            workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            lease_id: "1".to_string(),
+            image: "busybox:1.36".to_string(),
+            volumes,
+            ..Default::default()
+        };
+        let mut vm = base.clone();
+        vm.runtime = proto::Runtime::Vm as i32;
+        let mut function = base.clone();
+        function.function = Some(Default::default());
+        for (request, what) in [(vm, "a VM"), (function, "a function")] {
+            let status = server
+                .deploy(Request::new(request))
+                .await
+                .expect_err("the volumes would not be mounted");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                status.message().contains(&format!("not mounted in {what}")),
+                "{}",
+                status.message()
+            );
+        }
+        let mut database = base.clone();
+        database.database = Some(Default::default());
+        assert!(refuse_unmounted_volumes(&database).is_err());
+        assert!(refuse_unmounted_volumes(&base).is_ok());
     }
 
     #[tokio::test]
