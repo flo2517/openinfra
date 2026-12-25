@@ -2356,6 +2356,46 @@ mod tests {
         assert!(engine.created.lock().expect("created lock").is_empty());
     }
 
+    /// A fetch that fails the way the real one did on a runner: the send fails before any byte.
+    struct FailingImageFetcher;
+
+    #[async_trait]
+    impl ImageFetcher for FailingImageFetcher {
+        async fn fetch_to_file(
+            &self,
+            url: &str,
+            _dest: &std::path::Path,
+        ) -> Result<String, ExecutorError> {
+            Err(ExecutorError::Engine(format!(
+                "fetching VM image {url}: error sending request"
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_image_fetch_leaves_no_vm_record_holding_capacity() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        vm_executor.image_fetcher = Arc::new(FailingImageFetcher);
+
+        let error = vm_executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
+            .await
+            .expect_err("the fetch fails");
+        assert!(
+            error.to_string().contains("error sending request"),
+            "{error}"
+        );
+        // no VM was created, and nothing under the sockets folder names one
+        assert!(engine.created.lock().expect("created lock").is_empty());
+        let held = vms_holding_capacity(&vm_executor.state, &vm_executor.settings.vm_sockets_dir)
+            .expect("holding");
+        assert!(held.is_empty(), "a refused fetch holds capacity: {held:?}");
+    }
+
     #[tokio::test]
     async fn deploy_creates_starts_and_confirms_a_vm_and_is_idempotent() {
         let directory = tempfile::tempdir().expect("dir");
