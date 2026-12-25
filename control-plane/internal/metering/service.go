@@ -135,6 +135,33 @@ type WorkloadRef struct {
 	// Reservation is what the workload reserved on its provider, which limits
 	// what it can be billed.
 	Reservation Reservation
+	// Runs is when the workload ran; empty counts it from its creation.
+	Runs []Run
+	// StopRequestedAt is when its customer asked for it to stop, zero when
+	// they have not.
+	StopRequestedAt time.Time
+}
+
+// billingBound limits the billing of a statement received at received.
+func (w WorkloadRef) billingBound(received time.Time) BillingBound {
+	until := received
+	if stop := w.StopRequestedAt.Add(stopMargin); !w.StopRequestedAt.IsZero() && stop.Before(until) {
+		until = stop
+	}
+	runs := w.Runs
+	if len(runs) == 0 {
+		runs = []Run{{From: w.CreatedAt}}
+	}
+	bound := BillingBound{Reservation: w.Reservation}
+	for _, run := range runs {
+		if run.To.IsZero() || run.To.After(until) {
+			run.To = until
+		}
+		if run.To.After(run.From) {
+			bound.Runs = append(bound.Runs, run)
+		}
+	}
+	return bound
 }
 
 // Baseline says where the counters a statement adds start (see AcceptRequest's
@@ -189,8 +216,8 @@ type AcceptRequest struct {
 	// Totals are the signed figures. The repository bills what they add to
 	// the lease's highest accepted ones, under its own lock.
 	Totals Usage
-	// Limit is the most the lease can be billed in all. Nil sets no limit.
-	Limit *Limit
+	// Bound limits what is billed. Nil sets no limit.
+	Bound *BillingBound
 	// FinalStatement is the signed closing-statement flag (ADR-029
 	// Amendment 1); it decides the settlement kind.
 	FinalStatement bool
@@ -379,7 +406,7 @@ func (s *Service) recordUsage(ctx context.Context, providerID string, response *
 
 	hash := evidenceHash(signedBytes(s.genesisHash, summary))
 	acceptedAt := s.now().UTC()
-	limit := workload.Reservation.Over(acceptedAt.Sub(workload.CreatedAt))
+	bound := workload.billingBound(acceptedAt)
 	result, err := s.repository.AcceptEvidence(ctx, AcceptRequest{
 		ProviderID:    providerID,
 		WorkloadID:    summary.WorkloadId,
@@ -397,7 +424,7 @@ func (s *Service) recordUsage(ctx context.Context, providerID string, response *
 			NetworkIngressMB: summary.NetworkIngressMb,
 			GPUSeconds:       summary.GpuSeconds,
 		},
-		Limit:              &limit,
+		Bound:              &bound,
 		FinalStatement:     summary.FinalStatement,
 		Signature:          response.Signature,
 		CompositeSignature: compositeSignature,

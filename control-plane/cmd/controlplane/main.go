@@ -134,6 +134,10 @@ func run() error {
 	if signerKeyFile == "" {
 		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required")
 	}
+	earlierSigners, err := parseEarlierSigners(os.Getenv(earlierSignersEnv))
+	if err != nil {
+		return err
+	}
 	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chainClient, signerKeyFile)
 	if err != nil {
 		return fmt.Errorf("configure Substrate registrar: %w", err)
@@ -437,7 +441,8 @@ func run() error {
 		} else if enabled {
 			collectorInterval := time.Duration(envIntOrDefault("OPENINFRA_METERING_COLLECTOR_INTERVAL_SECONDS", int(metering.DefaultCollectorInterval/time.Second))) * time.Second
 			providerLookup := agentmanager.NewPostgresRegistry(pool)
-			meteringRepository := metering.NewPostgresRepository(pool)
+			// When a workload ran is read from entries signed with the present key or an earlier one.
+			meteringRepository := metering.NewPostgresRepository(pool).WithLifecycleSigners(append(earlierSigners, registrar.PublicKey())...)
 			fetchUsage := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
 				provider, err := providerLookup.GetProvider(ctx, providerID)
 				if err != nil {
@@ -448,7 +453,7 @@ func run() error {
 			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
 			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
 			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
-			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
+			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval, "earlier_event_log_keys", len(earlierSigners))
 		}
 	}
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
