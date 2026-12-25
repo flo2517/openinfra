@@ -186,19 +186,17 @@ A lease id is public on chain. The check therefore catches a stop sent about the
 
 **Upgrade order.** Update the Control Plane before pinning a second Portal key, including the old and new key of a rotation: an older Control Plane names no lease and its stops are then refused.
 
-## Amendment 2: which Portal may stop a workload (Proposed)
+## Amendment 2: which Portal may act on a workload (Proposed)
 
-Status: Proposed. Required before Portals of different owners serve the same Agents. Neither part is built yet.
+Status: Proposed, not built. Required before Portals of different owners serve the same Agents.
 
-**Workloads a Portal pushed.** The Agent's configuration groups the pinned keys by Portal; a flat list, as today, is one Portal. The workload's record keeps the Portal that sent the deployment, and a stop is taken only from a key of that Portal, or once the finalized lease has ended. Rotating a key is adding the new one to the same Portal's group.
+**The right comes from the lease's consumer.** In the Agent's configuration, each group of pinned keys is one Portal and names the chain account that signs its leases. The Agent takes a deployment, a stop (`Stop`, `StopKeepingData`) or `DeleteVolume` from a group only when the consumer of the finalized lease is that group's account. A lease's consumer never changes, so the same rule covers a deployment sent again, a record made before this rule, and the rotation of a Portal's keys.
 
-**Workloads with no deploying Portal** (pulled from the chain, or deployed before this rule) keep the rule of Amendment 1. Pull is the default mode, so this covers most workloads: the part above does not by itself make it safe for Portals of different owners to share Agents.
+- The record keeps the consumer in a field of its own, written at deployment, so that a stop still works while the chain cannot be read. It is kept beside each volume too, which outlives the stop; with several groups, a volume or a container that carries no consumer or lease is refused.
+- The mark that forbids a later deployment of a stopped workload belongs to the pair of lease and workload, not to the workload id alone. With VM workloads switched on, the lease is kept beside the VM's name.
+- With several groups, the Agent refuses to start in `chain_mode: off`, or when one key or account is in two groups.
+- **One Portal is unchanged.** A flat list of keys with no account named, as today, is one Portal and keeps the behaviour of Amendment 1.
 
-**Design for pulled workloads.** A stop is taken from a Portal that shows the tenant's own signed stop for that lease, or on the chain's word.
+**Workloads pulled from the chain.** `pull` is an Agent mode that still takes deployments sent by a Portal; a pulled workload is one the Agent deploys from a lease that its tenant signed. No Portal account signed that lease, so no Portal may ask for its stop. The tenant ends the lease on chain with the same key, and the Agent obeys without any Portal. A separate signed stop, relayed by a Portal, is not added.
 
-- The tenant signs `sha256("openinfra-tenant-stop-v1\0" || genesis_hash || provider || lease_id || keep_data)` with the lease's consumer account, Ed25519 or Sr25519 as in ADR-067. The Agent verifies it against the consumer of the finalized lease.
-- The signature travels in an optional field of `StopRequest` and `StopKeepingDataRequest`. The Control Plane stores what the tenant's client sends with the stop and repeats it on a retry.
-- There is no expiry and no nonce: a lease id is never reused and a stop is not undone, so a replay only repeats the same stop. `keep_data` is signed, so a signature that keeps the data cannot delete it.
-- The chain's word is the end of the finalized lease, which the Agent already acts on for a pulled workload.
-- Consequence: a tenant who only holds an API key, and a Portal cleaning up on its own, cannot stop a pulled workload while its lease is open. They end the lease first.
-- To settle before code: whether a Portal's own cleanup of a failed workload needs a case of its own, and how a tenant who does not use `tenantctl` signs.
+Tests required: two groups, where one cannot deploy, stop, give up or delete the volumes of the other's workload; no Portal can stop a pulled workload; a record without the new field; a stop while the chain cannot be read; a flat list behaves as today.
