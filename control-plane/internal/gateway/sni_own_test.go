@@ -212,3 +212,25 @@ func TestAnExpiredDeclarationOpensNothing(t *testing.T) {
 		t.Fatal("the replica was dialled for an expired declaration")
 	}
 }
+
+// A lease that cannot be dialled does not cut a visitor off from the name's other lease.
+// Every visitor reaches the live lease, whichever one the round-robin picks first.
+func TestOwnNameReachesItsLiveLeaseWhenAnotherIsUnreachable(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	dead := startSNIReplica(t, "dead")
+	dead.ln.Close()
+	live := startSNIReplica(t, "live")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{}
+	own.set("x.example.test", 1, 2)
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: dead, 2: live})); err != nil {
+		t.Fatal(err)
+	}
+	raw := clientHelloFor("x.example.test")
+	for i := 0; i < 4; i++ {
+		got, err := sniSend(t, l.Addr(), raw)
+		if err != nil || got != "live:"+string(raw[:5]) {
+			t.Fatalf("visitor %d: got %q, %v; want the live lease's replica", i, got, err)
+		}
+	}
+}
