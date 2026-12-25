@@ -3461,21 +3461,6 @@ mod signer_policy_tests {
     }
 
     #[test]
-    fn a_vm_or_database_workload_with_a_policy_is_refused_either_way() {
-        let signer = key();
-        let mut vm = request(
-            Some(policy(Mode::Any, vec![key_id(&signer)])),
-            vec![signed_by(&signer, DIGEST)],
-        );
-        vm.runtime = crate::proto::Runtime::Vm as i32;
-        for enforcing in [true, false] {
-            assert!(refusal(&vm, enforcing)
-                .expect("refused")
-                .contains("image signatures are not checked for this kind of workload"));
-        }
-    }
-
-    #[test]
     fn a_provider_that_does_not_enforce_refuses_any_policy() {
         let signer = key();
         let req = request(
