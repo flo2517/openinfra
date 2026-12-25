@@ -20,14 +20,15 @@ expect() { # expect <name> <want-rc> <command...>
   if [[ "$rc" != "$want" ]]; then echo "FAIL $name: rc=$rc want $want: $out"; failures=$((failures + 1))
   else echo "ok   $name"; fi
 }
-good=$(stub good 0 1 2 3 4)
-missing=$(stub missing 0 1 3 4)
-twice=$(stub twice 0 1 1 2)
-reordered=$(stub reordered 0 2 1 3)
-short=$(stub short 0 1)
-later=$(stub later 0 1 2 3 4 5 6)
-lost=$(stub lost 0 1 3 4 5)
-moved=$(stub moved 0 1 2 3 9)
+good=$(stub good 1 2 3 4 5)
+missing=$(stub missing 1 2 4 5)
+twice=$(stub twice 1 2 2 3)
+reordered=$(stub reordered 1 3 2 4)
+short=$(stub short 1 2)
+later=$(stub later 1 2 3 4 5 6 7)
+lost=$(stub lost 1 2 4 5 6)
+moved=$(stub moved 1 2 3 4 9)
+headless=$(stub headless 2 3 4 5)
 expect "consecutive numbers pass" 0 check_sequence "$good" 3
 expect "a missing number fails" 1 check_sequence "$missing" 3
 expect "a repeated number fails" 1 check_sequence "$twice" 3
@@ -36,4 +37,7 @@ expect "too few lines fails" 1 check_sequence "$short" 3
 expect "a later read that keeps every line passes" 0 check_prefix "$good" "$later"
 expect "a later read missing a line fails" 1 check_prefix "$good" "$lost"
 expect "a later read with a moved line fails" 1 check_prefix "$good" "$moved"
+expect "a log without its first line fails" 1 check_sequence "$headless" 3
+expect "a log that grew passes" 0 check_grew "$good" "$later" 2
+expect "a log that did not grow fails" 1 check_grew "$good" "$good" 1
 exit "$failures"

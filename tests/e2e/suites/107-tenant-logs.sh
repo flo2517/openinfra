@@ -10,9 +10,9 @@
 #   row 1  a workload that logs: `tenantctl submit --logs` places the workload, then puts a write grant for its
 #          log objects on the storage nodes through the mailbox, and saves the grant copy and the lease record.
 #   row 2  reading its logs: `tenantctl logs --lease N` reads the lease's logs and exits 0. Needs row 1.
-#   row 3  one storage node down: the reader still reads from the other nodes and names the one that is down.
-#   row 4  the log Agent restarts while its container writes: the read afterwards shows no loss, and keeps row 2's lines.
-#   row 5  the log Agent rotates its key with the Control Plane up (as suite 112 does): the read accepts the changed
+#   row 3  one storage node down: the strict read names it and exits 6. Needs row 1.
+#   row 4  Agent restart while a container writes: no line lost or repeated, and new lines keep coming. Needs row 2.
+#   row 5  provider rotates its key while the tenant has logs (last): lines under both keys are read. Needs row 4.
 #          key only with the statement kept from before the rotation, and keeps row 4's lines.
 #
 # The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
@@ -203,6 +203,18 @@ read_logs() {
     "$@" >"$out" 2>&1
 }
 
+# read_until_lines <out-file> <count>: reads until the output holds that many lines of the writer, for two minutes at
+# most: the grant must reach the nodes and the Agent must have sent its first batches.
+read_until_lines() {
+  local out="$1" want="$2" waited=0
+  while true; do
+    if read_logs "$out" && (( $(line_numbers "$out" | wc -l) >= want )); then return 0; fi
+    (( waited < 120 )) || { cat "$out" >&2; log "no $want lines read within 120s"; return 1; }
+    sleep 5
+    waited=$((waited + 5))
+  done
+}
+
 # The statement of the log Agent's key, and the observation keystore the reader checks the logs with.
 prepare_read_inputs() {
   local genesis
@@ -218,7 +230,7 @@ prepare_read_inputs() {
 row2_read_logs() {
   # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
   prepare_read_inputs || { log "row 2: could not prepare the statement and the observation keystore"; return 1; }
-  read_logs "$test_dir/row2.out" || { cat "$test_dir/row2.out" >&2; return 1; }
+  read_until_lines "$test_dir/row2.out" 3 || return 1
   grep -q "stdout" "$test_dir/row2.out" || return 1
   check_sequence "$test_dir/row2.out" 3 || { log "row 2: the lines read are not complete"; return 1; }
 }
@@ -241,8 +253,9 @@ row4_agent_restart() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
   stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
   launch_agent "$log_dir" "$log_pid_file" || { log "row 4: could not restart the log Agent"; return 1; }
-  sleep 20
-  read_logs "$test_dir/row4.out" || { cat "$test_dir/row4.out" >&2; return 1; }
+  # A first read after the restart, then one that must hold more: those lines were sent by the restarted Agent.
+  read_until_lines "$test_dir/row4-first.out" 3 || return 1
+  read_until_lines "$test_dir/row4.out" "$(( $(line_numbers "$test_dir/row4-first.out" | wc -l) + 10 ))" || return 1
   if grep -qi "gap\|lost" "$test_dir/row4.out"; then
     cat "$test_dir/row4.out" >&2
     log "row 4: the read after the restart reports a loss"
@@ -278,11 +291,17 @@ row5_key_rotation() {
   wait_until 300 3 "the rotated log Agent to join again and have its heartbeat accepted" \
     bash -c "grep -q 'joining again' '$log_dir/start.log' && grep -q 'heartbeat accepted' '$log_dir/start.log'" \
     || { tail -n 120 "$log_dir/start.log" >&2 || true; log "row 5: the rotated log Agent did not join again (see $log_dir/start.log)"; return 1; }
+  # The rotated Agent must have sent lines before the read, or the read would prove nothing about the new key.
+  sleep 40
   read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
   check_sequence "$test_dir/row5.out" 3 || { log "row 5: the lines read after the rotation are not complete"; return 1; }
   check_prefix "$test_dir/row4.out" "$test_dir/row5.out" || { log "row 5: the read lost or repeated lines read before the rotation"; return 1; }
+  check_grew "$test_dir/row4.out" "$test_dir/row5.out" 10 || { log "row 5: no new lines after the rotation"; return 1; }
+  # The reader names each key counter only when it read batches under more than one.
+  (( $(grep -c 'are signed under key counter' "$test_dir/row5.out") >= 2 )) \
+    || { cat "$test_dir/row5.out" >&2; log "row 5: no batch under the new key was read"; return 1; }
 }
 
 row "row 1" row1_submit_with_logs
