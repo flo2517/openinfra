@@ -4,6 +4,25 @@ OpenInfra Network is an MVP of a decentralized provider cloud. Independent provi
 
 > **Status: development software, not production.** The development stack runs on one machine. There is no public network and no paying customer yet. The chain uses development keys and a `sudo` account, and must never be exposed or reused in production. The long-term goal ([ADR-043](docs/adr/043-control-plane-optional-end-state.md)) is a network where the Control Plane becomes optional. Version-by-version progress is in [`ROADMAP.md`](ROADMAP.md), and the work towards the goal is tracked in [issue #255](https://github.com/flo2517/openinfra/issues/255).
 
+### What works today
+
+State on `main`, from [`ROADMAP.md`](ROADMAP.md) and the code. "Off by default" means an operator must turn it on.
+
+| Service | State |
+|---|---|
+| Containers (Docker, with quotas and isolation) | Works on the development stack. |
+| Private networks between a tenant's workloads (mesh) | On main, off by default. Proven in suite 99. |
+| Image sharing (images pinned by digest) | Works. Image layers are on when a layer source is set. Signature enforcement is off. |
+| Object storage | On main. The full version is in v5.0 (#58). |
+| Queues | On main. Not yet proven end to end. |
+| Managed databases | On main. Not yet proven end to end. |
+| Virtual machines | On main, off by default. Needs a KVM host. |
+| Serverless functions | On main, off by default. Needs a security review before use. |
+| Own domains and public ingress (gateway) | Gateway on main, off by default. Names the network provides come in a later version (#55). |
+| Logs and metrics | On main. Not yet proven end to end. |
+| Console | Partly on main. Read-only views are in progress. |
+| Snapshot restore on another provider | Planned for v4.1. |
+
 ## How it works
 
 ```text
