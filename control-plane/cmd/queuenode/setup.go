@@ -40,6 +40,8 @@ type nodeSetup struct {
 	NodeKeyFile  string // with CertFile: the node signs its confirmations; empty: unsigned
 	CertFile     string
 	Registry     queueregistry.Chain
+	// AccountKey is the key in force for a consumer account. Nil checks the account bytes.
+	AccountKey func(account [32]byte) ([32]byte, error)
 	// PresentKey reads the key that signs for the account at the finalized head (ADR-049
 	// Amendment 6). A signing node uses it to check its certificate (QG73); it never falls back to
 	// the account key when the read fails.
@@ -136,7 +138,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		Enabled: true, ListenAddr: s.ListenAddr, TLS: s.TLS, PublicListen: s.PublicListen, Store: store, Leases: s.Leases,
 		MaxQueueBytes: s.MaxQueueBytes, MaxTotalBytes: s.MaxTotalBytes,
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
-		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
+		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert, AccountKey: s.AccountKey,
 		PresentKey: s.PresentKey,
 		Repair:     s.Repair,
 	})
