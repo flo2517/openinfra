@@ -9,8 +9,8 @@
 #   3. the finalized head reaches that block;
 #   4. the stop command, copied exactly from status, runs and cancels the lease;
 #   5. the accounts balance exactly: the reserved balance held for the deposit and the escrow is
-#      back to what it was before the submit, the escrow record says Refunded, and the only
-#      difference in the free balance is the stop's own fee.
+#      back to what it was before the submit, the escrow record says Refunded, the only
+#      difference in the free balance is the stop's own fee, and the provider's balance does not rise.
 #
 # The amounts are measured, not assumed: the deposit is the reserved increase at the submit, the
 # escrow is the reserved increase at the fund (it must equal the max charge), and the stop must
@@ -199,10 +199,11 @@ reserved_after_stop="$(reserved_of)"
 provider_after="$("$tenantctl" account balance --account "$provider_on_lease" --chain "$chain_rpc" | sed -n 's/^free: //p')"
 check_out="$(refund_accounts_balance "$deposit" "$escrow_held" "$reserved_before_stop" "$reserved_after_stop" "$reserved_before" \
   "$free_before_stop" "$free_after_stop" "$FEE_BUDGET_UNITS")" || fail "the accounts do not balance: $check_out"
-[[ "$provider_after" == "$provider_before" ]] \
-  || fail "the provider's free balance moved on the stop: $provider_before -> $provider_after"
+# The provider pays fees for its own calls meanwhile, so its balance may fall; it must not rise.
+(( provider_after <= provider_before )) \
+  || fail "the provider's free balance rose on the stop: $provider_before -> $provider_after"
 escrow_state="$("$tenantctl" escrow status --chain "$chain_rpc" --lease "$lease")"
 printf '%s\n' "$escrow_state" | grep -q 'escrow Refunded' \
   || { printf '%s\n' "$escrow_state" >&2; fail "the escrow of lease $lease is not Refunded"; }
-log "4. the stop released the deposit $deposit and the escrow $escrow_held exactly; the reserved balance is back to $reserved_before; the provider's balance did not move; the escrow is Refunded"
+log "4. the stop released the deposit $deposit and the escrow $escrow_held exactly; the reserved balance is back to $reserved_before; the provider's balance did not rise; the escrow is Refunded"
 log "suite 114 passed"
