@@ -15,6 +15,8 @@ struct FakeEngine {
     marker_exit: std::sync::atomic::AtomicI64,
     /// The exit status of the marker check alone; unset, the check uses `marker_exit`.
     check_exit: std::sync::Mutex<Option<i64>>,
+    /// Every wipe of a volume is refused while this is set.
+    wipes_refused: std::sync::atomic::AtomicBool,
     /// The operation lock a test watches: whether it is free is recorded when the setup run waits.
     probe_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     lock_free_during_setup: std::sync::atomic::AtomicBool,
@@ -102,7 +104,15 @@ impl ContainerEngine for FakeEngine {
         }
         if _id.starts_with("markercheck") {
             let unset = self.marker_exit.load(std::sync::atomic::Ordering::SeqCst);
-            return Ok(Some(self.check_exit.lock().unwrap().unwrap_or(unset)));
+            return match self.check_exit.lock().unwrap().unwrap_or(unset) {
+                // The helper never answered in time.
+                i64::MIN => Ok(None),
+                // The engine could not run the helper.
+                value if value == i64::MIN + 1 => Err(ExecutorError::Engine(
+                    "the marker helper could not run".into(),
+                )),
+                value => Ok(Some(value)),
+            };
         }
         if _id.starts_with("marker") {
             return Ok(Some(
@@ -114,9 +124,9 @@ impl ContainerEngine for FakeEngine {
         ))
     }
 
-    /// The fake's volumes exist once created; a restart reads them, so the test volume is present.
-    async fn volume_exists(&self, _name: &str) -> Result<bool, ExecutorError> {
-        Ok(true)
+    /// The fake's volumes exist from their creation until their wipe.
+    async fn volume_exists(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self.volumes.lock().unwrap().iter().any(|v| v == name))
     }
 
     /// A container this fake never started (no start call) surely never ran.
@@ -214,6 +224,9 @@ impl ContainerEngine for FakeEngine {
     }
     async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove_volume".into());
+        if self.wipes_refused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExecutorError::Engine("the wipe was refused".into()));
+        }
         let gate = self.wipe_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -3639,6 +3652,296 @@ mod caller_tests {
             "{:?}",
             creates(&engine)
         );
+    }
+
+    fn wipes(engine: &FakeEngine) -> usize {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "remove_volume")
+            .count()
+    }
+
+    /// The crash after the wipe and before the record is removed: the data is gone, the record says started.
+    /// The restart sets up again, and wipes nothing.
+    #[tokio::test]
+    async fn a_crash_after_the_wipe_sets_up_again_without_a_second_wipe() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        let st = store("wipe-crash");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err());
+        // The first placement's error path removed the volume: the data is gone, the record is started.
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(3);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(second.is_ok(), "set up again: {:?}", second.err());
+        assert_eq!(
+            wipes(&engine),
+            0,
+            "nothing is wiped when the data is already gone"
+        );
+        assert!(creates(&engine).contains(&"create_setup".to_string()));
+        let id = crate::database_secret_key(database_key(&tenant, "lease-w1"));
+        assert!(state.setup_record(&id).unwrap().expect("a record").complete);
+    }
+
+    /// A wipe that fails, or is only partly done, keeps the volume and the started record, and sets nothing up.
+    #[tokio::test]
+    async fn a_refused_wipe_keeps_the_volume_and_sets_nothing_up() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        // The first placement's own cleanup is refused too, so the volume with its data stays.
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("wipe-refused");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err());
+        let volume_before = engine.volumes.lock().unwrap().clone();
+        assert!(!volume_before.is_empty(), "the data is still on the volume");
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-w2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match second {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(
+            *engine.volumes.lock().unwrap(),
+            volume_before,
+            "the volume is kept"
+        );
+        assert!(
+            !creates(&engine).contains(&"create_setup".to_string()),
+            "nothing is set up: {:?}",
+            creates(&engine)
+        );
+        let id = crate::database_secret_key(database_key(&tenant, "lease-w2"));
+        assert!(!state.setup_record(&id).unwrap().expect("a record").complete);
+    }
+
+    /// A marker that cannot be read (unknown answer, timed out, or the helper could not run) is never a wipe.
+    #[tokio::test]
+    async fn an_unreadable_marker_is_never_a_wipe() {
+        for (case, check) in [
+            ("unknown", 7i64),
+            ("timed out", i64::MIN),
+            ("engine failed", i64::MIN + 1),
+        ] {
+            let state = real_state();
+            let engine = FakeEngine::default();
+            engine.setup_exit.store(1, Ordering::SeqCst);
+            engine.marker_exit.store(3, Ordering::SeqCst);
+            engine.wipes_refused.store(true, Ordering::SeqCst);
+            let st = store(&format!("unreadable-{check}"));
+            let (e, a) = (live_epoch(), policy_on());
+            let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+            let lease = format!("lease-u-{check}");
+            let _ = place(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                Some(&block()),
+                &lease,
+                LEASE_END,
+                [0x33u8; 32],
+                tenant,
+                1,
+            )
+            .await;
+            let volume_before = engine.volumes.lock().unwrap().clone();
+            engine.wipes_refused.store(false, Ordering::SeqCst);
+            engine.setup_exit.store(0, Ordering::SeqCst);
+            *engine.check_exit.lock().unwrap() = Some(check);
+            engine.calls.lock().unwrap().clear();
+            let second = place(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                Some(&block()),
+                &lease,
+                LEASE_END,
+                [0x33u8; 32],
+                tenant,
+                2,
+            )
+            .await;
+            assert!(
+                matches!(second, Err(PgError::Refused(_)) | Err(PgError::Engine(_))),
+                "{case}: refused"
+            );
+            assert_eq!(wipes(&engine), 0, "{case}: no wipe");
+            assert_eq!(
+                *engine.volumes.lock().unwrap(),
+                volume_before,
+                "{case}: the volume is kept"
+            );
+            assert!(
+                !creates(&engine).contains(&"create_setup".to_string()),
+                "{case}: nothing set up"
+            );
+        }
+    }
+
+    /// A volume that holds data but has no setup record is never wiped.
+    #[tokio::test]
+    async fn data_without_a_setup_record_is_never_wiped() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        engine.wipes_refused.store(true, Ordering::SeqCst);
+        let st = store("no-record");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-n1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let volume_before = engine.volumes.lock().unwrap().clone();
+        let id = crate::database_secret_key(database_key(&tenant, "lease-n1"));
+        state.forget_setup_record(&id).unwrap();
+        engine.wipes_refused.store(false, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-n1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            matches!(second, Err(PgError::AlreadyPlaced)),
+            "{:?}",
+            second.err()
+        );
+        assert_eq!(wipes(&engine), 0);
+        assert_eq!(
+            *engine.volumes.lock().unwrap(),
+            volume_before,
+            "the data is kept"
+        );
+    }
+
+    /// A database that completed and was served is never wiped, even when its marker has gone.
+    #[tokio::test]
+    async fn a_completed_database_is_never_wiped_even_without_its_marker() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("completed-served");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c9",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        // The marker is gone from the volume (it reads absent).
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(3);
+        let volume_before = engine.volumes.lock().unwrap().clone();
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-c9",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            matches!(second, Err(PgError::AlreadyPlaced)),
+            "{:?}",
+            second.err()
+        );
+        assert_eq!(wipes(&engine), 0);
+        assert!(
+            creates(&engine).is_empty(),
+            "nothing is created or checked: {:?}",
+            creates(&engine)
+        );
+        assert_eq!(*engine.volumes.lock().unwrap(), volume_before);
     }
 
     /// Crash after the setup and before the marker: the marker helper says another database owns the
