@@ -107,7 +107,7 @@ pub enum SignatureReport {
 impl SignatureReport {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Valid => "valid",
+            Self::Valid => "valid for the key it carries",
             Self::DoesNotVerify => {
                 "does not verify (wrong key, or the digest changed after signing)"
             }
@@ -232,12 +232,14 @@ mod tests {
         let key = publisher();
         let other = publisher();
         let signature = sign_image_digest(&key, DIGEST).expect("sign");
+        let other_signature = sign_image_digest(&other, DIGEST).expect("sign");
         let public = key.public_key();
         let other_public = other.public_key();
         let carried: Vec<(&[u8], &[u8])> = vec![
             (&public, &signature),
             (&other_public, &signature),
-            (&public, &signature),
+            // Another key's own signature is valid too: the report says nothing about who may sign.
+            (&other_public, &other_signature),
         ];
         assert_eq!(
             report_signatures(DIGEST, &carried),
