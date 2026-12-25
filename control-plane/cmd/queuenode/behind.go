@@ -157,6 +157,10 @@ func settleWalk(store *queuestore.Store, wiring *repairWiring, queueID []byte, p
 		count = tip - from + 1
 	}
 	*cursor = from + count
+	// QG211: a window already settled here is not asked again; the cursor has moved on, so the walk still ends.
+	if store.WindowSettled(queueID, producer, consumers, from, int(count)) {
+		return
+	}
 	r, err := wiring.repairer(store, queueID, producer)
 	if err != nil {
 		return

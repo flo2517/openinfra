@@ -36,7 +36,7 @@ use agent_core::{
     endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
-    AgentConfig, EndpointScope,
+    AgentConfig, ControlPlaneSettings, EndpointScope,
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
@@ -46,6 +46,7 @@ use mtls::ValidatorAllowlist;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env, fs,
     future::Future,
     net::SocketAddr,
@@ -153,12 +154,24 @@ async fn read_join_rotations(
 /// (`signed || exporter`, under the bound context) only when the Control Plane
 /// advertised support and this connection's exporter value is known; otherwise
 /// the unbound form, which every Control Plane since slice 2 accepts.
+///
+/// With Portal groups only the bound form is signed (ADR-064 Amendment 2): it
+/// ties the answer to the connection it was asked on.
 fn composite_join_signature(
     composite_identity: &agent_core::composite::CompositeKeyPair,
     signed: &[u8],
     binding: Option<[u8; channel_binding::CHANNEL_BINDING_LEN]>,
     control_plane_supports_binding: bool,
+    must_bind: bool,
 ) -> Result<(Vec<u8>, bool)> {
+    if must_bind && (binding.is_none() || !control_plane_supports_binding) {
+        return Err(JoinRefusal(
+            "this Portal does not bind the join to the TLS connection: with `portals`, the Agent \
+             joins only one that does, over https"
+                .to_string(),
+        )
+        .into());
+    }
     match binding {
         Some(exporter) if control_plane_supports_binding => {
             let mut bound = signed.to_vec();
@@ -2171,94 +2184,105 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     if env::var("TLS_CERT_FILE").is_ok() {
         info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
     }
-    let heartbeat_config = config.clone();
-    let heartbeat_state = Arc::clone(&local_state);
-    let heartbeat_allowlist = validator_allowlist.clone();
-    let heartbeat_disconnect_state = disconnect_state.clone();
-    let heartbeat_chain = chain_verifier.clone();
-    tokio::spawn(async move {
-        // Consecutive joins again that did not end in a stored certificate.
-        let mut rejoin_attempts: u32 = 0;
-        loop {
-            // An expired leaf is not sent to the Control Plane, whose answer would never come back.
-            let outcome = if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state) {
-                Err(anyhow::Error::new(LeafExpired))
-            } else {
-                report_heartbeat_with_state(
-                    &heartbeat_config,
-                    dev,
-                    &heartbeat_state,
-                    &heartbeat_allowlist,
-                )
-                .await
-            };
-            match outcome {
-                Ok(()) => {
-                    // The count restarts only when a heartbeat is accepted: a
-                    // join that stored a certificate the Control Plane then
-                    // refuses again must keep backing off.
-                    rejoin_attempts = 0;
-                    heartbeat_disconnect_state.record_success()
-                }
-                Err(error) => {
-                    error!(%error, "background heartbeat failed");
-                    // ADR-028 §1: "failed" covers any error from the
-                    // heartbeat call above -- a network error, an
-                    // unreachable Control Plane, an expired mTLS
-                    // certificate, or a non-2xx gRPC status all surface as
-                    // an Err here already, so this one call site captures
-                    // every case the ADR describes.
-                    if heartbeat_disconnect_state.record_failure() {
-                        warn!(
-                            "3 consecutive heartbeat failures: declaring this Agent disconnected \
-                             from the Control Plane; refusing new Deploy commands until \
-                             reconnected"
-                        );
-                    }
-                    // The Control Plane refused this Agent's certificate, or the
-                    // certificate has run out on this Agent's clock, not
-                    // this Agent's own fault. The Agent joins again by itself, on a
-                    // growing jittered wait, and stores the new leaf in the state it
-                    // holds open. Containers that run are not touched by a join.
-                    if asks_to_join_again(&error) {
-                        let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
-                        rejoin_attempts = rejoin_attempts.saturating_add(1);
-                        warn!(
-                            wait_secs = delay.as_secs(),
-                            "this Agent's certificate was refused or has expired: joining again"
-                        );
-                        tokio::time::sleep(delay).await;
-                        match join_with_state(
+    // ADR-064 Amendment 2: each Portal is heartbeated on its own, with its own
+    // certificate and its own connected state.
+    for portal in config.control_plane.contacted_portals() {
+        let mut heartbeat_config = config.clone();
+        heartbeat_config.control_plane = config.control_plane.for_portal(portal);
+        let heartbeat_state = Arc::clone(&local_state);
+        let heartbeat_allowlist = validator_allowlist.clone();
+        let heartbeat_disconnect_state = match portal {
+            Some(account) => disconnect_state.portal(account),
+            None => disconnect_state.clone(),
+        };
+        let heartbeat_chain = chain_verifier.clone();
+        let renewal_config = heartbeat_config.clone();
+        tokio::spawn(async move {
+            // Consecutive joins again that did not end in a stored certificate.
+            let mut rejoin_attempts: u32 = 0;
+            loop {
+                // An expired leaf is not sent to the Control Plane, whose answer would never come back.
+                let outcome =
+                    if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state, portal) {
+                        Err(anyhow::Error::new(LeafExpired))
+                    } else {
+                        report_heartbeat_with_state(
+                            &heartbeat_config,
                             dev,
-                            Some(heartbeat_state.as_ref()),
-                            heartbeat_chain.clone(),
+                            &heartbeat_state,
+                            &heartbeat_allowlist,
                         )
                         .await
-                        {
-                            Ok(()) => info!("joined again: the new certificate is stored"),
-                            Err(error) => {
-                                error!(%error, "joining again failed; the next heartbeat asks again");
+                    };
+                match outcome {
+                    Ok(()) => {
+                        // The count restarts only when a heartbeat is accepted: a
+                        // join that stored a certificate the Control Plane then
+                        // refuses again must keep backing off.
+                        rejoin_attempts = 0;
+                        heartbeat_disconnect_state.record_success()
+                    }
+                    Err(error) => {
+                        let portal_account = portal.map(hex::encode);
+                        error!(%error, ?portal_account, "background heartbeat failed");
+                        // ADR-028 §1: "failed" covers any error from the
+                        // heartbeat call above -- a network error, an
+                        // unreachable Control Plane, an expired mTLS
+                        // certificate, or a non-2xx gRPC status all surface as
+                        // an Err here already, so this one call site captures
+                        // every case the ADR describes.
+                        if heartbeat_disconnect_state.record_failure() {
+                            warn!(
+                                "3 consecutive heartbeat failures: declaring this Agent \
+                                 disconnected from the Control Plane; refusing new Deploy \
+                                 commands until reconnected"
+                            );
+                        }
+                        // The Control Plane refused this Agent's certificate, or the
+                        // certificate has run out on this Agent's clock, not
+                        // this Agent's own fault. The Agent joins again by itself, on a
+                        // growing jittered wait, and stores the new leaf in the state it
+                        // holds open. Containers that run are not touched by a join.
+                        if asks_to_join_again(&error) {
+                            let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                            rejoin_attempts = rejoin_attempts.saturating_add(1);
+                            warn!(
+                                wait_secs = delay.as_secs(),
+                                "this Agent's certificate was refused or has expired: joining again"
+                            );
+                            tokio::time::sleep(delay).await;
+                            match join_with_state(
+                                dev,
+                                Some(heartbeat_state.as_ref()),
+                                heartbeat_chain.clone(),
+                                portal,
+                            )
+                            .await
+                            {
+                                Ok(()) => info!("joined again: the new certificate is stored"),
+                                Err(error) => {
+                                    error!(%error, "joining again failed; the next heartbeat asks again");
+                                }
                             }
                         }
                     }
                 }
+                tokio::time::sleep(Duration::from_secs(15)).await;
             }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    });
-    // ADR-027 §3: renews the persisted mTLS leaf certificate once 50% of
-    // its lifetime has elapsed, with bounded backoff on failure -- the
-    // same long-running-process shape the heartbeat loop above already
-    // uses. A no-op poll loop (not spawned conditionally) when this Agent
-    // hasn't enrolled yet or the Control Plane isn't running in ADR-027
-    // mTLS PKI mode: run_renewal_loop's first check is always "is there a
-    // persisted leaf certificate at all."
-    let renewal_config = config.clone();
-    let renewal_state = Arc::clone(&local_state);
-    let renewal_identity = Arc::clone(&identity_manager);
-    tokio::spawn(async move {
-        run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
-    });
+        });
+        // ADR-027 §3: renews the persisted mTLS leaf certificate once 50% of
+        // its lifetime has elapsed, with bounded backoff on failure -- the
+        // same long-running-process shape the heartbeat loop above already
+        // uses. A no-op poll loop (not spawned conditionally) when this Agent
+        // hasn't enrolled yet or the Control Plane isn't running in ADR-027
+        // mTLS PKI mode: run_renewal_loop's first check is always "is there a
+        // persisted leaf certificate at all."
+        let renewal_state = Arc::clone(&local_state);
+        let renewal_identity = Arc::clone(&identity_manager);
+        tokio::spawn(async move {
+            run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
+        });
+    }
     // A pause record a crash left is recovered before any container starts. It runs
     // on a blocking thread, because the Docker runtime makes its own tokio runtime. A
     // failure is logged inside, and the Agent starts anyway.
@@ -2481,6 +2505,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // the VM executor is bound when it comes up. Until then, a VM request is refused with its
     // final reason, and the start is retried at each pass: an isolation table or a firmware that
     // appears after the Agent started is enough to bring the VMs under control.
+    // VMs are off and none has a record: this host's VM tables go, unless a VMM still runs.
+    if !config.executor.vm_enabled && holding.is_empty() {
+        match network_policy::remove_vm_tables_if_none_runs() {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "the VM tables of a host with VMs off were removed"),
+            Err(error) => warn!(%error, "the VM tables of a host with VMs off are kept"),
+        }
+    }
     let late_vm = agent_executor::LateVmExecutor::default();
     if config.executor.vm_enabled || !holding.is_empty() {
         let vm_settings = config.executor.clone();
@@ -2688,6 +2720,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // to sign for. Each attestation names a lease that is on chain, so without a
     // chain verifier there is nothing to anchor to and nothing is attested.
     // Off by default: the Agent sends nothing new until the flag is set.
+    let silent_portals = event_emit::SilentPortals::default();
     let provider_events = match (
         provider_events_enabled(),
         config.agent.id.clone(),
@@ -2701,6 +2734,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 local_state.clone(),
                 Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
@@ -2708,6 +2742,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 emitter_settings,
             ),
@@ -3822,7 +3857,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    join_with_state(dev, None, None).await
+    let mut failed = None;
+    // ADR-064 Amendment 2: each Portal is joined on its own and issues its own certificate.
+    for portal in load_config()?.control_plane.contacted_portals() {
+        if let Some(account) = portal {
+            println!("Joining the Portal of account {}", hex::encode(account));
+        }
+        if let Err(error) = join_with_state(dev, None, None, portal).await {
+            error!(%error, "join failed");
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// The join. A daemon that already holds the state open passes its handle in
@@ -3832,8 +3878,10 @@ async fn join_with_state(
     dev: bool,
     open_state: Option<&LocalState>,
     daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    portal: Option<[u8; 32]>,
 ) -> Result<()> {
-    let config = load_config()?;
+    let mut config = load_config()?;
+    config.control_plane = config.control_plane.for_portal(portal);
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
@@ -3893,7 +3941,8 @@ async fn join_with_state(
     let ((channel, join_binding), join_index) =
         connect_control_plane_with_failover(&config, |url| {
             let join_identity = join_identity.clone();
-            async move { connect_control_plane_for_join(&url, dev, join_identity).await }
+            let settings = &config.control_plane;
+            async move { connect_control_plane_for_join(settings, &url, dev, join_identity).await }
         })
         .await?;
     record_endpoint_success(&config, join_index);
@@ -4055,6 +4104,7 @@ async fn join_with_state(
             &signed,
             join_binding.as_ref().and_then(|cell| cell.get()),
             challenge.tls_channel_binding_supported,
+            !config.control_plane.portals.is_empty(),
         )?;
 
         let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
@@ -4355,12 +4405,15 @@ async fn join_with_state(
                 &owned_state
             }
         };
-        state.store_leaf_certificate(&LeafCertificate {
-            private_key_pem: keypair.private_key_pem.clone(),
-            certificate_pem: joined.certificate_pem.clone(),
-            serial,
-            expires_at_unix,
-        })?;
+        state.store_leaf_certificate_of(
+            portal,
+            &LeafCertificate {
+                private_key_pem: keypair.private_key_pem.clone(),
+                certificate_pem: joined.certificate_pem.clone(),
+                serial,
+                expires_at_unix,
+            },
+        )?;
         info!("mTLS leaf certificate issued and persisted (ADR-027 enrollment)");
     }
 
@@ -4450,8 +4503,8 @@ impl std::error::Error for LeafExpired {}
 
 /// Whether the stored leaf has run out by this Agent's own clock. Nothing stored, or a leaf that cannot be read,
 /// is left to the heartbeat, which reports it as it does now.
-fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
-    let Ok(Some(leaf)) = state.leaf_certificate() else {
+fn leaf_expired_on_this_clock(state: &LocalState, portal: Option<[u8; 32]>) -> bool {
+    let Ok(Some(leaf)) = state.leaf_certificate_of(portal) else {
         return false;
     };
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
@@ -4967,7 +5020,18 @@ async fn handle_heartbeat(dev: bool) -> Result<()> {
     // A one-shot `heartbeat` CLI invocation has no running mTLS server to
     // update, so this allowlist handle is discarded after the call; it
     // only matters to the long-running loop `handle_start` spawns.
-    report_heartbeat_with_state(&config, dev, &state, &ValidatorAllowlist::new()).await
+    let mut failed = None;
+    for portal in config.control_plane.contacted_portals() {
+        let mut link = config.clone();
+        link.control_plane = config.control_plane.for_portal(portal);
+        if let Err(error) =
+            report_heartbeat_with_state(&link, dev, &state, &ValidatorAllowlist::new()).await
+        {
+            error!(%error, "heartbeat failed");
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 async fn report_heartbeat_with_state(
@@ -4987,14 +5051,26 @@ async fn report_heartbeat_with_state(
     // ADR-027 §3: present the persisted Control-Plane-issued leaf
     // certificate once enrolled, instead of the static TLS_CERT_FILE
     // identity every earlier Agent still falls back to.
-    let identity_override = control_plane_client_identity(state)?;
+    let identity_override =
+        control_plane_client_identity(state, config.control_plane.sole_portal())?;
+    if let (Some(account), None) = (config.control_plane.sole_portal(), &identity_override) {
+        anyhow::ensure!(
+            env::var("TLS_CERT_FILE").is_ok(),
+            "no certificate for the Portal of account {}: stop the Agent and run `openinfra-agent join`",
+            hex::encode(account)
+        );
+    }
     // Connected before the payload is built: what it lists depends on whose
     // address answers (ADR-064 Amendment 2).
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let identity_override = identity_override.clone();
-        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-    })
-    .await?;
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let identity_override = identity_override.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, identity_override).await
+            }
+        })
+        .await?;
     let url = with_pool(config, |pool| pool.url(index).map(str::to_owned)).unwrap_or_default();
     let shown = workloads_shown_to(config, &url, state);
     let is_shown = |id: &str| shown.as_ref().is_none_or(|ids| ids.contains(id));
@@ -5086,7 +5162,7 @@ async fn run_renewal_loop(
     const POLL_INTERVAL: Duration = Duration::from_secs(60);
     let mut backoff = pki::RENEWAL_BACKOFF_BASE;
     loop {
-        let leaf = match state.leaf_certificate() {
+        let leaf = match state.leaf_certificate_of(config.control_plane.sole_portal()) {
             Ok(Some(leaf)) => leaf,
             Ok(None) => {
                 // Not yet enrolled (or talking to a Control Plane not
@@ -5176,11 +5252,15 @@ async fn attempt_renewal(
         current.certificate_pem.clone(),
         current.private_key_pem.clone(),
     ));
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let renewal_identity = renewal_identity.clone();
-        async move { connect_control_plane_with_identity(&url, dev, renewal_identity).await }
-    })
-    .await?;
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let renewal_identity = renewal_identity.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, renewal_identity).await
+            }
+        })
+        .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::RenewCertificateRequest {
@@ -5211,12 +5291,15 @@ async fn attempt_renewal(
         .as_ref()
         .map(|timestamp| timestamp.seconds)
         .ok_or_else(|| anyhow::anyhow!("renewed certificate response has no expiry"))?;
-    state.store_leaf_certificate(&LeafCertificate {
-        private_key_pem: new_keypair.private_key_pem,
-        certificate_pem: response.certificate_pem,
-        serial: response.certificate_serial,
-        expires_at_unix,
-    })?;
+    state.store_leaf_certificate_of(
+        config.control_plane.sole_portal(),
+        &LeafCertificate {
+            private_key_pem: new_keypair.private_key_pem,
+            certificate_pem: response.certificate_pem,
+            serial: response.certificate_serial,
+            expires_at_unix,
+        },
+    )?;
     Ok(expires_at_unix)
 }
 
@@ -5643,9 +5726,14 @@ fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()>
 
 /// Writes the id a join returned. A join retries for minutes, so the file is
 /// read again here: writing back what was read at its start would undo an edit
-/// the operator made meanwhile, such as `chain_mode`.
+/// the operator made meanwhile, such as `chain_mode`. A file that already
+/// names the id is not written: an Agent with several Portals may join them
+/// again at the same moment, and those joins share one temporary file.
 fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
     let mut config = parse_config(&fs::read_to_string(path)?)?;
+    if config.agent.id.as_deref() == Some(provider_id) {
+        return Ok(());
+    }
     config.agent.id = Some(provider_id.to_string());
     persist_config_at(path, &config)
 }
@@ -5689,18 +5777,19 @@ fn drop_shared_write(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// ADR-064 §4: the process-wide endpoint pool, built once from the configured
-/// list so quarantine state survives across heartbeat, renewal and join calls.
-fn control_plane_pool(config: &AgentConfig) -> &'static Mutex<EndpointPool> {
-    static POOL: OnceLock<Mutex<EndpointPool>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(EndpointPool::new(&config.control_plane.endpoint_list())))
-}
-
+/// ADR-064 §4: one process-wide endpoint pool per configured list (each Portal
+/// has its own, ADR-064 Amendment 2), so quarantine state survives across
+/// heartbeat, renewal and join calls.
 fn with_pool<R>(config: &AgentConfig, f: impl FnOnce(&mut EndpointPool) -> R) -> R {
-    let mut pool = control_plane_pool(config)
+    static POOLS: OnceLock<Mutex<HashMap<Vec<String>, EndpointPool>>> = OnceLock::new();
+    let mut pools = POOLS
+        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(&mut pool)
+    let pool = pools
+        .entry(config.control_plane.endpoint_list())
+        .or_insert_with_key(|list| EndpointPool::new(list));
+    f(pool)
 }
 
 fn record_endpoint_success(config: &AgentConfig, index: usize) {
@@ -5771,6 +5860,7 @@ where
 /// unaffected either way: both cases still need to verify the Control
 /// Plane's own long-lived server identity against the same CA.
 async fn connect_control_plane_with_identity(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
@@ -5799,8 +5889,7 @@ async fn connect_control_plane_with_identity(
                 fs::read(env::var("TLS_KEY_FILE")?)?,
             ),
         };
-        let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-        let domain = env::var("TLS_SERVER_NAME")?;
+        let (ca, domain) = server_trust(settings, endpoint)?;
         connection = connection.tls_config(
             ClientTlsConfig::new()
                 .identity(Identity::from_pem(certificate, private_key))
@@ -5816,6 +5905,22 @@ async fn connect_control_plane_with_identity(
     Ok(connection.connect().await?)
 }
 
+/// The CA and server name an address is checked against: those of its Portal
+/// (ADR-064 Amendment 2), or the one pair of a single Portal.
+fn server_trust(settings: &ControlPlaneSettings, endpoint: &str) -> Result<(Vec<u8>, String)> {
+    const MAX_CA_BYTES: u64 = 64 * 1024;
+    let (name, ca_file) = match settings.portal_trust(endpoint) {
+        Some((name, ca_file)) => (name.to_string(), ca_file),
+        None if settings.portals.is_empty() => (env::var("TLS_SERVER_NAME")?, None),
+        None => anyhow::bail!("{endpoint} belongs to no Portal of control_plane.portals"),
+    };
+    let ca = match ca_file {
+        Some(path) => agent_core::trusted_file::read_trusted(path, MAX_CA_BYTES)?.into_bytes(),
+        None => fs::read(env::var("TLS_CA_FILE")?)?,
+    };
+    Ok((ca, name))
+}
+
 /// The join's connection (ADR-050 stage 1, RFC 9266). Over `https://` it uses
 /// `channel_binding::BoundTlsConnector`, so the exporter value of the
 /// connection carrying BeginJoin and CompleteJoin is available for the
@@ -5824,13 +5929,14 @@ async fn connect_control_plane_with_identity(
 /// only root, the same client identity, TLS 1.3, the ADR-048 crypto provider).
 /// Any other endpoint (plaintext `--dev`) has no TLS session, hence no binding.
 async fn connect_control_plane_for_join(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
 ) -> Result<(Channel, Option<channel_binding::BindingCell>)> {
     if !endpoint.starts_with("https://") {
         return Ok((
-            connect_control_plane_with_identity(endpoint, dev, identity_override).await?,
+            connect_control_plane_with_identity(settings, endpoint, dev, identity_override).await?,
             None,
         ));
     }
@@ -5843,11 +5949,10 @@ async fn connect_control_plane_for_join(
             fs::read(env::var("TLS_KEY_FILE")?)?,
         ),
     };
-    let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-    let domain = env::var("TLS_SERVER_NAME")?;
+    let (ca, domain) = server_trust(settings, endpoint)?;
     let config = channel_binding::client_config(&ca, &certificate, &private_key)?;
     let server_name = rustls::pki_types::ServerName::try_from(domain)
-        .map_err(|error| anyhow::anyhow!("TLS_SERVER_NAME is not a valid server name: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("not a valid server name: {error}"))?;
     let connector = channel_binding::BoundTlsConnector::new(Arc::new(config), server_name);
     let binding = connector.binding();
     // The connector does the TLS itself, so tonic is given an `http://` URI
@@ -5871,9 +5976,12 @@ async fn connect_control_plane_for_join(
 /// `TLS_CERT_FILE`/`TLS_KEY_FILE`, matching every Agent that hasn't
 /// enrolled (or is talking to a Control Plane not running in ADR-027 mTLS
 /// PKI mode) unaffected.
-fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, String)>> {
+fn control_plane_client_identity(
+    state: &LocalState,
+    portal: Option<[u8; 32]>,
+) -> Result<Option<(String, String)>> {
     Ok(state
-        .leaf_certificate()?
+        .leaf_certificate_of(portal)?
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
@@ -6552,6 +6660,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_join_that_returns_the_recorded_id_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+        // A comment would be lost by any write of the file.
+        let recorded = fs::read_to_string(&path).unwrap() + "# kept\n";
+        fs::write(&path, &recorded).unwrap();
+
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), recorded);
+    }
+
     /// A missing or invalid chain spec fails at init, never at first start,
     /// and never silently falls back to `off`.
     #[test]
@@ -6606,7 +6729,7 @@ mod tests {
         };
 
         let (signature, bound) =
-            composite_join_signature(&composite, &signed, Some(exporter), true).unwrap();
+            composite_join_signature(&composite, &signed, Some(exporter), true, false).unwrap();
         assert!(bound);
         let mut bound_message = signed.clone();
         bound_message.extend_from_slice(&exporter);
@@ -6627,10 +6750,17 @@ mod tests {
 
         for (binding, supported) in [(Some(exporter), false), (None, true), (None, false)] {
             let (signature, bound) =
-                composite_join_signature(&composite, &signed, binding, supported).unwrap();
+                composite_join_signature(&composite, &signed, binding, supported, false).unwrap();
             assert!(!bound, "binding={binding:?} supported={supported}");
             assert!(verify(JOIN_COMPOSITE_CONTEXT, &signed, &signature));
+            // With Portal groups nothing unbound is signed.
+            let refused = composite_join_signature(&composite, &signed, binding, supported, true)
+                .unwrap_err();
+            assert!(refused.downcast_ref::<JoinRefusal>().is_some());
         }
+        let (_, bound) =
+            composite_join_signature(&composite, &signed, Some(exporter), true, true).unwrap();
+        assert!(bound);
     }
 
     /// The two join preconditions are told apart by the Control Plane's
@@ -6684,17 +6814,21 @@ mod tests {
 
     #[tokio::test]
     async fn plaintext_endpoint_requires_dev_mode() {
-        let error = connect_control_plane_with_identity("http://127.0.0.1:50051", false, None)
-            .await
-            .expect_err("plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://127.0.0.1:50051", false, None)
+                .await
+                .expect_err("plaintext must be rejected");
         assert!(error.to_string().contains("require --dev"));
     }
 
     #[tokio::test]
     async fn plaintext_endpoint_rejects_non_loopback() {
-        let error = connect_control_plane_with_identity("http://192.0.2.1:50051", true, None)
-            .await
-            .expect_err("non-loopback plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://192.0.2.1:50051", true, None)
+                .await
+                .expect_err("non-loopback plaintext must be rejected");
         assert!(error.to_string().contains("loopback"));
     }
 
