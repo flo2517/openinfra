@@ -66,6 +66,50 @@ log "suite 109 step 1 passed: three DNSSEC-validating resolvers over TLS for zon
 
 # The shared ingress stack: a pull-mode Agent with a lease of this run's consumer, the mailbox, the
 # relay, and the lease active. Step 2 adds the gateway with its own-domain flags on top of it.
+# --- the customer's HTTPS image (row 3): the certificate and key are made now, for this run only. The
+# test registry runs on 127.0.0.1:5000 (Docker takes plain HTTP for 127.0.0.0/8 by default); the base
+# image and the registry are pinned by digest. The image is pushed to that registry and used by digest.
+own_tls_name="shop.$zone"
+tls_build_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$tls_build_dir\""
+openssl req -newkey ed25519 -nodes -keyout "$tls_build_dir/tls.key" -out "$tls_build_dir/tls.csr" \
+  -subj "/CN=$own_tls_name" 2>/dev/null || fail "could not make the customer's key"
+openssl x509 -req -in "$tls_build_dir/tls.csr" -CA "$own_resolvers_dir/ca.crt" -CAkey "$own_resolvers_dir/ca.key" \
+  -CAcreateserial -days 2 -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$own_tls_name") \
+  -out "$tls_build_dir/tls.crt" 2>/dev/null || fail "could not sign the customer's certificate"
+chmod 0644 "$tls_build_dir/tls.key"  # the image's user must read it; the key lives only in this run's image
+cat >"$tls_build_dir/default.conf" <<'NGINX'
+server {
+  listen 8443 ssl;
+  server_name _;
+  ssl_certificate /etc/nginx/tls/tls.crt;
+  ssl_certificate_key /etc/nginx/tls/tls.key;
+  location / {
+    default_type text/plain;
+    return 200 "shop-tls-page\n";
+  }
+}
+NGINX
+cat >"$tls_build_dir/Dockerfile" <<'DOCKER'
+FROM nginxinc/nginx-unprivileged@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
+COPY tls.crt tls.key /etc/nginx/tls/
+COPY default.conf /etc/nginx/conf.d/default.conf
+DOCKER
+registry_name="e2e109-registry-$$"
+docker run -d --rm --name "$registry_name" -p 127.0.0.1:5000:5000 \
+  registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null \
+  || fail "could not start the test registry"
+register_cleanup "docker rm -f $registry_name >/dev/null 2>&1 || true"
+wait_until 30 1 "the test registry to answer" curl -s -o /dev/null --fail http://127.0.0.1:5000/v2/ \
+  || fail "the test registry does not answer on 127.0.0.1:5000"
+tls_ref="127.0.0.1:5000/e2e109-shop:$$"
+docker build -q -t "$tls_ref" "$tls_build_dir" >/dev/null || fail "could not build the customer's image"
+docker push -q "$tls_ref" >/dev/null || fail "could not push the customer's image"
+tls_image="$(docker inspect --format='{{index .RepoDigests 0}}' "$tls_ref" 2>/dev/null)"
+[[ "$tls_image" == 127.0.0.1:5000/e2e109-shop@sha256:* ]] || fail "the customer's image has no digest: $tls_image"
+export E2E_WORKLOAD_IMAGE="$tls_image"
+log "the customer's image is $tls_image (certificate for $own_tls_name, made for this run)"
+
 . "$repo_root/tests/e2e/lib/ingress-stack.sh"
 log "suite 109 setup passed: the lease is active"
 
@@ -109,7 +153,7 @@ own_ingress9="$stack_dir/own-ingress.json"
 own_intake9="http://127.0.0.1:$own_intake_port"
 declare9_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
   --mailbox "$mailbox_url" --ingress-state "$own_ingress9" --intake "$own_intake9" --lease "$lease" \
-  --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8080 --expiry "$expiry9" \
+  --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
   --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" || true
 txt9="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare9_out" | head -1)"
 if [[ -n "$txt9" ]]; then
@@ -135,7 +179,7 @@ fi
 # --- row 2: the CAA refusal, and a name with no record is not proven
 caa_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
   --mailbox "$mailbox_url" --ingress-state "$own_ingress9" --intake "$own_intake9" --lease "$lease" \
-  --name "other.$zone" --gateway "$gw9_account" --genesis "$genesis9" --port 8080 --expiry "$expiry9" \
+  --name "other.$zone" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
   --dns 127.0.0.1:5300 --state-dir "$own_state9" 2>&1)" && caa_rc=0 || caa_rc=$?
 if [[ "$caa_rc" != 0 ]] && grep -qF -- "--allow-unrestricted-caa" <<<"$caa_out"; then
   row_result 2 "CAA refusal" "PASS: a name with no CAA record is refused without --allow-unrestricted-caa"
@@ -147,4 +191,18 @@ if ! grep -q 'v=oi4' <<<"$unproven_out" && grep -q 'status: NXDOMAIN\|ANSWER: 0'
   row_result 2 "no record" "PASS: other.$zone has no record on DNS, so it is not proven"
 else
   row_result 2 "no record" "FAIL: DNS answer: $(head -c 300 <<<"$unproven_out")"
+fi
+
+# --- row 3: the customer's TLS page through the gateway, by its name (the gateway passes TLS through)
+tls_sni_port=$((gateway_sni_port + 10))
+tls_body=""
+tls_page_ok() {
+  tls_body="$(curl -s --max-time 15 --cacert "$own_ca_file" --resolve "$own_tls_name:$tls_sni_port:127.0.0.1" \
+    "https://$own_tls_name:$tls_sni_port/" || true)"
+  [[ "$tls_body" == "shop-tls-page" ]]
+}
+if wait_until 150 5 "the TLS page of $own_tls_name through the gateway" tls_page_ok; then
+  row_result 3 "TLS page" "PASS: https://$own_tls_name answers through the gateway, certificate checked against the test CA, body shop-tls-page"
+else
+  row_result 3 "TLS page" "FAIL: body was '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
 fi

@@ -191,8 +191,12 @@ SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-provider
 # The gateway routes by replica group (consumer, commitment), so the lease is the group's replica 0.
 # The group's deposit is held per lease, but the Agent's payment terms need the lease's escrow funded too
 # (as suite 70 does, and as the Agent refused replica 0 without it: "the lease has no escrow").
-docker pull -q nginxinc/nginx-unprivileged:alpine >/dev/null
-image="$(docker inspect --format='{{index .RepoDigests 0}}' nginxinc/nginx-unprivileged:alpine)"
+if [[ -n "${E2E_WORKLOAD_IMAGE:-}" ]]; then
+  image="$E2E_WORKLOAD_IMAGE"
+else
+  docker pull -q nginxinc/nginx-unprivileged:alpine >/dev/null
+  image="$(docker inspect --format='{{index .RepoDigests 0}}' nginxinc/nginx-unprivileged:alpine)"
+fi
 workload_id="$(uuidgen)"
 group_out="$stack_dir/group.out"
 set +e
