@@ -136,7 +136,7 @@ struct OwnedTurn {
 struct Inner<I, D, M> {
     identity: I,
     decryption_key: PrivateKey,
-    /// The keys this Agent replaced: a record sealed to one of them is still read (RA10, #793).
+    /// The keys this Agent replaced: a record sealed to one of them is still read (#793).
     previous: PreviousKeys,
     directory: D,
     mailbox: M,
@@ -176,7 +176,7 @@ where
     M: PeerMailbox + 'static,
 {
     /// The keys this exchange replaced. A peer record sealed to one of them is still read, so a rotation
-    /// does not stop the mesh for the leases that were sealed before it (RA10, #793).
+    /// does not stop the mesh for the leases that were sealed before it (#793).
     pub fn with_previous_keys(mut self, previous: PreviousKeys) -> Self {
         Arc::get_mut(&mut self.inner)
             .expect("the exchange is not shared before it starts")
@@ -239,7 +239,7 @@ where
     M: PeerMailbox,
 {
     /// Opens a peer record with the current key, then with each key this exchange replaced. Only a record
-    /// that does not open under a key moves on to the next one. Returns the key that opened it (RA10, #793).
+    /// that does not open under a key moves on to the next one. Returns the key that opened it (#793).
     fn open_under_any_key(
         &self,
         bytes: &[u8],
@@ -722,7 +722,7 @@ mod tests {
         }
     }
 
-    /// RA10 (#793): a peer record sealed to the encryption key this Agent replaced is still read, and a record
+    /// (#793): a peer record sealed to the encryption key this Agent replaced is still read, and a record
     /// sealed to a key it never held is refused.
     #[tokio::test]
     async fn a_record_sealed_before_a_key_rotation_is_read_with_the_replaced_key() {

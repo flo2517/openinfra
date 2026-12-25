@@ -5017,6 +5017,18 @@ impl DockerExecutor {
         }
     }
 
+    /// Records the mesh role of a deploy, from its signed spec: a managed database (field 19) or an ordinary workload
+    /// (ADR-058 Amendment 6, point 6).
+    fn record_mesh_role(&self, request: &DeployRequest, workload_id: &str) -> Result<()> {
+        let role = if request.database.is_some() {
+            agent_core::local_state::MeshRoleRecord::DatabaseServer
+        } else {
+            agent_core::local_state::MeshRoleRecord::Workload
+        };
+        self.state.set_mesh_role(workload_id, role)?;
+        Ok(())
+    }
+
     fn deployment(
         &self,
         request: &DeployRequest,
@@ -6141,6 +6153,7 @@ impl DockerExecutor {
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.record_mesh_role(&request, &candidate.workload_id)?;
         let mut record = self.state.workload(&candidate.workload_id)?;
         // One workload is one tenant's: its network is never another's.
         if record
@@ -6465,6 +6478,9 @@ impl DockerExecutor {
         }
         record.phase = WorkloadPhase::Running;
         self.save_workload(record)?;
+        if agent_core::local_state::is_database_record_id(&record.workload_id) {
+            self.state.note_database_started(&record.workload_id)?;
+        }
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
         Ok(())
     }
@@ -7224,6 +7240,7 @@ impl DockerExecutor {
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.record_mesh_role(request, &candidate.workload_id)?;
         let record = self.state.workload(&workload_id)?;
         if record.container_id.is_some()
             || matches!(
@@ -7527,6 +7544,7 @@ impl Executor for DockerExecutor {
             .await?;
         self.state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.record_mesh_role(request, &candidate.workload_id)?;
         self.state
             .attach_database_container(&candidate.workload_id, container_id)?;
         Ok(())
@@ -8029,7 +8047,7 @@ impl RoutingExecutor {
     /// identical `WorkloadNotFound` from either executor), so which one
     /// answers does not change the outcome.
     /// The answer to a stop for a workload with no record. The VM executor, when bound, has already
-    /// looked for a VM under the workload's key (NS5). While it is not bound, a VM may still run
+    /// looked for a VM under the workload's key. While it is not bound, a VM may still run
     /// under that key: if its name file is there, or cannot be read, the stop fails honestly.
     /// Otherwise the Docker answer stands, as it does for an Agent without VMs.
     fn no_record_answer(
@@ -11399,6 +11417,12 @@ mod tests {
         FixedClock::at(Some(now_unix()))
     }
 
+    /// The fake chain clock at the second the database ended. The host's time now can be a second
+    /// past it, and an anchor taken there puts the chain's date after the host's `deadline`.
+    fn chain_clock_at_the_end(deadline: i64) -> Arc<FixedClock> {
+        FixedClock::at(Some(deadline - retention_secs()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11483,7 +11507,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = host_time_chain_clock();
+        let clock = chain_clock_at_the_end(deadline);
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11788,7 +11812,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = host_time_chain_clock();
+        let clock = chain_clock_at_the_end(deadline);
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)

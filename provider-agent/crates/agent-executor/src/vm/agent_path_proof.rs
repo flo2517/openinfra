@@ -379,7 +379,7 @@ fn vmm_pid(sockets: &Path, name: &str) -> Option<u32> {
         .ok()
 }
 
-/// VH17: what the kernel says about the real VMM while it runs. Its real uid is the slot's uid
+/// what the kernel says about the real VMM while it runs. Its real uid is the slot's uid
 /// (START + slot), no capability is left in its bounding set, no_new_privs is set, and seccomp
 /// is on. Returns every line that does not hold; empty is the answer.
 fn vmm_proc_problems(pid: u32, expected_uid: u32) -> Vec<String> {
@@ -423,7 +423,7 @@ fn vmm_proc_problems(pid: u32, expected_uid: u32) -> Vec<String> {
     problems
 }
 
-/// VH17 and the Agent restart: the real VMM runs with the Agent's own restrictions, and an Agent
+/// and the Agent restart: the real VMM runs with the Agent's own restrictions, and an Agent
 /// that starts again with the VM still running finds the same VM (same process), serves it, and
 /// stops it with nothing left.
 #[tokio::test(flavor = "multi_thread")]
@@ -552,7 +552,7 @@ async fn agent_process_for_the_proof() {
     let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets))
         .await
         .expect("the VM backend starts");
-    // Test code only: the image comes from the runner, not from a URL (VH5 is not loosened).
+    // Test code only: the image comes from the runner, not from a URL (is not loosened).
     executor.image_fetcher = Arc::new(LocalImage {
         path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
         sha256,
@@ -861,7 +861,7 @@ async fn the_agent_process_serves_a_vm_over_grpc_through_kill_and_term() {
 
 /// Step 2 of the VM proof, (d): a VM whose lease ends is stopped by the Agent's own lease pass,
 /// and nothing is left behind. The Agent is a real process (as in the test above).
-/// VH37 (uid): a slot whose uid still runs a process this Agent does not know is not given out.
+/// (uid): a slot whose uid still runs a process this Agent does not know is not given out.
 /// The process stands in for a VM left on disk by an Agent with other settings.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
