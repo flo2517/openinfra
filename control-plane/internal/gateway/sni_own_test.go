@@ -49,7 +49,7 @@ func ownSNIGateway(t *testing.T, clk *clock, reps map[uint64]*sniReplica) *Gatew
 	targets := map[uint64]Target{}
 	for l := range reps {
 		observe(g, l, true, 1, clk)
-		targets[l] = Target{Endpoint: endpoints[l], Own: true}
+		targets[l] = Target{Endpoint: endpoints[l]}
 	}
 	if err := g.SetRouteTargets(group, targets); err != nil {
 		t.Fatal(err)

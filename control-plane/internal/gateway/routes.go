@@ -31,9 +31,6 @@ type Target struct {
 	// Fingerprint is the key_fingerprint of the signed lease record (ADR-069 Amendment 3): the
 	// composite key a statement must hash to .
 	Fingerprint [32]byte
-	// Own marks a lease of an own-domain name: it is routed only for the names it proved, and never
-	// chosen for the gateway's other names (pickTarget skips it).
-	Own bool
 }
 
 // TargetOf takes the address of a verified record: the endpoint the gateway dials (host_port),
@@ -137,44 +134,6 @@ type RouteBuilder struct {
 	// onLeaseEnd is told when the chain says a lease is over (LeaseOver), so the own-domain
 	// name table closes that lease's names in the same step (ADR-082 Amendment 1).
 	onLeaseEnd func(lease uint64)
-	// Own-domain leases (optional): read in the same refresh, at the same pinned head, through
-	// the same checks, and marked Own. ownSeen is when each of them last passed a refresh.
-	ownSrc  OwnLeaseSource
-	ownWant func() map[uint64][32]byte
-	ownMu   sync.Mutex
-	ownSeen map[uint64]time.Time
-}
-
-// OwnLeaseSource reads the own-domain leases in want (lease -> declaring account) at the pinned head
-// of ctx. It returns only the leases that are active, that belong to the declaring account, and whose
-// signed record verifies; any other lease is left out. A lease that errors is left out too, so one
-// customer's lease cannot break the group's view.
-type OwnLeaseSource interface {
-	OwnTargets(ctx context.Context, want map[uint64][32]byte) (map[uint64]Target, error)
-}
-
-// WithOwnLeases makes the builder also route the own-domain leases that want names. Without it the
-// builder is exactly the group builder it was.
-func (b *RouteBuilder) WithOwnLeases(src OwnLeaseSource, want func() map[uint64][32]byte) {
-	b.ownSrc, b.ownWant = src, want
-	b.ownSeen = map[uint64]time.Time{}
-}
-
-// OwnLive reports whether an own-domain lease passed a refresh within StaleHeadBound. A lease that
-// has not is not live: no new connection goes to it, and the name comes back at the next good read.
-func (b *RouteBuilder) OwnLive(lease uint64) bool {
-	b.ownMu.Lock()
-	defer b.ownMu.Unlock()
-	at, ok := b.ownSeen[lease]
-	return ok && b.now().Sub(at) <= StaleHeadBound
-}
-
-// HeadNumber is the finalized block of the last refresh that advanced the head. It is read
-// by the SNI listener, so it is taken under the own-state lock.
-func (b *RouteBuilder) HeadNumber() uint64 {
-	b.ownMu.Lock()
-	defer b.ownMu.Unlock()
-	return b.headNumber
 }
 
 // WithLeaseEnd sets the hook that runs when the chain says a lease is over.
@@ -227,10 +186,7 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		return fmt.Errorf("%w: %v", ErrNoFinalizedView, err)
 	}
 	if found && (!b.headSeen || view.Number > b.headNumber) {
-		b.ownMu.Lock()
-		b.headNumber = view.Number
-		b.ownMu.Unlock()
-		b.headAt, b.headSeen = b.now(), true
+		b.headNumber, b.headAt, b.headSeen = view.Number, b.now(), true
 	}
 	// The view is measured by the chain's own clock. A view older than ViewMaxAge (20 blocks of 3 s, plus
 	// the clock and finality allowance), or one dated after the gateway's clock by more than the allowance,
@@ -255,33 +211,9 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		return ErrStaleHead
 	}
 	if !found {
-		// A definitive answer: the group is gone. Routes end now, unless the gateway also serves
-		// own-domain names, which do not depend on the group.
-		if b.ownSrc == nil {
-			b.clear()
-			return ErrNoFinalizedView
-		}
-		view = FinalizedView{Targets: map[uint64]Target{}}
-	}
-	// Own-domain leases join the same view, marked Own. A failed read leaves them out, so they
-	// drop, and the group is not affected.
-	if b.ownSrc != nil && b.ownWant != nil {
-		ot, err := b.ownSrc.OwnTargets(ctx, b.ownWant())
-		if err != nil {
-			log.Printf("gateway: own-domain leases not read this refresh: %v", err)
-		}
-		merged := make(map[uint64]Target, len(view.Targets)+len(ot))
-		for l, t := range view.Targets {
-			merged[l] = t
-		}
-		for l, t := range ot {
-			if _, dup := merged[l]; dup {
-				continue
-			}
-			t.Own = true
-			merged[l] = t
-		}
-		view.Targets = merged
+		// A definitive answer: the group is gone. Routes end now.
+		b.clear()
+		return ErrNoFinalizedView
 	}
 
 	for lease := range b.routed {
@@ -370,14 +302,6 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 			Healthy: true, Deadline: b.now().Add(b.ttl),
 		})
 		b.routed[r.lease] = true
-		if view.Targets[r.lease].Own {
-			b.ownMu.Lock()
-			if b.ownSeen == nil {
-				b.ownSeen = map[uint64]time.Time{}
-			}
-			b.ownSeen[r.lease] = b.now()
-			b.ownMu.Unlock()
-		}
 		rt := view.Targets[r.lease]
 		log.Printf("gateway: lease %d routed to provider %x, fingerprint %x", r.lease, rt.Account[:4], rt.Fingerprint[:])
 		b.endpoints[r.lease] = view.Targets[r.lease].Endpoint
@@ -461,9 +385,6 @@ func (b *RouteBuilder) drop(lease uint64) {
 	delete(b.routed, lease)
 	delete(b.endpoints, lease)
 	delete(b.targets, lease)
-	b.ownMu.Lock()
-	delete(b.ownSeen, lease)
-	b.ownMu.Unlock()
 }
 
 // LeaseOver ends a lease's own-domain names. It is for the finalized chain only: the lease

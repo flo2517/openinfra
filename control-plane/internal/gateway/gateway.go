@@ -639,9 +639,37 @@ func (g *Gateway) pickLease() (uint64, string, uint64, error) {
 	return lease, t.Endpoint, gen, err
 }
 
-// pickOwnAmong returns the next routable own-domain lease of cands: a lease that is
-// an own target of this gateway and is in the group's live replicas. It is how an
-// own-domain name is served; the other names never see an own lease (pickTarget).
+// pickTarget returns the next routable lease, its full target and its drop count.
+func (g *Gateway) pickTarget() (uint64, Target, uint64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	live, err := g.table.Route(g.cfg.Group)
+	if err != nil {
+		return 0, Target{}, 0, err
+	}
+	lease := live[g.next%uint64(len(live))]
+	g.next++
+	t, ok := g.targets[lease]
+	if !ok {
+		t = Target{Endpoint: g.cfg.Endpoints[lease]}
+	}
+	return lease, t, g.gen[lease], nil
+}
+
+// LiveLeases returns the leases this gateway routes now: proven by a passing observation and
+// inside the group's freshness rules. It is read under the gateway's lock.
+func (g *Gateway) LiveLeases() []uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	live, err := g.table.Route(g.cfg.Group)
+	if err != nil {
+		return nil
+	}
+	return live
+}
+
+// pickOwnAmong returns the next routable lease of cands on this gateway: a lease the gateway
+// routes now, among the name's proven leases. The own-domain gateway holds only own leases.
 func (g *Gateway) pickOwnAmong(cands []uint64) (uint64, Target, uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -655,7 +683,7 @@ func (g *Gateway) pickOwnAmong(cands []uint64) (uint64, Target, uint64, error) {
 	}
 	var mine []uint64
 	for _, l := range live {
-		if want[l] && g.targets[l].Own {
+		if want[l] {
 			mine = append(mine, l)
 		}
 	}
@@ -663,30 +691,6 @@ func (g *Gateway) pickOwnAmong(cands []uint64) (uint64, Target, uint64, error) {
 		return 0, Target{}, 0, replicaroute.ErrNoRoutableReplica
 	}
 	lease := mine[g.next%uint64(len(mine))]
-	g.next++
-	return lease, g.targets[lease], g.gen[lease], nil
-}
-
-// pickTarget returns the next routable lease, its full target and its drop count.
-func (g *Gateway) pickTarget() (uint64, Target, uint64, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	live, err := g.table.Route(g.cfg.Group)
-	if err != nil {
-		return 0, Target{}, 0, err
-	}
-	// An own-domain lease is never a target of the other names (its Own mark).
-	shared := live[:0:0]
-	for _, l := range live {
-		if !g.targets[l].Own {
-			shared = append(shared, l)
-		}
-	}
-	if len(shared) == 0 {
-		return 0, Target{}, 0, replicaroute.ErrNoRoutableReplica
-	}
-	live = shared
-	lease := live[g.next%uint64(len(live))]
 	g.next++
 	t, ok := g.targets[lease]
 	if !ok {

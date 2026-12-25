@@ -82,8 +82,14 @@ func startAgent(t *testing.T) string {
 // name, sent to the loopback SNI listener, reaches the Agent; after the lease ends, a new hello is
 // refused and the open connection is cut.
 func TestOwnNameFromTheCommandReachesTheAgentAndIsRefusedAfterWithdrawal(t *testing.T) {
+	t.Run("no group", func(t *testing.T) { runOwnNameEndToEnd(t, true) })
+	// DN73: the lease is already in the group and also declares its own name.
+	t.Run("lease also in the group", func(t *testing.T) { runOwnNameEndToEnd(t, false) })
+}
+
+func runOwnNameEndToEnd(t *testing.T, noGroup bool) {
 	agent := startAgent(t)
-	f := newOwnFixtureAt(t, agent, true)
+	f := newOwnFixtureAt(t, agent, noGroup)
 	const name = "shop.example.com"
 	_, portText, _ := net.SplitHostPort(agent)
 	port, _ := strconv.ParseUint(portText, 10, 16)
@@ -92,7 +98,7 @@ func TestOwnNameFromTheCommandReachesTheAgentAndIsRefusedAfterWithdrawal(t *test
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := f.app.builder.Refresh(ctx); err != nil {
+	if err := f.app.ownRoute.builder.Refresh(ctx); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 	served := make(chan error, 1)

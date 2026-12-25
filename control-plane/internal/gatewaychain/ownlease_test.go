@@ -2,6 +2,7 @@ package gatewaychain
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"testing"
 	"time"
 
@@ -32,11 +33,75 @@ func TestAnOwnLeaseNeedsTheDeclaringAccountAndAVerifiedRecord(t *testing.T) {
 		8: signedRecord(t, priv, genesis, provider, 8, "8.8.4.4:8443", 1_798_000_000),
 	}}
 	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
-	got, err := src.OwnTargets(pinnedHead(), map[uint64][32]byte{7: customer, 8: customer})
-	if err != nil {
-		t.Fatalf("own targets: %v", err)
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer, 8: customer} }}
+	view, found, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil || !found {
+		t.Fatalf("own view: found %v err %v", found, err)
 	}
-	if _, ok := got[7]; !ok || len(got) != 1 {
-		t.Fatalf("want lease 7 only (lease 8 belongs to another account): %v", got)
+	if _, ok := view.Targets[7]; !ok || len(view.Targets) != 1 {
+		t.Fatalf("want lease 7 only (lease 8 belongs to another account): %v", view.Targets)
+	}
+}
+
+// DN69: one account's many leases cannot keep another account's lease out of the reads. The
+// account with 65 leases and the one with a single lease are read in turn, so the single one is
+// in the first refresh's view.
+func TestOneAccountsLeasesDoNotKeepAnotherOut(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	big := [32]byte{0x41}
+	small := [32]byte{0x42}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	for l := uint64(1); l <= 65; l++ {
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: big, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = big
+	}
+	facts[100] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: small, Active: true, End: 2000}
+	recs.wire[100] = signedRecord(t, priv, genesis, provider, 100, "8.8.4.4:8443", 1_798_000_000)
+	want[100] = small
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }, Budget: 64}
+	view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil {
+		t.Fatalf("own view: %v", err)
+	}
+	if _, ok := view.Targets[100]; !ok {
+		t.Fatal("the other account's lease was not read in the first refresh")
+	}
+}
+
+// DN72: a lease whose read fails keeps its last target; it is not cut at once.
+func TestAFailedOwnReadKeepsTheLastTarget(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{number: 1000, found: true,
+		facts:   map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Consumer: customer, Active: true, End: 2000}},
+		present: map[[32]byte][32]byte{provider: present}}
+	recs := fakeRecords{wire: map[uint64][]byte{7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000)}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer} }}
+	if _, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{}); err != nil {
+		t.Fatalf("first view: %v", err)
+	}
+	chain.chainErr = errors.New("chain unreadable for this lease")
+	view, found, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil || !found {
+		t.Fatalf("second view: found %v err %v", found, err)
+	}
+	if _, ok := view.Targets[7]; !ok {
+		t.Fatal("a lease whose read failed was cut at once; it must keep its last target")
 	}
 }
