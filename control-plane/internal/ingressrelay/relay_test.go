@@ -244,7 +244,13 @@ func (h *harness) opening(lease uint64, gw, digest [32]byte) []byte {
 // dialAndHandshake opens a connection, reads the relay's nonce and signs it for hostPort and C.
 func (h *harness) dialAndHandshake(t *testing.T, lease uint64, hostPort string, cport uint16) (net.Conn, error) {
 	t.Helper()
-	c, err := net.DialTimeout("tcp", h.addr, 2*time.Second)
+	return h.dialAndHandshakeAt(t, h.addr, lease, hostPort, cport)
+}
+
+// dialAndHandshakeAt is dialAndHandshake on the address of a port other than the harness's own.
+func (h *harness) dialAndHandshakeAt(t *testing.T, addr string, lease uint64, hostPort string, cport uint16) (net.Conn, error) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -659,5 +665,91 @@ func TestAConnectionReachesOnlyTheLeaseOfItsPort(t *testing.T) {
 	}
 	if !closedAt(ln3.Addr().String(), 1) {
 		t.Fatal("a port that no line publishes was not closed at once")
+	}
+}
+
+// A container that accepts and never answers: the silent case of a published port whose workload
+// is alive but quiet. Its connections must not stop the same relay from serving another port.
+func startSilent(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+		}
+	}()
+	return ln
+}
+
+// A silent lease on one port does not block a visitor of another lease on the same relay.
+func TestASilentLeaseDoesNotBlockAnotherLeaseOnTheRelay(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	sil := startSilent(t)
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln2.Close() })
+	go h.relay.Serve(context.Background(), ln2)
+	two := h.line(2)
+	two.HostPort = fmt.Sprintf("127.0.0.1:%d", ln2.Addr().(*net.TCPAddr).Port)
+	two.Container = sil.Addr().String()
+	if err := h.relay.SetLine(two); err != nil {
+		t.Fatal(err)
+	}
+	quiet, err := h.dialAndHandshakeAt(t, ln2.Addr().String(), 2, two.HostPort, 8080)
+	if err != nil {
+		t.Fatalf("lease 2 (silent) did not open: %v", err)
+	}
+	defer quiet.Close()
+	visitor, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
+	if err != nil {
+		t.Fatalf("lease 1 did not open while lease 2 is silent: %v", err)
+	}
+	defer visitor.Close()
+	visitor.SetDeadline(time.Now().Add(3 * time.Second))
+	echoRoundTrip(t, visitor, "still here")
+}
+
+// A stopped workload: the published port answers, but the container behind it is gone. The visitor
+// is closed at once and does not wait for an idle timeout.
+func TestAStoppedWorkloadClosesItsVisitorAtOnce(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := gone.Addr().String()
+	gone.Close()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln2.Close() })
+	go h.relay.Serve(context.Background(), ln2)
+	two := h.line(2)
+	two.HostPort = fmt.Sprintf("127.0.0.1:%d", ln2.Addr().(*net.TCPAddr).Port)
+	two.Container = deadAddr
+	if err := h.relay.SetLine(two); err != nil {
+		t.Fatal(err)
+	}
+	c, err := h.dialAndHandshakeAt(t, ln2.Addr().String(), 2, two.HostPort, 8080)
+	if err != nil {
+		t.Fatalf("lease 2 did not open: %v", err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	start := time.Now()
+	_, err = c.Read(make([]byte, 1))
+	if err == nil || isTimeout(err) {
+		t.Fatalf("the visitor of a stopped workload was not closed (read: %v after %v)", err, time.Since(start))
 	}
 }
