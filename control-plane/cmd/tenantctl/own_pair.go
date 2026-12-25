@@ -156,6 +156,11 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 	gwHex := hex.EncodeToString(in.gateway[:])
 	var v1 gateway.IngressDeclaration
 	var plan ingressPlan
+	// A renewal saved for another expiry is finished first: its bytes are sent again with its own
+	// version 2, which this run does not have. A new expiry is signed only after that is accepted.
+	if err := pairRenewalPending(st, gwHex, in.expiry, in.head); err != nil {
+		return 0, "", err
+	}
 	held, ok := pairV1Held(st, gwHex, in.expiry, in.head)
 	renewal := pairHasV1(st, gwHex, in.head)
 	// A renewal saved by an earlier run is sent again, with the same bytes. When it no
@@ -201,8 +206,9 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 		}
 	}
 	if renewal && !ok {
-		// The customer keeps the record it published before until the gateway accepts this one.
-		fmt.Fprintln(out, "renewal: keep the record already published until the gateway accepts the new one, then publish the new one")
+		// The gateway accepts a record only once it is published, so the new one goes beside the old
+		// one, and the old one is removed only after the gateway has accepted the declaration.
+		fmt.Fprintln(out, "renewal: publish the new record beside the old one at _openinfra for the name, run this command again until the gateway answers 204, then remove the old record")
 	}
 	if !ok && !firstDeclaration {
 		if err := pairSetRenewal(in.statePath, in.lease, &ingressRenewal{
@@ -255,6 +261,16 @@ func pairSavedRenewal(st ingressState, gatewayHex string) (gateway.IngressDeclar
 		return gateway.IngressDeclaration{}, -1, false
 	}
 	return d, slot, true
+}
+
+// pairRenewalPending refuses a new expiry while a renewal saved for another expiry is unfinished.
+func pairRenewalPending(st ingressState, gatewayHex string, expiry, head uint64) error {
+	saved, _, ok := pairSavedRenewal(st, gatewayHex)
+	if !ok || saved.Expiry == expiry || saved.Expiry <= head {
+		return nil
+	}
+	return fmt.Errorf("a renewal signed for expiry %d is saved and not yet accepted: run again with --expiry %d to finish it; the expiry %d is signed after that",
+		saved.Expiry, saved.Expiry, expiry)
 }
 
 // pairSetRenewal writes the saved renewal of a lease (nil clears it).
