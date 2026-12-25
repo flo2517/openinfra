@@ -4334,6 +4334,67 @@ mod end_retention_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Clock skew, one direction: the host's clock is minutes ahead of the chain's reading. The volume goes
+    /// on the chain's date, which is the host's deadline, late and finite, never early and never never.
+    #[test]
+    fn a_host_clock_ahead_of_the_chain_wipes_late_and_finite() {
+        const MINUTE: i64 = 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000007";
+        let deadline = now + 3_600 + DATABASE_VOLUME_RETENTION_SECS;
+        assert!(state
+            .end_database_retention(id, Some([8u8; 32]), true, deadline)
+            .expect("ran end"));
+        let chain_now = now - 5 * MINUTE;
+        let entry = state
+            .anchor_volume_chain(id, chain_now)
+            .expect("anchor")
+            .expect("entry");
+        let until = entry.chain_until.expect("a finite chain date");
+        assert!(
+            until >= deadline,
+            "the volume would go before the host's deadline"
+        );
+        assert!(
+            until <= deadline + 5 * MINUTE,
+            "the chain date is later than the host's deadline by more than the skew"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clock skew, the other direction: the chain's reading is minutes ahead of the host's clock, and the
+    /// host's deadline is soon. The chain's own period counts from its reading, so the wipe is finite too.
+    #[test]
+    fn a_chain_reading_ahead_of_the_host_wipes_on_its_own_period() {
+        const MINUTE: i64 = 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000008";
+        assert!(state
+            .end_database_retention(id, Some([9u8; 32]), true, now + 3_600)
+            .expect("ran end"));
+        let chain_now = now + 5 * MINUTE;
+        let entry = state
+            .anchor_volume_chain(id, chain_now)
+            .expect("anchor")
+            .expect("entry");
+        assert_eq!(
+            entry.chain_until,
+            Some(chain_now + DATABASE_VOLUME_RETENTION_SECS),
+            "the chain's own period counts from its reading, not from the host's clock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The chain's date is never earlier than the host's deadline: an anchor takes the later of the chain
     /// reading plus its period and the host's deadline.
     #[test]
