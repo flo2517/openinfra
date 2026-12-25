@@ -19,7 +19,6 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/pkg/tenantclient"
-	"github.com/openinfra/network/pkg/tenantwallet"
 )
 
 // `tenantctl keys rotate` moves the customer's account to a new key (ADR-049 Amendment 6). It sends the call the
@@ -266,13 +265,6 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	}
 	switch decideRotation(walletKey, inForce, marker, time.Now()) {
 	case actionDone:
-		// A rerun after a stop between finality and the state copy must still carry the state (the rotation is
-		// final, so only the copy is left). The copy runs only when the new keystore holds the key in force.
-		if carried, err := carryIfHoldsKeyInForce(opts, inForce); err != nil {
-			return fmt.Errorf("the rotation was already finalized, but the queue state is not carried: %w; copy the files named <old keystore>.queue-*.state to <new keystore>.queue-*.state before any send", err)
-		} else if carried > 0 {
-			fmt.Fprintf(out, "queue state carried to the new keystore: %d file(s).\n", carried)
-		}
 		fmt.Fprintf(out, "already replaced: this key no longer acts for account %x. The key in force is %x; use the keystore that holds it. Nothing was sent.\n",
 			account, inForce)
 		return nil
@@ -441,25 +433,4 @@ func carryQueueStates(oldPath, newPath string) (int, error) {
 		copied++
 	}
 	return copied, nil
-}
-
-// carryIfHoldsKeyInForce copies the queue states when the new keystore is the one holding the key in force. A
-// keystore that holds some other key gets nothing.
-func carryIfHoldsKeyInForce(opts keysRotateOptions, inForce [32]byte) (int, error) {
-	if _, err := os.Lstat(opts.newPath); err != nil {
-		return 0, nil
-	}
-	seed, err := loadWalletSeed(opts.newPath)
-	if err != nil {
-		return 0, err
-	}
-	defer tenantwallet.Zero(seed)
-	key, err := tenantclient.AccountFromSeed(seed)
-	if err != nil {
-		return 0, err
-	}
-	if key != inForce {
-		return 0, nil
-	}
-	return carryQueueStates(opts.walletPath, opts.newPath)
 }
