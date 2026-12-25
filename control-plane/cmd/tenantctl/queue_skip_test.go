@@ -263,7 +263,7 @@ func TestSkipBelowAQuorumIsFinishedLater(t *testing.T) {
 	}
 }
 
-// A reader with no record starts at the sequence a quorum agrees on (QG269), so a skip of its first message
+// A reader with no record starts at the sequence a quorum agrees on, so a skip of its first message
 // is allowed only there: the quorum must put the start at that sequence, and never at another one.
 func TestFreshReaderSkipsOnlyAtTheQuorumsStart(t *testing.T) {
 	resp := func(seq uint64) *queuev1.ReceiveResponse { return &queuev1.ReceiveResponse{Sequence: seq} }
