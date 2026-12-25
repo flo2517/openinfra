@@ -27,7 +27,7 @@ func (f fakeTLS) ClientHandshake(_ context.Context, _ string, raw net.Conn) (net
 	return raw, info, nil
 }
 
-// QG185: two replicas that show one node key, under two providers, count once. The second handshake is
+// two replicas that show one node key, under two providers, count once. The second handshake is
 // refused by the credentials themselves, not only by the registry; the same provider may come back.
 func TestCountedCredentialsRefusesSecondProviderOnOneNodeKey(t *testing.T) {
 	key := ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))
