@@ -99,7 +99,7 @@ func TestAMissingSubmitRecordIsNotAnError(t *testing.T) {
 func TestTheRerunWithoutTheImageKeyIsChecked(t *testing.T) {
 	dir := t.TempDir()
 	present := filepath.Join(dir, "present.json")
-	if err := os.WriteFile(present, []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(present, []byte(`{"salt":"ab","spec_hash":"01","image_signature":"c2ln"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	absent := filepath.Join(dir, "absent.json")
@@ -114,6 +114,20 @@ func TestTheRerunWithoutTheImageKeyIsChecked(t *testing.T) {
 	}
 	if err := refuseRerunWithoutImageKey(absent, true); err != nil {
 		t.Fatalf("no record with the key goes on: %v", err)
+	}
+	logsOnly := filepath.Join(dir, "logs-only.json")
+	if err := os.WriteFile(logsOnly, []byte(`{"salt":"ab","spec_hash":"01"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseRerunWithoutImageKey(logsOnly, false); err != nil {
+		t.Fatalf("a record of a --logs submit with no image signature goes on: %v", err)
+	}
+	broken := filepath.Join(dir, "broken.json")
+	if err := os.WriteFile(broken, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseRerunWithoutImageKey(broken, false); err == nil {
+		t.Fatal("a record that does not parse must refuse")
 	}
 	notAFolder := filepath.Join(present, "under-a-file.json")
 	if err := refuseRerunWithoutImageKey(notAFolder, false); err == nil {

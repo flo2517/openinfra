@@ -36,6 +36,9 @@ import (
 const queueFullMethodPrefix = "/openinfra.queue.v1.QueueService/"
 
 type queueFlags struct {
+	// signChainURL, set on the replicas-file path, is the chain whose finalized head gives the account and the key
+	// in force for each call (ADR-067 rotation). Empty: the signing key is the account, as before.
+	signChainURL  string
 	wallet        string
 	agent         string
 	genesisHex    string
@@ -400,9 +403,22 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 	if err := checkStoredGenesis(f.wallet, genesis, f.acceptGenesis); err != nil {
 		return err
 	}
-	headers, err := callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
-	if err != nil {
-		return err
+	var headers map[string]string
+	if f.signChainURL != "" {
+		// Rotation-aware: the account and the key in force come from the finalized chain, read before sending (QG200).
+		acct, inForce, err := chainSigningAccount(f.signChainURL, genesis, key)
+		if err != nil {
+			return err
+		}
+		headers, err = callerauth.SignedHeadersFor(key, acct, inForce, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
+		if err != nil {
+			return err
+		}
+	} else {
+		headers, err = callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
+		if err != nil {
+			return err
+		}
 	}
 	pairs := make([]string, 0, 2*len(headers))
 	for k, v := range headers {

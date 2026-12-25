@@ -1209,7 +1209,10 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
     );
     // The watcher loads the shared table again, as network-policy apply does.
     load_isolation_table(&[], (uid_first, uid_last));
-    assert!(table_is_loaded(crate::isolation::TABLE_NAME), "the watcher loads the shared table again");
+    assert!(
+        table_is_loaded(crate::isolation::TABLE_NAME),
+        "the watcher loads the shared table again"
+    );
     assert_eq!(
         vmm_pid(&sockets, id),
         Some(vmm),

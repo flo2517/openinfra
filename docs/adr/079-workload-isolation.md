@@ -296,3 +296,18 @@ with their own addressing.
     image with cloud-init disabled gives a guest with no address.
     The `--api-socket` option of cloud-hypervisor takes `path=` or `fd=`; this amendment uses `path=`
     (item 8).
+
+## Amendment 2: where the VM rule lives (2026-12-25)
+
+Status: Proposed, for acceptance under the owner's delegation for technical ADRs.
+
+The protection of Amendment 1 is unchanged; only the table's name and place change. The VMMs' output
+rule is no longer in the shared table. Each Agent's range has its own table, `inet openinfra_vm_<first>_<last>`,
+which the Agent loads at its start and keeps while it runs. The shared table keeps the forward and input
+chains that protect guests, and the watcher loads it. A VM start and the regular check need both. An
+older shared-table rule is kept until the table of its own range is loaded. A range's table is removed only
+when VMs are off and no process runs under that range.
+
+A VM host needs `network-policy apply --watch` as a permanent service that restarts. With the rules erased,
+running VMs are shut down and their disks are kept; a VM start is refused with a message that names the
+missing table, and the start is retried.

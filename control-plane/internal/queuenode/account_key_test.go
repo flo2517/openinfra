@@ -22,11 +22,14 @@ func TestConsumerCallIsCheckedUnderTheKeyInForce(t *testing.T) {
 	var resp queuev1.AckResponse
 	wantCode(t, f.signed(t, PathAck, good, &resp, f.caller, 7), codes.PermissionDenied, "call under a retired key")
 
-	// The key cannot be read: refused as unavailable, not checked under the account bytes.
+	// The key cannot be read: refused as unavailable, not checked under the account bytes. The answer above is kept
+	// for readCacheTTL, so the clock moves past it first.
+	f.now = f.now.Add(readCacheTTL)
 	f.node.cfg.AccountKey = func([32]byte) ([32]byte, error) { return [32]byte{}, errors.New("chain unreadable") }
 	wantCode(t, f.signed(t, PathAck, good, &resp, f.caller, 7), codes.Unavailable, "unreadable key")
 
 	// The key in force is the account's own key: the call goes through.
+	f.now = f.now.Add(readCacheTTL)
 	f.node.cfg.AccountKey = func(a [32]byte) ([32]byte, error) { return a, nil }
 	if err := f.signed(t, PathAck, good, &resp, f.caller, 7); err != nil {
 		t.Fatalf("a call under the key in force must pass: %v", err)
