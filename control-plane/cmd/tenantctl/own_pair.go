@@ -121,7 +121,7 @@ func postOwnPair(base string, body []byte) (int, string, error) {
 	}
 	defer resp.Body.Close()
 	reply, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, strings.TrimSpace(string(reply)), nil
+	return resp.StatusCode, gatewayWords(reply), nil
 }
 
 // pairInputs are the lease and the chain facts the pair is built on.
@@ -216,6 +216,9 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 	if err != nil {
 		return 0, "", err
 	}
+	if err := pairNotServed(status); err != nil {
+		return status, reply, err
+	}
 	if status == http.StatusNoContent && !ok && !firstDeclaration {
 		if err := commitIngressSend(ctx, plan); err != nil {
 			return status, reply, err
@@ -274,6 +277,15 @@ func pendingRenewalFirst(statePath string, lease uint64, gatewayHex string, expi
 		return gateway.IngressDeclaration{}, false, nil
 	}
 	return saved, true, nil
+}
+
+// pairNotServed explains a 404 for a pair: this gateway has no pair route, so it does not take a
+// declaration with a mailbox at all. The customer can't fix that by running again.
+func pairNotServed(status int) error {
+	if status != http.StatusNotFound {
+		return nil
+	}
+	return errors.New("this gateway does not take a declaration with a mailbox: its pair route is off. Ask the gateway's operator to turn it on (--own-pair with --own-group-consumer); running again will not help")
 }
 
 // pairSetRenewal writes the saved renewal of a lease (nil clears it).

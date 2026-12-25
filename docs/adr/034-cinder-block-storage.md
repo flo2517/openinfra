@@ -489,7 +489,9 @@ On each Agent:
   emptied or a partly erased volume in the place of their data without being told. Deleting the volume frees its
   name.
 - **The customer is told** by `tenantctl` when a lease mounts a volume, when they stop a lease and when they read
-  its status, and in [the volume guide](../guides/volumes.md). The volume API's responses don't say it.
+  its status, by the volume API's answers (`openinfra:data_retention`), and in
+  [the volume guide](../guides/volumes.md). A tenant cannot yet choose a new lease's provider, so they are told to
+  copy their data out before they stop the lease or it ends.
 
 The period is the same for every Portal and is not a setting. On an Agent that is upgraded, a volume whose leases
 are already over starts its seven days at the first pass after the upgrade. The Control Plane is not told of an

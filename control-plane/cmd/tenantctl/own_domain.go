@@ -253,7 +253,23 @@ func postOwnDeclaration(base string, sealed []byte) (int, string, error) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, strings.TrimSpace(string(body)), nil
+	return resp.StatusCode, gatewayWords(body), nil
+}
+
+// gatewayWords is a gateway's answer as this tool prints it: one short line of printable characters. The
+// gateway is another party, so its answer must not move the cursor or hide a line of the terminal.
+func gatewayWords(body []byte) string {
+	var words strings.Builder
+	for _, r := range strings.TrimSpace(string(body)) {
+		if words.Len() >= 200 {
+			break
+		}
+		if !strconv.IsPrint(r) {
+			r = ' '
+		}
+		words.WriteRune(r)
+	}
+	return words.String()
 }
 
 // ownAnswerOK reports whether the gateway took the declaration.
@@ -379,6 +395,10 @@ func checkOwnExpiry(expiry, number uint64) error {
 
 // runOwnDeclare signs a declaration for a name through one lease, sends it and prints the TXT
 // string to publish and the older strings to remove.
+// ownNotOpenCode is the exit code of a declare the gateway answered 202 to: nothing is stored, and the
+// run goes on once the printed string is published. A script must not read it as done.
+const ownNotOpenCode = 8
+
 func runOwnDeclare(args []string, out io.Writer) error {
 	f := newOwnFlags("declare")
 	if err := f.fs.Parse(args); err != nil {
@@ -516,7 +536,10 @@ func runOwnDeclare(args []string, out io.Writer) error {
 	case status == http.StatusAccepted:
 		// DN58: 202 is not open. Nothing is stored, so a later run goes on from the same state.
 		fmt.Fprintln(out, "not open yet: publish the string above, then run again. Nothing is stored, and the older string stays.")
-		return nil
+		if reply == "" {
+			reply = "the gateway gave no reason"
+		}
+		return exitCodeError{code: ownNotOpenCode, msg: "the declaration is not open yet: " + reply + " (publish the string above if it is not in the DNS, then run again)"}
 	}
 	return fmt.Errorf("the gateway did not accept the declaration (%d)", status)
 }

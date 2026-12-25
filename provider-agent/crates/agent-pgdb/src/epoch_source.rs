@@ -51,11 +51,14 @@ impl EpochReader for EpochSnapshot {
     }
 }
 
-/// DP28: one epoch snapshot per database, keyed by its workload id. Each database's write fence reads
+/// one epoch snapshot per database, keyed by its workload id. Each database's write fence reads
 /// the epoch of its own resource, so one tenant's record never decides for another database.
 #[derive(Default)]
 pub struct EpochBoard {
     per_workload: Mutex<std::collections::HashMap<String, std::sync::Arc<EpochSnapshot>>>,
+    /// The databases whose fence refused writes at its last look. It holds a database stopped even when the
+    /// stop record on disk could not be written.
+    refused: Mutex<std::collections::HashSet<String>>,
 }
 
 impl EpochBoard {
@@ -71,6 +74,24 @@ impl EpochBoard {
             .entry(workload_id.to_string())
             .or_insert_with(|| std::sync::Arc::new(EpochSnapshot::new()))
             .clone()
+    }
+
+    /// The write fence says, under the operation lock, whether this database may write.
+    pub fn note_fence(&self, workload_id: &str, allows_writes: bool) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if allows_writes {
+            refused.remove(workload_id);
+        } else {
+            refused.insert(workload_id.to_string());
+        }
+    }
+
+    /// Whether the write fence refused writes at its last look.
+    pub fn fence_refused(&self, workload_id: &str) -> bool {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(workload_id)
     }
 
     /// The finalized read the gate uses for `workload_id`. A database the board does not know has no read.
@@ -90,7 +111,7 @@ impl EpochBoard {
     }
 }
 
-/// The epoch timer's pass (ADR-075 Amendment 2, DP28, DP29): for every database this Agent holds, reads the
+/// The epoch timer's pass (ADR-075 Amendment 2): for every database this Agent holds, reads the
 /// finalized epoch record of its resource into that database's snapshot. The resource id is derived from
 /// the chain's genesis and the database's group id. Returns how many databases were read.
 pub async fn read_epochs_once<S>(
@@ -112,7 +133,7 @@ where
     Ok(count)
 }
 
-/// Admission refuses to create a database when no epoch source is configured (DP16/DL-gate):
+/// Admission refuses to create a database when no epoch source is configured (/DL-gate):
 /// without the gate running, a database could start and keep writing after another writer took
 /// over. Every admission calls this first.
 pub fn require_epoch_source(source: Option<&EpochSnapshot>) -> Result<(), PgError> {
@@ -141,7 +162,7 @@ impl<T: agent_chain::verifier::ChainVerifier + ?Sized> FinalizedHeight for T {
     }
 }
 
-/// Reads the finalized epoch record of `(account, resource)` into `snapshot`. DP29: the record and its
+/// Reads the finalized epoch record of `(account, resource)` into `snapshot`.: the record and its
 /// height come from one head. The head is read before and after the record; only when both are the same
 /// block is the record stored with that height. Otherwise the read is stored as a failure, so the gate
 /// refuses on it and the next pass retries. A missing record or a failed read is also stored as a failure.
@@ -209,7 +230,7 @@ impl FinalizedHeight for VerifierChain {
     }
 }
 
-/// DP64: the last start attempt of a database has failed. Its record and its tenant record (the same
+/// the last start attempt of a database has failed. Its record and its tenant record (the same
 /// container) become Failed, so the heartbeat does not report a database that is down as running.
 pub(crate) fn fail_after_last_attempt(
     state: &agent_core::local_state::LocalState,
@@ -226,7 +247,7 @@ pub(crate) fn fail_after_last_attempt(
     ) {
         return Ok(());
     }
-    // DP75: the tenant's records first, the database's last: a crash between the two writes leaves the
+    // the tenant's records first, the database's last: a crash between the two writes leaves the
     // database Starting or Running, so the next pass finishes it, and never a tenant record stuck Starting.
     let mut records = Vec::new();
     if let Some(container) = database.container_id.as_deref() {
@@ -253,7 +274,12 @@ pub(crate) fn fail_after_last_attempt(
             database_id,
             database.tenant,
             true,
-            wall_now + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            // Counted from the lease's end, as for a dispute: the lease still runs, and the first deadline
+            // written is the one that stays.
+            database
+                .lease_end
+                .map_or(wall_now, |end| end.max(wall_now))
+                .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
         )
         .map_err(|error| format!("the retention is not recorded: {error}"))?;
     for mut record in records {
@@ -277,7 +303,7 @@ pub const START_ATTEMPTS: u32 = 10;
 /// (failed attempts, earliest time of the next one, when the database was first seen up in this run of attempts).
 pub type StartMemory = std::collections::HashMap<String, (u32, u64, Option<u64>)>;
 
-/// DP65: a database that has run this long without a fall has its count of attempts back at zero.
+/// a database that has run this long without a fall has its count of attempts back at zero.
 pub const UP_FOR_RESET_MS: u64 = 10 * 60 * 1000;
 
 /// What one start pass did.
@@ -315,14 +341,14 @@ pub fn lease_allows_start(
 pub struct PgDatabaseAdmission {
     pub engine: std::sync::Arc<dyn agent_executor::ContainerEngine>,
     pub store: agent_executor::SecretStore,
-    /// DP35: the chain the placement reads the record of this (tenant, group) from. A placement never
+    /// the chain the placement reads the record of this (tenant, group) from. A placement never
     /// uses a snapshot shared with other databases. `None` refuses every admission.
     pub chain: Option<std::sync::Arc<dyn EpochChain>>,
     /// The chain's genesis hash; the resource id of a group is derived from it.
     pub genesis: [u8; 32],
-    /// DP28: the per-database epochs the gate pass reads.
+    /// the per-database epochs the gate pass reads.
     pub board: std::sync::Arc<EpochBoard>,
-    /// DP27: the executor's operation lock, from `DockerExecutor::operation_lock`.
+    /// the executor's operation lock, from `DockerExecutor::operation_lock`.
     pub operations: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub me: String,
     pub enabled: bool,
@@ -339,13 +365,13 @@ pub struct PgDatabaseAdmission {
 
 impl PgDatabaseAdmission {
     /// The start loop (after an Agent restart, or a container that stopped on its own while its record
-    /// still says running). A database is started only when: the write fence allows writes (DP49: the
+    /// still says running). A database is started only when: the write fence allows writes (: the
     /// gate's own state, read in the same cycle); the record still says running (a tenant's stop or a
     /// lease end wins); the container is down; the lease is Active on the finalized chain with its end
-    /// block ahead of the finalized head; and the material is still in the mount. DP50: the chain is read
-    /// before the operation lock is taken, and a refusal waits a minute. DP51: every start counts as an
+    /// block ahead of the finalized head; and the material is still in the mount.: the chain is read
+    /// before the operation lock is taken, and a refusal waits a minute.: every start counts as an
     /// attempt, whether or not the container stays up; after `START_ATTEMPTS` the database is left alone.
-    /// DP37: the clock and the record are read after the lock is taken.
+    /// the clock and the record are read after the lock is taken.
     pub async fn start_pass(
         &self,
         memory: &mut StartMemory,
@@ -373,7 +399,7 @@ impl PgDatabaseAdmission {
             }
         };
         for id in listed {
-            // DP50: the chain is read outside the lock; a slow read holds no database.
+            // the chain is read outside the lock; a slow read holds no database.
             let Ok(record) = self.state.workload(&id) else {
                 continue;
             };
@@ -393,13 +419,13 @@ impl PgDatabaseAdmission {
             .map_err(|error| format!("the lease could not be read: {error}"));
             let lease_ok = lease_allows_start(read);
 
-            // DP37: the lock, then the clock and the record.
+            // the lock, then the clock and the record.
             let _operation = self.operations.lock().await;
             let now_ms = started.elapsed().as_millis() as u64;
             let Ok(record) = self.state.workload(&id) else {
                 continue;
             };
-            // DP65 / DP69: what Docker says about the container is read before the count is used.
+            // what Docker says about the container is read before the count is used.
             let answer = match record.container_id.as_deref() {
                 Some(container) => Some(self.engine.inspect(container).await),
                 None => None,
@@ -408,7 +434,7 @@ impl PgDatabaseAdmission {
             let (mut attempts, mut next_ms, mut up_since) =
                 memory.get(&id).copied().unwrap_or((0, 0, None));
             if up {
-                // DP65: a database that has run for ten minutes without a fall starts counting afresh.
+                // a database that has run for ten minutes without a fall starts counting afresh.
                 let since = *up_since.get_or_insert(now_ms);
                 if attempts > 0 && now_ms.saturating_sub(since) >= UP_FOR_RESET_MS {
                     attempts = 0;
@@ -424,7 +450,7 @@ impl PgDatabaseAdmission {
                 None | Some(Err(agent_executor::ExecutorError::NotFound(_)))
             );
             if attempts >= START_ATTEMPTS || gone {
-                // DP69 / DP64: at the limit, a database that is down or gone is Failed, so the heartbeat does not
+                // at the limit, a database that is down or gone is Failed, so the heartbeat does not
                 // report it running. One that answers and runs is left alone; no answer means look again.
                 let down = match &answer {
                     None => true,
@@ -442,7 +468,7 @@ impl PgDatabaseAdmission {
             if now_ms < next_ms {
                 continue;
             }
-            // DP54: a database of another chain is not started until the operator confirms the change.
+            // a database of another chain is not started until the operator confirms the change.
             if self.state.is_from_another_chain(&record) {
                 pass.refused.push((
                     id.clone(),
@@ -466,8 +492,33 @@ impl PgDatabaseAdmission {
                 Ok(_) => {}
                 Err(_) => continue,
             }
-            // DP49: the write fence must allow writes now.
-            if !crate::caller::gate_allows_writes(gate, &id, now_ms) {
+            // DP50 / A: the write fence's own record is read here, under the operation lock, right before the
+            // start. A record that says the database must stay stopped starts nothing, and a record that
+            // cannot be read starts nothing either. Only the fence clears the record.
+            match self.state.gate_stopped_ids() {
+                Ok(held) if !held.contains(&id) => {}
+                Ok(_) => {
+                    pass.refused.push((
+                        id.clone(),
+                        "the write fence holds it stopped: it is started only by the fence"
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    pass.refused.push((
+                        id.clone(),
+                        format!(
+                            "the write fence record is not read, so nothing is started: {error}"
+                        ),
+                    ));
+                    continue;
+                }
+            }
+            // the write fence must allow writes now: at its last look, and by its copied state.
+            if self.board.fence_refused(&id)
+                || !crate::caller::gate_allows_writes(gate, &id, now_ms)
+            {
                 pass.refused.push((
                     id.clone(),
                     "the write fence does not allow writes yet".to_string(),
@@ -475,7 +526,7 @@ impl PgDatabaseAdmission {
                 continue;
             }
             if let Err(reason) = &lease_ok {
-                // DP50: a refusal waits a minute before the next look.
+                // a refusal waits a minute before the next look.
                 memory.insert(id.clone(), (attempts, now_ms + 60_000, up_since));
                 pass.refused.push((id.clone(), reason.clone()));
                 continue;
@@ -515,7 +566,7 @@ impl PgDatabaseAdmission {
                 }
                 Err(error) => Err(error),
             };
-            // DP51: every start is an attempt, and the next one waits longer.
+            // every start is an attempt, and the next one waits longer.
             let attempts = attempts + 1;
             let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
             memory.insert(id.clone(), (attempts, now_ms + delay_ms, None));
@@ -544,22 +595,29 @@ impl PgDatabaseAdmission {
         pass
     }
 
-    /// DP43: one write-gate pass over every database: stops a database whose fence refuses writes,
-    /// and starts again one the fence allows (DP15). The gate reads each database's epoch from the
+    /// one write-gate pass over every database: stops a database whose fence refuses writes,
+    /// and starts again one the fence allows. The gate reads each database's epoch from the
     /// shared board, the one the epoch timer fills, so `epochs` is not used here.
     pub async fn gate_pass(
         &self,
         memory: &mut crate::caller::GateMemory,
-        now_ms: u64,
+        clock: &(dyn Fn() -> u64 + Sync),
     ) -> Result<crate::caller::GatePass, crate::PgError> {
         let unused = EpochSnapshot::new();
         let path = self.path(&unused);
-        crate::caller::recheck_write_gate(self.engine.as_ref(), &self.store, &path, now_ms, memory)
-            .await
+        crate::caller::recheck_write_gate_with_clock(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            clock,
+            memory,
+        )
+        .await
     }
 
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
         crate::caller::DatabasePath {
+            genesis: self.genesis,
             me: self.me.clone(),
             enabled: self.enabled,
             container_bytes: self.container_bytes,
@@ -592,13 +650,13 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
                 .map_err(|e| e.to_string())
                 .unwrap_err());
         };
-        // DP35: this group's own record, read now; nothing else's.
+        // this group's own record, read now; nothing else's.
         let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
             .map_err(|reason| format!("the database group id: {reason}"))?;
         let resource = agent_chain::epoch_reader::database_resource_id(&self.genesis, &group);
         let own = EpochSnapshot::new();
         refresh_epoch(&own, chain.as_ref(), &lease.tenant.account(), &resource).await;
-        // DP32: the fence reads a monotonic clock; wall time is only for dates (see `path`).
+        // the fence reads a monotonic clock; wall time is only for dates (see `path`).
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let now_ms = START
             .get_or_init(std::time::Instant::now)
@@ -611,7 +669,9 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             &path,
             Some(block),
             &lease.lease_id,
+            Some(&lease.workload_id),
             lease.lease_end_unix,
+            lease.lease_active,
             lease.resource_hash,
             lease.tenant,
             now_ms,
@@ -619,14 +679,14 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         )
         .await
         {
-            // Created by this call.
+            // Created by this call, or served again from the volume it had: only the first is undone on a failure.
             Ok(Some((instance, _))) => Ok(agent_api::specdelivery::AdmittedDatabase {
-                created_here: true,
+                created_here: !instance.recovered,
                 container_id: instance.container_id,
             }),
             // Nothing to place: the block is absent (not reached from a database spec).
             Ok(None) => Err("the database block placed nothing".to_string()),
-            // DP14/DP19: the same spec for the same lease was placed by an earlier delivery; its
+            // the same spec for the same lease was placed by an earlier delivery; its
             // managed container is the one that record names.
             Err(crate::PgError::AlreadyPlaced) => {
                 let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
@@ -712,7 +772,7 @@ mod gate_wiring_tests {
         }
     }
 
-    /// DP28: two databases of two tenants read their own epochs; one tenant's record does not decide for the other.
+    /// two databases of two tenants read their own epochs; one tenant's record does not decide for the other.
     #[tokio::test]
     async fn each_database_reads_its_own_resource_epoch() {
         let dir = std::env::temp_dir().join(format!("pgdb-epochs-{}", uuid::Uuid::new_v4()));
@@ -818,7 +878,325 @@ pub fn managed_databases_switch(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1") | Some("true"))
 }
 
-/// The epoch timer (ADR-075 Amendment 2, DP28, DP29). Behind the switch: with the switch off it is never
+/// The things the managed database path relies on (ADR-058). With the switch on, the Agent refuses
+/// to start unless every one is there, and names what is missing. Returns the missing names, empty when
+/// all are present.
+pub fn missing_database_prerequisites(
+    chain_reader: bool,
+    secret_folder: bool,
+    disk_quota: bool,
+    isolation_watcher: bool,
+) -> Vec<&'static str> {
+    [
+        (chain_reader, "the chain reader"),
+        (secret_folder, "the secret folder"),
+        (disk_quota, "the disk quota"),
+        (isolation_watcher, "the isolation watcher"),
+    ]
+    .into_iter()
+    .filter(|(present, _)| !present)
+    .map(|(_, name)| name)
+    .collect()
+}
+
+/// ADR-058: the open or closed state of new managed databases, from the prerequisites checked at
+/// start and again at each pass. Closed while anything is missing; it opens by itself once all are back.
+pub struct PrerequisiteGate {
+    missing: std::sync::Mutex<Vec<&'static str>>,
+}
+
+/// A change of the gate's state at one check.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateChange {
+    /// Closed, with what is missing now.
+    Closed(Vec<&'static str>),
+    /// Open again: nothing is missing.
+    Opened,
+}
+
+impl PrerequisiteGate {
+    pub fn new(missing: Vec<&'static str>) -> Self {
+        Self {
+            missing: std::sync::Mutex::new(missing),
+        }
+    }
+
+    /// Whether new databases are accepted now.
+    pub fn open(&self) -> bool {
+        self.missing().is_empty()
+    }
+
+    /// What is missing as of the last check.
+    pub fn missing(&self) -> Vec<&'static str> {
+        self.missing.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Records a new check and reports a change of state, if there was one.
+    pub fn update(&self, missing: Vec<&'static str>) -> Option<GateChange> {
+        let mut current = self.missing.lock().ok()?;
+        let was_open = current.is_empty();
+        let change = match (was_open, missing.is_empty()) {
+            (true, false) => Some(GateChange::Closed(missing.clone())),
+            (false, true) => Some(GateChange::Opened),
+            _ => None,
+        };
+        *current = missing;
+        change
+    }
+}
+
+/// Wraps the admission of new databases so that the gate decides whether any new one is accepted.
+/// Everything else (admit of a held database, withdraw, erase) is the inner admission's own.
+pub struct GatedAdmission {
+    pub inner: std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>,
+    pub gate: std::sync::Arc<PrerequisiteGate>,
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for GatedAdmission {
+    async fn admit(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        secrets: &[agent_api::proto::SecretFile],
+    ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+        self.inner.admit(block, lease, secrets).await
+    }
+
+    async fn withdraw(
+        &self,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        self.inner.withdraw(lease).await
+    }
+
+    fn accepting_new(&self) -> bool {
+        self.gate.open()
+    }
+}
+
+/// DP126: the admission of new databases, held until the managed database path has started. Until then
+/// nothing is admitted and nothing is maintained; the Agent keeps trying to start the path, so it starts by
+/// itself when the chain and Docker answer, without a restart.
+#[derive(Default)]
+pub struct DeferredAdmission {
+    inner:
+        std::sync::RwLock<Option<std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>>>,
+}
+
+impl DeferredAdmission {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts the path: from now on new databases and the maintenance of the held ones go to `inner`.
+    pub fn set(&self, inner: std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>) {
+        if let Ok(mut slot) = self.inner.write() {
+            *slot = Some(inner);
+        }
+    }
+
+    /// Whether the path has started.
+    pub fn started(&self) -> bool {
+        self.current().is_some()
+    }
+
+    fn current(&self) -> Option<std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
+        self.inner.read().ok().and_then(|slot| slot.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for DeferredAdmission {
+    async fn admit(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        secrets: &[agent_api::proto::SecretFile],
+    ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+        match self.current() {
+            Some(inner) => inner.admit(block, lease, secrets).await,
+            None => {
+                Err("the managed database path has not started yet: nothing was created".into())
+            }
+        }
+    }
+
+    async fn withdraw(
+        &self,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        match self.current() {
+            Some(inner) => inner.withdraw(lease).await,
+            None => {
+                Err("the managed database path has not started yet: nothing is withdrawn".into())
+            }
+        }
+    }
+
+    fn accepting_new(&self) -> bool {
+        self.current().is_some_and(|inner| inner.accepting_new())
+    }
+}
+
+/// ADR-058: whether the database maintenance runs (the epoch timer, the start loop, the fence and
+/// the erase of databases already held). It runs with the switch on, and also with it off while a
+/// database is still held: off means no new ones, never abandoned data.
+pub fn database_maintenance_runs(switch: bool, held_databases: bool) -> bool {
+    switch || held_databases
+}
+
+#[cfg(test)]
+mod prerequisite_tests {
+    use super::missing_database_prerequisites;
+
+    use super::{database_maintenance_runs, GateChange, GatedAdmission, PrerequisiteGate};
+    use agent_api::specdelivery::DatabaseAdmission;
+
+    #[test]
+    fn dp_switch_closed_at_start_when_a_prerequisite_is_missing() {
+        let gate = std::sync::Arc::new(PrerequisiteGate::new(vec!["the secret folder"]));
+        assert!(!gate.open());
+        assert_eq!(gate.missing(), vec!["the secret folder"]);
+    }
+
+    #[test]
+    fn dp_switch_opens_by_itself_when_the_prerequisite_is_back() {
+        let gate = PrerequisiteGate::new(vec!["the disk quota"]);
+        assert_eq!(
+            gate.update(Vec::new()),
+            Some(GateChange::Opened),
+            "the gate opens at the next check"
+        );
+        assert!(gate.open());
+        assert_eq!(
+            gate.update(Vec::new()),
+            None,
+            "no change while it stays open"
+        );
+        assert_eq!(
+            gate.update(vec!["the chain reader"]),
+            Some(GateChange::Closed(vec!["the chain reader"]))
+        );
+    }
+
+    #[test]
+    fn dp_switch_off_keeps_maintaining_a_held_database() {
+        assert!(!database_maintenance_runs(false, false));
+        assert!(
+            database_maintenance_runs(false, true),
+            "a held database keeps its maintenance"
+        );
+        assert!(database_maintenance_runs(true, false));
+    }
+
+    struct Accepts;
+
+    #[async_trait::async_trait]
+    impl DatabaseAdmission for Accepts {
+        async fn admit(
+            &self,
+            _block: &agent_api::proto::DatabaseBlock,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+            _secrets: &[agent_api::proto::SecretFile],
+        ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+            Err("not used by this test".into())
+        }
+        async fn withdraw(
+            &self,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dp_switch_gate_refuses_new_databases_only_while_closed() {
+        let gate = std::sync::Arc::new(PrerequisiteGate::new(vec!["the isolation watcher"]));
+        let wrapped = GatedAdmission {
+            inner: std::sync::Arc::new(Accepts),
+            gate: std::sync::Arc::clone(&gate),
+        };
+        assert!(!wrapped.accepting_new());
+        gate.update(Vec::new());
+        assert!(wrapped.accepting_new());
+    }
+
+    struct AcceptsNew;
+
+    #[async_trait::async_trait]
+    impl agent_api::specdelivery::DatabaseAdmission for AcceptsNew {
+        async fn admit(
+            &self,
+            _block: &agent_api::proto::DatabaseBlock,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+            _secrets: &[agent_api::proto::SecretFile],
+        ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+            Err("not used by this test".into())
+        }
+        async fn withdraw(
+            &self,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dp126_a_path_that_has_not_started_admits_nothing_and_starts_when_set() {
+        use agent_api::specdelivery::DatabaseAdmission;
+        let deferred = super::DeferredAdmission::new();
+        assert!(!deferred.started());
+        assert!(
+            !deferred.accepting_new(),
+            "nothing is accepted before the path starts"
+        );
+        deferred.set(std::sync::Arc::new(AcceptsNew));
+        assert!(deferred.started());
+        assert!(
+            deferred.accepting_new(),
+            "new databases open once the path has started"
+        );
+    }
+
+    #[test]
+    fn dp_switch_names_every_missing_prerequisite() {
+        assert!(missing_database_prerequisites(true, true, true, true).is_empty());
+        assert_eq!(
+            missing_database_prerequisites(true, false, true, false),
+            vec!["the secret folder", "the isolation watcher"]
+        );
+        assert_eq!(
+            missing_database_prerequisites(false, true, false, true),
+            vec!["the chain reader", "the disk quota"]
+        );
+    }
+}
+
+/// The chain's genesis hash, asked until the chain answers. The light client answers only once it is synced,
+/// which is after the Agent's start: without the retry no epoch would ever be read, and the write fence
+/// would keep every database stopped.
+pub async fn genesis_when_ready<F, R, E>(mut read: F, period: std::time::Duration) -> [u8; 32]
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = Result<[u8; 32], E>>,
+    E: std::fmt::Display,
+{
+    let mut told = false;
+    loop {
+        match read().await {
+            Ok(genesis) => return genesis,
+            Err(error) if !told => {
+                told = true;
+                tracing::warn!(%error, "the managed database epoch timer waits for the chain's genesis hash");
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(period).await;
+    }
+}
+
+/// The epoch timer (ADR-075 Amendment 2). Behind the switch: with the switch off it is never
 /// started, and the function returns `None` without reading anything. With it on, it reads every held
 /// database's epoch once per `period`; a failed pass is logged and the next pass retries.
 pub fn start_epoch_timer<S>(
@@ -929,7 +1307,7 @@ mod start_loop_tests {
         })
     }
 
-    /// DP43 start loop: only an Active lease whose end block is still ahead starts a database.
+    /// start loop: only an Active lease whose end block is still ahead starts a database.
     #[test]
     fn an_active_lease_ahead_of_the_head_starts_and_nothing_else_does() {
         assert!(lease_allows_start(read(LeaseViewState::Active, 500, 100)).is_ok());

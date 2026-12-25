@@ -8,7 +8,7 @@ license = "Apache-2.0"
 agent-api = { path = "../agent-api" }
 agent-chain = { path = "../agent-chain" }
 agent-core = { path = "../agent-core" }
-agent-executor = { path = "../agent-executor", features = ["test-support"] }
+agent-executor = { path = "../agent-executor" }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
@@ -27,3 +27,5 @@ rcgen = "0.13"
 time = "0.3"
 
 [dev-dependencies]
+agent-executor = { path = "../agent-executor", features = ["test-support"] }
+serde_json = "1"

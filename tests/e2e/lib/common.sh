@@ -1219,6 +1219,11 @@ start_chain_mode_agent() {
   if [[ -n "$extra_section" ]]; then
     append_section "$work_dir/config.yaml" "$extra_section"
   fi
+  # A suite that has to change the config before the join (suite 113: two Portals) names a function here; it is
+  # given the config file, in the shell that runs the join.
+  if [[ -n "${E2E_AGENT_PREPARE_CONFIG:-}" ]]; then
+    "$E2E_AGENT_PREPARE_CONFIG" "$work_dir/config.yaml" || return 1
+  fi
   # Dev opt-in for suites whose mailbox is loopback (suite 98): on-chain locators on loopback are
   # refused by the address policy (#300) unless chain.allow_non_public_locators_dev is set. Set
   # before the join, so the pull watcher reads it at start. Off unless the suite asks for it.
@@ -1291,7 +1296,8 @@ start_chain_mode_agent() {
     log "${mode} agent join in $work_dir did not succeed after 5 attempts"
     return 1
   fi
-  provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output")"
+  # An Agent of several Portals names itself once for each: the same id each time.
+  provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output" | sort -u)"
   if [[ ! "$provider_id" =~ ^[0-9a-f]{64}$ ]]; then
     log "${mode} agent in $work_dir did not report a valid provider_id"
     return 1

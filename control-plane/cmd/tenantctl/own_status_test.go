@@ -37,8 +37,9 @@ func TestStatusSaysOpenWaitingOrClosedPerLease(t *testing.T) {
 
 	// A string the gateway has not seen is not kept: closed, with the reason.
 	r.noRecordAgreement = true
-	if err := runOwnDeclare(r.args("wallet", "--name", "unseen.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
-		t.Fatalf("declare unseen: %v\n%s", err, out.String())
+	// The gateway has not seen the string yet: the declare exits with ownNotOpenCode, nothing is stored.
+	if err := runOwnDeclare(r.args("wallet", "--name", "unseen.example.org", "--lease", "7", "--port", "8080"), &out); err == nil {
+		t.Fatalf("declare unseen: a 202 must not exit 0\n%s", out.String())
 	}
 	out.Reset()
 	if err := runOwnGatewayStatus(parseStatusFlags(t, statusArgs(r, "wallet", "unseen.example.org", "7")), &out); err != nil {

@@ -36,6 +36,7 @@ use tokio::sync::oneshot;
 
 use crate::log_grant::{check_live, GrantRefusal, WRITE_QUORUM};
 use crate::log_observer::{LogSink, SessionStarter, StartError};
+use crate::metrics_sampler;
 
 /// Bytes a pump keeps for one line before it cuts it, and the cap on one read (bounded memory).
 const LINE_CAP: usize = 16 * 1024;
@@ -44,6 +45,9 @@ const BYTE_CAP: usize = 64 * 1024;
 const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// SG57: written in a lease's folder once its streams are made, so their loss is noticed.
 const CREATED_MARKER: &str = "created";
+/// the metrics folder has its own marker, so a lease with logs can still start metrics. Its
+/// folder is made the first time, and refused only when it was made before and is gone.
+const METRICS_CREATED_MARKER: &str = "created-metrics";
 /// How long one node's put may take before it counts as refused.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -81,11 +85,17 @@ pub struct StarterConfig {
     pub base_dir: PathBuf,
     pub pipeline: PipelineConfig,
     pub backoff: Backoff,
+    /// The tenant metrics switch (off by default). With it off, no metrics stream is opened, even when
+    /// the grant names one.
+    pub metrics: bool,
 }
 
 pub struct LogStarter {
     sources: Arc<dyn LogSources>,
     docker: Docker,
+    /// The engine the metrics sampler reads the counters through (the executor's own engine). None
+    /// where no engine exists: then no sampler runs, and the logs are unaffected.
+    engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
     slots: Arc<PipelineSlots>,
     config: StarterConfig,
     /// SG51: the runtime the granted store's drain runs on. The observer starts on a plain thread, which
@@ -97,6 +107,7 @@ impl LogStarter {
     pub fn new(
         sources: Arc<dyn LogSources>,
         docker: Docker,
+        engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
         slots: Arc<PipelineSlots>,
         config: StarterConfig,
         runtime: tokio::runtime::Handle,
@@ -104,6 +115,7 @@ impl LogStarter {
         Self {
             sources,
             docker,
+            engine,
             slots,
             config,
             runtime,
@@ -198,16 +210,28 @@ impl SessionStarter for LogStarter {
 
         let base = self.config.base_dir.join(lease_id.to_string());
         let signer = Arc::clone(&self.config.signer);
+        // Without an engine no sampler can run, and a stream nobody feeds would still have live heads.
+        let metrics_on = self.config.metrics && self.engine.is_some();
         let open_writers = move |store: Arc<agent_chain::granted_store::GrantedStore>| {
-            let mut writers = Vec::with_capacity(2);
-            for stream in [Stream::Stdout, Stream::Stderr] {
+            let mut writers = Vec::with_capacity(3);
+            // The logs first: metrics come last, and a metrics failure never ends the logs.
+            for stream in [Stream::Stdout, Stream::Stderr, Stream::Metrics] {
                 if granted_streams & stream_bit(stream) == 0 {
                     continue;
                 }
+                if stream == Stream::Metrics && !metrics_on {
+                    continue;
+                }
                 let dir = base.join(stream_folder(stream));
-                if !dir.join("chain.json").exists() {
-                    // SG57: a folder made before whose state is gone would restart at zero: refused.
-                    if base.join(CREATED_MARKER).exists() {
+                if stream == Stream::Metrics {
+                    // A metrics folder that is gone or cannot be made or recorded never refuses the logs.
+                    if let Err(error) = ready_metrics_folder(&base, &dir, lease_id) {
+                        tracing::warn!(%error, "tenant metrics: no metrics for this session; the logs go on");
+                        continue;
+                    }
+                } else if !dir.join("chain.json").exists() {
+                    if folder_refused(stream, base.join(CREATED_MARKER).exists(), false) {
+                        // a folder made before whose state is gone would restart at zero: refused.
                         return Err(agent_chain::observation_chain::ChainError::Store(
                             "the stream folder was made before, and its state is gone: not restarted at zero"
                                 .to_string(),
@@ -215,14 +239,22 @@ impl SessionStarter for LogStarter {
                     }
                     create_stream(&dir, lease_id, stream)?;
                 }
-                let writer = BatchWriter::open(
+                let opened = BatchWriter::open(
                     Arc::clone(&store),
                     dir.clone(),
                     true,
                     recipient.clone(),
                     genesis,
                     Arc::clone(&signer),
-                )?;
+                );
+                let writer = match opened {
+                    Ok(writer) => writer,
+                    Err(error) if stream == Stream::Metrics => {
+                        tracing::warn!(%error, "tenant metrics: the metrics writer did not open; the logs go on");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 writers.push(StreamWriter {
                     stream,
                     writer,
@@ -266,7 +298,53 @@ impl SessionStarter for LogStarter {
             session,
             self.docker.clone(),
             container_id.to_string(),
+            self.engine.clone(),
+            self.runtime.clone(),
         ))))
+    }
+}
+
+/// Makes the metrics folder and its marker, or checks the ones there are. The logs' own marker says nothing about metrics: a
+/// lease with logs can still start metrics. A folder made before whose state is gone is refused, not restarted at zero. A
+/// marker that cannot be written takes a new folder back: without its record, a later loss would not be noticed.
+fn ready_metrics_folder(
+    base: &std::path::Path,
+    dir: &std::path::Path,
+    lease_id: u64,
+) -> Result<(), String> {
+    if dir.join("chain.json").exists() {
+        // The Agent may have stopped between the folder and its marker: the record is made now.
+        return record_metrics_folder(base);
+    }
+    if folder_refused(
+        Stream::Metrics,
+        false,
+        base.join(METRICS_CREATED_MARKER).is_file(),
+    ) {
+        return Err("the metrics folder was made before, and its state is gone".to_string());
+    }
+    create_stream(dir, lease_id, Stream::Metrics).map_err(|error| error.to_string())?;
+    record_metrics_folder(base).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(dir);
+    })
+}
+
+/// Writes the marker of the metrics folder, unless it is there.
+fn record_metrics_folder(base: &std::path::Path) -> Result<(), String> {
+    let marker = base.join(METRICS_CREATED_MARKER);
+    if marker.is_file() {
+        return Ok(());
+    }
+    std::fs::write(marker, b"").map_err(|error| format!("the marker was not written: {error}"))
+}
+
+/// Whether a stream whose folder is missing must be refused, because its folder was made before and
+/// its state is gone. The log streams answer to the lease's marker, and metrics only to
+/// its own: a lease with logs can still start metrics, and a lost metrics folder never ends the logs.
+fn folder_refused(stream: Stream, lease_made_before: bool, metrics_made_before: bool) -> bool {
+    match stream {
+        Stream::Metrics => metrics_made_before,
+        Stream::Stdout | Stream::Stderr => lease_made_before,
     }
 }
 
@@ -300,18 +378,73 @@ pub struct PumpedSession {
     session: Arc<LeaseLogSession>,
     stop: Option<oneshot::Sender<()>>,
     pump: Option<JoinHandle<()>>,
+    /// The metrics sampler of this container, when the session has a metrics stream.
+    sampler_stop: Option<std::sync::mpsc::Sender<()>>,
+    sampler: Option<JoinHandle<()>>,
+}
+
+/// The metrics sink of a session: a sample is numbered and queued on the metrics stream, and a failed
+/// read holds only the metrics heads.
+struct SessionSamples(Arc<LeaseLogSession>);
+
+impl metrics_sampler::SampleSink for SessionSamples {
+    fn offer(&self, payload: Vec<u8>, at_ms: u64) -> bool {
+        self.0
+            .offer_numbered(Stream::Metrics, at_ms, payload)
+            .is_some()
+    }
+
+    fn unreadable(&self) {
+        self.0.note_metrics_unreadable();
+    }
+
+    fn readable(&self) {
+        self.0.note_metrics_readable();
+    }
 }
 
 impl PumpedSession {
-    fn start(session: LeaseLogSession, docker: Docker, container: String) -> Self {
+    fn start(
+        session: LeaseLogSession,
+        docker: Docker,
+        container: String,
+        engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         let session = Arc::new(session);
         let (stop_tx, stop_rx) = oneshot::channel();
         let pump_session = Arc::clone(&session);
-        let pump = thread::spawn(move || run_pump(docker, container, pump_session, stop_rx));
+        let pump_container = container.clone();
+        let pump = thread::spawn(move || run_pump(docker, pump_container, pump_session, stop_rx));
+        // The sampler starts only when the session has a metrics stream. It never ends the pump.
+        let (sampler_stop, sampler) = if let (true, Some(engine)) = (session.metrics_open(), engine)
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let sink: Arc<dyn metrics_sampler::SampleSink> =
+                Arc::new(SessionSamples(Arc::clone(&session)));
+            let reads: Arc<dyn metrics_sampler::CounterReads> =
+                Arc::new(metrics_sampler::EngineReads(engine));
+            let handle = thread::spawn(move || {
+                metrics_sampler::run_sampler(
+                    &runtime,
+                    reads,
+                    container,
+                    sink,
+                    rx,
+                    metrics_sampler::SAMPLE_INTERVAL,
+                    now_ms,
+                )
+            });
+            (Some(tx), Some(handle))
+        } else {
+            (None, None)
+        };
         Self {
             session,
             stop: Some(stop_tx),
             pump: Some(pump),
+            sampler_stop,
+            sampler,
         }
     }
 }
@@ -321,8 +454,15 @@ impl LogSink for PumpedSession {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        // Told together with the pump, so a slow last sample does not delay the logs' drain.
+        if let Some(stop) = self.sampler_stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
+        }
+        if let Some(sampler) = self.sampler.take() {
+            let _ = sampler.join();
         }
         if let Ok(session) = Arc::try_unwrap(self.session) {
             session.stop();
@@ -720,6 +860,59 @@ mod tests {
     use crate::log_grant::tests::{accepted_part, agent, EXPIRY, LEASE, NOW};
     use std::sync::Mutex;
 
+    #[test]
+    fn the_metrics_folder_is_taken_back_when_its_marker_cannot_be_written() {
+        let base = tempfile::tempdir().expect("a base folder");
+        let dir = base.path().join(stream_folder(Stream::Metrics));
+        // The marker's name is taken by a folder, so writing the marker fails after the folder is made.
+        std::fs::create_dir(base.path().join(METRICS_CREATED_MARKER)).expect("a blocking folder");
+        assert!(ready_metrics_folder(base.path(), &dir, LEASE).is_err());
+        assert!(
+            !dir.exists(),
+            "the metrics folder is kept without its marker: a later loss would not be noticed"
+        );
+    }
+
+    #[test]
+    fn the_metrics_folder_and_its_marker_are_made_together() {
+        let base = tempfile::tempdir().expect("a base folder");
+        let dir = base.path().join(stream_folder(Stream::Metrics));
+        ready_metrics_folder(base.path(), &dir, LEASE).expect("the folder and its marker");
+        assert!(dir.exists());
+        assert!(base.path().join(METRICS_CREATED_MARKER).exists());
+    }
+
+    /// The Agent stopped after the folder and before its marker: the next session makes the record.
+    #[test]
+    fn a_metrics_folder_without_its_marker_is_recorded_at_the_next_session() {
+        let base = tempfile::tempdir().expect("a base folder");
+        let dir = base.path().join(stream_folder(Stream::Metrics));
+        create_stream(&dir, LEASE, Stream::Metrics).expect("the folder");
+        ready_metrics_folder(base.path(), &dir, LEASE).expect("the record is made");
+        assert!(base.path().join(METRICS_CREATED_MARKER).is_file());
+        std::fs::remove_dir_all(&dir).expect("the folder is lost");
+        assert!(ready_metrics_folder(base.path(), &dir, LEASE).is_err());
+        assert!(!dir.exists(), "a lost folder is not restarted at zero");
+    }
+
+    #[test]
+    fn a_lease_with_logs_can_start_metrics_and_a_lost_folder_refuses_only_its_own_stream() {
+        // the lease's marker refuses the log streams only.
+        assert!(folder_refused(Stream::Stdout, true, false));
+        assert!(folder_refused(Stream::Stderr, true, false));
+        assert!(
+            !folder_refused(Stream::Metrics, true, false),
+            "a lease with logs starts metrics: its folder was never made"
+        );
+        // A metrics folder made before, now gone, refuses metrics and nothing else.
+        assert!(folder_refused(Stream::Metrics, true, true));
+        assert!(!folder_refused(Stream::Stdout, false, true));
+        assert!(
+            !folder_refused(Stream::Stdout, false, false),
+            "a new lease makes its folders"
+        );
+    }
+
     /// Fake sources: the answers are set per test.
     struct FakeSources {
         part: Mutex<Option<LogGrantPart>>,
@@ -767,6 +960,7 @@ mod tests {
         LogStarter::new(
             sources,
             Docker::connect_with_local_defaults().expect("a client without a daemon"),
+            None,
             Arc::new(PipelineSlots::new(4)),
             StarterConfig {
                 agent: agent(),
@@ -788,6 +982,7 @@ mod tests {
                     min: Duration::from_millis(10),
                     max: Duration::from_millis(100),
                 },
+                metrics: false,
             },
             RUNTIME.get_or_init(runtime_for_tests).handle().clone(),
         )

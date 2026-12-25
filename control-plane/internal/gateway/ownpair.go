@@ -67,10 +67,12 @@ type ownV1Rec struct {
 	PrevExpiry uint64 `json:"prev_expiry,omitempty"`
 }
 
-// codeWriter records the status a handler writes, so a pair can act on it.
+// codeWriter records the status and the words a handler writes, so a pair can act on the status and
+// answer with both.
 type codeWriter struct {
 	h    http.Header
 	code int
+	body []byte
 }
 
 func (c *codeWriter) Header() http.Header {
@@ -84,6 +86,7 @@ func (c *codeWriter) Write(b []byte) (int, error) {
 	if c.code == 0 {
 		c.code = http.StatusOK
 	}
+	c.body = append(c.body, b...)
 	return len(b), nil
 }
 
@@ -155,6 +158,9 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 	cw := &codeWriter{}
 	in.serveBody(cw, r, v2b, &pairV1{d: d1, digest: digest1})
 	w.WriteHeader(cw.code)
+	if len(cw.body) > 0 {
+		_, _ = w.Write(cw.body)
+	}
 }
 
 // checkV1 checks the version 1 declaration of a pair against the finalized head and the version 2
@@ -399,9 +405,32 @@ const (
 
 // logPairRefusal writes a refusal line for a lease, within the bounds above.
 func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
+	in.logRefusal("own-domain pair", lease, reason)
+}
+
+// logRefusal writes a refusal line for a lease, within the bounds above; kind names the request.
+func (in *OwnIntake) logRefusal(kind string, lease uint64, reason string) {
+	in.logLine("refused", kind, lease, reason)
+}
+
+// logWait says why a declaration waits (202): the same bounded line, with its own rate key so a
+// waiting customer's retries cannot hide a refusal of the same lease.
+func (in *OwnIntake) logWait(kind string, lease uint64, reason string) {
+	in.logLine("waiting", kind, lease, reason)
+}
+
+// logKey is what one line a minute is counted by. The verb is a field of its own: a signer picks any
+// lease number, so no number may stand for another lease's waiting line.
+type logKey struct {
+	verb  string
+	lease uint64
+}
+
+func (in *OwnIntake) logLine(verb, kind string, lease uint64, reason string) {
+	key := logKey{verb: verb, lease: lease}
 	in.mu.Lock()
 	if in.pairLogSeen == nil {
-		in.pairLogSeen = map[uint64]time.Time{}
+		in.pairLogSeen = map[logKey]time.Time{}
 	}
 	now := time.Now()
 	if now.Sub(in.pairLogWindow) >= time.Minute {
@@ -412,7 +441,7 @@ func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
 		in.mu.Unlock()
 		return
 	}
-	last, seen := in.pairLogSeen[lease]
+	last, seen := in.pairLogSeen[key]
 	if seen && now.Sub(last) < time.Minute {
 		in.mu.Unlock()
 		return
@@ -429,8 +458,8 @@ func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
 			return
 		}
 	}
-	in.pairLogSeen[lease] = now
+	in.pairLogSeen[key] = now
 	in.pairLogLines++
 	in.mu.Unlock()
-	log.Printf("gateway: own-domain pair refused for lease %d: %s", lease, reason)
+	log.Printf("gateway: %s %s for lease %d: %s", kind, verb, lease, reason)
 }

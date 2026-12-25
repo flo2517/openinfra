@@ -93,7 +93,7 @@ func runStatus(args []string) error {
 
 // volumeRetentionNotice is said where a customer stops a lease or sees when it ends (ADR-034
 // Amendment 1). The chain does not say whether a lease mounted a volume, so it is always said.
-const volumeRetentionNotice = "volumes:      a volume (--volume) is erased 7 days after your last lease that mounted it is over; mount it in a new lease before then to keep it"
+const volumeRetentionNotice = "volumes:      copy your data out of a volume (--volume) before you stop the lease or it ends. You cannot choose a new lease's provider to get back to it, and it is erased 7 days after your last lease that mounted it is over"
 
 func runStop(args []string) error {
 	flags := flag.NewFlagSet("tenantctl stop", flag.ContinueOnError)
@@ -141,16 +141,16 @@ func runStop(args []string) error {
 		fmt.Fprintf(os.Stderr, "lease %d has not started. If it still has not after a short wait, this cancels it: within %d blocks of scheduling, cancelling burns %d units of the scheduling deposit.\n",
 			*leaseID, tenantclient.CancelFeeWindowBlocks, tenantclient.CancelFeeUnits)
 	}
+	// Before the stop: afterwards the customer may not reach the data. It asks nothing, so scripts run as before.
+	fmt.Fprintln(os.Stderr, volumeRetentionNotice)
 	outcome, err := client.Stop(ctx, *leaseID, time.Duration(*waitSecs)*time.Second)
 	if err != nil {
 		return err
 	}
 	if outcome == tenantclient.StopCancelled {
 		fmt.Printf("lease %d: cancelled before it started (finalized). Within %d blocks of scheduling, the base scheduling deposit is burned; later the whole deposit is returned.\n", *leaseID, tenantclient.CancelFeeWindowBlocks)
-		fmt.Println(volumeRetentionNotice)
 		return nil
 	}
 	fmt.Printf("lease %d: Completed on the finalized head\n", *leaseID)
-	fmt.Println(volumeRetentionNotice)
 	return nil
 }

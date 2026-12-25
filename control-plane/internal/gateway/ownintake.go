@@ -138,7 +138,7 @@ type OwnIntake struct {
 	// headCache is the finalized head read last, reused for a short time by the pair route, so a
 	// flood of signed pairs does not make one chain read each.
 	headCache     pairHead
-	pairLogSeen   map[uint64]time.Time // one refusal line per lease a minute, bounded
+	pairLogSeen   map[logKey]time.Time // one line per lease and verb a minute, bounded
 	pairLogWindow time.Time            // start of the current minute of refusal lines
 	pairLogLines  int                  // refusal lines written in that minute
 	// saveOff is set when the state file could not be read: a later save would overwrite the
@@ -422,8 +422,11 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		return
 	}
 	ctx = WithFinalizedHead(ctx, hash)
-	account, code := in.leaseCheck(ctx, d, number)
+	account, code, why := in.leaseCheck(ctx, d, number)
 	if code != 0 {
+		if code == http.StatusConflict {
+			in.logRefusal("own-domain declaration", d.Lease, why)
+		}
 		w.WriteHeader(code)
 		return
 	}
@@ -451,6 +454,9 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		return
 	}
 	if code := in.revisionCheck(d, digest, hex.EncodeToString(account[:])); code != 0 {
+		if code == http.StatusConflict {
+			in.logRefusal("own-domain declaration", d.Lease, "the revision is below the name's floor, or equal with another digest")
+		}
 		w.WriteHeader(code)
 		return
 	}
@@ -480,6 +486,7 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		if !answered {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
+			in.logRefusal("own-domain declaration", d.Lease, "the name has a CNAME")
 			w.WriteHeader(http.StatusConflict)
 		}
 		return
@@ -495,6 +502,7 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 			raw, err := hex.DecodeString(dec)
 			if err != nil || len(raw) != 32 {
 				in.releaseLookup()
+				in.logRefusal("own-domain declaration", d.Lease, "a stored declaration of the name is unreadable")
 				w.WriteHeader(http.StatusConflict)
 				return
 			}
@@ -510,12 +518,15 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		return
 	}
 	if outs[0] != ownname.AgreedPresent {
+		in.logWait("own-domain declaration", d.Lease, "the name's record is not on the resolvers yet")
 		w.WriteHeader(http.StatusAccepted) // accepted, nothing opened yet
+		_, _ = w.Write([]byte("waiting: the name's record is not on the resolvers yet; publish the string, then run again\n"))
 		return
 	}
 	if otherHolder {
 		for _, o := range outs[1:] {
 			if o != ownname.AgreedAbsent {
+				in.logRefusal("own-domain declaration", d.Lease, "an old record still agrees: the name is not free")
 				w.WriteHeader(http.StatusConflict) // an old record still agrees: the name is not free
 				return
 			}
@@ -530,6 +541,9 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		return
 	}
 	if code := in.revisionCheck(d, digest, accountHex); code != 0 {
+		if code == http.StatusConflict {
+			in.logRefusal("own-domain declaration", d.Lease, "the revision is below the name's floor, or equal with another digest")
+		}
 		w.WriteHeader(code)
 		return
 	}
@@ -598,6 +612,7 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		case errors.Is(err, ownname.ErrTableFull), errors.Is(err, ownname.ErrLeaseFull), errors.Is(err, ownname.ErrRecordLimit):
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
+			in.logRefusal("own-domain declaration", d.Lease, "the name table refused the declaration: "+err.Error())
 			w.WriteHeader(http.StatusConflict)
 		}
 		return
@@ -618,7 +633,8 @@ func (in *OwnIntake) portCheck(ctx context.Context, d ownname.Declaration) (int,
 	case err != nil:
 		return http.StatusServiceUnavailable, ""
 	case !found:
-		return http.StatusAccepted, ""
+		in.logWait("own-domain declaration", d.Lease, "its endpoint record is not verifiable yet, so the name waits")
+		return http.StatusAccepted, "waiting: the lease's endpoint record is not verifiable yet; the Agent publishes it, then run again"
 	case port == 0:
 		return http.StatusUnprocessableEntity, "the lease record declares no container port (version 1)"
 	case port != d.Port:
@@ -629,29 +645,31 @@ func (in *OwnIntake) portCheck(ctx context.Context, d ownname.Declaration) (int,
 
 // leaseCheck returns the lease's account and zero, or a status code to refuse with. The
 // declaration's Ed25519 half must be the account's present key at the finalized head (DN30).
-func (in *OwnIntake) leaseCheck(ctx context.Context, d ownname.Declaration, number uint64) ([32]byte, int) {
+func (in *OwnIntake) leaseCheck(ctx context.Context, d ownname.Declaration, number uint64) ([32]byte, int, string) {
 	if d.Genesis != in.cfg.OwnGenesis || d.Gateway != in.cfg.Gateway {
-		return [32]byte{}, http.StatusConflict
+		return [32]byte{}, http.StatusConflict, "the declaration is for another chain or gateway"
 	}
 	facts, found, err := in.cfg.Leases.LeaseFacts(ctx, d.Lease)
 	switch {
 	case err != nil:
-		return [32]byte{}, http.StatusServiceUnavailable
-	case !found, !facts.Active:
-		return [32]byte{}, http.StatusConflict
+		return [32]byte{}, http.StatusServiceUnavailable, ""
+	case !found:
+		return [32]byte{}, http.StatusConflict, "the lease is not in the finalized state the gateway reads"
+	case !facts.Active:
+		return [32]byte{}, http.StatusConflict, "the lease is not active at the gateway's finalized head"
 	case d.Expiry > number+MaxOwnDeclarationLifetime:
-		return [32]byte{}, http.StatusConflict
+		return [32]byte{}, http.StatusConflict, "the expiry is further ahead than the lifetime allows"
 	case in.cfg.PresentKey == nil:
-		return [32]byte{}, http.StatusServiceUnavailable
+		return [32]byte{}, http.StatusServiceUnavailable, ""
 	}
 	present, err := in.cfg.PresentKey(ctx, facts.Consumer)
 	switch {
 	case err != nil:
-		return [32]byte{}, http.StatusServiceUnavailable
+		return [32]byte{}, http.StatusServiceUnavailable, ""
 	case !bytes.Equal(d.Key[:32], present[:]):
-		return [32]byte{}, http.StatusConflict
+		return [32]byte{}, http.StatusConflict, "the declared key is not the account's present key"
 	}
-	return facts.Consumer, 0
+	return facts.Consumer, 0, ""
 }
 
 // declarationDigest is the SHA-256 of the sealed declaration: the content, not only the record.

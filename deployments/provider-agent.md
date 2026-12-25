@@ -18,7 +18,7 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 - `config.yaml` and the key file must belong to the Agent's user or root, and group and others must not be able to write them (`chmod go-w`). Otherwise the Agent refuses to start, or drops its keys while running. Files on a Windows drive mounted in WSL (`/mnt/c`) are writable by everyone by default, so keep them on the Linux file system. An existing `config.yaml` written under a umask such as `002` needs that `chmod go-w` once when upgrading.
 - While the key file is being written in place, a read can catch it half-written; the Agent may then refuse Portals until the next read, a few seconds later. The Control Plane retries a refused deployment.
 - To stop trusting a Portal altogether, remove its key **and** its address from `control_plane.endpoints`: the Portal the Agent heartbeats to supplies the validator list.
-- Every key in `portal_keys` has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed. **Portals of different owners on one Agent are not supported yet: do not share an Agent between them.** The work towards it is `control_plane.portals`, which lists each Portal with the chain account that signs its leases:
+- Every key in `portal_keys` has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed: **never share an Agent between owners through `portal_keys`.** Several Portals, of one owner or of several, are supported when each is declared one by one in `control_plane.portals`, with the chain account that signs its leases. With `portals`, VM workloads and `chain_mode: off` are refused, and usage collection and logs have not been tried with two Portals yet:
 
   ```yaml
   control_plane:
@@ -138,6 +138,8 @@ One deployment names at most 8 volumes (`executor.max_volumes_per_deployment`), 
 Supported Docker Engine versions: 27, 28 and 29
 ([details](../docs/provider-agent/docker-executor.md#supported-docker-engine-versions)). The Agent
 warns at start about any other version, and logs `NOT PAID` when it cannot measure a running workload.
+
+**Image layers default.** Image layers are on by default only where a layer source (`OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE`), the Docker disk probe (`OPENINFRA_AGENT_DOCKER_DISK_PROBE`) and a disk limit (`OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES`) are all set. Otherwise they are off, and the Agent logs which case applies at start. `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=true` or `=false` sets the switch explicitly, and an explicit value wins over the default.
 
 With image layers on ([ADR-077](../docs/adr/077-image-layers-through-object-storage.md)), the Agent must measure the free space of Docker's disk. It does not mount Docker's data root. Each Agent service mounts an empty named volume, `openinfra-docker-probe`, at `/var/lib/openinfra-docker-probe`, and sets `OPENINFRA_AGENT_DOCKER_DISK_PROBE` to that path. A named volume lives under Docker's data root, so the probe measures the same disk. The Agent reads that folder with `statvfs` only and never writes to it. If the probe is on another disk than Docker's root, the Agent refuses it; when Docker's root cannot be read from inside the container, the probe is used and a warning is logged. If the Agent cannot measure either, it refuses to start with image layers on, so turn the layers off or fix the probe.
 

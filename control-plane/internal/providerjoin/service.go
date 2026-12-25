@@ -268,6 +268,8 @@ type Service struct {
 	bandwidthUsage     BandwidthUsageStore
 	workloadReconciler WorkloadReconciler
 	ca                 *pki.CA
+	// leafTTL is the lifetime of the certificates ca issues; zero is pki.DefaultLeafTTL.
+	leafTTL time.Duration
 	// channelBinding returns the RFC 9266 exporter value of the connection a
 	// request arrived on. pki.ChannelBinding in production; tests inject one.
 	channelBinding func(context.Context) ([]byte, error)
@@ -338,6 +340,16 @@ func (s *Service) SetWorkloadReconciler(reconciler WorkloadReconciler) {
 // loudly with Unavailable rather than silently omitting a certificate the
 // caller explicitly asked for.
 func (s *Service) SetCertificateAuthority(ca *pki.CA) { s.ca = ca }
+
+// SetCertificateLifetime changes how long an issued certificate is valid. Zero keeps pki.DefaultLeafTTL.
+func (s *Service) SetCertificateLifetime(ttl time.Duration) { s.leafTTL = ttl }
+
+func (s *Service) certificateLifetime() time.Duration {
+	if s.leafTTL == 0 {
+		return pki.DefaultLeafTTL
+	}
+	return s.leafTTL
+}
 
 // SetRenewalNonceStore enables RenewCertificate's replay protection (the
 // nonce half of ADR-027 §3's timestamp+nonce shape, mirroring
@@ -926,7 +938,7 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if peerID, _, chainVerified, ok := pki.PeerIdentity(ctx, s.ca); ok && chainVerified && !pki.IsProviderID(peerID) {
 			return response, nil
 		}
-		issued, err := s.ca.IssueLeaf(completed.ProviderID, ed25519.PublicKey(request.TlsPublicKey), now, pki.DefaultLeafTTL)
+		issued, err := s.ca.IssueLeaf(completed.ProviderID, ed25519.PublicKey(request.TlsPublicKey), now, s.certificateLifetime())
 		if err != nil {
 			slog.Error("leaf certificate issuance failed", "provider_id", completed.ProviderID, "error", err)
 			return nil, status.Error(codes.Internal, "certificate issuance failed")

@@ -96,21 +96,31 @@ func runAccountBalance(args []string, stdout io.Writer) error {
 	walletPath := fs.String("wallet", "", "the tenant's wallet seed file or keystore")
 	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
+	accountHex := fs.String("account", "", "read this account (64 hex digits) instead of a wallet's; no key is needed")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *chainRPC == "" {
-		return errors.New("usage: tenantctl account balance --wallet <file> --chain <json-rpc>")
+	if (*walletPath == "") == (*accountHex == "") || *chainRPC == "" {
+		return errors.New("usage: tenantctl account balance (--wallet <file> | --account <hex32>) --chain <json-rpc>")
 	}
-	seed, err := loadWalletSeed(*walletPath)
-	if err != nil {
-		return err
-	}
-	defer zeroBytes(seed)
-	account, err := tenantclient.AccountFromSeed(seed)
-	if err != nil {
-		return err
+	var account [32]byte
+	if *accountHex != "" {
+		raw, err := hex.DecodeString(*accountHex)
+		if err != nil || len(raw) != 32 {
+			return fmt.Errorf("--account %q is not 32 bytes of hex", *accountHex)
+		}
+		copy(account[:], raw)
+	} else {
+		seed, err := loadWalletSeed(*walletPath)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(seed)
+		account, err = tenantclient.AccountFromSeed(seed)
+		if err != nil {
+			return err
+		}
 	}
 	reader, err := chainReader(*chainRPC, *trustRPC)
 	if err != nil {
@@ -121,19 +131,28 @@ func runAccountBalance(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("read the balance: %w", err)
 	}
-	free := big.NewInt(0)
+	free, reserved := big.NewInt(0), big.NewInt(0)
 	if found {
-		// AccountInfo: nonce, consumers, providers, sufficients (4 bytes each),
-		// then the data's free balance as a little-endian u128 at offset 16.
-		if len(raw) < 32 {
-			return fmt.Errorf("account record is %d bytes, too short", len(raw))
+		var err error
+		free, reserved, err = decodeAccountBalances(raw)
+		if err != nil {
+			return err
 		}
-		lo := binary.LittleEndian.Uint64(raw[16:24])
-		hi := binary.LittleEndian.Uint64(raw[24:32])
-		free.SetUint64(hi)
-		free.Lsh(free, 64)
-		free.Add(free, new(big.Int).SetUint64(lo))
 	}
 	fmt.Fprintf(stdout, "free: %s\n", free.String())
+	fmt.Fprintf(stdout, "reserved: %s\n", reserved.String())
 	return nil
+}
+
+// decodeAccountBalances reads free and reserved from a System.Account record. The runtime's
+// Balance is u64 (AccountData<u64>): AccountInfo is nonce, consumers, providers and sufficients
+// (4 bytes each), then free at offset 16 and reserved at offset 24, both u64 little-endian.
+// Holds (the scheduling deposit is one) are counted in reserved.
+func decodeAccountBalances(raw []byte) (*big.Int, *big.Int, error) {
+	if len(raw) < 32 {
+		return nil, nil, fmt.Errorf("account record is %d bytes, too short", len(raw))
+	}
+	free := new(big.Int).SetUint64(binary.LittleEndian.Uint64(raw[16:24]))
+	reserved := new(big.Int).SetUint64(binary.LittleEndian.Uint64(raw[24:32]))
+	return free, reserved, nil
 }

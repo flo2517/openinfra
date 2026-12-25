@@ -269,7 +269,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
         ..ExecutorSettings::default()
     };
     // The real start-up path: every check `connect` makes runs here too.
-    let mut executor = VmExecutor::connect(state, settings)
+    let mut executor = VmExecutor::connect(state, settings, None)
         .await
         .expect("the VM backend starts");
     executor.image_fetcher = Arc::new(LocalImage {
@@ -462,7 +462,7 @@ async fn the_vmm_is_confined_and_survives_an_agent_restart() {
     };
 
     let id = "5f0c2a10-0000-4000-8000-00000000000d";
-    let mut executor = VmExecutor::connect(state.clone(), settings())
+    let mut executor = VmExecutor::connect(state.clone(), settings(), None)
         .await
         .expect("the VM backend starts");
     executor.image_fetcher = fetcher();
@@ -491,7 +491,7 @@ async fn the_vmm_is_confined_and_survives_an_agent_restart() {
     );
 
     // The Agent starts again. Its start-up checks find the VM, which is the same process.
-    let mut restarted = VmExecutor::connect(state.clone(), settings())
+    let mut restarted = VmExecutor::connect(state.clone(), settings(), None)
         .await
         .expect("the VM backend starts again");
     restarted.image_fetcher = fetcher();
@@ -549,7 +549,7 @@ async fn agent_process_for_the_proof() {
     let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
     let state = Arc::new(LocalState::open(&state_dir).expect("state"));
 
-    let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets))
+    let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets), None)
         .await
         .expect("the VM backend starts");
     // Test code only: the image comes from the runner, not from a URL (is not loosened).
@@ -889,7 +889,7 @@ async fn a_slot_whose_uid_runs_an_unknown_process_is_not_given_out() {
         .expect("a process of the slot's uid");
     std::thread::sleep(Duration::from_millis(300));
 
-    let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets))
+    let mut executor = VmExecutor::connect(state.clone(), proof_settings(&sockets), None)
         .await
         .expect("the VM backend starts");
     executor.image_fetcher = Arc::new(LocalImage {
@@ -1052,7 +1052,7 @@ async fn the_isolation_probe_is_refused_without_its_rule_and_reached_with_it() {
 
     let state_dir = tempfile::tempdir().expect("state dir");
     let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
-    let mut executor = VmExecutor::connect(state, proof_settings(&sockets))
+    let mut executor = VmExecutor::connect(state, proof_settings(&sockets), None)
         .await
         .expect("the VM backend starts");
     executor.image_fetcher = Arc::new(LocalImage {
@@ -1150,7 +1150,7 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
 
     let state_dir = tempfile::tempdir().expect("state dir");
     let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
-    let mut executor = VmExecutor::connect(state, proof_settings(&sockets))
+    let mut executor = VmExecutor::connect(state, proof_settings(&sockets), None)
         .await
         .expect("the VM backend starts");
     executor.image_fetcher = Arc::new(LocalImage {
