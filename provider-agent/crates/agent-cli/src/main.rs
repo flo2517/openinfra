@@ -2111,7 +2111,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .with_gpu_devices(enumerated_gpu_refs(
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
-        ));
+        ))
+        // Unreadable, no room is offered: a new volume is refused until the Agent can read it.
+        .with_offered_disk(match storage::host_inventory(&inventory_manager, &config) {
+            Ok(inventory) => inventory.total_storage_gb.saturating_mul(1 << 30),
+            Err(error) => {
+                warn!(%error, "the offered disk is not known: no new volume is made");
+                0
+            }
+        });
         // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
         let executor = if log_switch {
             executor

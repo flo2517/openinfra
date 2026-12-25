@@ -1034,6 +1034,13 @@ pub struct ExecutorSettings {
     /// ADR-079 §4: the size of each volume the Agent creates, MB.
     #[serde(default = "default_max_disk_mb")]
     pub max_volume_disk_mb: i64,
+    /// The most volumes one deployment may name.
+    #[serde(default = "default_max_volumes_per_deployment")]
+    pub max_volumes_per_deployment: usize,
+    /// The most volumes one consumer account may keep on this Agent. An
+    /// existing volume is still mounted when the account holds more.
+    #[serde(default = "default_max_volumes_per_account")]
+    pub max_volumes_per_account: usize,
     /// ADR-079 §5: **development only.** Runs workloads on a host that
     /// cannot enforce a disk quota. `agent-cli` clears it unless every
     /// Control Plane endpoint is a loopback or private address.
@@ -1174,6 +1181,14 @@ fn default_max_disk_mb() -> i64 {
     10 * 1024
 }
 
+fn default_max_volumes_per_deployment() -> usize {
+    8
+}
+
+fn default_max_volumes_per_account() -> usize {
+    16
+}
+
 /// busybox 1.37.0 (musl), the multi-platform index digest.
 pub fn default_isolation_probe_image() -> String {
     "busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092".to_string()
@@ -1200,6 +1215,8 @@ impl Default for ExecutorSettings {
             isolation_probe_image: default_isolation_probe_image(),
             max_container_disk_mb: default_max_disk_mb(),
             max_volume_disk_mb: default_max_disk_mb(),
+            max_volumes_per_deployment: default_max_volumes_per_deployment(),
+            max_volumes_per_account: default_max_volumes_per_account(),
             allow_unenforced_disk_quota_dev: false,
             tenant_networks: false,
             tenant_network_denied_accounts: None,

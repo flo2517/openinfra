@@ -444,6 +444,10 @@ pub trait ContainerEngine: Send + Sync {
             "this engine does not support Cinder volumes".to_string(),
         ))
     }
+    /// The volumes kept on this host that were made for a deployment's `volumes[]`.
+    async fn kept_volumes(&self) -> Result<Vec<String>, ExecutorError> {
+        Ok(Vec::new())
+    }
     /// ADR-034 §3: used by `recover()` to detect drift between a
     /// `WorkloadRecord`'s persisted `volume_mounts` and what actually
     /// exists on this host after an Agent restart.
@@ -455,6 +459,7 @@ pub trait ContainerEngine: Send + Sync {
 }
 
 pub use agent_core::local_state::docker_volume_name;
+use agent_core::local_state::VOLUME_NAME_PREFIX;
 
 /// Container directories a volume may not cover: kernel interfaces, system
 /// configuration and the Agent's own mounts (`/var/run` is the usual alias
@@ -2822,6 +2827,12 @@ impl ContainerEngine for BollardEngine {
             .map_err(|error| ExecutorError::Engine(error.to_string()))
     }
 
+    async fn kept_volumes(&self) -> Result<Vec<String>, ExecutorError> {
+        let mut names = self.workload_volumes("openinfra.managed=true").await?;
+        names.retain(|name| name.starts_with(VOLUME_NAME_PREFIX));
+        Ok(names)
+    }
+
     async fn volume_in_use(&self, name: &str) -> Result<bool, ExecutorError> {
         let filters = HashMap::from([("volume".to_string(), vec![name.to_string()])]);
         let containers = self
@@ -3518,6 +3529,8 @@ pub struct DockerExecutor {
     /// ADR-054: the GPU refs this Agent may assign. Empty unless passthrough
     /// is enabled and the inventory enumerated devices.
     gpu_devices: Vec<String>,
+    /// Set by `with_offered_disk`; unset, kept volumes are not counted against the disk.
+    offered_disk: Option<i64>,
     /// Shared with the database write gate (DP27): one lock orders every stop, start and gate step.
     operation_lock: std::sync::Arc<Mutex<()>>,
     /// DP77: the chain clock the sweep needs; absent means nothing is deleted.
@@ -3763,6 +3776,7 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
+            offered_disk: None,
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             chain_clock: None,
@@ -3802,6 +3816,7 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
+            offered_disk: None,
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             chain_clock: None,
@@ -4622,6 +4637,12 @@ impl DockerExecutor {
 
     /// Makes the enumerated GPUs assignable. Ignored unless
     /// `gpu_passthrough` is set.
+    /// The disk the Agent offers, in bytes: kept volumes are counted against it.
+    pub fn with_offered_disk(mut self, bytes: i64) -> Self {
+        self.offered_disk = Some(bytes);
+        self
+    }
+
     pub fn with_gpu_devices(mut self, device_refs: Vec<String>) -> Self {
         if self.settings.gpu_passthrough {
             self.gpu_devices = device_refs;
@@ -5122,6 +5143,13 @@ impl DockerExecutor {
         // scheme check above already applies. Two attachments requesting
         // the same in-container mount_path is rejected outright: Docker
         // itself would only silently honor one of them.
+        let most = self.settings.max_volumes_per_deployment;
+        if request.volumes.len() > most {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "volumes[] names {} volumes, and the most for one deployment is {most}",
+                request.volumes.len()
+            )));
+        }
         let mut mount_paths = HashSet::with_capacity(request.volumes.len());
         let mut volume_mounts = Vec::with_capacity(request.volumes.len());
         for attachment in &request.volumes {
@@ -6014,6 +6042,77 @@ impl DockerExecutor {
             }
             if !self.state.claim_volume(name, consumer)? {
                 return Err(refused());
+            }
+        }
+        self.check_volume_room(mounts, consumer).await
+    }
+
+    /// Bounds what a deployment may add: the volumes of one account, and what all the kept volumes
+    /// take of the offered disk. A deployment that makes no new volume is never refused here.
+    async fn check_volume_room(
+        &self,
+        mounts: &[agent_core::local_state::VolumeMount],
+        consumer: Option<[u8; 32]>,
+    ) -> Result<(), ExecutorError> {
+        if mounts.is_empty() {
+            return Ok(());
+        }
+        let kept: HashSet<String> = self.engine.kept_volumes().await?.into_iter().collect();
+        // Named by a deployment that holds its slot and has not made them yet.
+        let mut pending: HashMap<String, Option<[u8; 32]>> = HashMap::new();
+        for record in self.state.workloads()? {
+            if !record.holds_slot() {
+                continue;
+            }
+            for mount in &record.volume_mounts {
+                let name = &mount.volume_name;
+                if name.starts_with(VOLUME_NAME_PREFIX) && !kept.contains(name) {
+                    let owner = self.consumer_of(&record.lease_id, record.tenant)?;
+                    pending.insert(name.clone(), owner);
+                }
+            }
+        }
+        let new = mounts
+            .iter()
+            .map(|mount| &mount.volume_name)
+            .filter(|name| !kept.contains(*name) && !pending.contains_key(*name))
+            .collect::<HashSet<_>>()
+            .len();
+        if new == 0 {
+            return Ok(());
+        }
+        if let Some(account) = consumer {
+            let mut held: HashSet<String> = self
+                .state
+                .volumes_of(account)?
+                .into_iter()
+                .filter(|name| kept.contains(name))
+                .collect();
+            held.extend(
+                pending
+                    .iter()
+                    .filter(|(_, owner)| **owner == consumer)
+                    .map(|(name, _)| name.clone()),
+            );
+            held.extend(mounts.iter().map(|mount| mount.volume_name.clone()));
+            let most = self.settings.max_volumes_per_account;
+            if held.len() > most {
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "this account would keep {} volumes on this Agent, and the most is {most}",
+                    held.len()
+                )));
+            }
+        }
+        if let Some(offered) = self.offered_disk {
+            let count = i64::try_from(kept.len() + pending.len() + new).unwrap_or(i64::MAX);
+            let needed = count
+                .saturating_mul(self.disk_quota()?.volume_bytes)
+                .saturating_add(self.state.database_volume_bytes_held()?);
+            // Not final: the operator or a deletion can make room.
+            if needed > offered {
+                return Err(ExecutorError::Engine(
+                    "the disk this Agent offers has no room for another volume".to_string(),
+                ));
             }
         }
         Ok(())
@@ -8736,6 +8835,15 @@ mod tests {
 
         async fn volume_exists(&self, name: &str) -> Result<bool, ExecutorError> {
             Ok(self.volumes.lock().expect("volumes lock").contains(name))
+        }
+
+        async fn kept_volumes(&self) -> Result<Vec<String>, ExecutorError> {
+            let volumes = self.volumes.lock().expect("volumes lock");
+            Ok(volumes
+                .iter()
+                .filter(|name| name.starts_with(VOLUME_NAME_PREFIX))
+                .cloned()
+                .collect())
         }
 
         async fn volume_in_use(&self, name: &str) -> Result<bool, ExecutorError> {
@@ -15709,6 +15817,102 @@ mod tests {
             error.contains("does not belong to the account of this lease"),
             "{error}"
         );
+    }
+
+    fn limited(engine: Arc<FakeEngine>, path: &std::path::Path) -> DockerExecutor {
+        let settings = ExecutorSettings {
+            max_workloads: 8,
+            max_volumes_per_deployment: 2,
+            max_volumes_per_account: 2,
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(engine, open_local_state(path), settings).expect("executor")
+    }
+
+    #[tokio::test]
+    async fn a_deployment_names_a_bounded_number_of_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = limited(engine.clone(), directory.path());
+        let mut request = mounting(&Uuid::new_v4().to_string(), 1);
+        for path in ["/b", "/c"] {
+            request.volumes.push(agent_api::proto::VolumeAttachment {
+                volume_id: Uuid::new_v4().to_string(),
+                mount_path: path.to_string(),
+                ..Default::default()
+            });
+        }
+        let error = Executor::deploy_for_tenant(&executor, request, tenant(1))
+            .await
+            .expect_err("three volumes, two at most");
+        assert!(
+            error.to_string().contains("most for one deployment"),
+            "{error}"
+        );
+        assert!(engine.volumes.lock().expect("volumes lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_account_keeps_a_bounded_number_of_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = limited(engine.clone(), directory.path());
+        let first = Uuid::new_v4().to_string();
+        for (lease, volume) in [(1, first.clone()), (2, Uuid::new_v4().to_string())] {
+            Executor::deploy_for_tenant(&executor, mounting(&volume, lease), tenant(1))
+                .await
+                .expect("within the count");
+        }
+
+        let third = mounting(&Uuid::new_v4().to_string(), 3);
+        let third_id = third.workload_id.clone();
+        let error = Executor::deploy_for_tenant(&executor, third, tenant(1))
+            .await
+            .expect_err("a third volume");
+        assert!(executor.refused_for_good(&error), "{error}");
+        assert!(error.to_string().contains("the most is 2"), "{error}");
+        assert!(executor.state.workload(&third_id).is_err());
+        assert_eq!(engine.volumes.lock().expect("volumes lock").len(), 2);
+
+        // A volume the account has is still mounted, and another account has its own count.
+        Executor::deploy_for_tenant(&executor, mounting(&first, 4), tenant(1))
+            .await
+            .expect("an existing volume");
+        Executor::deploy_for_tenant(
+            &executor,
+            mounting(&Uuid::new_v4().to_string(), 5),
+            tenant(2),
+        )
+        .await
+        .expect("another account");
+    }
+
+    #[tokio::test]
+    async fn a_new_volume_has_to_fit_the_offered_disk() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = limited(engine.clone(), directory.path());
+        let one = executor.disk_quota().expect("quota").volume_bytes;
+        let executor = executor.with_offered_disk(one);
+        let first = Uuid::new_v4().to_string();
+        Executor::deploy_for_tenant(&executor, mounting(&first, 1), tenant(1))
+            .await
+            .expect("it fits");
+
+        let error = Executor::deploy_for_tenant(
+            &executor,
+            mounting(&Uuid::new_v4().to_string(), 2),
+            tenant(2),
+        )
+        .await
+        .expect_err("no room");
+        assert!(error.to_string().contains("no room"), "{error}");
+        // The operator can make room, so it is tried again.
+        assert!(!executor.refused_for_good(&error), "{error}");
+        assert_eq!(engine.volumes.lock().expect("volumes lock").len(), 1);
+        Executor::deploy_for_tenant(&executor, mounting(&first, 3), tenant(1))
+            .await
+            .expect("an existing volume needs no room");
     }
 
     #[tokio::test]

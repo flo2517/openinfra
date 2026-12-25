@@ -751,8 +751,11 @@ fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
 /// the same host, the same convention `ContainerSpec::name`'s
 /// `openinfra-{workload_id}` already uses.
 pub fn docker_volume_name(volume_id: &str) -> String {
-    format!("openinfra-volume-{volume_id}")
+    format!("{VOLUME_NAME_PREFIX}{volume_id}")
 }
+
+/// What every name made by [`docker_volume_name`] starts with.
+pub const VOLUME_NAME_PREFIX: &str = "openinfra-volume-";
 
 /// A stored account. One of another length is not one: it names nobody.
 fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
@@ -1789,6 +1792,18 @@ impl LocalState {
             Ok(()) => true,
             Err(held) => held.current.as_deref() == Some(&consumer[..]),
         })
+    }
+
+    /// The volumes recorded as `consumer`'s.
+    pub fn volumes_of(&self, consumer: [u8; 32]) -> Result<Vec<String>, LocalStateError> {
+        let mut names = Vec::new();
+        for entry in self.volume_consumers.iter() {
+            let (name, account) = entry?;
+            if account.as_ref() == consumer {
+                names.push(String::from_utf8_lossy(&name).into_owned());
+            }
+        }
+        Ok(names)
     }
 
     /// For a deleted volume.
