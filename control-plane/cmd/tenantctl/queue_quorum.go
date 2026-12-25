@@ -88,9 +88,17 @@ func (src quorumSource) replicasFor(policy [][32]byte, tls bool) ([]replicaRef, 
 	return bindRoutes(policy, routes)
 }
 
-// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry,
-// and a node key counts once: two entries that share a node key are refused, not counted twice.
+// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry.
+// Two entries that share a node key are refused only when every replica is on loopback, where no TLS handshake
+// checks the key. With a replica off loopback the handshake counts the node key (one node key counts once), so
+// the second provider is unavailable on its own and the file's other replicas still answer.
 func bindRoutes(policy [][32]byte, routes []replicaRoute) ([]replicaRef, error) {
+	remote := false
+	for _, r := range routes {
+		if anyRemote([]replicaRef{{addr: r.url}}) {
+			remote = true
+		}
+	}
 	byProvider := map[[32]byte]replicaRoute{}
 	providerOfKey := map[[32]byte][32]byte{}
 	for _, r := range routes {
@@ -98,11 +106,13 @@ func bindRoutes(policy [][32]byte, routes []replicaRoute) ([]replicaRef, error) 
 		if _, dup := byProvider[p]; dup {
 			return nil, fmt.Errorf("--replicas-file lists %x twice", p[:4])
 		}
-		if other, dup := providerOfKey[r.entry.Key]; dup {
+		if other, dup := providerOfKey[r.entry.Key]; dup && !remote {
 			return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
 		}
 		byProvider[p] = r
-		providerOfKey[r.entry.Key] = p
+		if _, dup := providerOfKey[r.entry.Key]; !dup {
+			providerOfKey[r.entry.Key] = p
+		}
 	}
 	inPolicy := map[[32]byte]bool{}
 	for _, id := range policy {
