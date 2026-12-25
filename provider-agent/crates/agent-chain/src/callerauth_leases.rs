@@ -9,10 +9,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agent_core::callerauth::{CallerAuthError, FinalizedLeases, LeaseView, LeaseViewState};
+use std::time::{Duration, Instant};
+
+use agent_core::callerauth::{Authority, CallerAuthError, FinalizedLeases, LeaseView, LeaseViewState};
 use agent_core::layer_liveness::{FinalizedLeaseWindows, LeaseRead};
 
 use crate::codec::{self, Lease, LeaseState};
+use crate::rotation;
 use crate::verifier::ChainVerifier;
 
 /// The caller check's view of a decoded lease.
@@ -45,6 +48,49 @@ pub async fn read_finalized_lease(
     }
 }
 
+/// How long the finalized head may stay where it is before the caller check refuses: a
+/// stopped head would let a lease that is over, or a replaced key, pass for ever.
+pub const MAX_FINALITY_STALE: Duration = Duration::from_secs(60);
+
+/// Tries of the lease and key reads before the head is found still.
+const HEAD_TRIES: usize = 3;
+
+fn chain_error(error: impl std::fmt::Display) -> CallerAuthError {
+    CallerAuthError::ChainRead(error.to_string())
+}
+
+/// The lease and the key in force for its consumer, both read at one finalized head (ADR-044 Amendment 9).
+/// The head is read before and after the two reads, and they are kept only when the head did not move.
+/// An absent key entry is the consumer's own account; a failed read is an error, never that.
+pub async fn read_authority(
+    chain: &dyn ChainVerifier,
+    lease_id: u64,
+) -> Result<Option<Authority>, CallerAuthError> {
+    for _ in 0..HEAD_TRIES {
+        let before = chain.finalized_head().await.map_err(chain_error)?;
+        let lease = read_finalized_lease(chain, lease_id).await?;
+        let key_in_force = match lease {
+            Some(lease) => Some(
+                rotation::present_key(chain, &lease.consumer)
+                    .await
+                    .map_err(chain_error)?,
+            ),
+            None => None,
+        };
+        let after = chain.finalized_head().await.map_err(chain_error)?;
+        if before.number != after.number {
+            continue;
+        }
+        return Ok(match (lease, key_in_force) {
+            (Some(lease), Some(key_in_force)) => Some(Authority { lease, key_in_force }),
+            _ => None,
+        });
+    }
+    Err(CallerAuthError::ChainRead(
+        "the finalized head moved during the caller check's reads".to_string(),
+    ))
+}
+
 /// Reads finalized leases through a borrowed [`ChainVerifier`].
 pub struct ChainLeases<'a> {
     chain: &'a dyn ChainVerifier,
@@ -58,8 +104,15 @@ impl<'a> ChainLeases<'a> {
 
 #[async_trait::async_trait]
 impl FinalizedLeases for ChainLeases<'_> {
-    async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
-        read_finalized_lease(self.chain, lease_id).await
+    async fn authority(&self, lease_id: u64) -> Result<Option<Authority>, CallerAuthError> {
+        read_authority(self.chain, lease_id).await
+    }
+}
+
+impl ChainLeases<'_> {
+    /// The lease alone, for callers that do not check the consumer's key.
+    pub async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
+        Ok(self.authority(lease_id).await?.map(|a| a.lease))
     }
 }
 
@@ -112,16 +165,17 @@ impl FinalizedLeaseWindows for ChainLeaseWindows {
 }
 
 /// One finalized block's cache: the block number, and the reads made in it.
-type BlockCache = (Option<u64>, HashMap<u64, Option<LeaseView>>);
+type BlockCache = (Option<u64>, HashMap<u64, Option<Authority>>);
 
-/// Caches finalized lease reads for one finalized block (ADR-067 condition C6).
-/// The cache is dropped when the finalized head number moves, so a lease read
-/// is at most one block old and a flood of requests costs one read per lease
-/// per block, not one per request. It owns its chain handle, so it can live
-/// inside the Agent's authorization layer.
+/// Caches finalized authority reads for one finalized block (ADR-067 condition C6).
+/// The cache is dropped when the finalized head number moves, so a read is at most one block old and a
+/// flood of requests costs one read per lease per block, not one per request. A head that does not move
+/// for [`MAX_FINALITY_STALE`] refuses every read. It owns its chain handle, so it can live inside the
+/// Agent's authorization layer.
 pub struct CachedLeases {
     chain: Arc<dyn ChainVerifier>,
     state: Mutex<BlockCache>,
+    moved: Mutex<Option<(u64, Instant)>>,
 }
 
 impl CachedLeases {
@@ -129,18 +183,38 @@ impl CachedLeases {
         Self {
             chain,
             state: Mutex::new((None, HashMap::new())),
+            moved: Mutex::new(None),
         }
+    }
+
+    /// The lease alone, for callers that do not check the consumer's key.
+    pub async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
+        Ok(self.authority(lease_id).await?.map(|a| a.lease))
+    }
+
+    /// Refuses when the finalized head has not moved for [`MAX_FINALITY_STALE`].
+    fn check_moving(&self, number: u64, now: Instant) -> Result<(), CallerAuthError> {
+        let mut moved = self.moved.lock().unwrap_or_else(|p| p.into_inner());
+        match *moved {
+            Some((seen, _)) if seen == number => {}
+            _ => *moved = Some((number, now)),
+        }
+        let since = moved.map(|(_, at)| at).unwrap_or(now);
+        if now.duration_since(since) > MAX_FINALITY_STALE {
+            return Err(CallerAuthError::ChainRead(format!(
+                "the finalized head has not moved for {} s",
+                MAX_FINALITY_STALE.as_secs()
+            )));
+        }
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl FinalizedLeases for CachedLeases {
-    async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
-        let head = self
-            .chain
-            .finalized_head()
-            .await
-            .map_err(|e| CallerAuthError::ChainRead(e.to_string()))?;
+    async fn authority(&self, lease_id: u64) -> Result<Option<Authority>, CallerAuthError> {
+        let head = self.chain.finalized_head().await.map_err(chain_error)?;
+        self.check_moving(head.number, Instant::now())?;
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.0 != Some(head.number) {
@@ -151,7 +225,7 @@ impl FinalizedLeases for CachedLeases {
                 return Ok(*hit);
             }
         }
-        let fetched = read_finalized_lease(self.chain.as_ref(), lease_id).await?;
+        let fetched = read_authority(self.chain.as_ref(), lease_id).await?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.0 == Some(head.number) {
             state.1.insert(lease_id, fetched);
@@ -254,6 +328,50 @@ mod tests {
     async fn the_owned_cache_is_usable_behind_a_dyn_handle() {
         let chain: Arc<dyn ChainVerifier> = Arc::new(TestChain::new());
         let leases: Arc<dyn FinalizedLeases> = Arc::new(CachedLeases::new(chain));
-        assert_eq!(leases.lease(99).await.unwrap(), None);
+        assert!(leases.authority(99).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_rotated_consumer_has_its_new_key_in_force_at_the_head() {
+        let chain = TestChain::new();
+        // The fixture's lease has consumer 0x22.
+        let consumer = [0x22; 32];
+        let new_key = [0x99; 32];
+        let lease = chain.lease([0x11; 32], LeaseState::Active);
+        chain.with_lease(7, &lease);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(codec::map_storage_key("Keys", "CurrentKey", &consumer), new_key.to_vec());
+        let authority = read_authority(&chain, 7).await.unwrap().expect("lease is finalized");
+        assert_eq!(authority.lease.consumer, consumer);
+        assert_eq!(authority.key_in_force, new_key);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_that_never_rotated_has_its_own_account_in_force() {
+        let chain = TestChain::new();
+        let lease = chain.lease([0x11; 32], LeaseState::Active);
+        chain.with_lease(7, &lease);
+        let authority = read_authority(&chain, 7).await.unwrap().expect("lease is finalized");
+        // The fixture's consumer is 0x22; with no entry, that account acts for itself.
+        assert_eq!(authority.key_in_force, [0x22; 32]);
+    }
+
+    #[test]
+    fn a_finalized_head_that_stops_moving_refuses_after_the_bound() {
+        let chain: Arc<dyn ChainVerifier> = Arc::new(TestChain::new());
+        let cache = CachedLeases::new(chain);
+        let start = Instant::now();
+        cache.check_moving(5, start).unwrap();
+        cache.check_moving(5, start + Duration::from_secs(30)).unwrap();
+        assert!(cache
+            .check_moving(5, start + MAX_FINALITY_STALE + Duration::from_secs(1))
+            .is_err());
+        // A head that moves again is accepted.
+        cache
+            .check_moving(6, start + MAX_FINALITY_STALE + Duration::from_secs(2))
+            .unwrap();
     }
 }

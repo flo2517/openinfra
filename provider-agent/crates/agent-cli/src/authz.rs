@@ -521,8 +521,8 @@ pub async fn authorize_tenant_rpc(
         gate.leases.as_ref(),
     )
     .await
-    .map(|()| VerifiedTenant {
-        account: req.account,
+    .map(|consumer| VerifiedTenant {
+        account: consumer,
         lease_id: req.lease_id,
     })
 }
@@ -674,7 +674,12 @@ where
                     }
                     Err(error) => {
                         warn!(path = path.as_str(), ?error, "tenant RPC refused");
-                        Ok(refused())
+                        if matches!(error, CallerAuthError::ChainRead(_)) {
+                            // The chain view cannot be read or is not current: a named, temporary refusal.
+                            Ok(unavailable_chain_view())
+                        } else {
+                            Ok(refused())
+                        }
                     }
                 }
             });
@@ -760,6 +765,12 @@ impl<S> tower::Layer<S> for GateLayer {
 
 fn refused() -> http::Response<BoxBody> {
     Status::permission_denied(TENANT_REFUSED).into_http()
+}
+
+/// The answer while the chain view is stale or unreadable: a temporary refusal that names the cause,
+/// so the caller retries instead of treating the key or lease as refused.
+fn unavailable_chain_view() -> http::Response<BoxBody> {
+    Status::unavailable("the chain view is not current; retry shortly").into_http()
 }
 
 fn now_secs() -> u64 {
@@ -1324,14 +1335,17 @@ mod tests {
 #[cfg(test)]
 mod tenant_tests {
     use super::*;
-    use agent_core::callerauth::{CallerAuthConfig, LeaseView};
+    use agent_core::callerauth::CallerAuthConfig;
 
     const PATH: &str = "/openinfra.tenant.v1.Invoke/Call";
 
     struct NoLeases;
     #[async_trait::async_trait]
     impl FinalizedLeases for NoLeases {
-        async fn lease(&self, _: u64) -> Result<Option<LeaseView>, CallerAuthError> {
+        async fn authority(
+            &self,
+            _: u64,
+        ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
             Ok(None)
         }
     }
@@ -1759,8 +1773,14 @@ mod transport_tests {
     struct OneLease(LeaseView);
     #[async_trait::async_trait]
     impl FinalizedLeases for OneLease {
-        async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
-            Ok((lease_id == 7).then_some(self.0))
+        async fn authority(
+            &self,
+            lease_id: u64,
+        ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
+            Ok((lease_id == 7).then_some(agent_core::callerauth::Authority {
+                lease: self.0,
+                key_in_force: self.0.consumer,
+            }))
         }
     }
 

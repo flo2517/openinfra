@@ -132,13 +132,22 @@ impl LeaseView {
     }
 }
 
+/// What the caller check reads at one finalized head (ADR-044 Amendment 9): the lease, and the key
+/// in force for its consumer. The consumer's own account when it never rotated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Authority {
+    pub lease: LeaseView,
+    pub key_in_force: [u8; 32],
+}
+
+#[async_trait::async_trait]
 /// Read access to finalized lease state. The Agent's implementation is the
 /// adapter in `agent-chain` (`callerauth_leases`), which reads
 /// `pallet-lease::Leases` at the verified finalized head (ADR-044 §2).
-#[async_trait::async_trait]
 pub trait FinalizedLeases: Send + Sync {
+    /// The lease and the consumer's key in force, read at one finalized head.
     /// `Ok(None)` when no lease with this id is finalized.
-    async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError>;
+    async fn authority(&self, lease_id: u64) -> Result<Option<Authority>, CallerAuthError>;
 }
 
 /// Runtime settings for the verifier. Off by default.
@@ -314,7 +323,7 @@ impl CallerVerifier {
         expected_method: &str,
         now: u64,
         leases: &dyn FinalizedLeases,
-    ) -> Result<(), CallerAuthError> {
+    ) -> Result<[u8; 32], CallerAuthError> {
         if !self.config.enabled {
             return Err(CallerAuthError::Disabled);
         }
@@ -341,17 +350,20 @@ impl CallerVerifier {
         }
         verify_signature(req, body, genesis_hash)?;
 
-        let lease = leases
-            .lease(req.lease_id)
+        let authority = leases
+            .authority(req.lease_id)
             .await?
             .ok_or(CallerAuthError::UnknownLease)?;
+        let lease = authority.lease;
         if !lease.active {
             return Err(CallerAuthError::LeaseNotActive);
         }
         if lease.provider != self.agent_account {
             return Err(CallerAuthError::WrongProvider);
         }
-        if lease.consumer != req.account {
+        // The signing key must be the key in force for the lease's consumer, so a
+        // rotated customer signs with the new key and the replaced one is refused.
+        if authority.key_in_force != req.account {
             return Err(CallerAuthError::NotConsumer);
         }
 
@@ -383,7 +395,7 @@ impl CallerVerifier {
         }
         seen.insert(key, req.expires_at);
         *per_account.entry(req.account).or_insert(0) += 1;
-        Ok(())
+        Ok(lease.consumer)
     }
 }
 
@@ -755,7 +767,7 @@ pub async fn authorize_tenant(
     expected_method: &str,
     now: u64,
     leases: &dyn FinalizedLeases,
-) -> Result<(), CallerAuthError> {
+) -> Result<[u8; 32], CallerAuthError> {
     if !limiter.allows(source, now) {
         return Err(CallerAuthError::RateLimited);
     }
@@ -764,7 +776,7 @@ pub async fn authorize_tenant(
         .await;
     match &outcome {
         Err(_) => limiter.record_failure(source, now),
-        Ok(()) => limiter.record_success(source, now),
+        Ok(_) => limiter.record_success(source, now),
     }
     outcome
 }
@@ -787,8 +799,11 @@ mod tests {
     struct Table(HashMap<u64, LeaseView>);
     #[async_trait::async_trait]
     impl FinalizedLeases for Table {
-        async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
-            Ok(self.0.get(&lease_id).copied())
+        async fn authority(&self, lease_id: u64) -> Result<Option<Authority>, CallerAuthError> {
+            Ok(self.0.get(&lease_id).map(|lease| Authority {
+                lease: *lease,
+                key_in_force: lease.consumer,
+            }))
         }
     }
 
@@ -806,6 +821,7 @@ mod tests {
             .build()
             .expect("test runtime")
             .block_on(v.verify(req, body, genesis, METHOD, now, leases))
+            .map(|_| ())
     }
 
     fn key() -> SigningKey {
@@ -977,6 +993,58 @@ mod tests {
         assert_eq!(
             check(&v, &req, b"body", &genesis(), 800, &leases),
             Err(CallerAuthError::Disabled)
+        );
+    }
+
+    /// A lease whose consumer rotated: `key_in_force` is the key that now acts for the consumer (ADR-044 A9).
+    struct Rotated {
+        consumer: [u8; 32],
+        key_in_force: [u8; 32],
+    }
+    #[async_trait::async_trait]
+    impl FinalizedLeases for Rotated {
+        async fn authority(&self, _lease_id: u64) -> Result<Option<Authority>, CallerAuthError> {
+            Ok(Some(Authority {
+                lease: LeaseView::new(AGENT, self.consumer, LeaseViewState::Active),
+                key_in_force: self.key_in_force,
+            }))
+        }
+    }
+
+    const OLD_CONSUMER_KEY: [u8; 32] = [0x77; 32];
+
+    #[test]
+    fn a_rotated_customer_signs_with_the_key_in_force_and_gets_the_consumer_back() {
+        // The consumer's account is the old key's; the request is signed by the key in force.
+        let v = enabled();
+        let req = signed(7, [21; NONCE_LEN], 1_000, b"body");
+        let leases = Rotated {
+            consumer: OLD_CONSUMER_KEY,
+            key_in_force: req.account,
+        };
+        let consumer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(v.verify(&req, b"body", &genesis(), METHOD, 800, &leases));
+        assert_eq!(consumer, Ok(OLD_CONSUMER_KEY));
+    }
+
+    #[test]
+    fn the_replaced_key_is_refused_once_the_consumer_has_rotated() {
+        let v = enabled();
+        let req = signed(7, [22; NONCE_LEN], 1_000, b"body");
+        let leases = Rotated {
+            consumer: OLD_CONSUMER_KEY,
+            key_in_force: [0x88; 32],
+        };
+        assert_eq!(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(v.verify(&req, b"body", &genesis(), METHOD, 800, &leases)),
+            Err(CallerAuthError::NotConsumer)
         );
     }
 
@@ -1483,7 +1551,8 @@ mod tests {
                 800,
                 &leases
             )
-            .await,
+            .await
+            .map(|_| ()),
             Ok(())
         );
     }
@@ -1516,7 +1585,8 @@ mod tests {
                 800,
                 &leases
             )
-            .await,
+            .await
+            .map(|_| ()),
             Ok(())
         );
         assert!(limiter.allows(&source, 801));
