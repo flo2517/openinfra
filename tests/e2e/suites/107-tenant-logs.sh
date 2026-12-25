@@ -13,9 +13,10 @@
 #   row 3  one storage node down: the strict read names it and exits 6. Needs row 1.
 #   row 4  Agent restart while a container writes: no line lost or repeated, and new lines keep coming. Needs row 2.
 #   row 5  provider rotates its key while the tenant has logs: lines under both keys are read. Needs row 4.
-#   row 6  the tenant reads its logs with the Control Plane stopped (last). Needs row 2. The Control Plane is started
-#          again whatever the read returns.
-#          key only with the statement kept from before the rotation, and keeps row 4's lines.
+#   row 6  the tenant reads its logs with the Control Plane stopped. Needs row 2 and row 5's lines (the prefix check).
+#          The Control Plane is started again whatever the read returns.
+#   row 7  not written yet: the metrics read with the Control Plane stopped needs two things not on main, a metrics
+#          grant option (logs-grant or submit) and `logs --stream metrics`. Add it after both are merged.
 #
 # The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
 #
