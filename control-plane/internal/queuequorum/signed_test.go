@@ -765,6 +765,7 @@ func TestAHiccupOnEachReplicaInTurnIsResentWithoutARestart(t *testing.T) {
 			}
 		}
 		f.clients[i].setDown(false)
+		waitFor(t, "the replica to be caught up before the next one stops", func() bool { return noneBehind(f, p) })
 	}
 	waitFor(t, "every replica to be caught up", func() bool { return allReplicasAt(f, seq) && noneBehind(f, p) })
 	seq++
