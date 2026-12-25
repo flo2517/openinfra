@@ -25,6 +25,14 @@ tenantctl="$E2E_BIN_DIR/tenantctl"
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
+# dump_isolation <label> -- the isolation table as root (the Agent's user) and as the runner, for a diagnosis.
+dump_isolation() {
+  log "isolation table $1, as root:"
+  sudo -n nft list table inet openinfra_isolation 2>&1 | sed 's/^/  /' || true
+  log "isolation table $1, as the runner:"
+  nft list table inet openinfra_isolation 2>&1 | sed 's/^/  /' || true
+}
+
 # --- row 0: the prerequisites of a VM host ------------------------------------------------------
 sudo -n test -w /dev/kvm || fail "row 0: /dev/kvm is not usable by root"
 [[ -x /usr/local/bin/cloud-hypervisor ]] || fail "row 0: cloud-hypervisor is not installed"
@@ -39,6 +47,12 @@ export OPENINFRA_AGENT_VM_FIRMWARE=/usr/local/share/openinfra-vm/hypervisor-fw
 sudo -E "$E2E_BIN_DIR/agent-cli" network-policy apply --allow 10.0.0.0/8 \
   >"$test_dir/policy.out" 2>&1 || { cat "$test_dir/policy.out" >&2; fail "row 0: network-policy apply failed"; }
 log "row 0: the isolation table is loaded for the VM range"
+# The compose service workload-network-policy re-applies the table every 10 s with the range it was
+# started with. The stack came up before this suite set the range, so its table has no VM rule and
+# would replace this one: recreate that service with the range now exported.
+"${compose[@]}" up -d --no-deps --force-recreate workload-network-policy >"$test_dir/watcher.out" 2>&1 \
+  || { cat "$test_dir/watcher.out" >&2; fail "row 0: could not restart the workload policy watcher with the VM range"; }
+dump_isolation "after row 0"
 
 # --- the tenant, its funds and the mailbox ------------------------------------------------------
 tenant_seed="$test_dir/tenant.key"
@@ -61,6 +75,7 @@ provider_id="$(start_provider_agent "$agent_dir" 18108)" \
   || { tail -60 "$agent_dir/start.log" >&2 2>/dev/null || true; fail "row 1: the host Agent did not join"; }
 log "row 1: the host Agent joined as provider $provider_id with the VM option on"
 
+dump_isolation "before row 2"
 # --- row 2: the plain VM start through the tenant's signed lease --------------------------------
 workload="$(uuidgen)"
 vm_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
@@ -78,7 +93,12 @@ set +e
   --wait-secs 300 >"$submit_out" 2>&1
 submit_rc=$?
 set -e
-[[ "$submit_rc" == "0" ]] || { cat "$submit_out" >&2; tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2: tenantctl submit failed (rc=$submit_rc)"; }
+if [[ "$submit_rc" != "0" ]]; then
+  dump_isolation "at the row 2 failure"
+  cat "$submit_out" >&2; tail -60 "$agent_dir/start.log" >&2 || true
+  log "rows 3 and later: not run, row 2 failed"
+  fail "row 2: tenantctl submit failed (rc=$submit_rc)"
+fi
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 [[ "$lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $submit_out)"
 log "row 2: the VM is submitted on lease $lease"
