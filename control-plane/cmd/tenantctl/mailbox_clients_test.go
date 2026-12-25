@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"github.com/openinfra/network/internal/pki"
 	"math/big"
 	"net"
 	"net/http"
@@ -42,7 +43,7 @@ func TestAMailboxWithAPrivateCertificateIsReachedWithItsOwnClient(t *testing.T) 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}, MinVersion: tls.VersionTLS13}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}, MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()}
 	srv.StartTLS()
 	defer srv.Close()
 

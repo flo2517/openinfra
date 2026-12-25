@@ -810,6 +810,12 @@ async fn handle_account() -> Result<()> {
     Ok(())
 }
 
+/// Whether `rotate-key` may run: an Agent with a Control Plane rotates only in pull or verify mode (ADR-045
+/// Amendment 9 §3). An Agent without one rotates in any mode.
+fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMode) -> bool {
+    !enrolled || mode != agent_core::ChainMode::Off
+}
+
 /// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
@@ -819,14 +825,15 @@ async fn handle_rotate_key() -> Result<()> {
     // on signing with the key the chain is about to refuse.
     let state = LocalState::open(&config.executor.state_path)
         .context("open the Agent's state: stop the Agent before rotating its key")?;
+    let enrolled = config.agent.id.is_some()
+        || !config.control_plane.portal_keys.is_empty()
+        || config.control_plane.portal_keys_file.is_some()
+        || !config.control_plane.portals.is_empty()
+        || state.leaf_certificate()?.is_some();
     anyhow::ensure!(
-        config.agent.id.is_none()
-            && config.control_plane.portal_keys.is_empty()
-            && config.control_plane.portal_keys_file.is_none()
-            && config.control_plane.portals.is_empty()
-            && state.leaf_certificate()?.is_none(),
-        "this Agent is set up with a Control Plane, which would not know the new key yet: \
-         rotation is not supported there (ADR-049 Amendment 6)"
+        rotation_allowed_with_control_plane(enrolled, config.chain.chain_mode),
+        "this Agent is set up with a Control Plane and its chain mode is off: a rotation is accepted there only \
+         in pull or verify mode (ADR-045 Amendment 9 §3)"
     );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
@@ -1661,6 +1668,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // ADR-077 storage source inputs, taken before the verifier and identity move below.
     let layer_verifier = chain_verifier.clone();
     let layer_seed = identity_manager.ed25519_seed();
+    let image_layers_folder = image_layers_dir.clone();
     let image_layers =
         start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
     // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
@@ -1952,6 +1960,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // process and one Arc<LocalState> handle -- this needs no new
     // cross-task coordination primitive beyond another Arc-backed clone.
     let disconnect_state = DisconnectState::new();
+    // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
+    // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
+    let stored_leaf_used = stored_leaf_is_used(dev, env::var("TLS_CERT_FILE").is_ok());
+    if env::var("TLS_CERT_FILE").is_ok() {
+        info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
+    }
     let heartbeat_config = config.clone();
     let heartbeat_state = Arc::clone(&local_state);
     let heartbeat_allowlist = validator_allowlist.clone();
@@ -1962,7 +1976,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let mut rejoin_attempts: u32 = 0;
         loop {
             // An expired leaf is not sent to the Control Plane, whose answer would never come back.
-            let outcome = if leaf_expired_on_this_clock(&heartbeat_state) {
+            let outcome = if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state) {
                 Err(anyhow::Error::new(LeafExpired))
             } else {
                 report_heartbeat_with_state(
@@ -2156,6 +2170,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
+        }
+        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed.
+        if image_layers.is_none() {
+            let freed = executor
+                .free_layers_left_by_switch_off(&image_layers_folder)
+                .await;
+            if freed > 0 {
+                info!(
+                    freed,
+                    "image layers are off: freed the layers kept while they were on"
+                );
+            }
         }
         // IL40 fallback: a Docker disk below floor + four ordinary pulls + one image is a warning, not a refusal.
         if let Some(needed) = executor
@@ -3216,25 +3242,27 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     {
                         let view_waiting = Arc::clone(&waiting);
                         let view_preparing = Arc::clone(&preparing);
+                        // IL55: both sets are read under both locks, in the sweep's order (waiting, then
+                        // preparing), so an entry moving between them is seen in one of the two.
                         tie_queue.set_sweep_view(Arc::new(move |lease| {
-                            let waiting_has = view_waiting
-                                .lock()
-                                .map(|queued| queued.contains_key(&lease))
-                                .unwrap_or(true);
-                            let preparing_has = view_preparing
-                                .lock()
-                                .map(|in_progress| in_progress.contains_key(&lease))
-                                .unwrap_or(true);
-                            waiting_has || preparing_has
+                            match (view_waiting.lock(), view_preparing.lock()) {
+                                (Ok(queued), Ok(in_progress)) => {
+                                    queued.contains_key(&lease) || in_progress.contains_key(&lease)
+                                }
+                                _ => true,
+                            }
                         }));
                     }
                     let mut last_housekeeping: u64 = 0;
                     // FN21: where the next refused-lease window starts, so every refusal is reached.
                     let mut refused_offset: usize = 0;
                     loop {
-                        let incoming = tie_queue.take();
-                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
+                        // IL55: the waiting lock is taken before the queue is emptied, so a delivery
+                        // is in the queue or in waiting at every moment a reader looks.
+                        let mut preparing_now = Default::default();
                         if let Ok(mut queued) = waiting.lock() {
+                            let incoming = tie_queue.take();
+                            preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                             agent_api::functionsweep::merge_delivery(
                                 &mut queued,
                                 &preparing_now,
@@ -3590,11 +3618,6 @@ async fn join_with_state(
     // registers, bonds or activates the provider, and it leaves the offer to the
     // daemon's own loop: those are the operator's steps.
     let certificate_only = open_state.is_some();
-    anyhow::ensure!(
-        identity.acts_for().await?.is_none(),
-        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
-         yet (ADR-049 Amendment 6)"
-    );
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -4206,6 +4229,11 @@ fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
         return false;
     };
     pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
+}
+
+/// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
+fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
+    !dev && !tls_cert_file_set
 }
 
 /// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
@@ -7725,6 +7753,37 @@ mod join_probe_order {
                 "{step}"
             );
         }
+    }
+
+    // The stored leaf is checked only where it is used: never by --dev, never with TLS_CERT_FILE set.
+    #[test]
+    fn the_stored_leaf_is_used_only_by_an_enrolling_agent() {
+        assert!(crate::stored_leaf_is_used(false, false));
+        assert!(!crate::stored_leaf_is_used(true, false));
+        assert!(!crate::stored_leaf_is_used(false, true));
+        assert!(!crate::stored_leaf_is_used(true, true));
+    }
+
+    // A rotation with a Control Plane needs pull or verify mode; without one, any mode.
+    #[test]
+    fn rotate_key_with_a_control_plane_needs_pull_or_verify() {
+        use agent_core::ChainMode;
+        assert!(!crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Off
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Pull
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Verify
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            false,
+            ChainMode::Off
+        ));
     }
 
     // An expired leaf asks for a join again too, though no trailer can come back for it.
