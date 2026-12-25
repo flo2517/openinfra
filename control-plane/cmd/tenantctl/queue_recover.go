@@ -379,7 +379,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 				r := byName[name]
 				lease := replicaLease(r, *leaseID)
 				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis, providerHex: r.providerHex,
-					leaseID: lease, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial}
+					leaseID: lease, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial, signChainURL: *chainURL}
 				var resp queuev1.AppendResponse
 				if err := callQueue(f, "Append", &pending, &resp); err != nil {
 					fmt.Fprintf(out, "resend to %s: %v\n", name, err)
