@@ -5,6 +5,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openinfra/network/internal/gateway"
@@ -13,6 +14,14 @@ import (
 // maxOwnPerRefresh bounds the own-domain leases read in one refresh. The reads start at a
 // cursor that moves on each refresh, so every lease is read in turn.
 const maxOwnPerRefresh = 256
+
+const (
+	// ownFetchConcurrency bounds the own leases read at once in one refresh.
+	ownFetchConcurrency = 8
+	// ownRecordTimeout bounds one record read of an own lease: a silent mailbox costs its own
+	// slot and nothing else, so the other leases of the refresh are still read.
+	ownRecordTimeout = time.Second
+)
 
 // OwnRouteSource is the route source of the own-domain gateway. It reads the own leases of
 // the table at the pinned head, with the chain, records and clock of the group's source (Base),
@@ -30,7 +39,7 @@ type OwnRouteSource struct {
 	cursor   int
 	last     map[uint64]gateway.Target
 	lastRead map[uint64]time.Time // when each lease was last read clearly
-	number   uint64
+	number   atomic.Uint64        // the finalized block of the last view; read without mu
 }
 
 // carryLimit is how long a lease keeps its last target through failed reads: the gateway's own
@@ -39,9 +48,7 @@ const carryLimit = gateway.StaleHeadBound
 
 // LastNumber is the finalized block of the last view, for the own-domain expiry check.
 func (s *OwnRouteSource) LastNumber() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.number
+	return s.number.Load()
 }
 
 // FinalizedView reads the own leases at the head pinned in ctx. Clear answers (ended, another
@@ -75,57 +82,93 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	if s.lastRead == nil {
 		s.lastRead = map[uint64]time.Time{}
 	}
-	read := map[uint64]bool{}
-	if n := len(order); n > 0 {
-		start := s.cursor % n
-		k := budget
-		if k > n {
-			k = n
-		}
-		for i := 0; i < k; i++ {
-			read[order[(start+i)%n]] = true
-		}
-		s.cursor = (start + k) % n
-	}
 	now := time.Now()
 	if s.Base.Now != nil {
 		now = s.Base.Now()
 	}
-	fctx, cancel := context.WithTimeout(ctx, recordBudget)
+	// The reads run in chunks of ownFetchConcurrency, and no chunk starts after the window of
+	// recordBudget closes . The cursor then moves past the leases actually reached, so a
+	// slow refresh never plans leases it does not read; the rest wait for the next refresh.
+	n := len(order)
+	start, k := 0, 0
+	if n > 0 {
+		start = s.cursor % n
+		k = budget
+		if k > n {
+			k = n
+		}
+	}
+	window, cancel := context.WithTimeout(ctx, recordBudget)
 	defer cancel()
+	type result struct {
+		lease  uint64
+		target gateway.Target
+		reason string
+		err    error
+	}
+	read := map[uint64]gateway.Target{}
+	answered := map[uint64]bool{} // a clear answer, served or not: not carried
+	pos := 0
+	for pos < k && window.Err() == nil {
+		end := pos + ownFetchConcurrency
+		if end > k {
+			end = k
+		}
+		out := make([]result, end-pos)
+		var wg sync.WaitGroup
+		for i := range out {
+			l := order[(start+pos+i)%n]
+			wg.Add(1)
+			go func(i int, l uint64) {
+				defer wg.Done()
+				t, reason, err := s.readOwn(ctx, head, l, number, want[l], now)
+				out[i] = result{lease: l, target: t, reason: reason, err: err}
+			}(i, l)
+		}
+		wg.Wait()
+		for _, r := range out {
+			switch {
+			case r.err != nil:
+				log.Printf("gateway: own-domain lease %d not read this refresh, keeps its last route: %v", r.lease, r.err)
+			case r.reason != "":
+				// A clear answer: the lease is not served now (the builder's own rules apply).
+				log.Printf("gateway: own-domain lease %d is not served: %s", r.lease, r.reason)
+				delete(s.lastRead, r.lease)
+				answered[r.lease] = true
+			default:
+				read[r.lease] = r.target
+				s.lastRead[r.lease] = now
+				answered[r.lease] = true
+			}
+		}
+		pos = end
+	}
+	if n > 0 {
+		s.cursor = (start + pos) % n
+	}
+	if n-pos > 0 {
+		log.Printf("gateway: own-domain refresh reached %d of %d leases in its window; the rest are read next refresh", pos, n)
+	}
 	targets := map[uint64]gateway.Target{}
-	// carry keeps a lease's last target while its last clear read is within carryLimit.
-	carry := func(l uint64) {
+	for _, l := range order {
+		if t, ok := read[l]; ok {
+			targets[l] = t
+			continue
+		}
+		if answered[l] {
+			continue
+		}
+		// carry keeps a lease's last target while its last clear read is within carryLimit.
 		old, ok := s.last[l]
 		if !ok {
-			return
+			continue
 		}
 		if now.Sub(s.lastRead[l]) > carryLimit {
 			log.Printf("gateway: own-domain lease %d has not been read for %v (limit %v): its route is dropped", l, now.Sub(s.lastRead[l]), carryLimit)
 			delete(s.lastRead, l)
-			return
+			continue
 		}
 		targets[l] = old
-	}
-	for _, l := range order {
-		if !read[l] {
-			carry(l)
-			continue
-		}
-		t, reason, err := s.readOwn(fctx, head, l, number, want[l], now)
-		if err != nil {
-			log.Printf("gateway: own-domain lease %d not read this refresh, keeps its last route: %v", l, err)
-			carry(l)
-			continue
-		}
-		if reason != "" {
-			// A clear answer: the lease is not served (the builder's own rules apply).
-			log.Printf("gateway: own-domain lease %d is not served: %s", l, reason)
-			delete(s.lastRead, l)
-			continue
-		}
-		targets[l] = t
-		s.lastRead[l] = now
 	}
 	for l := range s.lastRead {
 		if _, ok := want[l]; !ok {
@@ -133,7 +176,7 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 		}
 	}
 	s.last = targets
-	s.number = number
+	s.number.Store(number)
 	return gateway.FinalizedView{Number: number, ChainTime: at, Targets: targets}, true, nil
 }
 
@@ -154,7 +197,9 @@ func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number
 	if err != nil {
 		return gateway.Target{}, "", err
 	}
-	t, ok := s.Base.resolve(ctx, lease, number, facts.Provider, present, now)
+	rctx, cancel := context.WithTimeout(ctx, ownRecordTimeout)
+	defer cancel()
+	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, now)
 	if !ok {
 		return gateway.Target{}, "no verified endpoint record for the lease", nil
 	}

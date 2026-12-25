@@ -52,9 +52,11 @@ const MaxOwnDeclarationLifetime = 28800
 // Bounds on what the intake holds (DN31). A new entry past a bound is refused with 503;
 // entries already held are never dropped.
 const (
-	maxOwnRevisions       = 4096
-	maxOwnDecls           = 4096
-	maxOwnDeclsPerAccount = 64
+	maxOwnRevisions = 4096
+	// maxOwnDecls and maxOwnDeclsPerAccount bound the leases the own-domain gateway serves:
+	// one refresh serves at most maxOwnDecls leases, so the gateway never accepts more than it can read.
+	maxOwnDecls           = 256
+	maxOwnDeclsPerAccount = 16
 	// maxOwnDeclsPerName bounds the leases that may declare one name at once (DN31: bounds of
 	// the declarations kept per name and per lease, which the status read shows).
 	maxOwnDeclsPerName = 4
@@ -604,6 +606,12 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string
 	return 0
 }
 
+// sameOwnDecl says whether two recorded declarations of one lease are the same one: the record
+// hash and the expiry (a renewal keeps the hash of its record, so the hash alone is not enough).
+func sameOwnDecl(a, b ownDecl) bool {
+	return a.H == b.H && a.Expiry == b.Expiry
+}
+
 // markVerified records that a check in this run agreed on the name on a lease.
 func (in *OwnIntake) markVerified(name string, lease uint64) {
 	in.mu.Lock()
@@ -790,7 +798,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		defer in.decideMu.Unlock()
 		in.mu.Lock()
 		cur, ok := in.decls[key]
-		if !ok || cur.H != d.H {
+		if !ok || !sameOwnDecl(cur, d) {
 			in.mu.Unlock()
 			return
 		}
@@ -872,7 +880,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 	if !still {
 		return // the lease ended while the lookup ran: nothing is opened (DN29)
 	}
-	if cur.H != d.H {
+	if !sameOwnDecl(cur, d) {
 		return // DN37: a newer declaration of this lease replaced the one looked up; its own sweep decides
 	}
 	next := ownname.DecideName(cur.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
@@ -881,7 +889,11 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		in.cfg.Table.RemoveEntry(name, d.H, d.Lease) // this record alone (DN41)
 	case d.H:
 		_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
-		in.markVerified(name, d.Lease)
+		// Only an agreed record verifies the name; an unknown or absent check keeps it
+		// routed through the grace alone, and it is not verified by this run.
+		if outs[0] == ownname.AgreedPresent {
+			in.markVerified(name, d.Lease)
+		}
 	}
 	in.mu.Lock()
 	if cur, ok := in.decls[key]; ok && cur.H == d.H {
