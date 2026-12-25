@@ -42,6 +42,7 @@ func TestAMistypedMailboxIsRefusedBeforePaying(t *testing.T) {
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
+	t.Chdir(dir)
 	wallet := filepath.Join(dir, "w.key")
 	if err := writeZeroSeed(wallet); err != nil {
 		t.Fatal(err)

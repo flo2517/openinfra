@@ -75,7 +75,7 @@ fn vmm_running(range: (u32, u32)) -> Option<bool> {
         }
         match std::fs::read_to_string(entry.path().join("status")) {
             Ok(status) => {
-                if status_uid_in(&status, range) {
+                if counts_as_running(&status, range) {
                     return Some(true);
                 }
             }
@@ -85,6 +85,24 @@ fn vmm_running(range: (u32, u32)) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// A VMM counts when its uid is in the range and it has not exited. A zombie (state Z, or X when
+/// being torn down) keeps its uid but runs nothing: counting it would keep the table for as long
+/// as nothing reaps it, which is for good in a container whose init does not reap.
+fn counts_as_running(status: &str, range: (u32, u32)) -> bool {
+    status_uid_in(status, range) && !status_has_exited(status)
+}
+
+/// Whether a /proc status says the whole process has exited: its state is zombie or dead and no other
+/// thread is left. The state is the first thread's alone: when that thread has ended and others still
+/// run, the kernel writes "Z (zombie)" for a live process. A missing or unreadable count is not an exit.
+fn status_has_exited(status: &str) -> bool {
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    let ended = field("State:")
+        .is_some_and(|state| matches!(state.trim_start().chars().next(), Some('Z' | 'X')));
+    let threads = field("Threads:").and_then(|count| count.trim().parse::<u32>().ok());
+    ended && threads.is_some_and(|count| count <= 1)
 }
 
 /// Whether the `Uid:` line of a /proc status has a uid in `range`.
@@ -285,8 +303,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
         std::fs::create_dir_all(dir).expect("dir");
+        // A shell stand-in that execs the real sleep. A renamed copy of
+        // coreutils is a multicall binary that picks its program by argv[0]
+        // and exits at once ("unknown program 'cloud-hypervisor'").
         let vmm = dir.join("cloud-hypervisor");
-        std::fs::copy("/bin/sleep", &vmm).expect("copy");
+        std::fs::write(&vmm, "#!/bin/sh\nexec /bin/sleep \"$1\"\n").expect("write");
         std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o755)).expect("mode");
         Command::new(&vmm)
             .arg("300")
@@ -311,6 +332,10 @@ mod tests {
         // VH80: a real VMM-named process under the VM's uid is seen; a range without it is not.
         let mut vmm = spawn_vmm(&dir);
         std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            vmm.try_wait().expect("try_wait").is_none(),
+            "VH80: the stand-in VMM exited before the check"
+        );
         assert_eq!(
             vmm_running(VM_RANGE),
             Some(true),
@@ -437,5 +462,41 @@ mod tests {
         nft_delete("ip", "openinfra_vm_3");
         nft_delete("ip", "openinfra_vm_3_nat");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exited_vmm_with_a_uid_in_the_range_is_not_running() {
+        let range = (61200, 61263);
+        let live =
+            "Name:\tcloud-hyperviso\nState:\tS (sleeping)\nUid:\t61210\t61210\t61210\t61210\n";
+        let zombie =
+            "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\nThreads:\t1\n";
+        let dead = "Name:\tcloud-hyperviso\nState:\tX (dead)\nUid:\t61210\t61210\t61210\t61210\nThreads:\t0\n";
+        // the first thread has ended and three others still run: a live process
+        let first_thread_ended = "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\nThreads:\t4\n";
+        let no_count =
+            "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\n";
+        let other = "Name:\tbash\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n";
+        assert!(
+            counts_as_running(live, range),
+            "a live VMM under the range counts"
+        );
+        assert!(!counts_as_running(zombie, range), "a zombie keeps no table");
+        assert!(
+            counts_as_running(first_thread_ended, range),
+            "a VMM whose first thread has ended still counts"
+        );
+        assert!(
+            counts_as_running(no_count, range),
+            "without a thread count nothing says it has exited"
+        );
+        assert!(
+            !counts_as_running(dead, range),
+            "a dead process keeps no table"
+        );
+        assert!(
+            !counts_as_running(other, range),
+            "a process under another uid does not count"
+        );
     }
 }

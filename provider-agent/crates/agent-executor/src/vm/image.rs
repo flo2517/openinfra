@@ -40,6 +40,8 @@ pub struct HttpsImageFetcher {
     /// Whether an image may come from an address inside the host's own networks. Off in
     /// production; only the loopback tests turn it on.
     allow_internal: bool,
+    /// Extra trust roots the operator named (`vm_image_trust_root`); empty by default.
+    extra_roots: Vec<reqwest::Certificate>,
 }
 
 impl HttpsImageFetcher {
@@ -53,7 +55,40 @@ impl HttpsImageFetcher {
         Self {
             max_bytes,
             allow_internal: false,
+            extra_roots: Vec::new(),
         }
+    }
+
+    /// The production fetcher, with the operator's extra trust roots when a file is named.
+    pub fn with_trust_root(path: Option<&Path>) -> Result<Self, ExecutorError> {
+        let extra_roots = match path {
+            Some(path) => load_trust_root_below(path, Path::new("/"), 0)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            max_bytes: MAX_IMAGE_BYTES,
+            allow_internal: false,
+            extra_roots,
+        })
+    }
+
+    /// The same as `with_trust_root`, with the folder's base and owner named: a test runs as its own
+    /// user, so it checks its own folders the way root checks the Agent's.
+    #[cfg(test)]
+    fn with_trust_root_below(
+        path: Option<&Path>,
+        from: &Path,
+        folder_owner: u32,
+    ) -> Result<Self, ExecutorError> {
+        let extra_roots = match path {
+            Some(path) => load_trust_root_below(path, from, folder_owner)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            max_bytes: MAX_IMAGE_BYTES,
+            allow_internal: false,
+            extra_roots,
+        })
     }
 
     #[cfg(test)]
@@ -61,6 +96,7 @@ impl HttpsImageFetcher {
         Self {
             max_bytes,
             allow_internal: true,
+            extra_roots: Vec::new(),
         }
     }
 
@@ -78,10 +114,11 @@ impl HttpsImageFetcher {
             .await
             .map_err(|error| ExecutorError::Engine(format!("resolving {host}: {error}")))?
             .collect();
-        let chosen = addresses
-            .first()
-            .copied()
-            .ok_or_else(|| ExecutorError::Engine(format!("resolving {host}: no address")))?;
+        if addresses.is_empty() {
+            return Err(ExecutorError::Engine(format!(
+                "resolving {host}: no address"
+            )));
+        }
         if !self.allow_internal
             && addresses
                 .iter()
@@ -91,13 +128,28 @@ impl HttpsImageFetcher {
                 "vm_image_url {host} resolves to an address inside the host's own networks"
             )));
         }
-        reqwest::Client::builder()
+        self.client_for(&host, &addresses)
+    }
+
+    /// A client that dials the host at these addresses, in order, and never resolves it again:
+    /// the addresses are the ones checked above. A first address that is unreachable (an IPv6
+    /// one on a host with no IPv6 route, for example) falls through to the next, as curl's does.
+    fn client_for(
+        &self,
+        host: &str,
+        addresses: &[std::net::SocketAddr],
+    ) -> Result<reqwest::Client, ExecutorError> {
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(IMAGE_FETCH_TIMEOUT)
             // A proxy from the environment would resolve the name again, outside this check.
             .no_proxy()
-            .resolve(&host, chosen)
+            .resolve_to_addrs(host, addresses);
+        for root in &self.extra_roots {
+            builder = builder.add_root_certificate(root.clone());
+        }
+        builder
             .build()
             .map_err(|error| ExecutorError::Engine(format!("building the image client: {error}")))
     }
@@ -141,15 +193,20 @@ impl Default for HttpsImageFetcher {
 impl ImageFetcher for HttpsImageFetcher {
     async fn fetch_to_file(&self, url: &str, dest: &Path) -> Result<String, ExecutorError> {
         let client = self.pinned_client(url).await?;
-        let mut response =
-            client.get(url).send().await.map_err(|error| {
-                ExecutorError::Engine(format!("fetching VM image {url}: {error}"))
-            })?;
+        // The customer gets a short message; the full chain of the cause stays in the provider's log.
+        let mut response = client.get(url).send().await.map_err(|error| {
+            tracing::warn!(
+                url = %log_text(url),
+                cause = %log_text(&error_chain(&error)),
+                "fetching a VM image failed"
+            );
+            ExecutorError::Engine("the VM image could not be fetched".to_string())
+        })?;
         if !response.status().is_success() {
-            return Err(ExecutorError::Engine(format!(
-                "fetching VM image {url}: HTTP {}",
-                response.status()
-            )));
+            tracing::warn!(url = %log_text(url), status = %response.status(), "fetching a VM image failed");
+            return Err(ExecutorError::Engine(
+                "the VM image could not be fetched".to_string(),
+            ));
         }
         // Checked before a byte is written: the length the server gives, or
         // the whole limit when it gives none, must fit on the disk.
@@ -246,6 +303,101 @@ pub(super) fn check_space(url: &str, free: u64, needed: u64) -> Result<(), Execu
         )));
     }
     Ok(())
+}
+
+/// The error and each cause under it: reqwest's own message says only "error sending request",
+/// and the cause (a connect, a TLS or a name error) is one level down.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// The largest trust root file the Agent reads: a bundle of a few certificates is far below it.
+const MAX_TRUST_ROOT_BYTES: u64 = 1024 * 1024;
+
+/// Reads the operator's trust root file. Refused unless it is a plain file that the Agent's user or
+/// root owns, that nobody else can write, that sits in a folder checked the same way, and that holds
+/// at least one PEM certificate. Only certificates are read; a private key in it is refused.
+fn load_trust_root_below(
+    path: &Path,
+    from: &Path,
+    folder_owner: u32,
+) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+    use std::os::unix::fs::MetadataExt;
+    let refused = |reason: String| {
+        ExecutorError::InvalidRequest(format!("the VM image trust root is refused: {reason}"))
+    };
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| refused(format!("{}: {error}", path.display())))?;
+    if !metadata.file_type().is_file() {
+        return Err(refused(format!("{} is not a plain file", path.display())));
+    }
+    let owner = metadata.uid();
+    if owner != 0 && owner != crate::vm::unsafe_effective_uid() {
+        return Err(refused(format!(
+            "{} is owned by another user",
+            path.display()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(refused(format!("{} is writable by others", path.display())));
+    }
+    if metadata.len() > MAX_TRUST_ROOT_BYTES {
+        return Err(refused(format!(
+            "{} is larger than the limit",
+            path.display()
+        )));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| refused(format!("{} has no folder", path.display())))?;
+    super::check_vm_folder_below(parent, from, folder_owner)
+        .map_err(|error| refused(error.to_string()))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| refused(format!("{}: {error}", path.display())))?;
+    if bytes
+        .windows(b"PRIVATE KEY".len())
+        .any(|window| window == b"PRIVATE KEY")
+    {
+        return Err(refused("the file holds a private key".to_string()));
+    }
+    let roots = reqwest::Certificate::from_pem_bundle(&bytes).map_err(|error| {
+        refused(format!(
+            "{} is not PEM certificates: {error}",
+            path.display()
+        ))
+    })?;
+    if roots.is_empty() {
+        return Err(refused(format!("{} holds no certificate", path.display())));
+    }
+    // The PEM reader does not look inside a block: only building a client does. A bad file is refused at the
+    // start, not at every customer's download.
+    let mut builder = reqwest::Client::builder().no_proxy();
+    for root in &roots {
+        builder = builder.add_root_certificate(root.clone());
+    }
+    builder.build().map_err(|_| {
+        refused(format!(
+            "{} holds something that is not a certificate",
+            path.display()
+        ))
+    })?;
+    Ok(roots)
+}
+
+/// Text from the customer (the URL) or from the server it names (the names in its certificate) as it goes in the
+/// provider's log: at most 512 characters, with line breaks and other control characters escaped.
+fn log_text(text: &str) -> String {
+    text.chars()
+        .take(512)
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 /// `vm_image_sha256` must be exactly 64 lowercase hex characters --
@@ -494,6 +646,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_whose_first_address_is_unreachable_is_fetched_from_the_next() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // a port with nothing listening: the first address refuses the connection
+        let closed = {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        // the name is "images.test": its addresses are the two above, the unreachable one first
+        let client = HttpsImageFetcher::with_test_limits(MAX_IMAGE_BYTES)
+            .client_for("images.test", &[closed, live])
+            .expect("client");
+        let response = client
+            .get("http://images.test/image.qcow2")
+            .send()
+            .await
+            .expect("the second address serves the fetch");
+        assert!(response.status().is_success(), "{}", response.status());
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"image");
+    }
+
+    /// A self-signed Ed25519 certificate with no key: the fixture for a trust root file.
+    const TRUST_ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBazCCAR2gAwIBAgIUKhfqGEPisuIrKMGFipCdaOXQcAkwBQYDK2VwMCoxKDAm\nBgNVBAMMH29wZW5pbmZyYSBpbWFnZSB0cnVzdCByb290IHRlc3QwIBcNMjYxMjI1\nMTc0MTEwWhgPMjEyNjEyMDExNzQxMTBaMCoxKDAmBgNVBAMMH29wZW5pbmZyYSBp\nbWFnZSB0cnVzdCByb290IHRlc3QwKjAFBgMrZXADIQDz7MiEvus/VsEOZic4HfeH\nOIuq6AFdqr3Abb6azHD7WaNTMFEwHQYDVR0OBBYEFFG+OM8IEkZb/7zEfgvpeIXe\n3LXjMB8GA1UdIwQYMBaAFFG+OM8IEkZb/7zEfgvpeIXe3LXjMA8GA1UdEwEB/wQF\nMAMBAf8wBQYDK2VwA0EAbDMdZhUohiaZ62D9TRR3xjOdFkDsMp7wySAU6JD32LIB\nzQVurwqSJokO2idlvoIu3BHFge78awp+aE+lw7RXAA==\n-----END CERTIFICATE-----\n";
+
+    /// The trust root read as this test's own user: the folder's base is the test's directory.
+    fn trust_root_in(
+        directory: &Path,
+        path: &Path,
+    ) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+        load_trust_root_below(path, directory, crate::vm::unsafe_effective_uid())
+    }
+
+    #[test]
+    fn a_trust_root_file_is_read_only_when_it_is_a_checked_certificate_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("mode");
+        let root = directory.path().join("roots.pem");
+        std::fs::write(&root, TRUST_ROOT_PEM).expect("write");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        assert_eq!(
+            trust_root_in(directory.path(), &root).expect("read").len(),
+            1
+        );
+        assert!(HttpsImageFetcher::with_trust_root_below(
+            Some(root.as_path()),
+            directory.path(),
+            crate::vm::unsafe_effective_uid()
+        )
+        .is_ok());
+        assert!(HttpsImageFetcher::with_trust_root_below(
+            None,
+            directory.path(),
+            crate::vm::unsafe_effective_uid()
+        )
+        .is_ok());
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o666)).expect("mode");
+        assert!(
+            trust_root_in(directory.path(), &root).is_err(),
+            "a file others can write is refused"
+        );
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o644)).expect("mode");
+
+        let link = directory.path().join("link.pem");
+        std::os::unix::fs::symlink(&root, &link).expect("link");
+        assert!(
+            trust_root_in(directory.path(), &link).is_err(),
+            "a link is not a plain file"
+        );
+
+        let key = directory.path().join("key.pem");
+        std::fs::write(
+            &key,
+            format!(
+                "{TRUST_ROOT_PEM}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+            ),
+        )
+        .expect("write");
+        assert!(
+            trust_root_in(directory.path(), &key).is_err(),
+            "a file with a private key is refused"
+        );
+
+        let text = directory.path().join("text.pem");
+        std::fs::write(&text, "not a certificate\n").expect("write");
+        assert!(
+            trust_root_in(directory.path(), &text).is_err(),
+            "text that is not PEM certificates is refused"
+        );
+
+        let garbage = directory.path().join("garbage.pem");
+        std::fs::write(
+            &garbage,
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write");
+        assert!(
+            trust_root_in(directory.path(), &garbage).is_err(),
+            "a PEM block that holds no certificate is refused at the start"
+        );
+    }
+
+    #[test]
+    fn a_trust_root_is_added_to_the_image_client_and_only_to_it() {
+        let directory = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(
+            directory.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("mode");
+        let root = directory.path().join("roots.pem");
+        std::fs::write(&root, TRUST_ROOT_PEM).expect("write");
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .expect("mode");
+        let fetcher = HttpsImageFetcher::with_trust_root_below(
+            Some(root.as_path()),
+            directory.path(),
+            crate::vm::unsafe_effective_uid(),
+        )
+        .expect("fetcher");
+        assert_eq!(fetcher.extra_roots.len(), 1);
+        let address: std::net::SocketAddr = "192.0.2.1:443".parse().expect("address");
+        assert!(fetcher.client_for("images.test", &[address]).is_ok());
+        assert!(HttpsImageFetcher::new().extra_roots.is_empty());
+    }
+
+    #[test]
+    fn a_url_cannot_write_lines_of_its_own_in_the_log() {
+        // The URL parser drops line breaks, so this one is fetched like any other.
+        let url = "https://images.test/a\nWARN forged\u{1b}[31m";
+        assert!(reqwest::Url::parse(url).is_ok());
+        assert!(!log_text(url).chars().any(char::is_control));
+        assert_eq!(log_text(&"a".repeat(9_000)).len(), 512);
+    }
+
+    #[tokio::test]
     async fn a_redirect_is_not_followed() {
         let directory = tempfile::tempdir().expect("dir");
         let dest = directory.path().join("image.part");
@@ -506,7 +809,14 @@ mod tests {
             .fetch_to_file(&url, &dest)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("HTTP 302"), "got: {error}");
+        assert!(
+            error.to_string().contains("could not be fetched"),
+            "got: {error}"
+        );
+        assert!(
+            !error.to_string().contains("302"),
+            "the status stays in the provider's log: {error}"
+        );
         assert!(!dest.exists(), "nothing is written for a refused fetch");
     }
 

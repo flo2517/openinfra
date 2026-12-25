@@ -297,9 +297,9 @@ with their own addressing.
     The `--api-socket` option of cloud-hypervisor takes `path=` or `fd=`; this amendment uses `path=`
     (item 8).
 
-## Amendment 2: where the VM rule lives (2026-12-25)
+## Amendment 2: where the VM rule lives (Accepted 2026-12-25 by the repository owner)
 
-Status: Proposed, for acceptance under the owner's delegation for technical ADRs.
+Status: Accepted on 2026-12-25 by the repository owner. The network watcher runs permanently at each VM provider.
 
 The protection of Amendment 1 is unchanged; only the table's name and place change. The VMMs' output
 rule is no longer in the shared table. Each Agent's range has its own table, `inet openinfra_vm_<first>_<last>`,
