@@ -107,7 +107,7 @@ const COMMITMENT_TREE: &str = "lease-commitments-v1";
 /// Key = workload id; value = the chain the record named before.
 const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
-/// DP76: a database whose container was ever created. Kept apart from the retention entries.
+/// a database whose container was ever created. Kept apart from the retention entries.
 const CREATED_TREE: &str = "database-container-created-v1";
 /// The mesh role of a container, from the signed spec at its deploy (ADR-058 Amendment 6, point 6). Key = workload id;
 /// value = one byte (see `MeshRoleRecord`). A record without a value predates the role.
@@ -115,12 +115,12 @@ const MESH_ROLE_TREE: &str = "mesh-role-v1";
 /// A managed database whose first start completed on this Agent. Key = workload id. Read from disk each pass,
 /// so a restarted Agent keeps the flag and its server stays ready only if this record is there.
 const DATABASE_STARTED_TREE: &str = "database-started-v1";
-/// The Agent's own record of a database's setup (first-start design, FS3/FS4). Key = workload id; value = one
+/// The Agent's own record of a database's setup. Key = workload id; value = one
 /// phase byte (1 started, 2 complete), the genesis hash (32), the lease number (8, big-endian).
 const DATABASE_SETUP_TREE: &str = "database-setup-v1";
 /// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
 const UNOWNED_TREE: &str = "database-volume-unowned-v1";
-/// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
+/// databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
 /// ADR-075 Amendment 2: which database holds a (tenant, group id) on this Agent. Key = tenant (32) ++
@@ -191,7 +191,7 @@ pub enum WorkloadPhase {
     /// volume is kept until the retention deadline (ADR-075 Amendment 1). It holds only its disk,
     /// not a workload slot; the disk is bounded by the per-tenant cap on retained volumes.
     Retained,
-    /// DP26: a database the write gate paused because its write fence refused writes. It is not a
+    /// a database the write gate paused because its write fence refused writes. It is not a
     /// final stop: it is live for the stop path, the lease's end, the capacity and the closing. Only
     /// the gate starts it again, and only while its lease has not ended and the fence allows writes.
     Fenced,
@@ -239,16 +239,16 @@ pub struct VolumeRetention {
     /// The volume's size limit in bytes: what the retained volume takes from the provider's disk.
     #[serde(default)]
     pub volume_bytes: i64,
-    /// DP77: how long the volume is kept once the chain's clock first reads it as ended: the retention
+    /// how long the volume is kept once the chain's clock first reads it as ended: the retention
     /// period for a database that ran, zero for one that never started.
     #[serde(default)]
     pub chain_period_secs: i64,
-    /// DP77: the finalized chain time at which the volume may go, set at the first sweep after the end.
+    /// the finalized chain time at which the volume may go, set at the first sweep after the end.
     #[serde(default)]
     pub chain_until: Option<i64>,
 }
 
-/// Every retention entry by workload id, an undecodable one as its own error (DP80c).
+/// Every retention entry by workload id, an undecodable one as its own error (c).
 pub type RetentionEntries = Vec<(String, Result<VolumeRetention, LocalStateError>)>;
 
 /// ADR-033 §3: which execution model owns a `WorkloadRecord`. Docker
@@ -2439,7 +2439,7 @@ impl LocalState {
     /// later deploy cannot swap in another tenant's TSI key.
     /// Records a pending database placement's volume (ADR-075 Amendment 1), before anything is
     /// created. A later lease-end stop sets its deadline with `retain_volume_until`.
-    /// DP76: records that a container was created for this database. A database whose container is later
+    /// records that a container was created for this database. A database whose container is later
     /// gone still ran, so its volume keeps the retention period.
     pub fn note_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.created.insert(workload_id.as_bytes(), &[1u8][..])?;
@@ -2460,7 +2460,7 @@ impl LocalState {
     }
 
     /// Records that a managed database's first start completed.
-    /// Writes the setup record "started" before a setup run (FS3): genesis and lease, flushed. A record that is
+    /// Writes the setup record "started" before a setup run: genesis and lease, flushed. A record that is
     /// already complete is never moved back.
     pub fn note_setup_started(
         &self,
@@ -2479,7 +2479,7 @@ impl LocalState {
         Ok(())
     }
 
-    /// Moves the setup record to "complete", after the marker is on disk (FS3). Refused unless it was started
+    /// Moves the setup record to "complete", after the marker is on disk. Refused unless it was started
     /// for the same genesis and lease.
     pub fn note_setup_complete(
         &self,
@@ -2523,7 +2523,7 @@ impl LocalState {
         }))
     }
 
-    /// Removes a setup record (only after its data directory is gone, FS4).
+    /// Removes a setup record (only after its data directory is gone).
     pub fn forget_setup_record(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.database_setup.remove(workload_id.as_bytes())?;
         self.database_setup.flush()?;
@@ -2557,7 +2557,7 @@ impl LocalState {
         }
     }
 
-    /// DP76: whether a container was ever created for this database on this Agent.
+    /// whether a container was ever created for this database on this Agent.
     pub fn container_was_created(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.created.get(workload_id.as_bytes())?.is_some())
     }
@@ -2601,7 +2601,7 @@ impl LocalState {
         Ok(out)
     }
 
-    /// DP89: a database that starts again forgets its old end: its deadline and its chain reading go, so the
+    /// a database that starts again forgets its old end: its deadline and its chain reading go, so the
     /// next end writes a new one instead of keeping the earlier, shorter one.
     pub fn clear_volume_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
         let _guard = self
@@ -2621,18 +2621,18 @@ impl LocalState {
         Ok(())
     }
 
-    /// DP87: forgets that a container was created, once its volume is gone, so a later entry does not
+    /// forgets that a container was created, once its volume is gone, so a later entry does not
     /// claim a volume that no longer exists.
     pub fn forget_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.created.remove(workload_id.as_bytes())?;
         self.created.flush()?;
-        // DP115: the mesh role and the first-start mark go with the container's record.
+        // the mesh role and the first-start mark go with the container's record.
         self.mesh_roles.remove(workload_id.as_bytes())?;
         self.mesh_roles.flush()?;
         self.clear_database_started(workload_id)
     }
 
-    /// DP115: removes a database's first-start mark. A create and a forget both clear it.
+    /// removes a database's first-start mark. A create and a forget both clear it.
     pub fn clear_database_started(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.database_started.remove(workload_id.as_bytes())?;
         self.database_started.flush()?;
@@ -2677,7 +2677,7 @@ impl LocalState {
         if entry.retained_until.is_none() {
             entry.retained_until = Some(until_if_unset);
         }
-        // DP88: the chain clock keeps the longest period, counted from its anchor. An anchor already set is
+        // the chain clock keeps the longest period, counted from its anchor. An anchor already set is
         // moved by the new period, so the chain and the host protect the data until the same date.
         let anchor = entry
             .chain_until
@@ -2706,7 +2706,7 @@ impl LocalState {
         Ok(true)
     }
 
-    /// DP77: anchors the volume's end in the finalized chain's time: the first reading after the end plus its
+    /// anchors the volume's end in the finalized chain's time: the first reading after the end plus its
     /// period. An anchor already set stays. Returns the entry, if there is one.
     pub fn anchor_volume_chain(
         &self,
@@ -2801,7 +2801,7 @@ impl LocalState {
         Ok(())
     }
 
-    /// DP15: records that the write gate stopped this database. Survives an Agent restart.
+    /// records that the write gate stopped this database. Survives an Agent restart.
     pub fn mark_gate_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
@@ -2812,7 +2812,7 @@ impl LocalState {
         Ok(())
     }
 
-    /// DP15: clears the gate's stop record, once the database runs again.
+    /// clears the gate's stop record, once the database runs again.
     pub fn clear_gate_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
@@ -2823,7 +2823,7 @@ impl LocalState {
         Ok(())
     }
 
-    /// DP15: the databases whose stop the write gate made. A tenant's own stop is never listed.
+    /// the databases whose stop the write gate made. A tenant's own stop is never listed.
     pub fn gate_stopped_ids(&self) -> Result<Vec<String>, LocalStateError> {
         let mut out = Vec::new();
         for item in self.gate_stops.iter() {
@@ -2834,7 +2834,7 @@ impl LocalState {
     }
 
     /// The retained-volume entries, with their workload ids.
-    /// DP80c: every retention entry, an undecodable one as its own error, so that one bad entry does not stop
+    ///: every retention entry, an undecodable one as its own error, so that one bad entry does not stop
     /// the rest from being read.
     pub fn volume_retention_entries(&self) -> Result<RetentionEntries, LocalStateError> {
         let mut out = Vec::new();
@@ -3087,7 +3087,7 @@ impl LocalState {
                 is_database_record_id(&record.workload_id)
                     && record.lease_id == lease_id
                     && matches!(
-                        // DP67: a paused database (Fenced) is retained too; its container is already stopped.
+                        // a paused database (Fenced) is retained too; its container is already stopped.
                         record.phase,
                         WorkloadPhase::Starting | WorkloadPhase::Running | WorkloadPhase::Fenced
                     )
@@ -3095,8 +3095,8 @@ impl LocalState {
             .map(|record| record.workload_id)
             .collect();
         for id in &ids {
-            // DP77: these databases ran or were about to run: the chain's clock keeps them the retention period.
-            // DP97: the tenant is passed, so a database without an entry gets one; the lease's stop is not
+            // these databases ran or were about to run: the chain's clock keeps them the retention period.
+            // the tenant is passed, so a database without an entry gets one; the lease's stop is not
             // held up by it. With no tenant either, the volume is kept and noted as unowned, as the other ends do.
             let mut record = self.workload(id)?;
             if !self.end_database_retention(id, record.tenant, true, until_unix)? {
@@ -4174,7 +4174,7 @@ mod tests {
                 )
                 .expect("retention");
         }
-        // DP67: the database is paused by the gate (Fenced) when its tenant's stop comes; it is retained too.
+        // the database is paused by the gate (Fenced) when its tenant's stop comes; it is retained too.
         let mut paused = state.workload(db).expect("db");
         paused.phase = WorkloadPhase::Fenced;
         state.store_workload(&paused).expect("store");
@@ -4696,18 +4696,18 @@ mod event_head_tests {
     }
 }
 
-/// The prefix of a database's record id (DP10): a tenant's workload id is always a plain UUID, so
+/// The prefix of a database's record id: a tenant's workload id is always a plain UUID, so
 /// no record with this prefix is one of a lease's workloads.
 pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
 
-/// DP81: the one name of a database's data volume, from its record id. Placement, the start that mounts it
+/// the one name of a database's data volume, from its record id. Placement, the start that mounts it
 /// again, and the sweep that deletes it all use this function.
 pub fn database_volume_name(record_id: &str) -> String {
     format!("openinfra-pgdata-{record_id}")
 }
 
 /// Whether a local-state record belongs to a managed database rather than a workload.
-/// DP44: the secret folder that holds a managed database's CA key. It is named from the database's
+/// the secret folder that holds a managed database's CA key. It is named from the database's
 /// workload uuid (as text), so the executor can erase it at the lease's end without agent-pgdb.
 /// agent-pgdb's `database_ca_secret_key` returns this same name (its test checks it).
 pub fn database_ca_folder(workload_uuid: &str) -> String {
@@ -4788,7 +4788,7 @@ mod end_retention_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// DP88: an end that comes after the chain's reading was anchored must give the chain clock the same
+    /// an end that comes after the chain's reading was anchored must give the chain clock the same
     /// period as the host clock. A database first ended without a run (no period) and anchored, then disputed
     /// (a run), keeps the full chain period from its anchor, not the zero period it was anchored with.
     #[test]
@@ -4934,7 +4934,7 @@ mod end_retention_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// DP97: a tenant's stop of a lease whose database has no retention entry still stops the lease: the
+    /// a tenant's stop of a lease whose database has no retention entry still stops the lease: the
     /// tenant on the record writes the entry, and the database is retained.
     #[test]
     fn dp97_a_database_without_an_entry_does_not_hold_up_its_lease_stop() {

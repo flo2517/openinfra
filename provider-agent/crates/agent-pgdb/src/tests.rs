@@ -51,11 +51,11 @@ struct FakeEngine {
     start_mounts: Mutex<Vec<String>>,
     /// The volumes a wipe has removed, in order.
     removed: Mutex<Vec<String>>,
-    /// Volumes a wipe refuses (DP82).
+    /// Volumes a wipe refuses.
     refused_wipes: Mutex<Vec<String>>,
-    /// Volumes a container still names (DP78).
+    /// Volumes a container still names.
     volumes_in_use: Mutex<Vec<String>>,
-    /// When set, a wipe announces itself and waits until released (DP79, DP83).
+    /// When set, a wipe announces itself and waits until released.
     wipe_gate: Mutex<
         Option<(
             std::sync::Arc<tokio::sync::Notify>,
@@ -1188,7 +1188,7 @@ mod backup_job_tests {
 
     #[tokio::test]
     async fn the_job_streams_a_tar_with_fetch_and_verifies_the_server() {
-        // DP24, reproduced with PostgreSQL's own pg_basebackup: `-X stream` with a tar on stdout is
+        // reproduced with PostgreSQL's own pg_basebackup: `-X stream` with a tar on stdout is
         // refused, so the job uses `-X fetch`, and the server's certificate is verified.
         let engine = FakeEngine::default();
         let job = backup_job(
@@ -1617,7 +1617,7 @@ mod caller_tests {
         (instance, id)
     }
 
-    /// DP76 and DP81: what a real placement writes. The run marker is written, and the volume it names is the
+    /// what a real placement writes. The run marker is written, and the volume it names is the
     /// one a start mounts again.
     #[tokio::test]
     async fn a_real_placement_records_a_run_and_names_the_volume_its_start_mounts() {
@@ -1657,7 +1657,7 @@ mod caller_tests {
             .any(|(key, entry)| key == &id && entry.volume_name == instance.volume_name));
     }
 
-    /// DP13 and DP84 on the real path: a database placed and withdrawn before any start ever succeeded is
+    /// on the real path: a database placed and withdrawn before any start ever succeeded is
     /// proven never started, so its volume goes at the withdraw. A database that started keeps its volume.
     #[tokio::test]
     async fn a_database_placed_but_never_started_loses_its_volume_at_the_withdraw() {
@@ -1819,7 +1819,7 @@ mod caller_tests {
         );
     }
 
-    /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
+    /// on the real path: a database that ran keeps its volume for the retention period counted on
     /// the chain's clock, and when the volume goes, its group claim goes with it.
     #[tokio::test]
     async fn a_database_that_ran_is_kept_for_the_retention_on_the_chain_clock_then_wiped_and_released(
@@ -1880,7 +1880,7 @@ mod caller_tests {
             .all(|(key, _)| key != &id));
     }
 
-    /// DP82 on the real path: a volume that cannot be wiped does not stop the next one from going.
+    /// on the real path: a volume that cannot be wiped does not stop the next one from going.
     #[tokio::test]
     async fn a_volume_that_cannot_be_wiped_does_not_hold_up_the_others() {
         let state = real_state();
@@ -1920,7 +1920,7 @@ mod caller_tests {
         assert_ne!(wiped[0], stuck.volume_name);
     }
 
-    /// DP83 on the real path: a wipe that takes long does not hold the lease pass.
+    /// on the real path: a wipe that takes long does not hold the lease pass.
     #[tokio::test]
     async fn a_long_wipe_does_not_hold_up_the_lease_pass() {
         let state = real_state();
@@ -1962,7 +1962,7 @@ mod caller_tests {
         assert_eq!(sweeping.await.unwrap().unwrap(), vec![id]);
     }
 
-    /// DP79 on the real path: an Agent that stops in the middle of a wipe does the wipe again, to the end, when
+    /// on the real path: an Agent that stops in the middle of a wipe does the wipe again, to the end, when
     /// it next runs, and the reservation of the first run does not stay behind.
     #[tokio::test]
     async fn a_wipe_cut_short_is_done_again_by_the_next_pass() {
@@ -2193,7 +2193,7 @@ mod caller_tests {
 
     #[tokio::test]
     async fn a_record_naming_another_writer_creates_nothing() {
-        // DP5: this Agent is "agent-a" in the fixture. The record names "agent-b".
+        // this Agent is "agent-a" in the fixture. The record names "agent-b".
         let engine = FakeEngine::default();
         let st = store("caller-dp5");
         let other = Epoch(Ok(Observation {
@@ -2218,7 +2218,7 @@ mod caller_tests {
         assert!(engine.calls.lock().unwrap().is_empty());
     }
 
-    /// DP39: the record keeps the finalized lease's resource hash as its commitment, so the chain
+    /// the record keeps the finalized lease's resource hash as its commitment, so the chain
     /// sweep can compare it with the lease. The block's own figures are rounded up.
     #[tokio::test]
     async fn the_record_keeps_the_finalized_leases_commitment() {
@@ -2256,7 +2256,7 @@ mod caller_tests {
         assert_ne!(record.spec_hash, lease_hash);
     }
 
-    /// DP14 part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
+    /// part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
     #[tokio::test]
     async fn a_withdrawn_placement_is_stopped_wiped_and_holds_nothing() {
         let engine = FakeEngine::default();
@@ -2305,7 +2305,7 @@ mod caller_tests {
         assert!(withdraw(&engine, &st, &p, &tenant, "lease-1").await.is_ok());
     }
 
-    /// DP16 revision 3: the entrypoint's superuser is the Agent's fixed name, never the tenant's role.
+    /// the entrypoint's superuser is the Agent's fixed name, never the tenant's role.
     #[test]
     fn the_entrypoint_superuser_is_never_the_tenant_role() {
         let mut s = spec();
@@ -2322,8 +2322,8 @@ mod caller_tests {
             .any(|e| e == "POSTGRES_USER=tenant_app"));
     }
 
-    /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
-    /// DP36 reproduction: the record says Fenced while its container runs (the Agent died between
+    /// a live database stops, and keeps its volume, once this Agent is no longer the writer.
+    /// reproduction: the record says Fenced while its container runs (the Agent died between
     /// starting the container and writing Running). Another writer is elected. The gate must stop the
     /// container on every pass, not only on the pass that paused it.
     #[tokio::test]
@@ -2453,7 +2453,7 @@ mod caller_tests {
             .expect("recheck");
         assert_eq!(stopped.stopped.len(), 1);
         assert!(engine.calls.lock().unwrap().contains(&"stop".to_string()));
-        // DP15: a gate stop is reversible; no retention clock starts before the lease ends.
+        // a gate stop is reversible; no retention clock starts before the lease ends.
         let held = state
             .volume_retentions()
             .expect("read")
@@ -2462,7 +2462,7 @@ mod caller_tests {
         assert!(held.is_none_or(|(_, r)| r.retained_until.is_none()));
     }
 
-    /// DP15: one failed read does not stop a database whose last finalized observation is still fresh.
+    /// one failed read does not stop a database whose last finalized observation is still fresh.
     #[tokio::test]
     async fn a_failed_read_within_the_staleness_bound_keeps_the_database() {
         let engine = FakeEngine::default();
@@ -2515,7 +2515,7 @@ mod caller_tests {
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
     }
 
-    /// DP15 (outage): reads that fail longer than the staleness bound stop the database; when the
+    /// (outage): reads that fail longer than the staleness bound stop the database; when the
     /// finalized reads come back, the same database is started again by the gate, by itself.
     #[tokio::test]
     async fn a_database_stops_after_an_outage_longer_than_the_bound_and_starts_when_reads_return() {
@@ -2625,7 +2625,7 @@ mod caller_tests {
         assert!(engine.calls.lock().unwrap().contains(&"start".to_string()));
     }
 
-    /// DP15 (restart): the gate's stop is on disk, so a fresh pass after an Agent restart (new
+    /// (restart): the gate's stop is on disk, so a fresh pass after an Agent restart (new
     /// memory) starts the database again once the finalized reads allow it.
     #[tokio::test]
     async fn a_gate_stop_survives_a_restart_and_is_undone_by_a_fresh_read() {
@@ -2694,7 +2694,7 @@ mod caller_tests {
     }
 
     /// The gate's restart of a database it stopped goes through the group step before it returns.
-    /// DP74: a paused database whose Docker does not answer is not restarted, and no attempt is counted.
+    /// a paused database whose Docker does not answer is not restarted, and no attempt is counted.
     #[tokio::test]
     async fn dp74_a_silent_docker_during_a_pause_is_no_restart_attempt() {
         let engine = FakeEngine::default();
@@ -2783,7 +2783,7 @@ mod caller_tests {
         );
     }
 
-    /// The gone rule (DP64's rest): a paused database whose container was removed is Failed at its next pass.
+    /// The gone rule ('s rest): a paused database whose container was removed is Failed at its next pass.
     #[tokio::test]
     async fn a_paused_database_whose_container_is_gone_is_failed_at_once() {
         let engine = FakeEngine::default();
@@ -2887,7 +2887,7 @@ mod caller_tests {
         );
     }
 
-    /// DP66: a paused database whose restart keeps failing is restarted only as often as the start loop
+    /// a paused database whose restart keeps failing is restarted only as often as the start loop
     /// allows: START_ATTEMPTS tries, then the gate leaves it.
     #[tokio::test]
     async fn dp66_the_gates_restarts_stop_after_the_start_loops_limit() {
@@ -3123,7 +3123,7 @@ mod caller_tests {
         .expect("the group id is free after withdraw");
     }
 
-    /// DP26: a gate pause does not restart a database whose lease has ended, even when the reads allow it.
+    /// a gate pause does not restart a database whose lease has ended, even when the reads allow it.
     #[tokio::test]
     async fn a_paused_database_is_not_restarted_after_its_lease_ended() {
         let engine = FakeEngine::default();
@@ -3187,7 +3187,7 @@ mod caller_tests {
         assert!(!engine.calls.lock().unwrap().contains(&"start".to_string()));
     }
 
-    /// DP30: a read from a node one block behind is not another writer and does not pause a database.
+    /// a read from a node one block behind is not another writer and does not pause a database.
     #[tokio::test]
     async fn a_read_one_block_behind_does_not_pause_the_database() {
         let engine = FakeEngine::default();
@@ -3236,7 +3236,7 @@ mod caller_tests {
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
     }
 
-    /// DP27: a tenant's stop that holds the operation lock first is final: the gate waits for it, reads
+    /// a tenant's stop that holds the operation lock first is final: the gate waits for it, reads
     /// the record again, and does not start the database.
     #[tokio::test]
     async fn a_tenant_stop_that_wins_the_lock_is_not_undone_by_the_gate() {
@@ -3317,7 +3317,7 @@ mod caller_tests {
         );
     }
 
-    /// DP27 (reproduction): a placement that finishes while the gate waits for the lock adds its container.
+    /// (reproduction): a placement that finishes while the gate waits for the lock adds its container.
     /// The gate reads the record again under the lock and stops that container, not the stale view.
     #[tokio::test]
     async fn the_gate_stops_the_container_a_placement_added_while_it_waited() {
@@ -3400,7 +3400,7 @@ mod caller_tests {
         assert_eq!(after.container_id.as_deref(), Some("late-container"));
     }
 
-    /// DP33: a placement waits while the operation lock is held elsewhere (a gate pass or a stop).
+    /// a placement waits while the operation lock is held elsewhere (a gate pass or a stop).
     #[tokio::test]
     async fn a_placement_waits_for_the_operation_lock() {
         let engine = FakeEngine::default();
@@ -3439,7 +3439,7 @@ mod caller_tests {
         );
     }
 
-    /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
+    /// a database whose epoch cannot be read is stopped too; no reader means refused.
     #[tokio::test]
     async fn a_database_stops_when_the_epoch_cannot_be_read() {
         let engine = FakeEngine::default();
@@ -3707,9 +3707,9 @@ mod caller_tests {
         assert!(uuid::Uuid::parse_str(&key).is_err());
     }
 
-    // Crash points through the real placement, with a real local state (FS3/FS4).
+    // Crash points through the real placement, with a real local state.
     /// Crash points through the real placement, with a real local state. A failed step leaves the state as a
-    /// crash at that step would; the second placement is the Agent's restart (FS3/FS4).
+    /// crash at that step would; the second placement is the Agent's restart.
     use std::sync::atomic::Ordering;
 
     fn creates(engine: &FakeEngine) -> Vec<String> {
@@ -3945,7 +3945,7 @@ mod caller_tests {
             .contains(&"stuck-1".to_string()));
     }
 
-    /// FS12: data with no record that names it is kept. A placement with a new state never creates over it.
+    /// data with no record that names it is kept. A placement with a new state never creates over it.
     #[tokio::test]
     async fn a_volume_no_record_names_is_kept_and_not_wiped() {
         let state = real_state();
@@ -3997,7 +3997,7 @@ mod caller_tests {
         assert_eq!(*engine.volumes.lock().unwrap(), volumes, "the data is kept");
     }
 
-    /// FS11: a setup run that cannot be confirmed stopped keeps its volume; the failure cleans nothing up.
+    /// a setup run that cannot be confirmed stopped keeps its volume; the failure cleans nothing up.
     #[tokio::test]
     async fn a_setup_not_confirmed_stopped_keeps_its_volume() {
         let state = real_state();
@@ -4041,7 +4041,7 @@ mod caller_tests {
         );
     }
 
-    /// FS13/FS14: after one failed setup the volume and its record are gone. A retry sets up again, and
+    /// after one failed setup the volume and its record are gone. A retry sets up again, and
     /// nothing creates a volume before the setup does: the marker is not read from a missing volume.
     #[tokio::test]
     async fn a_failed_setup_is_set_up_again_by_a_retry() {
@@ -4730,7 +4730,7 @@ async fn a_database_without_its_three_files_or_with_another_name_is_not_created(
     assert!(engine.created.lock().unwrap().is_empty());
 }
 
-/// The start loop's tests (DP37, DP49, DP50, DP51). The finalized chain is a fake that reads one
+/// The start loop's tests. The finalized chain is a fake that reads one
 /// lease record and a fixed head, through the production decoder.
 mod start_pass_tests {
     use super::*;
@@ -4943,7 +4943,7 @@ mod start_pass_tests {
             .count()
     }
 
-    /// DP49: a fence that refuses writes starts nothing, even with an Active lease and a down container.
+    /// a fence that refuses writes starts nothing, even with an Active lease and a down container.
     #[tokio::test]
     async fn dp49_a_refusing_write_fence_starts_nothing() {
         let h = harness(LeaseChain {
@@ -4976,7 +4976,7 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 1);
     }
 
-    /// DP89: a database that starts again forgets its old end, at the start loop itself: a deadline and
+    /// a database that starts again forgets its old end, at the start loop itself: a deadline and
     /// chain reading written by an earlier end must not survive the start.
     #[tokio::test]
     async fn dp89_the_start_loop_forgets_the_old_end() {
@@ -5003,7 +5003,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP54: a database of another chain is not started, and not written to by the gate, until the
+    /// a database of another chain is not started, and not written to by the gate, until the
     /// operator confirms the change.
     #[tokio::test]
     async fn dp54_a_database_of_another_chain_is_not_started_until_confirmed() {
@@ -5034,7 +5034,7 @@ mod start_pass_tests {
             .any(|(id, r)| id == DATABASE_ID && r.contains("another chain")));
     }
 
-    /// DP50: a refused lease waits a minute before the next look; a failed read starts nothing.
+    /// a refused lease waits a minute before the next look; a failed read starts nothing.
     #[tokio::test]
     async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {
         let h = harness(LeaseChain {
@@ -5080,7 +5080,7 @@ mod start_pass_tests {
         assert_eq!(starts(&failing.engine), 0);
     }
 
-    /// DP51: a container that starts and dies again counts each start; after START_ATTEMPTS the
+    /// a container that starts and dies again counts each start; after START_ATTEMPTS the
     /// database is left alone.
     #[tokio::test]
     async fn dp51_every_start_counts_and_the_loop_stops_after_the_limit() {
@@ -5112,7 +5112,7 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
     }
 
-    /// DP69: a database whose tenth start worked and which runs is not ended at the limit: its records stay as they are.
+    /// a database whose tenth start worked and which runs is not ended at the limit: its records stay as they are.
     #[tokio::test]
     async fn dp69_a_running_database_at_the_limit_is_not_ended() {
         let h = harness(LeaseChain {
@@ -5144,7 +5144,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP65: after ten minutes up, the count of attempts starts afresh.
+    /// after ten minutes up, the count of attempts starts afresh.
     #[tokio::test]
     async fn dp65_a_long_run_resets_the_count() {
         let h = harness(LeaseChain {
@@ -5168,7 +5168,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP73: a paused database that had reached the start limit is not ended by the start loop: a pause is the
+    /// a paused database that had reached the start limit is not ended by the start loop: a pause is the
     /// gate's, so its record stays Fenced.
     #[tokio::test]
     async fn dp73_a_pause_at_the_limit_is_not_ended_by_the_start_loop() {
@@ -5219,7 +5219,7 @@ mod start_pass_tests {
         );
     }
 
-    /// DP64: once the last start attempt has failed, the database is Failed, not left Starting or Running.
+    /// once the last start attempt has failed, the database is Failed, not left Starting or Running.
     #[tokio::test]
     async fn dp64_after_the_last_attempt_the_database_is_failed() {
         let h = harness(LeaseChain {
@@ -5247,7 +5247,7 @@ mod start_pass_tests {
         assert_eq!(record.phase, agent_core::local_state::WorkloadPhase::Failed);
     }
 
-    /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while
+    /// the record is read after the operation lock is taken. A tenant's stop that lands while
     /// the loop waits for the lock wins.
     #[tokio::test]
     async fn dp37_a_stop_that_lands_while_the_loop_waits_for_the_lock_wins() {
@@ -5295,7 +5295,7 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 0);
     }
 
-    /// DP52: a created database has its access file in the mount before the container starts.
+    /// a created database has its access file in the mount before the container starts.
     #[tokio::test]
     async fn dp52_create_writes_the_access_file_to_the_mount() {
         let engine = FakeEngine::default();
@@ -5738,7 +5738,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
         cmd: cmd.iter().map(|c| c.to_string()).collect(),
     };
     let minute = std::time::Duration::from_secs(60);
-    // FS8: the run goes through the real wrapper, which has no hook: a run with no network is the only start it allows.
+    // the run goes through the real wrapper, which has no hook: a run with no network is the only start it allows.
     let guarded = crate::started::GuardedEngine::new(std::sync::Arc::new(engine), None);
     let engine = &guarded;
 
@@ -5777,7 +5777,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
 
 #[tokio::test]
 async fn a_recheck_that_refuses_after_the_setup_serves_nothing_and_the_lock_comes_back() {
-    // FS9/FS10: the stepped provision returns with the operation lock held again, and a recheck that refuses
+    // the stepped provision returns with the operation lock held again, and a recheck that refuses
     // (the database was ended while its setup ran) creates no serving container.
     let engine = FakeEngine::default();
     let st = store("stepped-refuses");
@@ -5811,7 +5811,7 @@ async fn a_recheck_that_refuses_after_the_setup_serves_nothing_and_the_lock_come
 
 #[tokio::test]
 async fn the_setup_run_is_outside_the_lock() {
-    // FS9: while the setup run is waiting, the operation lock is free for other work.
+    // while the setup run is waiting, the operation lock is free for other work.
     let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let engine = FakeEngine {
         probe_lock: Some(lock.clone()),
@@ -5863,7 +5863,7 @@ impl crate::SetupMarks for OrderMarks {
 
 #[tokio::test]
 async fn the_record_begins_before_the_setup_and_completes_only_after_the_marker() {
-    // FS3/FS5: begin, then the setup run, then the marker, then complete, then the serving container.
+    // begin, then the setup run, then the marker, then complete, then the serving container.
     let engine = FakeEngine::default();
     let st = store("marks-ok");
     let marks = OrderMarks::default();

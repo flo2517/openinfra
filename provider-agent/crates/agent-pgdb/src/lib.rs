@@ -29,19 +29,19 @@ pub const DATA_DIR: &str = "/var/lib/postgresql";
 /// The data directory, set explicitly as PGDATA (DR6).
 pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 
-/// The Agent's own access file, in the secret mount (DP16 revision 3): applied at every start with
+/// The Agent's own access file, in the secret mount: applied at every start with
 /// `-c hba_file=`, so the entrypoint's appended line is in a file nobody reads.
 pub const HBA_FILE_NAME: &str = "pg_hba.conf";
-/// The tenant's server certificate and key, from the tenant's sealed secrets (DP16 revision 3).
+/// The tenant's server certificate and key, from the tenant's sealed secrets.
 pub const SERVER_CERT_NAME: &str = "server.crt";
 pub const SERVER_KEY_NAME: &str = "server.key";
 
 /// The entrypoint's superuser: a fixed internal name. The tenant never gets this role.
 pub const ADMIN_USER: &str = "openinfra_admin";
-/// The tenant's SCRAM verifier, from the tenant's sealed secrets (DP16 revision 3).
+/// The tenant's SCRAM verifier, from the tenant's sealed secrets.
 pub const SCRAM_VERIFIER_NAME: &str = "scram_verifier";
 
-/// The only tenant secret names a database workload may carry (DP16 revision 3). Any other name is
+/// The only tenant secret names a database workload may carry. Any other name is
 /// refused, and so is a missing one. The Agent's own files never come from the tenant.
 pub fn check_tenant_secret_names(names: &[&str]) -> Result<(), PgError> {
     const REQUIRED: [&str; 3] = [SERVER_CERT_NAME, SERVER_KEY_NAME, SCRAM_VERIFIER_NAME];
@@ -89,7 +89,7 @@ pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
     Ok(())
 }
 
-/// DP16 revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
+/// revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
 /// block. The pin is what the tenant's client checks; the Agent refuses to start otherwise. The
 /// private key's match with the certificate is checked separately (not yet: needs a signing crate).
 pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgError> {
@@ -112,7 +112,7 @@ pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgErro
     Ok(())
 }
 
-/// DP16 revision 3.2: the private key matches the certificate. The check uses the same provider the
+/// revision 3.2: the private key matches the certificate. The check uses the same provider the
 /// Agent's TLS uses. "Unknown" (the key type cannot say what its public key is) is a refusal, never a match.
 pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgError> {
     // DL10: a size cap and exactly one PEM block each, with no trailing data.
@@ -162,7 +162,7 @@ pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgEr
     }
 }
 
-/// DP17 (owner's decision, 22 Dec): retained database volumes may use at most a share of the provider's
+/// (owner's decision, 22 Dec): retained database volumes may use at most a share of the provider's
 /// disk. When the total is over the share, the retained volumes with the earliest deadline go first, one by
 /// one, until the total is within it. Live databases are never in this list. Returns the volume ids to erase.
 pub fn volumes_to_erase_for_share(
@@ -183,10 +183,10 @@ pub fn volumes_to_erase_for_share(
     erase
 }
 
-/// The PostgreSQL major version the image is pinned to (DP16 revision 4, section 5).
+/// The PostgreSQL major version the image is pinned to ( revision 4, section 5).
 pub const PG_MAJOR: &str = "18";
 
-/// What a start of the database's container does with its data directory (DP16 revision 4, section 6).
+/// What a start of the database's container does with its data directory ( revision 4, section 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
     /// The data directory does not exist yet: the entrypoint runs init, with the init script mounted.
@@ -206,7 +206,7 @@ pub struct DataDirFacts<'a> {
     /// The lease of the spec being started.
     pub spec_lease: &'a str,
     /// The lease the Agent wrote into the completion marker, written only after init has fully succeeded
-    /// (DP16 revision 4, section 5). `None` means the first start never completed.
+    /// ( revision 4, section 5). `None` means the first start never completed.
     pub completion_marker: Option<&'a str>,
 }
 
@@ -282,7 +282,7 @@ fn base64_len(bytes: usize) -> usize {
 
 #[derive(Debug, Error)]
 pub enum PgError {
-    /// The same spec for the same lease was already placed (DP14): nothing new is created.
+    /// The same spec for the same lease was already placed: nothing new is created.
     #[error("the same spec for this lease was already placed; nothing new was created")]
     AlreadyPlaced,
     #[error("refused: {0}")]
@@ -361,19 +361,19 @@ pub struct PgInstance {
     pub volume_name: String,
 }
 
-/// The key a database's record, secret directory and backup are named by (DP10): the prefix
+/// The key a database's record, secret directory and backup are named by: the prefix
 /// `pgdb-` and the database's UUID. A tenant's workload id is always a plain UUID, so the two spaces
 /// cannot meet.
 pub fn database_secret_key(workload: Uuid) -> String {
     format!("pgdb-{workload}")
 }
 
-/// The time limit of the one-shot setup run (design revision 2, FS2).
+/// The time limit of the one-shot setup run (design revision 2).
 pub const SETUP_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Runs a one-shot setup container to its end and removes it. Exit status 0 is the only success: a run
 /// that exits otherwise, or outlives `limit` (it is then stopped), is refused. The volume is mounted for the run.
-/// The refusal of a setup run that could not be confirmed stopped (FS11). It may still write to its volume.
+/// The refusal of a setup run that could not be confirmed stopped. It may still write to its volume.
 pub(crate) const UNCONFIRMED_SETUP: &str =
     "the database setup could not be confirmed stopped: the volume is not touched";
 
@@ -397,7 +397,7 @@ pub async fn run_setup(
     }
     .await;
     if matches!(status, Ok(None)) {
-        // FS11: a run that outlived its limit may still write to the volume. Stop it, then confirm it is
+        // a run that outlived its limit may still write to the volume. Stop it, then confirm it is
         // not running before the volume is touched by anything else.
         let _ = engine.stop(&setup_id).await;
         let mut confirmed = false;
@@ -429,7 +429,7 @@ pub async fn run_setup(
         )),
         _ => None,
     };
-    // FS11: a removal that fails is not hidden: nothing else touches the volume while the run may exist.
+    // a removal that fails is not hidden: nothing else touches the volume while the run may exist.
     engine.remove(&setup_id).await?;
     if let Some((code, output)) = failure {
         let listing = setup_listing(engine, setup, volume).await;
@@ -483,7 +483,7 @@ async fn setup_listing(engine: &dyn ContainerEngine, setup: &ContainerSpec, volu
     out
 }
 
-/// The Agent's record of a setup (FS3, FS4): begun before the setup run, completed after the marker is on
+/// The Agent's record of a setup: begun before the setup run, completed after the marker is on
 /// disk. The expected marker bytes are the genesis and the lease. `NoMarks` is for a create with no local state.
 pub trait SetupMarks: Sync {
     fn begin(&self) -> Result<(), PgError>;
@@ -507,7 +507,7 @@ impl SetupMarks for NoMarks {
     }
 }
 
-/// What a database holds once its volume exists and before its setup run (FS9): nothing is started.
+/// What a database holds once its volume exists and before its setup run: nothing is started.
 pub struct PreparedDatabase {
     pub setup: ContainerSpec,
     pub serving: ContainerSpec,
@@ -556,7 +556,7 @@ pub async fn run_prepared_setup(
     run
 }
 
-/// Provisions a database with the operation lock released for its setup run (FS9, FS10); see
+/// Provisions a database with the operation lock released for its setup run; see
 /// `create_database_stepped`.
 #[allow(clippy::too_many_arguments)]
 pub async fn provision_with_material_stepped<'a>(
@@ -613,7 +613,7 @@ pub fn database_marker_secret_key(workload: Uuid) -> String {
     format!("pgdb-marker-{workload}")
 }
 
-/// The key the init folder of a database is named by (DP113, design point 1): its own secret
+/// The key the init folder of a database is named by (design point 1): its own secret
 /// directory, so it is erased with the database's other files and never mixed into them.
 pub fn database_init_secret_key(workload: Uuid) -> String {
     format!("pgdb-init-{workload}")
@@ -689,14 +689,14 @@ pub fn container_spec(
         }],
         security_group_rules: None,
         secrets_dir: Some(secrets_dir),
-        // Set by `create_database` only: the init folder is mounted on the first start (DP113).
+        // Set by `create_database` only: the init folder is mounted on the first start.
         init_dir: None,
         isolated: false,
         gpu_device_ids: Vec::new(),
         env: vec![
             format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
             // The entrypoint's own superuser is the Agent's fixed internal name, never the tenant's role
-            // (DP16 revision 3): the tenant's role is created by the init script, without superuser rights.
+            //: the tenant's role is created by the init script, without superuser rights.
             format!("POSTGRES_USER={ADMIN_USER}"),
             "POSTGRES_DB=postgres".to_string(),
             format!("PGDATA={PGDATA}"),
@@ -755,7 +755,7 @@ pub async fn provision(
 
 /// `provision` with the tenant's own files: the server certificate, its key and the SCRAM verifier, from
 /// the sealed spec. Exactly those three names are taken, each once; the key is 0400 and owned by the
-/// user the image's server runs as (BR15), read from the image.
+/// user the image's server runs as, read from the image.
 pub async fn provision_with_material(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
@@ -823,9 +823,9 @@ async fn create_database(
     .await
 }
 
-/// The create step, with the operation lock released for the setup run (FS9). `guard` holds the caller's lock
+/// The create step, with the operation lock released for the setup run. `guard` holds the caller's lock
 /// when the call starts; it is dropped before the setup and taken again after it, and `recheck` then reads the
-/// state under the lock (FS10). Without a lock, both are no-ops.
+/// state under the lock. Without a lock, both are no-ops.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_database_stepped<'a>(
     engine: &dyn ContainerEngine,
@@ -848,7 +848,7 @@ pub(crate) async fn create_database_stepped<'a>(
     // ADR-079: the same checks as a workload deploy, before anything is written.
     engine.verify_isolation().await?;
     engine.verify_disk_quota().await?;
-    // BR15: the owner of the server key is the user the image's server runs as, read from the image. An
+    // the owner of the server key is the user the image's server runs as, read from the image. An
     // image without that user is refused; the owner is never assumed.
     let server_uid = engine
         .image_user_uid(&spec.image, DATABASE_SERVER_USER)
@@ -859,9 +859,9 @@ pub(crate) async fn create_database_stepped<'a>(
     let run_as = database_run_as(engine, &spec.image).await?;
     let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
-    // DP103: the access file names the subnet Docker gave the tenant's network, read back from the network.
+    // the access file names the subnet Docker gave the tenant's network, read back from the network.
     let subnet = engine.tenant_network_subnet(&network).await?;
-    // ADR-058 amendment 4 (BR12, BR14): the CA lives on the Agent's own mount, under its own key. The
+    // ADR-058 amendment 4: the CA lives on the Agent's own mount, under its own key. The
     // database's mount receives only the CA certificate, for `ssl_ca_file`.
     let ca_cert = ca::ensure_ca_on_mount(
         store,
@@ -879,13 +879,13 @@ pub(crate) async fn create_database_stepped<'a>(
         },
     ];
     secrets.extend(tenant_files);
-    // DP52: the access file is written at create, as the start check requires it. Without it no database
+    // the access file is written at create, as the start check requires it. Without it no database
     // starts, so it is part of what create makes.
     secrets.push(SecretFile {
         name: HBA_FILE_NAME.to_string(),
         value: rules::hba_conf(&spec.database, &spec.username, &subnet)?.into_bytes(),
     });
-    // DP113 (design point 1): the init script holds the tenant's verifier, never the password. It is
+    //: the init script holds the tenant's verifier, never the password. It is
     // written here, mounted read-only on the first start only, and erased once the start is recorded.
     let verifier = material
         .iter()
@@ -932,18 +932,18 @@ pub(crate) async fn create_database_stepped<'a>(
         .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
         .await?;
     let outcome: Result<String, PgError> = async {
-        // FS3: the record says "started" before the setup run begins.
+        // the record says "started" before the setup run begins.
         marks.begin()?;
-        // FS9: a setup run can take its whole time limit; the operation lock is not held for it.
+        // a setup run can take its whole time limit; the operation lock is not held for it.
         *guard = None;
         let run = run_prepared_setup(engine, store, &prepared).await;
-        // FS10: back under the lock, the state is read again before the serving container is made.
+        // back under the lock, the state is read again before the serving container is made.
         if let Some(lock) = lock {
             *guard = Some(lock.lock().await);
         }
         run?;
         recheck()?;
-        // FS5/FS3: the marker goes on the volume, then the record says "complete". Only then is anything served.
+        // the marker goes on the volume, then the record says "complete". Only then is anything served.
         let expected = marker::expected_bytes_for(&marks.expected_marker());
         let expected_dir = store
             .materialize_with(
@@ -1028,7 +1028,7 @@ pub async fn stop(
     store
         .erase(&database_init_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
-    // BR17: the CA key leaves the memory mount with the container; a start makes a new CA (BR14).
+    // the CA key leaves the memory mount with the container; a start makes a new CA.
     store
         .erase(&ca::database_ca_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
@@ -1052,7 +1052,7 @@ pub mod rules;
 pub mod setup_cleanup;
 mod start_gate;
 pub mod started;
-/// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
+/// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4).
 pub use rules::{check_start_files, hba_conf, init_sql, server_command, INIT_FILE_NAME};
 pub use start_gate::{prepare_start, start_checked, AccessChecked};
 
@@ -1068,7 +1068,7 @@ mod access_tests {
     #[test]
     fn the_access_file_lets_only_the_tenant_role_in_over_tls() {
         let conf = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
-        // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
+        // The Agent's superuser on the local socket, with its password (peer would refuse it, 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
         // The tenant's line is samenet only, and the backup role takes its own certificate line (ADR-058 amendment 4).
@@ -1369,7 +1369,7 @@ mod restart_tests {
 
 #[cfg(test)]
 mod reserved_names_tests {
-    /// DP45: the database's own names and the names the Agent reserves must be the same three.
+    /// the database's own names and the names the Agent reserves must be the same three.
     #[test]
     fn the_database_names_are_the_reserved_ones() {
         let mut ours = [
@@ -1383,7 +1383,7 @@ mod reserved_names_tests {
         assert_eq!(ours, reserved);
     }
 
-    /// DP44: the executor erases the CA folder by the same name the database uses for it.
+    /// the executor erases the CA folder by the same name the database uses for it.
     #[test]
     fn the_ca_folder_name_is_the_one_the_executor_erases() {
         let uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);

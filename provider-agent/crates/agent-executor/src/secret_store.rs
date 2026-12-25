@@ -49,9 +49,9 @@ fn is_memory_backed(f_type: i64) -> bool {
 
 /// The keys a secret directory may be named by: a workload's UUID, or a database's key, which is
 /// the prefix `pgdb-` and a UUID. A tenant's workload id is always a plain UUID, so no tenant can
-/// name a database's directory (DP10).
+/// name a database's directory.
 pub fn is_secret_key(id: &str) -> bool {
-    // `pgdb-init-<uuid>` is a database's init folder (DP113); it cannot meet a `pgdb-<uuid>` key.
+    // `pgdb-init-<uuid>` is a database's init folder; it cannot meet a `pgdb-<uuid>` key.
     if let Some(rest) = id.strip_prefix("pgdb-init-") {
         return Uuid::parse_str(rest).is_ok();
     }
@@ -106,7 +106,7 @@ impl SecretStore {
     }
 
     /// Like `materialize`, with an owner and a mode for the files named in `modes`. A file not named
-    /// keeps the default (mode 0444, owned by the Agent). BR15: a database's key must be 0400 and owned by
+    /// keeps the default (mode 0444, owned by the Agent).: a database's key must be 0400 and owned by
     /// the user that reads it in its image; the owner is set only when given, and a failed chown refuses.
     pub fn materialize_with(
         &self,
@@ -168,7 +168,7 @@ impl SecretStore {
                 )));
             }
         }
-        // BR20: a mode entry that names no secret of this request is refused, never ignored: a typo would
+        // a mode entry that names no secret of this request is refused, never ignored: a typo would
         // leave a key at the default mode.
         for (name, _) in modes {
             if !secrets.iter().any(|secret| secret.name == *name) {
@@ -243,7 +243,7 @@ impl SecretStore {
         // A temp file left by a crashed earlier rotation would make create_new
         // fail for every later attempt, so it is removed first.
         let _ = fs::remove_file(dir.join(format!(".{name}.tmp")));
-        // A rotated file keeps its mode and its owner (BR15, BR19). A file whose mode cannot be read is
+        // A rotated file keeps its mode and its owner. A file whose mode cannot be read is
         // refused, never rewritten with the default: a 0400 key must not turn into a 0444 one.
         let current =
             fs::metadata(dir.join(name)).map_err(|e| io_error("read the secret's mode", &e))?;
@@ -720,7 +720,7 @@ mod file_mode_tests {
         let mode = |n: &str| std::fs::metadata(dir.join(n)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode("server.key"), 0o400);
         assert_eq!(mode("pg_hba.conf"), 0o444);
-        // A rotation keeps the mode the file was written with, and its owner (BR19).
+        // A rotation keeps the mode the file was written with, and its owner.
         let owner_before = std::fs::metadata(dir.join("server.key")).unwrap().uid();
         store.rotate(&id, "server.key", b"key-2").expect("rotate");
         assert_eq!(mode("server.key"), 0o400);
@@ -728,7 +728,7 @@ mod file_mode_tests {
             std::fs::metadata(dir.join("server.key")).unwrap().uid(),
             owner_before
         );
-        // BR20: a mode entry that names no secret of the request is refused, and nothing is written.
+        // a mode entry that names no secret of the request is refused, and nothing is written.
         let other = format!("pgdb-{}", Uuid::new_v4());
         let typo = store.materialize_with(
             &other,

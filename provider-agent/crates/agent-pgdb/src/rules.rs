@@ -1,4 +1,4 @@
-//! Pure rules of the managed PostgreSQL instance (ADR-058, DP16 revision 4, #350).
+//! Pure rules of the managed PostgreSQL instance (ADR-058, #350).
 //!
 //! Nothing here touches a container, a file or the chain: every function takes its
 //! inputs and returns a decision, so each rule has a unit test. The Agent's start,
@@ -16,7 +16,7 @@ pub const DATA_DIR: &str = "/var/lib/postgresql";
 /// The data directory, set explicitly as PGDATA: the PostgreSQL 18 image keeps its data under the mount point (DR6).
 pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 
-/// The Agent's own access file, in the secret mount (DP16 revision 3): applied at every start with
+/// The Agent's own access file, in the secret mount: applied at every start with
 /// `-c hba_file=`, so the entrypoint's appended line is in a file nobody reads.
 pub const HBA_FILE_NAME: &str = "pg_hba.conf";
 /// The backup role (ADR-058 amendment 4): made at init with no password; accepted only by a client certificate.
@@ -24,7 +24,7 @@ pub const BACKUP_ROLE: &str = "openinfra_backup";
 /// The database's own authority, under the secrets mount: it signs the server's and the job's certificates.
 pub const DATABASE_CA_NAME: &str = "database-ca.crt";
 
-/// Names the Agent keeps for itself: the backup role's prefix, and the access file's own words (BR1).
+/// Names the Agent keeps for itself: the backup role's prefix, and the access file's own words.
 pub fn reserved_name(name: &str) -> bool {
     name.starts_with("openinfra_")
         || matches!(
@@ -32,19 +32,19 @@ pub fn reserved_name(name: &str) -> bool {
             "all" | "replication" | "sameuser" | "samerole" | "samegroup"
         )
 }
-/// The tenant's server certificate and key, from the tenant's sealed secrets (DP16 revision 3).
+/// The tenant's server certificate and key, from the tenant's sealed secrets.
 pub const SERVER_CERT_NAME: &str = "server.crt";
 pub const SERVER_KEY_NAME: &str = "server.key";
 
 /// The entrypoint's superuser: a fixed internal name. The tenant never gets this role.
 pub const ADMIN_USER: &str = "openinfra_admin";
-/// The tenant's SCRAM verifier, from the tenant's sealed secrets (DP16 revision 3).
+/// The tenant's SCRAM verifier, from the tenant's sealed secrets.
 pub const SCRAM_VERIFIER_NAME: &str = "scram_verifier";
 
 /// The one file of the init folder: the image runs `*.sql` files of its init folder on the first start.
 pub const INIT_FILE_NAME: &str = "01-openinfra-init.sql";
 
-/// The only tenant secret names a database workload may carry (DP16 revision 3). Any other name is
+/// The only tenant secret names a database workload may carry. Any other name is
 /// refused, and so is a missing one. The Agent's own files never come from the tenant.
 pub fn check_tenant_secret_names(names: &[&str]) -> Result<(), PgError> {
     const REQUIRED: [&str; 3] = [SERVER_CERT_NAME, SERVER_KEY_NAME, SCRAM_VERIFIER_NAME];
@@ -98,7 +98,7 @@ pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
     Ok(())
 }
 
-/// DP16 revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
+/// revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
 /// block. The pin is what the tenant's client checks; the Agent refuses to start otherwise. The
 /// private key's match with the certificate is checked separately (not yet: needs a signing crate).
 /// DR5: the text is one PEM block and nothing else: whitespace may surround it, but any other text, before or
@@ -120,7 +120,7 @@ fn is_only_one_pem_block(text: &str) -> bool {
 }
 
 /// DR5: the server's certificate, key and signed pin are checked together, as one decision. The pin must
-/// hash the certificate's public key, and the key must be the certificate's own (DP16 sections 2 and 5).
+/// hash the certificate's public key, and the key must be the certificate's own ( sections 2 and 5).
 pub fn check_server_identity(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -130,7 +130,7 @@ pub fn check_server_identity(
     check_server_key_pair(cert_pem, key_pem)
 }
 
-/// The signed `server_key` must be the SHA-256 of the server certificate's SPKI (DP16 section 2, DT3).
+/// The signed `server_key` must be the SHA-256 of the server certificate's SPKI ( section 2, DT3).
 pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgError> {
     use sha2::{Digest, Sha256};
     let refused = |why: &str| {
@@ -151,7 +151,7 @@ pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgErro
     Ok(())
 }
 
-/// DP16 revision 3.2: the private key matches the certificate. The check uses the same provider the
+/// revision 3.2: the private key matches the certificate. The check uses the same provider the
 /// Agent's TLS uses. "Unknown" (the key type cannot say what its public key is) is a refusal, never a match.
 pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgError> {
     // DL10: a size cap and exactly one PEM block each, with no trailing data.
@@ -202,7 +202,7 @@ pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgEr
     }
 }
 
-/// DP17 (owner's decision, 22 Dec): retained database volumes may use at most a share of the provider's
+/// (owner's decision, 22 Dec): retained database volumes may use at most a share of the provider's
 /// disk. When the total is over the share, the retained volumes with the earliest deadline go first, one by
 /// one, until the total is within it. Live databases are never in this list. Returns the volume ids to erase.
 pub fn volumes_to_erase_for_share(
@@ -223,10 +223,10 @@ pub fn volumes_to_erase_for_share(
     erase
 }
 
-/// The PostgreSQL major version the image is pinned to (DP16 revision 4, section 5).
+/// The PostgreSQL major version the image is pinned to ( revision 4, section 5).
 pub const PG_MAJOR: &str = "18";
 
-/// What a start of the database's container does with its data directory (DP16 revision 4, section 6).
+/// What a start of the database's container does with its data directory ( revision 4, section 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
     /// The data directory does not exist yet: the entrypoint runs init, with the init script mounted.
@@ -246,7 +246,7 @@ pub struct DataDirFacts<'a> {
     /// The lease of the spec being started.
     pub spec_lease: &'a str,
     /// The lease the Agent wrote into the completion marker, written only after init has fully succeeded
-    /// (DP16 revision 4, section 5). `None` means the first start never completed.
+    /// ( revision 4, section 5). `None` means the first start never completed.
     pub completion_marker: Option<&'a str>,
 }
 
@@ -322,7 +322,7 @@ pub fn init_script_mounted(mode: StartMode) -> bool {
     mode == StartMode::FirstStart
 }
 
-/// The init script (DP16 revision 3): creates the tenant's role with the verified SCRAM verifier, and
+/// The init script: creates the tenant's role with the verified SCRAM verifier, and
 /// its database owned by that role. The role is not a superuser and cannot create roles or databases.
 /// The identifiers are validated plain names, quoted; the verifier is validated and contains no quote.
 pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, PgError> {
@@ -387,7 +387,7 @@ fn check_names(database: &str, role: &str) -> Result<(), PgError> {
             "the role name {role} is reserved"
         )));
     }
-    // DP16 section 4: the client range is samenet, every network the container is attached to (DL17 keeps
+    // section 4: the client range is samenet, every network the container is attached to (DL17 keeps
     // the container on its tenant network only), never 0.0.0.0/0 or ::/0.
     Ok(())
 }
@@ -485,9 +485,9 @@ pub fn with_backup_subnet(conf: &str, subnet: &str) -> Result<String, PgError> {
     Ok(out)
 }
 
-/// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
+/// The access file: the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
 /// database over TLS with SCRAM and nothing else; every other connection is rejected. The backup role's line names the
-/// tenant network's IPv4 subnet, as Docker gave it (DP103); `subnet` is refused unless it is one IPv4 network.
+/// tenant network's IPv4 subnet, as Docker gave it; `subnet` is refused unless it is one IPv4 network.
 pub fn hba_conf(database: &str, role: &str, subnet: &str) -> Result<String, PgError> {
     check_names(database, role)?;
     check_subnet(subnet)?;
@@ -531,7 +531,7 @@ pub fn server_command() -> Vec<String> {
     ]
 }
 
-/// The files the database needs in its secret mount before it may start (DP16 revision 3). A missing
+/// The files the database needs in its secret mount before it may start. A missing
 /// file refuses the start; the database is not started without its access file and TLS material.
 pub fn check_start_files(secrets_dir: &std::path::Path) -> Result<(), PgError> {
     for name in [
@@ -558,7 +558,7 @@ mod access_tests {
     #[test]
     fn the_access_file_lets_only_the_tenant_role_in_over_tls() {
         let conf = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
-        // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
+        // The Agent's superuser on the local socket, with its password (peer would refuse it, 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
         assert!(conf.contains("hostssl \"tenantdb\" \"tenant_app\" samenet scram-sha-256"));

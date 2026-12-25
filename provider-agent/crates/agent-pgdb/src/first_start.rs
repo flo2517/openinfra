@@ -1,8 +1,8 @@
-//! The first-start decision (design revision 2, FS3 and FS4). Pure: it reads what the Agent's own record says
+//! The first-start decision. Pure: it reads what the Agent's own record says
 //! and what the volume's marker says, and decides. Nothing here deletes anything; the caller acts on the answer.
 //! Where the state is unclear the answer is a refusal, and the volume is kept.
 
-/// The completion marker, as the helper read it from the volume's root (outside PGDATA, FS5).
+/// The completion marker, as the helper read it from the volume's root (outside PGDATA).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerRead {
     /// The helper answered and there is no marker file.
@@ -15,7 +15,7 @@ pub enum MarkerRead {
     Unknown,
 }
 
-/// The Agent's own record of a database's setup (FS3, FS4): written before the setup run, completed after the
+/// The Agent's own record of a database's setup: written before the setup run, completed after the
 /// marker. It carries the genesis and the lease, not the lease number alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupRecord {
@@ -53,7 +53,7 @@ pub fn marker_read(bytes: &[u8], genesis: &[u8; 32], lease: u64) -> MarkerRead {
     }
 }
 
-/// FS3 and FS4: the decision of a start that has no serving container yet.
+/// the decision of a start that has no serving container yet.
 pub fn first_start(
     record: Option<SetupRecord>,
     genesis: &[u8; 32],
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_record_with_no_directory_is_set_up_again_without_a_wipe() {
-        // FS4: after a permitted wipe the record goes back to "setup started"; the next start sets up again.
+        // after a permitted wipe the record goes back to "setup started"; the next start sets up again.
         assert_eq!(
             first_start(started(), &GENESIS, 5, MarkerRead::Absent, false),
             FirstStart::Setup { wipe: false }

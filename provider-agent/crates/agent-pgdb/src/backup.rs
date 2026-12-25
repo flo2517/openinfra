@@ -34,7 +34,7 @@ pub async fn backup_job(
     secrets_dir: PathBuf,
 ) -> Result<ContainerSpec, PgError> {
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
-    // DP1: the job's network is the placement's tenant network, derived here, never passed in.
+    // the job's network is the placement's tenant network, derived here, never passed in.
     let network = engine.ensure_tenant_network(&placement.grant).await?;
     validate_image(&spec.image)?;
     if host.is_empty()
@@ -75,14 +75,14 @@ pub async fn backup_job(
         network: Some(network),
         env: vec![
             // Refuses any server that does not answer with SCRAM: a container under the database's
-            // name gets no clear password (review DP1).
+            // name gets no clear password (review).
             // Amendment 4: the job has no password. A certificate login sends no password request, so a scram
             // requirement would refuse every connection (measured on PostgreSQL 16 and 18.7).
             "PGREQUIREAUTH=none".to_string(),
             // The job's own certificate and key, made for this job and mounted under the secrets path.
             format!("PGSSLCERT={SECRETS_MOUNT_PATH}/{JOB_CERT_NAME}"),
             format!("PGSSLKEY={SECRETS_MOUNT_PATH}/{JOB_KEY_NAME}"),
-            // DP24: the server's certificate is checked, host name included, against the server
+            // the server's certificate is checked, host name included, against the server
             // certificate the Agent mounted. Without this the job would accept any server answering
             // under the database's name.
             "PGSSLMODE=verify-full".to_string(),
@@ -100,7 +100,7 @@ pub async fn backup_job(
             "-D".into(),
             "-".into(),
             "-Ft".into(),
-            // DP24: `-X stream` cannot write a tar to stdout (PostgreSQL refuses it). `fetch` collects
+            // `-X stream` cannot write a tar to stdout (PostgreSQL refuses it). `fetch` collects
             // the WAL the backup needs after the data, so the tar is complete and consistent.
             "-X".into(),
             "fetch".into(),

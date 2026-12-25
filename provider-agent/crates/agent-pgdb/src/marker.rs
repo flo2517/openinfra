@@ -1,4 +1,4 @@
-//! The completion marker on the volume (first-start design, FS5 and FS7). A short helper container of the
+//! The completion marker on the volume. A short helper container of the
 //! pinned image reads or writes it; the answer comes back as an exit status, never as output. The marker lives
 //! in the volume's root, outside PGDATA, so a base backup does not carry it.
 
@@ -14,7 +14,7 @@ use std::time::Duration;
 pub const MARKER_FILE: &str = ".openinfra-marker";
 /// The name of the expected marker bytes in the helper's secret folder.
 pub const EXPECTED_NAME: &str = "expected";
-/// The helper's time limit (FS7): a helper that outlives it is stopped and its answer is unknown.
+/// The helper's time limit: a helper that outlives it is stopped and its answer is unknown.
 pub const HELPER_TIME_LIMIT: Duration = Duration::from_secs(60);
 
 fn marker_path() -> String {

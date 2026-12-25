@@ -1,4 +1,4 @@
-//! FS11, at the Agent's start: the setup containers a crashed Agent left behind.
+//! at the Agent's start: the setup containers a crashed Agent left behind.
 
 use crate::PgError;
 use agent_core::local_state::LocalState;

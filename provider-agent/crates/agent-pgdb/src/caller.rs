@@ -27,7 +27,7 @@ pub trait EpochReader: Send + Sync {
 /// staleness bound, the epoch reader and the tenant placement decision.
 pub struct DatabasePath<'a> {
     /// This Agent's own account, from its identity key. The write gate compares the chain's
-    /// designated writer with this value, never with the writer the record names (DP5).
+    /// designated writer with this value, never with the writer the record names.
     pub me: String,
     /// The flag (off by default). While off, any database block is refused.
     pub enabled: bool,
@@ -35,21 +35,21 @@ pub struct DatabasePath<'a> {
     pub container_bytes: i64,
     /// Staleness bound of the write fence, in milliseconds.
     pub max_staleness_ms: u64,
-    /// DP32: wall-clock seconds (Unix time) for lease ends and retention dates. The write fence uses
+    /// wall-clock seconds (Unix time) for lease ends and retention dates. The write fence uses
     /// `now_ms`, a monotonic clock, so a clock set back cannot keep an old writer writing.
     pub wall_unix: i64,
     pub epochs: &'a dyn EpochReader,
-    /// The chain's genesis hash: a setup record and a marker carry it (FS4).
+    /// The chain's genesis hash: a setup record and a marker carry it.
     pub genesis: [u8; 32],
-    /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
+    /// when set, the gate reads each database's own epoch from the board, not `epochs`.
     pub board: Option<&'a crate::epoch_source::EpochBoard>,
-    /// DP27: the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
+    /// the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
     /// interleave with the gate's read and write of the same record. `None` in tests with no executor.
     pub operations: Option<&'a tokio::sync::Mutex<()>>,
     /// The executor's tenant network policy: the only source of a placement (ADR-079 §6).
     pub policy: &'a TenantNetworkPolicy,
     /// The Agent's local state: a database is recorded under its lease here, so the lease-end
-    /// sweep, the capacity count and a restart see it (DP8, DP9).
+    /// sweep, the capacity count and a restart see it.
     pub state: &'a LocalState,
     /// The Docker capacity ceiling (`max_workloads`). A database takes one slot like a workload.
     pub max_workloads: usize,
@@ -118,7 +118,7 @@ pub fn spec_from_block(
     Ok(PgSpec {
         workload_id,
         image: block.image.clone(),
-        // DP81: the record id names the volume, the same name the start and the sweep use.
+        // the record id names the volume, the same name the start and the sweep use.
         volume_name: agent_core::local_state::database_volume_name(&crate::database_secret_key(
             workload_id,
         )),
@@ -134,7 +134,7 @@ pub fn spec_from_block(
     })
 }
 
-/// ADR-075 Amendment 1 (as amended for DP12): how many database volumes one tenant may hold on one
+/// ADR-075 Amendment 1 (as amended for): how many database volumes one tenant may hold on one
 /// provider, live and retained together. Counting both at placement means leases that end together
 /// cannot take the tenant past this number.
 pub const MAX_DATABASE_VOLUMES_PER_TENANT: usize = 4;
@@ -211,7 +211,7 @@ pub async fn place_with_material(
     let Some(block) = block else {
         return Ok(None);
     };
-    // DP33: a placement holds the operation lock, so a gate pass cannot start a container that a
+    // a placement holds the operation lock, so a gate pass cannot start a container that a
     // withdraw or a placement is working on.
     let mut guard = match path.operations {
         Some(lock) => Some(lock.lock().await),
@@ -225,12 +225,12 @@ pub async fn place_with_material(
     fence
         .observe(observed.clone(), now_ms)
         .map_err(PgError::Fenced)?;
-    // DP5: the record must name this Agent as the writer, or nothing is created.
+    // the record must name this Agent as the writer, or nothing is created.
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
-    // DP8/DP9: the database takes its capacity slot and its lease end before anything is created.
+    // the database takes its capacity slot and its lease end before anything is created.
     // A refused reservation creates nothing.
-    // ADR-075 Amendment 1 (DP12): live and retained volumes of one tenant on this provider, together,
+    // ADR-075 Amendment 1: live and retained volumes of one tenant on this provider, together,
     // at most four. Nothing is created past the cap.
     let held_by_tenant = path
         .state
@@ -274,12 +274,12 @@ pub async fn place_with_material(
             ));
         }
     }
-    // A failed placement is placed again as new when its data is gone (FS13); read before the reservation rewrites it.
+    // A failed placement is placed again as new when its data is gone; read before the reservation rewrites it.
     let was_failed = matches!(
         path.state.workload(&record.workload_id).map(|r| r.phase),
         Ok(WorkloadPhase::Failed)
     );
-    // FS12: a volume that exists for a database no record names is kept; nothing is created over it.
+    // a volume that exists for a database no record names is kept; nothing is created over it.
     if path.state.workload(&record.workload_id).is_err()
         && engine
             .volume_exists(&spec.volume_name)
@@ -296,7 +296,7 @@ pub async fn place_with_material(
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?
     {
         Reservation::New => {}
-        // DP14: the same spec for the same lease was placed before. Nothing new is created; the
+        // the same spec for the same lease was placed before. Nothing new is created; the
         // admission treats this as already done.
         Reservation::Existing => {
             match recover_unfinished(
@@ -350,11 +350,11 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
-    // DP76: the marker goes down before the container is created, so a crash in between still counts as ran.
+    // the marker goes down before the container is created, so a crash in between still counts as ran.
     path.state
         .note_container_created(&key)
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
-    // FS9/FS10: the setup run is outside the operation lock; back under it, the state is read again.
+    // the setup run is outside the operation lock; back under it, the state is read again.
     let recheck = || recheck_under_lock(path, &key, &observed);
     // The record and the marker carry a 64-bit lease: the first eight bytes of the lease id's SHA-256.
     let lease_number: u64 = lease_number(lease_id);
@@ -390,10 +390,10 @@ pub async fn place_with_material(
         Err(error) => {
             // Nothing is kept for a failed create: its volume, if any, goes, and the record holds
             // no slot (Failed without a container).
-            // DP13: a volume that cannot be removed keeps its entry with a deadline, so it still counts
+            // a volume that cannot be removed keeps its entry with a deadline, so it still counts
             // against the cap and the disk, and the wipe pass retries it.
             if crate::keeps_volume(&error) {
-                // FS11: the setup may still write to the volume, so nothing is removed or released: the
+                // the setup may still write to the volume, so nothing is removed or released: the
                 // volume keeps its entry with a deadline.
                 let until =
                     path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
@@ -404,9 +404,9 @@ pub async fn place_with_material(
                 match engine.remove_volume_securely(&spec.volume_name).await {
                     Ok(()) => {
                         let _ = path.state.end_volume_retention(&key);
-                        // DP87: the volume is gone, so the creation marker goes with it.
+                        // the volume is gone, so the creation marker goes with it.
                         let _ = path.state.forget_container_created(&key);
-                        // FS13: the volume is gone, so the setup record goes with it.
+                        // the volume is gone, so the setup record goes with it.
                         let _ = path.state.forget_setup_record(&key);
                     }
                     Err(_) => {
@@ -423,7 +423,7 @@ pub async fn place_with_material(
                 let _ = path.state.release_database_groups_of(&key);
             }
             let mut record = record;
-            // FS14: a database its tenant stopped keeps that phase.
+            // a database its tenant stopped keeps that phase.
             record.phase = match path.state.workload(&key) {
                 Ok(current) if current.phase == WorkloadPhase::Stopped => WorkloadPhase::Stopped,
                 _ => WorkloadPhase::Failed,
@@ -449,7 +449,7 @@ enum Recovered {
     Fresh,
 }
 
-/// Re-entry for a database whose workload record already exists (FS3/FS4, FS12, FS13). A finished setup is
+/// Re-entry for a database whose workload record already exists. A finished setup is
 /// `AlreadyPlaced`. A setup that began and did not finish is decided by its marker, read only from a volume
 /// that exists (a helper would create an empty one): a matching marker serves the database from its kept
 /// secrets; an absent marker sets the database up again, its data wiped first and its record removed after.
@@ -581,7 +581,7 @@ async fn recover_unfinished(
     }
 }
 
-/// DP14 part 2: undoes a database placed for this lease, when the workload's own deploy under the same
+/// part 2: undoes a database placed for this lease, when the workload's own deploy under the same
 /// lease fails. The container is stopped, the volume is removed, the secrets are erased, and the record
 /// holds no slot. Nothing is undone silently: any step that fails returns an error, and the caller
 /// must not report the placement as undone. Returns whether a database existed to withdraw.
@@ -593,7 +593,7 @@ pub async fn withdraw(
     lease_id: &str,
 ) -> Result<bool, PgError> {
     use agent_core::local_state::WorkloadPhase;
-    // DP33: a withdraw holds the operation lock, as a gate pass does.
+    // a withdraw holds the operation lock, as a gate pass does.
     let _operation = match path.operations {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -604,7 +604,7 @@ pub async fn withdraw(
     };
     // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
     // A container that surely never started is not a run; when in doubt, the data is kept.
-    // DP76: a missing container id is not proof of a never-started database: the marker decides first.
+    // a missing container id is not proof of a never-started database: the marker decides first.
     let ran = match record.container_id.clone() {
         Some(container) => !engine.never_started(&container).await.unwrap_or(false),
         None => path
@@ -613,7 +613,7 @@ pub async fn withdraw(
             .unwrap_or(true),
     };
     if let Some(container) = record.container_id.clone() {
-        // DP90: a container that is already gone is stopped and removed already; the withdrawal goes on.
+        // a container that is already gone is stopped and removed already; the withdrawal goes on.
         match engine.stop(&container).await {
             Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
             Err(error) => {
@@ -622,7 +622,7 @@ pub async fn withdraw(
                 )))
             }
         }
-        // DP21: a stopped container still holds its volume; it goes now, or the volume is never removable.
+        // a stopped container still holds its volume; it goes now, or the volume is never removable.
         match engine.remove(&container).await {
             Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
             Err(error) => {
@@ -659,13 +659,13 @@ pub async fn withdraw(
         path.state
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
-        // DP87: the volume is gone, so the creation marker goes with it.
+        // the volume is gone, so the creation marker goes with it.
         path.state
             .forget_container_created(&id)
             .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
     }
     // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
-    // BR17: the CA key goes with the database, at its withdraw.
+    // the CA key goes with the database, at its withdraw.
     store
         .erase(&crate::ca::database_ca_secret_key(database_key(
             tenant, lease_id,
@@ -685,7 +685,7 @@ pub async fn withdraw(
     Ok(true)
 }
 
-/// DP15: re-checks the write gate for every live database of this Agent, against a fresh read of the
+/// re-checks the write gate for every live database of this Agent, against a fresh read of the
 /// finalized epoch. A database whose Agent is no longer the writer, or whose epoch cannot be read, is
 /// stopped. Its volume is kept for the retention: the writer that follows may need the data. The caller
 /// runs this periodically and once after a restart. Returns the stopped database record ids.
@@ -693,12 +693,12 @@ pub async fn withdraw(
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
-    /// DP66: failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
+    /// failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
     pub restart_attempts: u32,
     pub next_restart_ms: u64,
 }
 
-/// DP15: one gate state per database, kept across passes.
+/// one gate state per database, kept across passes.
 pub type GateMemory = std::collections::HashMap<String, GateState>;
 
 /// What one gate pass did: the databases it stopped and the ones it started again.
@@ -708,7 +708,7 @@ pub struct GatePass {
     pub restarted: Vec<String>,
 }
 
-/// The phase of a record as it is stored now (DP27: read again after an engine call).
+/// The phase of a record as it is stored now (: read again after an engine call).
 fn phase_now(state: &LocalState, workload_id: &str) -> Option<WorkloadPhase> {
     state.workload(workload_id).ok().map(|record| record.phase)
 }
@@ -718,14 +718,14 @@ pub fn database_volume_name(workload_id: &str) -> String {
     agent_core::local_state::database_volume_name(workload_id)
 }
 
-/// DP49: whether the write fence of this database allows writes now, from the gate's own state.
+/// whether the write fence of this database allows writes now, from the gate's own state.
 pub fn gate_allows_writes(memory: &GateMemory, workload_id: &str, now_ms: u64) -> bool {
     memory
         .get(workload_id)
         .is_some_and(|state| state.fence.check_write(now_ms).is_ok())
 }
 
-/// DP15: the write gate, per database. A read that fails is retried, not treated as a stop; a
+/// the write gate, per database. A read that fails is retried, not treated as a stop; a
 /// database stops only when its fence refuses writes: a finalized read that says another writer, an
 /// epoch that went back, or the last observation older than the staleness bound. A stop is
 /// reversible: it stops the container and keeps the volume and the secrets, and it starts no
@@ -755,7 +755,7 @@ pub async fn recheck_write_gate(
     let mut pass = GatePass::default();
     let mut failures = Vec::new();
     for listed in records {
-        // DP27: one lock for this record's read, engine call and write. The record is read again under
+        // one lock for this record's read, engine call and write. The record is read again under
         // the lock; the listing made before the wait is not used for any decision or write.
         let _operation = match path.operations {
             Some(lock) => Some(lock.lock().await),
@@ -765,7 +765,7 @@ pub async fn recheck_write_gate(
             Ok(record) => record,
             Err(_) => continue,
         };
-        // DP54: the gate does not write to a database of another chain until the operator confirms it.
+        // the gate does not write to a database of another chain until the operator confirms it.
         if path.state.is_from_another_chain(&record) {
             continue;
         }
@@ -776,7 +776,7 @@ pub async fn recheck_write_gate(
                 restart_attempts: 0,
                 next_restart_ms: 0,
             });
-        // DP28: this database's own epoch read.
+        // this database's own epoch read.
         let read = match path.board {
             Some(board) => board.finalized_for(&record.workload_id),
             None => path.epochs.finalized(),
@@ -784,7 +784,7 @@ pub async fn recheck_write_gate(
         let still_writer = match &read {
             // A finalized read that verifies moves the fence on; a read that says another writer or
             // an epoch that went back refuses it.
-            // DP30: a read from a node one block behind is an old answer, not another writer: it counts as
+            // a read from a node one block behind is an old answer, not another writer: it counts as
             // no new observation. Another writer or a regressed epoch still refuses.
             Ok(observed) => match state.fence.observe(observed.clone(), now_ms) {
                 Ok(()) => state.fence.check_write(now_ms).is_ok(),
@@ -799,14 +799,14 @@ pub async fn recheck_write_gate(
         let now_s = path.wall_unix;
         match (record.phase, still_writer) {
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
-                // DP27: decide on the record as it is now, under the lock.
+                // decide on the record as it is now, under the lock.
                 if !matches!(
                     phase_now(path.state, &record.workload_id),
                     Some(WorkloadPhase::Starting | WorkloadPhase::Running)
                 ) {
                     continue;
                 }
-                // DP31: the mark is written first, so a crash in between leaves a gate stop that is
+                // the mark is written first, so a crash in between leaves a gate stop that is
                 // known to be the gate's, never a tenant's stop that the gate would later undo.
                 if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
                     failures.push(format!(
@@ -824,13 +824,13 @@ pub async fn recheck_write_gate(
                         continue;
                     }
                 }
-                // DP27: the record is read again after the engine call. A lease end or a tenant's stop
+                // the record is read again after the engine call. A lease end or a tenant's stop
                 // that happened meanwhile is final and is not overwritten by this pause.
                 match phase_now(path.state, &record.workload_id) {
                     Some(WorkloadPhase::Starting | WorkloadPhase::Running) => {}
                     _ => continue,
                 }
-                // DP26: a pause, not a final stop. The phase says so; the lease's end and the
+                // a pause, not a final stop. The phase says so; the lease's end and the
                 // tenant's stop override it.
                 record.phase = WorkloadPhase::Fenced;
                 if let Err(error) = path.state.store_workload(&record) {
@@ -843,14 +843,14 @@ pub async fn recheck_write_gate(
                 if stopped_by_gate.contains(&record.workload_id)
                     && record.lease_end.is_none_or(|end| end > now_s) =>
             {
-                // DP27: a lease end or a tenant's stop since the listing is final; nothing is started.
+                // a lease end or a tenant's stop since the listing is final; nothing is started.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
                 }
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
-                // DP66: the restarts of a paused database have the start loop's count and delays; after the
+                // the restarts of a paused database have the start loop's count and delays; after the
                 // limit the gate leaves it to its owner.
                 if now_ms < state.next_restart_ms {
                     continue;
@@ -911,7 +911,7 @@ pub async fn recheck_write_gate(
                     continue;
                 }
                 state.restart_attempts = 0;
-                // DP27: only a database that is still paused is started and recorded as running.
+                // only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
                 }
@@ -929,7 +929,7 @@ pub async fn recheck_write_gate(
                 }
                 pass.restarted.push(record.workload_id.clone());
             }
-            // DP36: a paused database whose container may still run (the Agent stopped between starting
+            // a paused database whose container may still run (the Agent stopped between starting
             // the container and writing its phase, or the write failed). The stop is repeated on every
             // pass while this node is not the writer; the engine's stop is idempotent.
             (WorkloadPhase::Fenced, false) => {
@@ -1020,7 +1020,7 @@ fn database_record(
     }
 }
 
-/// FS10: after the setup run and the lock taken back, the record's phase, the finalized write fence (the
+/// after the setup run and the lock taken back, the record's phase, the finalized write fence (the
 /// writer and the epoch the placement started from) are read again. A database ended meanwhile is not served.
 fn recheck_under_lock(
     path: &DatabasePath<'_>,
@@ -1049,7 +1049,7 @@ fn recheck_under_lock(
     Ok(())
 }
 
-/// The setup record of one database, in the Agent's local state (FS3, FS4).
+/// The setup record of one database, in the Agent's local state.
 struct CallerMarks<'a> {
     state: &'a agent_core::local_state::LocalState,
     workload: String,

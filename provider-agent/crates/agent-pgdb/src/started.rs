@@ -51,7 +51,7 @@ impl ContainerEngine for GuardedEngine {
         container_id: &str,
         mounts: StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
-        // FS8: a container Docker itself reports as having no network (the one-shot setup run of a database)
+        // a container Docker itself reports as having no network (the one-shot setup run of a database)
         // has no tenant network and no groups to give, so the hook has nothing to do for it. Any other
         // container, or one whose network cannot be read, still needs the hook.
         if matches!(
@@ -67,7 +67,7 @@ impl ContainerEngine for GuardedEngine {
             ));
         };
         // Any failure after the call to start (Docker may have started the container) stops it again, so a
-        // container is never left running without its groups (DP55).
+        // container is never left running without its groups.
         hook.starting(container_id).await.map_err(|reason| {
             ExecutorError::Engine(format!("the start is not recorded: {reason}"))
         })?;
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(log.calls(), ["owe", "start", "inspect", "groups", "stop"]);
     }
 
-    /// DP71: the groups are owed before the container starts, so a start that Docker cannot answer for runs
+    /// the groups are owed before the container starts, so a start that Docker cannot answer for runs
     /// with a record that says its groups are owed.
     #[tokio::test]
     async fn dp71_the_owed_groups_are_recorded_before_the_container_starts() {
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(log.calls(), ["owe", "start", "inspect", "groups"]);
     }
 
-    /// DP71: a start whose groups are not owed on record starts nothing.
+    /// a start whose groups are not owed on record starts nothing.
     #[tokio::test]
     async fn dp71_an_owed_step_that_fails_starts_nothing() {
         let log = Arc::new(Recording::default());
@@ -410,7 +410,7 @@ mod tests {
         );
     }
 
-    /// DP55: an inspect that fails after the start leaves the container stopped, with no groups.
+    /// an inspect that fails after the start leaves the container stopped, with no groups.
     #[tokio::test]
     async fn dp55_a_failed_inspect_after_the_start_stops_the_container() {
         let log = failing(false, true);
@@ -424,7 +424,7 @@ mod tests {
         assert!(!log.calls().contains(&"groups".to_string()));
     }
 
-    /// DP55: a start that errors after Docker started the container leaves it stopped.
+    /// a start that errors after Docker started the container leaves it stopped.
     #[tokio::test]
     async fn dp55_a_failed_start_after_docker_started_stops_the_container() {
         let log = failing(true, false);
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(groups, 2);
     }
 
-    /// FS8: through the real wrapper with no hook, a container Docker reports as having no network starts;
+    /// through the real wrapper with no hook, a container Docker reports as having no network starts;
     /// a container on a network is still refused without the hook.
     #[tokio::test]
     async fn a_setup_run_with_no_network_starts_without_the_hook_and_a_server_does_not() {

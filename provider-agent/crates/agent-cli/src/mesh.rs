@@ -129,7 +129,7 @@ fn local_leases(
     stored: impl Fn(&str) -> Result<Option<MeshRoleRecord>, ()>,
     started: impl Fn(&str) -> Result<bool, ()>,
 ) -> Vec<LocalLease> {
-    // DP114: a database has two records that name one container. One entry per lease: the database record's
+    // a database has two records that name one container. One entry per lease: the database record's
     // first-start mark decides for its container, and the database record itself is never listed.
     let database_ready: std::collections::HashMap<String, bool> = records
         .iter()
