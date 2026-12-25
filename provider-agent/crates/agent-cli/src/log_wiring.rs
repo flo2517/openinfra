@@ -99,21 +99,47 @@ pub fn enabled_from_env() -> bool {
     switch_on(std::env::var(SWITCH_VAR).ok().as_deref())
 }
 
+/// The tenant metrics switch. Off by default, and it needs the log switch: metrics are written on the
+/// lease's session, which exists only with logs on.
+pub const METRICS_SWITCH_VAR: &str = "OPENINFRA_TENANT_METRICS_ENABLED";
+
+pub fn metrics_enabled_from_env() -> bool {
+    switch_on(std::env::var(METRICS_SWITCH_VAR).ok().as_deref())
+}
+
 /// The observer that starts a lease's log session for each container, over the given sources. The
 /// pipeline limit is the executor's own (MAX_PIPELINES), so a lease never starts more than the process
 /// may run. The pipeline's queue and batch sizes are the starter's defaults for one stream.
-pub fn build_observer(
-    sources: Arc<dyn LogSources>,
-    docker: Docker,
-    signer: Arc<CompositeKeyPair>,
-    ed25519_seed: [u8; 32],
-    agent: [u8; 32],
-    base_dir: PathBuf,
-    runtime: tokio::runtime::Handle,
-) -> LogObserver {
+/// What the observer is built from: the sources, the process's Docker and engine, the Agent's keys and
+/// its state folder, and whether metrics are on.
+pub struct ObserverInputs {
+    pub sources: Arc<dyn LogSources>,
+    pub docker: Docker,
+    pub engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
+    pub signer: Arc<CompositeKeyPair>,
+    pub ed25519_seed: [u8; 32],
+    pub agent: [u8; 32],
+    pub base_dir: PathBuf,
+    pub runtime: tokio::runtime::Handle,
+    pub metrics: bool,
+}
+
+pub fn build_observer(inputs: ObserverInputs) -> LogObserver {
+    let ObserverInputs {
+        sources,
+        docker,
+        engine,
+        signer,
+        ed25519_seed,
+        agent,
+        base_dir,
+        runtime,
+        metrics,
+    } = inputs;
     let starter = LogStarter::new(
         sources,
         docker,
+        engine,
         Arc::new(PipelineSlots::new(MAX_PIPELINES)),
         StarterConfig {
             agent,
@@ -126,6 +152,7 @@ pub fn build_observer(
                 flush_interval: Duration::from_secs(1),
             },
             backoff: Backoff::default(),
+            metrics,
         },
         runtime,
     );

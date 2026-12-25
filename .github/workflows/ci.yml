@@ -1180,9 +1180,11 @@ jobs:
   prune-benchmark-cache:
     name: Delete the benchmark caches
     needs: [benchmarks]
-    # Also runs when the benchmark job was skipped by its path guard, so the
-    # entry that is already in the pool goes on the next main push.
-    if: github.ref == 'refs/heads/main' && (needs.benchmarks.result == 'success' || needs.benchmarks.result == 'skipped')
+    # Also runs when the benchmark job was skipped by its path guard or
+    # cancelled (a merge that follows replaces a running benchmark job), so
+    # the entry already in the pool goes on the next main push. Nothing saves
+    # this cache any more, so the step can only delete stale entries.
+    if: always() && github.ref == 'refs/heads/main' && needs.benchmarks.result != 'failure'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -55,9 +55,7 @@ func runDatabase(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "database keys written to %s (the tenant password is in %s, mode 0600; it is never printed)\n",
 		dir, tenantdbkeys.PasswordFile)
 
-	// Before anything is paid: a provider takes a database only when its database switch is on and
-	// every prerequisite is present (ADR-058), so the customer is told that first.
-	fmt.Fprintln(stdout, databaseProviderNotice())
+	// The notice is printed by submit, before anything is paid (DP127).
 	submit := append(append([]string{"submit"}, rest...), "--workload-id", workload, "--database-dir", dir)
 	if err := run(submit); err != nil {
 		fmt.Fprintf(stderr, "the submit failed; the keys in %s are kept. Retry with the same keys: tenantctl %s\n",

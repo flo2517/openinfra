@@ -4060,6 +4060,12 @@ impl Drop for VolumeDeletion {
 }
 
 impl DockerExecutor {
+    /// The container engine this executor runs on. The tenant metrics sampler reads its counters
+    /// through it, directly: billing (`usage_summary`) is never called from there.
+    pub fn engine(&self) -> Arc<dyn ContainerEngine> {
+        Arc::clone(&self.engine)
+    }
+
     /// Installs the observer. Called once, before the executor serves a workload.
     pub fn with_observer(mut self, observer: Arc<dyn WorkloadObserver>) -> Self {
         self.observer = Some(observer);
@@ -17549,6 +17555,73 @@ mod tests {
             record.rate_limited,
             "rate_limited must be true once recover()'s retry succeeds"
         );
+    }
+
+    /// Metrics are read from the same engine between billing samples (ADR-053 §5, #343). The reads are
+    /// counter reads and never move the billing meters or totals: billing gives the same statements
+    /// with them and without them.
+    #[tokio::test]
+    async fn billing_gives_the_same_statements_with_metrics_reads_between_them() {
+        // One run of billing over three samples. With `reads_between`, the engine is also read the way
+        // the metrics sampler reads it, several times between two billing samples.
+        async fn statements(reads_between: bool) -> Vec<(u64, u64, u64, u64, bool)> {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let workload = request(Uuid::new_v4(), Uuid::new_v4());
+            let workload_id = workload.workload_id.clone();
+            let mb = 1024 * 1024;
+            let now = 1_700_000_000;
+            let executor = executor(engine.clone(), directory.path(), 2);
+            let shared: Arc<dyn ContainerEngine> = executor.engine();
+            let container = executor.deploy(workload).await.expect("deploy");
+            let mut out = Vec::new();
+            // (seconds after the start, egress in MB, CPU seconds used so far)
+            let steps = [(0u64, 0u64, 1u64), (60, 3, 2), (120, 5, 3)];
+            for (step, (offset, egress_mb, cpu_seconds)) in steps.iter().enumerate() {
+                *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                    cpu_total_ns: cpu_seconds * 1_000_000_000,
+                    memory_bytes: Some(mb),
+                });
+                engine
+                    .bandwidth_readings
+                    .lock()
+                    .expect("bandwidth readings lock")
+                    .insert(
+                        container.clone(),
+                        Ok(WorkloadBandwidth {
+                            ingress_bytes_total: 0,
+                            egress_bytes_total: egress_mb * mb,
+                            window_started_at: std::time::UNIX_EPOCH,
+                        }),
+                    );
+                if reads_between && step > 0 {
+                    for _ in 0..5 {
+                        // What the sampler does: the same two counter reads, straight on the engine.
+                        let _ = shared.usage_counters(&container).await.expect("counters");
+                        let _ = shared.bandwidth(&container).await.expect("bandwidth");
+                    }
+                }
+                let sample = executor
+                    .usage_summary(&workload_id, now + offset, 3600)
+                    .await
+                    .expect("billing sample");
+                out.push((
+                    sample.cpu_core_seconds,
+                    sample.ram_mb_seconds,
+                    sample.network_egress_mb,
+                    sample.sequence,
+                    sample.final_statement,
+                ));
+            }
+            out
+        }
+        let without = statements(false).await;
+        let with = statements(true).await;
+        assert_eq!(
+            with, without,
+            "billing statements are the same with the metrics reads in between"
+        );
+        assert_eq!(without.len(), 3, "three statements were compared");
     }
 
     #[tokio::test]

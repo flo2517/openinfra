@@ -58,8 +58,18 @@ for _ in $(seq 1 30); do
   curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${registry_port}/v2/" | grep -q 200 && break
   sleep 1
 done
-docker tag busybox:1.36 "127.0.0.1:${registry_port}/suite115/busybox:1.36" || fail "could not tag busybox"
-push_out="$(docker push "127.0.0.1:${registry_port}/suite115/busybox:1.36" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push busybox"; }
+# The image comes from the shared-image digest of lib/common.sh (busybox 1.37.0, the digest the
+# isolation probe uses), from the first of three registries that gives it: an anonymous Docker Hub
+# pull limit must not fail the suite. A pull that is refused prints its reason.
+busybox_digest="sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+busybox_source=""
+for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+  if output="$(docker pull -q "$repository@$busybox_digest" 2>&1)"; then busybox_source="$repository@$busybox_digest"; break; fi
+  echo "busybox: $repository refused the pull: $(tail -n 1 <<<"$output")" >&2
+done
+[[ -n "$busybox_source" ]] || fail "no registry gave busybox (not a product fault)"
+docker tag "$busybox_source" "127.0.0.1:${registry_port}/suite115/busybox:shared" || fail "could not tag busybox"
+push_out="$(docker push "127.0.0.1:${registry_port}/suite115/busybox:shared" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push busybox"; }
 digest="$(printf '%s\n' "$push_out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -1)"
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf '%s\n' "$push_out" >&2; fail "no digest from the push"; }
 image="127.0.0.1:${registry_port}/suite115/busybox@${digest}"

@@ -17,6 +17,7 @@ mod log_sources;
 mod log_starter;
 mod log_wiring;
 mod mesh;
+mod metrics_sampler;
 mod mtls;
 mod network_mailboxes;
 mod network_policy;
@@ -1911,22 +1912,21 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // ADR-058: the maintenance also runs for a held database with the switch off.
         let held = database_records_held(&local_state);
         if agent_pgdb::epoch_source::database_maintenance_runs(switch, held) {
-            match verifier.signing_genesis_hash().await {
-                Ok(genesis) => {
-                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
-                        true,
-                        verifier,
-                        genesis,
-                        Arc::clone(&epoch_board),
-                        local_state.clone(),
-                        std::time::Duration::from_secs(5),
-                    );
-                    info!("the managed database epoch timer is on");
-                }
-                Err(error) => {
-                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
-                }
-            }
+            // The light client gives the genesis hash only once it is synced, so the read is repeated.
+            let board = Arc::clone(&epoch_board);
+            let state = local_state.clone();
+            let period = std::time::Duration::from_secs(5);
+            tokio::spawn(async move {
+                let genesis = agent_pgdb::epoch_source::genesis_when_ready(
+                    || verifier.signing_genesis_hash(),
+                    period,
+                )
+                .await;
+                let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                    true, verifier, genesis, board, state, period,
+                );
+                info!("the managed database epoch timer is on");
+            });
         }
     }
     // Every provider-signed write is for this account, the one the provider
@@ -2264,8 +2264,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let disconnect_state = DisconnectState::new();
     // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
     // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
-    let stored_leaf_used = stored_leaf_is_used(dev, env::var("TLS_CERT_FILE").is_ok());
-    if env::var("TLS_CERT_FILE").is_ok() {
+    let static_identity = env::var("TLS_CERT_FILE").is_ok();
+    let stored_leaf_used = stored_leaf_is_used(dev, static_identity);
+    if static_identity {
         info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
     }
     // ADR-064 Amendment 2: each Portal is heartbeated on its own, with its own
@@ -2284,6 +2285,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         tokio::spawn(async move {
             // Consecutive joins again that did not end in a stored certificate.
             let mut rejoin_attempts: u32 = 0;
+            // The one error for a refusal that a join cannot cure while TLS_CERT_FILE is set: said once, not on every
+            // heartbeat, and again for a later refusal once a heartbeat was accepted in between.
+            let mut static_identity_reported = false;
             loop {
                 // An expired leaf is not sent to the Control Plane, whose answer would never come back.
                 let outcome =
@@ -2304,6 +2308,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         // join that stored a certificate the Control Plane then
                         // refuses again must keep backing off.
                         rejoin_attempts = 0;
+                        static_identity_reported = false;
                         heartbeat_disconnect_state.record_success()
                     }
                     Err(error) => {
@@ -2327,27 +2332,38 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         // this Agent's own fault. The Agent joins again by itself, on a
                         // growing jittered wait, and stores the new leaf in the state it
                         // holds open. Containers that run are not touched by a join.
-                        if asks_to_join_again(&error) {
-                            let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
-                            rejoin_attempts = rejoin_attempts.saturating_add(1);
-                            warn!(
+                        match rejoin_action(static_identity, &error) {
+                            RejoinAction::RefuseStaticIdentity => {
+                                if !std::mem::replace(&mut static_identity_reported, true) {
+                                    error!("{}", static_identity_advice(&heartbeat_state, portal));
+                                }
+                            }
+                            RejoinAction::JoinAgain => {
+                                let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                                rejoin_attempts = rejoin_attempts.saturating_add(1);
+                                warn!(
                                 wait_secs = delay.as_secs(),
                                 "this Agent's certificate was refused or has expired: joining again"
                             );
-                            tokio::time::sleep(delay).await;
-                            match join_with_state(
-                                dev,
-                                Some(heartbeat_state.as_ref()),
-                                heartbeat_chain.clone(),
-                                portal,
-                            )
-                            .await
-                            {
-                                Ok(()) => info!("joined again: the new certificate is stored"),
-                                Err(error) => {
-                                    error!(%error, "joining again failed; the next heartbeat asks again");
+                                tokio::time::sleep(delay).await;
+                                match join_with_state(
+                                    dev,
+                                    Some(heartbeat_state.as_ref()),
+                                    heartbeat_chain.clone(),
+                                    portal,
+                                )
+                                .await
+                                {
+                                    Ok(()) if static_identity => {
+                                        info!("joined again: no new certificate is stored while TLS_CERT_FILE is set");
+                                    }
+                                    Ok(()) => info!("joined again: the new certificate is stored"),
+                                    Err(error) => {
+                                        error!(%error, "joining again failed; the next heartbeat asks again");
+                                    }
                                 }
                             }
+                            RejoinAction::None => {}
                         }
                     }
                 }
@@ -2605,6 +2621,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let late_vm = agent_executor::LateVmExecutor::default();
     if config.executor.vm_enabled || !holding.is_empty() {
         let vm_settings = config.executor.clone();
+        // The chain reader for the ordered storage of each VM's lease (ADR-078 Amendment 3).
+        let ordered_chain = chain_verifier.clone();
         let vm_sockets_dir = config.executor.vm_sockets_dir.clone();
         let vm_state = Arc::clone(&local_state);
         let late = late_vm.clone();
@@ -2639,6 +2657,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     agent_executor::vm::VmExecutor::connect(
                         Arc::clone(&vm_state),
                         vm_settings.clone(),
+                        ordered_chain.clone(),
                     )
                     .await
                 } else {
@@ -2945,6 +2964,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     // Managed databases (ADR-058, ADR-075): off by default. With the switch on, new databases
                     // are admitted (behind the prerequisite gate). With it off, no new one is admitted, but a
                     // held database keeps its maintenance: the fence, the start loop and the erase run.
+                    // DP126: the path is started by a retry every minute until it starts, so a chain or Docker
+                    // that does not answer at start does not leave the held databases unfenced until a restart.
                     let switch = agent_pgdb::epoch_source::managed_databases_switch(
                         std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
                             .ok()
@@ -2954,32 +2975,54 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         switch,
                         database_records_held(&local_state),
                     ) {
-                        match managed_database_admission(
-                            Arc::clone(&managed_operations),
-                            Arc::clone(&managed_executor),
-                            &config.executor,
-                            verifier,
-                            &local_state,
-                            account,
-                            pause_gate.clone(),
-                            Arc::clone(&epoch_board),
-                        )
-                        .await
+                        let deferred = Arc::new(agent_pgdb::epoch_source::DeferredAdmission::new());
                         {
-                            Ok(admission) if switch => {
-                                handler = handler.with_database_admission(admission);
-                                warn!(
-                                    "managed databases are ON and experimental: a database does not survive a \
-                                     host reboot in this build, because its encrypted copy is not in it yet"
-                                );
-                            }
-                            Ok(_) => info!(
+                            let deferred = Arc::clone(&deferred);
+                            let operations = Arc::clone(&managed_operations);
+                            let executor = Arc::clone(&managed_executor);
+                            let settings = config.executor.clone();
+                            let verifier = Arc::clone(verifier);
+                            let state = Arc::clone(&local_state);
+                            let board = Arc::clone(&epoch_board);
+                            let pause = pause_gate.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    match managed_database_admission(
+                                        Arc::clone(&operations),
+                                        Arc::clone(&executor),
+                                        &settings,
+                                        &verifier,
+                                        &state,
+                                        account,
+                                        pause.clone(),
+                                        Arc::clone(&board),
+                                    )
+                                    .await
+                                    {
+                                        Ok(admission) => {
+                                            deferred.set(admission);
+                                            info!("the managed database path is running");
+                                            break;
+                                        }
+                                        Err(error) => warn!(
+                                            %error,
+                                            "the managed database path has not started; no new database is admitted, and the held ones are not maintained, until it does: trying again in a minute"
+                                        ),
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                }
+                            });
+                        }
+                        if switch {
+                            handler = handler.with_database_admission(deferred);
+                            warn!(
+                                "managed databases are ON and experimental: a database does not survive a \
+                                 host reboot in this build, because its encrypted copy is not in it yet"
+                            );
+                        } else {
+                            info!(
                                 "managed databases are off: no new one is admitted; the held ones keep their maintenance"
-                            ),
-                            Err(error) => error!(
-                                %error,
-                                "the managed database path did not start: no new database is admitted, and the held ones are not maintained until this is fixed"
-                            ),
+                            );
                         }
                     }
                     // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
@@ -3109,15 +3152,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         operator_ca: config.chain.mailbox_ca_bundles()?,
                     },
                 ));
-                let observer = log_wiring::build_observer(
+                let observer = log_wiring::build_observer(log_wiring::ObserverInputs {
                     sources,
-                    agent_executor::connect_docker()?,
-                    Arc::new(identity_manager.composite_identity()?),
-                    identity_manager.ed25519_seed(),
-                    account,
-                    config.executor.state_path.with_file_name("tenant-logs"),
-                    tokio::runtime::Handle::current(),
-                );
+                    docker: agent_executor::connect_docker()?,
+                    engine: Some(docker_for_resume.engine()),
+                    signer: Arc::new(identity_manager.composite_identity()?),
+                    ed25519_seed: identity_manager.ed25519_seed(),
+                    agent: account,
+                    base_dir: config.executor.state_path.with_file_name("tenant-logs"),
+                    runtime: tokio::runtime::Handle::current(),
+                    metrics: log_wiring::metrics_enabled_from_env(),
+                });
                 log_late.set(Arc::new(observer));
                 // SG78: a container already running at this start is told again, and the observer
                 // gets it now; a remembered call is not told twice (the executor's own record decides).
@@ -4627,6 +4672,59 @@ fn leaf_expired_on_this_clock(state: &LocalState, portal: Option<[u8; 32]>) -> b
 /// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
 fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
     !dev && !tls_cert_file_set
+}
+
+/// The Control Plane's refusal text for a certificate issued before a key rotation (the Control Plane's pki registry).
+const PRE_ROTATION_REFUSAL: &str = "issued before a key rotation";
+
+/// What a failed heartbeat makes this Agent do about its certificate.
+#[derive(Debug, PartialEq, Eq)]
+enum RejoinAction {
+    /// Join again by itself: the stored certificate is what the Control Plane refused, and the join stores a new one.
+    JoinAgain,
+    /// TLS_CERT_FILE is set, so a join stores no new certificate, and the next heartbeat presents the refused one again: joining
+    /// again cannot cure a refusal for a certificate issued before a key rotation. The operator must change the setting.
+    RefuseStaticIdentity,
+    /// Nothing to do about the certificate (a transport fault, or a refusal this Agent does not act on by itself).
+    None,
+}
+
+/// What the operator is told when a join cannot cure the refusal because TLS_CERT_FILE is set. A certificate that an earlier
+/// join stored is presented before the one of TLS_CERT_FILE (`control_plane_client_identity`), so the text names the right one.
+fn static_identity_advice(state: &LocalState, portal: Option<[u8; 32]>) -> String {
+    let presented = match state.leaf_certificate_of(portal) {
+        Ok(Some(_)) => "the certificate that an earlier join stored, not the one of TLS_CERT_FILE",
+        _ => "the certificate of TLS_CERT_FILE",
+    };
+    format!(
+        "the Control Plane refuses this Agent's certificate. This Agent presents {presented}, and a join stores no new \
+         certificate while TLS_CERT_FILE is set, so the Agent cannot recover by itself. Unset TLS_CERT_FILE and TLS_KEY_FILE \
+         in this Agent's environment and restart it: it then joins again and presents the certificate it stores. Its \
+         containers keep running, and its heartbeats go on."
+    )
+}
+
+/// Decides the rejoin for one failed heartbeat. The provider's configured identity is never replaced by another one.
+fn rejoin_action(static_identity: bool, error: &anyhow::Error) -> RejoinAction {
+    if static_identity && refused_before_rotation(error) {
+        return RejoinAction::RefuseStaticIdentity;
+    }
+    if asks_to_join_again(error) {
+        return RejoinAction::JoinAgain;
+    }
+    RejoinAction::None
+}
+
+/// Whether the Control Plane refused this Agent's certificate because it was issued before a key rotation.
+fn refused_before_rotation(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        status
+            .metadata()
+            .get(JOIN_AGAIN_TRAILER)
+            .and_then(|value| value.to_str().ok())
+            == Some(JOIN_AGAIN_VALUE)
+            && status.message().contains(PRE_ROTATION_REFUSAL)
+    })
 }
 
 /// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
@@ -7711,29 +7809,6 @@ async fn managed_database_admission(
         );
     }
     let gate = Arc::new(agent_pgdb::epoch_source::PrerequisiteGate::new(missing));
-    // The check is repeated, so new databases open by themselves once what is missing is back.
-    {
-        let gate = Arc::clone(&gate);
-        let secrets_dir = settings.secrets_dir.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let missing = database_prerequisites_missing(&secrets_dir).await;
-                match gate.update(missing) {
-                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
-                        "new managed databases are refused: {} missing",
-                        names.join(", ")
-                    ),
-                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
-                        info!("new managed databases are accepted again")
-                    }
-                    None => {}
-                }
-            }
-        });
-    }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
@@ -7791,42 +7866,82 @@ async fn managed_database_admission(
         disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
         lease_chain: Some(Arc::clone(verifier)),
     });
-    // the write gate runs over the databases every few seconds, on the shared board. A failed
-    // pass is logged and the next one runs; one failing database does not end the pass.
-    let gate_admission = Arc::clone(&admission);
-    tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let mut memory = agent_pgdb::caller::GateMemory::new();
-        let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            // The write gate first; the start loop then reads the same fence state.
-            // read by the gate after each database's lock, not before the wait for it (DP37).
-            let clock = || started.elapsed().as_millis() as u64;
-            match gate_admission.gate_pass(&mut memory, &clock).await {
-                Ok(pass) => {
-                    for id in &pass.stopped {
-                        warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
+    // The check is repeated, so new databases open by themselves once what is missing is back.
+    // Started after every step that can fail: this function is tried again, and one loop is enough.
+    {
+        let gate = Arc::clone(&gate);
+        let secrets_dir = settings.secrets_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let missing = database_prerequisites_missing(&secrets_dir).await;
+                match gate.update(missing) {
+                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
+                        "new managed databases are refused: {} missing",
+                        names.join(", ")
+                    ),
+                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
+                        info!("new managed databases are accepted again")
                     }
-                    for id in &pass.restarted {
-                        info!(workload = %id, "the write gate started a managed database again");
-                    }
+                    None => {}
                 }
-                Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
             }
-            // The start loop: restarts a database whose container stopped on its own, after the
-            // fence and the lease check on the finalized chain. A refusal is logged with its reason.
-            let pass = gate_admission
-                .start_pass(&mut start_memory, &memory, started)
-                .await;
-            for id in &pass.started {
-                info!(workload = %id, "the start loop started a managed database again");
+        });
+    }
+    // DP50: the write fence and the start loop are separate tasks, so a slow or silent chain read in the start
+    // pass cannot delay the fence. The fence publishes its state after each pass; the start pass reads a copy
+    // and, before any start, the fence's own record under the operation lock (A), which is authoritative.
+    let origin = std::time::Instant::now();
+    let fence_state = Arc::new(tokio::sync::Mutex::new(
+        agent_pgdb::caller::GateMemory::new(),
+    ));
+    {
+        let fence_admission = Arc::clone(&admission);
+        let fence_state = Arc::clone(&fence_state);
+        tokio::spawn(async move {
+            let mut memory = agent_pgdb::caller::GateMemory::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // read by the gate after each database's lock, not before the wait for it (DP37).
+                let clock = || origin.elapsed().as_millis() as u64;
+                match fence_admission.gate_pass(&mut memory, &clock).await {
+                    Ok(pass) => {
+                        for id in &pass.stopped {
+                            warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
+                        }
+                        for id in &pass.restarted {
+                            info!(workload = %id, "the write gate started a managed database again");
+                        }
+                    }
+                    Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
+                }
+                *fence_state.lock().await = memory.clone();
             }
-            for (id, reason) in &pass.refused {
-                warn!(workload = %id, %reason, "the start loop started nothing");
+        });
+    }
+    {
+        let start_admission = Arc::clone(&admission);
+        tokio::spawn(async move {
+            let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let fence_copy = fence_state.lock().await.clone();
+                // The start loop: restarts a database whose container stopped on its own, after the
+                // fence record, the fence and the lease check on the finalized chain.
+                let pass = start_admission
+                    .start_pass(&mut start_memory, &fence_copy, origin)
+                    .await;
+                for id in &pass.started {
+                    info!(workload = %id, "the start loop started a managed database again");
+                }
+                for (id, reason) in &pass.refused {
+                    warn!(workload = %id, %reason, "the start loop started nothing");
+                }
             }
-        }
-    });
+        });
+    }
     Ok(Arc::new(agent_pgdb::epoch_source::GatedAdmission {
         inner: admission,
         gate,
@@ -8342,6 +8457,90 @@ mod join_probe_order {
             .insert(JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
         assert!(!asks_to_join_again(&anyhow::Error::new(other)));
         assert!(!asks_to_join_again(&anyhow::anyhow!("connection reset")));
+    }
+
+    fn join_again_refusal(message: &str) -> anyhow::Error {
+        use super::{JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
+        let mut status = tonic::Status::new(tonic::Code::Unauthenticated, message.to_string());
+        status
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE.parse().unwrap());
+        anyhow::Error::new(status)
+    }
+
+    #[test]
+    fn a_static_identity_refused_before_a_rotation_is_not_joined_again() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate was issued before a key rotation");
+        assert_eq!(
+            rejoin_action(true, &refusal),
+            RejoinAction::RefuseStaticIdentity
+        );
+    }
+
+    #[test]
+    fn the_advice_names_the_certificate_the_agent_really_presents() {
+        use super::{control_plane_client_identity, static_identity_advice};
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::LocalState::open(dir.path().join("state")).unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_none());
+        assert!(static_identity_advice(&state, None)
+            .contains("presents the certificate of TLS_CERT_FILE,"));
+        state
+            .store_leaf_certificate_of(
+                None,
+                &super::LeafCertificate {
+                    private_key_pem: "key".to_string(),
+                    certificate_pem: "certificate".to_string(),
+                    serial: "1".to_string(),
+                    expires_at_unix: 1,
+                },
+            )
+            .unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_some());
+        assert!(static_identity_advice(&state, None).contains("not the one of TLS_CERT_FILE"));
+    }
+
+    #[test]
+    fn a_stored_identity_refused_before_a_rotation_still_joins_again() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate was issued before a key rotation");
+        assert_eq!(rejoin_action(false, &refusal), RejoinAction::JoinAgain);
+    }
+
+    #[test]
+    fn a_static_identity_refused_for_another_reason_keeps_the_join_again_path() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate is not on record for its provider");
+        assert_eq!(rejoin_action(true, &refusal), RejoinAction::JoinAgain);
+    }
+
+    #[test]
+    fn a_transport_fault_asks_for_nothing_on_either_identity() {
+        use super::{rejoin_action, RejoinAction};
+        let fault = anyhow::anyhow!("connection reset");
+        assert_eq!(rejoin_action(true, &fault), RejoinAction::None);
+        assert_eq!(rejoin_action(false, &fault), RejoinAction::None);
+    }
+
+    #[test]
+    fn the_refusal_text_must_match_as_well_as_the_trailer() {
+        use super::refused_before_rotation;
+        let mut untagged = tonic::Status::new(
+            tonic::Code::Unauthenticated,
+            "this certificate was issued before a key rotation".to_string(),
+        );
+        assert!(!refused_before_rotation(&anyhow::Error::new(
+            untagged.clone()
+        )));
+        untagged
+            .metadata_mut()
+            .insert(super::JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
+        assert!(!refused_before_rotation(&anyhow::Error::new(untagged)));
     }
 
     #[test]
