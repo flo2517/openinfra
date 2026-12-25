@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,6 +264,124 @@ func TestSilentRecordsSpreadOverTheLeasesDoNotCutTheHonestOnes(t *testing.T) {
 	for l := uint64(1); l <= 256; l++ {
 		if !silent[l] && !served[l] {
 			t.Fatalf("honest lease %d was never served in two refreshes (%d honest of %d)", l, len(served), honest)
+		}
+	}
+}
+
+// slowRecords is silent for the silent leases, and silent once for the slow-once leases.
+type slowRecords struct {
+	fakeRecords
+	mu       sync.Mutex
+	silent   map[uint64]bool
+	slowOnce map[uint64]bool
+}
+
+func (s *slowRecords) Fetch(ctx context.Context, lease, block uint64, accept func([]byte) (uint64, bool)) ([]byte, error) {
+	s.mu.Lock()
+	hang := s.silent[lease]
+	if s.slowOnce[lease] {
+		hang = true
+		delete(s.slowOnce, lease)
+	}
+	s.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.fakeRecords.Fetch(ctx, lease, block, accept)
+}
+
+// An honest lease that ran out of time once is read again, and is served within two refreshes
+// after that, while sixteen silent leases of the same account keep running (DN86).
+func TestAHonestLeaseThatTimedOutOnceIsServedAgain(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	silent := map[uint64]bool{}
+	for l := uint64(1); l <= 40; l++ {
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: customer, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = customer
+		if l <= 16 {
+			silent[l] = true
+		}
+	}
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	recs2 := &slowRecords{fakeRecords: recs, silent: silent, slowOnce: map[uint64]bool{20: true}}
+	src := RouteSource{Chain: chain, Records: recs2, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }}
+	servedAt := []bool{}
+	for i := 0; i < 8; i++ {
+		view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+		if err != nil {
+			t.Fatalf("own view %d: %v", i, err)
+		}
+		_, ok := view.Targets[20]
+		servedAt = append(servedAt, ok)
+	}
+	any := false
+	for _, ok := range servedAt[1:] {
+		any = any || ok
+	}
+	if !any {
+		t.Fatalf("honest lease 20 was never served after its one timeout in 8 refreshes: %v", servedAt)
+	}
+}
+
+// Two accounts, each with silent leases among its honest ones: every honest lease of both is
+// served within eight refreshes (DN86).
+func TestSilentLeasesOfTwoAccountsDoNotKeepTheHonestOnesOut(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	a := [32]byte{0x41}
+	b := [32]byte{0x42}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	silent := map[uint64]bool{}
+	honest := map[uint64]bool{}
+	for l := uint64(1); l <= 80; l++ {
+		owner := a
+		if l > 40 {
+			owner = b
+		}
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: owner, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = owner
+		switch {
+		case (l >= 1 && l <= 32) || (l >= 41 && l <= 72):
+			silent[l] = true
+		default:
+			honest[l] = true
+		}
+	}
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: &slowRecords{fakeRecords: recs, silent: silent}, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }}
+	served := map[uint64]bool{}
+	for i := 0; i < 8; i++ {
+		view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+		if err != nil {
+			t.Fatalf("own view %d: %v", i, err)
+		}
+		for l := range view.Targets {
+			served[l] = true
+		}
+	}
+	for l := range honest {
+		if !served[l] {
+			t.Fatalf("honest lease %d was never served within eight refreshes", l)
 		}
 	}
 }

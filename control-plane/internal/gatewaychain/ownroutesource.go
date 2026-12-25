@@ -28,6 +28,8 @@ const (
 	// ownSlowWorkers is the lane for leases whose last read ran out of time: they are read by
 	// these workers only, so the common workers never wait on them.
 	ownSlowWorkers = 2
+	// ownLaneAfter is the number of timeouts in a row after which a lease is read in the slow lane.
+	ownLaneAfter = 2
 )
 
 // OwnRouteSource is the route source of the own-domain gateway. It reads the own leases of
@@ -47,7 +49,8 @@ type OwnRouteSource struct {
 	last     map[uint64]gateway.Target
 	lastRead map[uint64]time.Time // when each lease was last read clearly
 	number   atomic.Uint64        // the finalized block of the last view; read without mu
-	timedOut map[uint64]bool      // leases whose last read ended by a time limit: read in the slow lane
+	timeouts map[uint64]int       // consecutive reads that ran out of time
+	lastTry  map[uint64]time.Time // when each own lease was last attempted: the lane's order
 }
 
 // carryLimit is how long a lease keeps its last target through failed reads: the gateway's own
@@ -94,9 +97,10 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	if s.Base.Now != nil {
 		now = s.Base.Now()
 	}
-	// The reads run in chunks of ownFetchConcurrency, and no chunk starts after the window of
-	// recordBudget closes . The cursor then moves past the leases actually reached, so a
-	// slow refresh never plans leases it does not read; the rest wait for the next refresh.
+	// The refresh reads a window of the planned leases. Common workers take the next common
+	// lease and, once that queue is empty, the lane too. Two lane workers read only the lane. A
+	// lease joins the lane after ownLaneAfter timeouts in a row; the lane is read oldest try first,
+	// round robin between accounts, so a silent lease never keeps an honest one out.
 	n := len(order)
 	start, k := 0, 0
 	if n > 0 {
@@ -108,29 +112,31 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	}
 	window, cancel := context.WithTimeout(ctx, recordBudget)
 	defer cancel()
-	if s.timedOut == nil {
-		s.timedOut = map[uint64]bool{}
+	if s.timeouts == nil {
+		s.timeouts = map[uint64]int{}
 	}
-	type result struct {
-		lease  uint64
-		target gateway.Target
-		reason string
-		err    error
+	if s.lastTry == nil {
+		s.lastTry = map[uint64]time.Time{}
 	}
 	planned := make([]uint64, 0, k)
 	for i := 0; i < k; i++ {
 		planned = append(planned, order[(start+i)%n])
 	}
-	// Two pools share the window . The common pool pulls the next lease from its queue, so
-	// one silent lease holds one worker for a second and no other lease waits for it. The slow
-	// lane reads the leases whose last read ran out of time, and only it.
 	var common, slow []uint64
 	for _, l := range planned {
-		if s.timedOut[l] {
+		if s.timeouts[l] >= ownLaneAfter {
 			slow = append(slow, l)
 		} else {
 			common = append(common, l)
 		}
+	}
+	slow = laneOrder(slow, want, s.lastTry)
+	type result struct {
+		lease  uint64
+		target gateway.Target
+		served bool
+		reason string
+		err    error
 	}
 	var (
 		qmu                  sync.Mutex
@@ -145,29 +151,43 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 		}
 		l := q[*idx]
 		*idx++
+		s.lastTry[l] = now
 		return l, true
 	}
-	worker := func(q []uint64, idx *int, wg *sync.WaitGroup) {
-		defer wg.Done()
-		for {
-			l, ok := pull(q, idx)
-			if !ok {
-				return
-			}
-			t, reason, err := s.readOwn(ctx, head, l, number, want[l], now)
-			qmu.Lock()
-			outs = append(outs, result{lease: l, target: t, reason: reason, err: err})
-			qmu.Unlock()
-		}
+	attempt := func(l uint64) {
+		t, served, reason, err := s.readOwn(ctx, head, l, number, want[l], now)
+		qmu.Lock()
+		outs = append(outs, result{lease: l, target: t, served: served, reason: reason, err: err})
+		qmu.Unlock()
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < ownFetchConcurrency; i++ {
 		wg.Add(1)
-		go worker(common, &commonNext, &wg)
+		go func() {
+			defer wg.Done()
+			for {
+				l, ok := pull(common, &commonNext)
+				if !ok {
+					if l, ok = pull(slow, &slowNext); !ok {
+						return
+					}
+				}
+				attempt(l)
+			}
+		}()
 	}
 	for i := 0; i < ownSlowWorkers; i++ {
 		wg.Add(1)
-		go worker(slow, &slowNext, &wg)
+		go func() {
+			defer wg.Done()
+			for {
+				l, ok := pull(slow, &slowNext)
+				if !ok {
+					return
+				}
+				attempt(l)
+			}
+		}()
 	}
 	wg.Wait()
 	read := map[uint64]gateway.Target{}
@@ -175,28 +195,36 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	reached := map[uint64]bool{}
 	for _, r := range outs {
 		reached[r.lease] = true
+		if errors.Is(r.err, errRecordSlow) || errors.Is(r.err, context.DeadlineExceeded) {
+			s.timeouts[r.lease]++
+			if r.served {
+				// A slow record that still has a kept one: the route stays, as the kept record says.
+				read[r.lease] = r.target
+				s.lastRead[r.lease] = now
+			}
+			log.Printf("gateway: own-domain lease %d ran out of time (%d in a row)", r.lease, s.timeouts[r.lease])
+			continue
+		}
+		s.timeouts[r.lease] = 0
 		switch {
 		case r.err != nil:
 			log.Printf("gateway: own-domain lease %d not read this refresh, keeps its last route: %v", r.lease, r.err)
-			s.timedOut[r.lease] = errors.Is(r.err, context.DeadlineExceeded)
 		case r.reason != "":
 			// A clear answer: the lease is not served now (the builder's own rules apply).
 			log.Printf("gateway: own-domain lease %d is not served: %s", r.lease, r.reason)
 			delete(s.lastRead, r.lease)
-			delete(s.timedOut, r.lease)
 			answered[r.lease] = true
 		default:
 			read[r.lease] = r.target
 			s.lastRead[r.lease] = now
-			delete(s.timedOut, r.lease)
 			answered[r.lease] = true
 		}
 	}
-	// The cursor moves past the last common lease that was pulled; the common queue is in order,
-	// so every lease before it was pulled too. Slow leases keep their place in the slow lane.
+	// The cursor moves past the last common lease that was reached; the common queue is in order,
+	// so every common lease before it was reached too.
 	last := -1
 	for i, l := range planned {
-		if !s.timedOut[l] && reached[l] {
+		if s.timeouts[l] < ownLaneAfter && reached[l] {
 			last = i
 		}
 	}
@@ -205,6 +233,12 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	}
 	if n-len(outs) > 0 {
 		log.Printf("gateway: own-domain refresh reached %d of %d leases in its window; the rest are read next refresh", len(outs), n)
+	}
+	for l := range s.timeouts {
+		if _, ok := want[l]; !ok {
+			delete(s.timeouts, l)
+			delete(s.lastTry, l)
+		}
 	}
 	targets := map[uint64]gateway.Target{}
 	for _, l := range order {
@@ -237,39 +271,70 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	return gateway.FinalizedView{Number: number, ChainTime: at, Targets: targets}, true, nil
 }
 
-// readOwn reads one own lease. A returned error is a failed read. A non-empty reason is a clear
-// answer that the lease is not served now; an empty reason with a target is a served lease.
-func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number uint64, account [32]byte, now time.Time) (gateway.Target, string, error) {
+// errRecordSlow is returned when a record read of an own lease ran out of its time limit.
+var errRecordSlow = errors.New("own-domain record read ran out of time")
+
+// readOwn reads one own lease. served says the lease has a target, which a slow record may
+// still supply from a kept record. A non-nil error is a failed read; a non-empty reason is a
+// clear answer that the lease is not served now.
+func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number uint64, account [32]byte, now time.Time) (gateway.Target, bool, string, error) {
 	cctx, ccancel := context.WithTimeout(ctx, ownChainTimeout)
 	facts, ok, err := s.Base.Chain.FinalizedLeaseFactsAt(cctx, head, lease)
 	ccancel()
 	if err != nil {
-		return gateway.Target{}, "", err
+		return gateway.Target{}, false, "", err
 	}
 	if !ok || !facts.Active || number >= uint64(facts.End) {
-		return gateway.Target{}, "the lease is not active on chain at this head", nil
+		return gateway.Target{}, false, "the lease is not active on chain at this head", nil
 	}
 	if facts.Consumer != account {
-		return gateway.Target{}, "the lease belongs to another account than the one that declared the name", nil
+		return gateway.Target{}, false, "the lease belongs to another account than the one that declared the name", nil
 	}
 	cctx, ccancel = context.WithTimeout(ctx, ownChainTimeout)
 	present, err := s.Base.Chain.PresentKeyAt(cctx, head, facts.Provider)
 	ccancel()
 	if err != nil {
-		return gateway.Target{}, "", err
+		return gateway.Target{}, false, "", err
 	}
 	rctx, cancel := context.WithTimeout(ctx, ownRecordTimeout)
 	defer cancel()
 	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, now)
-	if !ok && errors.Is(rctx.Err(), context.DeadlineExceeded) {
-		// A record that did not answer in time is a failed read, not a clear answer: the last
-		// route is kept, and the lease goes to the slow lane.
-		return gateway.Target{}, "", rctx.Err()
+	if rctx.Err() != nil {
+		// The record ran out of time. A kept record may still have answered (served).
+		return t, ok, "", errRecordSlow
 	}
 	if !ok {
-		return gateway.Target{}, "no verified endpoint record for the lease", nil
+		return gateway.Target{}, false, "no verified endpoint record for the lease", nil
 	}
-	return t, "", nil
+	return t, true, "", nil
+}
+
+// laneOrder orders the slow lane: the lease with the oldest last try first, then round robin
+// between the accounts, so one account's silent leases cannot delay another's.
+func laneOrder(leases []uint64, want map[uint64][32]byte, lastTry map[uint64]time.Time) []uint64 {
+	sort.SliceStable(leases, func(i, j int) bool { return lastTry[leases[i]].Before(lastTry[leases[j]]) })
+	byAcct := map[[32]byte][]uint64{}
+	var accts [][32]byte
+	for _, l := range leases {
+		a := want[l]
+		if _, ok := byAcct[a]; !ok {
+			accts = append(accts, a)
+		}
+		byAcct[a] = append(byAcct[a], l)
+	}
+	var out []uint64
+	for round := 0; ; round++ {
+		took := false
+		for _, a := range accts {
+			if round < len(byAcct[a]) {
+				out = append(out, byAcct[a][round])
+				took = true
+			}
+		}
+		if !took {
+			return out
+		}
+	}
 }
 
 // fairOrder lists the leases round robin across their accounts: the first lease of every
