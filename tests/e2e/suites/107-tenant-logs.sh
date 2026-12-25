@@ -81,6 +81,21 @@ YAML
 done
 log "three storage nodes are ACTIVE: $(IFS=,; echo "${nodes[*]}")"
 
+# --- the log Agent: the customer's workload runs on it (pull mode, the log switch on at its start). The Compose
+# Agent is stopped for this suite, so the lease can only land here; cleanup starts it again.
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$(blockchain_node_peer_id)" \
+  || fail "chain spec export failed"
+"${compose[@]}" stop provider-agent >/dev/null 2>&1 || fail "could not stop the Compose Agent"
+register_cleanup "${compose[@]} start provider-agent >/dev/null 2>&1 || true"
+log_dir="$test_dir/log-agent"
+log_pid_file="$test_dir/log-agent.pid"
+register_cleanup "kill \$(cat '$log_pid_file' 2>/dev/null) >/dev/null 2>&1 || true"
+log_provider="$(OPENINFRA_TENANT_LOGS_ENABLED=true AGENT_ALLOW_HTTP_MAILBOXES=true E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 \
+  E2E_AGENT_ENROLL=1 start_chain_mode_agent "$log_dir" 50190 "$chain_spec_path" "$log_pid_file" "pull" "$mailbox")" \
+  || fail "the log Agent did not join and start (see $log_dir/start.log)"
+log "log Agent joined as $log_provider"
+
 # The image of the workload: the same pinned pause image as suite 104.
 docker pull -q registry.k8s.io/pause:3.9 >/dev/null
 image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
@@ -124,6 +139,10 @@ row1_submit_with_logs() {
   ) || { cat "$out" >&2; log "row 1: submit --logs exited non-zero"; return 1; }
   lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
   [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$out" >&2; log "row 1: no lease in the output"; return 1; }
+  local provider expected
+  provider="$(sed -n 's/^provider: *//p' "$out" | head -n 1)"
+  expected="$(cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  [[ "$provider" == "$expected" ]] || { cat "$out" >&2; log "row 1: the lease went to $provider, not to the log Agent $expected"; return 1; }
   [[ -s "$copy" ]] || { log "row 1: the grant copy was not saved at $copy"; return 1; }
   [[ -s "$dir/logs-record-$workload_id.json" ]] || { log "row 1: the lease record was not saved"; return 1; }
   echo "$lease" >"$test_dir/row1.lease"
@@ -141,8 +160,21 @@ read_logs() {
     "$@" >"$out" 2>&1
 }
 
+# The statement of the log Agent's key, and the observation keystore the reader checks the logs with.
+prepare_read_inputs() {
+  local genesis
+  genesis="$(curl -fsS -H 'content-type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" || return 1
+  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement --genesis-hex "$genesis" --out "$test_dir/statement") \
+    >/dev/null || return 1
+  printf '%s\n%s\n' suite-107-passphrase suite-107-passphrase \
+    | "$tenantctl" keystore observation -out "$test_dir/observation.key" >/dev/null || return 1
+}
+
 row2_read_logs() {
   # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
+  prepare_read_inputs || { log "row 2: could not prepare the statement and the observation keystore"; return 1; }
   read_logs "$test_dir/row2.out" || { cat "$test_dir/row2.out" >&2; return 1; }
   grep -q "stdout" "$test_dir/row2.out"
 }
@@ -163,7 +195,11 @@ row3_storage_node_down() {
 
 row4_agent_restart() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
-  "${compose[@]}" restart provider-agent >/dev/null 2>&1 || { log "row 4: could not restart the Agent"; return 1; }
+  local pid
+  pid="$(cat "$log_pid_file" 2>/dev/null)" || { log "row 4: the log Agent has no pid"; return 1; }
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  launch_agent "$log_dir" "$log_pid_file" || { log "row 4: could not restart the log Agent"; return 1; }
   sleep 20
   read_logs "$test_dir/row4.out" || { cat "$test_dir/row4.out" >&2; return 1; }
   if grep -qi "gap\|lost" "$test_dir/row4.out"; then
@@ -174,9 +210,22 @@ row4_agent_restart() {
 }
 
 row5_key_rotation() {
-  # Not run: the rotation helper of suite 112 comes to main with #1459; until then this row reports NOT RUN.
-  log "row 5: not run: needs the rotation helper (suite 112, #1459)"
-  return 2
+  # Needs row 2. The log Agent rotates its key with the Control Plane up (as suite 112 does). The read afterwards
+  # accepts the changed key only with the statement kept from before the rotation.
+  local rotate_out
+  cp "$test_dir/statement" "$test_dir/statement-old" || return 1
+  rotate_out="$(cd "$log_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_BIN_DIR/agent-cli" rotate-key 2>&1)" \
+    || { echo "$rotate_out" >&2; log "row 5: rotate-key failed"; return 1; }
+  grep -q "^Rotated: the provider account" <<<"$rotate_out" \
+    || { echo "$rotate_out" >&2; log "row 5: rotate-key did not report a new key"; return 1; }
+  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement \
+    --genesis-hex "$(curl -fsS -H 'content-type: application/json' \
+      --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
+    --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
+  read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
+    || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
+  grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
 }
 
 row "row 1" row1_submit_with_logs
