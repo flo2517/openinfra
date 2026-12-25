@@ -122,7 +122,7 @@ func TestCertificateMustMatchTheNodeKeyAndChain(t *testing.T) {
 	}
 	bad := *cert
 	bad.NodeKey = other.PublicKey()
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: &bad}); err == nil {
 		t.Fatal("a certificate for another key must be refused at construction")
@@ -139,7 +139,7 @@ func TestCertificateMustNameThisProvider(t *testing.T) {
 	}
 	cert := certFor(t, f, signer)
 	cert.Provider = [32]byte{0xee}
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: cert}); err == nil {
 		t.Fatal("a certificate for another provider must be refused")
@@ -160,7 +160,7 @@ func TestSharedStateDirIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: shared, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: shared, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer}); !errors.Is(err, ErrSharedStateDir) {
 		t.Fatalf("a shared state directory must be refused: %v", err)
@@ -207,7 +207,7 @@ func TestExpiredCertificateRefusesTheStart(t *testing.T) {
 	}
 	cert := certFor(t, f, signer)
 	cert.NotAfter = uint64(f.now.Unix())
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: cert, Now: func() time.Time { return f.now }}); err == nil {
 		t.Fatal("an expired certificate must refuse the start")

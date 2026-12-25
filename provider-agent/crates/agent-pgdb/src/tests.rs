@@ -1169,6 +1169,15 @@ mod caller_tests {
         .expect("executor")
     }
 
+    /// The fake chain's reading at the start of a test: the host's time, as a real chain's reading is, so the
+    /// host's deadline and the chain's date are on one scale. A test moves the reading forward from here.
+    fn chain_base() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
     /// A chain clock whose reading the test sets.
     struct Clock(std::sync::Mutex<Option<i64>>);
 
@@ -1426,14 +1435,17 @@ mod caller_tests {
             .map(|(_, entry)| entry)
             .expect("retention");
         assert_eq!(entry.retained_until, Some(until));
-        // The chain's period covers at least the host's deadline, so both clocks hold to the same date.
-        let host_left = until
-            - std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
         assert!(entry.chain_period_secs >= agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
-        assert!(entry.chain_period_secs >= host_left - 60);
+        // Once anchored, the chain's date is never before the host's deadline.
+        let host_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let anchored = state
+            .anchor_volume_chain(&id, host_now)
+            .expect("anchor")
+            .expect("entry");
+        assert!(anchored.chain_until.unwrap_or(0) >= until);
         assert_eq!(entry.volume_name, instance.volume_name);
         assert!(
             engine.removed.lock().unwrap().is_empty(),
@@ -1460,7 +1472,7 @@ mod caller_tests {
             engine.removed.lock().unwrap().is_empty(),
             "a database that ran lost its volume at the withdraw"
         );
-        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(chain_base()))));
         let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
         let retention = agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
 
@@ -1469,7 +1481,7 @@ mod caller_tests {
             .await
             .unwrap()
             .is_empty());
-        *clock.0.lock().unwrap() = Some(1_000_000 + retention - 1);
+        *clock.0.lock().unwrap() = Some(chain_base() + retention - 1);
         assert!(
             executor
                 .sweep_expired_database_volumes()
@@ -1478,7 +1490,7 @@ mod caller_tests {
                 .is_empty(),
             "the volume went before the retention had passed on the chain"
         );
-        *clock.0.lock().unwrap() = Some(1_000_000 + retention);
+        *clock.0.lock().unwrap() = Some(chain_base() + retention);
         assert_eq!(
             executor.sweep_expired_database_volumes().await.unwrap(),
             vec![id.clone()]
@@ -1524,7 +1536,7 @@ mod caller_tests {
             .lock()
             .unwrap()
             .push(stuck.volume_name.clone());
-        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(chain_base()))));
         let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes()
@@ -1532,7 +1544,7 @@ mod caller_tests {
             .unwrap()
             .is_empty());
         *clock.0.lock().unwrap() =
-            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+            Some(chain_base() + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
 
         let removed = executor.sweep_expired_database_volumes().await.unwrap();
 
@@ -1555,7 +1567,7 @@ mod caller_tests {
         assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
             .await
             .unwrap());
-        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(chain_base()))));
         let executor = Arc::new(executor_on(&engine, &state).with_chain_clock(clock.clone()));
         assert!(executor
             .sweep_expired_database_volumes()
@@ -1563,7 +1575,7 @@ mod caller_tests {
             .unwrap()
             .is_empty());
         *clock.0.lock().unwrap() =
-            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+            Some(chain_base() + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         *engine.wipe_gate.lock().unwrap() = Some((started.clone(), release.clone()));
@@ -1598,7 +1610,7 @@ mod caller_tests {
         assert!(withdraw(&*engine, &st, &p, &tenant, "lease-1")
             .await
             .unwrap());
-        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(1_000_000))));
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(chain_base()))));
         let executor = Arc::new(executor_on(&engine, &state).with_chain_clock(clock.clone()));
         assert!(executor
             .sweep_expired_database_volumes()
@@ -1606,7 +1618,7 @@ mod caller_tests {
             .unwrap()
             .is_empty());
         *clock.0.lock().unwrap() =
-            Some(1_000_000 + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+            Some(chain_base() + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         *engine.wipe_gate.lock().unwrap() = Some((started.clone(), release));

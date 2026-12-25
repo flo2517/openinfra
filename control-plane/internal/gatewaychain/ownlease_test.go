@@ -448,3 +448,38 @@ func TestAMovingClockKeepsEveryHonestLeaseServed(t *testing.T) {
 		}
 	}
 }
+
+// A target of an own lease carries the counter in force too: the provider is on counter 3, so the target is 3, as
+// it is on the plain route.
+func TestAnOwnLeaseTargetCarriesTheCounterInForce(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{
+		number:    1000,
+		found:     true,
+		facts:     map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Consumer: customer, Active: true, End: 2000}},
+		present:   map[[32]byte][32]byte{provider: present},
+		rotations: map[[32]byte]uint64{provider: 3},
+	}
+	recs := fakeRecords{wire: map[uint64][]byte{
+		7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000),
+	}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer} }}
+	view, found, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil || !found {
+		t.Fatalf("found %v err %v", found, err)
+	}
+	got, ok := view.Targets[7]
+	if !ok {
+		t.Fatal("lease 7 has no target")
+	}
+	if got.Rotations != 3 {
+		t.Fatalf("the own lease's target counter is %d, want the counter in force, 3", got.Rotations)
+	}
+}

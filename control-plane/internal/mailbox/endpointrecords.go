@@ -69,6 +69,7 @@ var (
 	ErrRegistryDown    = errors.New("mailbox: the provider list cannot be trusted at the moment")
 	ErrRecordTooLarge  = errors.New("mailbox: the endpoint record is larger than the bound")
 	ErrKeyMismatch     = errors.New("mailbox: the record's key does not match the path")
+	ErrListBehind      = errors.New("mailbox: the provider list is from an older head or counter than the one held")
 	ErrTooManyPuts     = errors.New("mailbox: too many endpoint record PUTs from this source")
 )
 
@@ -78,22 +79,48 @@ const (
 	ProviderStatusActive   uint8 = 2
 )
 
-// ProviderSource reads every registered provider's finalized status, keyed by
-// the key the provider signs with (its account until it rotates). It is called
-// from RunProviderRefresh, never per request.
-type ProviderSource func() (map[[32]byte]uint8, error)
+// ProviderEntry is one registered account in the provider list, read at one finalized head: the key the account
+// signs with now (Present), the counter of that key (Rotations), and the account's finalized status.
+type ProviderEntry struct {
+	Present   [32]byte
+	Rotations uint64
+	Status    uint8
+}
 
-// EndpointRecordStore keeps the newest verified record per provider key.
+// ProviderList is the provider list read at one finalized head: that head's number, and every registered account's
+// entry.
+type ProviderList struct {
+	Head    uint64
+	Entries map[[32]byte]ProviderEntry
+}
+
+// ProviderSource reads the list at one finalized head. It is called from RunProviderRefresh, never per request.
+type ProviderSource func() (ProviderList, error)
+
+// heldRecord is the newest record held for one account: its bytes, its signed_at, the counter of the key that signed
+// it, and that key.
+type heldRecord struct {
+	wire       []byte
+	signedAt   uint64
+	generation uint64
+	signer     [32]byte
+}
+
+// EndpointRecordStore keeps the newest verified record per account. A record is admitted only when it is signed
+// with the key its account has in force now, and the newest is the greatest by (counter, signed_at).
 type EndpointRecordStore struct {
 	mu           sync.Mutex
 	chainGenesis [32]byte
 	now          func() uint64
 	clock        func() time.Time
-	records      map[[32]byte][]byte
-	signedAt     map[[32]byte]uint64
-	providers    map[[32]byte]uint8
-	providersAt  time.Time
-	puts         map[string][]time.Time
+	// held is the newest record per account. presentOf maps the key an account signs with now to the account.
+	held        map[[32]byte]heldRecord
+	providers   map[[32]byte]ProviderEntry
+	presentOf   map[[32]byte][32]byte
+	providersAt time.Time
+	// head is the finalized head number of the list held.
+	head uint64
+	puts map[string][]time.Time
 	// liveSince and warmup (RR10a, RR10c, RR15): a GET for a key the store does not
 	// hold answers 404 only once the store could accept that key's PUT for the whole
 	// warmup, and 503 before that. liveSince is, per key, since when a usable list
@@ -111,9 +138,9 @@ func NewEndpointRecordStore(chainGenesis [32]byte) *EndpointRecordStore {
 		chainGenesis: chainGenesis,
 		now:          func() uint64 { return uint64(time.Now().Unix()) },
 		clock:        time.Now,
-		records:      map[[32]byte][]byte{},
-		signedAt:     map[[32]byte]uint64{},
-		providers:    map[[32]byte]uint8{},
+		held:         map[[32]byte]heldRecord{},
+		providers:    map[[32]byte]ProviderEntry{},
+		presentOf:    map[[32]byte][32]byte{},
 		puts:         map[string][]time.Time{},
 		liveSince:    map[[32]byte]time.Time{},
 	}
@@ -141,10 +168,10 @@ func (s *EndpointRecordStore) AbsenceCounts(key [32]byte) bool {
 	if !live || !s.listUsableLocked() || s.clock().Sub(since) < s.warmup {
 		return false
 	}
-	if len(s.records) >= MaxEndpointRecords {
+	if len(s.held) >= MaxEndpointRecords {
 		s.evictExpiredLocked(s.now())
 	}
-	return len(s.records) < MaxEndpointRecords
+	return len(s.held) < MaxEndpointRecords
 }
 
 // listUsableLocked reports whether the held provider list still admits records.
@@ -153,33 +180,53 @@ func (s *EndpointRecordStore) listUsableLocked() bool {
 	return !s.providersAt.IsZero() && s.clock().Sub(s.providersAt) <= maxProviderListAge
 }
 
-// RefreshProviders reads the provider list through src and, on success,
-// replaces the list. On failure the last list is kept; its age decides whether
-// it still admits records.
+// RefreshProviders reads the provider list through src and, on success, replaces the list. On failure the last list is
+// kept; its age decides whether it still admits records. A list never goes back: one at a lower head, or one in
+// which an account's counter is lower than the held one, is refused and the last list is kept.
 func (s *EndpointRecordStore) RefreshProviders(src ProviderSource) error {
 	if src == nil {
 		return ErrRegistryDown
 	}
-	providers, err := src()
+	list, err := src()
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if list.Head < s.head {
+		return ErrListBehind
+	}
+	for account, entry := range list.Entries {
+		if held, ok := s.providers[account]; ok && entry.Rotations < held.Rotations {
+			return ErrListBehind
+		}
+	}
 	now, usable := s.clock(), s.listUsableLocked()
-	liveSince := make(map[[32]byte]time.Time, len(providers))
-	for key, status := range providers {
-		if !statusLive(status) {
+	liveSince := make(map[[32]byte]time.Time, len(list.Entries))
+	presentOf := make(map[[32]byte][32]byte, len(list.Entries))
+	for account, entry := range list.Entries {
+		presentOf[entry.Present] = account
+		if !statusLive(entry.Status) {
 			continue
 		}
-		liveSince[key] = now
-		if since, ok := s.liveSince[key]; ok && usable {
-			liveSince[key] = since
+		liveSince[entry.Present] = now
+		if since, ok := s.liveSince[entry.Present]; ok && usable {
+			liveSince[entry.Present] = since
 		}
 	}
 	s.liveSince = liveSince
-	s.providers = providers
+	s.providers = list.Entries
+	s.presentOf = presentOf
 	s.providersAt = now
+	s.head = list.Head
+	// A held record is kept only while its key and counter are the account's in force. One whose key or
+	// counter has changed, or whose account is gone from the list, is dropped by this read.
+	for account, held := range s.held {
+		entry, ok := list.Entries[account]
+		if !ok || entry.Present != held.signer || entry.Rotations != held.generation {
+			delete(s.held, account)
+		}
+	}
 	return nil
 }
 
@@ -221,26 +268,27 @@ func statusLive(status uint8) bool {
 	return status == ProviderStatusVerified || status == ProviderStatusActive
 }
 
-// providerLive checks key against the held list. It reads no chain.
-func (s *EndpointRecordStore) providerLive(key [32]byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// admitLocked checks that signer is the key its account has in force, and that the account is Verified or Active on
+// the held list, and returns the account and the counter of that key. Caller holds s.mu. It reads no chain.
+func (s *EndpointRecordStore) admitLocked(signer [32]byte) ([32]byte, uint64, error) {
+	var zero [32]byte
 	if !s.listUsableLocked() {
-		return ErrRegistryDown
+		return zero, 0, ErrRegistryDown
 	}
-	status, found := s.providers[key]
+	account, found := s.presentOf[signer]
 	if !found {
-		return ErrProviderUnknown
+		return zero, 0, ErrProviderUnknown
 	}
-	if !statusLive(status) {
-		return ErrProviderNotLive
+	entry := s.providers[account]
+	if !statusLive(entry.Status) {
+		return zero, 0, ErrProviderNotLive
 	}
-	return nil
+	return account, entry.Rotations, nil
 }
 
-// Put verifies wire and keeps it if it is the newest for its provider key.
-// want, when set, is the key the record must belong to (the PUT path): a
-// record filed under another key is refused before anything is stored.
+// Put verifies wire and keeps it if it is the newest for its account. want, when set, is the key the record must
+// belong to (the PUT path): a record filed under another key is refused before anything is stored. A record signed by
+// a key its account no longer has in force is refused, whatever its signed_at says.
 func (s *EndpointRecordStore) Put(wire []byte, want *[32]byte) ([32]byte, error) {
 	var zero [32]byte
 	if len(wire) > endpointrecord.MaxRecordBytes {
@@ -253,36 +301,44 @@ func (s *EndpointRecordStore) Put(wire []byte, want *[32]byte) ([32]byte, error)
 	if want != nil && *want != rec.ProviderPublicKey {
 		return zero, ErrKeyMismatch
 	}
-	if err := s.providerLive(rec.ProviderPublicKey); err != nil {
-		return zero, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if held, ok := s.signedAt[rec.ProviderPublicKey]; ok {
-		if rec.SignedAt == held && bytes.Equal(s.records[rec.ProviderPublicKey], wire) {
-			return rec.ProviderPublicKey, nil
+	account, generation, err := s.admitLocked(rec.ProviderPublicKey)
+	if err != nil {
+		return zero, err
+	}
+	if held, ok := s.held[account]; ok {
+		// A held record under the same key and counter is ordered by signed_at. A held record under another key
+		// or counter orders nothing: this record replaces it whatever its signed_at says.
+		if held.signer == rec.ProviderPublicKey && held.generation == generation {
+			if rec.SignedAt == held.signedAt && bytes.Equal(held.wire, wire) {
+				return rec.ProviderPublicKey, nil
+			}
+			if rec.SignedAt <= held.signedAt {
+				return zero, ErrRecordStale
+			}
 		}
-		if rec.SignedAt <= held {
-			return zero, ErrRecordStale
-		}
-	} else if len(s.records) >= MaxEndpointRecords {
+	} else if len(s.held) >= MaxEndpointRecords {
 		// KS1: a full store first gives up its expired records.
 		s.evictExpiredLocked(s.now())
-		if len(s.records) >= MaxEndpointRecords {
+		if len(s.held) >= MaxEndpointRecords {
 			return zero, ErrTooManyRecords
 		}
 	}
-	s.records[rec.ProviderPublicKey] = append([]byte(nil), wire...)
-	s.signedAt[rec.ProviderPublicKey] = rec.SignedAt
+	s.held[account] = heldRecord{
+		wire:       append([]byte(nil), wire...),
+		signedAt:   rec.SignedAt,
+		generation: generation,
+		signer:     rec.ProviderPublicKey,
+	}
 	return rec.ProviderPublicKey, nil
 }
 
 // evictExpiredLocked removes records past their lifetime. Caller holds s.mu.
 func (s *EndpointRecordStore) evictExpiredLocked(now uint64) {
-	for key, signed := range s.signedAt {
-		if expired(signed, now) {
-			delete(s.records, key)
-			delete(s.signedAt, key)
+	for account, held := range s.held {
+		if expired(held.signedAt, now) {
+			delete(s.held, account)
 		}
 	}
 }
@@ -291,15 +347,30 @@ func expired(signedAt, now uint64) bool {
 	return now > signedAt && now-signedAt > endpointrecord.MaxLifetimeSecs
 }
 
-// Get returns a copy of the newest unexpired record for key, if one is held.
+// Get returns a copy of the newest unexpired record held for key. While the list is usable, the record is served only
+// if key is still the key its account has in force: the record is checked against the list when it is served,
+// not only when it is stored. While the list is stale, a held record is served as before.
 func (s *EndpointRecordStore) Get(key [32]byte) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	wire, ok := s.records[key]
-	if !ok || expired(s.signedAt[key], s.now()) {
+	now := s.now()
+	if !s.listUsableLocked() {
+		for _, held := range s.held {
+			if held.signer == key && !expired(held.signedAt, now) {
+				return append([]byte(nil), held.wire...), true
+			}
+		}
 		return nil, false
 	}
-	return append([]byte(nil), wire...), true
+	account, found := s.presentOf[key]
+	if !found {
+		return nil, false
+	}
+	held, ok := s.held[account]
+	if !ok || held.signer != key || held.generation != s.providers[account].Rotations || expired(held.signedAt, now) {
+		return nil, false
+	}
+	return append([]byte(nil), held.wire...), true
 }
 
 // allowPut counts a PUT from source in the last minute and reports whether it

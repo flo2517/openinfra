@@ -59,7 +59,7 @@ func (f fakeAdmissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
 func admitFor(queueID []byte, producer []byte, consumer [32]byte) fakeAdmissions {
 	return fakeAdmissions{string(queueID): &queueregistry.Admitted{
 		QueueID: queueID, AdmittedAt: 1000,
-		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 16 << 20,
 			Owner: [32]byte{1}, Producers: [][]byte{producer}, Consumers: [][32]byte{consumer}},
 	}}
 }
@@ -126,6 +126,7 @@ func newFixture(t *testing.T) *fixture {
 func (f *fixture) start(t *testing.T) {
 	t.Helper()
 	n, err := New(Config{
+		MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
 		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
@@ -220,14 +221,14 @@ func wantCode(t *testing.T, err error, want codes.Code, what string) {
 }
 
 func TestDisabledNodeNeverBinds(t *testing.T) { // E6
-	if _, err := New(Config{Enabled: false, ListenAddr: "127.0.0.1:0"}); err != ErrDisabled {
+	if _, err := New(Config{Enabled: false, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0"}); err != ErrDisabled {
 		t.Fatalf("want ErrDisabled, got %v", err)
 	}
 }
 
 func TestNonLoopbackAddressRefused(t *testing.T) {
 	f := newFixture(t)
-	_, err := New(Config{Enabled: true, ListenAddr: "0.0.0.0:0", Store: f.store, Leases: fakeLeases{}, ReplayDir: t.TempDir()})
+	_, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "0.0.0.0:0", Store: f.store, Leases: fakeLeases{}, ReplayDir: t.TempDir()})
 	if err != ErrNotLoopback {
 		t.Fatalf("want ErrNotLoopback, got %v", err)
 	}
