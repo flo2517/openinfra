@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/hex"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // pairOf builds the pair of one customer's version 1 declaration and version 2 declaration of the
@@ -348,5 +350,52 @@ func TestAPairAfterTheHeadMovedIsNotAnsweredFromACacheBehindIt(t *testing.T) {
 	_ = ownPost(t, in.Handler(), f.declaration(t, "other.example.com", 7, 1))
 	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, "shop.example.com", 2, 4500, 2, 5000)); code != http.StatusNoContent {
 		t.Fatalf("renewal at head 101 inside the cache window: want 204, got %d", code)
+	}
+}
+
+// The refusal log is bounded: a stream of lease numbers writes at most a minute's lines, and the
+// map of leases does not grow past its cap.
+func TestTheRefusalLogIsBounded(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	for lease := uint64(1); lease <= 5000; lease++ {
+		in.logPairRefusal(lease, "refused")
+	}
+	if n := strings.Count(buf.String(), "\n"); n > pairLogPerMinute {
+		t.Fatalf("%d refusal lines in one minute; the cap is %d", n, pairLogPerMinute)
+	}
+	in.mu.Lock()
+	tracked := len(in.pairLogSeen)
+	in.mu.Unlock()
+	if tracked > pairLogMaxLeases {
+		t.Fatalf("%d leases tracked; the cap is %d", tracked, pairLogMaxLeases)
+	}
+}
+
+// The own intake's server stops when its context ends, so a stopped gateway lets go of the port.
+func TestTheOwnIntakeStopsWithItsContext(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- in.Serve(ctx, ln) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve after cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the own intake did not stop when its context ended")
 	}
 }

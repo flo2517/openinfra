@@ -216,6 +216,8 @@ func runLogs(args []string) error {
 
 // logReport is what the reader knows about a stream after reading it.
 type logReport struct {
+	// SilentNodes are the nodes that did not serve their heads in this read (SG113, option a).
+	SilentNodes []string
 	// Gaps are the ranges every verified batch declared as not recorded, in order.
 	Gaps []observationbatch.Gap
 	// Spans are the verified batches, with their links, for the progress check.

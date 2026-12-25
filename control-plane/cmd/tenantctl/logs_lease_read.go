@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/observationbatch"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantlogs"
@@ -46,6 +48,10 @@ func providerAccount(text string) ([32]byte, error) {
 func refuseForks(out io.Writer, contents leaseContents) error {
 	var forked []string
 	for _, named := range contents.Names {
+		// Two copies of one head name are one head: the signature is not deterministic (SG114).
+		if strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
+			continue
+		}
 		if len(named.Versions) > 1 {
 			forked = append(forked, named.Name)
 		}
@@ -103,11 +109,17 @@ func openLeaseSignatures(ctx context.Context, in leaseKeyInputs, rec tenantlogs.
 // whose name is the one the Agent gives that header, and whose signature verifies under a key in force
 // or an older one. Anything else is refused, and the copy does not count (SG91, SG92).
 func (sig leaseSignatures) accept(c leaseCopy, data []byte) error {
+	if strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
+		return sig.acceptHead(c, data)
+	}
 	sealed, err := observationbatch.UnmarshalSealed(data)
 	if err != nil {
 		return fmt.Errorf("not a sealed batch: %w", err)
 	}
 	if err := batchNameMatches(c.Name, sig.leaseID, sealed.Header); err != nil {
+		return err
+	}
+	if err := observationbatch.CheckDigest(sealed); err != nil {
 		return err
 	}
 	for i := range sig.signers {
@@ -116,6 +128,36 @@ func (sig leaseSignatures) accept(c leaseCopy, data []byte) error {
 		}
 	}
 	return errors.New("the batch is not signed under a key of the provider")
+}
+
+// acceptHead is the check of one signed head copy: it must be a head of this lease and chain, under the
+// name the Agent gives it, and signed under a key of the provider (SG96).
+func (sig leaseSignatures) acceptHead(c leaseCopy, data []byte) error {
+	h, err := observationbatch.DecodeHead(data)
+	if err != nil {
+		return fmt.Errorf("not a signed head: %w", err)
+	}
+	if h.LeaseID != sig.leaseID || h.Genesis != sig.genesis {
+		return errors.New("the head is not of this lease and chain")
+	}
+	label, err := streamLabel(h.Stream)
+	if err != nil {
+		return err
+	}
+	cover := "none"
+	if h.Covered != nil {
+		cover = fmt.Sprintf("%020d", h.Covered.LastSequence)
+	}
+	want := fmt.Sprintf("observation/%d/%s/%s/head-%020d-%s%s", sig.leaseID, label, hex.EncodeToString(h.Segment[:]), h.Height, cover, observationbatch.HeadSuffix)
+	if strings.Contains(c.Name, "_") || c.Name != want {
+		return fmt.Errorf("the head's contents do not match its name %q", c.Name)
+	}
+	for i := range sig.signers {
+		if observationbatch.VerifyHead(sig.signers[i].composite, h) == nil {
+			return nil
+		}
+	}
+	return errors.New("the head is not signed under a key of the provider")
 }
 
 // batchNameMatches checks that a name is observation/<lease>/<stream>/<segment>/<first>.sealed for the
@@ -135,11 +177,12 @@ func batchNameMatches(name string, leaseID uint64, h observationbatch.Header) er
 	return nil
 }
 
-// batchCopies keeps the copies that are batches: heads and other names are listed, not read here.
+// batchCopies keeps the copies the signature step reads: sealed batches and signed heads. Other names are
+// listed, not read here.
 func batchCopies(copies []leaseCopy) []leaseCopy {
 	var out []leaseCopy
 	for _, c := range copies {
-		if strings.HasSuffix(c.Name, ".sealed") {
+		if strings.HasSuffix(c.Name, ".sealed") || strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
 			out = append(out, c)
 		}
 	}
@@ -155,11 +198,21 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 	}
 	n := 0
 	for _, named := range contents.Names {
-		if len(named.Versions) != 1 || !strings.HasSuffix(named.Name, ".sealed") {
+		if len(named.Versions) == 0 {
 			continue
 		}
-		file := fmt.Sprintf("%06d.sealed", n)
-		n++
+		var file string
+		switch {
+		case strings.HasSuffix(named.Name, observationbatch.HeadSuffix):
+			// The batch reader's head reader parses the flat name of each head: "/" becomes "_" (the
+			// Agent never writes "_" in a name, so this cannot collide). One version is written (SG114).
+			file = strings.ReplaceAll(named.Name, "/", "_")
+		case len(named.Versions) == 1 && strings.HasSuffix(named.Name, ".sealed"):
+			file = fmt.Sprintf("%06d.sealed", n)
+			n++
+		default:
+			continue
+		}
 		if err := os.WriteFile(filepath.Join(dir, file), named.Versions[0].Data, 0o600); err != nil {
 			os.RemoveAll(dir)
 			return "", fmt.Errorf("write %s: %w", file, err)
@@ -168,10 +221,75 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 	return dir, nil
 }
 
-// checkStreams runs the batch checks on the accepted contents, stream by stream. Both streams are
-// read before the result is decided, and it returns the reasons the read is not complete (SG94). A
-// fork or an unreadable batch is a hard error.
-func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error) {
+// headReadLimit is how many head names a read downloads per stream and segment, newest first (SG112): the
+// bound the batch reader uses when it goes down the names until enough heads verify.
+const headReadLimit = 12
+
+// selectHeadCopies keeps the copies of the newest head names of each stream and segment, across the nodes,
+// and drops the older ones before any download (SG112). Batches are not touched.
+func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
+	names := map[string][]string{}
+	for _, c := range copies {
+		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
+			continue
+		}
+		group := c.Name[:strings.LastIndex(c.Name, "/")]
+		names[group] = append(names[group], c.Name)
+	}
+	keep := map[string]bool{}
+	for _, list := range names {
+		sort.Sort(sort.Reverse(sort.StringSlice(list)))
+		seen := map[string]bool{}
+		for _, n := range list {
+			if seen[n] {
+				continue
+			}
+			if len(seen) == limit {
+				break
+			}
+			seen[n] = true
+			keep[n] = true
+		}
+	}
+	var out []leaseCopy
+	for _, c := range copies {
+		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) || keep[c.Name] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// headGapNodes names the nodes that did not serve a head this run: the nodes that did not answer the
+// listing, and the nodes that listed a head and did not give it. While one is down, the progress is not
+// saved and no rollback is said (SG113).
+func headGapNodes(contents leaseContents, unanswered []string) []string {
+	set := map[string]bool{}
+	for _, n := range unanswered {
+		set[n] = true
+	}
+	for _, named := range contents.Names {
+		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
+			continue
+		}
+		for _, n := range named.Unserved {
+			set[n] = true
+		}
+	}
+	var out []string
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// checkStreams runs the batch reader's checks on the accepted contents, stream by stream: the batches
+// (forks, signatures, gaps), then the heads with the same functions `logs` uses (readHeadsKeyed,
+// headsOnChain, reportHeads, applyProgress). Both streams are read before the result is decided. It
+// returns the reasons the read is not complete (SG94). headGaps are the nodes that did not serve a head:
+// while any is down, nothing is saved and no rollback is said (SG113).
+func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []string) ([]string, error) {
 	if err := refuseForks(os.Stdout, contents); err != nil {
 		return nil, err
 	}
@@ -180,9 +298,18 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	rpc := queueregistry.NewHTTPRPC(strings.Split(sig.in.chainRPC, ",")[0])
+	finalized, err := queueregistry.NewChainReader(rpc, "").FinalizedHeight()
+	if err != nil {
+		return nil, fmt.Errorf("read the finalized height: %w", err)
+	}
 	var incomplete []string
 	var hard error
 	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
+		label, err := streamLabel(stream)
+		if err != nil {
+			return nil, err
+		}
 		batches, forks, err := readSealedBatchesConsent(dir, sig.leaseID, stream, sig.signers, nil)
 		if err != nil {
 			hard = keepFirst(hard, err)
@@ -199,6 +326,33 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 			continue
 		}
 		incomplete = append(incomplete, streamIncomplete(report)...)
+		heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, sig.leaseID, stream, sig.signers[0].composite, sig.genesis, sig.signers[1:])
+		if err != nil {
+			hard = keepFirst(hard, err)
+			continue
+		}
+		heads, unchecked, offChain, err := headsOnChain(rpc, heads, finalized)
+		if err != nil {
+			hard = keepFirst(hard, err)
+			continue
+		}
+		if unchecked > 0 {
+			incomplete = append(incomplete, fmt.Sprintf("%s: %d head(s) are newer than the finalized height and cannot be checked yet", label, unchecked))
+		}
+		if retiredHeads > 0 {
+			fmt.Fprintf(os.Stderr, "%d signed head(s) under a key that is no longer in force are not used: no later key confirms the batches they cover\n", retiredHeads)
+		}
+		if len(heads) > 0 || retiredHeads == 0 {
+			reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
+		}
+		report.HeadHeight = newestHeight(heads)
+		if len(headGaps) > 0 {
+			incomplete = append(incomplete, fmt.Sprintf("%s: the nodes did not serve their heads: %s; progress is saved with the others' heads and the nodes are named", label, strings.Join(headGaps, ", ")))
+		}
+		report.SilentNodes = headGaps
+		if err := applyProgress(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr); err != nil {
+			hard = keepFirst(hard, err)
+		}
 	}
 	return incomplete, hard
 }
