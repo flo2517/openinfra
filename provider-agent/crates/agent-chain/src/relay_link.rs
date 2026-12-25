@@ -624,6 +624,21 @@ mod tests {
         }
     }
 
+    /// Two leases on one relay link: each has its own endpoint, and withdrawing one gateway's line
+    /// of one lease leaves the other lease's endpoint in place.
+    #[tokio::test]
+    async fn two_leases_keep_their_own_endpoints_when_one_is_withdrawn() {
+        let setup = setup(me());
+        let _relay = dial(&setup).await;
+        setup.link.set(line(1, 7)).unwrap();
+        setup.link.set(line(2, 8)).unwrap();
+        assert!(setup.link.endpoint(1).is_some(), "lease 1 has no endpoint");
+        assert!(setup.link.endpoint(2).is_some(), "lease 2 has no endpoint");
+        setup.link.remove(1, [7; 32]);
+        assert_eq!(setup.link.endpoint(1), None, "a withdrawn lease keeps an endpoint");
+        assert!(setup.link.endpoint(2).is_some(), "withdrawing lease 1 took lease 2's endpoint");
+    }
+
     fn line(lease: u64, gateway: u8) -> RelayLine {
         RelayLine {
             lease,
