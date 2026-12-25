@@ -18,7 +18,7 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 - `config.yaml` and the key file must belong to the Agent's user or root, and group and others must not be able to write them (`chmod go-w`). Otherwise the Agent refuses to start, or drops its keys while running. Files on a Windows drive mounted in WSL (`/mnt/c`) are writable by everyone by default, so keep them on the Linux file system. An existing `config.yaml` written under a umask such as `002` needs that `chmod go-w` once when upgrading.
 - While the key file is being written in place, a read can catch it half-written; the Agent may then refuse Portals until the next read, a few seconds later. The Control Plane retries a refused deployment.
 - To stop trusting a Portal altogether, remove its key **and** its address from `control_plane.endpoints`: the Portal the Agent heartbeats to supplies the validator list.
-- Every key in `portal_keys` has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed. For Portals of different owners, list them under `control_plane.portals` instead, each with the chain account that signs its leases:
+- Every key in `portal_keys` has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed. **Portals of different owners on one Agent are not supported yet: do not share an Agent between them.** The work towards it is `control_plane.portals`, which lists each Portal with the chain account that signs its leases:
 
   ```yaml
   control_plane:
