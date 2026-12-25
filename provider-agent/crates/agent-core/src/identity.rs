@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub trait IdentityManager: Send + Sync {
     async fn get_public_key(&self) -> Result<String, IdentityError>;
     /// The public keys this identity held before its current one, each once.
-    /// Their signatures on earlier entries still verify (RA11, #793). None by default.
+    /// Their signatures on earlier entries still verify (#793). None by default.
     async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
         Ok(Vec::new())
     }
@@ -183,7 +183,7 @@ impl Ed25519IdentityManager {
             Some(identity) => identity,
             None => self.signing_key.verifying_key().to_bytes(),
         };
-        // The key being replaced stays known: the entries it signed still verify (RA11).
+        // The key being replaced stays known: the entries it signed still verify.
         self.record_retired(&self.signing_key.verifying_key().to_bytes())?;
         // Written first: stopped between the two steps, the old key still
         // reads its own account and the next run finishes the rotation.
@@ -211,7 +211,7 @@ impl Ed25519IdentityManager {
             Err(_) => return Err(IdentityError::KeyGenFailure),
         };
         // A line that does not parse (a write cut short by a power loss) is skipped: a key lost that way
-        // parks the heads it signed, and never blocks the Agent (RA21, #793).
+        // parks the heads it signed, and never blocks the Agent (#793).
         let mut keys: Vec<[u8; 32]> = Vec::new();
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let mut key = [0; 32];
@@ -226,7 +226,7 @@ impl Ed25519IdentityManager {
     }
 
     /// Adds a key to the history, durably. The whole file is written to a new file and renamed over the old
-    /// one, so a power loss leaves either the old history or the new one (RA21, #793). A key already there
+    /// one, so a power loss leaves either the old history or the new one (#793). A key already there
     /// is not added twice.
     fn record_retired(&self, key: &[u8; 32]) -> Result<(), IdentityError> {
         let mut keys = self.retired_keys()?;
@@ -413,7 +413,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// RA21 (#793): a power loss while the history is written leaves a half line. The rotation still goes
+    /// (#793): a power loss while the history is written leaves a half line. The rotation still goes
     /// through, the replaced key stays known, and the half line is skipped.
     #[tokio::test]
     async fn a_cut_short_history_line_does_not_block_a_rotation() {

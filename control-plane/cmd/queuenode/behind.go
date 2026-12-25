@@ -30,6 +30,11 @@ func behindCheck(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 	bundles map[string]*queueregistry.Bundle, every time.Duration, out io.Writer, stop <-chan struct{}) {
 	sem := make(chan struct{}, behindMaxProbes)
 	var wg sync.WaitGroup
+	chains := 0
+	for _, b := range bundles {
+		chains += len(b.Policy.Producers)
+	}
+	every = behindPeriod(every, chains)
 	for _, b := range bundles {
 		for _, pub := range b.Policy.Producers {
 			id := compositesig.ShortID(pub)
@@ -68,6 +73,9 @@ func behindCheck(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 // probeBehind asks the peers for the entry after this replica's tip. When a quorum holds it, the repair for
 // the chain starts (the repair loop walks it).
 func probeBehind(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *repairWiring, queueID []byte, producer [32]byte, out io.Writer) {
+	if auto.Tracking(queueID, producer) {
+		return // already being repaired, or forked: it costs no probe
+	}
 	tip := store.Tip(queueID, producer)
 	r, err := wiring.repairer(store, queueID, producer)
 	if err != nil {
@@ -75,12 +83,34 @@ func probeBehind(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), queuenode.RepairPeerTimeout*2)
 	defer cancel()
-	held, err := r.Holders(ctx, queueID, producer, tip+1)
-	if err != nil || held < r.W {
+	held, absent, gone, err := r.HoldersVerdict(ctx, queueID, producer, tip+1)
+	if err != nil {
 		return
 	}
-	fmt.Fprintf(out, "queue repair: a quorum is ahead of this replica (sequence %d held by %d peers); repair starts\n", tip+1, held)
-	auto.NoteBehind(queueID, producer, tip)
+	if held >= r.W {
+		fmt.Fprintf(out, "queue repair: a quorum is ahead of this replica (sequence %d held by %d peers); repair starts\n", tip+1, held)
+		auto.NoteBehind(queueID, producer, tip)
+		return
+	}
+	// A quorum says the entry after the tip is not held, and one of them says it was removed by
+	// retention. The repair walk then reports the gap instead of the chain staying quiet.
+	if absent >= r.W && gone {
+		fmt.Fprintf(out, "queue repair: sequence %d is removed by retention on a quorum; the gap is reported\n", tip+1)
+		auto.NoteBehind(queueID, producer, tip)
+	}
+}
+
+// behindPeriod stretches the period with the number of chains. Each probe asks every peer once and takes up
+// to RepairPeerTimeout; behindMaxProbes run at a time. So a period holds about
+// period*behindMaxProbes/RepairPeerTimeout probes, and the calls to one peer stay at or below
+// 60*behindMaxProbes/RepairPeerTimeout a minute: 24 with two probes at a time, under the quarter of a peer's
+// 200 repair calls a minute that the probes may use.
+func behindPeriod(every time.Duration, chains int) time.Duration {
+	need := time.Duration(chains) * queuenode.RepairPeerTimeout / behindMaxProbes
+	if need > every {
+		return need
+	}
+	return every
 }
 
 // behindEnabled reads --behind-check-every: 0 turns the check off (as --sweep-every does), a negative value is

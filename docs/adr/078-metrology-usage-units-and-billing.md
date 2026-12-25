@@ -78,6 +78,19 @@ Item 2 of the settled decisions says the owner sets the epoch. This says how.
 - The Control Plane reads `OPENINFRA_METERING_EPOCH`, an RFC 3339 date in whole seconds. Empty, the default, leaves the epoch unset.
 - The first date is accepted only if it is not in the past. It is then stored in PostgreSQL, so that a restart after the date works.
 - A stored date is final. A Control Plane given another date, or none, refuses to start.
-- Replicas share the stored date: of two that start with different dates, one is refused.
+- Replicas share the stored date: of two that start with different dates, one is refused. The collector reads the stored date for each statement, so a replica that was started before the date was accepted prices from it too.
+- Anyone reads the accepted date at `GET /api/v1/metering/epoch`, and tenants also with their invoice lines (`metering_epoch`, `null` while unset). Usage before it is not priced and makes no invoice line. Marking such periods `metering_unavailable` (§4) is not built.
 
 Changing an accepted date changes what is billed. It needs a decision of the owner and a change of the stored row by hand.
+
+## Amendment 2: what a tenant sees when usage was not read (Proposed, 2026-12-25)
+
+§5 says both parties see any `metering_unavailable` period. Signed statements are never rewritten, so the Control Plane derives the mark when the tenant asks.
+
+`GET /api/v1/my/workloads/{workload_id}/usage` returns the workload's spans, oldest first:
+
+- `measured`: the counters billed for the span, and the invoice line if it was priced. A span with an invoice line is always `measured`. A counter that nothing measured is left out rather than shown as zero: storage and ingress, which no Agent measures yet, and memory when Docker gave no breakdown. A zero of CPU or egress is shown when memory was read;
+- `metering_unavailable`: no counter and no amount. It is the time before the first reading, a statement that added nothing, the time after the last reading of a stopped workload once the final statement window is over, and a running workload's time after two missed readings. Only time during which the workload ran counts, read from its event log as billing reads it.
+
+Limits: an egress of zero can also be a read that failed. An Agent that was restarted, or that could not read Docker for part of a span, can leave that part inside a `measured` span; the statement does not say so. Open point for the next statement version: a signed field saying that part of the span was not read. Providers have no account on the Control Plane, so they have no such view.
+

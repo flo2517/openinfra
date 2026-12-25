@@ -33,6 +33,7 @@ const (
 	policyFieldOwner             protowire.Number = 5
 	policyFieldProducer          protowire.Number = 6
 	policyFieldConsumer          protowire.Number = 7
+	policyFieldMaxBytes          protowire.Number = 8
 )
 
 // QueuePolicy is the queue's replication and retention policy (ADR-070: R=5,
@@ -49,10 +50,28 @@ type QueuePolicy struct {
 	Producers [][]byte
 	// Consumers are accounts that may receive and ack.
 	Consumers [][32]byte
+	// MaxBytes is the most the queue may hold on each replica, in bytes of stored entries. The owner states it
+	// in the signed policy, so it is committed on chain with the rest. A replica admits the queue only if it
+	// has room for it (the node's own settings), and it stays stated: there is no default size.
+	MaxBytes uint64
 }
 
 // MaxPolicyListLen bounds the producer and consumer lists.
 const MaxPolicyListLen = 64
+
+// QueueEntryStoredMaxBytes is the largest entry as the store keeps it: the body (256 KiB) with its header and
+// signatures.
+const QueueEntryStoredMaxBytes = 256<<10 + 16<<10
+
+// MinMaxBytes is the least size a queue may state: two entries more than its producers, so each producer keeps
+// its newest segment and there is still room for two entries.
+func (p QueuePolicy) MinMaxBytes() uint64 {
+	n := uint64(len(p.Producers))
+	if n < 1 {
+		n = 1
+	}
+	return (n + 2) * QueueEntryStoredMaxBytes
+}
 
 // Validate refuses a policy the queue could not honour: quorum above the
 // replication factor, or a zero count.
@@ -66,6 +85,10 @@ func (p QueuePolicy) Validate() error {
 		return errors.New("retention must be at least 1 day")
 	case p.MaxReceives == 0:
 		return errors.New("max receives must be at least 1")
+	case p.MaxBytes == 0:
+		return errors.New("max bytes must be set: the owner states how much the queue may hold on each replica")
+	case p.MaxBytes < p.MinMaxBytes():
+		return fmt.Errorf("max bytes must hold two entries more than the producers it lists, each of the largest size as stored (at least %d bytes): a queue that smaller could fill and never free space", p.MinMaxBytes())
 	case p.Owner == ([32]byte{}):
 		return errors.New("owner must be set")
 	case len(p.Producers) == 0 || len(p.Producers) > MaxPolicyListLen:
@@ -139,6 +162,8 @@ func CanonicalPolicy(p QueuePolicy) ([]byte, error) {
 		out = protowire.AppendTag(out, f.num, protowire.VarintType)
 		out = protowire.AppendVarint(out, uint64(f.val))
 	}
+	out = protowire.AppendTag(out, policyFieldMaxBytes, protowire.VarintType)
+	out = protowire.AppendVarint(out, p.MaxBytes)
 	out = protowire.AppendTag(out, policyFieldOwner, protowire.BytesType)
 	out = protowire.AppendBytes(out, p.Owner[:])
 	for _, pub := range sortedCopy(p.Producers) {
@@ -245,6 +270,17 @@ func ParsePolicyList(text string) (QueuePolicy, error) {
 				return p, fmt.Errorf("policy line %d: consumer %w", n+1, err)
 			}
 			p.Consumers = append(p.Consumers, id)
+			continue
+		case "max_bytes":
+			v, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return p, fmt.Errorf("policy line %d: %w", n+1, err)
+			}
+			if seen[key] {
+				return p, fmt.Errorf("policy key %s given twice", key)
+			}
+			seen[key] = true
+			p.MaxBytes = v
 			continue
 		case "owner":
 			id, err := decodeHex32Strict(value)

@@ -968,14 +968,16 @@ type KeepDataStop struct {
 	// TenantAsked: the tenant asked for the stop, before or after the failure,
 	// so its data goes with it.
 	TenantAsked bool
+	// LeaseID is the lease the Agent is told to stop under, "" without one.
+	LeaseID string
 }
 
 // ListKeepDataStops returns those providers' stops, at most perProvider of each,
 // the least recently tried first.
 func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs []string, perProvider int) ([]KeepDataStop, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id::text, provider_id, tenant_asked FROM (
-			SELECT workload_id, provider_id, keep_data_stop_due_at, stop_request_id IS NOT NULL AS tenant_asked,
+		SELECT workload_id::text, provider_id, tenant_asked, COALESCE(lease_id::text, '') FROM (
+			SELECT workload_id, provider_id, lease_id, keep_data_stop_due_at, stop_request_id IS NOT NULL AS tenant_asked,
 			       row_number() OVER (PARTITION BY provider_id ORDER BY keep_data_stop_due_at) AS place
 			FROM workloads
 			WHERE keep_data_stop_due_at IS NOT NULL AND provider_id = ANY($1)
@@ -989,7 +991,7 @@ func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs 
 	var stops []KeepDataStop
 	for rows.Next() {
 		var stop KeepDataStop
-		if err := rows.Scan(&stop.WorkloadID, &stop.ProviderID, &stop.TenantAsked); err != nil {
+		if err := rows.Scan(&stop.WorkloadID, &stop.ProviderID, &stop.TenantAsked, &stop.LeaseID); err != nil {
 			return nil, err
 		}
 		stops = append(stops, stop)

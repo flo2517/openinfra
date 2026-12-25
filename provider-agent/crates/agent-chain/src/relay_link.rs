@@ -752,7 +752,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_link_gets_the_whole_table_then_only_changes() {
         let setup = setup(me());
-        setup.link.set(line(9, 7)).unwrap();
+        let held = line(9, 7);
+        setup.link.set(held.clone()).unwrap();
         setup.link.set(line(9, 8)).unwrap();
         assert_eq!(setup.link.endpoint(9), None, "no relay holds it yet");
 
@@ -764,8 +765,9 @@ mod tests {
             setup.link.endpoint(9),
             Some(("203.0.113.7:20443".to_owned(), 8080))
         );
-        // A line already held is not sent again: the next frame is the removal.
-        setup.link.set(line(9, 7)).unwrap();
+        // A line already held is not sent again: the next frame is the removal. The same line, not
+        // a new one: its expiry follows the clock, and a second may have passed.
+        setup.link.set(held).unwrap();
         setup.link.remove(9, [7; 32]);
         let next = frame(&mut relay).await.unwrap();
         assert_eq!(next["op"], "remove");

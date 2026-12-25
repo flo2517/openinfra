@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/openinfra/network/internal/queuereplica"
 	"io"
 	"net/http"
 	"os"
@@ -80,6 +81,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	behindEvery := fs.Duration("behind-check-every", behindCheckEvery, "how often each queue asks its peers whether a quorum is ahead of this replica; a test shortens it")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
+	maxQueueBytes := fs.Int64("max-queue-bytes", 1<<30, "the most this node accepts for one queue; a queue whose owner states more is refused at admission")
+	maxTotalBytes := fs.Int64("max-total-bytes", 8<<30, "the most this node accepts for all queues together, counting what it has promised")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")
 	stateDir := fs.String("state-dir", "", "the node's state directory, apart from --store-dir (required when signing)")
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
@@ -199,11 +202,29 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
+		MaxQueueBytes: *maxQueueBytes, MaxTotalBytes: *maxTotalBytes,
 	})
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	// The node promises each queue its owner's size before it serves anything: a queue that does not fit is a
+	// refusal at start, named, not a queue that fails later in the middle of its life.
+	// A queue that does not fit is not served, and the others are: it is named in the log and left out of the
+	// repair and the behind check. A queue this node already holds entries for stays open for reads and
+	// acknowledgements, and refuses new entries, when the settings were lowered.
+	for qhex, b := range bundleByQueue {
+		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
+		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
+		if err != nil {
+			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)
+			delete(bundleByQueue, qhex)
+			continue
+		}
+		if closed {
+			fmt.Fprintf(out, "queue %s is over this node's settings: reads and acks continue, new entries are refused\n", qhex)
+		}
+	}
 	if err := node.Start(); err != nil {
 		return err
 	}
@@ -233,8 +254,17 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		go sweepLoop(store, *sweepEvery, out, stop)
 	}
 	if tlsSt != nil && signerAll != nil {
+		// a renewal gets the start's check, under the provider's present key at the finalized head.
+		verify := func(c queuereplica.Certificate) error {
+			pk, err := presentKey(context.Background(), provider)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errKeyUnread, err)
+			}
+			return queuereplica.Verify(c, genesis, provider, pk, time.Now())
+		}
 		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
-			logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+			logf:   func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
+			verify: verify}
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop

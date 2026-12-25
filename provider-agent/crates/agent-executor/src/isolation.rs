@@ -128,7 +128,7 @@ pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
     ruleset_for_vms(allow, dns, None)
 }
 
-/// VH16: `vm_uids` is the id range the VMs' VMMs run as. A VMM runs on the host, so the workload
+/// `vm_uids` is the id range the VMs' VMMs run as. A VMM runs on the host, so the workload
 /// rules for containers do not cover it: its own traffic is refused by uid. A guest reaches the host
 /// only through its tap, which the forward and input rules already refuse.
 pub fn ruleset_for_vms(allow: &[Cidr], dns: &[IpAddr], vm_uids: Option<(u32, u32)>) -> String {
@@ -288,7 +288,7 @@ mod tests {
 mod vm_uid_tests {
     use super::*;
 
-    // VH16: the VMMs' uid range is refused on the output chain; without the range there is no such chain.
+    // the VMMs' uid range is refused on the output chain; without the range there is no such chain.
     #[test]
     fn the_vm_uid_range_is_refused_on_output_and_absent_without_it() {
         let with = ruleset_for_vms(&[], &[], Some((1_500_000_000, 1_500_000_063)));
@@ -297,5 +297,144 @@ mod vm_uid_tests {
             with.contains("meta skuid 1500000000-1500000063 reject with icmpx admin-prohibited")
         );
         assert!(!ruleset(&[], &[]).contains("chain output"));
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.address, self.prefix)
+    }
+}
+
+/// The environment variable that names the file the applied allow list is saved in.
+pub const ALLOW_FILE_ENV: &str = "OPENINFRA_AGENT_ISOLATION_ALLOW_FILE";
+
+/// Where the list the shared table was last applied with is saved, unless the environment says
+/// otherwise. `network-policy apply` writes it; the Agent reads it to load the table again.
+pub fn allow_file() -> std::path::PathBuf {
+    std::env::var(ALLOW_FILE_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/openinfra-vm/isolation-allow.json"))
+}
+
+/// Saves the list a table was applied with: written whole to a file of its own, owner-only, then
+/// renamed into place, so a reader sees the old list or the new one, never a part.
+pub fn save_allow(path: &std::path::Path, allow: &[Cidr]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let text = serde_json::json!({
+        "allow": allow.iter().map(|cidr| cidr.to_string()).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the allow file has no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Reads the saved list. The file must be a plain file, owned by `owner` when one is given, and
+/// not writable by group or others: anything else is refused, and the table is not loaded again
+/// with a list nobody can vouch for.
+pub fn load_allow(path: &std::path::Path, owner: Option<u32>) -> Result<Vec<Cidr>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("the allow file {} cannot be read: {error}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "the allow file {} is not a plain file",
+            path.display()
+        ));
+    }
+    if let Some(owner) = owner {
+        if meta.uid() != owner {
+            return Err(format!(
+                "the allow file {} is not owned by uid {owner}",
+                path.display()
+            ));
+        }
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "the allow file {} is writable by group or others",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("the allow file {} cannot be read: {error}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("the allow file is not JSON: {error}"))?;
+    let entries = value
+        .get("allow")
+        .and_then(|entries| entries.as_array())
+        .ok_or_else(|| "the allow file has no `allow` list".to_string())?;
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .ok_or_else(|| "an allow entry is not text".to_string())
+                .and_then(|text| text.parse::<Cidr>())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod allow_file_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_list_reads_back_whole() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("allow.json");
+        let allow: Vec<Cidr> = vec![
+            "10.1.0.0/16".parse().expect("cidr"),
+            "192.168.1.20/32".parse().expect("cidr"),
+        ];
+        save_allow(&path, &allow).expect("save");
+        let back = load_allow(&path, None).expect("load");
+        assert_eq!(
+            back.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+            vec!["10.1.0.0/16", "192.168.1.20/32"]
+        );
+    }
+
+    #[test]
+    fn a_file_writable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("allow.json");
+        save_allow(&path, &[]).expect("save");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        assert!(load_allow(&path, None).is_err());
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_saved_list_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("allow.json");
+        std::fs::write(&path, "{\"allow\": [\"10.0.0.0/8; flush ruleset\"]}").expect("write");
+        assert!(load_allow(&path, None).is_err());
+        std::fs::write(&path, "not json").expect("write");
+        assert!(load_allow(&path, None).is_err());
+    }
+
+    #[test]
+    fn a_file_with_another_owner_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("allow.json");
+        save_allow(&path, &[]).expect("save");
+        assert!(load_allow(&path, Some(u32::MAX)).is_err());
     }
 }
