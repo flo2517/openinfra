@@ -150,6 +150,12 @@ row providers "PASS: five pull-mode Agents joined, each in its own zone, with it
 
 # Row: leases. One tiny workload per zone, from the owner's wallet, with its escrow funded. The lease id printed by
 # submit is the lease the replicas file names. Each lease must be on its own provider and be running there.
+# workload_active_on <provider id> <workload id>: true when the Agent's heartbeat lists the workload as using capacity.
+# A function, not a bash -c string: agent_active_workloads exists only in this shell (as suite 112's runs_on_agent).
+workload_active_on() {
+  agent_active_workloads "$1" 2>/dev/null | grep -qxF "$2"
+}
+
 # diagnose_inactive <provider index> <workload id>: what the Agent logged, what Docker holds, and what the heartbeat
 # payload lists. Prints no secrets: only log lines that name the workload or a warning or an error, and counts.
 diagnose_inactive() {
@@ -190,7 +196,7 @@ for i in $(seq 1 "$replicas"); do
     bash -c "grep 'pull-path deploy succeeded from a verified tenant-signed spec' '$dir/start.log' | grep -qF '$wid'" \
     || fail "provider $i: workload $wid did not deploy (lease ${leases[$i]}, provider ${accounts[$i]}; see $dir/start.log)"
   if ! wait_until 120 3 "provider $i: workload $wid active on its Agent" \
-      bash -c "agent_active_workloads '${provider_ids[$i]}' 2>/dev/null | grep -qxF '$wid'"; then
+      workload_active_on "${provider_ids[$i]}" "$wid"; then
     diagnose_inactive "$i" "$wid"
     fail "provider $i: workload $wid is not active on its Agent (lease ${leases[$i]})"
   fi
