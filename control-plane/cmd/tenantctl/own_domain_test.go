@@ -169,6 +169,7 @@ type fakeOwnChain struct {
 	account [32]byte
 	present [32]byte
 	leases  map[uint64]bool
+	readErr error // when set, every chain read fails with it
 }
 
 func (c *fakeOwnChain) ReadHead(context.Context) (string, error) { return "0xhead", nil }
@@ -176,6 +177,9 @@ func (c *fakeOwnChain) HeaderNumberAt(context.Context, string) (uint64, error) {
 	return c.number, nil
 }
 func (c *fakeOwnChain) FinalizedLeaseFactsAt(_ context.Context, _ string, lease uint64) (blockchainbridge.LeaseFacts, bool, error) {
+	if c.readErr != nil {
+		return blockchainbridge.LeaseFacts{}, false, c.readErr
+	}
 	if !c.leases[lease] {
 		return blockchainbridge.LeaseFacts{}, false, nil
 	}
@@ -226,7 +230,7 @@ func newOwnTestRig(t *testing.T) *ownTestRig {
 	copy(r.chain.account[:], key1.PublicKey()[:32])
 	copy(r.chain.present[:], key1.PublicKey()[:32])
 	var live = func(uint64) bool { return true }
-	table := ownname.NewTable(100, 100, 100, "gateway.test", live, func(string) {})
+	table := ownname.NewTable(100, 100, 100, "gateway.test", live, func(string, uint64) {})
 	in, err := gateway.NewOwnIntake(gateway.OwnIntakeConfig{
 		Enabled:    true,
 		Gateway:    r.gateway,

@@ -614,9 +614,11 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 		return http.StatusServiceUnavailable
 	}
 	// DN31: at most maxOwnDeclsPerName leases per name and ownname.MaxNamesPerLease names per lease.
+	// The name bound counts this account's own entries only; another account's closed or
+	// pending entries for the same name must not stop a move.
 	perName, perLease := 0, 0
 	for _, x := range in.decls {
-		if x.Name == d.FullName {
+		if x.Name == d.FullName && x.Account == acc {
 			perName++
 		}
 		if x.Lease == d.Lease {

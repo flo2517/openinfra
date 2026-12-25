@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/openinfra/network/internal/gateway"
@@ -15,12 +16,15 @@ import (
 // one is a DNS over TLS endpoint ("addr@server-name") or a DNS over HTTPS URL. The endpoints
 // are fixed here, never learned from the network, and they must be three different ones.
 //
-// DN50: the three must be run by three different operators. The operator of a host comes from
-// the built-in list, or from --own-operator host=name; a resolver with no operator is refused.
+// The three must be run by three different operators. The operator of a resolver comes from
+// the built-in list (by its address or its server name), or from --own-operator host=name for a
+// host the list does not know. The built-in name wins over --own-operator, the server name
+// counts as much as the address, and two resolvers in one registered domain are refused.
 func ownResolvers(dot, doh, declared []string) ([]ownname.Querier, error) {
 	var out []ownname.Querier
 	var ops []string
-	seen := map[string]bool{}
+	seenEndpoint := map[string]bool{}
+	seenDomain := map[string]bool{}
 	named := map[string]string{}
 	for _, v := range declared {
 		host, op, ok := strings.Cut(v, "=")
@@ -29,30 +33,72 @@ func ownResolvers(dot, doh, declared []string) ([]ownname.Querier, error) {
 		}
 		named[strings.ToLower(host)] = strings.TrimSpace(op)
 	}
-	operatorFor := func(host string) (string, error) {
+	// operatorOf: a built-in operator for the host or the server name wins; the two must agree.
+	operatorOf := func(host, server string) (string, error) {
+		builtin, hasBuiltin := ownname.OperatorOf(host)
+		if byName, ok := ownname.OperatorOf(server); ok {
+			if hasBuiltin && byName != builtin {
+				return "", errors.New("resolver " + host + " and server name " + server + " belong to different built-in operators")
+			}
+			builtin, hasBuiltin = byName, true
+		}
+		if hasBuiltin {
+			if op, ok := named[strings.ToLower(host)]; ok && op != builtin {
+				return "", errors.New("--own-operator " + host + "=" + op + " cannot change the built-in operator " + builtin)
+			}
+			return builtin, nil
+		}
 		if op, ok := named[strings.ToLower(host)]; ok {
 			return op, nil
 		}
-		if op, ok := ownname.OperatorOf(host); ok {
-			return op, nil
-		}
 		return "", errors.New("resolver " + host + " has no known operator: name it with --own-operator " + host + "=<name>")
+	}
+	// domainOf is the registered domain of a server name, approximated by its last two labels.
+	domainOf := func(server string) string {
+		if ip := net.ParseIP(server); ip != nil {
+			return ip.String()
+		}
+		labels := strings.Split(strings.ToLower(strings.TrimSuffix(server, ".")), ".")
+		if len(labels) <= 2 {
+			return strings.Join(labels, ".")
+		}
+		return strings.Join(labels[len(labels)-2:], ".")
+	}
+	claimDomain := func(server string) error {
+		d := domainOf(server)
+		if seenDomain[d] {
+			return errors.New("two own-domain resolvers share the registered domain " + d + ": they need three different operators")
+		}
+		seenDomain[d] = true
+		return nil
 	}
 	for _, v := range dot {
 		addr, server, ok := strings.Cut(v, "@")
 		if !ok || addr == "" || server == "" {
 			return nil, errors.New("--own-dot needs addr:port@server-name")
 		}
-		if seen[addr] {
-			return nil, errors.New("the own-domain resolvers must be three different endpoints")
-		}
-		seen[addr] = true
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, errors.New("--own-dot needs addr:port@server-name")
 		}
-		op, err := operatorFor(host)
+		portNum, err := strconv.Atoi(port)
+		if err != nil || portNum <= 0 || portNum > 65535 {
+			return nil, errors.New("--own-dot needs addr:port@server-name")
+		}
+		// The parsed endpoint: 0853 and 853 are one port, 1.1.1.1 and 01.1.1.1 are not both allowed.
+		key := strings.ToLower(host) + ":" + strconv.Itoa(portNum)
+		if ip := net.ParseIP(host); ip != nil {
+			key = ip.String() + ":" + strconv.Itoa(portNum)
+		}
+		if seenEndpoint[key] {
+			return nil, errors.New("the own-domain resolvers must be three different endpoints")
+		}
+		seenEndpoint[key] = true
+		op, err := operatorOf(host, server)
 		if err != nil {
+			return nil, err
+		}
+		if err := claimDomain(server); err != nil {
 			return nil, err
 		}
 		ops = append(ops, op)
@@ -62,16 +108,20 @@ func ownResolvers(dot, doh, declared []string) ([]ownname.Querier, error) {
 		if !strings.HasPrefix(u, "https://") {
 			return nil, errors.New("--own-doh needs an https URL")
 		}
-		if seen[u] {
-			return nil, errors.New("the own-domain resolvers must be three different endpoints")
-		}
-		seen[u] = true
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Hostname() == "" {
 			return nil, errors.New("--own-doh needs an https URL")
 		}
-		op, err := operatorFor(parsed.Hostname())
+		key := strings.ToLower(u)
+		if seenEndpoint[key] {
+			return nil, errors.New("the own-domain resolvers must be three different endpoints")
+		}
+		seenEndpoint[key] = true
+		op, err := operatorOf(parsed.Hostname(), parsed.Hostname())
 		if err != nil {
+			return nil, err
+		}
+		if err := claimDomain(parsed.Hostname()); err != nil {
 			return nil, err
 		}
 		ops = append(ops, op)
