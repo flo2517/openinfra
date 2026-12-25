@@ -769,6 +769,14 @@ start_provider_agent() {
       || { log "config.yaml: chain_spec_path was not set"; return 1; }
   fi
 
+  # A suite whose Agent pulls its work from a mailbox names it here (ADR-045 section 4), as
+  # start_chain_mode_agent takes it.
+  if [[ -n "${E2E_AGENT_MAILBOXES:-}" ]]; then
+    sed -i "s|^  mailboxes: \[\]$|  mailboxes: [${E2E_AGENT_MAILBOXES}]|" "$work_dir/config.yaml"
+    grep -q "^  mailboxes: \[${E2E_AGENT_MAILBOXES}\]$" "$work_dir/config.yaml" \
+      || { log "config.yaml: mailboxes was not set to ${E2E_AGENT_MAILBOXES}"; return 1; }
+  fi
+
   eval "$(agent_server_tls_env)"
   # The sed edits above replace config.yaml as the runner, so it belongs to the runner again: hand it
   # to root once more, before the wrapped start.

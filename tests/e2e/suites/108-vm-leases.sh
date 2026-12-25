@@ -71,9 +71,26 @@ register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2
 # --- row 1: one host Agent, VM option on, joined like any provider ------------------------------
 export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE"
 agent_dir="$test_dir/vm-agent"
-provider_id="$(start_provider_agent "$agent_dir" 18108)" \
+# Pull mode, as suite 110 runs its Agents and as the product defaults to: the Agent publishes its
+# offer on chain and takes its leases from the mailbox the tenant names. Its chain spec is the dev
+# chain's, exported as suite 110 does.
+ensure_chainverify_tool || fail "row 1: the chainverify tool cannot be built"
+peer_id="$(blockchain_node_peer_id)" || fail "row 1: cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
+  || fail "row 1: chain spec export failed"
+provider_id="$(E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" E2E_AGENT_MAILBOXES="http://127.0.0.1:${mailbox_port}" \
+  start_provider_agent "$agent_dir" 18108)" \
   || { tail -60 "$agent_dir/start.log" >&2 2>/dev/null || true; fail "row 1: the host Agent did not join"; }
 log "row 1: the host Agent joined as provider $provider_id with the VM option on"
+# The offer is on chain before any lease is submitted (as suite 110 waits for it).
+agent_account="$(cd "$agent_dir" && ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" account)" \
+  || fail "row 1: agent-cli account failed"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1: the Agent's account is not 64 hex: '$agent_account'"
+wait_until_reporting 180 5 "the VM host's on-chain resource offer" --fatal 3 -- \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" \
+  || fail "row 1: the on-chain resource offer never landed (account $agent_account)"
+log "row 1: the offer of account $agent_account is on chain"
 
 dump_isolation "before row 2"
 # --- row 2: the plain VM start through the tenant's signed lease --------------------------------
@@ -104,11 +121,43 @@ lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 log "row 2: the VM is submitted on lease $lease"
 
 vm_running() {
-  sudo pgrep -f 'cloud-hypervisor' >/dev/null 2>&1
+  sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1
 }
 wait_until 600 15 "the VMM of lease $lease runs" vm_running \
   || { tail -80 "$agent_dir/start.log" >&2 || true; fail "row 2: no VMM runs for lease $lease"; }
 log "row 2: a cloud-hypervisor process runs for the VM"
+
+# --- row 2b: the VM's rule stays in its own table through the watcher's reloads ------------------
+# Security's three cases: a watcher with no range, a watcher with another range, and an nft that
+# fails on `list`. Each runs for a while with the VM running; the VM's rule must be there at every
+# second, and the VMM must keep running.
+vm_table="openinfra_vm_61000_61063"
+vm_rule_seen() {
+  sudo -n nft list table inet "$vm_table" 2>/dev/null | grep -q 'meta skuid 61000-61063'
+}
+watch_keeps_the_rule() {  # watch_keeps_the_rule <label> <seconds> <env assignments...> -- runs the watcher
+  local label="$1" seconds="$2"; shift 2
+  local watch_log="$test_dir/watch-$label.log" i
+  sudo -E env "$@" "$E2E_BIN_DIR/agent-cli" network-policy apply --allow 10.0.0.0/8 --watch 2 \
+    >"$watch_log" 2>&1 &
+  for i in $(seq 1 "$seconds"); do
+    vm_rule_seen || { sudo pkill -f 'network-polic[y] apply --allow 10.0.0.0/8 --watch 2' || true; fail "row 2b ($label): the VM rule was missing at second $i (see $watch_log)"; }
+    vm_running || { sudo pkill -f 'network-polic[y] apply --allow 10.0.0.0/8 --watch 2' || true; fail "row 2b ($label): the VMM stopped at second $i"; }
+    sleep 1
+  done
+  sudo pkill -f 'network-polic[y] apply --allow 10.0.0.0/8 --watch 2' || true
+  sleep 1
+  log "row 2b ($label): the VM rule and the VMM held for ${seconds}s"
+}
+watch_keeps_the_rule "no-range" 20 -u OPENINFRA_AGENT_VM_ID_RANGE
+watch_keeps_the_rule "other-range" 20 OPENINFRA_AGENT_VM_ID_RANGE=61064-61127
+# An nft that fails on `list`: the watcher's own listing fails, and it must not drop the VM rule.
+nft_shim="$test_dir/nft-shim"
+mkdir -p "$nft_shim"
+real_nft="$(command -v nft)"
+printf '#!/bin/bash\nif [[ "$1" == "list" ]]; then exit 1; fi\nexec %s "$@"\n' "$real_nft" >"$nft_shim/nft"
+chmod +x "$nft_shim/nft"
+watch_keeps_the_rule "list-fails" 20 OPENINFRA_AGENT_VM_ID_RANGE=61000-61063 "PATH=$nft_shim:$PATH"
 
 # --- row 3: the tenant's signed stop; no VMM is left --------------------------------------------
 stop_out="$test_dir/tenant-stop.out"
@@ -121,8 +170,24 @@ set +e
 stop_rc=$?
 set -e
 [[ "$stop_rc" == "0" ]] || { cat "$stop_out" >&2; fail "row 3: the tenant's stop did not complete (rc=$stop_rc)"; }
-no_vmm() { ! sudo pgrep -f 'cloud-hypervisor' >/dev/null 2>&1; }
+no_vmm() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
 wait_until 300 10 "no VMM is left after lease $lease" no_vmm \
   || { tail -80 "$agent_dir/start.log" >&2 || true; fail "row 3: a VMM is still running after the stop"; }
 log "row 3: the stop completed and no VMM is left"
 log "suite 108 first run: rows 0 to 3 passed"
+
+# --- row 4: with VMs off and no VMM running, a start removes this host's VM tables -------------
+sudo -n pkill -f "agent-cl[i] start" || true
+no_agent_running() { ! sudo pgrep -f "agent-cl[i] start" >/dev/null 2>&1; }
+wait_until 30 2 "the VM host's Agent has stopped" no_agent_running \
+  || fail "row 4: the VM host's Agent did not stop"
+off_dir="$test_dir/off-agent"
+off_provider="$(E2E_AGENT_WRAPPER= OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" \
+  start_provider_agent "$off_dir" 18109)" \
+  || { tail -60 "$off_dir/start.log" >&2 2>/dev/null || true; fail "row 4: the VM-off Agent did not join"; }
+if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
+  sudo -n nft list tables >&2
+  fail "row 4: a VM table is still loaded after a start with VMs off"
+fi
+log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
+
