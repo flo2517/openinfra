@@ -169,7 +169,8 @@ declare_until_204() {
       --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" && rc=0 || rc=$?
     declare_last_out="$out"
     if [[ "$rc" == 0 ]] && grep -q 'gateway answered 204' <<<"$out"; then return 0; fi
-    if [[ "$rc" == 0 ]] && grep -q 'gateway answered 202' <<<"$out"; then
+    # 202 exits 8 once the tool's PR for its own code is in; 0 is the older behaviour.
+    if { [[ "$rc" == 0 ]] || [[ "$rc" == 8 ]]; } && grep -q 'gateway answered 202' <<<"$out"; then
       txt="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$out" | head -1)"
       [[ -n "$txt" ]] || return 1
       own_publish_txt "_openinfra.$name." "$txt" || return 1
