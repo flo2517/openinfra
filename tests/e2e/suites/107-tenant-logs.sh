@@ -121,6 +121,14 @@ row() {
   fi
 }
 
+# stop_log_agent: the log Agent exits and releases its state before anything else touches it.
+stop_log_agent() {
+  local pid
+  pid="$(cat "$log_pid_file" 2>/dev/null)" || return 1
+  kill "$pid" 2>/dev/null || true
+  wait_until 60 1 "the log Agent to exit" bash -c "! kill -0 $pid 2>/dev/null" || return 1
+}
+
 row1_submit_with_logs() {
   # `tenantctl submit --logs` with the switch on for this command only. Its lease number is saved for row 2.
   local dir="$test_dir/row1" workload_id salt out lease copy
@@ -154,7 +162,7 @@ read_logs() {
   local out="$1" lease
   shift
   lease="$(cat "$test_dir/row1.lease" 2>/dev/null)" || { log "no lease from row 1"; return 1; }
-  tenantctl logs --lease "$lease" --record "$test_dir/row1/logs-record-"*.json --chain "$chain" \
+  "$tenantctl" logs --lease "$lease" --record "$test_dir/row1/logs-record-"*.json --chain "$chain" \
     --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
     --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
     "$@" >"$out" 2>&1
@@ -195,10 +203,7 @@ row3_storage_node_down() {
 
 row4_agent_restart() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
-  local pid
-  pid="$(cat "$log_pid_file" 2>/dev/null)" || { log "row 4: the log Agent has no pid"; return 1; }
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
   launch_agent "$log_dir" "$log_pid_file" || { log "row 4: could not restart the log Agent"; return 1; }
   sleep 20
   read_logs "$test_dir/row4.out" || { cat "$test_dir/row4.out" >&2; return 1; }
@@ -214,6 +219,7 @@ row5_key_rotation() {
   # accepts the changed key only with the statement kept from before the rotation.
   local rotate_out
   cp "$test_dir/statement" "$test_dir/statement-old" || return 1
+  stop_log_agent || { log "row 5: the log Agent did not stop before the rotation"; return 1; }
   rotate_out="$(cd "$log_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_BIN_DIR/agent-cli" rotate-key 2>&1)" \
     || { echo "$rotate_out" >&2; log "row 5: rotate-key failed"; return 1; }
   grep -q "^Rotated: the provider account" <<<"$rotate_out" \
@@ -223,6 +229,7 @@ row5_key_rotation() {
       --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
     --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
+  launch_agent "$log_dir" "$log_pid_file" || { log "row 5: the rotated log Agent did not start"; return 1; }
   read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
