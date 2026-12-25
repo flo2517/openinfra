@@ -78,10 +78,11 @@ impl HttpsImageFetcher {
             .await
             .map_err(|error| ExecutorError::Engine(format!("resolving {host}: {error}")))?
             .collect();
-        let chosen = addresses
-            .first()
-            .copied()
-            .ok_or_else(|| ExecutorError::Engine(format!("resolving {host}: no address")))?;
+        if addresses.is_empty() {
+            return Err(ExecutorError::Engine(format!(
+                "resolving {host}: no address"
+            )));
+        }
         if !self.allow_internal
             && addresses
                 .iter()
@@ -91,13 +92,23 @@ impl HttpsImageFetcher {
                 "vm_image_url {host} resolves to an address inside the host's own networks"
             )));
         }
+        Self::client_for(&host, &addresses)
+    }
+
+    /// A client that dials the host at these addresses, in order, and never resolves it again:
+    /// the addresses are the ones checked above. A first address that is unreachable (an IPv6
+    /// one on a host with no IPv6 route, for example) falls through to the next, as curl's does.
+    fn client_for(
+        host: &str,
+        addresses: &[std::net::SocketAddr],
+    ) -> Result<reqwest::Client, ExecutorError> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(IMAGE_FETCH_TIMEOUT)
             // A proxy from the environment would resolve the name again, outside this check.
             .no_proxy()
-            .resolve(&host, chosen)
+            .resolve_to_addrs(host, addresses)
             .build()
             .map_err(|error| ExecutorError::Engine(format!("building the image client: {error}")))
     }
@@ -503,6 +514,39 @@ mod tests {
         for text in ["93.184.216.34", "2606:4700::1111"] {
             assert!(!is_internal(text.parse().unwrap()), "{text} is public");
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_whose_first_address_is_unreachable_is_fetched_from_the_next() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // a port with nothing listening: the first address refuses the connection
+        let closed = {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        // the name is "images.test": its addresses are the two above, the unreachable one first
+        let client = HttpsImageFetcher::client_for("images.test", &[closed, live]).expect("client");
+        let response = client
+            .get("http://images.test/image.qcow2")
+            .send()
+            .await
+            .expect("the second address serves the fetch");
+        assert!(response.status().is_success(), "{}", response.status());
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"image");
     }
 
     #[tokio::test]

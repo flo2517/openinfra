@@ -51,6 +51,15 @@ impl ContainerEngine for GuardedEngine {
         container_id: &str,
         mounts: StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
+        // a container Docker itself reports as having no network (the one-shot setup run of a database)
+        // has no tenant network and no groups to give, so the hook has nothing to do for it. Any other
+        // container, or one whose network cannot be read, still needs the hook.
+        if matches!(
+            self.inner.network_mode(container_id).await.as_deref(),
+            Ok("none")
+        ) {
+            return self.inner.start(container_id, mounts).await;
+        }
         let Some(hook) = self.hook.as_ref() else {
             return Err(ExecutorError::Engine(
                 "no tenant security-group step is set: a managed database is not started"
@@ -58,7 +67,7 @@ impl ContainerEngine for GuardedEngine {
             ));
         };
         // Any failure after the call to start (Docker may have started the container) stops it again, so a
-        // container is never left running without its groups (DP55).
+        // container is never left running without its groups.
         hook.starting(container_id).await.map_err(|reason| {
             ExecutorError::Engine(format!("the start is not recorded: {reason}"))
         })?;
@@ -86,6 +95,18 @@ impl ContainerEngine for GuardedEngine {
 
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError> {
         self.inner.stop(container_id).await
+    }
+
+    async fn network_mode(&self, container_id: &str) -> Result<String, ExecutorError> {
+        self.inner.network_mode(container_id).await
+    }
+
+    async fn wait_exit(
+        &self,
+        container_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<i64>, ExecutorError> {
+        self.inner.wait_exit(container_id, timeout).await
     }
 
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -126,6 +147,10 @@ impl ContainerEngine for GuardedEngine {
 
     async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         self.inner.image_user_uid(image, user).await
+    }
+
+    async fn image_user_gid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        self.inner.image_user_gid(image, user).await
     }
 
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
@@ -244,6 +269,14 @@ mod tests {
             }
             Ok(())
         }
+        async fn network_mode(&self, id: &str) -> Result<String, ExecutorError> {
+            Ok(if id.starts_with("setup") {
+                "none"
+            } else {
+                "bridge"
+            }
+            .into())
+        }
         async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
             self.calls.lock().unwrap().push("stop".into());
             Ok(())
@@ -349,7 +382,7 @@ mod tests {
         assert_eq!(log.calls(), ["owe", "start", "inspect", "groups", "stop"]);
     }
 
-    /// DP71: the groups are owed before the container starts, so a start that Docker cannot answer for runs
+    /// the groups are owed before the container starts, so a start that Docker cannot answer for runs
     /// with a record that says its groups are owed.
     #[tokio::test]
     async fn dp71_the_owed_groups_are_recorded_before_the_container_starts() {
@@ -359,7 +392,7 @@ mod tests {
         assert_eq!(log.calls(), ["owe", "start", "inspect", "groups"]);
     }
 
-    /// DP71: a start whose groups are not owed on record starts nothing.
+    /// a start whose groups are not owed on record starts nothing.
     #[tokio::test]
     async fn dp71_an_owed_step_that_fails_starts_nothing() {
         let log = Arc::new(Recording::default());
@@ -377,7 +410,7 @@ mod tests {
         );
     }
 
-    /// DP55: an inspect that fails after the start leaves the container stopped, with no groups.
+    /// an inspect that fails after the start leaves the container stopped, with no groups.
     #[tokio::test]
     async fn dp55_a_failed_inspect_after_the_start_stops_the_container() {
         let log = failing(false, true);
@@ -391,7 +424,7 @@ mod tests {
         assert!(!log.calls().contains(&"groups".to_string()));
     }
 
-    /// DP55: a start that errors after Docker started the container leaves it stopped.
+    /// a start that errors after Docker started the container leaves it stopped.
     #[tokio::test]
     async fn dp55_a_failed_start_after_docker_started_stops_the_container() {
         let log = failing(true, false);
@@ -412,5 +445,26 @@ mod tests {
         engine.start("c", StartMounts::NoVolumes).await.unwrap();
         let groups = log.calls().iter().filter(|c| *c == "groups").count();
         assert_eq!(groups, 2);
+    }
+
+    /// through the real wrapper with no hook, a container Docker reports as having no network starts;
+    /// a container on a network is still refused without the hook.
+    #[tokio::test]
+    async fn a_setup_run_with_no_network_starts_without_the_hook_and_a_server_does_not() {
+        let log = Arc::new(Recording::default());
+        let engine = GuardedEngine::new(log.clone(), None);
+        engine
+            .start("setup-1", StartMounts::Volumes(&[]))
+            .await
+            .expect("a run Docker reports as having no network starts");
+        assert!(
+            engine
+                .start("c-1", StartMounts::Volumes(&[]))
+                .await
+                .is_err(),
+            "a container on a network is refused without the hook"
+        );
+        let starts = log.calls().iter().filter(|c| c.as_str() == "start").count();
+        assert_eq!(starts, 1, "only the setup run reached the engine's start");
     }
 }
