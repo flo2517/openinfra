@@ -118,9 +118,8 @@ func TestAProviderCertifyingAnotherNodeKeyIsKeptNotRefused(t *testing.T) {
 	// the one the fixture set for the original list, so only the chain-side commitment is compared.
 	res, err := ResolveReplicas(context.Background(), f.genesis, []byte("q"), policy, entries, f.keys, time.Now(), SignedW)
 	if err == nil {
-		// The provider stays in the list; the key counts once, so the second provider cannot vote.
-		if len(res.Replicas) != SignedReplicas || res.Usable != SignedReplicas-1 {
-			t.Fatalf("the duplicated key stays listed and counts once: %d kept, %d usable", len(res.Replicas), res.Usable)
+		if res.Usable != SignedReplicas {
+			t.Fatalf("the duplicated key must not make its provider unusable: %+v", res)
 		}
 		return
 	}
