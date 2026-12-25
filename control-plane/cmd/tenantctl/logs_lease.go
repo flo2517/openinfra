@@ -124,6 +124,12 @@ func runLogsLease(args []string) error {
 	rootPath := flags.String("root", "", "the tenant's secrets root file")
 	keyPath := flags.String("key", "", "the wallet seed file, for the storage client key")
 	strict := flags.Bool("strict", false, "exit 6 when a node did not answer (incomplete)")
+	statementPath := flags.String("statement", "", "the provider's key statement file")
+	pinPath := flags.String("pin", "", "the file that pins each provider's key per chain, on first use")
+	oldStatements := flags.String("old-statement", "", "key statements the provider signed under earlier key counters, comma-separated")
+	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore")
+	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
+	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -176,7 +182,15 @@ func runLogsLease(args []string) error {
 		return err
 	}
 	reportLeaseContents(os.Stdout, contents)
-	return reportLeaseListing(os.Stdout, *leaseID, len(nodes), tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered)), *strict)
+	signErr := checkLeaseLogs(ctx, contents, *leaseID, rec, leaseKeyInputs{
+		chainRPC: *chainRPC, statementPath: *statementPath, pinPath: *pinPath, oldStatements: *oldStatements,
+		keystorePath: *keystorePath, trustRPC: *trustRPC, acceptChangedKey: *acceptChangedKey, raw: *raw, strict: *strict,
+	}, time.Now())
+	listErr := reportLeaseListing(os.Stdout, *leaseID, len(nodes), tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered)), *strict)
+	if signErr != nil {
+		return signErr
+	}
+	return listErr
 }
 
 // openLeaseStore builds the object store the listing reads through, with the same settings as the
