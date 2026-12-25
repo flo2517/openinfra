@@ -140,27 +140,36 @@ func readerChangeWarnings() []string {
 		fmt.Sprintf("%d blocks (about %d minutes) if that node cannot read the chain.",
 			queueregistry.LapseAfter, minutes(queueregistry.LapseAfter)),
 		"every provider of this queue must restart its node with the new bundle (--bundle <the new --out file>).",
-		"a node still on the old bundle stops serving this queue after that delay, and a restart with the old bundle is refused.",
+		"a node still on the old bundle stops serving this queue after that delay, and a node restarted with the old bundle does not start.",
 	}
 }
 
-// waitCommitmentFinal polls the finalized chain until it shows the new version and commitment, for waitSecs.
-func waitCommitmentFinal(out io.Writer, chainURL string, trust bool, owner [32]byte, queueID []byte,
-	want queueregistry.Record, waitSecs int, extrinsic string) error {
+// alreadyOnChain reports whether the finalized chain already holds the planned change: an earlier run submitted
+// it and stopped before it wrote the bundle. The commitment covers the queue, the owner, the replica set and the
+// whole policy, so an equal one is this change and nothing else. The version may be more than one ahead when an
+// earlier run was repeated before its call was final.
+func alreadyOnChain(b *queueregistry.Bundle, plan readerPlan, rec queueregistry.Record) bool {
+	return rec.Found && !rec.Retired && rec.Version > b.Version && rec.Commitment == plan.commitment
+}
+
+// waitCommitmentFinal polls the finalized chain until it holds the planned commitment, for waitSecs, and
+// returns the version it holds it at.
+func waitCommitmentFinal(out io.Writer, chainURL string, trust bool, owner [32]byte, b *queueregistry.Bundle,
+	plan readerPlan, waitSecs int, extrinsic string) (uint32, error) {
 	deadline := time.Now().Add(time.Duration(waitSecs) * time.Second)
 	for {
-		rec, err := queueFinalRead(chainURL, trust, owner, queueID)
-		if err == nil && rec.Found && rec.Version == want.Version && rec.Commitment == want.Commitment {
+		rec, err := queueFinalRead(chainURL, trust, owner, b.QueueID)
+		if err == nil && alreadyOnChain(b, plan, rec) {
 			fmt.Fprintf(out, "finalized: the chain is at version %d with the new readers\n", rec.Version)
-			return nil
+			return rec.Version, nil
 		}
 		if time.Now().After(deadline) {
 			if err != nil {
-				return fmt.Errorf("the finalized chain does not show version %d after %ds (submitted %s); the last read failed: %v. Do not sign again: check the chain, then write the bundle with the same --out",
-					want.Version, waitSecs, extrinsic, err)
+				return 0, fmt.Errorf("the finalized chain does not show the new readers after %ds (submitted %s); the last read failed: %v. No bundle is written yet: once the chain answers, run the same command again with the same --bundle, --add and --remove; it writes the bundle and signs nothing when the change is final",
+					waitSecs, extrinsic, err)
 			}
-			return fmt.Errorf("the finalized chain does not show version %d after %ds (submitted %s). Do not sign again: check the chain, then write the bundle with the same --out",
-				want.Version, waitSecs, extrinsic)
+			return 0, fmt.Errorf("the finalized chain does not show the new readers after %ds (submitted %s). No bundle is written yet: wait, then run the same command again with the same --bundle, --add and --remove; it writes the bundle and signs nothing when the change is final",
+				waitSecs, extrinsic)
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -169,8 +178,9 @@ func waitCommitmentFinal(out io.Writer, chainURL string, trust bool, owner [32]b
 // runQueueReaders adds and removes readers on a queue (ADR-073 update_commitment). Without --yes it reads
 // the bundle, reads the chain, and prints the change: nothing is signed or submitted. With --yes it submits the
 // new commitment as the owner, waits until the finalized chain shows it, and writes the new signed bundle
-// (version + 1) to --out for the replicas. The replicas admit the queue only from a bundle that matches the
-// chain, so each replica must be given the new bundle.
+// to --out for the replicas. A run that stopped after the submission is repeated with the same flags: it finds the
+// change on the finalized chain, signs no call, and writes the bundle. The replicas admit the queue only from a
+// bundle that matches the chain, so each replica must be given the new bundle, and each reader and writer too.
 func runQueueReaders(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue readers", flag.ContinueOnError)
 	genesisOpts := genesisFlags(fs)
@@ -228,18 +238,20 @@ func runQueueReaders(args []string, out io.Writer) error {
 	if owner != bundle.Policy.Owner {
 		return errors.New("the wallet is not the queue's owner in the bundle: only the owner changes its readers")
 	}
-	rec, err := chainQueueRecord(*chainRPC, *trustRPC, owner, bundle.QueueID)
+	rec, err := queueFinalRead(*chainRPC, *trustRPC, owner, bundle.QueueID)
 	if err != nil {
 		return err
 	}
-	if err := checkNotStale(bundle, rec); err != nil {
-		return err
+	done := alreadyOnChain(bundle, plan, rec)
+	if !done {
+		if err := checkNotStale(bundle, rec); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(out, "queue %s: version %d -> %d\n", hex.EncodeToString(bundle.QueueID), bundle.Version, bundle.Version+1)
-	for _, line := range plan.lines {
-		fmt.Fprintln(out, line)
+	printReaderPlan(out, bundle, plan, len(adds) > 0, len(removes) > 0)
+	if done {
+		fmt.Fprintf(out, "this change is already on the finalized chain at version %d: only the bundle is left to write\n", rec.Version)
 	}
-	fmt.Fprintf(out, "readers after the change: %d; writers, owner, limits and replica set unchanged\n", len(plan.policy.Consumers))
 	for _, w := range readerChangeWarnings() {
 		fmt.Fprintln(out, "warning: "+w)
 	}
@@ -259,28 +271,70 @@ func runQueueReaders(args []string, out io.Writer) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
-	idHash := tenantclient.QueueIDHash(owner, bundle.QueueID)
-	extrinsic, err := client.UpdateQueueCommitment(ctx, idHash, plan.commitment)
+	sign := func(version uint32) (*queueregistry.Bundle, error) {
+		next, err := queueregistry.NewBundle(ck, bundle.Nonce, version, plan.policy, bundle.ReplicaSet)
+		if err != nil {
+			return nil, err
+		}
+		next.Replicas = bundle.Replicas
+		return next, nil
+	}
+	version := rec.Version
+	if !done {
+		// The nodes stop serving the queue once the chain moves, so a wallet that cannot sign the new bundle is
+		// refused before the call, not after it.
+		if _, err := sign(bundle.Version + 1); err != nil {
+			return err
+		}
+		if version, err = submitReaders(ctx, out, client, *chainRPC, *trustRPC, bundle, plan, *waitSecs); err != nil {
+			return err
+		}
+	}
+	next, err := sign(version)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "submitted update_commitment: %s\n", extrinsic)
-	want := queueregistry.Record{Found: true, Version: bundle.Version + 1, Commitment: plan.commitment}
-	if err := waitCommitmentFinal(out, *chainRPC, *trustRPC, owner, bundle.QueueID, want, *waitSecs, extrinsic); err != nil {
-		return err
-	}
-	next, err := queueregistry.NewBundle(ck, bundle.Nonce, bundle.Version+1, plan.policy, bundle.ReplicaSet)
-	if err != nil {
-		return err
-	}
-	next.Replicas = bundle.Replicas
 	blob, err := queueregistry.MarshalBundle(next)
 	if err != nil {
 		return err
 	}
 	if err := writeStateAtomic(*outPath, blob); err != nil {
-		return fmt.Errorf("write --out: %w", err)
+		return fmt.Errorf("write --out: %w. The change is final on chain: run the same command again to write the bundle", err)
 	}
 	return json.NewEncoder(out).Encode(map[string]any{"queue_id": hex.EncodeToString(bundle.QueueID),
-		"version": bundle.Version + 1, "readers": len(plan.policy.Consumers), "file": *outPath})
+		"version": version, "readers": len(plan.policy.Consumers), "file": *outPath})
+}
+
+// submitReaders signs and submits the planned commitment as the owner, and waits until it is final.
+func submitReaders(ctx context.Context, out io.Writer, client *tenantclient.Client, chainURL string, trust bool,
+	b *queueregistry.Bundle, plan readerPlan, waitSecs int) (uint32, error) {
+	owner := b.Policy.Owner
+	extrinsic, err := client.UpdateQueueCommitment(ctx, tenantclient.QueueIDHash(owner, b.QueueID), plan.commitment)
+	if err != nil {
+		return 0, err
+	}
+	fmt.Fprintf(out, "submitted update_commitment: %s\n", extrinsic)
+	return waitCommitmentFinal(out, chainURL, trust, owner, b, plan, waitSecs, extrinsic)
+}
+
+// printReaderPlan prints what the owner signs: the change, then every reader the queue has after it. The whole
+// list matters: the policy comes from --bundle, and only the chain says that this bundle is the latest. With an old
+// bundle and a node that hides the newer version, the list is where a reader removed since then shows up again.
+func printReaderPlan(out io.Writer, b *queueregistry.Bundle, plan readerPlan, adding, removing bool) {
+	fmt.Fprintf(out, "queue %s: version %d -> %d\n", hex.EncodeToString(b.QueueID), b.Version, b.Version+1)
+	for _, line := range plan.lines {
+		fmt.Fprintln(out, line)
+	}
+	fmt.Fprintf(out, "readers after the change: %d\n", len(plan.policy.Consumers))
+	for _, c := range plan.policy.Consumers {
+		fmt.Fprintln(out, "  reader "+readerHex(c))
+	}
+	fmt.Fprintln(out, "writers, owner, limits and replica set unchanged")
+	fmt.Fprintln(out, "every reader and writer needs the new bundle too: with the old one their commands are refused")
+	if adding {
+		fmt.Fprintln(out, "an added reader does not receive the entries the replicas have already freed; its first read states the sequence it starts at")
+	}
+	if removing {
+		fmt.Fprintln(out, "a removed reader keeps the queue's private key if it was given one: make a new one (queue consumer-key) for the messages sent from now on")
+	}
 }
