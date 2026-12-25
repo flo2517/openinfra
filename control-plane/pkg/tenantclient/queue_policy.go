@@ -59,6 +59,9 @@ type QueuePolicy struct {
 // MaxPolicyListLen bounds the producer and consumer lists.
 const MaxPolicyListLen = 64
 
+// MaxRetentionDays is the longest retention a queue may state (ADR-060 Q3: 14 days, the default and the maximum).
+const MaxRetentionDays = 14
+
 // QueueEntryStoredMaxBytes is the largest entry as the store keeps it: the body (256 KiB) with its header and
 // signatures.
 const QueueEntryStoredMaxBytes = 256<<10 + 16<<10
@@ -319,6 +322,11 @@ func ParsePolicyList(text string) (QueuePolicy, error) {
 		if !seen[k] {
 			return p, fmt.Errorf("policy is missing %s", k)
 		}
+	}
+	// Only a new policy is refused here. Validate leaves a longer one alone, because bundles signed before this rule
+	// are on chain: their nodes keep 14 days.
+	if p.RetentionDays > MaxRetentionDays {
+		return p, fmt.Errorf("retention_days must be at most %d", MaxRetentionDays)
 	}
 	return p, p.Validate()
 }
