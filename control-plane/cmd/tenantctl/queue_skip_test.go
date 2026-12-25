@@ -262,3 +262,30 @@ func TestSkipBelowAQuorumIsFinishedLater(t *testing.T) {
 		}
 	}
 }
+
+// A reader with no record starts at the sequence a quorum agrees on (QG269), so a skip of its first message
+// is allowed only there: the quorum must put the start at that sequence, and never at another one.
+func TestFreshReaderSkipsOnlyAtTheQuorumsStart(t *testing.T) {
+	resp := func(seq uint64) *queuev1.ReceiveResponse { return &queuev1.ReceiveResponse{Sequence: seq} }
+	agreeOn2 := []*queuev1.ReceiveResponse{resp(2), resp(2), nil}
+
+	rec := consumerRecord{}
+	if err := checkFreshStart(&rec, agreeOn2, 2, 2); err != nil {
+		t.Fatalf("a quorum that starts at 2 must allow a skip of 2: %v", err)
+	}
+	if rec.AckedSequence != 1 || rec.StartedAt != 2 || !rec.Quorum {
+		t.Fatalf("the record must start at 2 with the quorum flag, got acked %d started %d quorum %v",
+			rec.AckedSequence, rec.StartedAt, rec.Quorum)
+	}
+
+	rec = consumerRecord{}
+	if err := checkFreshStart(&rec, agreeOn2, 2, 3); err == nil {
+		t.Fatal("a skip of 3 must be refused when the quorum starts at 2")
+	}
+	if err := checkFreshStart(&consumerRecord{}, []*queuev1.ReceiveResponse{resp(2), nil, nil}, 2, 2); err == nil {
+		t.Fatal("one answer is below the quorum: no start may be taken")
+	}
+	if err := checkFreshStart(&consumerRecord{}, []*queuev1.ReceiveResponse{resp(5), resp(5), nil}, 2, 1); err == nil {
+		t.Fatal("sequence 1 must be refused when the quorum says the queue starts later")
+	}
+}
