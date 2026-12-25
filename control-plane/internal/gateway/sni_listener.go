@@ -83,6 +83,9 @@ type OwnRoutes interface {
 	OwnDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool)
 	// HeadNumber is the finalized block of the last good refresh.
 	HeadNumber() uint64
+	// PreviousDigest is the digest a renewal replaced on a lease, with its expiry block, while it
+	// is still valid. The listener dials once more with it when the Agent refuses the present one.
+	PreviousDigest(name string, lease uint64) ([32]byte, uint64, bool)
 }
 
 // SNIListener routes connections by exact server name.
@@ -464,55 +467,58 @@ func (l *SNIListener) handle(client net.Conn) {
 	defer l.release(sc)
 	_ = client.SetReadDeadline(time.Now().Add(gw.cfg.MaxLifetime))
 
-	var lease uint64
-	var target Target
-	var gen uint64
-	if sc.rt.own {
-		cands := l.ownCandidates(name)
-		lease, target, gen, err = gw.pickOwnAmong(cands)
-		if err != nil {
-			return
-		}
-		// The opening names the declaration the tenant signed, and the declared port must be
-		// the lease record's container port. Anything else opens nothing.
-		d, port, expiry, ok := l.ownDeclaration(name, lease)
-		// A declaration ends at its expiry block: from that block the route is closed.
-		if !ok || port != target.ContainerPort || expiry <= l.ownHead() {
-			return
-		}
-		target.Digest = d
-	} else {
-		lease, target, gen, err = gw.pickTarget()
-	}
-	if err != nil {
-		return
-	}
-	if !l.setLease(sc, name, lease) {
-		return
-	}
 	own, err := buildOwn(gw.cfg, readInterfaces)
 	if err != nil {
 		return
 	}
 	dialer := net.Dialer{Timeout: gw.cfg.DialTimeout, Control: dialControl(gw.cfg.AllowLoopbackEndpoints, own)}
-	backend, err := dialer.Dial("tcp", target.Endpoint)
-	if err != nil {
-		return
+	// An own name may have several leases. When one refuses the opening, or no longer serves the
+	// name, the next lease is tried, so one lease cannot cut a visitor off from the others.
+	var cands []uint64
+	if sc.rt.own {
+		cands = l.ownCandidates(name)
 	}
-	defer backend.Close()
-	// Tracked like a plain connection: a lease dropped or re-addressed while this one is open
-	// closes it, and a drop during the dial refuses it (the gateway's connection rules).
-	pc, ok := gw.track(lease, gen, target.Endpoint, client, backend)
-	if !ok {
-		return
-	}
-	defer gw.untrack(pc)
-	// The signed opening comes before the ClientHello is forwarded (Amendment 5, section 3).
-	if target.ContainerPort != 0 {
-		if err := performOpening(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, target.Genesis, lease, target); err != nil {
+	var backend net.Conn
+	var pc *proxied
+	for {
+		var lease uint64
+		var target Target
+		var gen uint64
+		if sc.rt.own {
+			lease, target, gen, err = gw.pickOwnAmong(cands)
+			if err != nil {
+				return
+			}
+			// The opening names the declaration the tenant signed, and the declared port must be
+			// the lease record's container port. Anything else opens nothing on this lease.
+			d, port, expiry, ok := l.ownDeclaration(name, lease)
+			// A declaration ends at its expiry block: from that block the route is closed.
+			if !ok || port != target.ContainerPort || expiry <= l.ownHead() {
+				cands = withoutLease(cands, lease)
+				continue
+			}
+			target.Digest = d
+		} else {
+			lease, target, gen, err = gw.pickTarget()
+			if err != nil {
+				return
+			}
+		}
+		if !l.setLease(sc, name, lease) {
 			return
 		}
+		backend, pc, err = l.dialAttempts(gw, dialer, client, sc, name, lease, gen, target)
+		if err == nil {
+			break
+		}
+		// A plain route has one target: a refused opening ends the connection, not a new dial.
+		if !sc.rt.own || !errors.Is(err, errOpeningRefused) {
+			return
+		}
+		cands = withoutLease(cands, lease)
 	}
+	defer backend.Close()
+	defer gw.untrack(pc)
 	if !l.attach(sc, backend) {
 		return // withdrawn during the dial
 	}
@@ -548,6 +554,81 @@ func (l *SNIListener) ownDeclaration(name string, lease uint64) ([32]byte, uint1
 		return [32]byte{}, 0, 0, false
 	}
 	return own.OwnDeclaration(name, lease)
+}
+
+// errOpeningRefused is the answer when every opening of one lease was refused.
+var errOpeningRefused = errors.New("gateway: the opening was refused on every digest of the lease")
+
+// withoutLease returns the candidates except one lease.
+func withoutLease(cands []uint64, lease uint64) []uint64 {
+	out := make([]uint64, 0, len(cands))
+	for _, c := range cands {
+		if c != lease {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// dialAttempts opens one lease: the present digest first, and, on an own name whose renewal kept
+// one, the previous digest once more when the Agent refuses the present one (renewal rule). It
+// returns errOpeningRefused only when every attempt was refused.
+func (l *SNIListener) dialAttempts(gw *Gateway, dialer net.Dialer, client net.Conn, sc *sniConn, name string, lease, gen uint64, target Target) (net.Conn, *proxied, error) {
+	attempts := []Target{target}
+	if sc.rt.own {
+		if prev, prevExpiry, ok := l.ownPreviousDeclaration(name, lease); ok && prevExpiry > l.ownHead() {
+			prevTarget := target
+			prevTarget.Digest = prev
+			attempts = append(attempts, prevTarget)
+		}
+	}
+	for _, t := range attempts {
+		backend, pc, refused, err := dialOpened(gw, dialer, client, lease, gen, t)
+		if err == nil {
+			return backend, pc, nil
+		}
+		if !refused {
+			return nil, nil, err
+		}
+	}
+	return nil, nil, errOpeningRefused
+}
+
+// dialOpened dials the backend of a route, tracks the connection like a plain one, and sends the
+// signed opening before the ClientHello is forwarded (Amendment 5, section 3). refused reports
+// that the opening failed, the one case a retry with another digest can answer. On error nothing
+// is left open.
+func dialOpened(gw *Gateway, dialer net.Dialer, client net.Conn, lease, gen uint64, t Target) (net.Conn, *proxied, bool, error) {
+	backend, err := dialer.Dial("tcp", t.Endpoint)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	// Tracked like a plain connection: a lease dropped or re-addressed while this one is open
+	// closes it, and a drop during the dial refuses it (the gateway's connection rules).
+	pc, ok := gw.track(lease, gen, t.Endpoint, client, backend)
+	if !ok {
+		backend.Close()
+		return nil, nil, false, errors.New("gateway: route withdrawn during the dial")
+	}
+	if t.ContainerPort != 0 {
+		if err := performOpening(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, t.Genesis, lease, t); err != nil {
+			gw.untrack(pc)
+			backend.Close()
+			return nil, nil, true, err
+		}
+	}
+	return backend, pc, false, nil
+}
+
+// ownPreviousDeclaration reads the digest a renewal replaced on an own name, from the own source.
+func (l *SNIListener) ownPreviousDeclaration(name string, lease uint64) ([32]byte, uint64, bool) {
+	l.mu.Lock()
+	own := l.own
+	l.mu.Unlock()
+	if own == nil {
+		return [32]byte{}, 0, false
+	}
+	return own.PreviousDigest(name, lease)
 }
 
 // ownHead is the finalized block of the last good refresh. With no own source it is zero,
