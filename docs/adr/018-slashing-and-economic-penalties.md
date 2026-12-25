@@ -179,7 +179,9 @@ Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
 
 ## Amendment 3: a ruling sets the provider's score
 
-Status: Accepted 2026-12-25 by the repository owner. In force from runtime version 46.
+Status: Accepted 2026-12-25 by the repository owner for a ruling that raises the
+provider's score. Not decided for a ruling that lowers it: runtime version 46
+waits for that answer.
 
 - Upholding a dispute records `corrected_score_bps` as the provider's score in
   that dimension, if no newer round has closed for it.
