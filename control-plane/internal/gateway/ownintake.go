@@ -33,6 +33,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -136,8 +137,10 @@ type OwnIntake struct {
 
 	// headCache is the finalized head read last, reused for a short time by the pair route, so a
 	// flood of signed pairs does not make one chain read each.
-	headCache   pairHead
-	pairLogSeen map[uint64]time.Time // one refusal line per lease a minute
+	headCache     pairHead
+	pairLogSeen   map[uint64]time.Time // one refusal line per lease a minute, bounded
+	pairLogWindow time.Time            // start of the current minute of refusal lines
+	pairLogLines  int                  // refusal lines written in that minute
 	// saveOff is set when the state file could not be read: a later save would overwrite the
 	// good file, so saves stop until the next start (DN34).
 	saveOff   bool
@@ -339,6 +342,32 @@ func (in *OwnIntake) takeLookup(account string) int {
 func (in *OwnIntake) releaseLookup() { <-in.inflight }
 
 // Handler returns the HTTP handler. A disabled intake answers 404 for every request.
+// Serve answers the own-domain intake on a loopback listener, with the same timeouts as the
+// intake and a stop when ctx ends . A listener that is not loopback is refused.
+func (in *OwnIntake) Serve(ctx context.Context, ln net.Listener) error {
+	tcp, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || !tcp.IP.IsLoopback() {
+		_ = ln.Close()
+		return ErrIntakeNotLoopback
+	}
+	srv := &http.Server{
+		Handler:           in.Handler(),
+		ReadHeaderTimeout: intakeReadTimeout,
+		ReadTimeout:       intakeReadTimeout,
+		WriteTimeout:      intakeReqTimeout,
+		IdleTimeout:       intakeIdleTimeout,
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
 func (in *OwnIntake) Handler() http.Handler {
 	if !in.cfg.Enabled {
 		return http.NotFoundHandler()
