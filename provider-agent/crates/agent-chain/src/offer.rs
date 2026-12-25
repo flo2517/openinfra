@@ -393,6 +393,10 @@ pub async fn withdraw_and_confirm_while(
                 // A stopped Agent's last extrinsic can still be in the best block: the nonce read from the
                 // finalized head is then stale, and the chain never answers, or answers "Stale". The next
                 // try reads the offer and the nonce again, after the wait that finality needs.
+                warn!(
+                    retry_in_secs = timing.finality_wait.as_secs(),
+                    "the offer may still stand on the chain: the withdrawal is tried again after this wait"
+                );
                 tokio::time::sleep(timing.finality_wait).await;
                 if !still_wanted() {
                     return Err(OfferError::WithdrawAbandoned);
