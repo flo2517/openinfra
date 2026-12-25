@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,6 +178,15 @@ func TestIncompleteReadsAreExitSixOnlyUnderStrict(t *testing.T) {
 func TestAStreamWithoutAClosingRecordIsIncomplete(t *testing.T) {
 	if got := streamIncomplete(logReport{ClosingRecord: false}); len(got) == 0 {
 		t.Fatal("a stream with no closing record names it")
+	}
+}
+
+func TestTheReaderSaysItDoesNotCheckTheEndsOfStreams(t *testing.T) {
+	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
+		line := headsLimitation(stream)
+		if !strings.Contains(line, "signed heads") || !strings.Contains(line, "cut at its end") {
+			t.Fatalf("the limitation is printed for %v: %q", stream, line)
+		}
 	}
 }
 
