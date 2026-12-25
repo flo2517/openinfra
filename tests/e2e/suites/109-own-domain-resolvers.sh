@@ -23,9 +23,9 @@ if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
   fail "suite 109 runs on a CI runner: it installs and starts resolvers, and it must not run beside a developer's stack"
 fi
 
-log "installing the DNS tools (nsd, unbound, bind9utils, knot-dnsutils)"
+log "installing the DNS tools (nsd, unbound, stunnel4, bind9utils, knot-dnsutils)"
 sudo apt-get update -qq >/dev/null 2>&1 || true
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nsd unbound bind9utils knot-dnsutils >/dev/null \
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nsd unbound stunnel4 bind9utils knot-dnsutils >/dev/null \
   || fail "could not install the DNS tools"
 
 stack_dir="$(mktemp -d)"
