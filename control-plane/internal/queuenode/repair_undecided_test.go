@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// QG164: a replica that cannot tell whether it holds a sequence says so as an error. "Not held" from it
+// a replica that cannot tell whether it holds a sequence says so as an error. "Not held" from it
 // would count toward the end of the chain, so three such replicas would end a repair quietly.
 func TestRepairAnswerIsAnErrorWhenTheReplicaCannotSign(t *testing.T) {
 	f, set, _ := repairFixture(t)
