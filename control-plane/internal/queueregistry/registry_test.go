@@ -50,7 +50,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f := &fixture{queueID: []byte("orders"), owner: [32]byte{1}, consumer: [32]byte{2}, producer: ck.PublicKey()}
 	f.policy = tenantclient.QueuePolicy{
-		ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
+		ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 		Owner: f.owner, Producers: [][]byte{f.producer}, Consumers: [][32]byte{f.consumer},
 	}
 	rs, err := tenantclient.ReplicaSetCommitment([][32]byte{{9}, {8}})
