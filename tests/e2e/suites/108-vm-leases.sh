@@ -16,7 +16,11 @@ export E2E_REPO_ROOT="$repo_root"
 
 # --- preflight: everything the rows below need on this runner, checked before any stack or VM work.
 # Every missing piece is reported in one go, so one failed run shows them all.
-vm_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
+# The image's source on the public web, and its digest. The runner downloads it once and serves it
+# from its own HTTPS server (below): public hosts use RSA certificate chains, and the Agent refuses
+# them by the ED25519-only rule of ADR-048 section 2. This suite therefore does not cover public image
+# hosts; a run that does must come after that rule is decided.
+vm_source_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
 vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
 vm_firmware="${OPENINFRA_AGENT_VM_FIRMWARE:-/usr/local/share/openinfra-vm/hypervisor-fw}"
 preflight_missing=()
@@ -36,7 +40,9 @@ need "pgrep and pkill are installed" bash -c 'command -v pgrep && command -v pki
 need "uuidgen is installed" command -v uuidgen
 need "curl is installed" command -v curl
 need "sudo runs without a password" sudo -n true
-need "the VM image URL answers (HEAD)" curl -sfIL --max-time 60 -o /dev/null "$vm_url"
+need "the VM image URL answers (HEAD)" curl -sfIL --max-time 60 -o /dev/null "$vm_source_url"
+need "python3 is installed" command -v python3
+need "openssl is installed" command -v openssl
 free_kib="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
 if [[ "${free_kib:-0}" -lt $((3 * 1024 * 1024)) ]]; then
   preflight_missing+=("at least 3 GiB free under /tmp (have $((${free_kib:-0} / 1024)) MiB)")
@@ -94,6 +100,80 @@ fi
 log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
 }
 
+# --- the VM image, served by this runner over HTTPS with an Ed25519 chain -----------------------
+# The Agent fetches it as a customer would: by URL, through its own client, checked against the
+# digest. Its trust comes from one root file the operator names (OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT),
+# and that root is Ed25519, as the Agent's ED25519-only rule requires. The server listens on one
+# routable address (the Agent refuses reserved ranges), which is local to this runner: the route is
+# checked before anything starts, and the address and the name are removed at the end.
+image_host="images.openinfra-e2e.test"
+image_addr="203.0.114.7"
+image_port=8443
+image_dir="$(mktemp -d /tmp/openinfra-image.XXXXXX)"
+register_cleanup "rm -rf '$image_dir'"
+mkdir -p "$image_dir/www"
+curl -fsSL --max-time 1800 -o "$image_dir/www/ubuntu.qcow2" "$vm_source_url" \
+  || fail "image: could not download the VM image from its source"
+echo "$vm_sha  $image_dir/www/ubuntu.qcow2" | sha256sum -c - >/dev/null \
+  || fail "image: the downloaded VM image does not match its digest"
+(
+  cd "$image_dir"
+  openssl genpkey -algorithm ED25519 -out ca.key 2>/dev/null
+  openssl req -x509 -key ca.key -subj "/CN=openinfra e2e image CA" -days 2 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.pem
+  openssl genpkey -algorithm ED25519 -out leaf.key 2>/dev/null
+  openssl req -new -key leaf.key -subj "/CN=$image_host" -out leaf.csr
+  printf 'subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n' \
+    "$image_host" >leaf.ext
+  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out leaf.pem 2>/dev/null
+) || fail "image: could not make the test certificate chain"
+cat >"$image_dir/serve.py" <<'PY'
+import functools, http.server, ssl, sys
+addr, port, root, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+httpd = http.server.ThreadingHTTPServer((addr, port), functools.partial(http.server.SimpleHTTPRequestHandler, directory=root))
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+PY
+# the address: a dummy interface if the runner has the module, else an alias on loopback; both are local
+if sudo -n ip link add openinfra-img0 type dummy 2>/dev/null && sudo -n ip link set openinfra-img0 up; then
+  image_dev=openinfra-img0
+  register_cleanup "sudo -n ip link del openinfra-img0 2>/dev/null || true"
+else
+  image_dev=lo
+fi
+sudo -n ip addr add "$image_addr/32" dev "$image_dev" || fail "image: could not add $image_addr on $image_dev"
+register_cleanup "sudo -n ip addr del $image_addr/32 dev $image_dev 2>/dev/null || true"
+route="$(ip route get "$image_addr" 2>/dev/null | head -1)"
+case "$route" in
+  "local $image_addr "*|*"dev $image_dev "*) ;;
+  *) fail "image: the route to $image_addr is not local (got: ${route:-nothing})" ;;
+esac
+echo "$image_addr $image_host" | sudo -n tee -a /etc/hosts >/dev/null || fail "image: could not name the image host"
+register_cleanup "sudo -n sed -i '/ $image_host\$/d' /etc/hosts 2>/dev/null || true"
+[[ "$(getent hosts "$image_host" | awk '{print $1}')" == "$image_addr" ]] || fail "image: $image_host does not resolve to $image_addr"
+(cd "$image_dir" && exec python3 serve.py "$image_addr" "$image_port" "$image_dir/www" "$image_dir/leaf.pem" "$image_dir/leaf.key") \
+  >"$image_dir/serve.log" 2>&1 &
+image_pid=$!
+register_cleanup "kill $image_pid >/dev/null 2>&1 || true"
+for _ in $(seq 1 20); do
+  timeout 5 openssl s_client -connect "$image_addr:$image_port" -servername "$image_host" -CAfile "$image_dir/ca.pem" \
+    -verify_return_error -tls1_3 -groups X25519 -sigalgs ed25519 </dev/null 2>/dev/null | grep -q "Verify return code: 0" && break
+  sleep 1
+done
+timeout 5 openssl s_client -connect "$image_addr:$image_port" -servername "$image_host" -CAfile "$image_dir/ca.pem" \
+  -verify_return_error -tls1_3 -groups X25519 -sigalgs ed25519 </dev/null 2>/dev/null | grep -q "Verify return code: 0" \
+  || fail "image: the image server does not answer the Agent's ED25519-only offer"
+# the Agent's root: an operator-owned file in a folder root owns, as an operator would install it
+sudo -n install -d -m 0755 -o root -g root /var/lib/openinfra-e2e || fail "image: could not make the root folder"
+sudo -n install -m 0644 -o root -g root "$image_dir/ca.pem" /var/lib/openinfra-e2e/image-trust-root.pem \
+  || fail "image: could not install the trust root"
+register_cleanup "sudo -n rm -rf /var/lib/openinfra-e2e"
+export OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT=/var/lib/openinfra-e2e/image-trust-root.pem
+vm_url="https://$image_host:$image_port/ubuntu.qcow2"
+log "image: served at $vm_url from $image_dev ($image_addr) with an Ed25519 chain"
+
 # --- row 0: the prerequisites of a VM host ------------------------------------------------------
 sudo -n test -w /dev/kvm || fail "row 0: /dev/kvm is not usable by root"
 [[ -x /usr/local/bin/cloud-hypervisor ]] || fail "row 0: cloud-hypervisor is not installed"
@@ -142,7 +222,7 @@ mailbox_pid=$!
 register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
 
 # --- row 1: one host Agent, VM option on, joined like any provider ------------------------------
-export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_MAX_VM_WORKLOADS,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE,OPENINFRA_AGENT_VM_SERIAL_LOG,OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES"
+export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT,OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_MAX_VM_WORKLOADS,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE,OPENINFRA_AGENT_VM_SERIAL_LOG,OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES"
 agent_dir="$test_dir/vm-agent"
 # Pull mode, as suite 110 runs its Agents and as the product defaults to: the Agent publishes its
 # offer on chain and takes its leases from the mailbox the tenant names. Its chain spec is the dev
@@ -208,7 +288,7 @@ vm_running() {
 }
 # The Agent's own words for a refused VM, so the first refusal is seen at once (not after a timeout).
 vm_refusal() {
-  sudo -n grep -E "deploy hook refused|could not start|VM workloads are disabled|reservation refused|not enough free disk|the VM backend is refused|executor refused|VM image is refused" \
+  sudo -n grep -E "deploy hook refused|could not start|VM workloads are disabled|reservation refused|not enough free disk|the VM backend is refused|executor refused|VM image is refused|could not be fetched" \
     "$agent_dir/start.log" 2>/dev/null | tail -5 || true
 }
 row2_wait_for_vmm() {
