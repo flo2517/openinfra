@@ -404,6 +404,20 @@ func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
 
 // logRefusal writes a refusal line for a lease, within the bounds above; kind names the request.
 func (in *OwnIntake) logRefusal(kind string, lease uint64, reason string) {
+	in.logLine("refused", kind, lease, reason)
+}
+
+// logWait says why a declaration waits (202): the same bounded line, with its own rate key so a
+// waiting customer's retries cannot hide a refusal of the same lease.
+func (in *OwnIntake) logWait(kind string, lease uint64, reason string) {
+	in.logLine("waiting", kind, lease, reason)
+}
+
+func (in *OwnIntake) logLine(verb, kind string, lease uint64, reason string) {
+	key := lease
+	if verb == "waiting" {
+		key |= 1 << 63
+	}
 	in.mu.Lock()
 	if in.pairLogSeen == nil {
 		in.pairLogSeen = map[uint64]time.Time{}
@@ -417,7 +431,7 @@ func (in *OwnIntake) logRefusal(kind string, lease uint64, reason string) {
 		in.mu.Unlock()
 		return
 	}
-	last, seen := in.pairLogSeen[lease]
+	last, seen := in.pairLogSeen[key]
 	if seen && now.Sub(last) < time.Minute {
 		in.mu.Unlock()
 		return
@@ -434,8 +448,8 @@ func (in *OwnIntake) logRefusal(kind string, lease uint64, reason string) {
 			return
 		}
 	}
-	in.pairLogSeen[lease] = now
+	in.pairLogSeen[key] = now
 	in.pairLogLines++
 	in.mu.Unlock()
-	log.Printf("gateway: %s refused for lease %d: %s", kind, lease, reason)
+	log.Printf("gateway: %s %s for lease %d: %s", kind, verb, lease, reason)
 }

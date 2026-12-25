@@ -114,3 +114,63 @@ func TestPairSequenceWithTheNameUnderTheGatewaysSuffixIsRefusedOnTheAcceptedCall
 		t.Fatalf("call 3 answered %d, want the 409 that the name table's suffix rule gives", code)
 	}
 }
+
+// pairSendOn is pairSend for another lease: the version 1 and the version 2 name that lease.
+func (f *ownFixture) pairSendOn(t *testing.T, lease uint64, name string, rev, expiry uint64) int {
+	t.Helper()
+	d1, err := gateway.Sign(f.tenant, gateway.IngressDeclaration{
+		Label: "own-pair", Lease: lease, Port: 443, Genesis: f.genesis, Gateway: f.gwAcct, Revision: rev, Expiry: expiry,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1, err := json.Marshal(pairFile{
+		Label: d1.Label, Suffix: hex.EncodeToString(d1.Suffix[:]), Lease: d1.Lease, Port: d1.Port,
+		Genesis: hex.EncodeToString(d1.Genesis[:]), Account: hex.EncodeToString(d1.Account[:]),
+		Gateway: hex.EncodeToString(d1.Gateway[:]), Revision: d1.Revision, Expiry: d1.Expiry,
+		CompositeKey: hex.EncodeToString(d1.CompositeKey), Signature: hex.EncodeToString(d1.Signature),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := ownname.Declaration{
+		FullName: name, Lease: lease, Port: 443, Genesis: f.genesis, Key: f.tenant.PublicKey(),
+		Gateway: f.gwAcct, Revision: rev, Expiry: expiry,
+	}
+	for i := range d2.Salt {
+		d2.Salt[i] = 0x9
+	}
+	msg, err := d2.SignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.Signature, err = f.tenant.Sign(ownname.DeclarationContext, msg); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := d2.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := gateway.EncodeOwnPair(f1, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	f.app.own.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v2/pair", bytes.NewReader(body)))
+	t.Logf("lease %d pair revision %d answered %d %q", lease, rev, rec.Code, rec.Body.String())
+	return rec.Code
+}
+
+// The suite's row 5: lease 7 is accepted, then a second lease of the same name, with the record seen.
+func TestASecondLeaseOfTheSameNameIsAcceptedOnceTheRecordIsSeen(t *testing.T) {
+	unseen := &atomic.Bool{}
+	unseen.Store(false)
+	f := newOwnFixtureOpts(t, "127.0.0.1:443", false, ownOpts{pair: true, unseen: unseen})
+	const name = "shop.example.com"
+	if code := f.pairSendOn(t, 7, name, 1, 1500); code != http.StatusNoContent {
+		t.Fatalf("lease 7 answered %d, want 204", code)
+	}
+	if code := f.pairSendOn(t, 8, name, 1, 1500); code != http.StatusNoContent {
+		t.Fatalf("lease 8 answered %d, want 204", code)
+	}
+}

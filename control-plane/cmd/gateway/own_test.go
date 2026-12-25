@@ -89,7 +89,19 @@ func newOwnFixtureOpts(t *testing.T, hostPort string, noGroup bool, o ownOpts) *
 	}
 	var consumer [32]byte
 	copy(consumer[:], tenant.PublicKey()[:32])
+	signed8, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
+		Genesis: genesis, LeaseID: 8, Provider: provider, Port: uint16(port), ContainerPort: uint16(port),
+		KeyFingerprint: [32]byte{0x0f}, SignedAt: uint64(now.Unix()) - 10, Lifetime: 3600,
+		HostPort: hostPort,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/lease-endpoint-records/8") {
+			_, _ = w.Write(signed8)
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/lease-endpoint-records/7") {
 			http.NotFound(w, r)
 			return

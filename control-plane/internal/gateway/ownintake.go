@@ -518,7 +518,9 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		return
 	}
 	if outs[0] != ownname.AgreedPresent {
+		in.logWait("own-domain declaration", d.Lease, "the name's record is not on the resolvers yet")
 		w.WriteHeader(http.StatusAccepted) // accepted, nothing opened yet
+		_, _ = w.Write([]byte("waiting: the name's record is not on the resolvers yet; publish the string, then run again\n"))
 		return
 	}
 	if otherHolder {
@@ -631,7 +633,8 @@ func (in *OwnIntake) portCheck(ctx context.Context, d ownname.Declaration) (int,
 	case err != nil:
 		return http.StatusServiceUnavailable, ""
 	case !found:
-		return http.StatusAccepted, ""
+		in.logWait("own-domain declaration", d.Lease, "its endpoint record is not verifiable yet, so the name waits")
+		return http.StatusAccepted, "waiting: the lease's endpoint record is not verifiable yet; the Agent publishes it, then run again"
 	case port == 0:
 		return http.StatusUnprocessableEntity, "the lease record declares no container port (version 1)"
 	case port != d.Port:

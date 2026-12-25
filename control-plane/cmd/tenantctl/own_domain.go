@@ -520,7 +520,7 @@ func runOwnDeclare(args []string, out io.Writer) error {
 	case status == http.StatusAccepted:
 		// DN58: 202 is not open. Nothing is stored, so a later run goes on from the same state.
 		fmt.Fprintln(out, "not open yet: publish the string above, then run again. Nothing is stored, and the older string stays.")
-		return exitCodeError{code: ownNotOpenCode, msg: "the gateway has not seen the record yet: publish the string above, then run again"}
+		return exitCodeError{code: ownNotOpenCode, msg: "the gateway is waiting: " + strings.TrimSpace(reply) + " (publish the string above if it asks for the record, then run again)"}
 	}
 	return fmt.Errorf("the gateway did not accept the declaration (%d)", status)
 }

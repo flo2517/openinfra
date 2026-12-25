@@ -33,3 +33,22 @@ func TestALeaseNotSeenAtTheHeadIsRefusedWithItsReason(t *testing.T) {
 		t.Fatalf("the refusal line is missing: %q", buf.String())
 	}
 }
+
+func TestAMissingEndpointRecordWaitsWithItsReason(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	in := &OwnIntake{cfg: OwnIntakeConfig{
+		LeasePort: func(context.Context, uint64) (uint16, bool, error) { return 0, false, nil },
+	}}
+	d := ownname.Declaration{Lease: 8, FullName: "shop.example.com"}
+	code, msg := in.portCheck(context.Background(), d)
+	if code != http.StatusAccepted || !strings.Contains(msg, "endpoint record is not verifiable yet") {
+		t.Fatalf("a lease without its record: code %d, body %q; want 202 with the endpoint-record reason", code, msg)
+	}
+	if !strings.Contains(buf.String(), "own-domain declaration waiting for lease 8: its endpoint record is not verifiable yet") {
+		t.Fatalf("the wait line is missing: %q", buf.String())
+	}
+}
