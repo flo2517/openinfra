@@ -87,14 +87,19 @@ while read -r row; do
   fi
   rm -f "$real_log"
 done <<<"$real_rows"
-[ -z "$real_failed" ] || fail "real path rows failed:$real_failed"
 # DP130 (a plain unit test, not a daemon row): a failed database keeps its volume while its lease runs. It must
 # run, so the block fails when no test matched (a filter that matches nothing would pass silently).
 dp130_out="$(cd "$repo_root/provider-agent" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/provider-agent/target}" \
-  cargo test -p agent-pgdb --lib tests::caller_tests::dp130_a_failed_database_keeps_its_volume_while_its_lease_runs -- --exact 2>&1)" \
-  || fail "DP130 row failed"
-grep -q "1 passed" <<<"$dp130_out" || fail "DP130 row did not run exactly one test"
-echo "[93] row ok: dp130 (unit)"
+  cargo test -p agent-pgdb --lib tests::caller_tests::dp130_a_failed_database_keeps_its_volume_while_its_lease_runs -- --exact 2>&1)" || dp130_failed=1
+if [[ -z "${dp130_failed:-}" ]] && grep -q "1 passed" <<<"$dp130_out"; then
+  echo "[93] row ok: dp130 (unit)"
+else
+  echo "[93] row FAILED: dp130 (unit): it did not run exactly one passing test" >&2
+  tail -n 40 <<<"$dp130_out" >&2
+  real_failed="$real_failed dp130"
+fi
+# Every row has run by now: the verdict comes last, so one failed row does not hide the others.
+[ -z "$real_failed" ] || fail "real path rows failed:$real_failed"
 
 log "4. Source database on the tenant network, then a consistent base backup"
 docker network create "$net" >/dev/null

@@ -412,11 +412,37 @@ fn store(tag: &str) -> SecretStore {
     SecretStore::new(base)
 }
 
+/// Removes a real row's volume when the row ends, also when it fails: the drop runs on a panic too.
+struct RowVolume(String);
+
+impl Drop for RowVolume {
+    fn drop(&mut self) {
+        let name = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                use agent_executor::ContainerEngine;
+                if let Ok(engine) = agent_executor::BollardEngine::connect() {
+                    let _ = engine.remove_volume_securely(&name).await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 fn spec() -> PgSpec {
+    let workload_id = Uuid::new_v4();
     PgSpec {
-        workload_id: Uuid::new_v4(),
+        workload_id,
         image: DIGEST.to_string(),
-        volume_name: "openinfra-pg-data".into(),
+        // one managed volume per spec, named from its own id: a row never reuses another row's data.
+        volume_name: crate::caller::database_volume_name(&format!("pgdb-{workload_id}")),
         memory_bytes: 512 * 1024 * 1024,
         nano_cpus: 1_000_000_000,
         pids_limit: 256,
@@ -1123,6 +1149,7 @@ async fn real_path_create_attach_remove() {
     let engine = BollardEngine::connect().unwrap();
     let tenant = TenantAccount::from_committed_lease([7u8; 32]);
     let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
     s.image = image;
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
@@ -8050,6 +8077,7 @@ async fn real_path_erase_with_a_leftover_stopped_container() {
     let engine = BollardEngine::connect().unwrap();
     let tenant = TenantAccount::from_committed_lease([9u8; 32]);
     let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
     s.image = image;
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
@@ -8094,6 +8122,7 @@ async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
     let engine = BollardEngine::connect().unwrap();
     let tenant = TenantAccount::from_committed_lease([10u8; 32]);
     let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
     s.image = image;
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
@@ -8133,6 +8162,7 @@ async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
     let own = TenantAccount::from_committed_lease([11u8; 32]);
     let other = TenantAccount::from_committed_lease([12u8; 32]);
     let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
     s.image = image.clone();
     let placement = Placement {
         grant: grant_for(own, true).expect("grant"),
