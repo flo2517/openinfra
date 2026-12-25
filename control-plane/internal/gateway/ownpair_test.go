@@ -306,3 +306,22 @@ func TestARefusedPairLogsOnceAMinutePerLease(t *testing.T) {
 		t.Fatalf("want one line per lease, got %d lines:\n%s", n, buf.String())
 	}
 }
+
+// A pair read from the shared head cache is never answered below the highest head the intake has
+// seen: a renewal one block later is answered, not refused with a 503.
+func TestAPairAfterTheHeadMovedIsNotAnsweredFromACacheBehindIt(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	f.headNum.Store(100)
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, "shop.example.com", 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("first pair at head 100: want 204, got %d", code)
+	}
+	f.headNum.Store(101)
+	// An ordinary request reads the head itself and raises the highest head to 101; the pair's
+	// cache still holds 100.
+	_ = ownPost(t, in.Handler(), f.declaration(t, "other.example.com", 7, 1))
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, "shop.example.com", 2, 4500, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("renewal at head 101 inside the cache window: want 204, got %d", code)
+	}
+}

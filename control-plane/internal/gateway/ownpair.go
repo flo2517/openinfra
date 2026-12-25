@@ -358,8 +358,11 @@ const pairHeadTTL = 2 * time.Second
 func (in *OwnIntake) sharedHead(ctx context.Context) (string, uint64, error) {
 	in.mu.Lock()
 	c := in.headCache
+	highest := in.highest
 	in.mu.Unlock()
-	if c.ok && time.Since(c.at) < pairHeadTTL {
+	// A cache below the highest head already seen is never used: it would answer for a block the
+	// intake has passed.
+	if c.ok && time.Since(c.at) < pairHeadTTL && c.number >= highest {
 		return c.hash, c.number, nil
 	}
 	hash, number, err := in.cfg.Head(ctx)
