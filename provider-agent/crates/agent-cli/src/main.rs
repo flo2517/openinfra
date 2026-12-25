@@ -526,6 +526,25 @@ async fn isolation_status() -> String {
     }
 }
 
+/// ADR-058: the prerequisites the managed database path relies on that the Agent can check itself.
+/// The chain reader is present by construction (the admission takes a verifier).
+async fn database_prerequisites_missing(secrets_dir: &std::path::Path) -> Vec<&'static str> {
+    use agent_executor::ContainerEngine;
+    let (disk_quota, isolation) = match probe_engine() {
+        Ok(engine) => (
+            engine.verify_disk_quota().await.is_ok(),
+            engine.verify_isolation().await.is_ok(),
+        ),
+        Err(_) => (false, false),
+    };
+    agent_pgdb::epoch_source::missing_database_prerequisites(
+        true,
+        secrets_dir.is_dir(),
+        disk_quota,
+        isolation,
+    )
+}
+
 async fn own_public_key(identity: &dyn IdentityManager) -> Result<[u8; 32]> {
     let mut key = [0; 32];
     hex::decode_to_slice(identity.get_public_key().await?, &mut key)
@@ -7589,6 +7608,15 @@ async fn managed_database_admission(
     // Checked here, so a missing right is named at start, not at the first database.
     if let Some(missing) = missing_chown_right() {
         anyhow::bail!("managed databases are on, but this Agent {missing}");
+    }
+    // ADR-058: the switch stays on only with every prerequisite present; otherwise the Agent refuses
+    // to start and names what is missing, so databases are never on half-configured.
+    let missing = database_prerequisites_missing(&settings.secrets_dir).await;
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "managed databases are on, but {} missing: turn the switch off or fix it",
+            missing.join(", ")
+        );
     }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")

@@ -826,6 +826,45 @@ pub fn managed_databases_switch(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1") | Some("true"))
 }
 
+/// The things the managed database path relies on (ADR-058). With the switch on, the Agent refuses
+/// to start unless every one is there, and names what is missing. Returns the missing names, empty when
+/// all are present.
+pub fn missing_database_prerequisites(
+    chain_reader: bool,
+    secret_folder: bool,
+    disk_quota: bool,
+    isolation_watcher: bool,
+) -> Vec<&'static str> {
+    [
+        (chain_reader, "the chain reader"),
+        (secret_folder, "the secret folder"),
+        (disk_quota, "the disk quota"),
+        (isolation_watcher, "the isolation watcher"),
+    ]
+    .into_iter()
+    .filter(|(present, _)| !present)
+    .map(|(_, name)| name)
+    .collect()
+}
+
+#[cfg(test)]
+mod prerequisite_tests {
+    use super::missing_database_prerequisites;
+
+    #[test]
+    fn dp_switch_names_every_missing_prerequisite() {
+        assert!(missing_database_prerequisites(true, true, true, true).is_empty());
+        assert_eq!(
+            missing_database_prerequisites(true, false, true, false),
+            vec!["the secret folder", "the isolation watcher"]
+        );
+        assert_eq!(
+            missing_database_prerequisites(false, true, false, true),
+            vec!["the chain reader", "the disk quota"]
+        );
+    }
+}
+
 /// The epoch timer (ADR-075 Amendment 2). Behind the switch: with the switch off it is never
 /// started, and the function returns `None` without reading anything. With it on, it reads every held
 /// database's epoch once per `period`; a failed pass is logged and the next pass retries.
