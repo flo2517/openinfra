@@ -529,7 +529,12 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 }
 
 // setReplicaDial makes the quorum's calls TLS to every replica off loopback, checked as send checks them.
+// Without a chain endpoint there is nothing to check a certificate against, so no dialer is set: the replicas
+// must then all be on loopback, which the replicas-file guard enforces.
 func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) error {
+	if src.chainURL == "" {
+		return nil
+	}
 	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
 	if err != nil {
 		return err
