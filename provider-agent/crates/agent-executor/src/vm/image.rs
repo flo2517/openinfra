@@ -141,10 +141,9 @@ impl Default for HttpsImageFetcher {
 impl ImageFetcher for HttpsImageFetcher {
     async fn fetch_to_file(&self, url: &str, dest: &Path) -> Result<String, ExecutorError> {
         let client = self.pinned_client(url).await?;
-        let mut response =
-            client.get(url).send().await.map_err(|error| {
-                ExecutorError::Engine(format!("fetching VM image {url}: {error}"))
-            })?;
+        let mut response = client.get(url).send().await.map_err(|error| {
+            ExecutorError::Engine(format!("fetching VM image {url}: {}", error_chain(&error)))
+        })?;
         if !response.status().is_success() {
             return Err(ExecutorError::Engine(format!(
                 "fetching VM image {url}: HTTP {}",
@@ -246,6 +245,19 @@ pub(super) fn check_space(url: &str, free: u64, needed: u64) -> Result<(), Execu
         )));
     }
     Ok(())
+}
+
+/// The error and each cause under it: reqwest's own message says only "error sending request",
+/// and the cause (a connect, a TLS or a name error) is one level down.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// `vm_image_sha256` must be exactly 64 lowercase hex characters --

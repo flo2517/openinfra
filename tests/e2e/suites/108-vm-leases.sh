@@ -85,6 +85,8 @@ off_provider="$(E2E_AGENT_WRAPPER= OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CH
   || { tail -60 "$off_dir/start.log" >&2 2>/dev/null || true; fail "row 4: the VM-off Agent did not join"; }
 if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
   sudo -n nft list tables >&2
+  echo "row 4: the shared VM folder (what holds capacity):" >&2
+  sudo -n ls -la /var/lib/openinfra-vm >&2 || true
   fail "row 4: a VM table is still loaded after a start with VMs off"
 fi
 log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
