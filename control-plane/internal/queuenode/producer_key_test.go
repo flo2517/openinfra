@@ -2,10 +2,12 @@ package queuenode
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/openinfra/network/internal/queueentry"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -100,4 +102,49 @@ func producerKeyEntryHash(t *testing.T, e queueentry.Entry) [32]byte {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// Read limits: a read limit is an answer to retry, not a refusal. A spent read budget is ResourceExhausted.
+func TestSpentReadBudgetAnswersRetry(t *testing.T) {
+	f := newFixture(t)
+	f.start(t)
+	src := sourceKey(net.ParseIP("127.0.0.1"))
+	for i := 0; ; i++ {
+		if i > 10000 {
+			t.Fatal("the read budget never runs out")
+		}
+		if !f.node.sourceReads.allow(f.now, src) {
+			break
+		}
+	}
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
+	wantCode(t, err, codes.ResourceExhausted, "append while the source's read budget is spent")
+}
+
+// Read limits: a chain read that finds every read slot busy is Unavailable, which the sender retries.
+func TestBusyReadsAnswerRetry(t *testing.T) {
+	f := newFixture(t)
+	f.start(t)
+	for i := 0; i < maxReadsInFlight; i++ {
+		f.node.readSlots <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < maxReadsInFlight; i++ {
+			<-f.node.readSlots
+		}
+	}()
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
+	wantCode(t, err, codes.Unavailable, "append while every chain read is busy")
+}
+
+// Read limits: the mapping keeps a read limit's code and maps any other failure as before.
+func TestLimitKeepsItsCode(t *testing.T) {
+	if got := limitOrAdmitError(status.Error(codes.ResourceExhausted, "limit")); status.Code(got) != codes.ResourceExhausted {
+		t.Fatalf("a read limit must keep ResourceExhausted, got %v", status.Code(got))
+	}
+	if got := limitOrAdmitError(errors.New("retired")); status.Code(got) != codes.PermissionDenied {
+		t.Fatalf("a refusal must stay PermissionDenied, got %v", status.Code(got))
+	}
 }

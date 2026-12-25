@@ -257,6 +257,15 @@ func admitError(err error) error {
 	return status.Error(codes.PermissionDenied, err.Error())
 }
 
+// limitOrAdmitError keeps a read limit's own code, so the sender retries : a busy chain read is
+// Unavailable and a read budget that is spent is ResourceExhausted. Any other failure maps by admitError.
+func limitOrAdmitError(err error) error {
+	if _, isStatus := status.FromError(err); isStatus {
+		return err
+	}
+	return admitError(err)
+}
+
 // producerKeyInForce refuses a new entry whose producer's classic key is no longer in force (QG234). The classic
 // key is the first 32 bytes of the composite public key. The answer is kept for readCacheTTL, as the caller's key
 // reads are, so a sender pays about one read per window, and a stolen key that was rotated out can write for at
@@ -616,6 +625,10 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		if n.cfg.AccountKey != nil && !nodeKeyRoute(path) {
 			k, err := n.keyOf(req)
 			if err != nil {
+				// Read limits: a read limit keeps its own code, so the sender retries and is not told it was refused.
+				if _, isStatus := status.FromError(err); isStatus {
+					return nil, err
+				}
 				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
 			}
 			key = k
@@ -738,7 +751,7 @@ func (n *Node) doAppend(msg []byte, caller callerauth.Request) (proto.Message, e
 	}
 	// QG234, after the signature: junk that fails it costs no chain read.
 	if err := n.producerKeyInForce(caller, b.CompositePublicKey); err != nil {
-		return nil, admitError(err)
+		return nil, limitOrAdmitError(err)
 	}
 	n.gate.Lock()
 	defer n.gate.Unlock()
