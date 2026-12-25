@@ -61,4 +61,3 @@ same generic refusal.
 - A function is not stopped when its escrow runs out. The lease keeps running until its end
   block, as with any other lease, so top up the escrow before it ends.
 - A dispute releases the function's layers before the lease's end block, not at it.
-- A function is refused for good only when its image never arrives; a late image is waited for.
