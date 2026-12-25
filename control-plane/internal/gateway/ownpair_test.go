@@ -259,3 +259,31 @@ func TestThePairFeatureNeedsTheGroupAccount(t *testing.T) {
 		t.Fatal("the pair feature started without the group's account")
 	}
 }
+
+// A renewal keeps the digest it replaced, with its expiry, for the listener's one more dial; a
+// first declaration has none to keep.
+func TestARenewalKeepsThePreviousDigest(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if _, _, ok := in.PreviousDigest(name, 7); ok {
+		t.Fatal("a previous digest before any declaration")
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("first pair: want 204, got %d", code)
+	}
+	in.mu.Lock()
+	first := in.v1[7].Digest
+	in.mu.Unlock()
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4500, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("renewal: want 204, got %d", code)
+	}
+	prev, expiry, ok := in.PreviousDigest(name, 7)
+	if !ok {
+		t.Fatal("the renewal kept no previous digest")
+	}
+	if hex.EncodeToString(prev[:]) != first || expiry != 4000 {
+		t.Fatalf("previous digest %x expiry %d: want %s expiry 4000", prev, expiry, first)
+	}
+}

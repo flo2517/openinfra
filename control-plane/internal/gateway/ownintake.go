@@ -1102,3 +1102,24 @@ func (in *OwnIntake) OwnDeclaration(name string, lease uint64) (digest [32]byte,
 	}
 	return digest, r.Port, dc.Expiry, true
 }
+
+// PreviousDigest returns the digest a renewal replaced on a lease, with its expiry block, while
+// that declaration is still valid. It exists only in pair mode, where version 1 records are kept.
+// The listener dials once more with it when the Agent refuses the present digest.
+func (in *OwnIntake) PreviousDigest(name string, lease uint64) (digest [32]byte, expiry uint64, ok bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if !in.cfg.PairEnabled || !in.verified[dkey(name, lease)] {
+		return [32]byte{}, 0, false
+	}
+	v1, held := in.v1[lease]
+	if !held || v1.Prev == "" {
+		return [32]byte{}, 0, false
+	}
+	raw, err := hex.DecodeString(v1.Prev)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, 0, false
+	}
+	copy(digest[:], raw)
+	return digest, v1.PrevExpiry, true
+}
