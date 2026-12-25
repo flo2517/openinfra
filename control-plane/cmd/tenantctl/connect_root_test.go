@@ -44,7 +44,8 @@ func TestConfirmedUpdateStopsTheListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var first bytes.Buffer
-	if err := reportMovedContainers(movedReport{dir: dir, current: "10.254.0.5", line: "x", version: 1, notAfter: 2}, &first); err != nil {
+	line := "postgresql://tenant@db.example.net:5432/app?channel_binding=disable&hostaddr=10.254.0.5&sslmode=verify-full"
+	if err := reportMovedContainers(movedReport{dir: dir, current: "10.254.0.5", line: line, version: 1, notAfter: 2}, &first); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(first.String(), "lease 7") {
@@ -58,7 +59,7 @@ func TestConfirmedUpdateStopsTheListing(t *testing.T) {
 		t.Fatalf("the update file is still there")
 	}
 	var second bytes.Buffer
-	if err := reportMovedContainers(movedReport{dir: dir, current: "10.254.0.5", line: "x", version: 1, notAfter: 2}, &second); err != nil {
+	if err := reportMovedContainers(movedReport{dir: dir, current: "10.254.0.5", line: line, version: 1, notAfter: 2}, &second); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(second.String(), "lease 7") {
@@ -102,5 +103,32 @@ func TestLeaseOverRule(t *testing.T) {
 	}
 	if over, _ := leaseIsOver(context.Background(), client2, 10); !over {
 		t.Fatal("a lease that is gone is not over")
+	}
+}
+
+// An update records the address in the string waiting for that lease, not the last address connected here.
+func TestConfirmedUpdateRecordsTheAddressOfItsOwnString(t *testing.T) {
+	dir, _ := databaseDirForTest(t)
+	var out, errOut bytes.Buffer
+	if err := runConnect([]string{"--dir", dir, "--address", "10.254.0.5"}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordConnectedLease(dir, 7, "10.254.0.2"); err != nil {
+		t.Fatal(err)
+	}
+	line := "postgresql://tenant@db.example.net:5432/app?channel_binding=disable&hostaddr=10.254.0.9&sslmode=verify-full"
+	if err := os.WriteFile(filepath.Join(dir, "connection-7.txt"), []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var confirm bytes.Buffer
+	if err := confirmUpdate(dir, 7, &confirm); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, connectedLeasesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "7 10.254.0.9") {
+		t.Fatalf("the lease records another address than its string: %s", data)
 	}
 }

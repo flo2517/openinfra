@@ -10971,6 +10971,12 @@ mod tests {
         );
     }
 
+    /// The fake chain clock of the retention tests: it starts at the host's time, as a real chain's reading
+    /// does, so the host's deadline and the chain's date are on one scale. The test moves it forward.
+    fn host_time_chain_clock() -> Arc<FixedClock> {
+        FixedClock::at(Some(now_unix()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11055,7 +11061,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(1_000));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11063,7 +11069,7 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
-        clock.set(Some(1_000 + retention_secs() - 1));
+        clock.set(Some(deadline - 1));
         assert!(
             executor
                 .sweep_expired_database_volumes_at(deadline - 1)
@@ -11073,7 +11079,7 @@ mod tests {
             "deleted before seven days on the chain"
         );
 
-        clock.set(Some(1_000 + retention_secs()));
+        clock.set(Some(deadline));
         assert_eq!(
             executor
                 .sweep_expired_database_volumes_at(deadline)
@@ -11142,13 +11148,14 @@ mod tests {
             entry.chain_period_secs >= retention_secs(),
             "a disputed database gets less than the full chain period"
         );
-        let host_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let anchored = executor
+            .state
+            .anchor_volume_chain(&database, now_unix())
+            .expect("anchor")
+            .expect("entry");
         assert!(
-            entry.chain_period_secs >= deadline - host_now - 60,
-            "the chain period stops before the host's deadline"
+            anchored.chain_until.unwrap_or(0) >= deadline,
+            "the chain's date stops before the host's deadline"
         );
         assert!(
             deadline >= now_unix() + 3_600 + retention_secs() - 60,
@@ -11198,9 +11205,9 @@ mod tests {
                 .await
                 .expect("lease pass");
             let deadline = retained_until(&executor, &database).expect("deadline");
-            let clock = FixedClock::at(Some(1_000));
+            let clock = host_time_chain_clock();
             executor.chain_clock = Some(clock.clone());
-            let mut chain = 1_000i64;
+            let mut chain = now_unix();
             let mut host = deadline - retention_secs();
             // The chain reading at the first sweep after the end: the seven days count from here.
             let mut anchored: Option<i64> = None;
@@ -11359,7 +11366,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(1_000));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11367,7 +11374,7 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
-        clock.set(Some(1_000 + retention_secs() - 1));
+        clock.set(Some(deadline - 1));
         assert!(
             executor
                 .sweep_expired_database_volumes_at(deadline - 1)
@@ -11377,7 +11384,7 @@ mod tests {
             "deleted before the retention"
         );
 
-        clock.set(Some(1_000 + retention_secs()));
+        clock.set(Some(deadline));
         assert_eq!(
             executor
                 .sweep_expired_database_volumes_at(deadline)

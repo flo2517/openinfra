@@ -700,7 +700,7 @@ idempotent; a sequence the consumer acknowledged cannot be dead-lettered (Amendm
 ## Amendment 8: the owner states the size, and a replica admits a queue only with room (Proposed, 2026-12-25)
 
 The owner's signed policy states `max_bytes`, the most the queue may hold on each replica. It is part of the canonical policy,
-so the commitment on chain covers it, and it needs no runtime change. `max_bytes` counts each entry as stored, with its signatures: about 3.6 KB for an entry of a few bytes of payload, so a queue of small messages fills much faster than its message count suggests. A bundle that states no size is refused. There is no
+so the commitment on chain covers it, and it needs no runtime change. `max_bytes` counts each entry as stored, with its signatures: about 3.6 KB for an entry of a few bytes of payload, so a queue of small messages fills much faster than its message count suggests. A queue states at least two entries more than the producers its policy lists, each of the largest size as stored, so that each producer's newest segment fits with room for two entries. A segment is a quarter of the size per producer. A bundle that states no size is refused. There is no
 default size: the 1 GiB of the store's own default never applies on a node. The bundle format changes with this field, so an
 older bundle, which states no size, is refused at admission with a clear message; no compatibility code is kept.
 

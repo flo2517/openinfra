@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -302,7 +303,8 @@ func confirmUpdate(dir string, lease uint64, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("no connected leases are recorded in %s: %w", dir, err)
 	}
-	current, err := currentAddress(dir)
+	// The address is the one in the string this lease was given, not the last one connected in the directory.
+	current, err := addressOfConnectionFile(dir, lease)
 	if err != nil {
 		return err
 	}
@@ -328,14 +330,21 @@ func confirmUpdate(dir string, lease uint64, out io.Writer) error {
 	return nil
 }
 
-// currentAddress is the address the directory's database was last connected with: the one in the last
-// --lease or --address run, kept in a file by runConnect.
-func currentAddress(dir string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(dir, currentAddressFile))
+// addressOfConnectionFile reads the address out of the string written for lease (connection-<lease>.txt).
+func addressOfConnectionFile(dir string, lease uint64) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("connection-%d.txt", lease)))
 	if err != nil {
-		return "", fmt.Errorf("the database's current address is not recorded: run database connect first: %w", err)
+		return "", fmt.Errorf("lease %d has no string waiting for an update: %w", lease, err)
 	}
-	return strings.TrimSpace(string(data)), nil
+	u, err := url.Parse(strings.TrimSpace(string(data)))
+	if err != nil {
+		return "", fmt.Errorf("lease %d: the string does not parse: %w", lease, err)
+	}
+	address := u.Query().Get("hostaddr")
+	if address == "" {
+		return "", fmt.Errorf("lease %d: the string names no address", lease)
+	}
+	return address, nil
 }
 
 // currentAddressFile holds the address the last database connect printed (0600).

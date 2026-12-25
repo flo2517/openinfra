@@ -59,6 +59,20 @@ type QueuePolicy struct {
 // MaxPolicyListLen bounds the producer and consumer lists.
 const MaxPolicyListLen = 64
 
+// QueueEntryStoredMaxBytes is the largest entry as the store keeps it: the body (256 KiB) with its header and
+// signatures.
+const QueueEntryStoredMaxBytes = 256<<10 + 16<<10
+
+// MinMaxBytes is the least size a queue may state: two entries more than its producers, so each producer keeps
+// its newest segment and there is still room for two entries.
+func (p QueuePolicy) MinMaxBytes() uint64 {
+	n := uint64(len(p.Producers))
+	if n < 1 {
+		n = 1
+	}
+	return (n + 2) * QueueEntryStoredMaxBytes
+}
+
 // Validate refuses a policy the queue could not honour: quorum above the
 // replication factor, or a zero count.
 // QueueMinMaxBytes is the least a queue may state: three of the largest entries the store takes (256 KiB each).
@@ -77,8 +91,8 @@ func (p QueuePolicy) Validate() error {
 		return errors.New("max receives must be at least 1")
 	case p.MaxBytes == 0:
 		return errors.New("max bytes must be set: the owner states how much the queue may hold on each replica")
-	case p.MaxBytes < QueueMinMaxBytes:
-		return fmt.Errorf("max bytes must hold at least three entries of the largest size (%d bytes): a queue that smaller could fill and never free space", QueueMinMaxBytes)
+	case p.MaxBytes < p.MinMaxBytes():
+		return fmt.Errorf("max bytes must hold two entries more than the producers it lists, each of the largest size as stored (at least %d bytes): a queue that smaller could fill and never free space", p.MinMaxBytes())
 	case p.Owner == ([32]byte{}):
 		return errors.New("owner must be set")
 	case len(p.Producers) == 0 || len(p.Producers) > MaxPolicyListLen:
