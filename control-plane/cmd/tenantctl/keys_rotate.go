@@ -1,0 +1,292 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/pkg/tenantclient"
+)
+
+// `tenantctl keys rotate` moves the customer's account to a new key (ADR-049 Amendment 6). It sends the call the
+// provider's rotate-key sends, and changes nothing else on the chain. The new key goes to an encrypted keystore that is
+// read back before the call is sent. The old keystore is never deleted. Rerunning finishes an unfinished rotation or
+// says it is done.
+
+// The rotation's amounts, as the runtime has them: blockchain/runtime RotationFee and RotationFloat. Both are provisional
+// until the owner confirms them (ADR-049 Amendment 6).
+const (
+	rotationBurn  = 10
+	rotationFloat = 100
+)
+
+// rotationDeadlineSeconds is how long a submitted rotation can land: the runtime's deadline is 200 blocks, about ten
+// minutes at a three-second slot. After it the signed call is refused, so a rerun may submit a new one.
+const rotationDeadlineSeconds = 15 * 60
+
+// rotationMarker records a submitted rotation next to the new keystore, so a rerun waits for it instead of paying twice.
+type rotationMarker struct {
+	NewAccount  string `json:"new_account"`
+	SubmittedAt int64  `json:"submitted_at"`
+}
+
+// rotationAction is what a run does, decided from the finalized chain and the marker.
+type rotationAction int
+
+const (
+	actionDone   rotationAction = iota // the key in force is not the wallet key: nothing to do
+	actionRotate                       // the wallet key is in force and nothing is pending
+	actionWait                         // a submitted rotation has not finalized yet and can still land
+)
+
+// decideRotation returns the action for a wallet key, the key in force for its account, and a pending marker.
+func decideRotation(walletKey, inForce [32]byte, marker *rotationMarker, now time.Time) rotationAction {
+	if inForce != walletKey {
+		return actionDone
+	}
+	if marker != nil && now.Unix()-marker.SubmittedAt < rotationDeadlineSeconds {
+		return actionWait
+	}
+	return actionRotate
+}
+
+// rotationCostText is the cost shown before the confirmation: the burn and the float come from the identity's balance.
+func rotationCostText(balance uint64) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "free balance now: %d\n", balance)
+	fmt.Fprintf(&b, "the rotation burns %d from it, and moves up to %d to the new key for its fees (what is there, if less).\n",
+		rotationBurn, rotationFloat)
+	b.WriteString("the old key's balance returns to the account, except at the first rotation.\n")
+	b.WriteString("the amounts are provisional until the owner confirms them (ADR-049 Amendment 6).\n")
+	return b.String()
+}
+
+// verifyNewKeystore reads the keystore back and checks it holds the seed that was written.
+func verifyNewKeystore(path string, want []byte, open func(string) ([]byte, error)) error {
+	got, err := open(path)
+	if err != nil {
+		return fmt.Errorf("read the new keystore back: %w", err)
+	}
+	defer zeroBytes(got)
+	if !bytes.Equal(got, want) {
+		return errors.New("the new keystore does not read back as the key that was written; nothing was sent")
+	}
+	return nil
+}
+
+func runKeys(args []string) error {
+	if len(args) == 0 || args[0] != "rotate" {
+		return errors.New("usage: tenantctl keys rotate --wallet <current keystore> --new-keystore <new file> --chain <rpc url> [--yes]")
+	}
+	return runKeysRotate(args[1:], stdinReader, os.Stdout)
+}
+
+func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
+	flags := flag.NewFlagSet("tenantctl keys rotate", flag.ContinueOnError)
+	walletPath := flags.String("wallet", "", "the current keystore (or legacy seed file)")
+	newPath := flags.String("new-keystore", "", "where the new keystore goes; an existing file is read back and used")
+	chain := flags.String("chain", "", "the chain's JSON-RPC URL")
+	yes := flags.Bool("yes", false, "confirm the cost without a prompt")
+	genesisOpts := genesisFlags(flags)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *walletPath == "" || *newPath == "" || *chain == "" {
+		return errors.New("missing required flag: --wallet, --new-keystore and --chain are needed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+
+	oldSeed, err := loadWalletSeed(*walletPath)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(oldSeed)
+	walletKey, err := tenantclient.AccountFromSeed(oldSeed)
+	if err != nil {
+		return err
+	}
+	// The wallet signs for one chain only: its genesis must match the pin, as every signing command checks.
+	client, err := tenantclient.NewClient(*chain, oldSeed, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, out)
+	if err != nil {
+		return err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(*chain, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return err
+	}
+	head, err := rpc.FinalizedHead(ctx)
+	if err != nil {
+		return fmt.Errorf("read the finalized head: %w", err)
+	}
+	// The account is the identity this key acts for; the key in force is what the chain accepts for it now.
+	account := walletKey
+	identity, found, err := reg.IdentityOfKeyAt(ctx, head, walletKey)
+	if err != nil {
+		return fmt.Errorf("the chain cannot say which account this key signs for; not rotating: %w", err)
+	}
+	if found {
+		account = identity
+	}
+	inForce, err := reg.PresentKeyAt(ctx, head, account)
+	if err != nil {
+		return fmt.Errorf("the key in force cannot be read; not rotating: %w", err)
+	}
+	marker, err := readRotationMarker(*newPath)
+	if err != nil {
+		return err
+	}
+	switch decideRotation(walletKey, inForce, marker, time.Now()) {
+	case actionDone:
+		fmt.Fprintf(out, "done: this key is not the one in force. The account %x now acts with %x. Use the keystore that holds that key.\n",
+			account, inForce)
+		return nil
+	case actionWait:
+		fmt.Fprintf(out, "a rotation to %s was started at %s and has not finalized. It may or may not have been sent, so it is not sent again before %s; run this command again after that.\n",
+			marker.NewAccount, time.Unix(marker.SubmittedAt, 0).UTC().Format(time.RFC3339),
+			time.Unix(marker.SubmittedAt+rotationDeadlineSeconds, 0).UTC().Format(time.RFC3339))
+		return nil
+	}
+
+	balance, err := blockchainbridge.FinalizedFreeBalance(ctx, rpc, account)
+	if err != nil {
+		return fmt.Errorf("read the free balance: %w", err)
+	}
+	fmt.Fprint(out, rotationCostText(balance))
+	if !*yes && !confirm(in, out) {
+		fmt.Fprintln(out, "not rotated.")
+		return nil
+	}
+
+	// The new key is written and read back before any call is sent. An existing file is used as it is.
+	newSeed, err := newOrExistingKeystore(*newPath, genesis, out)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(newSeed)
+	newAccount, err := tenantclient.AccountFromSeed(newSeed)
+	if err != nil {
+		return err
+	}
+	signer, err := blockchainbridge.NewRegistrarFromSeed(rpc, oldSeed)
+	if err != nil {
+		return err
+	}
+	next, err := blockchainbridge.NewRegistrarFromSeed(rpc, newSeed)
+	if err != nil {
+		return err
+	}
+	if err := writeRotationMarker(*newPath, rotationMarker{NewAccount: hex.EncodeToString(newAccount[:]), SubmittedAt: time.Now().Unix()}); err != nil {
+		return err
+	}
+	if err := signer.RotateKey(ctx, next); err != nil {
+		return fmt.Errorf("the rotation was not finalized: %w (run this command again; the new keystore stays)", err)
+	}
+	fmt.Fprintf(out, "rotated: the account %x now acts with the new key %x, finalized.\n", account, newAccount)
+	fmt.Fprintln(out, "the old key stops working for good: a call signed with it is refused from now on, including calls from scripts.")
+	fmt.Fprintf(out, "places that may still hold the old key: the Agent's key file and its settings, scripts and CI secrets, the Terraform provider's wallet setting, and any plain copy of the old keystore. Point them at %s.\n", *newPath)
+	fmt.Fprintln(out, "the old keystore is kept, not deleted.")
+	return nil
+}
+
+// confirm asks for "yes" on the shared stdin reader, and refuses when there is none. The shared reader matters: the
+// passphrase prompts read piped lines through it too, and a second reader would lose what the first had buffered.
+func confirm(in *bufio.Reader, out io.Writer) bool {
+	fmt.Fprint(out, "type yes to rotate: ")
+	line, err := readLine(in)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(line)) == "yes"
+}
+
+// newOrExistingKeystore returns the seed of the keystore at path, creating and reading it back when it does not exist.
+func newOrExistingKeystore(path string, genesis [32]byte, out io.Writer) ([]byte, error) {
+	if _, err := os.Lstat(path); err == nil {
+		seed, err := loadWalletSeed(path)
+		if err != nil {
+			return nil, fmt.Errorf("the new keystore %s exists and does not open: %w", path, err)
+		}
+		if err := checkStoredGenesis(path, genesis, false); err != nil {
+			zeroBytes(seed)
+			return nil, err
+		}
+		fmt.Fprintf(out, "using the existing new keystore %s\n", path)
+		return seed, nil
+	}
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return nil, fmt.Errorf("random seed: %w", err)
+	}
+	if err := sealAndWrite(seed, path, false); err != nil {
+		zeroBytes(seed)
+		return nil, err
+	}
+	if err := verifyNewKeystore(path, seed, loadWalletSeed); err != nil {
+		zeroBytes(seed)
+		return nil, err
+	}
+	// The new keystore is pinned to this chain's genesis, as every wallet is, before it is used.
+	if err := checkStoredGenesis(path, genesis, false); err != nil {
+		zeroBytes(seed)
+		return nil, err
+	}
+	return seed, nil
+}
+
+func rotationMarkerPath(newPath string) string { return newPath + ".rotation.json" }
+
+func readRotationMarker(newPath string) (*rotationMarker, error) {
+	raw, err := os.ReadFile(rotationMarkerPath(newPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var m rotationMarker
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("the rotation record %s is not readable: %w", rotationMarkerPath(newPath), err)
+	}
+	return &m, nil
+}
+
+func writeRotationMarker(newPath string, m rotationMarker) error {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(rotationMarkerPath(newPath), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
