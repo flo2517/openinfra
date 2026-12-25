@@ -51,6 +51,10 @@ fn is_memory_backed(f_type: i64) -> bool {
 /// the prefix `pgdb-` and a UUID. A tenant's workload id is always a plain UUID, so no tenant can
 /// name a database's directory (DP10).
 pub fn is_secret_key(id: &str) -> bool {
+    // `pgdb-init-<uuid>` is a database's init folder (DP113); it cannot meet a `pgdb-<uuid>` key.
+    if let Some(rest) = id.strip_prefix("pgdb-init-") {
+        return Uuid::parse_str(rest).is_ok();
+    }
     if let Some(rest) = id.strip_prefix("pgdb-") {
         return Uuid::parse_str(rest).is_ok();
     }

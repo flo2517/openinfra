@@ -148,6 +148,8 @@ pub struct ContainerSpec {
     /// The network the container joins. `None`: the shared one, on which it
     /// reaches no other workload.
     pub network: Option<TenantNetwork>,
+    /// No network at all (`network_mode none`): a one-shot setup run of a managed database (ADR-058 first start).
+    pub isolated: bool,
     pub name: String,
     pub image: String,
     pub labels: HashMap<String, String>,
@@ -184,6 +186,9 @@ pub struct ContainerSpec {
     /// [`SECRETS_MOUNT_PATH`]. `None` (every workload without secrets) adds no
     /// mount. The directory is the Agent's own, never a tenant-chosen path.
     pub secrets_dir: Option<std::path::PathBuf>,
+    /// A folder of init scripts, mounted read-only at the image's init folder (ADR-058, DP16 revision 4). Set
+    /// only by the managed database path, on a first start; never from a tenant's spec.
+    pub init_dir: Option<std::path::PathBuf>,
     /// ADR-054 §5: the GPUs this container may see, chosen by the Agent. Empty
     /// means no GPU.
     pub gpu_device_ids: Vec<String>,
@@ -275,6 +280,17 @@ pub trait ContainerEngine: Send + Sync {
     /// this host has been up. One that went down with the host did not.
     async fn exited_cleanly(&self, _container_id: &str) -> Result<bool, ExecutorError> {
         Ok(false)
+    }
+    /// Waits for a container to stop and returns its exit status; `None` when it did not stop within
+    /// `timeout`. The default refuses, so an engine that cannot wait never reports a run as complete.
+    async fn wait_exit(
+        &self,
+        _container_id: &str,
+        _timeout: Duration,
+    ) -> Result<Option<i64>, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot wait for a container".to_string(),
+        ))
     }
     /// The ids of containers as they stop, for whatever reason. The stream may
     /// end or miss some: [`DockerExecutor::watch_containers`] also looks on its
@@ -1954,6 +1970,32 @@ fn check_new_container(
     }
 }
 
+/// The read-only mount of an init folder at the image's init path (`/docker-entrypoint-initdb.d`).
+pub fn init_script_mount(dir: &Path) -> bollard::models::Mount {
+    bollard::models::Mount {
+        target: Some(INIT_SCRIPTS_MOUNT_PATH.to_string()),
+        source: Some(dir.to_string_lossy().into_owned()),
+        typ: Some(bollard::models::MountTypeEnum::BIND),
+        read_only: Some(true),
+        ..Default::default()
+    }
+}
+
+pub const INIT_SCRIPTS_MOUNT_PATH: &str = "/docker-entrypoint-initdb.d";
+
+#[cfg(test)]
+mod init_mount_tests {
+    use super::*;
+
+    #[test]
+    fn the_init_folder_is_mounted_read_only_at_the_image_init_path() {
+        let mount = init_script_mount(Path::new("/var/lib/openinfra/init-1"));
+        assert_eq!(mount.target.as_deref(), Some("/docker-entrypoint-initdb.d"));
+        assert_eq!(mount.source.as_deref(), Some("/var/lib/openinfra/init-1"));
+        assert_eq!(mount.read_only, Some(true));
+    }
+}
+
 /// The one IPv4 subnet of the named network, read back from Docker; refused unless there is exactly one.
 async fn network_ipv4_subnet(docker: &Docker, name: &str) -> Result<String, ExecutorError> {
     let inspected = docker
@@ -2298,6 +2340,10 @@ impl ContainerEngine for BollardEngine {
                 ..Default::default()
             });
         }
+        // DP16 revision 4: the init folder, read-only, present only on a first start.
+        if let Some(dir) = spec.init_dir.as_ref() {
+            mounts.push(init_script_mount(dir));
+        }
         // ADR-079 §4: a directory the image declares as a volume would
         // otherwise get an anonymous one with no limit.
         if let Some(quota) = spec.disk_quota {
@@ -2342,10 +2388,14 @@ impl ContainerEngine for BollardEngine {
             // default bridge (zero inter-container isolation) with the
             // dedicated, ICC-disabled network -- see
             // WORKLOAD_NETWORK_NAME's doc comment.
-            network_mode: Some(spec.network.as_ref().map_or_else(
-                || WORKLOAD_NETWORK_NAME.to_string(),
-                |network| network.name().to_string(),
-            )),
+            network_mode: Some(if spec.isolated {
+                "none".to_string()
+            } else {
+                spec.network.as_ref().map_or_else(
+                    || WORKLOAD_NETWORK_NAME.to_string(),
+                    |network| network.name().to_string(),
+                )
+            }),
             // ADR-034 §6: only ever the specific named Docker volume
             // each ContainerSpec.volume_mounts entry authorized, at the
             // exact path requested -- never a host-path bind mount,
@@ -2594,6 +2644,33 @@ impl ContainerEngine for BollardEngine {
             && state.started_at.as_deref() == Some("0001-01-01T00:00:00Z"))
     }
 
+    async fn wait_exit(
+        &self,
+        container_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<i64>, ExecutorError> {
+        let wait = async {
+            match self
+                .docker
+                .wait_container::<String>(container_id, None)
+                .next()
+                .await
+            {
+                Some(Ok(response)) => Ok(response.status_code),
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
+                    Ok(code)
+                }
+                Some(Err(error)) => Err(container_error(error)),
+                None => Err(ExecutorError::Engine(
+                    "the container reported no exit status".to_string(),
+                )),
+            }
+        };
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(status) => status.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
     async fn exited_cleanly(&self, container_id: &str) -> Result<bool, ExecutorError> {
         let response = self
             .docker
@@ -5212,6 +5289,8 @@ impl DockerExecutor {
                 volume_mounts,
                 security_group_rules,
                 secrets_dir: None,
+                init_dir: None,
+                isolated: false,
                 gpu_device_ids: Vec::new(),
                 env: Vec::new(),
                 cmd: Vec::new(),
@@ -14048,6 +14127,8 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            init_dir: None,
+            isolated: false,
             gpu_device_ids: vec!["1".to_string()],
             env: Vec::new(),
             cmd: Vec::new(),
@@ -15110,6 +15191,8 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            init_dir: None,
+            isolated: false,
             env: Vec::new(),
             cmd,
             disk_quota: None,
@@ -19402,6 +19485,8 @@ mod tests {
                 volume_mounts: Vec::new(),
                 security_group_rules: None,
                 secrets_dir: None,
+                init_dir: None,
+                isolated: false,
                 env: Vec::new(),
                 cmd: Vec::new(),
                 disk_quota: None,
@@ -19484,6 +19569,8 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            init_dir: None,
+            isolated: false,
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
@@ -20125,6 +20212,8 @@ mod container_config_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            init_dir: None,
+            isolated: false,
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
@@ -20153,6 +20242,8 @@ mod container_config_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            init_dir: None,
+            isolated: false,
             env: vec!["A=1".to_string()],
             cmd: vec!["run".to_string()],
             disk_quota: None,

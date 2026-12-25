@@ -327,6 +327,34 @@ pub fn database_secret_key(workload: Uuid) -> String {
     format!("pgdb-{workload}")
 }
 
+/// The time limit of the one-shot setup run (design revision 2, FS2).
+pub const SETUP_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The one-shot setup run of a database: the image's own `docker-enforce-initdb.sh` with the server's
+/// arguments, no network, no published port, restart never. It exits 0 only once the init has finished.
+fn setup_container_spec(
+    spec: &PgSpec,
+    secrets_dir: std::path::PathBuf,
+    init_dir: std::path::PathBuf,
+    network: &TenantNetwork,
+) -> ContainerSpec {
+    let mut setup = container_spec(spec, secrets_dir, network);
+    setup.name = format!("openinfra-pgsetup-{}", spec.workload_id);
+    setup.network = None;
+    setup.isolated = true;
+    setup.init_dir = Some(init_dir);
+    let mut cmd = vec!["docker-enforce-initdb.sh".to_string()];
+    cmd.extend(server_command());
+    setup.cmd = cmd;
+    setup
+}
+
+/// The key the init folder of a database is named by (DP113, design point 1): its own secret
+/// directory, so it is erased with the database's other files and never mixed into them.
+pub fn database_init_secret_key(workload: Uuid) -> String {
+    format!("pgdb-init-{workload}")
+}
+
 /// Checks the image is pinned by digest.
 pub fn validate_image(image: &str) -> Result<(), PgError> {
     let Some((repo, digest)) = image.split_once("@sha256:") else {
@@ -396,6 +424,9 @@ pub fn container_spec(
         }],
         security_group_rules: None,
         secrets_dir: Some(secrets_dir),
+        // Set by `create_database` only: the init folder is mounted on the first start (DP113).
+        init_dir: None,
+        isolated: false,
         gpu_device_ids: Vec::new(),
         env: vec![
             format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
@@ -555,6 +586,14 @@ async fn create_database(
         name: HBA_FILE_NAME.to_string(),
         value: rules::hba_conf(&spec.database, &spec.username, &subnet)?.into_bytes(),
     });
+    // DP113 (design point 1): the init script holds the tenant's verifier, never the password. It is
+    // written here, mounted read-only on the first start only, and erased once the start is recorded.
+    let verifier = material
+        .iter()
+        .find(|s| s.name == SCRAM_VERIFIER_NAME)
+        .map(|s| String::from_utf8_lossy(&s.value).into_owned())
+        .ok_or_else(|| PgError::Refused("the spec must carry the scram verifier".into()))?;
+    let init_sql = rules::init_sql(&spec.database, &spec.username, &verifier)?;
     let secrets_dir = store
         .materialize_with(
             &database_secret_key(spec.workload_id),
@@ -568,10 +607,53 @@ async fn create_database(
             )],
         )
         .map_err(PgError::Engine)?;
+    let init_dir = store
+        .materialize_with(
+            &database_init_secret_key(spec.workload_id),
+            &[SecretFile {
+                name: rules::INIT_FILE_NAME.to_string(),
+                value: init_sql.into_bytes(),
+            }],
+            &[(
+                rules::INIT_FILE_NAME,
+                agent_executor::secret_store::FileMode {
+                    mode: 0o400,
+                    owner: Some(server_uid),
+                },
+            )],
+        )
+        .map_err(PgError::Engine)?;
     let outcome: Result<String, PgError> = async {
         engine
             .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
             .await?;
+        // Setup first (design revision 2): a one-shot run with no network. The serving container is
+        // created only when that run exited 0; any other end refuses, and nothing is served.
+        let setup = setup_container_spec(spec, secrets_dir.clone(), init_dir, &network);
+        let setup_id = engine.create(&setup).await?;
+        let status = async {
+            engine
+                .start(
+                    &setup_id,
+                    agent_core::gate::StartMounts::Volumes(&[spec.volume_name.as_str()]),
+                )
+                .await?;
+            engine.wait_exit(&setup_id, SETUP_TIME_LIMIT).await
+        }
+        .await;
+        // The run's container and its init folder go whatever the outcome.
+        let _ = engine.remove(&setup_id).await;
+        let _ = store.erase(&database_init_secret_key(spec.workload_id));
+        match status {
+            Ok(Some(0)) => {}
+            Ok(_) => {
+                return Err(PgError::Refused(
+                    "the database setup did not complete (exit status or time limit): nothing is served"
+                        .into(),
+                ))
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(engine
             .create(&container_spec(spec, secrets_dir, &network))
             .await?)
@@ -586,6 +668,7 @@ async fn create_database(
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
             let _ = store.erase(&database_secret_key(spec.workload_id));
+            let _ = store.erase(&database_init_secret_key(spec.workload_id));
             let _ = store.erase(&ca::database_ca_secret_key(spec.workload_id));
             Err(error)
         }
@@ -628,6 +711,9 @@ pub async fn stop(
     store
         .erase(&database_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
+    store
+        .erase(&database_init_secret_key(instance.workload_id))
+        .map_err(PgError::Engine)?;
     // BR17: the CA key leaves the memory mount with the container; a start makes a new CA (BR14).
     store
         .erase(&ca::database_ca_secret_key(instance.workload_id))
@@ -650,7 +736,7 @@ pub mod rules;
 mod start_gate;
 pub mod started;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
-pub use rules::{check_start_files, hba_conf, init_sql, server_command};
+pub use rules::{check_start_files, hba_conf, init_sql, server_command, INIT_FILE_NAME};
 pub use start_gate::{prepare_start, start_checked, AccessChecked};
 
 pub mod ca;

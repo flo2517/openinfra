@@ -41,6 +41,9 @@ pub const ADMIN_USER: &str = "openinfra_admin";
 /// The tenant's SCRAM verifier, from the tenant's sealed secrets (DP16 revision 3).
 pub const SCRAM_VERIFIER_NAME: &str = "scram_verifier";
 
+/// The one file of the init folder: the image runs `*.sql` files of its init folder on the first start.
+pub const INIT_FILE_NAME: &str = "01-openinfra-init.sql";
+
 /// The only tenant secret names a database workload may carry (DP16 revision 3). Any other name is
 /// refused, and so is a missing one. The Agent's own files never come from the tenant.
 pub fn check_tenant_secret_names(names: &[&str]) -> Result<(), PgError> {

@@ -11,6 +11,10 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// The init file as the setup run saw it (read when the run is created).
+    setup_sql: Mutex<Option<String>>,
+    /// The exit status the setup run reports (0 unless a test sets another).
+    setup_exit: std::sync::atomic::AtomicI64,
     /// The subnet a container reads back as its tenant network's; empty means the default of the tests.
     subnet: Mutex<Option<String>>,
     /// Whether `inspect` reports the containers running (after a start, as Docker does).
@@ -79,6 +83,17 @@ fn fake_server_uid() -> u32 {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    async fn wait_exit(
+        &self,
+        _id: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<i64>, ExecutorError> {
+        self.calls.lock().unwrap().push("wait_setup".into());
+        Ok(Some(
+            self.setup_exit.load(std::sync::atomic::Ordering::SeqCst),
+        ))
+    }
+
     /// A container this fake never started (no start call) surely never ran.
     async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
         // Only a start that succeeded counts: a refused start leaves the container never started.
@@ -106,17 +121,39 @@ impl ContainerEngine for FakeEngine {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
-        self.calls.lock().unwrap().push("create".into());
+        // The one-shot setup run is its own call and id, so the server's calls read as before.
+        self.calls.lock().unwrap().push(
+            if spec.isolated {
+                "create_setup"
+            } else {
+                "create"
+            }
+            .into(),
+        );
         self.created.lock().unwrap().push(spec.clone());
-        Ok("c-1".into())
+        if let (true, Some(dir)) = (spec.isolated, spec.init_dir.as_ref()) {
+            let sql = std::fs::read_to_string(dir.join(INIT_FILE_NAME)).unwrap_or_default();
+            *self.setup_sql.lock().unwrap() = Some(sql);
+        }
+        Ok(if spec.isolated { "setup-1" } else { "c-1" }.into())
     }
     async fn start(
         &self,
         _id: &str,
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
-        self.calls.lock().unwrap().push("start".into());
-        if let agent_core::gate::StartMounts::Volumes(names) = _mounts {
+        self.calls.lock().unwrap().push(
+            if _id.starts_with("setup") {
+                "start_setup"
+            } else {
+                "start"
+            }
+            .into(),
+        );
+        // A setup run mounts the volume but is not a start of the database (it never serves).
+        if let (false, agent_core::gate::StartMounts::Volumes(names)) =
+            (_id.starts_with("setup"), _mounts)
+        {
             self.start_mounts
                 .lock()
                 .unwrap()
@@ -127,7 +164,9 @@ impl ContainerEngine for FakeEngine {
                 "the groups could not be applied".into(),
             ));
         }
-        self.calls.lock().unwrap().push("start_ok".into());
+        if !_id.starts_with("setup") {
+            self.calls.lock().unwrap().push("start_ok".into());
+        }
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<(), ExecutorError> {
@@ -362,10 +401,15 @@ async fn provision_attaches_the_granted_network_and_creates_once() {
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
     assert_eq!(
-        created[0].network.as_ref().map(|n| n.name().to_string()),
+        created
+            .last()
+            .unwrap()
+            .network
+            .as_ref()
+            .map(|n| n.name().to_string()),
         Some(granted_network().name().to_string())
     );
-    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
+    assert_eq!(created.last().unwrap().disk_quota, Some(s.disk_limits));
 }
 
 #[test]
@@ -394,11 +438,16 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     .unwrap();
     assert_eq!(inst.container_id, "c-1");
     let created = engine.created.lock().unwrap();
-    let dir = created[0].secrets_dir.clone().unwrap();
+    let dir = created.last().unwrap().secrets_dir.clone().unwrap();
     let file = std::fs::read(dir.join(PASSWORD_SECRET_NAME)).unwrap();
     assert_eq!(file, b"pw-secret-value");
-    assert!(!created[0].env.join("\n").contains("pw-secret-value"));
-    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
+    assert!(!created
+        .last()
+        .unwrap()
+        .env
+        .join("\n")
+        .contains("pw-secret-value"));
+    assert_eq!(created.last().unwrap().disk_quota, Some(s.disk_limits));
     assert_eq!(
         *engine.volume_sizes.lock().unwrap(),
         vec![Some(s.disk_limits.volume_bytes)]
@@ -478,6 +527,10 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
         calls,
         vec![
             "ensure_tenant_network",
+            "create_setup",
+            "start_setup",
+            "wait_setup",
+            "remove",
             "create",
             "start",
             "start_ok",
@@ -1778,7 +1831,12 @@ mod caller_tests {
         assert!(fence.check_write(2).is_ok());
         let created = engine.created.lock().unwrap();
         assert_eq!(
-            created[0].network.as_ref().map(|n| n.name().to_string()),
+            created
+                .last()
+                .unwrap()
+                .network
+                .as_ref()
+                .map(|n| n.name().to_string()),
             Some(granted_network().name().to_string())
         );
     }
@@ -3365,11 +3423,16 @@ fn real_tenant_files(password: &str) -> Vec<SecretFile> {
 }
 
 /// The tenant's three files, as the sealed spec carries them.
+const TENANT_VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$c3RvcmVkLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=:c2VydmVyLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=";
+
 fn tenant_files() -> Vec<SecretFile> {
     [
         (crate::SERVER_CERT_NAME, b"CERT".to_vec()),
         (crate::SERVER_KEY_NAME, b"KEY-BYTES".to_vec()),
-        (crate::SCRAM_VERIFIER_NAME, b"SCRAM$verifier".to_vec()),
+        (
+            crate::SCRAM_VERIFIER_NAME,
+            TENANT_VERIFIER.as_bytes().to_vec(),
+        ),
     ]
     .into_iter()
     .map(|(name, value)| SecretFile {
@@ -3402,7 +3465,7 @@ async fn the_tenant_files_reach_the_mount_and_the_server_key_is_0400_owned_by_th
     );
     assert_eq!(
         std::fs::read(dir.join(crate::SCRAM_VERIFIER_NAME)).unwrap(),
-        b"SCRAM$verifier"
+        TENANT_VERIFIER.as_bytes()
     );
     let key = std::fs::metadata(dir.join(crate::SERVER_KEY_NAME)).unwrap();
     assert_eq!(key.permissions().mode() & 0o777, 0o400);
@@ -4055,4 +4118,350 @@ async fn the_start_rewrites_the_backup_subnet_when_docker_gives_another_and_refu
         file
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn provision_runs_the_setup_with_no_network_then_serves_on_the_tenant_network() {
+    // Design revision 2: the setup run has no network and mounts the init folder; the serving container is
+    // created afterwards on the tenant network, with no init folder.
+    let engine = FakeEngine::default();
+    let st = store("prov-init");
+    let s = spec();
+    provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created.len(),
+        2,
+        "one setup run, then the serving container"
+    );
+    assert!(
+        created[0].isolated && created[0].network.is_none(),
+        "the setup run has no network"
+    );
+    assert!(
+        created[0].init_dir.is_some(),
+        "the setup run mounts the init folder"
+    );
+    assert!(
+        created[1].init_dir.is_none(),
+        "the serving container never mounts the init folder"
+    );
+    assert!(!created[1].isolated);
+    assert!(created[1].network.is_some());
+    let sql = engine
+        .setup_sql
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the setup run saw the init file");
+    assert!(sql.contains("CREATE ROLE"), "{sql}");
+    assert!(sql.contains(TENANT_VERIFIER), "{sql}");
+    assert!(
+        !sql.contains("pw-secret-value"),
+        "the password never reaches the init file"
+    );
+    assert!(
+        sql.contains("ALTER ROLE"),
+        "the admin is locked last: {sql}"
+    );
+    let init_dir = created[0].init_dir.clone().unwrap();
+    assert!(
+        !init_dir.join(INIT_FILE_NAME).exists(),
+        "the init file is erased after the setup"
+    );
+}
+
+#[tokio::test]
+async fn a_setup_run_that_does_not_exit_zero_serves_nothing() {
+    let engine = FakeEngine::default();
+    engine
+        .setup_exit
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let st = store("prov-setup-fails");
+    let s = spec();
+    let result = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await;
+    assert!(result.is_err(), "a setup that exits 1 refuses the database");
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created.len(),
+        1,
+        "no serving container is created after a failed setup"
+    );
+    assert!(created[0].isolated);
+}
+
+#[tokio::test]
+async fn stop_erases_the_database_files_after_a_provision() {
+    let engine = FakeEngine::default();
+    let st = store("prov-init-stop");
+    let s = spec();
+    let inst = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+    )
+    .await
+    .unwrap();
+    let secrets_dir = st.dir_for(&database_secret_key(s.workload_id));
+    assert!(secrets_dir.exists());
+    stop(&engine, &st, &inst).await.unwrap();
+    assert!(
+        !secrets_dir.exists(),
+        "the database's secret folder does not outlive the container"
+    );
+}
+
+/// Step 2 of the first-start design (revision 2), against a real server: the one-shot setup run on the pinned
+/// image, with no network, exits 0; a second setup on the same volume exits 1; the serving container, created
+/// after the setup and without the init folder, accepts the tenant's password, refuses the admin, and keeps the
+/// data across a restart. Needs a running Docker daemon with the pinned image present:
+/// `cargo test -p agent-pgdb real_init_script -- --ignored`.
+#[test]
+#[ignore = "needs dockerd and the pinned PostgreSQL 18 image"]
+fn real_init_script_on_the_pinned_image() {
+    use std::process::Command;
+    const IMAGE: &str =
+        "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579";
+    fn docker(args: &[&str]) -> (bool, String) {
+        let out = Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker runs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text.trim().to_string())
+    }
+    fn exit_status(name: &str) -> String {
+        docker(&["inspect", "-f", "{{.State.ExitCode}}", name]).1
+    }
+    struct Cleanup(Vec<String>, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for c in &self.0 {
+                let _ = Command::new("docker").args(["rm", "-f", c]).output();
+            }
+            for v in &self.1 {
+                let _ = Command::new("docker")
+                    .args(["volume", "rm", "-f", v])
+                    .output();
+            }
+        }
+    }
+    let tag = Uuid::new_v4().simple().to_string();
+    let serve = format!("oi-real-{tag}");
+    let setup = format!("oi-setup-{tag}");
+    let setup_again = format!("oi-setup2-{tag}");
+    let probe = format!("oi-probe-{tag}");
+    let volume = format!("oi-real-data-{tag}");
+    let _cleanup = Cleanup(
+        vec![
+            serve.clone(),
+            setup.clone(),
+            setup_again.clone(),
+            probe.clone(),
+        ],
+        vec![volume.clone()],
+    );
+
+    // 1. A verifier for a known password, made by the same server image: the tenant's password is "tenant-probe-pw".
+    let (ok, _) = docker(&[
+        "run",
+        "-d",
+        "--name",
+        &probe,
+        "-e",
+        "POSTGRES_PASSWORD=tenant-probe-pw",
+        IMAGE,
+    ]);
+    assert!(ok, "the probe server starts");
+    let mut verifier = String::new();
+    for _ in 0..60 {
+        let (ok, text) = docker(&[
+            "exec",
+            &probe,
+            "psql",
+            "-U",
+            "postgres",
+            "-tAc",
+            "SELECT rolpassword FROM pg_authid WHERE rolname = 'postgres'",
+        ]);
+        if ok && text.starts_with("SCRAM-SHA-256$") {
+            verifier = text;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(
+        verifier.starts_with("SCRAM-SHA-256$"),
+        "a verifier is read back"
+    );
+    let _ = docker(&["rm", "-f", &probe]);
+
+    // 2. The init folder and the password file, as `provision` writes them, through the same store.
+    let st = store("real-init");
+    let sql = rules::init_sql("tenantdb", "tenant_app", &verifier).expect("init sql");
+    let init_dir = st
+        .materialize_with(
+            &database_init_secret_key(Uuid::new_v4()),
+            &[SecretFile {
+                name: rules::INIT_FILE_NAME.to_string(),
+                value: sql.into_bytes(),
+            }],
+            &[],
+        )
+        .expect("init folder");
+    let secrets_dir = st
+        .materialize_with(
+            &database_secret_key(Uuid::new_v4()),
+            &[SecretFile {
+                name: PASSWORD_SECRET_NAME.to_string(),
+                value: b"admin-unused-pw".to_vec(),
+            }],
+            &[],
+        )
+        .expect("secret folder");
+    let init_mount = format!(
+        "{}:{}:ro",
+        init_dir.display(),
+        agent_executor::INIT_SCRIPTS_MOUNT_PATH
+    );
+    let secret_mount = format!("{}:{SECRETS_MOUNT_PATH}:ro", secrets_dir.display());
+    let vol_mount = format!("{volume}:{DATA_DIR}");
+    let common = |name: &str| -> Vec<String> {
+        vec![
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            name.into(),
+            "-e".into(),
+            format!("POSTGRES_USER={ADMIN_USER}"),
+            "-e".into(),
+            format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
+            "-e".into(),
+            "POSTGRES_DB=postgres".into(),
+            "-e".into(),
+            format!("PGDATA={PGDATA}"),
+            "-v".into(),
+            vol_mount.clone(),
+            "-v".into(),
+            secret_mount.clone(),
+        ]
+    };
+
+    // 3. Setup: one-shot, no network, the image's own setup script, exit 0 only once the init finished.
+    let mut args = common(&setup);
+    args.extend([
+        "--network".into(),
+        "none".into(),
+        "--restart".into(),
+        "no".into(),
+        "-v".into(),
+        init_mount.clone(),
+        IMAGE.into(),
+        "docker-enforce-initdb.sh".into(),
+        "postgres".into(),
+    ]);
+    args.remove(1); // no -d: the run is waited for
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (ran, text) = docker(&args);
+    assert_eq!(
+        exit_status(&setup),
+        "0",
+        "the setup run exits 0: {text} {ran}"
+    );
+
+    // 4. A second setup on the same volume is refused: the database already exists (exit 1).
+    let mut again = common(&setup_again);
+    again.retain(|a| a != "-d");
+    again.extend([
+        "--network".into(),
+        "none".into(),
+        "--restart".into(),
+        "no".into(),
+        IMAGE.into(),
+        "docker-enforce-initdb.sh".into(),
+        "postgres".into(),
+    ]);
+    let again: Vec<&str> = again.iter().map(String::as_str).collect();
+    let _ = docker(&again);
+    assert_eq!(
+        exit_status(&setup_again),
+        "1",
+        "a second setup on the volume is refused"
+    );
+
+    // 5. Serving: created after the setup, with no init folder, on the default bridge for this test.
+    let mut serving = common(&serve);
+    serving.push(IMAGE.into());
+    let serving: Vec<&str> = serving.iter().map(String::as_str).collect();
+    let (ok, text) = docker(&serving);
+    assert!(ok, "the database serves: {text}");
+    let mut ready = false;
+    for _ in 0..90 {
+        let (ok, _) = docker(&[
+            "exec",
+            &serve,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+        ]);
+        if ok {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(ready, "the server listens on TCP");
+
+    // Step 2 (TLS login, the admin lock, the access file through `hba_file`) needs a server certificate and the
+    // access file; this run covers the setup and the restart on the same volume only.
+    let (ok, text) = docker(&["restart", &serve]);
+    assert!(ok, "the container restarts: {text}");
+    let mut back = false;
+    for _ in 0..90 {
+        if docker(&[
+            "exec",
+            &serve,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+        ])
+        .0
+        {
+            back = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(
+        back,
+        "the server answers again after the restart, on the same data"
+    );
 }
