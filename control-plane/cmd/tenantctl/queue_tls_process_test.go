@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -354,9 +355,29 @@ func TestQueueSendOverTLSAcrossRealProcesses(t *testing.T) {
 		}
 	}
 
+	// Receive and ack from this machine over the replicas' host addresses: off loopback the transport is TLS, with each
+	// replica's certificate checked under the provider's present key, as send checks it. The first entry is "one".
+	ps := producerShort(prodPub)
+	quorumRead := []string{"--wallet", wallet, "--genesis-hex", h(genesis[:]), "--producer-hex", h(ps[:]),
+		"--queue-id-hex", h(b.QueueID), "--bundle", bundle, "--chain-rpc", srv.URL, "--replicas-file", replicasPath}
+	var recv bytes.Buffer
+	if err := runQueueReceive(append(append([]string{}, quorumRead...), "--consumer-private-file", consumerPriv,
+		"--producer-pub-file", producerPub), &recv); err != nil {
+		t.Fatalf("receive over TLS from the replicas' host addresses: %v", err)
+	}
+	if !strings.Contains(recv.String(), base64.StdEncoding.EncodeToString([]byte("one"))) {
+		t.Fatalf("receive over TLS did not open the first entry: %q", recv.String())
+	}
+	var ack bytes.Buffer
+	if err := runQueueAck(append(append([]string{}, quorumRead...), "--sequence", "1"), &ack); err != nil {
+		t.Fatalf("ack over TLS from the replicas' host addresses: %v", err)
+	}
+	if !strings.Contains(ack.String(), "acknowledged sequence 1") {
+		t.Fatalf("ack over TLS did not confirm sequence 1: %q", ack.String())
+	}
+
 	// Every replica holds the same chain: each sequence has the same entry on all five, and the chain covers every
-	// send the loop confirmed (no loss, no duplicate sequence). Receive and ack are not run here: the tenant path has
-	// no TLS yet and refuses a replica off loopback; the Compose suite 110 covers them.
+	// send the loop confirmed (no loss, no duplicate sequence). The stop comes after the receive and ack above.
 	for _, n := range nodes {
 		n.stop()
 	}
