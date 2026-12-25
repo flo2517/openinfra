@@ -182,6 +182,25 @@ func ServerConfig(leaf tls.Certificate, e Expect) *tls.Config {
 	}
 }
 
+// ReloadingServerConfig is ServerConfig for a node that renews its certificate without a restart:
+// each handshake takes the leaf current at that moment, so a renewed leaf serves the next connection. A nil
+// leaf refuses the handshake. The caller swaps the leaf only after the replica certificate is checked.
+func ReloadingServerConfig(current func() *tls.Certificate) *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		NextProtos:       []string{"h2"},
+		CurvePreferences: pki.CurvePreferences(),
+		ClientAuth:       tls.NoClientCert,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			c := current()
+			if c == nil {
+				return nil, errors.New("queuetls: no current leaf")
+			}
+			return c, nil
+		},
+	}
+}
+
 // ClientConfig is the TLS of a dialer. The node's certificate is checked by Check, with the dialed provider
 // when Expect.Provider is set. No client certificate is presented (QG124): pass a nil leaf. The standard chain
 // check is replaced, not skipped: the handshake still proves the leaf key, and Check proves the rest.
