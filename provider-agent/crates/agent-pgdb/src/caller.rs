@@ -274,6 +274,17 @@ pub async fn place_with_material(
             ));
         }
     }
+    // FS12: a volume that exists for a database no record names is kept; nothing is created over it.
+    if path.state.workload(&record.workload_id).is_err()
+        && engine
+            .volume_exists(&spec.volume_name)
+            .await
+            .map_err(PgError::Engine)?
+    {
+        return Err(PgError::Refused(
+            "a volume exists for this database and no record names it: kept, not wiped".into(),
+        ));
+    }
     match path
         .state
         .reserve_workload(&record, path.max_workloads)
@@ -362,26 +373,42 @@ pub async fn place_with_material(
             // no slot (Failed without a container).
             // DP13: a volume that cannot be removed keeps its entry with a deadline, so it still counts
             // against the cap and the disk, and the wipe pass retries it.
-            match engine.remove_volume_securely(&spec.volume_name).await {
-                Ok(()) => {
-                    let _ = path.state.end_volume_retention(&key);
-                    // DP87: the volume is gone, so the creation marker goes with it.
-                    let _ = path.state.forget_container_created(&key);
+            if crate::keeps_volume(&error) {
+                // FS11: the setup may still write to the volume, so nothing is removed or released: the
+                // volume keeps its entry with a deadline.
+                let until =
+                    path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+                let _ =
+                    path.state
+                        .end_database_retention(&key, Some(tenant.account()), true, until);
+            } else {
+                match engine.remove_volume_securely(&spec.volume_name).await {
+                    Ok(()) => {
+                        let _ = path.state.end_volume_retention(&key);
+                        // DP87: the volume is gone, so the creation marker goes with it.
+                        let _ = path.state.forget_container_created(&key);
+                        // FS13: the volume is gone, so the setup record goes with it.
+                        let _ = path.state.forget_setup_record(&key);
+                    }
+                    Err(_) => {
+                        let until = path.wall_unix
+                            + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+                        let _ = path.state.end_database_retention(
+                            &key,
+                            Some(tenant.account()),
+                            true,
+                            until,
+                        );
+                    }
                 }
-                Err(_) => {
-                    let until =
-                        path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
-                    let _ = path.state.end_database_retention(
-                        &key,
-                        Some(tenant.account()),
-                        true,
-                        until,
-                    );
-                }
+                let _ = path.state.release_database_groups_of(&key);
             }
-            let _ = path.state.release_database_groups_of(&key);
             let mut record = record;
-            record.phase = WorkloadPhase::Failed;
+            // FS14: a database its tenant stopped keeps that phase.
+            record.phase = match path.state.workload(&key) {
+                Ok(current) if current.phase == WorkloadPhase::Stopped => WorkloadPhase::Stopped,
+                _ => WorkloadPhase::Failed,
+            };
             let _ = path.state.store_workload(&record);
             Err(error)
         }
@@ -393,6 +420,22 @@ fn lease_number(lease_id: &str) -> u64 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(lease_id.as_bytes());
     u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+}
+
+/// A workload record with no setup record: a database whose setup failed and was cleaned up (FS13). Its
+/// volume must be absent. Nothing is set up again here: a retry is a placement of its own.
+async fn no_setup_record(engine: &dyn ContainerEngine, spec: &PgSpec) -> PgError {
+    match engine.volume_exists(&spec.volume_name).await {
+        Ok(true) => PgError::Refused(
+            "a volume exists for this database and no setup record names it: kept, not wiped".into(),
+        ),
+        // The retry of a failed placement is reserved again as Provisioning, so its phase says nothing here.
+        Ok(false) => PgError::Refused(
+            "a previous placement of this database did not complete and its data is gone: nothing is served, and nothing is set up again here"
+                .into(),
+        ),
+        Err(error) => PgError::Engine(error),
+    }
 }
 
 /// Re-entry for a database whose workload record already exists (FS3/FS4). A finished setup is
@@ -412,11 +455,22 @@ async fn existing_database(
     };
     let setup = match path.state.setup_record(&record.workload_id) {
         Ok(Some(setup)) => setup,
-        Ok(None) => return PgError::AlreadyPlaced,
+        Ok(None) => return no_setup_record(engine, spec).await,
         Err(error) => return read(error),
     };
     if setup.complete {
         return PgError::AlreadyPlaced;
+    }
+    // FS13/FS14: the marker is read only from a volume that exists: a helper would create an empty one.
+    match engine.volume_exists(&spec.volume_name).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return PgError::Refused(
+                "the setup began and did not finish and its volume is gone: nothing is served, and nothing is set up again here"
+                    .into(),
+            )
+        }
+        Err(error) => return PgError::Engine(error),
     }
     let workload = spec.workload_id;
     let expected = marker::expected_bytes_for(&marker::expected_bytes(&path.genesis, lease));

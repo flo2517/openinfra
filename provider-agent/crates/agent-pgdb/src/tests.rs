@@ -28,6 +28,10 @@ struct FakeEngine {
     start_fails: std::sync::atomic::AtomicBool,
     /// Docker does not answer `inspect` (silent), or the container is gone (not found).
     inspect_silent: std::sync::atomic::AtomicBool,
+    /// Every wipe of a volume is refused while this is set.
+    wipes_refused: std::sync::atomic::AtomicBool,
+    /// The setup run never exits within its limit while this is set.
+    setup_outlives: std::sync::atomic::AtomicBool,
     inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
@@ -103,14 +107,20 @@ impl ContainerEngine for FakeEngine {
                 self.marker_exit.load(std::sync::atomic::Ordering::SeqCst),
             ));
         }
+        if self
+            .setup_outlives
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
         Ok(Some(
             self.setup_exit.load(std::sync::atomic::Ordering::SeqCst),
         ))
     }
 
     /// The fake's volumes exist once created; a restart reads them, so the test volume is present.
-    async fn volume_exists(&self, _name: &str) -> Result<bool, ExecutorError> {
-        Ok(true)
+    async fn volume_exists(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(self.volumes.lock().unwrap().iter().any(|v| v == name))
     }
 
     /// A container this fake never started (no start call) surely never ran.
@@ -205,6 +215,9 @@ impl ContainerEngine for FakeEngine {
     }
     async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove_volume".into());
+        if self.wipes_refused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExecutorError::Engine("the wipe was refused".into()));
+        }
         let gate = self.wipe_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -3504,7 +3517,9 @@ mod caller_tests {
         )
         .await;
         match second {
-            Err(PgError::Refused(reason)) => assert!(reason.contains("did not finish"), "{reason}"),
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("nothing is set up again"), "{reason}")
+            }
             other => panic!(
                 "expected a refusal on restart, got {:?}",
                 other.map(|o| o.is_some())
@@ -3517,6 +3532,167 @@ mod caller_tests {
         );
     }
 
+    fn wipes(engine: &FakeEngine) -> usize {
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "remove_volume")
+            .count()
+    }
+
+    /// FS12: data with no record that names it is kept. A placement with a new state never creates over it.
+    #[tokio::test]
+    async fn a_volume_no_record_names_is_kept_and_not_wiped() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs12");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f12",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let volumes = engine.volumes.lock().unwrap().clone();
+        assert!(!volumes.is_empty());
+        // The Agent's state is lost: a new state names no database, and the volume is still there.
+        let lost = real_state();
+        engine.calls.lock().unwrap().clear();
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&lost, &e, &a),
+            Some(&block()),
+            "lease-f12",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match again {
+            Err(PgError::Refused(reason)) => assert!(reason.contains("kept"), "{reason}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(wipes(&engine), 0, "nothing is wiped");
+        assert!(
+            creates(&engine).is_empty(),
+            "nothing is created: {:?}",
+            creates(&engine)
+        );
+        assert_eq!(*engine.volumes.lock().unwrap(), volumes, "the data is kept");
+    }
+
+    /// FS11: a setup run that cannot be confirmed stopped keeps its volume; the failure cleans nothing up.
+    #[tokio::test]
+    async fn a_setup_not_confirmed_stopped_keeps_its_volume() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_outlives.store(true, Ordering::SeqCst);
+        engine.inspect_silent.store(true, Ordering::SeqCst);
+        let st = store("fs11");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let result = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f11",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        match result {
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("confirmed stopped"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert_eq!(
+            wipes(&engine),
+            0,
+            "the volume is not removed while the run may still write"
+        );
+        assert!(
+            !engine.volumes.lock().unwrap().is_empty(),
+            "the volume is kept"
+        );
+        let id = crate::database_secret_key(database_key(&tenant, "lease-f11"));
+        assert!(
+            state.setup_record(&id).unwrap().is_some(),
+            "the setup record stays"
+        );
+    }
+
+    /// FS13/FS14: after one failed setup, the volume and its record are gone; a retry refuses clearly and
+    /// creates no volume through a marker helper.
+    #[tokio::test]
+    async fn a_failed_setup_leaves_no_record_and_a_retry_creates_no_volume() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_exit.store(1, Ordering::SeqCst);
+        engine.marker_exit.store(3, Ordering::SeqCst);
+        let st = store("fs13");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f13",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let id = crate::database_secret_key(database_key(&tenant, "lease-f13"));
+        assert!(
+            state.setup_record(&id).unwrap().is_none(),
+            "the record goes with the volume"
+        );
+        engine.setup_exit.store(0, Ordering::SeqCst);
+        engine.calls.lock().unwrap().clear();
+        let retry = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-f13",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        match retry {
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("nothing is set up again"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
+        }
+        assert!(
+            creates(&engine).is_empty(),
+            "no volume or helper is created by the retry: {:?}",
+            creates(&engine)
+        );
+    }
+
     /// Crash after the setup and before the marker: the marker helper says another database owns the
     /// volume. Restart refuses, keeps the volume and creates nothing.
     #[tokio::test]
@@ -3524,6 +3700,8 @@ mod caller_tests {
         let state = real_state();
         let engine = FakeEngine::default();
         engine.marker_exit.store(1, Ordering::SeqCst);
+        // The data stays, as after a crash: the failed placement's own cleanup is refused.
+        engine.wipes_refused.store(true, Ordering::SeqCst);
         let st = store("crash-marker");
         let (e, a) = (live_epoch(), policy_on());
         let tenant = TenantAccount::from_committed_lease([7u8; 32]);
@@ -5074,19 +5252,12 @@ fn serving_login_over_tls_through_the_access_file() {
         );
     };
     openssl(&[
-        "ecparam",
-        "-name",
-        "prime256v1",
-        "-genkey",
-        "-noout",
-        "-out",
-        "key.pem",
-    ]);
-    openssl(&[
         "req",
-        "-new",
         "-x509",
-        "-key",
+        "-newkey",
+        "rsa:3072",
+        "-nodes",
+        "-keyout",
         "key.pem",
         "-out",
         "cert.pem",

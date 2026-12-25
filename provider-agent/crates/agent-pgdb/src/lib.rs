@@ -332,6 +332,15 @@ pub const SETUP_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs
 
 /// Runs a one-shot setup container to its end and removes it. Exit status 0 is the only success: a run
 /// that exits otherwise, or outlives `limit` (it is then stopped), is refused. The volume is mounted for the run.
+/// The refusal of a setup run that could not be confirmed stopped (FS11). It may still write to its volume.
+pub(crate) const UNCONFIRMED_SETUP: &str =
+    "the database setup could not be confirmed stopped: the volume is not touched";
+
+/// Whether a failed placement must keep its volume: a setup that may still be running is never cleaned up.
+pub(crate) fn keeps_volume(error: &PgError) -> bool {
+    matches!(error, PgError::Refused(text) if text == UNCONFIRMED_SETUP)
+}
+
 pub async fn run_setup(
     engine: &dyn ContainerEngine,
     setup: &ContainerSpec,
@@ -361,10 +370,7 @@ pub async fn run_setup(
             }
         }
         if !confirmed {
-            return Err(PgError::Refused(
-                "the database setup could not be confirmed stopped: the volume is not touched"
-                    .into(),
-            ));
+            return Err(PgError::Refused(UNCONFIRMED_SETUP.into()));
         }
     }
     // FS11: a removal that fails is not hidden: nothing else touches the volume while the run may exist.
