@@ -2195,78 +2195,93 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
     // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
-    let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
-    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
-        || !holding.is_empty()
-    {
-        let connected = if config.executor.vm_enabled {
-            agent_executor::vm::VmExecutor::connect(
-                Arc::clone(&local_state),
-                config.executor.clone(),
-            )
-            .await
-        } else {
-            agent_executor::vm::VmExecutor::connect_stop_only(
-                Arc::clone(&local_state),
-                config.executor.clone(),
-            )
-            .await
-        };
-        match connected {
-            Ok(vm) => Some(Arc::new(vm)),
-            Err(error) => {
-                error!(
-                    %error,
-                    ?holding,
-                    "the VM executor could not start: these VMs may still run, unmanaged; the containers go on and no VM is taken"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    match &vm_executor {
-        Some(vm) => {
-            let lease_expiry_vm = Arc::clone(vm);
-            tokio::spawn(async move {
-                loop {
-                    // Before the lease pass, which then sees what runs.
-                    if let Err(error) = lease_expiry_vm.recheck_lost().await {
-                        error!(%error, "could not look again at the lost VMs");
-                    }
-                    match lease_expiry_vm
-                        .enforce_lease_expiry(std::time::SystemTime::now())
+    let holding =
+        agent_executor::vm::vms_holding_capacity(&local_state, &config.executor.vm_sockets_dir)?;
+    // VH49: the VM executor is bound when it comes up. Until then, a VM request is refused with its
+    // final reason, and the start is retried at each pass: an isolation table or a firmware that
+    // appears after the Agent started is enough to bring the VMs under control.
+    let late_vm = agent_executor::LateVmExecutor::default();
+    if config.executor.vm_enabled || !holding.is_empty() {
+        let vm_settings = config.executor.clone();
+        let vm_sockets_dir = config.executor.vm_sockets_dir.clone();
+        let vm_state = Arc::clone(&local_state);
+        let late = late_vm.clone();
+        let vm_option_on = config.executor.vm_enabled;
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                if !first {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+                first = false;
+                let holding = agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir)
+                    .unwrap_or_default();
+                if vm_option_on || !holding.is_empty() {
+                    let connected = if vm_option_on {
+                        agent_executor::vm::VmExecutor::connect(
+                            Arc::clone(&vm_state),
+                            vm_settings.clone(),
+                        )
                         .await
-                    {
-                        Ok(stopped) if !stopped.is_empty() => {
-                            info!(?stopped, "stopped VM workloads past their lease_end");
+                    } else {
+                        agent_executor::vm::VmExecutor::connect_stop_only(
+                            Arc::clone(&vm_state),
+                            vm_settings.clone(),
+                        )
+                        .await
+                    };
+                    match connected {
+                        Ok(vm) => {
+                            let vm = Arc::new(vm);
+                            late.set(Arc::clone(&vm) as Arc<dyn agent_api::Executor>);
+                            VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+                            info!("the VM backend is up");
+                            let lease_expiry_vm = Arc::clone(&vm);
+                            tokio::spawn(async move {
+                                loop {
+                                    if let Err(error) = lease_expiry_vm.recheck_lost().await {
+                                        error!(%error, "could not look again at the lost VMs");
+                                    }
+                                    match lease_expiry_vm
+                                        .enforce_lease_expiry(std::time::SystemTime::now())
+                                        .await
+                                    {
+                                        Ok(stopped) if !stopped.is_empty() => {
+                                            info!(
+                                                ?stopped,
+                                                "stopped VM workloads past their lease_end"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            error!(%error, "VM lease-expiry enforcement pass failed");
+                                        }
+                                    }
+                                    tokio::time::sleep(Duration::from_secs(15)).await;
+                                }
+                            });
+                            return;
                         }
-                        Ok(_) => {}
                         Err(error) => {
-                            error!(%error, "VM lease-expiry enforcement pass failed");
+                            error!(
+                                %error,
+                                ?holding,
+                                "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
+                            );
+                            if !holding.is_empty() {
+                                error!(?holding, "these VMs may still run, unmanaged by this Agent until the start succeeds");
+                            }
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(15)).await;
+                } else {
+                    // The option is off and no VM is left: nothing to start or to retry.
+                    return;
                 }
-            });
-        }
-        None if !holding.is_empty() => {
-            let state = Arc::clone(&local_state);
-            tokio::spawn(async move {
-                loop {
-                    if let Ok(left) = agent_executor::vm::vms_holding_capacity(&state) {
-                        if !left.is_empty() {
-                            error!(?left, "VMs may still run and no VM executor manages them; their leases are not ended by this Agent");
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                }
-            });
-        }
-        None => {}
+            }
+        });
     }
-    let vm_executor = vm_executor;
+    let vm_executor: Option<Arc<dyn agent_api::Executor>> =
+        Some(Arc::new(late_vm.clone()) as Arc<dyn agent_api::Executor>);
     // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
     // FN7: delivered and restored functions wait here until their image is fetched and pulled.
     let pending_ties = Arc::new(agent_api::functionsweep::PendingTies::default());
@@ -2276,7 +2291,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let docker_for_resume = Arc::clone(&docker_executor);
     let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
         docker_executor,
-        vm_executor.map(|vm| vm as Arc<dyn Executor>),
+        vm_executor,
         Arc::clone(&local_state),
     ));
     // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
@@ -4152,7 +4167,9 @@ fn inventory_offer(
         inventory.total_storage_gb,
         &config.agent.zone,
         // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
-        inventory.virtualization_capable && config.executor.vm_enabled,
+        inventory.virtualization_capable
+            && config.executor.vm_enabled
+            && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
     );
     // Offer GPUs only if this Agent would actually pass them through.
     if !config.executor.gpu_passthrough {
@@ -4941,7 +4958,9 @@ fn resource_capability(
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
         // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
-        virtualization_capable: inventory.virtualization_capable && config.executor.vm_enabled,
+        virtualization_capable: inventory.virtualization_capable
+            && config.executor.vm_enabled
+            && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
         // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
         // Sent only as enumerated by the Agent; a discovery error is logged and
         // sent as zero devices (fail closed), never as a guess.
@@ -7554,3 +7573,7 @@ mod join_probe_order {
         }
     }
 }
+
+/// VH50: set once the VM backend has started. An offer or a capability says VM-capable only with
+/// the option on AND this set, so a provider whose backend has not come up says so.
+pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
