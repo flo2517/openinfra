@@ -109,3 +109,38 @@ func TestReplicasFileIsLoopbackOnlyAndNeedsItsBundle(t *testing.T) {
 		t.Fatalf("the file without a bundle was accepted: %v", err)
 	}
 }
+
+// Off loopback the node key is counted at the handshake, so a shared key in the file does not stop the read for
+// all replicas: the file binds, and the second provider is unavailable when it is dialed.
+func TestBindRoutesKeepsTheFileWhenAReplicaIsRemote(t *testing.T) {
+	policy, routes := routesFor(5)
+	for i := range routes {
+		routes[i].url = "192.0.2." + string(rune('1'+i)) + ":7000"
+	}
+	routes[1].entry.Key = routes[0].entry.Key
+	refs, err := bindRoutes(policy, routes)
+	if err != nil {
+		t.Fatalf("a shared key off loopback must not refuse the whole file: %v", err)
+	}
+	if len(refs) != 5 {
+		t.Fatalf("%d replicas bound, want 5", len(refs))
+	}
+}
+
+// A shared node key is tolerated only between two remote entries. A loopback entry in the pair refuses the file.
+func TestBindRoutesRefusesASharedKeyWithALoopbackEntry(t *testing.T) {
+	policy, routes := routesFor(5)
+	// Replicas 0 and 1 are loopback and share a key; replica 2 is remote.
+	routes[2].url = "192.0.2.3:7000"
+	routes[1].entry.Key = routes[0].entry.Key
+	if _, err := bindRoutes(policy, routes); err == nil || !strings.Contains(err.Error(), "share one node key") {
+		t.Fatalf("two loopback entries sharing a key must refuse the file even with a remote one: %v", err)
+	}
+	// Replica 0 is loopback and replica 1 is remote; they share a key.
+	policy, routes = routesFor(5)
+	routes[1].url = "192.0.2.2:7000"
+	routes[1].entry.Key = routes[0].entry.Key
+	if _, err := bindRoutes(policy, routes); err == nil || !strings.Contains(err.Error(), "share one node key") {
+		t.Fatalf("a loopback entry and a remote entry sharing a key must refuse the file: %v", err)
+	}
+}

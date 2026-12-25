@@ -93,11 +93,17 @@ func pairV1Held(st ingressState, gatewayHex string, expiry, head uint64) (gatewa
 	return gateway.IngressDeclaration{}, false
 }
 
-// pairHasV1 reports whether this gateway already had a version 1 declaration on the lease. Then
-// a new one is a renewal, and the gateway answers before the slot is written.
-func pairHasV1(st ingressState, gatewayHex string) bool {
+// pairHasV1 reports whether a version 1 declaration of this gateway is in force at the head: not
+// withdrawn, not pending, and not expired. Then a new one is a renewal, and the gateway answers
+// before the slot is written. Anything else is a first declaration, and the slot is written first:
+// the gateway has dropped the port with the last line, and it would refuse the pair.
+func pairHasV1(st ingressState, gatewayHex string, head uint64) bool {
 	for _, rec := range st.Slots {
-		if rec.Gateway == gatewayHex {
+		if rec.Gateway != gatewayHex || rec.Withdrawn || rec.Pending {
+			continue
+		}
+		d, err := declarationFromFile(rec.Declaration)
+		if err == nil && d.Expiry > head {
 			return true
 		}
 	}
@@ -150,7 +156,7 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 	var v1 gateway.IngressDeclaration
 	var plan ingressPlan
 	held, ok := pairV1Held(st, gwHex, in.expiry, in.head)
-	renewal := pairHasV1(st, gwHex)
+	renewal := pairHasV1(st, gwHex, in.head)
 	if ok {
 		v1 = held
 		fmt.Fprintln(out, "version 1 held for this lease and gateway covers the expiry: no new version 1 is signed")

@@ -508,7 +508,19 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(code)
 		return
 	}
-	if in.cfg.PairEnabled && pair == nil && d.Expiry > number && !in.holdsV1InForce(d.Lease, number, d.Port) {
+	// The checks under the decision lock use the highest head known, not the head this request
+	// read: a head that moved during the lookups must not let a name run past its end.
+	in.mu.Lock()
+	head := in.highest
+	in.mu.Unlock()
+	if head < number {
+		head = number
+	}
+	if d.Expiry <= head {
+		w.WriteHeader(http.StatusAccepted) // the name's end has passed the head: not served
+		return
+	}
+	if in.cfg.PairEnabled && pair == nil && !in.holdsV1InForce(d.Lease, head, d.Port) {
 		// A version 2 alone is checked again under the decision lock: a version 1 withdrawal that
 		// arrived since the check above must not leave a name open.
 		w.WriteHeader(http.StatusAccepted)

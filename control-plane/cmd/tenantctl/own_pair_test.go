@@ -75,8 +75,21 @@ func TestPairReusesAHeldVersionOneThatCoversTheExpiry(t *testing.T) {
 	if _, ok := pairV1Held(st, gw, 4000, 1000); ok {
 		t.Fatal("a withdrawn version 1 was reused")
 	}
-	if !pairHasV1(st, gw) {
-		t.Fatal("a withdrawn version 1 is still a version 1 the gateway knows: the next one is a renewal")
+	// A renewal is a version 1 in force at the head. Withdrawn, pending and expired ones are not,
+	// so the next declaration is a first one and writes the slot first.
+	if pairHasV1(st, gw, 1000) {
+		t.Fatal("a withdrawn version 1 counted as a renewal")
+	}
+	st.Slots["0"] = ingressSlotRecord{Gateway: gw, Pending: true, Declaration: ingressFileOf(d)}
+	if pairHasV1(st, gw, 1000) {
+		t.Fatal("a pending version 1 counted as a renewal")
+	}
+	st.Slots["0"] = ingressSlotRecord{Gateway: gw, Declaration: ingressFileOf(d)}
+	if !pairHasV1(st, gw, 1000) {
+		t.Fatal("a version 1 in force did not count as a renewal")
+	}
+	if pairHasV1(st, gw, 5000) {
+		t.Fatal("an expired version 1 counted as a renewal")
 	}
 }
 
