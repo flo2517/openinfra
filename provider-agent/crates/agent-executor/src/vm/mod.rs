@@ -341,12 +341,12 @@ impl VmExecutor {
             let Some(key) = record.vm_handle.clone() else {
                 continue;
             };
-            let Ok(text) = std::fs::read_to_string(network::slot_file(root, &key)) else {
-                continue;
-            };
-            let Ok(slot) = text.trim().parse::<u32>() else {
-                continue;
-            };
+            let text = std::fs::read_to_string(network::slot_file(root, &key))
+                .map_err(|error| format!("the slot record of {key} cannot be read: {error}"))?;
+            let slot = text
+                .trim()
+                .parse::<u32>()
+                .map_err(|error| format!("the slot record of {key} is not a slot: {error}"))?;
             let (table, _) = firewall::guard_tables(slot);
             let listed = watch
                 .runner
@@ -500,11 +500,6 @@ impl VmExecutor {
             firewall::check_isolation_loaded(runner.as_ref(), ids)?;
             cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         }
-        let isolation = if stop_only {
-            firewall::isolation_state(runner.as_ref(), ids)
-        } else {
-            firewall::IsolationState::Loaded
-        };
         let watch_runner = Arc::clone(&runner);
         let engine = Arc::new(
             cloud_hypervisor::CloudHypervisorEngine::connect(
@@ -554,29 +549,8 @@ impl VmExecutor {
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
         });
         executor.recover().await?;
-        // A VM left running with no isolation table is not confined, so it is shut down
-        // with its disk kept, until its lease ends. Only a table that nft says is missing counts:
-        // an nft that did not answer stops nothing, and the next pass asks again.
-        match &isolation {
-            firewall::IsolationState::Loaded => {}
-            firewall::IsolationState::NoAnswer(reason) => {
-                error!(%reason, "the isolation table cannot be read; no VM is stopped on this answer");
-            }
-            firewall::IsolationState::Missing(reason) => {
-                let left =
-                    vms_holding_capacity(&executor.state, &executor.settings.vm_sockets_dir)?;
-                if left.is_empty() {
-                    warn!(%reason, "the isolation table is missing; no VM is left to confine");
-                } else {
-                    warn!(%reason, ?left, "the isolation table is missing while VMs are left: they are shut down, their disks kept");
-                    for workload_id in &left {
-                        if let Err(stop_error) = executor.stop_keeping_volumes(workload_id).await {
-                            error!(%stop_error, %workload_id, "a VM without the isolation table could not be shut down; it is tried again at the next start");
-                        }
-                    }
-                }
-            }
-        }
+        // The isolation table is looked at again on each lease pass, which loads it again from the
+        // saved list before any VM is shut down (a start is not a reason to shut down).
         Ok(executor)
     }
 
@@ -3593,6 +3567,18 @@ mod tests {
         let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
         let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
         vm_executor.deploy(request.clone()).await.expect("deploy");
+        // The VM's slot record, as a create writes it: its guard tables are looked for by slot.
+        let key = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record")
+            .vm_handle
+            .expect("the VM's handle");
+        std::fs::write(
+            network::slot_file(&vm_executor.settings.vm_sockets_dir, &key),
+            "0",
+        )
+        .expect("slot record");
         vm_executor.isolation = Some(test_watch(
             vec![
                 nft_output(1),             // the table is listed: gone after the flush
