@@ -13,6 +13,8 @@ const DIGEST: &str =
 struct FakeEngine {
     /// The exit status the marker helper reports (0 unless a test sets another).
     marker_exit: std::sync::atomic::AtomicI64,
+    /// The exit status of the marker check alone; unset, the check uses `marker_exit`.
+    check_exit: std::sync::Mutex<Option<i64>>,
     /// The operation lock a test watches: whether it is free is recorded when the setup run waits.
     probe_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     lock_free_during_setup: std::sync::atomic::AtomicBool,
@@ -98,6 +100,10 @@ impl ContainerEngine for FakeEngine {
             self.lock_free_during_setup
                 .store(lock.try_lock().is_ok(), std::sync::atomic::Ordering::SeqCst);
         }
+        if _id.starts_with("markercheck") {
+            let unset = self.marker_exit.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok(Some(self.check_exit.lock().unwrap().unwrap_or(unset)));
+        }
         if _id.starts_with("marker") {
             return Ok(Some(
                 self.marker_exit.load(std::sync::atomic::Ordering::SeqCst),
@@ -142,6 +148,7 @@ impl ContainerEngine for FakeEngine {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         // The one-shot setup run is its own call and id, so the server's calls read as before.
         let marker = spec.name.contains("pgmarker");
+        let check = spec.name.contains("pgmarker-check");
         self.calls.lock().unwrap().push(
             if marker {
                 "create_marker"
@@ -157,7 +164,9 @@ impl ContainerEngine for FakeEngine {
             let sql = std::fs::read_to_string(dir.join(INIT_FILE_NAME)).unwrap_or_default();
             *self.setup_sql.lock().unwrap() = Some(sql);
         }
-        Ok(if marker {
+        Ok(if check {
+            "markercheck-1"
+        } else if marker {
             "marker-1"
         } else if spec.isolated {
             "setup-1"
@@ -3467,7 +3476,7 @@ mod caller_tests {
     /// Crash after the setup began and before the setup exited 0: no marker, no serving container. On
     /// restart nothing is set up again and nothing is served.
     #[tokio::test]
-    async fn a_crash_during_the_setup_is_not_set_up_again_on_restart() {
+    async fn a_crash_during_the_setup_is_set_up_again_on_restart() {
         let state = real_state();
         let engine = FakeEngine::default();
         engine.setup_exit.store(1, Ordering::SeqCst);
@@ -3489,7 +3498,10 @@ mod caller_tests {
         )
         .await;
         assert!(first.is_err(), "a setup that did not exit 0 serves nothing");
+        // The restart: the marker is confirmed absent, the setup now exits 0 and its marker is written.
         engine.setup_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(3);
+        engine.marker_exit.store(0, Ordering::SeqCst);
         engine.calls.lock().unwrap().clear();
         let second = place(
             &engine,
@@ -3503,16 +3515,128 @@ mod caller_tests {
             2,
         )
         .await;
+        assert!(second.is_ok(), "the setup is run again: {:?}", second.err());
+        let made = creates(&engine);
+        assert!(made.contains(&"create_setup".to_string()), "{made:?}");
+        assert_eq!(
+            made.last().map(String::as_str),
+            Some("create"),
+            "served last: {made:?}"
+        );
+        let id = crate::database_secret_key(database_key(&tenant, "lease-c1"));
+        let setup = state.setup_record(&id).unwrap().expect("a record");
+        assert!(setup.complete, "the record completes after the marker");
+    }
+
+    /// Crash after the setup completed on disk, before the record said so: the marker matches and the
+    /// kept secrets serve the database. Nothing is set up again.
+    #[tokio::test]
+    async fn a_matching_marker_serves_from_the_kept_secrets_on_restart() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.marker_exit.store(1, Ordering::SeqCst);
+        let st = store("crash-serve");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_err(), "the marker was not written");
+        // The failed placement erased the secrets; the kept ones are put back as a crash would leave them.
+        let secrets_id = crate::database_secret_key(database_key(&tenant, "lease-s1"));
+        st.materialize_with(
+            &secrets_id,
+            &[agent_api::proto::SecretFile {
+                name: "kept".into(),
+                value: b"x".to_vec(),
+            }],
+            &[],
+        )
+        .expect("kept secrets");
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(0);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(second.is_ok(), "served: {:?}", second.err());
+        assert!(
+            !creates(&engine).contains(&"create_setup".to_string()),
+            "{:?}",
+            creates(&engine)
+        );
+        assert!(
+            state
+                .setup_record(&secrets_id)
+                .unwrap()
+                .expect("a record")
+                .complete
+        );
+    }
+
+    /// The marker matches but the secrets are gone: nothing is served and nothing is set up again.
+    #[tokio::test]
+    async fn a_matching_marker_without_its_secrets_is_refused() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.marker_exit.store(1, Ordering::SeqCst);
+        let st = store("crash-serve-gone");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        engine.marker_exit.store(0, Ordering::SeqCst);
+        *engine.check_exit.lock().unwrap() = Some(0);
+        engine.calls.lock().unwrap().clear();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-s2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            2,
+        )
+        .await;
         match second {
-            Err(PgError::Refused(reason)) => assert!(reason.contains("did not finish"), "{reason}"),
-            other => panic!(
-                "expected a refusal on restart, got {:?}",
-                other.map(|o| o.is_some())
-            ),
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("secrets are gone"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|o| o.is_some())),
         }
         assert!(
             creates(&engine).iter().all(|c| c == "create_marker"),
-            "no setup and no serving container: {:?}",
+            "{:?}",
             creates(&engine)
         );
     }

@@ -283,15 +283,28 @@ pub async fn place_with_material(
         // DP14: the same spec for the same lease was placed before. Nothing new is created; the
         // admission treats this as already done.
         Reservation::Existing => {
-            return Err(existing_database(
+            match recover_unfinished(
                 engine,
                 store,
                 path,
-                &record,
+                &placement,
                 &spec,
+                &record,
                 lease_number(lease_id),
             )
-            .await)
+            .await?
+            {
+                Recovered::Served(instance) => {
+                    let mut record = record;
+                    record.container_id = Some(instance.container_id.clone());
+                    record.phase = WorkloadPhase::Starting;
+                    path.state.store_workload(&record).map_err(|error| {
+                        PgError::Refused(format!("the database is not recorded: {error}"))
+                    })?;
+                    return Ok(Some((instance, fence)));
+                }
+                Recovered::Fresh => {}
+            }
         }
     }
     // The volume is named before anything is created, so a lease-end stop can find and keep it.
@@ -395,59 +408,66 @@ fn lease_number(lease_id: &str) -> u64 {
     u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
 }
 
+/// What a re-entry for an existing database leaves to the placement.
+enum Recovered {
+    /// The setup had completed on disk: the serving container is made, and the database is served.
+    Served(PgInstance),
+    /// The unfinished setup was undone (data wiped, then its record removed): the placement goes on as new.
+    Fresh,
+}
+
 /// Re-entry for a database whose workload record already exists (FS3/FS4). A finished setup is
-/// `AlreadyPlaced`, as before. A setup that began and did not finish is never run again and never
-/// served here: its marker is read through a helper, the first-start decision is taken, and every
-/// outcome keeps the volume and refuses. Wiping and serving on these outcomes is not built yet.
-async fn existing_database(
+/// `AlreadyPlaced`. A setup that began and did not finish is decided by its marker: a matching marker
+/// means the setup completed, so the database is served from its kept secrets; a confirmed absent marker
+/// means the setup is run again, the data wiped first and the record removed after. Anything unclear
+/// keeps the volume and refuses.
+async fn recover_unfinished(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
     path: &DatabasePath<'_>,
-    record: &WorkloadRecord,
+    placement: &Placement,
     spec: &PgSpec,
+    record: &WorkloadRecord,
     lease: u64,
-) -> PgError {
-    let read = |error: agent_core::local_state::LocalStateError| {
+) -> Result<Recovered, PgError> {
+    let state_error = |error: agent_core::local_state::LocalStateError| {
         PgError::Refused(format!("the setup record is not read: {error}"))
     };
-    let setup = match path.state.setup_record(&record.workload_id) {
-        Ok(Some(setup)) => setup,
-        Ok(None) => return PgError::AlreadyPlaced,
-        Err(error) => return read(error),
+    let setup = match path
+        .state
+        .setup_record(&record.workload_id)
+        .map_err(state_error)?
+    {
+        Some(setup) => setup,
+        None => return Err(PgError::AlreadyPlaced),
     };
     if setup.complete {
-        return PgError::AlreadyPlaced;
+        return Err(PgError::AlreadyPlaced);
     }
-    let workload = spec.workload_id;
     let expected = marker::expected_bytes_for(&marker::expected_bytes(&path.genesis, lease));
-    let expected_dir = match store.materialize_with(
-        &crate::database_marker_secret_key(workload),
-        &[SecretFile {
-            name: marker::EXPECTED_NAME.to_string(),
-            value: expected,
-        }],
-        &[],
-    ) {
-        Ok(dir) => dir,
-        Err(error) => return PgError::Engine(error),
-    };
-    let volume = spec.volume_name.clone();
+    let expected_dir = store
+        .materialize_with(
+            &crate::database_marker_secret_key(spec.workload_id),
+            &[SecretFile {
+                name: marker::EXPECTED_NAME.to_string(),
+                value: expected,
+            }],
+            &[],
+        )
+        .map_err(PgError::Engine)?;
     let check = marker::check_spec(
         &spec.image,
-        &volume,
+        &spec.volume_name,
         expected_dir,
-        &format!("openinfra-pgmarker-check-{workload}"),
+        &format!("openinfra-pgmarker-check-{}", spec.workload_id),
     );
-    let marker_read = marker::check(engine, &check, &volume).await;
-    let _ = store.erase(&crate::database_marker_secret_key(workload));
-    let marker_read = match marker_read {
-        Ok(read) => read,
-        Err(error) => return PgError::Engine(error),
-    };
-    let data_present = match engine.volume_exists(&volume).await {
-        Ok(present) => present,
-        Err(error) => return PgError::Engine(error),
-    };
+    let marker_read = marker::check(engine, &check, &spec.volume_name).await;
+    let _ = store.erase(&crate::database_marker_secret_key(spec.workload_id));
+    let marker_read = marker_read.map_err(PgError::Engine)?;
+    let data_present = engine
+        .volume_exists(&spec.volume_name)
+        .await
+        .map_err(PgError::Engine)?;
     let decision = first_start(
         Some(SetupRecord {
             complete: setup.complete,
@@ -459,19 +479,54 @@ async fn existing_database(
         marker_read,
         data_present,
     );
-    PgError::Refused(match decision {
-        FirstStart::Refuse(reason) => format!("{reason}; the database is not served"),
+    match decision {
+        FirstStart::Refuse(reason) => Err(PgError::Refused(format!(
+            "{reason}; the database is not served"
+        ))),
         FirstStart::Serve => {
-            "the setup finished but its record is not complete: the database is kept, not served \
-             (recovery is not built yet)"
-                .into()
+            let secrets_dir = store.dir_for(&crate::database_secret_key(spec.workload_id));
+            if !secrets_dir.is_dir() {
+                return Err(PgError::Refused(
+                    "the setup completed but its secrets are gone: kept, not served".into(),
+                ));
+            }
+            path.state
+                .note_setup_complete(&record.workload_id, &path.genesis, lease)
+                .map_err(state_error)?;
+            let network = engine.ensure_tenant_network(&placement.grant).await?;
+            let serving = crate::container_spec(spec, secrets_dir, &network);
+            let container_id = engine.create(&serving).await?;
+            Ok(Recovered::Served(PgInstance {
+                container_id,
+                workload_id: spec.workload_id,
+                volume_name: spec.volume_name.clone(),
+            }))
         }
-        FirstStart::Setup { .. } => {
-            "the setup began and did not finish: the volume is kept and the setup is not run \
-             again (recovery is not built yet)"
-                .into()
+        FirstStart::Setup { wipe } => {
+            // The data goes before the record: a crash between the two keeps a started record and no data,
+            // which the next re-entry decides again.
+            if wipe {
+                engine
+                    .remove_volume_securely(&spec.volume_name)
+                    .await
+                    .map_err(|error| {
+                        PgError::Refused(format!(
+                            "the data cannot be wiped, so it is kept: {error}"
+                        ))
+                    })?;
+            }
+            path.state
+                .end_volume_retention(&record.workload_id)
+                .map_err(state_error)?;
+            path.state
+                .forget_container_created(&record.workload_id)
+                .map_err(state_error)?;
+            path.state
+                .forget_setup_record(&record.workload_id)
+                .map_err(state_error)?;
+            Ok(Recovered::Fresh)
         }
-    })
+    }
 }
 
 /// DP14 part 2: undoes a database placed for this lease, when the workload's own deploy under the same
