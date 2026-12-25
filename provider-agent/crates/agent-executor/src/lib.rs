@@ -7665,6 +7665,8 @@ pub struct RoutingExecutor {
     docker: Arc<dyn Executor>,
     vm: Option<Arc<dyn Executor>>,
     state: Arc<LocalState>,
+    /// The VM folder the Agent is configured with, used when no VM settings are recorded (VH69).
+    vm_folder: std::path::PathBuf,
 }
 
 impl RoutingExecutor {
@@ -7673,7 +7675,18 @@ impl RoutingExecutor {
         vm: Option<Arc<dyn Executor>>,
         state: Arc<LocalState>,
     ) -> Self {
-        Self { docker, vm, state }
+        Self {
+            docker,
+            vm,
+            state,
+            vm_folder: ExecutorSettings::default().vm_sockets_dir,
+        }
+    }
+
+    /// The router looks for a VM's name file in this folder when no VM settings are recorded.
+    pub fn with_vm_folder(mut self, folder: std::path::PathBuf) -> Self {
+        self.vm_folder = folder;
+        self
     }
 
     /// The runtime a previously-persisted workload_id was deployed under,
@@ -7710,7 +7723,7 @@ impl RoutingExecutor {
             {
                 let root = match self.state.vm_settings() {
                     Ok(Some(recorded)) => std::path::PathBuf::from(recorded.sockets_dir),
-                    Ok(None) => ExecutorSettings::default().vm_sockets_dir,
+                    Ok(None) => self.vm_folder.clone(),
                     Err(error) => return Err(error.into()),
                 };
                 match crate::vm::name_file_of_workload_present(&root, workload_id) {
@@ -20451,6 +20464,25 @@ mod routing_tests {
             .await
             .expect("stop at term");
         assert_eq!(docker.stopped.lock().expect("lock").len(), 2);
+    }
+
+    /// VH69: with no VM settings recorded, the router looks in the Agent's configured VM folder.
+    #[tokio::test]
+    async fn a_stop_with_no_record_looks_in_the_configured_vm_folder() {
+        let directory = tempfile::tempdir().expect("dir");
+        let vm_folder = directory.path().join("configured-vms");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state)
+            .with_vm_folder(vm_folder.clone());
+        let orphan = "orphan-in-the-configured-folder";
+        crate::vm::write_name_file_for_tests(&vm_folder, orphan);
+
+        assert!(
+            router.stop(orphan).await.is_err(),
+            "an orphan VM in the configured folder is not answered as stopped"
+        );
     }
 
     /// A VM that ran once and is stopped leaves a record, but no VM under its key: the stop with no

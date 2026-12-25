@@ -220,6 +220,17 @@ pub struct VmDeployRequest {
 }
 
 /// VH12: the handle a VM of this workload has, from the workload id alone: the VM key of its name.
+/// For tests of the router: the name file a VM under this workload's key would leave in `root`.
+#[cfg(test)]
+pub(crate) fn write_name_file_for_tests(root: &std::path::Path, workload_id: &str) {
+    std::fs::create_dir_all(root).expect("the VM folder");
+    std::fs::write(
+        cloud_hypervisor::name_file(root, &handle_for_workload(workload_id)),
+        format!("openinfra-{workload_id}"),
+    )
+    .expect("name file");
+}
+
 /// Whether the name file of this workload's VM is there under the VM folder. A file that cannot be
 /// read is an error: a VMM may run under that key. Used where no VM executor is bound.
 pub(crate) fn name_file_of_workload_present(
@@ -407,31 +418,41 @@ impl VmExecutor {
         let held = vms_holding_capacity(&self.state, root).map_err(|error| error.to_string())?;
         let mut failed = Vec::new();
         for workload_id in held {
-            // The operation lock is taken for this one VM, and its record is read under it.
-            let _guard = self.operation_lock.lock().await;
-            if let Err(reason) = self.reload_guard_of(watch, root, &workload_id) {
-                failed.push((workload_id, reason));
+            // The guard is looked at without the lock, so a VM's long operation (an image download)
+            // does not hold up the watch (VH68). Only a missing guard is loaded, under the lock, with
+            // the record read again there.
+            match self.reload_guard_of(watch, root, &workload_id, false) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let _guard = self.operation_lock.lock().await;
+                    if let Err(reason) = self.reload_guard_of(watch, root, &workload_id, true) {
+                        failed.push((workload_id, reason));
+                    }
+                }
+                Err(reason) => failed.push((workload_id, reason)),
             }
         }
         Ok(failed)
     }
 
-    /// The guard of one VM: its tap is its key, and its guest address comes from its slot.
+    /// The guard of one VM: its tap is its key, and its guest address comes from its slot. Without
+    /// `load`, only tells whether the guard is missing (true); with `load`, loads it and returns true.
     fn reload_guard_of(
         &self,
         watch: &IsolationWatch,
         root: &std::path::Path,
         workload_id: &str,
-    ) -> Result<(), String> {
+        load: bool,
+    ) -> Result<bool, String> {
         {
             let record = match self.state.workload(workload_id) {
                 Ok(record) => record,
                 // Stopped or given up since the list was read: there is no guard to put back.
-                Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+                Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
                 Err(error) => return Err(error.to_string()),
             };
             let Some(key) = record.vm_handle.clone() else {
-                return Ok(());
+                return Ok(false);
             };
             let text = std::fs::read_to_string(network::slot_file(root, &key))
                 .map_err(|error| format!("the slot record of {key} cannot be read: {error}"))?;
@@ -453,7 +474,10 @@ impl VmExecutor {
                 )
                 .map_err(|error| error.to_string())?;
             if listed.status.success() {
-                return Ok(());
+                return Ok(false);
+            }
+            if !load {
+                return Ok(true);
             }
             let addresses = watch
                 .subnet
@@ -466,8 +490,8 @@ impl VmExecutor {
                 &script,
             )
             .map_err(|error| error.to_string())?;
+            Ok(true)
         }
-        Ok(())
     }
 
     /// Shuts down every VM that holds capacity, with its disk kept, until its lease ends.
@@ -1423,6 +1447,18 @@ impl VmExecutor {
         Ok(())
     }
 
+    /// Writes a record that recovery has read, under the operation lock, so that a stop which ran
+    /// meanwhile is not written over (VH67): a record stopped since it was read is left as it is.
+    async fn store_recovered(&self, record: &WorkloadRecord) -> Result<(), ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        match self.state.workload(&record.workload_id) {
+            Ok(current) if current.phase == WorkloadPhase::Stopped => Ok(()),
+            Ok(_) => Ok(self.state.store_workload(record)?),
+            Err(LocalStateError::WorkloadNotFound(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn recover(&self) -> Result<(), ExecutorError> {
         self.free_orphan_slots()?;
         self.report_unrecorded_vms()?;
@@ -1434,7 +1470,7 @@ impl VmExecutor {
             // phase: its lease is over. The lease pass completes the stop, as for a Stopping record.
             if self.state.is_retired(&record.workload_id)? {
                 record.phase = WorkloadPhase::Stopping;
-                self.state.store_workload(&record)?;
+                self.store_recovered(&record).await?;
                 continue;
             }
             // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
@@ -1452,7 +1488,7 @@ impl VmExecutor {
                     WorkloadPhase::Running | WorkloadPhase::Starting
                 ) {
                     record.phase = WorkloadPhase::Lost;
-                    self.state.store_workload(&record)?;
+                    self.store_recovered(&record).await?;
                 }
                 continue;
             }
@@ -1473,7 +1509,7 @@ impl VmExecutor {
                 }
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
-                    self.state.store_workload(&record)?;
+                    self.store_recovered(&record).await?;
                 }
                 continue;
             };
@@ -1486,7 +1522,7 @@ impl VmExecutor {
                     warn!(workload_id = %record.workload_id, %error, "a given-up VM could not be stopped at restart; it is kept and retried");
                     if record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost {
                         record.phase = WorkloadPhase::Lost;
-                        self.state.store_workload(&record)?;
+                        self.store_recovered(&record).await?;
                     }
                 }
                 continue;
@@ -1519,7 +1555,7 @@ impl VmExecutor {
                     }
                 }
             }
-            self.state.store_workload(&record)?;
+            self.store_recovered(&record).await?;
         }
         Ok(())
     }
@@ -3787,6 +3823,77 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&a, &lock_for_state(&other)),
             "another state has its own lock"
+        );
+    }
+
+    /// VH68: a VM's long operation holds the lock; the isolation watch does not wait for it while
+    /// every guard is in place.
+    #[tokio::test]
+    async fn the_watch_does_not_wait_for_a_vm_operation_when_every_guard_is_in_place() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let key = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record")
+            .vm_handle
+            .expect("the VM's handle");
+        std::fs::write(
+            network::slot_file(&vm_executor.settings.vm_sockets_dir, &key),
+            "0",
+        )
+        .expect("slot record");
+        vm_executor.isolation = Some(test_watch(
+            (0..8).map(|_| table_listing_with_rule()).collect(),
+            &vm_executor,
+            directory.path(),
+        ));
+        // A deploy in progress, its download included, holds the operation lock.
+        let operation = vm_executor.operation_lock.clone();
+        let _held = operation.lock().await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            vm_executor.watch_isolation(),
+        )
+        .await
+        .expect("the watch is not held up by the operation")
+        .expect("the pass");
+    }
+
+    /// VH67: a record that recovery read before a stop is not written back over that stop.
+    #[tokio::test]
+    async fn recovery_does_not_write_a_record_back_over_a_stop() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let read_before_the_stop = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        vm_executor.stop(&request.workload_id).await.expect("stop");
+
+        vm_executor
+            .store_recovered(&read_before_the_stop)
+            .await
+            .expect("the write of the recovery");
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Stopped,
+            "a stopped record is not written back as it was read"
         );
     }
 
