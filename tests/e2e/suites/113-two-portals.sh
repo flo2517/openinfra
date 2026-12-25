@@ -321,15 +321,18 @@ volume_id="$(cat /proc/sys/kernel/random/uuid)"
 project_id="$(cat /proc/sys/kernel/random/uuid)"
 volume_name="openinfra-volume-$volume_id"
 drop_volume_trigger="DROP TRIGGER IF EXISTS e2e_113_volume ON workloads; DROP FUNCTION IF EXISTS e2e_113_volume();"
-psql_exec "INSERT INTO projects (project_id, name) VALUES ('$project_id', 'e2e-113');" >/dev/null \
+psql_exec "INSERT INTO projects (project_id, name) VALUES ('$project_id', 'e2e-113-$project_id');" >/dev/null \
   || fail "could not create the project of the volume"
-psql_exec "CREATE FUNCTION e2e_113_volume() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN
+register_cleanup "psql_exec \"$drop_volume_trigger DELETE FROM projects WHERE project_id='$project_id';\" >/dev/null 2>&1 || true"
+# Given on stdin: psql_exec passes its SQL through a second shell, which would expand the function's $$.
+"${compose[@]}" exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q' >/dev/null <<SQL \
+  || fail "could not attach a volume to the next workload"
+CREATE FUNCTION e2e_113_volume() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN
   INSERT INTO cinder_volumes (volume_id, project_id, name, size_gb, state, attached_workload_id, mount_path)
   VALUES ('$volume_id', '$project_id', 'e2e-113', 1, 'in-use', NEW.workload_id, '/data'); RETURN NEW; END \$\$;
-  CREATE TRIGGER e2e_113_volume AFTER INSERT ON workloads FOR EACH ROW EXECUTE FUNCTION e2e_113_volume();" >/dev/null \
-  || fail "could not attach a volume to the next workload"
+CREATE TRIGGER e2e_113_volume AFTER INSERT ON workloads FOR EACH ROW EXECUTE FUNCTION e2e_113_volume();
+SQL
 register_cleanup "docker volume rm -f $volume_name >/dev/null 2>&1 || true"
-register_cleanup "psql_exec \"$drop_volume_trigger DELETE FROM projects WHERE project_id='$project_id';\" >/dev/null 2>&1 || true"
 
 a_workload="$(submit_a)" || fail "Portal A did not take the workload"
 [[ "$a_workload" =~ ^[0-9a-f-]{36}$ ]] || fail "Portal A returned no workload_id"

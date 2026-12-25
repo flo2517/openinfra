@@ -160,3 +160,9 @@ func (s *NodeSigner) SignRepairAnswer(msg []byte) []byte {
 // PrivateKey returns the node key for signing repair requests (the caller key of ADR-084
 // Amendment 2). It never leaves the process.
 func (s *NodeSigner) PrivateKey() ed25519.PrivateKey { return s.priv }
+
+// SignSettled signs a settled-state answer (ADR-084 Amendment 3) with the node key. The caller builds the
+// message with queuestore.SettledMessage.
+func (s *NodeSigner) SignSettled(msg []byte) []byte {
+	return ed25519.Sign(s.priv, msg)
+}
