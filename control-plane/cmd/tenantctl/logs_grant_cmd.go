@@ -276,7 +276,7 @@ type logsGrantRetry struct {
 }
 
 // warnMetricsShareLimits says at the flag what metrics cost: their objects count in the same day and total byte
-// limits as the logs (SG178), so a customer near the limit gets fewer log bytes once metrics are granted.
+// limits as the logs, so a customer near the limit gets fewer log bytes once metrics are granted.
 func warnMetricsShareLimits(mask uint8, w io.Writer) {
 	if mask&tenantobjects.WriteStreamMetrics != 0 {
 		fmt.Fprintln(w, "note: metrics share the day and total byte limits with the logs: their samples (one per counter a minute) use part of the limits the logs have")

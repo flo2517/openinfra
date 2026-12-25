@@ -33,7 +33,7 @@ var sampleNames = map[string]bool{"cpu_ns_total": true, "memory_bytes": true, "e
 
 // metricCounters remembers the last value read for each counter of one stream, across batches. A sample carries no
 // container label, so one session follows one container: a value lower than the last one means the container was
-// replaced (ADR-053 §5, SG179), and the reader says so instead of treating it as a counter that went back.
+// replaced (ADR-053 §5), and the reader says so instead of treating it as a counter that went back.
 type metricCounters struct {
 	last map[string]int64
 }
