@@ -279,3 +279,47 @@ func TestRotationCommandAcrossTwoRotations(t *testing.T) {
 		t.Fatalf("a refused same-key rotation was sent: rotations %d", chain.rotates)
 	}
 }
+
+// A rotation waits while a queue send is pending (the entry is signed by the key being replaced). The explicit
+// override moves the pending entry to the abandoned list, with its bytes, and then the rotation goes ahead.
+func TestRotationWaitsForAPendingQueueSend(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x50), write("n1.seed", 0x51)
+	qid := "12" + strings.Repeat("34", 31)
+	pending := []byte(`{"queue_id":"` + qid + `","sequence":5,"pending":{"sequence":5,"entry_hash":"00","ciphertext_hash":"00","request":"AA=="}}`)
+	stateFile := w0 + ".queue-" + qid + ".state"
+	if err := os.WriteFile(stateFile, pending, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	opts := keysRotateOptions{walletPath: w0, newPath: n1, yes: true, genesis: &genesisOptions{}}
+	var out bytes.Buffer
+	err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out)
+	if err == nil || !strings.Contains(err.Error(), "queue send is pending") {
+		t.Fatalf("a pending send must stop the rotation, got %v", err)
+	}
+	if chain.rotates != 0 {
+		t.Fatalf("a refused rotation must send nothing: %d", chain.rotates)
+	}
+	opts.abandonPending = true
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("with the override the rotation goes ahead: %v", err)
+	}
+	if chain.rotates != 1 {
+		t.Fatalf("the override must rotate once: %d", chain.rotates)
+	}
+	st, err := loadProducerState(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Pending != nil || len(st.Abandoned) != 1 || st.Abandoned[0].Sequence != 5 {
+		t.Fatalf("the override moves the pending entry to the abandoned list: pending %v, abandoned %v", st.Pending, st.Abandoned)
+	}
+}
