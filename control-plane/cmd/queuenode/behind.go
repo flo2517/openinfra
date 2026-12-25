@@ -100,6 +100,19 @@ func probeBehind(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 	}
 }
 
+// behindPeriod stretches the period with the number of chains. Each probe asks every peer once and takes up
+// to RepairPeerTimeout; behindMaxProbes run at a time. So a period holds about
+// period*behindMaxProbes/RepairPeerTimeout probes, and the calls to one peer stay at or below
+// 60*behindMaxProbes/RepairPeerTimeout a minute: 24 with two probes at a time, under the quarter of a peer's
+// 200 repair calls a minute that the probes may use.
+func behindPeriod(every time.Duration, chains int) time.Duration {
+	need := time.Duration(chains) * queuenode.RepairPeerTimeout / behindMaxProbes
+	if need > every {
+		return need
+	}
+	return every
+}
+
 // behindEnabled reads --behind-check-every: 0 turns the check off (as --sweep-every does), a negative value is
 // refused (QG137: a non-positive period would panic in the random offset and the ticker).
 func behindEnabled(every time.Duration) (bool, error) {
