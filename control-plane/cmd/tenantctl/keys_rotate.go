@@ -272,6 +272,12 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	case actionDone:
 		fmt.Fprintf(out, "already replaced: this key no longer acts for account %x. The key in force is %x; use the keystore that holds it. Nothing was sent.\n",
 			account, inForce)
+		// A rerun finishes an interrupted move, but only when the keystore given is the one in force (QG231).
+		if marker != nil && marker.NewAccount == hex.EncodeToString(inForce[:]) {
+			if err := moveReaderRecords(out, opts.walletPath, opts.newPath); err != nil {
+				return err
+			}
+		}
 		return nil
 	case actionWait:
 		fmt.Fprintf(out, "a rotation to %s was started at %s and has not finalized. It may or may not have been sent, so it is not sent again before %s; run this command again after that.\n",
@@ -311,6 +317,16 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 		fmt.Fprintf(out, "this key sends to %d queue(s): %s. After the rotation this key cannot send to them; the new key cannot send to them either until the queue's policy lists it (a new policy version, not built yet).\n",
 			len(queues), strings.Join(queues, ", "))
 	}
+	// A reader keeps its own record per queue. Once the rotation is final, each record moves to the new keystore's
+	// name, so the new key continues the read (QG231). A reader that is running must be stopped first.
+	readers, err := queueFiles(opts.walletPath, ".consumer")
+	if err != nil {
+		return err
+	}
+	if len(readers) > 0 {
+		fmt.Fprintf(out, "this key reads %d queue(s): %s. After the rotation is final, each read record moves to the new keystore's name. Stop any reader that runs with this key before rotating: a running reader would write to the record that is moved.\n",
+			len(readers), strings.Join(readers, ", "))
+	}
 	fmt.Fprintln(out, "finish any interrupted command first: rerunning it after the rotation would pay twice.")
 	if len(pending) > 0 && opts.abandonPending {
 		fmt.Fprintf(out, "a pending queue send (sequence %s) is left as it is; it was not sent again, and it will not be sent by this command.\n", pending.sequences())
@@ -334,6 +350,9 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	if err := refuseSameKey(walletKey, newAccount); err != nil {
 		return err
 	}
+	if err := checkReaderRecordTargets(opts.walletPath, opts.newPath); err != nil {
+		return err
+	}
 	record := rotationMarker{NewAccount: hex.EncodeToString(newAccount[:]), Identity: hex.EncodeToString(account[:]), SubmittedAt: time.Now().Unix()}
 	if err := writeRotationMarker(opts.newPath, record); err != nil {
 		return err
@@ -345,6 +364,11 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	fmt.Fprintln(out, "the old key stops working for good: a call signed with it is refused from now on, including calls from scripts.")
 	fmt.Fprintf(out, "places that may still hold the old key: the Agent's key file and its settings, scripts and CI secrets, the Terraform provider's wallet setting, and any plain copy of the old keystore. Point them at %s.\n", opts.newPath)
 	fmt.Fprintln(out, "the old keystore is kept, not deleted.")
+	fmt.Fprintln(out, "a rotation replaces the signing key only. The message key file of a reader is not replaced: if it sat on the same machine as a stolen wallet, it is stolen too.")
+	if err := moveReaderRecords(out, opts.walletPath, opts.newPath); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "read records on OTHER machines are not moved by this command: on each machine that reads a queue with the old keystore, with its reader stopped, copy <old wallet>.queue-<id>.consumer to <new wallet>.queue-<id>.consumer by hand.")
 	fmt.Fprintln(out, "if you hold own domain names, sign them again with the new key: tenantctl own-domain resign. Without it they close after 24 hours (ADR-082).")
 	return nil
 }
@@ -483,8 +507,98 @@ func pendingQueueSends(walletPath string) (pendingSends, []string, error) {
 	return out, corrupt, nil
 }
 
+// readerRecordName is the record a reader keeps for one queue beside a wallet.
+func readerRecordName(wallet, queue string) string {
+	return wallet + ".queue-" + queue + ".consumer"
+}
+
+// checkReaderRecordTargets refuses before the rotation when a reader record already sits at the new keystore's name
+// with other bytes: the move would have to choose one of them, so it does not (QG231).
+func checkReaderRecordTargets(oldPath, newPath string) error {
+	queues, err := queueFiles(oldPath, ".consumer")
+	if err != nil {
+		return err
+	}
+	for _, q := range queues {
+		from, to := readerRecordName(oldPath, q), readerRecordName(newPath, q)
+		a, errA := os.ReadFile(from)
+		b, errB := os.ReadFile(to)
+		if errB == nil && (errA != nil || !bytes.Equal(a, b)) {
+			return fmt.Errorf("a read record already exists at %s and is not the one at %s: not rotating. Keep one of them and remove the other by hand, then run the command again", to, from)
+		}
+	}
+	return nil
+}
+
+// moveReaderRecords moves each reader record of the old keystore to the new keystore's name, whole and unchanged. It
+// runs once the rotation is final. Nothing is overwritten: an existing record with other bytes is refused, and an
+// identical one is an interrupted move, which is finished. The old file is set aside, not deleted.
+func moveReaderRecords(out io.Writer, oldPath, newPath string) error {
+	queues, err := queueFiles(oldPath, ".consumer")
+	if err != nil {
+		return err
+	}
+	for _, q := range queues {
+		from, to := readerRecordName(oldPath, q), readerRecordName(newPath, q)
+		if err := moveRecord(from, to); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "moved the read record for queue %s: %s -> %s; the old file is set aside. A running reader must be stopped first.\n", q, from, to)
+	}
+	return nil
+}
+
+// moveRecord copies from to a new file made exclusively, fsyncs it, reads it back, and only then sets the old file
+// aside. A record that already sits at to with the same bytes is an interrupted move: it is finished.
+func moveRecord(from, to string) error {
+	data, err := os.ReadFile(from)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	existing, err := os.ReadFile(to)
+	switch {
+	case err == nil:
+		if !bytes.Equal(existing, data) {
+			return fmt.Errorf("a read record already exists at %s and is not %s: not moving", to, from)
+		}
+	case errors.Is(err, os.ErrNotExist):
+		f, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("create %s: %w", to, err)
+		}
+		_, werr := f.Write(data)
+		if werr == nil {
+			werr = f.Sync()
+		}
+		if cerr := f.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr != nil {
+			_ = os.Remove(to)
+			return fmt.Errorf("write %s: %w", to, werr)
+		}
+		back, rerr := os.ReadFile(to)
+		if rerr != nil || !bytes.Equal(back, data) {
+			_ = os.Remove(to)
+			return fmt.Errorf("read back %s: the copy does not match; the old record is kept at %s", to, from)
+		}
+	default:
+		return err
+	}
+	return os.Rename(from, fmt.Sprintf("%s.moved-%d", from, time.Now().Unix()))
+}
+
 // queueStates lists the queues this wallet has send state for.
 func queueStates(walletPath string) ([]string, error) {
+	return queueFiles(walletPath, ".state")
+}
+
+// queueFiles lists the queues that have a file with this suffix beside the wallet (".state" for a sender,
+// ".consumer" for a reader).
+func queueFiles(walletPath, suffix string) ([]string, error) {
 	dir := filepath.Dir(walletPath)
 	base := filepath.Base(walletPath)
 	entries, err := os.ReadDir(dir)
@@ -494,10 +608,10 @@ func queueStates(walletPath string) ([]string, error) {
 	var out []string
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
+		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, suffix) {
 			continue
 		}
-		out = append(out, strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), ".state"))
+		out = append(out, strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), suffix))
 	}
 	return out, nil
 }

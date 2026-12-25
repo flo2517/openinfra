@@ -354,3 +354,206 @@ func TestRotationAroundADamagedQueueStateFile(t *testing.T) {
 		t.Fatalf("the rotation must go ahead once: %d", chain.rotates)
 	}
 }
+
+// QG231: a reader's record moves to the new keystore's name once the rotation is final, whole and unchanged; the old
+// file is set aside, and the output names both paths and says a running reader must be stopped first.
+func TestRotationMovesAReaderRecord(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x54), write("n1.seed", 0x55)
+	qid := strings.Repeat("78", 32)
+	record := []byte(`{"queue_id":"` + qid + `","sequence":1,"entry_hash":"00"}`)
+	oldRec := readerRecordName(w0, qid)
+	if err := os.WriteFile(oldRec, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	opts := keysRotateOptions{walletPath: w0, newPath: n1, yes: true, genesis: &genesisOptions{}}
+	var out bytes.Buffer
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("rotation: %v", err)
+	}
+	got, err := os.ReadFile(readerRecordName(n1, qid))
+	if err != nil || !bytes.Equal(got, record) {
+		t.Fatalf("the new keystore's record must be the old one, whole and unchanged: %v", err)
+	}
+	if _, err := os.Stat(oldRec); !os.IsNotExist(err) {
+		t.Fatalf("the old record must be set aside, not left live: %v", err)
+	}
+	if !strings.Contains(out.String(), oldRec) || !strings.Contains(out.String(), readerRecordName(n1, qid)) ||
+		!strings.Contains(out.String(), "must be stopped first") {
+		t.Fatalf("the output must name both paths and say a running reader must be stopped first:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "OTHER machines") {
+		t.Fatalf("the output must always say that records on other machines are moved by hand:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "message key file") {
+		t.Fatalf("the output must say the message key file is not replaced:\n%s", out.String())
+	}
+}
+
+// QG231: a conflicting record at the new name refuses before the rotation, so nothing is rotated and neither file changes.
+func TestRotationRefusesAConflictingReaderRecord(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x56), write("n1.seed", 0x57)
+	qid := strings.Repeat("9a", 32)
+	oldRec, newRec := readerRecordName(w0, qid), readerRecordName(n1, qid)
+	if err := os.WriteFile(oldRec, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newRec, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	opts := keysRotateOptions{walletPath: w0, newPath: n1, yes: true, genesis: &genesisOptions{}}
+	var out bytes.Buffer
+	err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out)
+	if err == nil || !strings.Contains(err.Error(), newRec) {
+		t.Fatalf("a conflicting record must refuse and name the file, got %v", err)
+	}
+	if chain.rotates != 0 {
+		t.Fatalf("a refused rotation must send nothing: %d", chain.rotates)
+	}
+	if a, _ := os.ReadFile(oldRec); string(a) != "old" {
+		t.Fatal("the old record must not change")
+	}
+	if b, _ := os.ReadFile(newRec); string(b) != "other" {
+		t.Fatal("the existing record must not be overwritten")
+	}
+}
+
+// QG231: a move that was interrupted is finished by a rerun, which does the move too (the already-replaced answer), and
+// an identical record at the new name is not a conflict. A record with other bytes is never overwritten.
+func TestRerunFinishesAnInterruptedReaderMove(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x58), write("n1.seed", 0x59)
+	qid := strings.Repeat("bc", 32)
+	oldRec, newRec := readerRecordName(w0, qid), readerRecordName(n1, qid)
+	record := []byte("record bytes")
+	if err := os.WriteFile(oldRec, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	opts := keysRotateOptions{walletPath: w0, newPath: n1, yes: true, genesis: &genesisOptions{}}
+	var out bytes.Buffer
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("rotation: %v", err)
+	}
+	// Simulate a move that stopped after the copy and before the old file was set aside: the old record is back.
+	if err := os.WriteFile(oldRec, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	if !strings.Contains(out.String(), "already replaced") {
+		t.Fatalf("the rerun must take the already-replaced path:\n%s", out.String())
+	}
+	if _, err := os.Stat(oldRec); !os.IsNotExist(err) {
+		t.Fatal("the rerun must finish the move: the old record is set aside")
+	}
+	if got, _ := os.ReadFile(newRec); !bytes.Equal(got, record) {
+		t.Fatal("the new record must be unchanged")
+	}
+	// A different record at the new name is refused by the move itself, and nothing is overwritten.
+	if err := os.WriteFile(oldRec, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newRec, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rotateWith(context.Background(), chain, opts, bufio.NewReader(strings.NewReader("")), &out); err == nil {
+		t.Fatal("a different record at the new name must refuse the move")
+	}
+	if got, _ := os.ReadFile(newRec); string(got) != "kept" {
+		t.Fatal("the existing record must not be overwritten")
+	}
+}
+
+// QG243: a keystore a rotation made refuses a read with no record, naming the file; --first-read (firstRead) allows it,
+// a record present allows it, and a keystore with no rotation marker is an ordinary first read.
+func TestReadWithARotatedKeystoreNeedsItsRecord(t *testing.T) {
+	dir := t.TempDir()
+	wallet := filepath.Join(dir, "n1.seed")
+	recPath := readerRecordName(wallet, strings.Repeat("de", 32))
+	if err := requireRecordAfterRotation(wallet, recPath, false, nil); err != nil {
+		t.Fatalf("a keystore with no rotation marker is a first read: %v", err)
+	}
+	if err := writeRotationMarker(wallet, rotationMarker{NewAccount: "00", Identity: "00", SubmittedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	err := requireRecordAfterRotation(wallet, recPath, false, nil)
+	if err == nil || !strings.Contains(err.Error(), recPath) || !strings.Contains(err.Error(), "--first-read") {
+		t.Fatalf("a rotated keystore with no record must refuse, naming the file and the option: %v", err)
+	}
+	if err := requireRecordAfterRotation(wallet, recPath, true, nil); err != nil {
+		t.Fatalf("--first-read allows the first read: %v", err)
+	}
+	if err := os.WriteFile(recPath, []byte(`{"queue_id":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireRecordAfterRotation(wallet, recPath, false, nil); err != nil {
+		t.Fatalf("a record present allows the read: %v", err)
+	}
+}
+
+// QG243: a record that names only its queue and producer holds nothing; any acknowledgement, delivery or quorum flag
+// makes it hold something.
+func TestAnEmptyRecordHoldsNothing(t *testing.T) {
+	if !(consumerRecord{QueueID: "q", ProducerKey: "p"}).holdsNothing() {
+		t.Fatal("a record with only its queue and producer holds nothing")
+	}
+	if (consumerRecord{QueueID: "q", ProducerKey: "p", AckedSequence: 1}).holdsNothing() {
+		t.Fatal("an acknowledged record holds something")
+	}
+	if (consumerRecord{QueueID: "q", ProducerKey: "p", Quorum: true}).holdsNothing() {
+		t.Fatal("a record with the quorum flag holds something")
+	}
+}
+
+// QG245, QG247: with no rotation marker, the chain's answer decides. A key the chain says was rotated in is refused
+// without a record; a chain that cannot answer refuses; an answer that it was not rotated lets the read go ahead. This
+// test fails if the check never asks the chain: the first case would then pass.
+func TestMissingRecordAsksTheChainWhenThereIsNoMarker(t *testing.T) {
+	dir := t.TempDir()
+	wallet := filepath.Join(dir, "copied.seed")
+	recPath := readerRecordName(wallet, strings.Repeat("ef", 32))
+	asked := 0
+	rotated := func() (bool, error) { asked++; return true, nil }
+	err := requireRecordAfterRotation(wallet, recPath, false, rotated)
+	if err == nil || !strings.Contains(err.Error(), recPath) {
+		t.Fatalf("the chain says the key was rotated in: the read must be refused, naming the file: %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("the chain must be asked once before the read: asked %d times", asked)
+	}
+	unreadable := func() (bool, error) { return false, errors.New("chain down") }
+	if err := requireRecordAfterRotation(wallet, recPath, false, unreadable); err == nil {
+		t.Fatal("a chain that cannot answer must refuse the read")
+	}
+	notRotated := func() (bool, error) { return false, nil }
+	if err := requireRecordAfterRotation(wallet, recPath, false, notRotated); err != nil {
+		t.Fatalf("a key the chain says was not rotated in is an ordinary first read: %v", err)
+	}
+}

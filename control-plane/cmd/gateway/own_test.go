@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,24 @@ func newOwnFixture(t *testing.T) *ownFixture {
 // empty when noGroup is set, so the lease reaches the gateway only as an own-domain lease.
 func newOwnFixtureAt(t *testing.T, hostPort string, noGroup bool) *ownFixture {
 	t.Helper()
+	return newOwnFixtureOpts(t, hostPort, noGroup, ownOpts{})
+}
+
+// ownOpts are the fixture's switches: pair turns on the pair request with a group account, and
+// unseen (when set) makes the record check see nothing yet, so the gateway answers 202.
+type ownOpts struct {
+	pair   bool
+	unseen *atomic.Bool
+	// suffix is the gateway's own suffix; empty means "gateway.test", a suffix no test name is under.
+	suffix string
+}
+
+func newOwnFixtureOpts(t *testing.T, hostPort string, noGroup bool, o ownOpts) *ownFixture {
+	t.Helper()
+	var group [32]byte
+	if o.pair {
+		group = [32]byte{0x99}
+	}
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -82,25 +101,30 @@ func newOwnFixtureAt(t *testing.T, hostPort string, noGroup bool) *ownFixture {
 	chain := &fakeChain{head: "0x" + strings.Repeat("01", 32), number: 1000, provider: provider, pub: pub,
 		consumer: consumer, tenantPub: tenant.PublicKey()[:32], noGroup: noGroup}
 	a, err := wire(settings{
-		account:       gwAccount,
-		consumer:      consumer,
-		commitment:    [32]byte{0x05},
-		genesis:       genesis,
-		transportKey:  priv,
-		mailboxes:     []string{mailbox.URL},
-		dev:           true,
-		intakeAddr:    "127.0.0.1:0",
-		routeAddr:     "127.0.0.1:0",
-		revisionsFile: t.TempDir() + "/revisions.log",
-		ownDomain:     true,
-		ownAddr:       "127.0.0.1:0",
-		sniAddr:       "127.0.0.1:0",
-		ownSuffix:     "gateway.test",
-		ownStateFile:  t.TempDir() + "/own.json",
+		account:          gwAccount,
+		consumer:         consumer,
+		commitment:       [32]byte{0x05},
+		genesis:          genesis,
+		transportKey:     priv,
+		mailboxes:        []string{mailbox.URL},
+		dev:              true,
+		intakeAddr:       "127.0.0.1:0",
+		routeAddr:        "127.0.0.1:0",
+		revisionsFile:    t.TempDir() + "/revisions.log",
+		ownDomain:        true,
+		ownAddr:          "127.0.0.1:0",
+		sniAddr:          "127.0.0.1:0",
+		ownSuffix:        ownSuffixOf(o),
+		ownPair:          o.pair,
+		ownGroupConsumer: group,
+		ownStateFile:     t.TempDir() + "/own.json",
 		ownRecordCheck: func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {
 			out := make([]ownname.Outcome, len(wants))
 			for i := range out {
 				out[i] = ownname.AgreedPresent
+				if o.unseen != nil && o.unseen.Load() {
+					out[i] = ownname.Unknown
+				}
 			}
 			return out
 		},
