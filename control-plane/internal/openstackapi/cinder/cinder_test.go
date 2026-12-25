@@ -250,6 +250,9 @@ func TestCreateVolumeRegistersAWellFormedVolume(t *testing.T) {
 	if volume.Size != 10 || volume.Status != "available" || len(volume.Attachments) != 0 {
 		t.Fatalf("unexpected volume = %+v", volume)
 	}
+	if !strings.Contains(recorder.Body.String(), `"openinfra:data_retention":"erased by the provider 7 days`) {
+		t.Fatalf("the answer does not say how long the data is kept: %s", recorder.Body.String())
+	}
 }
 
 func TestCreateVolumeRejectsAnUnauthenticatedRequest(t *testing.T) {

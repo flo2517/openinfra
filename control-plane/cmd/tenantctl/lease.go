@@ -93,7 +93,7 @@ func runStatus(args []string) error {
 
 // volumeRetentionNotice is said where a customer stops a lease or sees when it ends (ADR-034
 // Amendment 1). The chain does not say whether a lease mounted a volume, so it is always said.
-const volumeRetentionNotice = "volumes:      a volume (--volume) is erased 7 days after your last lease that mounted it is over; mount it in a new lease before then to keep it"
+const volumeRetentionNotice = "volumes:      a volume (--volume) is erased 7 days after your last lease that mounted it is over. Copy your data out before then: you cannot choose a new lease's provider, and on another one the volume starts empty"
 
 func runStop(args []string) error {
 	flags := flag.NewFlagSet("tenantctl stop", flag.ContinueOnError)
