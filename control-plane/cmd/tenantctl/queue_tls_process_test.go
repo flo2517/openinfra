@@ -298,12 +298,14 @@ func TestQueueSendOverTLSAcrossRealProcesses(t *testing.T) {
 	confirmed = append(confirmed, "loop-final")
 
 	// A certificate renewed in place	// A certificate renewed in place: the node takes it at its next check, with no restart.
-	renewed := signedReplicaCert(t, genesis, accounts[1], accountKeys[1], certKeyOf(certs[1]), time.Now().Add(6*86400*time.Second))
+	renewedEnd := time.Now().Add(6 * 86400 * time.Second)
+	renewed := signedReplicaCert(t, genesis, accounts[1], accountKeys[1], certKeyOf(certs[1]), renewedEnd)
 	writeCertJSON(t, certFiles[1], renewed)
-	waitForLog(t, nodes[1], "replica certificate renewed", 45*time.Second)
+	waitForLog(t, nodes[1], fmt.Sprintf("replica certificate renewed, valid until %d", renewedEnd.Unix()), 45*time.Second)
 	if out := send("after the renewal", "eight"); !strings.Contains(out, "confirmed by 5 of 5") {
 		t.Fatalf("the renewed certificate was not accepted: %q", out)
 	}
+	confirmed = append(confirmed, "eight")
 
 	// Two addresses swapped: each replica's certificate names another provider than the one dialed, so it is refused.
 	mixed := append([]string{}, addrs...)
@@ -313,8 +315,44 @@ func TestQueueSendOverTLSAcrossRealProcesses(t *testing.T) {
 	// one at the address), so three replicas still count: the send reaches W.
 	if out := send("swapped addresses", "nine"); !strings.Contains(out, "confirmed by 3 of 5") {
 		t.Fatalf("the two mismatched replicas were not refused and the other three did not count: %q", out)
+	} else {
+		confirmed = append(confirmed, "nine")
 	}
 	writeReplicas(addrs)
+
+	// A provider rotates its key: the chain's present key for provider 3 becomes a new one, and its certificate is re-signed with it.
+	_, newPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newPub [32]byte
+	copy(newPub[:], newPriv.Public().(ed25519.PublicKey))
+	chain.mu.Lock()
+	chain.kv[strings.ToLower(blockchainbridge.MapStorageKey("Keys", "CurrentKey", accounts[3][:]))] = "0x" + h(newPub[:])
+	chain.mu.Unlock()
+	rotatedEnd := time.Now().Add(3 * 86400 * time.Second)
+	rotated := signedReplicaCert(t, genesis, accounts[3], newPriv, certKeyOf(certs[3]), rotatedEnd)
+	writeCertJSON(t, certFiles[3], rotated)
+	// The line must name this certificate's end: the reloader also logs a renewal when it first reads the file.
+	waitForLog(t, nodes[3], fmt.Sprintf("replica certificate renewed, valid until %d", rotatedEnd.Unix()), 45*time.Second)
+	// The rotated node must take the new certificate: a certificate refusal from it fails the row. The two replicas
+	// that missed the swapped-address send are behind by one entry and catch up through repair, so the row then
+	// waits for five of five before the final check.
+	out := send("after the key rotation", "rotated")
+	if strings.Contains(out, "certificate") || !strings.Contains(out, "result: stored") {
+		t.Fatalf("after a provider key rotation the node's new certificate was not taken: %q", out)
+	}
+	confirmed = append(confirmed, "rotated")
+	for deadline := time.Now().Add(90 * time.Second); !strings.Contains(out, "confirmed by 5 of 5"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the replicas behind after the swapped-address send did not catch up: %q", out)
+		}
+		time.Sleep(2 * time.Second)
+		out = send("catch-up", "catch-up")
+		if strings.Contains(out, "result: stored") {
+			confirmed = append(confirmed, "catch-up")
+		}
+	}
 
 	// Every replica holds the same chain: each sequence has the same entry on all five, and the chain covers every
 	// send the loop confirmed (no loss, no duplicate sequence). Receive and ack are not run here: the tenant path has
