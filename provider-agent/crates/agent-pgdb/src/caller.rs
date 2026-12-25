@@ -131,6 +131,7 @@ pub fn spec_from_block(
         },
         username: block.username.clone(),
         database: block.database.clone(),
+        name_id: None,
     })
 }
 
@@ -186,6 +187,7 @@ pub async fn place(
         path,
         block,
         lease_id,
+        None,
         lease_end,
         false,
         resource_hash,
@@ -197,6 +199,8 @@ pub async fn place(
 }
 
 /// `place` with the tenant's database files from the sealed spec (see `provision_with_material`).
+/// `customer_workload_id` is the workload id of the verified spec: it names the database on its network. `None`
+/// (tests) gives it no name.
 #[allow(clippy::too_many_arguments)]
 pub async fn place_with_material(
     engine: &dyn ContainerEngine,
@@ -204,6 +208,7 @@ pub async fn place_with_material(
     path: &DatabasePath<'_>,
     block: Option<&DatabaseBlock>,
     lease_id: &str,
+    customer_workload_id: Option<&str>,
     lease_end: i64,
     lease_active: bool,
     resource_hash: [u8; 32],
@@ -222,7 +227,14 @@ pub async fn place_with_material(
     };
     gate(path, Some(block))?;
     let key = database_key(&tenant, lease_id);
-    let spec = spec_from_block(block, key, path.container_bytes)?;
+    let mut spec = spec_from_block(block, key, path.container_bytes)?;
+    if let Some(id) = customer_workload_id {
+        let name_id = crate::database_name_id(id)?;
+        if let Some(cert) = material.iter().find(|f| f.name == crate::SERVER_CERT_NAME) {
+            crate::check_server_name(&cert.value, name_id)?;
+        }
+        spec.name_id = Some(name_id);
+    }
     let observed = path.epochs.finalized()?;
     let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
     fence
@@ -331,6 +343,7 @@ pub async fn place_with_material(
                 // DP20: placed again as new, the record is written as new too, so the setup's own
                 // re-check reads Provisioning, not the phase the withdraw left.
                 Recovered::Fresh => {
+                    take_slot_again(path, &record)?;
                     path.state.store_workload(&record).map_err(|error| {
                         PgError::Refused(format!("the database is not recorded: {error}"))
                     })?;
@@ -448,6 +461,26 @@ pub async fn place_with_material(
     }
 }
 
+/// A withdrawn database holds no slot, and a reservation of its existing record does not count one. So it
+/// takes a free slot again here, through the rule for a failed record, or it stays withdrawn.
+fn take_slot_again(path: &DatabasePath<'_>, record: &WorkloadRecord) -> Result<(), PgError> {
+    let refused = |error: agent_core::local_state::LocalStateError| {
+        PgError::Refused(format!("the database is not recorded: {error}"))
+    };
+    let mut ended = path.state.workload(&record.workload_id).map_err(refused)?;
+    if ended.phase != WorkloadPhase::Stopped {
+        return Ok(());
+    }
+    ended.phase = WorkloadPhase::Failed;
+    path.state.store_workload(&ended).map_err(refused)?;
+    if let Err(error) = path.state.reserve_workload(record, path.max_workloads) {
+        ended.phase = WorkloadPhase::Stopped;
+        path.state.store_workload(&ended).map_err(refused)?;
+        return Err(refused(error));
+    }
+    Ok(())
+}
+
 /// The lease number a record and a marker carry: the first eight bytes of the lease id's SHA-256.
 fn lease_number(lease_id: &str) -> u64 {
     use sha2::{Digest, Sha256};
@@ -501,7 +534,7 @@ async fn recover_unfinished(
         .map_err(state_error)?;
     if stopped {
         // DP20, narrow rule: a withdrawn database is placed again only when nothing of it remains, under
-        // the same lease, and that lease is active on the finalized chain. Any doubt is the rule on main:
+        // the same lease, and that lease is live on the finalized chain. Any doubt is the rule on main:
         // already placed. FS26: a stopped record whose secret material remains is already placed.
         let secrets_remain = store
             .dir_for(&crate::database_secret_key(spec.workload_id))
