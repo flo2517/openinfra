@@ -61,7 +61,8 @@ func logsGrantPreflight(chain string, trustRPC bool, mailboxes, mailboxCA string
 	if err := checkChainTrust(endpoints, trustRPC, warn); err != nil {
 		return fmt.Errorf("%w (refused before paying)", err)
 	}
-	if _, err := tenantMailboxes(objectFlags{mailboxes: mailboxes, mailboxCA: mailboxCA, allowHTTP: allowHTTP}); err != nil {
+	boxes, err := tenantMailboxes(objectFlags{mailboxes: mailboxes, mailboxCA: mailboxCA, allowHTTP: allowHTTP})
+	if err != nil {
 		return fmt.Errorf("%w (refused before paying)", err)
 	}
 	storageSeed, err := loadWalletSeed(key)
@@ -90,6 +91,11 @@ func logsGrantPreflight(chain string, trustRPC bool, mailboxes, mailboxCA string
 	}
 	_ = probe.Close()
 	_ = os.Remove(probe.Name())
+	for _, box := range boxes {
+		if err := probeLogGrantRoute(box); err != nil {
+			return fmt.Errorf("%w (refused before paying)", err)
+		}
+	}
 	return nil
 }
 
