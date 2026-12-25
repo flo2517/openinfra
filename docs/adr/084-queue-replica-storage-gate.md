@@ -201,49 +201,69 @@ Open until accepted: the exact certificate fields and their encoding, and the re
 ## Amendment 4: replacing one replica of a queue (design, proposed, no code)
 
 A replica that is lost is replaced by a new one, with the queue's entries carried over. Nothing here is built yet. Quorum numbers
-as in this ADR: R = 5 replicas, W = 3 confirmations.
+as in this ADR: R = 5 replicas, W = 3 confirmations. Entries form one hash chain per (queue_id, producer_key) (ADR-060), so every
+sequence below is counted per producer key.
 
 Steps, in order:
 
-1. **Freeze.** The owner signs a freeze for queue Q at version v. Each survivor that receives it writes it to disk, then
-   answers with a signed statement: its tip at freeze (sequence and entry hash). From then on it accepts no append under v. It
-   still serves reads, receives and acks. The freeze needs at least three of the four survivors to answer. With fewer, the
-   owner aborts and nothing has changed.
-2. **Fix P.** P is the highest sequence that any frozen survivor holds with a valid producer signature and a valid chain link,
-   and never higher than the highest tip in the signed freeze statements. Why three of four: an entry confirmed by the lost
-   replica and two survivors sits on two survivors; a three-of-four freeze misses at most one of them.
-3. **Carry over.** During a freeze, a survivor's repair takes every body up to P that verifies (producer signature, chain link,
+1. **Freeze.** The owner signs a freeze for queue Q at version v. Each survivor that receives it writes it to disk, then answers
+   with a signed freeze statement: for each producer key, its tip (sequence and entry hash). From then on it accepts no append
+   under v. It still serves reads, receives and acks. The freeze needs at least three of the four survivors to answer. With fewer,
+   the owner aborts and nothing has changed. A freeze statement is not a confirmation and counts for no vote.
+2. **Fix P, per producer key.** For each producer key k, P(k) is the highest sequence s such that at least two of the answering
+   survivors' signed tips for k reach s, and a frozen survivor holds a body at s with a valid producer signature and a valid chain
+   link. Two signed tips are needed, not one, so a single survivor cannot raise P by signing a high tip. Why this covers every
+   confirmed entry: a confirmed entry sits on at least two of the three answering survivors when the lost replica is one of the
+   five. P(k) is never higher than the highest tip any answering survivor signed for k.
+3. **Carry over.** During a freeze, a survivor's repair takes every body up to P(k) that verifies (producer signature, chain link,
    the answering node's certificate) from any frozen peer, even if one peer holds it. This is a rule for the freeze only; it
    does not return a vote to a replica that lost its disk (QG100). Two valid bodies at one sequence are a fork: both are kept,
-   the fork is reported, and nothing is chosen.
-4. **Commit.** The owner signs version v+1 with the new replica list, P, and the hash of each survivor's freeze statement, and
-   puts the commitment on chain. The chain refuses the commit unless three survivors' freeze statements are present, and each
-   of them reaches P.
-5. **Newcomer.** The newcomer stores what it receives. It signs nothing that counts until it holds every entry up to P and reads
-   not-held after P. Then it writes its caught-up marker, as in repair.
+   the fork is reported with both producer signatures, and nothing is chosen here. Whether one of them carries a W-confirmation
+   proof is a fact about the queue's history and is recorded as it is, not decided by the replacement (QG117).
+4. **Commit.** The owner signs version v+1 with the new replica list, P(k) for each k, the hash of each answering survivor's freeze
+   statement, and the fork report from step 3. It puts the commitment on chain. The chain refuses the commit unless three
+   survivors' freeze statements are present and each has a tip reaching P(k) for every k, counted as in step 2.
+5. **Newcomer.** The newcomer stores what it receives. It casts no vote that counts until it holds every entry up to P(k) for
+   every k and reads not-held after P(k). Then it writes its caught-up marker, as in repair. Its marker and its votes are not
+   freeze statements, and they do not count toward the freeze.
 6. **After the commit.** The survivors act on v+1 only, once the chain shows it. A node frozen at v that sees v+1 moves on, and
    never returns to v.
 
-Why the two sets cannot confirm side by side: old quorum {lost, s1, s2} and new quorum {newcomer, s3, s4} share nobody. Safety comes
-from steps 2 and 5: P covers every entry that an old quorum could have confirmed, and the newcomer confirms nothing until it holds
-those entries too. A survivor that slept through the freeze can confirm under v only with three votes, and after a three-of-four
-freeze only one old node is unfrozen, so it cannot.
+Why no two sets can confirm under different versions at once (QG110): this is not a claim that two groups cannot confirm at the
+same time in general. It holds because of the freeze. Three of the four survivors refuse appends under v once they have answered,
+so at most one survivor, plus the lost replica that cannot answer, can still confirm under v. That is one vote, short of W = 3.
+Under v+1 the newcomer and the survivors start only after the commit, and the newcomer votes only after it holds every P(k) entry.
+Safety therefore rests on the freeze plus step 2's two-tip rule, not on a claim about disjoint quorums.
 
 Stopping halfway:
 - Before the commit: the owner signs an unfreeze at version v, and survivors resume appends. Nothing is lost; the owner retries.
-- After the commit: the survivors carry on at v+1; they need three of them caught up to P.
+- After the commit: the survivors carry on at v+1; they need three of them caught up to P(k).
 - Never neither: before the commit the old set is the only one that can confirm, and after it the new set is.
 
 Cases the design must answer:
-- **A producer signs two bodies and blocks the change.** The change does not wait for the producer. The freeze statements name
-  each survivor's tip, so two bodies at one sequence are seen as a fork at or below P, both kept and reported. The commit goes on.
-  The producer's own chain stops (ADR-060 fork rule); the queue does not.
-- **A survivor raises P without end.** P is capped by the freeze statements that the owner received, so no survivor can raise it
-  afterwards. A survivor cannot invent a body: a body needs the producer's signature. A survivor that holds more bodies than the
-  others cannot move P above its own signed tip.
+- **A producer signs two bodies and blocks the change (QG109).** The change does not wait for the producer. The freeze statements name
+  each survivor's tip per producer key, so two bodies at one sequence are seen as a fork at or below P(k), both kept and reported.
+  The commit goes on. The producer's own chain stops (ADR-060 fork rule); the queue does not.
+- **A survivor raises P without end (QG113).** A single survivor cannot raise P(k): step 2 needs two signed tips that reach s, and
+  a survivor cannot invent a body, since a body needs the producer's signature. A producer who gives a body to one survivor only
+  does not move P(k) either, unless a second answering survivor's signed tip reaches it. If a producer's friendly entries reach
+  only one survivor, P(k) stays below them, and those entries are carried over only if a second survivor also holds them.
+- **A replica that lost its disk speaks (QG111, QG115).** Its statement is neither a freeze statement nor a vote, and the commit
+  does not count it. The newcomer's vote counts only after step 5. Neither path returns a vote to the lost replica (QG100).
+- **Two valid bodies at one sequence (QG117).** The replacement chooses neither. Both are kept and reported. A body counts as
+  confirmed only with its own W-confirmation proof (W signed confirmations for that body). If both bodies have such a proof, the
+  producer or a survivor signed two confirmations for one sequence, and that is reported as a fork with both proofs. The proof of
+  confirmation decides between two bodies, never the order in which survivors answered.
 
 The producer sees "this queue is being replaced, try again" while frozen. It never sees an acknowledgement for an entry that is not
 confirmed under v.
 
 Open: the freeze, unfreeze and statement formats (signed core, domain strings); the producer's status code; the owner's resume
-command.
+command; whether P(k) must be computed on the newcomer's side as well, once it holds the bodies.
+
+Corrections in this text, against the review of 23 Dec (QG109 to QG117):
+- QG109: P is counted per producer key, not as one global sequence (step 2).
+- QG110: the "two groups cannot confirm at once" claim was false as first written; it is restated with the actual reason (above).
+- QG111 and QG115: freeze statements and newcomer votes are kept apart from votes, and the lost replica gets no vote back (steps 1, 5).
+- QG113: P needs two signed tips per sequence, so one survivor cannot raise it (step 2).
+- QG117: a fork is reported with its proofs; the replacement never chooses between two bodies.
