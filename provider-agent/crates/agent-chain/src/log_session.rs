@@ -4,7 +4,7 @@
 //! workers on a thread of its own. A lease whose session cannot start has no logs; its deploy goes on.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -65,10 +65,13 @@ pub struct LeaseLogSession {
     /// Each stream's index in `numbers` and its marker file, for the bound's exact count (SG52).
     markers: Vec<(usize, std::path::PathBuf)>,
     /// Each stream's index, whether it had sealed history, and its positions at the start (SG52).
-    restart: Vec<(usize, bool, Positions)>,
+    restart: Mutex<Vec<(usize, bool, bool, Positions)>>,
     /// The restart's time: lines Docker logged up to it are not offered again without a position.
     restart_now: DockerTime,
     store: Arc<GrantedStore>,
+    /// How many of this lease's pumps cannot read their container's logs right now (SG80). While it is
+    /// above zero, the lease's signed heads are not issued, so a silent stream is never read as alive.
+    unreadable: Arc<AtomicU32>,
     running: Vec<Running<Arc<GrantedStore>>>,
     senders: Vec<(Stream, PipelineSender)>,
     ended: bool,
@@ -131,17 +134,21 @@ where
                 (
                     index,
                     stream_writer.writer.recorded_last().is_some(),
+                    stream_writer.writer.positions_known(),
                     stream_writer.writer.positions().clone(),
                 )
             })
         })
         .collect();
     let restart_now = docker_time_now();
+    let unreadable = Arc::new(AtomicU32::new(0));
+    let height = gated_height(Arc::clone(&unreadable), Arc::clone(&spec.height));
     let mut session = LeaseLogSession {
+        unreadable,
         numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
         reserved: Mutex::new(numbers),
         markers,
-        restart,
+        restart: Mutex::new(restart),
         restart_now,
         store,
         running: Vec::new(),
@@ -156,7 +163,7 @@ where
             stream_writer.stream,
             spec.config,
             slots,
-            Arc::clone(&spec.height),
+            Arc::clone(&height),
         ) {
             Ok(running) => {
                 session
@@ -196,7 +203,38 @@ fn stream_index(stream: Stream) -> Option<usize> {
     }
 }
 
+/// The height source the lease's heads read, gated by the unreadable count (SG80): no height while a
+/// pump cannot read its container's logs, so no head is signed for the lease then.
+pub fn gated_height(unreadable: Arc<AtomicU32>, inner: HeightSource) -> HeightSource {
+    Arc::new(move || {
+        if unreadable.load(Ordering::SeqCst) > 0 {
+            None
+        } else {
+            inner()
+        }
+    })
+}
+
 impl LeaseLogSession {
+    /// A pump reports that its container's logs cannot be read (SG80).
+    pub fn note_unreadable(&self) {
+        self.unreadable.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A pump that reported unreadable logs reads again, or ends (SG80).
+    pub fn note_readable(&self) {
+        let _ = self
+            .unreadable
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    /// Whether the lease's heads are held because a container's logs cannot be read (SG80).
+    pub fn heads_held(&self) -> bool {
+        self.unreadable.load(Ordering::SeqCst) > 0
+    }
+
     /// Numbers one line of a stream with the session's next sequence and queues it. Returns the number
     /// given, or `None` for a stream that carries no logs. The number is taken before the queue is tried,
     /// so a line the queue drops leaves a hole the pipeline declares, never a repeat.
@@ -247,14 +285,27 @@ impl LeaseLogSession {
         let Some(index) = stream_index(stream) else {
             return Restart::Gap;
         };
-        match self.restart.iter().find(|(i, _, _)| *i == index) {
-            Some((_, false, _)) => Restart::Fresh,
-            Some((_, true, positions)) => match positions.get(container) {
+        let Ok(restart) = self.restart.lock() else {
+            return Restart::Gap;
+        };
+        match restart.iter().find(|(i, _, _, _)| *i == index) {
+            // No sealed history: every line is new.
+            Some((_, false, _, _)) => Restart::Fresh,
+            // History, but the positions could not be read: the container's place is unknown.
+            Some((_, true, false, _)) => Restart::Gap,
+            // The positions were read: a container with no entry never sealed a line (SG60), so it
+            // is offered from its first line.
+            Some((_, true, true, positions)) => match positions.get(container) {
                 Some(at) => Restart::From(at.clone()),
-                None => Restart::Gap,
+                None => Restart::Fresh,
             },
             None => Restart::Gap,
         }
+    }
+
+    /// How many numbers a stream has issued so far, gaps included (SG59).
+    pub fn issued(&self, stream: Stream) -> u64 {
+        stream_index(stream).map_or(0, |index| self.numbers[index].load(Ordering::SeqCst))
     }
 
     /// The restart's time (SG52).
@@ -855,8 +906,8 @@ mod tests {
         }
         assert_eq!(
             session.restart_for(Stream::Stdout, "c2"),
-            Restart::Gap,
-            "another container has no position here"
+            Restart::Fresh,
+            "the positions were read and c2 never sealed a line, so it is offered from its first line (SG60)"
         );
         session.stop();
     }
@@ -897,5 +948,24 @@ mod tests {
         let session = open_on(dir.path(), &recipient, &signer);
         assert_eq!(session.restart_for(Stream::Stdout, "c1"), Restart::Fresh);
         session.stop();
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn heads_are_not_issued_while_a_pump_cannot_read_its_logs() {
+        // SG80: the gated height returns nothing while the count is above zero, and the real height
+        // again once it is back to zero.
+        let unreadable = Arc::new(AtomicU32::new(0));
+        let inner: HeightSource = Arc::new(|| Some((120, [7u8; 32])));
+        let gated = gated_height(Arc::clone(&unreadable), inner);
+        assert_eq!(gated(), Some((120, [7u8; 32])));
+        unreadable.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(gated(), None, "held while a pump is unreadable");
+        unreadable.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(gated(), Some((120, [7u8; 32])));
     }
 }

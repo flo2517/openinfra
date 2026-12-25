@@ -104,6 +104,241 @@ The tip file is compacted to one record per chain at open (QG36). A size-trigger
 
 `AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32). The `queuenode` binary takes `--node-key-file` and `--certificate-file` together: with both the node signs and serves its certificate; with neither its replies are unsigned and never vote. It refuses to start with an expired certificate, and stops signing when the certificate ends while it runs.
 
-Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl queue send` asks for TLS 1.3 at any other address. Nothing in the repository yet connects the two: the Agent does not serve the queue. Before a real network, a TLS listener on each replica and the matching client setting must both land. The TLS connection of the queue nodes is the next step of this ADR, required before the queues are switched on.
+Transport (QG77): the queue node listens on loopback without TLS, and `tenantctl queue send` asks for TLS 1.3 at any other address. Nothing in the repository yet connects the two: the Agent does not serve the queue. Before a real network, a TLS listener on each replica and the matching client setting must both land, and this ADR must name the owner of that step.
 
 **Not yet built.** The `agent-cli` command that writes a certificate, the repair path that brings a replica that lost its state back to caught up, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).
+
+## Amendment 2: repair of a replica that is behind (QG56, design, proposed)
+
+A replica that missed entries refuses the next send (its store has a hole), and stays behind until repaired. The repair replays
+the missing entries from healthy replicas, in order, and each replayed entry is checked before it is stored.
+
+- Who asks: only a provider of the queue's replica set. The request is signed by the caller's node key, and the caller attaches
+  its replica certificate (provider-signed, naming that node key). The answering node checks, in this order: the certificate's
+  provider is in the admitted replica set (no chain read); the caller's limit and replay record (QG83, QG91); then the chain read,
+  where the certificate must verify under the provider's present key at the finalized head, must be unexpired, and the
+  request's node key must be the certificate's. The provider's account key never signs a request and never sits on a queue node.
+  The signed request names the answering node's provider as its audience and holds the challenge and a time, so another node
+  cannot reuse it. The producer does not ask and is not named here. A healthy replica answers only those callers, and only within
+  a limit on entries and bytes per answer. No lease is checked: membership of the set replaces it.
+- Entries: the behind replica sends a challenge (random nonce, its own provider account, the queue id, the range [from, to]).
+  Each healthy replica answers with its present key: "I hold entry N with body hash H", the block height it read at (within a
+  fixed window of the finalized head), the challenge and the range in the signed bytes. The answer does not carry the body.
+- Check: the behind replica counts W answers from distinct providers of the replica set (itself not counted), each signed with
+  the provider's present key read at its own finalized head, the same way as a send. Answers must agree on the body hash.
+- Body: the replica takes the body from one agreeing answer, or from the peer read (option (a)), and verifies the producer's
+  composite signature and the entry hash. Then the sequence must be the next one (no hole), and the entry is stored.
+- Stop: the first entry that fails any check is not stored, and the entries before it stay. The replica reports what it holds
+  and stays behind until a later repair.
+- Fork: if the local store holds a different entry at a sequence in the range, the repair refuses and reports a fork.
+- Freshness: an answer outside the height window, or with a challenge or range that does not match, does not count.
+
+Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
+answer or only as a source.
+
+### Chain reads for a repair certificate are bounded (QG98, amendment 2)
+
+The repair caller's certificate is checked against the provider's present key, read from the chain. To keep strangers from
+making the node ask the chain without end:
+
+- A request whose certificate names no member of the replica set is refused with no read.
+- The present key of each member is read at most once every five seconds, shared by all requests, with one read in flight at a time.
+- A cached key is used only while its last successful read is no older than 60 seconds. When a read fails and the last key is
+  older than that, the repair is refused.
+- Test: a thousand forged certificates that name a member cause one read, and a real member still gets through.
+
+### A replica that lost its disk does not vote again (QG89, QG100, QG101, amendment 2, proposed)
+
+A replica whose disk was lost stays out of the vote. The node has no code that writes its caught-up marker again, and
+the restore code that would have done so was removed (QG100, QG101): a replica that lost its disk cannot get its vote back
+by repairing itself. The first version gives one way only:
+
+- The owner replaces such a replica with another one: a new provider and node key, a new certificate, and the replica set
+  committed on chain (a new queue or a new bundle version, as the owner's admission requires). The lost replica is no longer
+  in the set and never votes again. A replica that is only behind is repaired by the repair loop, not replaced.
+- A replica that was lost is never signed up again under its old key or old certificate.
+- Until the owner replaces it, the replica answers repair requests (it holds entries) and signs no confirmation.
+
+Open: no `tenantctl` command does this replacement today. The owner's step is to publish the new commitment, and that command
+does not exist yet, so the replacement is a manual, not a supported, step until it is built. This is the QG89 answer for the
+first version.
+
+## Amendment 3: TLS for the queue nodes (QG77, design, proposed)
+
+The queue node listens on loopback without TLS (QG77). This amendment is the design for the first real network. No code follows
+until it is accepted.
+
+Decisions:
+
+- **TLS 1.3 on both sides** (QG92). Both the node and its client require TLS 1.3. The TLS session ends in the node itself. The
+  node key is never given to a proxy or a sidecar.
+- **The replica certificate travels inside the TLS handshake** (QG93). The node presents the certificate described below. The
+  client checks it before it sends a request: it names the provider the client dialed, not just any member of the replica set.
+  There is no fallback to a plain connection off loopback.
+- **No client certificate** (QG124). The handshake asks for none and checks none. A caller without a replica certificate (a
+  tenant or a producer) connects the same way. A replica that calls another node carries its own certificate inside each signed
+  message, and the node checks it there, per call.
+- **No rotation counter.** The replica certificate is signed by the provider's present key. A retired key can never sign again, so a
+  certificate under it can never become valid again, and the format does not change.
+- **Renewal by the Agent** (QG94). The certificate ends after seven days at most. The Agent renews it itself, only for the node key the
+  operator chose, and never automatically after a key theft. A theft is handled by the operator.
+- **Check after connecting** (QG95). The client checks the certificate again once the connection is up, so a connection does not
+  outlive a rotation. If the chain cannot be read at that point, the client refuses.
+- **Check at an interval** (QG103). The client also checks the certificate again at a regular interval while the connection is
+  open, not only on connecting. The interval is one minute (`RecheckInterval`). A certificate that fails the check closes the
+  connection. If the chain cannot be read at that moment, the client refuses it as well: the check is not skipped.
+- **Public listening** (QG96, QG123) is a separate option, off by default: the node refuses any listen address beyond loopback
+  unless `--listen-public` is given and TLS is set. The flag's help says that per-caller and per-node limits and a load test
+  come first. Opening a port is the owner's decision.
+- **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
+
+Encoding of the node's certificate (QG93, provisional):
+
+The node presents one X.509 certificate, self-signed by its Ed25519 node key, valid as long as the replica certificate. The
+replica certificate, in its own encoding, is the DER OCTET STRING of the extension 1.3.6.1.4.1.99999.1.1, not critical. A
+client checks the replica certificate and the handshake's proof of the key; it doesn't check the self-signature, names or a
+certificate chain. The client then refuses any bytes after the extension's value. The extension number is provisional and
+changes, on all nodes together, before the first real network.
+
+Repair answers carry the certificate (QG99, amendment 3):
+
+- A repair answer carries the answering node's replica certificate (field 7 of RepairAnswerResponse). An answer without one
+  is refused, and it counts for nothing.
+- The asker accepts an answer only when the certificate is at most 4096 bytes (checked before it is parsed), names the provider
+  the asker dialed, names the queue's genesis as its group, carries the node key the answer is signed with, and verifies under
+  that provider's present key at the asker's own head.
+- The members of a repair are the node keys these certificates prove, not the provider keys. Before this rule the repairer
+  compared answers with the account key, so no real repair could succeed; the tests passed only because they supplied the node
+  key as the present key.
+- The five-node tests use the account key as the present key, as the chain does, and a rotated provider's old certificate does
+  not verify.
+
+Start-up repair and the repair command (QG102, QG99 proof):
+
+- After it starts, a node asks each chain of its bundles for the sequence after its tip once. A replica that restarted behind
+  has no append to refuse, so without this it would wait for traffic. A quorum that holds nothing there ends the chain at once.
+- The repair command refuses to run unless its store and state directories already exist, every option is given (the state
+  directory included), and no running node holds the state directory's lock. Each of these removes a vote for good otherwise.
+- Proof, with five real queuenode processes built from this tree and real keys: TestQueueRepairAcrossRealProcesses (in
+  cmd/tenantctl). A replica stopped during two sends comes back with no new traffic, repairs itself, and confirms the next send
+  with all five.
+
+Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
+
+## Required before the queues are switched on
+
+- The replacement command (QG100, QG101): the owner replaces a replica that lost its disk with a new provider and key, a new
+  certificate and a new committed replica set. It is a supported command, not a manual step. It is built after the runtime
+  branch, and it is not needed for the repair PRs.
+- TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
+- The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.
+
+## Amendment 4: replacing one replica of a queue (design, proposed, no code)
+
+A replica that is lost is replaced by a new one, with the queue's entries carried over. Nothing here is built yet. Quorum numbers
+as in this ADR: R = 5 replicas, W = 3 confirmations. The log is one hash chain per (queue_id, producer_key) (ADR-060), so tips,
+P and every proof below are kept per producer key. A confirmation signed under this queue must name the queue version it counts
+under (the signed confirmation gains a version field; the format is open, see below).
+
+Steps, in order:
+
+1. **Freeze.** The owner signs a freeze for queue Q at version v, with an attempt number and an end block. The end block does not
+   thaw a replica (see "Replays and the end block" below). Each survivor writes the
+   freeze to disk, refuses appends under v, and answers with statement 1: its tip per producer key (sequence and entry hash). A
+   survivor keeps its attempt number on disk and refuses any freeze, statement or unfreeze with a lower number (replay). The owner
+   asks all four survivors. Three answers are the minimum, and they go on only when the owner accepts the risk stated in step 4.
+   A freeze statement is not a confirmation and counts for no vote.
+2. **Carry over.** Each answering survivor takes from any answering peer every body up to the highest tip it has seen, and keeps
+   each one that verifies (producer signature, chain link, the answering node's certificate). Two valid bodies at one sequence
+   are a fork: both are kept and reported with their signatures. Carry-over does not give a vote back to a replica that lost its
+   disk (see the replica that lost its disk in Amendment 2).
+3. **Statement 2.** After carry-over, each answering survivor signs statement 2: "I hold every body up to P(k), for every k", and
+   names the set of answering survivors it has the bodies from. A tip counts for P only once its bodies have reached two other
+   answering survivors within a set time. A survivor that names a tip and does not deliver is left out. Statement 2 counts only
+   from a replica that holds its caught-up marker (step 5 below); a replica that lost its disk may give bodies, but its statement
+   counts for nothing.
+4. **Fix P and commit.** P(k) is the highest sequence, per producer key, that counts under step 3. The owner signs version v+1 with
+   the new replica list, P(k) for each k, the hashes of the statements, and the fork report. Before it signs, the owner asks the
+   producer for its last proof of confirmation (three signed confirmations under v) per chain. A P(k) below that proof is refused,
+   and the owner aborts. This is the floor that stops a confirmed entry from being dropped. It also covers the case with three
+   answers: if the one missing survivor holds the only honest copy of an entry and an answering survivor hides it, the floor refuses
+   the commit. The chain stores a 32-byte commitment and the version. It does not check the statements. The replicas, the newcomer
+   and the producer refuse a v+1 bundle without three valid statements 2.
+5. **Newcomer.** The newcomer writes a per-queue state "joining at v+1" before it answers anything. It is not caught up for the
+   node as a whole, so a node that serves other queues cannot vote for Q through it. It stores what it receives, and it casts
+   no counted statement until it holds every entry up to P(k) from the start point that step 6 names. Then it writes the
+   caught-up marker for Q. A replica that lost its disk never gets its marker back for Q. It is refused in every later set of the
+   queue.
+6. **Retention.** A replica may have removed old files, so "every entry from the beginning" may be impossible. Each producer's start
+   point is the lowest sequence that the newcomer receives from any answering survivor in an unbroken chain of entry hashes up
+   to P(k), each entry naming the hash of the one before it. Nothing is trusted for this: a start that a survivor states but does
+   not deliver counts for nothing. Receipts and acks come along when the bodies do. Where they do not, a message may be delivered
+   again; the consumer's record is the reference, not the producer's.
+7. **After the commit.** The survivors act on v+1 only, once the finalized chain shows it. A node frozen at v that sees v+1 moves on,
+   and never returns to v.
+
+Why four answers (and why three is a risk the owner takes). With four survivors and one liar, a confirmed entry that was held by
+its confirmers still reaches P: the honest holder's tip names it, and two others get the bodies in carry-over. With three
+answers the honest holder can be the one that did not answer; then step 4's floor is the only thing that protects the entry, and
+the commit is refused if the owner's proof is above P.
+
+Why confirmations under v do not collide (corrected). After three of four answer, up to two survivors are unfrozen: the one that
+did not answer, and the lost replica if it comes back. Confirmations under v can therefore still gather votes, so the claim that
+only one old node can confirm is withdrawn. Two things stop a collision instead: the producer counts only confirmations under v
+at the finalized head (the version is in the signed confirmation), and a confirmation under v that is not in P(k) is caught by
+the floor in step 4. No unfreeze may follow a commit that was signed, until the finalized chain shows that it can no longer land
+(era over or nonce used). Otherwise an entry can be confirmed under v beyond P.
+
+Stopping halfway:
+- Before the commit is signed: the owner signs an unfreeze with a higher attempt number, and survivors resume appends. Nothing is
+  lost; the owner retries.
+- After the commit is signed: no unfreeze. The survivors carry on at v+1 once it is finalized; they need three of them caught up to P.
+- Never neither: before the commit the old set is the only one that can confirm, and after it the new set is.
+
+Cases the design must answer:
+- **A producer signs two bodies and blocks the change.** The change does not wait for the producer. Two bodies at one sequence are a
+  fork at or below P(k): both are kept and reported. The body with three valid confirmations wins. Without a proof, P(k) for that
+  producer is the last common sequence, both bodies are kept, and neither is served. The producer's own chain stops (ADR-060 fork
+  rule); the queue does not.
+- **A survivor raises P without end.** A survivor cannot invent a body, since a body needs the producer's signature. One signed tip
+  counts for P only after its bodies reach two other survivors. A survivor that holds real bodies and keeps them to itself
+  therefore cannot raise P, and three statements 2 are needed to commit.
+- **A replica that lost its disk speaks.** Its statements count for nothing. It may give bodies.
+- **Replays and the end block.** Freeze, statement and unfreeze carry an attempt number that only rises, stored on the replica's disk,
+  and an end block. The end block never thaws a replica by itself. After it, a replica that did not have the freeze no longer accepts that freeze order; a replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is finalized. An old
+  unfreeze or statement cannot wake a replica in the middle of a later attempt. This replaces any reading of step 1 that lets a
+  freeze lapse at its end block.
+
+The producer sees "this queue is being replaced, try again" while frozen. It never sees an acknowledgement for an entry that is not
+confirmed under v.
+
+Open: the freeze, unfreeze, statement and confirmation formats (signed core, domain strings, the version field in the confirmation);
+the producer's status code; the owner's resume command; the set time in step 3; the retention rule in step 6 in full.
+
+### Rules added before acceptance (Amendment 4)
+
+These sentences are normative. They take precedence over any looser wording above.
+
+- **The end block never thaws a survivor by itself.** After a freeze's end block, a replica that did not have the freeze no longer accepts that freeze order. A replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is
+  finalized. The owner's tool writes "commit signed" to its disk before it signs, so a restarted tool never signs an unfreeze
+  after a commit.
+- **The newcomer's start point needs no trust.** Each entry names the hash of the entry before it. The newcomer asks every
+  answering survivor, and starts at the lowest sequence delivered in an unbroken chain of hashes up to P(k). A start that a
+  survivor states but does not deliver counts for nothing.
+- **A freeze may copy an entry past its deadline.** ADR-060 Amendment 4 forbids copying an entry past its deadline. For a freeze's
+  carry-over only, that rule is lifted, so the history is kept. Such an entry is marked as copied past its deadline, and it is
+  delivered with the note that it expired. Both texts carry this exception: this one and ADR-060 Amendment 4.
+- **Once the producer has given its last proof, it counts no confirmation under the old version** until v+1 is finalized or the
+  attempt is given up. The producer writes this state (the attempt number) to its disk before it answers the owner.
+- **The producer keeps its last proof.** Its state today holds only the last sequence and hash. It will also hold the three
+  signatures of its last confirmed entry. If the proof is missing (an entry sent before this change, or a lost producer state),
+  the owner is told that there is no floor, and must accept that before the commit is signed.
+
+Further precision:
+- Statement 2 carries the hash at P(k), not only its number. Three survivors on two branches could otherwise state the same P.
+- A survivor does not know P when it signs statement 2. It states the highest sequence and hash it holds without a hole, and P(k)
+  is computed from three of those statements.
+- Two bodies that both have three confirmations: both are reported, and none is served.
+- A replica refuses any request that names another queue version than its own.
+- For messages delivered again, the reference is the consumer's record, not the producer's.
+- Between "the two sets are both stopped" and the commit, neither set can confirm. That is the aim of the freeze.

@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/keyinforce"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 )
 
@@ -20,18 +23,47 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
+// ProviderIdentity returns a provider's account and key in force (ADR-045 Amendment 9 §1). A provider whose key in
+// force is pending or unknown is refused, and so is one whose last read is older than the configured age.
 func (r *PostgresRepository) ProviderIdentity(ctx context.Context, providerID string) (ProviderIdentity, error) {
 	var identity ProviderIdentity
 	var nodeStatus int16
-	err := r.pool.QueryRow(ctx, `SELECT public_key, composite_public_key, status FROM providers WHERE provider_id = $1`, providerID).Scan(&identity.PublicKey, &identity.CompositePublicKey, &nodeStatus)
+	var rotated, pending, unknown bool
+	var checkedAt *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT public_key, COALESCE(present_public_key, public_key), composite_public_key,
+		(present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at, status
+		FROM providers WHERE provider_id = $1`, providerID).Scan(&identity.Account, &identity.PublicKey, &identity.CompositePublicKey, &rotated, &pending, &unknown, &checkedAt, &nodeStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProviderIdentity{}, ErrProviderNotFound
 	}
 	if err != nil {
 		return ProviderIdentity{}, err
 	}
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
+		return ProviderIdentity{}, err
+	}
 	identity.Status = sharedv1.NodeStatus(nodeStatus)
 	return identity, nil
+}
+
+// JoinRecord reads the stored provider row for BeginJoin's early check. It makes no chain read.
+func (r *PostgresRepository) JoinRecord(ctx context.Context, providerID string) (JoinRecord, error) {
+	var record JoinRecord
+	var rotations int64
+	var status int16
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(present_public_key, public_key), key_rotations, composite_key_pending,
+		composite_public_key, status FROM providers WHERE provider_id = $1`, providerID,
+	).Scan(&record.PublicKey, &rotations, &record.Pending, &record.CompositePublicKey, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return JoinRecord{}, nil
+	}
+	if err != nil {
+		return JoinRecord{}, err
+	}
+	record.Found = true
+	record.Rotations = uint64(rotations)
+	record.Status = sharedv1.NodeStatus(status)
+	return record, nil
 }
 
 // PruneExpiredChallenges deletes the unconsumed challenges that expired before now.
@@ -95,13 +127,14 @@ func (r *PostgresRepository) CreateOrGetChallenge(ctx context.Context, candidate
 		INSERT INTO provider_join_challenges (
 			challenge_id, begin_request_id, request_hash, public_key,
 			protocol_version, agent_version, agent_endpoint, nonce, expires_at,
-			composite_public_key
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			composite_public_key, account, rotations, join_version
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (begin_request_id) DO NOTHING`,
 		candidate.ChallengeID, candidate.BeginRequestID, candidate.RequestHash[:],
 		candidate.PublicKey, candidate.ProtocolVersion, candidate.AgentVersion,
 		candidate.AgentEndpoint, candidate.Nonce, candidate.ExpiresAt,
-		nilIfEmpty(candidate.CompositePublicKey),
+		nilIfEmpty(candidate.CompositePublicKey), nilIfEmpty(candidate.Account),
+		int64(candidate.Rotations), int32(candidate.JoinVersion),
 	)
 	if err != nil {
 		return Challenge{}, err
@@ -124,7 +157,7 @@ func (r *PostgresRepository) GetChallenge(ctx context.Context, challengeID strin
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,
 		       protocol_version, agent_version, agent_endpoint, nonce, expires_at,
-		       composite_public_key
+		       composite_public_key, account, rotations, join_version
 		FROM provider_join_challenges
 		WHERE challenge_id = $1`, challengeID))
 }
@@ -194,44 +227,86 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 		!bytes.Equal(challengeComposite, completion.Challenge.CompositePublicKey) {
 		return Completion{}, ErrConflict
 	}
-	// ADR-050: once a provider registered a composite key, a join may not
-	// swap in another one (that is a rotation, ADR-049). A join without a
-	// composite key keeps the registered one (dual-accept, and an Agent
-	// rollback must not erase it).
-	var registeredComposite []byte
+	// The provider row is keyed by sha256(account) and holds the account in public_key (ADR-045 Amendment 9 §1). A
+	// revoked provider changes nothing. The row is created or refreshed here; its key in force is stored by keyinforce's
+	// rules in this transaction, from the finalized read CompleteJoin made before it.
 	var registeredStatus int16
 	err = tx.QueryRow(ctx, `
-		SELECT composite_public_key, status FROM providers WHERE provider_id = $1 FOR UPDATE`,
+		SELECT status FROM providers WHERE provider_id = $1 FOR UPDATE`,
 		completion.ProviderID,
-	).Scan(&registeredComposite, &registeredStatus)
+	).Scan(&registeredStatus)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Completion{}, err
 	}
 	if sharedv1.NodeStatus(registeredStatus) == sharedv1.NodeStatus_NODE_STATUS_REVOKED {
 		return Completion{}, ErrProviderRevoked
 	}
-	if len(registeredComposite) > 0 && len(challengeComposite) > 0 && !bytes.Equal(registeredComposite, challengeComposite) {
-		return Completion{}, ErrCompositeKeyMismatch
-	}
-
 	_, err = tx.Exec(ctx, `
 		INSERT INTO providers (
 			provider_id, public_key, protocol_version, agent_version,
-			agent_endpoint, capabilities, status, registered_at, composite_public_key
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			agent_endpoint, capabilities, status, registered_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (provider_id) DO UPDATE SET
 			protocol_version = EXCLUDED.protocol_version,
 			agent_version = EXCLUDED.agent_version,
 			agent_endpoint = EXCLUDED.agent_endpoint,
-			capabilities = EXCLUDED.capabilities,
-			composite_public_key = COALESCE(EXCLUDED.composite_public_key, providers.composite_public_key)`,
-		completion.ProviderID, publicKey, completion.Challenge.ProtocolVersion,
+			capabilities = EXCLUDED.capabilities`,
+		completion.ProviderID, completion.Challenge.Account, completion.Challenge.ProtocolVersion,
 		completion.Challenge.AgentVersion, completion.Challenge.AgentEndpoint,
 		completion.Capabilities, int16(completion.Status), completion.RegisteredAt,
-		nilIfEmpty(challengeComposite),
 	)
 	if err != nil {
 		return Completion{}, err
+	}
+	var accountKey, presentKey [32]byte
+	copy(accountKey[:], completion.Challenge.Account)
+	copy(presentKey[:], publicKey)
+	err = keyinforce.ApplyTx(ctx, tx, keyinforce.Key{
+		Account:    accountKey,
+		PresentKey: presentKey,
+		Rotations:  completion.ChainRotations,
+		Block:      completion.ChainBlock,
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, keyinforce.ErrKeyInUse):
+		return Completion{}, ErrKeyHeldElsewhere
+	case errors.Is(err, keyinforce.ErrOlderBlock), errors.Is(err, keyinforce.ErrSmallerCounter):
+		return Completion{}, ErrChainReadStale
+	case errors.Is(err, keyinforce.ErrSameCounter):
+		return Completion{}, ErrKeyChangedAtCounter
+	default:
+		return Completion{}, err
+	}
+
+	// ADR-050 and ADR-045 Amendment 9 §3, composite key. A pending account completes with its composite key, which is
+	// its first since the rotation. The first composite key of a counter is final until the next rotation: a
+	// different one is refused. A join without one keeps the registered key, and a pending account refuses to join
+	// without one, so it can never fall back to Ed25519 alone.
+	var storedComposite []byte
+	var pending bool
+	err = tx.QueryRow(ctx, `
+		SELECT composite_public_key, composite_key_pending FROM providers WHERE provider_id = $1`,
+		completion.ProviderID,
+	).Scan(&storedComposite, &pending)
+	if err != nil {
+		return Completion{}, err
+	}
+	switch {
+	case len(challengeComposite) == 0:
+		if pending {
+			return Completion{}, ErrPendingNeedsComposite
+		}
+	case pending || len(storedComposite) == 0:
+		_, err = tx.Exec(ctx, `
+			UPDATE providers SET composite_public_key = $2, composite_key_pending = false WHERE provider_id = $1`,
+			completion.ProviderID, challengeComposite,
+		)
+		if err != nil {
+			return Completion{}, err
+		}
+	case !bytes.Equal(storedComposite, challengeComposite):
+		return Completion{}, ErrCompositeKeyMismatch
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO provider_chain_registrations (provider_id, state)
@@ -442,7 +517,7 @@ func (r *PostgresRepository) challengeByBeginRequestID(ctx context.Context, requ
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,
 		       protocol_version, agent_version, agent_endpoint, nonce, expires_at,
-		       composite_public_key
+		       composite_public_key, account, rotations, join_version
 		FROM provider_join_challenges
 		WHERE begin_request_id = $1`, requestID))
 }
@@ -454,12 +529,20 @@ type rowScanner interface {
 func scanChallenge(row rowScanner) (Challenge, error) {
 	var challenge Challenge
 	var requestHash []byte
+	var rotations *int64
+	var joinVersion *int32
 	err := row.Scan(
 		&challenge.ChallengeID, &challenge.BeginRequestID, &requestHash,
 		&challenge.PublicKey, &challenge.ProtocolVersion, &challenge.AgentVersion,
 		&challenge.AgentEndpoint, &challenge.Nonce, &challenge.ExpiresAt,
-		&challenge.CompositePublicKey,
+		&challenge.CompositePublicKey, &challenge.Account, &rotations, &joinVersion,
 	)
+	if rotations != nil {
+		challenge.Rotations = uint64(*rotations)
+	}
+	if joinVersion != nil {
+		challenge.JoinVersion = uint32(*joinVersion)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Challenge{}, ErrChallengeNotFound
 	}
@@ -479,4 +562,118 @@ func nilIfEmpty(b []byte) []byte {
 		return nil
 	}
 	return b
+}
+
+// RecordCertificate stores a serial issued to providerID with the counter the issuing join proved. A serial is unique, so a
+// repeat is an error.
+func (r *PostgresRepository) RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64, expiresAt time.Time) error {
+	if rotations > math.MaxInt64 {
+		return errors.New("certificate counter is out of range")
+	}
+	// a row whose certificate has expired can never be presented again, so it is pruned as a new one is recorded.
+	if _, err := r.pool.Exec(ctx, `DELETE FROM provider_certificates WHERE expires_at < now()`); err != nil {
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations, expires_at) VALUES ($1, $2, $3, $4)`,
+		serial, providerID, int64(rotations), expiresAt)
+	return err
+}
+
+// CertificateRecord returns the provider and counter a serial was issued with, and whether the serial is on record.
+func (r *PostgresRepository) CertificateRecord(ctx context.Context, serial string) (string, uint64, bool, error) {
+	var providerID string
+	var rotations int64
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, rotations FROM provider_certificates WHERE serial = $1`, serial).
+		Scan(&providerID, &rotations)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return providerID, uint64(rotations), true, nil
+}
+
+// ProviderRotations returns the provider's stored counter. It applies the same key-in-force gate as ProviderIdentity, and makes no
+// chain read.
+func (r *PostgresRepository) ProviderRotations(ctx context.Context, providerID string) (uint64, error) {
+	var rotated, pending, unknown bool
+	var checkedAt *time.Time
+	var rotations int64
+	err := r.pool.QueryRow(ctx, `SELECT key_rotations,
+		(present_public_key IS NOT NULL AND present_public_key <> public_key), composite_key_pending, key_in_force_unknown, key_checked_at
+		FROM providers WHERE provider_id = $1`, providerID).Scan(&rotations, &rotated, &pending, &unknown, &checkedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// An unknown provider has no key in force to vouch for, so a certificate that names it is refused.
+		return 0, fmt.Errorf("%w: the provider is not on record", keyinforce.ErrNotInForce)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := keyinforce.CheckInForce(rotated, pending, unknown, checkedAt, keyinforce.MaxAge(), time.Now()); err != nil {
+		return 0, err
+	}
+	return uint64(rotations), nil
+}
+
+// RenewCertificateRecord stores newSerial with the counter of currentSerial. In one transaction it locks the provider's row, and
+// refuses unless currentSerial is on record for this provider and its counter equals the provider's present counter: a rotation
+// that lands between the signature check and this insert is therefore never given a certificate for the new key.
+func (r *PostgresRepository) RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string, expiresAt time.Time) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var present int64
+	if err := tx.QueryRow(ctx, `SELECT key_rotations FROM providers WHERE provider_id = $1 FOR UPDATE`, providerID).Scan(&present); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrProviderNotFound
+		}
+		return err
+	}
+	var recorded int64
+	err = tx.QueryRow(ctx, `SELECT rotations FROM provider_certificates WHERE serial = $1 AND provider_id = $2`,
+		currentSerial, providerID).Scan(&recorded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCertificateNotRecorded
+	}
+	if err != nil {
+		return err
+	}
+	if recorded != present {
+		return ErrCertificateStale
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM provider_certificates WHERE expires_at < now()`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO provider_certificates (serial, provider_id, rotations, expires_at) VALUES ($1, $2, $3, $4)`,
+		newSerial, providerID, recorded, expiresAt); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ChargeChainRead counts one chain read against a challenge. It counts nothing, and reports false, once max reads are used.
+func (r *PostgresRepository) ChargeChainRead(ctx context.Context, challengeID string, max int) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE provider_join_challenges
+		SET chain_reads = chain_reads + 1
+		WHERE challenge_id = $1 AND chain_reads < $2`, challengeID, max)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// HighestKeyBlock returns the highest block at which a stored provider's key was read, or 0 when none is stored.
+func (r *PostgresRepository) HighestKeyBlock(ctx context.Context) (uint64, error) {
+	var block *int64
+	if err := r.pool.QueryRow(ctx, `SELECT MAX(key_in_force_block) FROM providers`).Scan(&block); err != nil {
+		return 0, err
+	}
+	if block == nil || *block < 0 {
+		return 0, nil
+	}
+	return uint64(*block), nil
 }

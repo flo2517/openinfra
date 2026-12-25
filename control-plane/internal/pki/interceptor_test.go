@@ -32,7 +32,7 @@ func TestInterceptorAllowsBootstrapCertificateOnlyForJoinMethods(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := selfSignedCert(t)
 	ctx := peerContext(cert)
-	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 
 	for _, method := range []string{
 		"/openinfra.controlplane.v1.ControlPlaneService/BeginJoin",
@@ -54,7 +54,7 @@ func TestInterceptorAllowsChainVerifiedCertificateForAnyMethod(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, "provider-a", time.Now(), DefaultLeafTTL)
 	ctx := peerContext(cert)
-	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 
 	_, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"}, noopHandler)
 	if err != nil {
@@ -66,7 +66,7 @@ func TestInterceptorRejectsRevokedProviderOnEveryCall(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, "provider-revoked", time.Now(), DefaultLeafTTL)
 	ctx := peerContext(cert)
-	interceptor := UnaryServerInterceptor(fixture.ca, fixedRevocation{"provider-revoked": true})
+	interceptor := UnaryServerInterceptor(fixture.ca, fixedRevocation{"provider-revoked": true}, nil)
 
 	_, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"}, noopHandler)
 	if code := status.Code(err); code != codes.PermissionDenied {
@@ -78,7 +78,7 @@ func TestInterceptorRevocationErrorFailsClosed(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, "provider-a", time.Now(), DefaultLeafTTL)
 	ctx := peerContext(cert)
-	interceptor := UnaryServerInterceptor(fixture.ca, erroringRevocation{})
+	interceptor := UnaryServerInterceptor(fixture.ca, erroringRevocation{}, nil)
 
 	_, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"}, noopHandler)
 	if err == nil {
@@ -88,7 +88,7 @@ func TestInterceptorRevocationErrorFailsClosed(t *testing.T) {
 
 func TestInterceptorRejectsMissingPeerCertificate(t *testing.T) {
 	fixture := newTestCA(t)
-	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	interceptor := UnaryServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 	_, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/CompleteJoin"}, noopHandler)
 	if err == nil {
 		t.Fatal("a connection with no peer certificate at all must be rejected, even for CompleteJoin")
@@ -111,7 +111,7 @@ func TestStreamInterceptorAllowsChainVerifiedCertificate(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, "provider-a", time.Now(), DefaultLeafTTL)
 	ctx := peerContext(cert)
-	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 	stream := &fakeServerStream{ctx: ctx}
 
 	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
@@ -124,7 +124,7 @@ func TestStreamInterceptorRejectsRevokedProviderAtStreamEstablishment(t *testing
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, "provider-revoked", time.Now(), DefaultLeafTTL)
 	ctx := peerContext(cert)
-	interceptor := StreamServerInterceptor(fixture.ca, fixedRevocation{"provider-revoked": true})
+	interceptor := StreamServerInterceptor(fixture.ca, fixedRevocation{"provider-revoked": true}, nil)
 	stream := &fakeServerStream{ctx: ctx}
 
 	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
@@ -137,7 +137,7 @@ func TestStreamInterceptorRejectsBootstrapCertificateForNonJoinMethods(t *testin
 	fixture := newTestCA(t)
 	cert := selfSignedCert(t)
 	ctx := peerContext(cert)
-	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 	stream := &fakeServerStream{ctx: ctx}
 
 	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
@@ -150,7 +150,7 @@ func TestStreamInterceptorRevocationErrorFailsClosed(t *testing.T) {
 	fixture := newTestCA(t)
 	cert := issueLeaf(t, fixture.ca, "provider-a", time.Now(), DefaultLeafTTL)
 	ctx := peerContext(cert)
-	interceptor := StreamServerInterceptor(fixture.ca, erroringRevocation{})
+	interceptor := StreamServerInterceptor(fixture.ca, erroringRevocation{}, nil)
 	stream := &fakeServerStream{ctx: ctx}
 
 	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
@@ -161,7 +161,7 @@ func TestStreamInterceptorRevocationErrorFailsClosed(t *testing.T) {
 
 func TestStreamInterceptorRejectsMissingPeerCertificate(t *testing.T) {
 	fixture := newTestCA(t)
-	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{}, nil)
 	stream := &fakeServerStream{ctx: context.Background()}
 
 	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)

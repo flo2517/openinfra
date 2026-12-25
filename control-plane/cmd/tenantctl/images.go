@@ -158,6 +158,9 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		if warning := unpackedWarning(total); warning != "" {
 			fmt.Fprintln(stderr, warning)
 		}
+		if note := entriesNote(ordered); note != "" {
+			fmt.Fprintln(stderr, note)
+		}
 		pushed = append([]imagelayers.Layer{*configLayer}, uniqueLayers(ordered)...)
 	}
 	manifest, err := imagelayers.PushLayers(ctx, objectStoreAdapter{store: store}, pushed, nodes)

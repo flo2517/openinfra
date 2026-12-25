@@ -3586,6 +3586,13 @@ pub mod interface {
     pub type Nonce = <Runtime as frame_system::Config>::Nonce;
 }
 
+/// Whether this build carries a test stack's shortened clocks (`fast-governance`,
+/// `fast-challenges`). The node makes no public chain spec from such a build.
+pub const TEST_CLOCKS: bool = cfg!(any(
+    feature = "fast-governance",
+    feature = "fast-challenges"
+));
+
 #[cfg(test)]
 mod tests {
     use super::*;

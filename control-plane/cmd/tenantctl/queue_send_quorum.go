@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,11 +24,11 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/callerauth"
-	"github.com/openinfra/network/internal/pki"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuequorum"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
+	"github.com/openinfra/network/internal/queuetls"
 	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -113,8 +112,10 @@ func checkReplicaURL(u string) error {
 	return nil
 }
 
-// replicaCredentials is TLS for every host except loopback, which may be plaintext for dev.
-func replicaCredentials(addr string) (credentials.TransportCredentials, error) {
+// replicaCredentials is TLS 1.3 for every host except loopback, which may be plaintext for dev (ADR-084
+// Amendment 3). The replica's certificate is checked against the provider the client dialed, the queue's
+// replica set and the provider's present key; a producer presents no certificate of its own.
+func replicaCredentials(addr string, e queuetls.Expect) (credentials.TransportCredentials, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -122,7 +123,7 @@ func replicaCredentials(addr string) (credentials.TransportCredentials, error) {
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return insecure.NewCredentials(), nil
 	}
-	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()}), nil
+	return queuetls.NewCredentials(nil, e, 0), nil
 }
 
 // callerAuthInterceptor signs each replica call with the tenant's wallet key, bound to the
@@ -253,7 +254,18 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 			replicas = append(replicas, r)
 			continue
 		}
-		creds, err := replicaCredentials(addr)
+		provider := r.Provider
+		creds, err := replicaCredentials(addr, queuetls.Expect{
+			Genesis: genesis, ReplicaSet: bundle.Replicas, Provider: &provider,
+			PresentKey: func(p [32]byte) ([32]byte, error) {
+				head, err := reader.R.ReadHead(ctx)
+				if err != nil {
+					return [32]byte{}, err
+				}
+				return reader.R.PresentKeyAt(ctx, head, p)
+			},
+			Now: now,
+		})
 		if err != nil {
 			setup.close()
 			return nil, err

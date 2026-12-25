@@ -20,10 +20,12 @@ func hashOf(b byte) [32]byte {
 // three builds exactly three replies.
 func three(a, b, c Reply) [Resolvers]Reply { return [Resolvers]Reply{a, b, c} }
 
-func present(h [32]byte) Reply { return Reply{Answered: true, Records: [][]string{{RecordString(h)}}} }
-func absent() Reply            { return Reply{Answered: true, Records: [][]string{{"unrelated"}}} }
-func nameless() Reply          { return Reply{Answered: true} } // NXDOMAIN or no TXT at all
-func silent() Reply            { return Reply{} }
+func present(h [32]byte) Reply {
+	return Reply{Answered: true, AD: true, Records: [][]string{{RecordString(h)}}}
+}
+func absent() Reply   { return Reply{Answered: true, AD: true, Records: [][]string{{"unrelated"}}} }
+func nameless() Reply { return Reply{Answered: true, AD: true} } // NXDOMAIN or no TXT at all
+func silent() Reply   { return Reply{} }
 
 func TestCanonicalFullNames(t *testing.T) {
 	for _, ok := range []string{"shop.example.com", "example.com", "a-b.c1.example", "xn--bcher-kva.example"} {
@@ -145,7 +147,7 @@ func TestAgreementNeedsTwoOfExactlyThree(t *testing.T) {
 
 func TestAnotherAccountsStringIsNotAConflict(t *testing.T) {
 	mine, other := hashOf(4), hashOf(5)
-	both := Reply{Answered: true, Records: [][]string{{RecordString(mine)}, {RecordString(other)}}}
+	both := Reply{Answered: true, AD: true, Records: [][]string{{RecordString(mine)}, {RecordString(other)}}}
 	if Agree(three(both, both, both), mine) != AgreedPresent {
 		t.Fatal("each declaration counts only its own string")
 	}
@@ -186,8 +188,8 @@ func TestDN12SellerRoutedWithALateResolver(t *testing.T) {
 	// string is Unknown (one present, one absent), so the seller stays routed and
 	// the buyer must not open beside it.
 	sh, bh := hashOf(10), hashOf(11)
-	both := Reply{Answered: true, Records: [][]string{{RecordString(sh)}, {RecordString(bh)}}}
-	onlyBuyer := Reply{Answered: true, Records: [][]string{{RecordString(bh)}}}
+	both := Reply{Answered: true, AD: true, Records: [][]string{{RecordString(sh)}, {RecordString(bh)}}}
+	onlyBuyer := Reply{Answered: true, AD: true, Records: [][]string{{RecordString(bh)}}}
 	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(5*time.Minute),
 		decls(three(both, onlyBuyer, silent()), three(both, onlyBuyer, silent()), sh, bh))
 	if st.Routed != "seller" {
@@ -208,7 +210,7 @@ func TestHolderChangeInOneRound(t *testing.T) {
 	// The seller's string is agreed absent, the buyer's agreed present: the buyer is
 	// routed in the same round, and the seller is closed with no grace.
 	sh, bh := hashOf(14), hashOf(15)
-	onlyBuyer := Reply{Answered: true, Records: [][]string{{RecordString(bh)}}}
+	onlyBuyer := Reply{Answered: true, AD: true, Records: [][]string{{RecordString(bh)}}}
 	d := decls(three(nameless(), nameless(), onlyBuyer), three(onlyBuyer, onlyBuyer, silent()), sh, bh)
 	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), d)
 	if st.Routed != "buyer" {
