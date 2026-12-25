@@ -947,12 +947,14 @@ impl CloudHypervisorEngine {
         }
         match std::fs::remove_dir_all(folder) {
             Ok(()) => {
+                let _ = std::fs::remove_file(resources_file(root, &name));
                 let _ = std::fs::remove_file(name_file(root, &name));
                 if !slot_kept {
                     let _ = std::fs::remove_file(&slot_path);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(resources_file(root, &name));
                 let _ = std::fs::remove_file(name_file(root, &name));
                 if !slot_kept {
                     let _ = std::fs::remove_file(&slot_path);
@@ -1258,6 +1260,11 @@ pub(crate) fn name_file(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{key}.name"))
 }
 
+/// The file with the sizes a VM is billed for (ADR-078 Amendment 3). It goes with the name.
+pub(crate) fn resources_file(root: &Path, key: &str) -> PathBuf {
+    root.join(format!("{key}.resources"))
+}
+
 /// WK10: the handle of a VM is its folder's name, its key.
 fn vm_handle_of(socket_path: &Path) -> String {
     socket_path
@@ -1484,6 +1491,7 @@ impl VmEngine for CloudHypervisorEngine {
                     if error.kind() == std::io::ErrorKind::NotFound
                         && !self.sockets_dir.join(handle).exists() =>
                 {
+                    let _ = std::fs::remove_file(resources_file(&self.sockets_dir, handle));
                     let _ = std::fs::remove_file(name_file(&self.sockets_dir, handle));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -1541,6 +1549,32 @@ impl VmEngine for CloudHypervisorEngine {
         let attachment = self.tap_for_handle(handle).await?;
         self.rate_limiter
             .apply_to_interface(&attachment.name, egress_mbps)
+    }
+
+    /// The VMM process of this VM, read from `/proc`: found by its full API socket path and the
+    /// VM's uid (from its slot record), and read only when exactly one process fits.
+    async fn vmm_reading(
+        &self,
+        handle: &str,
+    ) -> Result<Option<super::usage::VmmReading>, ExecutorError> {
+        let socket = self.socket_for_handle(handle)?;
+        let Some(socket) = socket.to_str() else {
+            return Ok(None);
+        };
+        let slot = std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        let Some((uid, _)) = self.owner_for(Some(slot))? else {
+            return Ok(None);
+        };
+        let proc_root = std::path::Path::new("/proc");
+        let Some(pid) = super::usage::find_vmm(proc_root, socket, uid) else {
+            return Ok(None);
+        };
+        Ok(super::usage::read_vmm(proc_root, pid))
     }
 }
 

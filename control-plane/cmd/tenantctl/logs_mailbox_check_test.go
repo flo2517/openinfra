@@ -92,6 +92,7 @@ func TestABadMailboxIsRefusedBeforePaying(t *testing.T) {
 // Each check of the log grant that needs no chain answer refuses before anything is paid: no call that pays is
 // sent, and the refusal says so.
 func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
+	t.Chdir(t.TempDir())
 	t.Setenv(logsSwitchVar, "true")
 	cases := []struct {
 		name  string
@@ -113,6 +114,14 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 			}
 			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
 			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", earlier}
+		}},
+		{"a mailbox without the log-grant route", func(t *testing.T, dir string) (string, string, []string) {
+			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
+			off := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(off.Close)
+			return "", off.URL, []string{"--allow-http-mailboxes"}
 		}},
 		{"a damaged grant copy", func(t *testing.T, dir string) (string, string, []string) {
 			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
@@ -145,6 +154,7 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 			}))
 			defer srv.Close()
 			dir := t.TempDir()
+			t.Chdir(dir)
 			wallet := filepath.Join(dir, "w.key")
 			if err := os.WriteFile(wallet, make([]byte, 32), 0o600); err != nil {
 				t.Fatal(err)
@@ -203,7 +213,13 @@ func TestTheLogGrantPreflightPassesWhenAllIsReady(t *testing.T) {
 	}
 	writeGrantSeedFor(t, logKey)
 	copyPath := filepath.Join(dir, "copy.json")
-	if err := logsGrantPreflight("http://127.0.0.1:9944", false, "http://127.0.0.1:50195", "", true, logKey, copyPath, io.Discard); err != nil {
+	// A mailbox with the route answers the probe's POST with 405, as the route does for any method but GET and PUT.
+	on := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "GET, PUT")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	t.Cleanup(on.Close)
+	if err := logsGrantPreflight("http://127.0.0.1:9944", false, on.URL, "", true, logKey, copyPath, io.Discard); err != nil {
 		t.Fatalf("a complete setup was refused: %v", err)
 	}
 }

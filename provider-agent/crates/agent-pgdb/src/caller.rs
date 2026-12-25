@@ -180,6 +180,7 @@ pub async fn place(
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
+    // The wrapper keeps the rule off: only the admission path, which reads the finalized lease, turns it on.
     place_with_material(
         engine,
         store,
@@ -188,6 +189,7 @@ pub async fn place(
         lease_id,
         None,
         lease_end,
+        false,
         resource_hash,
         tenant,
         now_ms,
@@ -208,6 +210,7 @@ pub async fn place_with_material(
     lease_id: &str,
     customer_workload_id: Option<&str>,
     lease_end: i64,
+    lease_active: bool,
     resource_hash: [u8; 32],
     tenant: TenantAccount,
     now_ms: u64,
@@ -324,6 +327,7 @@ pub async fn place_with_material(
                 &spec,
                 &record,
                 lease_number(lease_id),
+                lease_active,
             )
             .await?
             {
@@ -336,7 +340,14 @@ pub async fn place_with_material(
                     })?;
                     return Ok(Some((instance, fence)));
                 }
-                Recovered::Fresh => {}
+                // DP20: placed again as new, the record is written as new too, so the setup's own
+                // re-check reads Provisioning, not the phase the withdraw left.
+                Recovered::Fresh => {
+                    take_slot_again(path, &record)?;
+                    path.state.store_workload(&record).map_err(|error| {
+                        PgError::Refused(format!("the database is not recorded: {error}"))
+                    })?;
+                }
             }
         }
     }
@@ -450,6 +461,26 @@ pub async fn place_with_material(
     }
 }
 
+/// A withdrawn database holds no slot, and a reservation of its existing record does not count one. So it
+/// takes a free slot again here, through the rule for a failed record, or it stays withdrawn.
+fn take_slot_again(path: &DatabasePath<'_>, record: &WorkloadRecord) -> Result<(), PgError> {
+    let refused = |error: agent_core::local_state::LocalStateError| {
+        PgError::Refused(format!("the database is not recorded: {error}"))
+    };
+    let mut ended = path.state.workload(&record.workload_id).map_err(refused)?;
+    if ended.phase != WorkloadPhase::Stopped {
+        return Ok(());
+    }
+    ended.phase = WorkloadPhase::Failed;
+    path.state.store_workload(&ended).map_err(refused)?;
+    if let Err(error) = path.state.reserve_workload(record, path.max_workloads) {
+        ended.phase = WorkloadPhase::Stopped;
+        path.state.store_workload(&ended).map_err(refused)?;
+        return Err(refused(error));
+    }
+    Ok(())
+}
+
 /// The lease number a record and a marker carry: the first eight bytes of the lease id's SHA-256.
 fn lease_number(lease_id: &str) -> u64 {
     use sha2::{Digest, Sha256};
@@ -479,6 +510,7 @@ async fn recover_unfinished(
     spec: &PgSpec,
     record: &WorkloadRecord,
     lease: u64,
+    lease_active: bool,
 ) -> Result<Recovered, PgError> {
     let state_error = |error: agent_core::local_state::LocalStateError| {
         PgError::Refused(format!("the setup record is not read: {error}"))
@@ -492,21 +524,41 @@ async fn recover_unfinished(
         .state
         .workload(&record.workload_id)
         .map_err(state_error)?;
-    // A database that was stopped or withdrawn is not served or set up again by a later delivery.
-    if stored.phase == WorkloadPhase::Stopped {
-        return Err(PgError::AlreadyPlaced);
-    }
     let stored_container = stored.container_id;
+    // Stopped (DP20, FS26): answered as placed, except the narrow rule below.
+    let stopped = stored.phase == WorkloadPhase::Stopped;
+    let stored_lease = stored.lease_id.clone();
+    let setup_record = path
+        .state
+        .setup_record(&record.workload_id)
+        .map_err(state_error)?;
+    if stopped {
+        // DP20, narrow rule: a withdrawn database is placed again only when nothing of it remains, under
+        // the same lease, and that lease is live on the finalized chain. Any doubt is the rule on main:
+        // already placed. FS26: a stopped record whose secret material remains is already placed.
+        let secrets_remain = store
+            .dir_for(&crate::database_secret_key(spec.workload_id))
+            .exists()
+            || store
+                .dir_for(&crate::database_marker_secret_key(spec.workload_id))
+                .exists();
+        let nothing_left = setup_record.is_none()
+            && stored_container.is_none()
+            && !volume_present
+            && !secrets_remain
+            && stored_lease == record.lease_id
+            && lease_active;
+        return if nothing_left {
+            Ok(Recovered::Fresh)
+        } else {
+            Err(PgError::AlreadyPlaced)
+        };
+    }
     let setup =
-        match path
-            .state
-            .setup_record(&record.workload_id)
-            .map_err(state_error)?
-        {
+        match setup_record {
             Some(setup) => setup,
             // FS15 (a): no setup record and no volume, and no serving container stored: nothing was
-            // created for this database, so the placement goes on as a new one. A failed placement whose
-            // data is gone is placed again the same way.
+            // created for this database, so the placement goes on as a new one.
             None if !volume_present && stored_container.is_none() => return Ok(Recovered::Fresh),
             None if volume_present => return Err(PgError::Refused(
                 "a volume exists for this database and no setup record names it: kept, not wiped"
@@ -704,6 +756,10 @@ pub async fn withdraw(
         path.state
             .forget_container_created(&id)
             .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
+        // DP20: the volume is gone, so the setup record goes with it; a retry places it again as new.
+        path.state.forget_setup_record(&id).map_err(|error| {
+            PgError::Refused(format!("the setup record is not cleared: {error}"))
+        })?;
     }
     // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
     // the CA key goes with the database, at its withdraw.
@@ -732,6 +788,7 @@ pub async fn withdraw(
 /// runs this periodically and once after a restart. Returns the stopped database record ids.
 /// One database's gate memory: its fence. Whether the gate stopped it is kept on disk
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
+#[derive(Clone)]
 pub struct GateState {
     pub fence: EpochFence<String>,
     /// failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
@@ -799,7 +856,7 @@ pub async fn recheck_write_gate_with_clock(
         .into_iter()
         .filter(|record| agent_core::local_state::is_database_record_id(&record.workload_id))
         .collect();
-    let stopped_by_gate: std::collections::HashSet<String> = path
+    let mut stopped_by_gate: std::collections::HashSet<String> = path
         .state
         .gate_stopped_ids()
         .map_err(|error| PgError::Refused(format!("the gate record is not read: {error}")))?
@@ -851,8 +908,37 @@ pub async fn recheck_write_gate_with_clock(
             // No new observation: the fence keeps its last one and only the staleness bound can stop it.
             Err(_) => state.fence.check_write(now_ms).is_ok(),
         };
+        if let Some(board) = path.board {
+            board.note_fence(&record.workload_id, still_writer);
+        }
         let now_s = path.wall_unix;
+        // A pause is always the gate's own, so one without its record (the write failed) is recorded now:
+        // otherwise nothing would ever start this database again.
+        if record.phase == WorkloadPhase::Fenced && !stopped_by_gate.contains(&record.workload_id) {
+            match path.state.mark_gate_stop(&record.workload_id) {
+                Ok(()) => {
+                    stopped_by_gate.insert(record.workload_id.clone());
+                }
+                Err(error) => failures.push(format!(
+                    "{}: stop not recorded: {error}",
+                    record.workload_id
+                )),
+            }
+        }
         match (record.phase, still_writer) {
+            // The stop was recorded but not finished (the engine refused it, or the Agent died in between), and
+            // a finalized read says this node is the writer: the record goes, or the start loop would leave the
+            // database down for ever once its container stops.
+            (WorkloadPhase::Starting | WorkloadPhase::Running, true)
+                if read.is_ok() && stopped_by_gate.contains(&record.workload_id) =>
+            {
+                if let Err(error) = path.state.clear_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: the old stop record is not cleared: {error}",
+                        record.workload_id
+                    ));
+                }
+            }
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
                 // decide on the record as it is now, under the lock.
                 if !matches!(
@@ -863,13 +949,9 @@ pub async fn recheck_write_gate_with_clock(
                 }
                 // the mark is written first, so a crash in between leaves a gate stop that is
                 // known to be the gate's, never a tenant's stop that the gate would later undo.
-                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
-                    failures.push(format!(
-                        "{}: stop not recorded: {error}",
-                        record.workload_id
-                    ));
-                    continue;
-                }
+                // DP50 / A, point 2: a record that cannot be written does not keep the container running. The
+                // container is stopped anyway, and the error is reported; the pause is kept as far as it can be.
+                let mark_error = path.state.mark_gate_stop(&record.workload_id).err();
                 if let Some(container) = record.container_id.clone() {
                     if let Err(error) = engine.stop(&container).await {
                         failures.push(format!(
@@ -878,6 +960,16 @@ pub async fn recheck_write_gate_with_clock(
                         ));
                         continue;
                     }
+                }
+                if let Some(error) = mark_error {
+                    failures.push(format!(
+                        "{}: stop not recorded: {error}",
+                        record.workload_id
+                    ));
+                    // the phase is still set to paused below, as far as it can be written.
+                    record.phase = WorkloadPhase::Fenced;
+                    let _ = path.state.store_workload(&record);
+                    continue;
                 }
                 // the record is read again after the engine call. A lease end or a tenant's stop
                 // that happened meanwhile is final and is not overwritten by this pause.

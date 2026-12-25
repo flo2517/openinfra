@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/storagerecord"
+	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
@@ -49,6 +51,11 @@ type logGrantCopy struct {
 	Body      string         `json:"body"`
 	PublicKey string         `json:"public_key"`
 	Signature string         `json:"signature"`
+	// Frame and FrameSignature are the frame as it was sent, hex, and NotAfter its not_after. A grant that is still
+	// valid is sent again as these bytes, not signed again.
+	Frame          string `json:"frame,omitempty"`
+	FrameSignature string `json:"frame_signature,omitempty"`
+	NotAfter       uint64 `json:"not_after,omitempty"`
 }
 
 type logGrantNode struct {
@@ -68,12 +75,19 @@ type logGrantPlan struct {
 	Want       int
 	DayBytes   uint64
 	TotalBytes uint64
+	Streams    uint8
 	Key        *tenantobjects.GrantKey
 	Consumer   ed25519.PrivateKey
 	Recipient  *hybridkem.PublicKey
 	Mailboxes  []string
 	CopyPath   string
-	Client     *http.Client
+	// RecordPath is the lease record. It is written, with the lease and the chosen nodes, before the grant is sent.
+	RecordPath string
+	// Resend is the copy of a grant that is still valid: it is sent again as the bytes it was sent as.
+	Resend *logGrantCopy
+	// PrevNotAfter is the not_after of the grant the copy holds: a renewal goes past it.
+	PrevNotAfter uint64
+	Client       *http.Client
 	// Clients holds the client of each https mailbox, which verifies it against its own certificate.
 	Clients map[string]*http.Client
 }
@@ -88,8 +102,22 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	if len(p.Mailboxes) == 0 {
 		return errors.New("no mailbox to send the grant to")
 	}
+	if p.Resend != nil {
+		frame, err := hex.DecodeString(p.Resend.Frame)
+		if err != nil || len(frame) == 0 {
+			return errors.New("the grant copy holds no sent frame: pass --renew to sign a new grant")
+		}
+		signature, err := hex.DecodeString(p.Resend.FrameSignature)
+		if err != nil || len(signature) == 0 {
+			return errors.New("the grant copy holds no frame signature: pass --renew to sign a new grant")
+		}
+		return putLogGrant(ctx, p, frame, signature)
+	}
 	nodes, err := chooseLogNodes(p.Records, p.Provider, p.Want)
 	if err != nil {
+		return err
+	}
+	if err := writeLeaseRecord(p, nodes); err != nil {
 		return err
 	}
 	expiry := tenantobjects.ExpiryForLeaseEnd(p.LeaseEnd)
@@ -97,7 +125,7 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		Genesis:       p.Genesis,
 		Lease:         p.Lease,
 		Agent:         p.Provider,
-		Streams:       tenantobjects.WriteStreamStdout | tenantobjects.WriteStreamStderr,
+		Streams:       grantStreams(p.Streams),
 		MaxDayBytes:   p.DayBytes,
 		MaxTotalBytes: p.TotalBytes,
 		ExpiryHeight:  expiry,
@@ -113,34 +141,18 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		return err
 	}
 
-	// The copy first: a grant that was sent but not saved could not be found again.
-	cp := logGrantCopy{
-		Lease:     p.Lease,
-		Genesis:   hex.EncodeToString(p.Genesis[:]),
-		Expiry:    expiry,
-		Body:      hex.EncodeToString(grant.Body),
-		PublicKey: hex.EncodeToString(grant.PublicKey),
-		Signature: hex.EncodeToString(grant.Signature),
-	}
-	for _, n := range nodes {
-		cp.Nodes = append(cp.Nodes, logGrantNode{Account: hex.EncodeToString(n.Account[:]), Address: n.Address})
-	}
-	blob, err := json.Marshal(cp)
-	if err != nil {
-		return fmt.Errorf("encode the grant copy: %w", err)
-	}
-	if err := os.WriteFile(p.CopyPath, blob, 0o600); err != nil {
-		return fmt.Errorf("save the grant copy to %s: %w", p.CopyPath, err)
-	}
-
 	notAfter, err := logNotAfter(p.Now, expiry, p.Finalized)
 	if err != nil {
 		return err
 	}
+	// A renewal goes past the grant it replaces, so the mailbox never keeps the old part longer than the new one.
+	if notAfter <= p.PrevNotAfter {
+		notAfter = p.PrevNotAfter + 1
+	}
 	plain, err := json.Marshal(map[string]string{
-		"body":       cp.Body,
-		"public_key": cp.PublicKey,
-		"signature":  cp.Signature,
+		"body":       hex.EncodeToString(grant.Body),
+		"public_key": hex.EncodeToString(grant.PublicKey),
+		"signature":  hex.EncodeToString(grant.Signature),
 	})
 	if err != nil {
 		return fmt.Errorf("encode the grant: %w", err)
@@ -151,11 +163,40 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	}
 	frame, signature := buildLogGrantFrame(p.Consumer, p.Genesis, p.Lease, notAfter, sealed)
 
+	// The copy first: a grant that was sent but not saved could not be found again.
+	cp := logGrantCopy{
+		Frame:          hex.EncodeToString(frame),
+		FrameSignature: hex.EncodeToString(signature),
+		NotAfter:       notAfter,
+		Lease:          p.Lease,
+		Genesis:        hex.EncodeToString(p.Genesis[:]),
+		Expiry:         expiry,
+		Body:           hex.EncodeToString(grant.Body),
+		PublicKey:      hex.EncodeToString(grant.PublicKey),
+		Signature:      hex.EncodeToString(grant.Signature),
+	}
+	for _, n := range nodes {
+		cp.Nodes = append(cp.Nodes, logGrantNode{Account: hex.EncodeToString(n.Account[:]), Address: n.Address})
+	}
+	blob, err := json.Marshal(cp)
+	if err != nil {
+		return fmt.Errorf("encode the grant copy: %w", err)
+	}
+	if err := writeFileDurable(p.CopyPath, blob); err != nil {
+		return fmt.Errorf("save the grant copy to %s: %w", p.CopyPath, err)
+	}
+
+	return putLogGrant(ctx, p, frame, signature)
+}
+
+// putLogGrant PUTs the frame to every mailbox and gives one result per mailbox. A mailbox that refuses does not stop
+// the others: the grant is complete only when every mailbox took it, and any other result is an error that names it.
+func putLogGrant(ctx context.Context, p logGrantPlan, frame, signature []byte) error {
 	client := p.Client
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	accepted := 0
+	var refused []string
 	for _, mailbox := range p.Mailboxes {
 		mailboxClient := client
 		if own := p.Clients[mailbox]; own != nil {
@@ -163,12 +204,86 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		}
 		status, err := putLogGrantPart(ctx, mailboxClient, mailbox, p.Lease, frame, signature)
 		if err != nil || status < 200 || status >= 300 {
-			return fmt.Errorf("mailbox %s did not take the grant (status %d, err %v)", mailbox, status, err)
+			fmt.Fprintf(os.Stderr, "mailbox %s: did not take the grant (status %d, err %v)\n", mailbox, status, err)
+			refused = append(refused, mailbox)
+			continue
 		}
-		accepted++
+		fmt.Fprintf(os.Stdout, "mailbox %s: took the grant\n", mailbox)
 	}
-	if accepted == 0 {
-		return errors.New("no mailbox took the grant")
+	if len(refused) > 0 {
+		return fmt.Errorf("%d of %d mailboxes did not take the grant: %s", len(refused), len(p.Mailboxes), strings.Join(refused, ", "))
 	}
 	return nil
+}
+
+// writeLeaseRecord makes the lease record durable before the grant is sent. A new record gets the lease
+// (entry 0, with the genesis it was read under) and the chosen nodes. A record that exists must name this
+// lease, provider, key and genesis; a node set that differs from its last one is appended, and nothing is overwritten
+// or shortened. A rerun that finds the same nodes writes nothing.
+func writeLeaseRecord(p logGrantPlan, nodes []storagerecord.Record) error {
+	if p.RecordPath == "" {
+		return errors.New("no lease record path: the record is written before the grant is sent")
+	}
+	lease := tenantlogs.LeaseBody{
+		LeaseID:    p.Lease,
+		Provider:   hex.EncodeToString(p.Provider[:]),
+		GrantKeyID: p.Key.ID(),
+		Consumer:   hex.EncodeToString(p.Consumer.Public().(ed25519.PublicKey)),
+		Genesis:    hex.EncodeToString(p.Genesis[:]),
+	}
+	items := make([]tenantlogs.NodeItem, 0, len(nodes))
+	for _, n := range nodes {
+		items = append(items, tenantlogs.NodeItem{Account: hex.EncodeToString(n.Account[:]), HostPort: n.Address})
+	}
+	if _, err := os.Stat(p.RecordPath); errors.Is(err, os.ErrNotExist) {
+		if err := tenantlogs.Create(p.RecordPath, lease); err != nil {
+			return fmt.Errorf("write the lease record %s: %w", p.RecordPath, err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("read the lease record %s: %w", p.RecordPath, err)
+	}
+	rec, err := tenantlogs.Load(p.RecordPath)
+	if err != nil {
+		return fmt.Errorf("the lease record %s is not usable, no grant made: %w", p.RecordPath, err)
+	}
+	have, err := rec.Lease()
+	if err != nil {
+		return err
+	}
+	if have != lease {
+		return fmt.Errorf("the lease record %s is for another lease, provider, key or genesis: no grant made", p.RecordPath)
+	}
+	last, err := rec.Nodes()
+	if err == nil && sameNodeItems(last.Nodes, items) {
+		return nil
+	}
+	entry, err := tenantlogs.NewEntry(tenantlogs.KindNodes, tenantlogs.NodesBody{Nodes: items})
+	if err != nil {
+		return err
+	}
+	if err := tenantlogs.Append(p.RecordPath, entry); err != nil {
+		return fmt.Errorf("record the nodes in %s: %w", p.RecordPath, err)
+	}
+	return nil
+}
+
+func sameNodeItems(a, b []tenantlogs.NodeItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// grantStreams is the mask a grant covers. A parameter set that names none gets the default, stdout and stderr:
+// metrics are never granted unless the mask asks for them.
+func grantStreams(mask uint8) uint8 {
+	if mask == 0 {
+		return tenantobjects.WriteStreamStdout | tenantobjects.WriteStreamStderr
+	}
+	return mask
 }

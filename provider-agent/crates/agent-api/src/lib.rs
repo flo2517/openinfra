@@ -1993,6 +1993,17 @@ fn verification_error(error: impl std::fmt::Display) -> PreDeployRefusal {
 /// never invalidate a decision already made). `account` is this Agent's
 /// on-chain account (its identity public key). Returns `Ok(())` only when
 /// every check passed; every failure is a named [`PreDeployRefusal`].
+/// DP14: a managed database shares its lease with the workload that placed it, under its own record id. That
+/// record is not a workload of the lease, so it does not count as a deployment of the lease here.
+fn workloads_of_lease_without_databases(
+    records: Vec<agent_core::local_state::WorkloadRecord>,
+) -> Vec<agent_core::local_state::WorkloadRecord> {
+    records
+        .into_iter()
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
+        .collect()
+}
+
 async fn run_predeploy_verification(
     chain: &dyn ChainVerifier,
     local_state: &LocalState,
@@ -2279,11 +2290,13 @@ async fn run_predeploy_verification(
         .map_err(|error| {
             PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
         })?;
-    let records = local_state
-        .workloads_for_lease(&req.lease_id)
-        .map_err(|error| {
-            PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
-        })?;
+    let records = workloads_of_lease_without_databases(
+        local_state
+            .workloads_for_lease(&req.lease_id)
+            .map_err(|error| {
+                PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
+            })?,
+    );
     if confirmation != 0
         && !records
             .iter()
@@ -4245,6 +4258,17 @@ mod tests {
             memory_mb,
             egress_mbps,
         }
+    }
+
+    #[test]
+    fn dp14_a_database_record_of_the_lease_is_not_a_workload_of_it() {
+        let records = vec![
+            workload_record("pgdb-abc", "7", WorkloadPhase::Running),
+            workload_record("w-1", "7", WorkloadPhase::Running),
+        ];
+        let kept = super::workloads_of_lease_without_databases(records);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].workload_id, "w-1");
     }
 
     pub(crate) fn workload_record(
