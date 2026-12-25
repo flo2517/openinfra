@@ -1015,10 +1015,15 @@ The caller pays the normal fee. Nothing is burned: nobody else's capacity was he
 
 The Control Plane sends it for its own leases of `create_lease` when their workload is stopped before the start.
 
+A provider that runs the workload of a lease must activate it: once the lease is `UnstartedTimeout` blocks old and still
+`Created`, anyone may end it, and the Agent then stops the workload and removes its volumes, as it does for an
+abandoned scheduled lease.
+
 ### What this does not change
 
-The call adds no storage and there is no migration. `LeaseEnds` (Amendment 10) says who closed the lease. A lease whose `end` passed by itself needs no closing: it can no
-longer be activated, and its escrow is refundable after the window.
+The call adds no storage and there is no migration. `LeaseEnds` (Amendment 10) says who closed the lease. A lease
+whose `end` passed by itself needs no closing: it can no longer be activated, and its escrow is refundable after the
+window.
 
 ### Tests
 
