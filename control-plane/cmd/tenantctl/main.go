@@ -527,11 +527,16 @@ func run(args []string) error {
 	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
 		return err
 	}
-	if *imageKeyPath != "" {
+	// --logs keeps the record too: its spec hash covers every flag, which the logs fingerprint does not.
+	needsRecord := *imageKeyPath != "" || *logsFlag
+	record = submitRecord{Salt: hex.EncodeToString(salt)}
+	if needsRecord {
 		stored, storedFound, err = loadSubmitRecord(recordPath, salt)
 		if err != nil {
 			return err
 		}
+	}
+	if *imageKeyPath != "" {
 		var signature *agentv1.ImageSignature
 		if storedFound && stored.ImageSignature != "" {
 			signature, err = decodeImageSignature(stored.ImageSignature)
@@ -607,7 +612,7 @@ func run(args []string) error {
 		TSIPublicKey:      tsiPublicKey,
 		ImageSignatures:   imageSignatures,
 	}
-	if *imageKeyPath != "" {
+	if needsRecord {
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err
@@ -631,6 +636,14 @@ func run(args []string) error {
 			}
 		}
 	}
+	// An https mailbox is verified against its own --mailbox-ca certificate, for the envelope and for the grant.
+	var locatorClients map[string]*http.Client
+	if *mailboxCA != "" {
+		locatorClients, err = mailboxClients(*mailboxesRaw, *mailboxCA)
+		if err != nil {
+			return err
+		}
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: spec,
 		Salt: salt,
@@ -646,9 +659,10 @@ func run(args []string) error {
 			DurationBlocks:   uint32(duration),
 			DeliveryLocators: locators,
 		},
-		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
-		PollInterval: time.Second,
-		NoDeliver:    *noDeliver,
+		WaitTimeout:    time.Duration(*waitSeconds) * time.Second,
+		PollInterval:   time.Second,
+		NoDeliver:      *noDeliver,
+		LocatorClients: locatorClients,
 	})
 
 	// Report what landed, whatever the outcome (a scheduling decision that
@@ -712,6 +726,15 @@ func run(args []string) error {
 			devFlag := ""
 			if *allowHTTPMailboxes {
 				devFlag = " --allow-http-mailboxes"
+			}
+			if *trustRPC {
+				devFlag += " --trust-rpc"
+			}
+			if *mailboxCA != "" {
+				devFlag += " --mailbox-ca " + *mailboxCA
+			}
+			if genesisOpts.Explicit != "" {
+				devFlag += " --genesis " + genesisOpts.Explicit
 			}
 			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d%s\n",
 				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes, devFlag)
