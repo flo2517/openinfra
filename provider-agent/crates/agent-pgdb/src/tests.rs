@@ -97,10 +97,6 @@ impl ContainerEngine for FakeEngine {
         _id: &str,
         _timeout: std::time::Duration,
     ) -> Result<Option<i64>, ExecutorError> {
-        if _id.starts_with("prepare") {
-            self.calls.lock().unwrap().push("wait_prepare".into());
-            return Ok(Some(0));
-        }
         self.calls.lock().unwrap().push("wait_setup".into());
         if let (Some(lock), true) = (self.probe_lock.as_ref(), _id.starts_with("setup")) {
             self.lock_free_during_setup
@@ -158,10 +154,6 @@ impl ContainerEngine for FakeEngine {
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         // The volume helper is kept out of the fake's record: it always succeeds and changes nothing examined.
-        if spec.name.contains("pgprep") {
-            self.calls.lock().unwrap().push("create_prepare".into());
-            return Ok("prepare-1".into());
-        }
         // The one-shot setup run is its own call and id, so the server's calls read as before.
         let marker = spec.name.contains("pgmarker");
         let prepare = false;
@@ -198,10 +190,6 @@ impl ContainerEngine for FakeEngine {
         _id: &str,
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
-        if _id.starts_with("prepare") {
-            self.calls.lock().unwrap().push("start_prepare".into());
-            return Ok(());
-        }
         let helper = _id.starts_with("setup") || _id.starts_with("marker");
         self.calls.lock().unwrap().push(
             if _id.starts_with("marker") {
@@ -591,10 +579,6 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
         calls,
         vec![
             "ensure_tenant_network",
-            "create_prepare",
-            "start_prepare",
-            "wait_prepare",
-            "remove",
             "create_setup",
             "start_setup",
             "wait_setup",

@@ -493,16 +493,6 @@ pub async fn run_prepared_setup(
     store: &SecretStore,
     prepared: &PreparedDatabase,
 ) -> Result<(), PgError> {
-    let prepare = marker::prepare_spec(
-        &prepared.setup.image,
-        &prepared.volume_name,
-        &format!("openinfra-pgprep-{}", prepared.workload_id),
-    );
-    if !marker::write(engine, &prepare, &prepared.volume_name).await? {
-        return Err(PgError::Refused(
-            "the volume cannot be prepared for the database: nothing is served".into(),
-        ));
-    }
     let run = run_setup(
         engine,
         &prepared.setup,
