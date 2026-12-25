@@ -46,9 +46,10 @@ fn effective_vm_settings(
         }
         Some(stored) if stored == wanted => Ok(settings.clone()),
         Some(stored) => {
-            let holding = vms_holding_capacity(state).map_err(|error| {
-                ExecutorError::Engine(format!("reading the VM records: {error}"))
-            })?;
+            let holding =
+                vms_holding_capacity(state, &settings.vm_sockets_dir).map_err(|error| {
+                    ExecutorError::Engine(format!("reading the VM records: {error}"))
+                })?;
             if holding.is_empty() {
                 state.store_vm_settings(&wanted).map_err(recording)?;
                 return Ok(settings.clone());
@@ -70,17 +71,32 @@ fn effective_vm_settings(
 
 /// VH38: the workloads of VMs that still hold capacity (they may run), by workload id. The Agent
 /// with the VM option off refuses to start while there are any: nothing else would stop them.
-pub fn vms_holding_capacity(state: &LocalState) -> Result<Vec<String>, LocalStateError> {
-    Ok(state
-        .workloads()?
-        .into_iter()
-        // VH44: every VM record that is not Stopped counts (room and disk): a Failed one may still run
-        // its VMM or keep its disk until its term.
-        .filter(|record| {
-            record.runtime == WorkloadRuntime::Vm && record.phase != WorkloadPhase::Stopped
-        })
-        .map(|record| record.workload_id)
-        .collect())
+/// VH47: a Failed record without a handle holds only while a name file says a VMM may run under its
+/// key; a deploy that failed before any VM existed holds nothing.
+pub fn vms_holding_capacity(
+    state: &LocalState,
+    sockets_dir: &std::path::Path,
+) -> Result<Vec<String>, LocalStateError> {
+    let mut held = Vec::new();
+    for record in state.workloads()? {
+        // VH44: every VM record that is not Stopped counts (room and disk): a Failed one may still
+        // run its VMM or keep its disk until its term.
+        if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
+            continue;
+        }
+        if record.phase == WorkloadPhase::Failed && record.vm_handle.is_none() {
+            let key = handle_for_workload(&record.workload_id);
+            // An unreadable name file counts as held: a VMM may still run under the key.
+            let named = cloud_hypervisor::name_file(sockets_dir, &key)
+                .try_exists()
+                .unwrap_or(true);
+            if !named {
+                continue;
+            }
+        }
+        held.push(record.workload_id);
+    }
+    Ok(held)
 }
 
 pub mod cloud_hypervisor;
@@ -1281,10 +1297,9 @@ impl VmExecutor {
                 continue;
             }
             let foreign = self.state.stop_is_confirmed(&record)?;
-            // A failed VM still has its disk on the host.
-            if record.phase == WorkloadPhase::Stopped
-                || (record.phase == WorkloadPhase::Failed && !foreign && record.vm_handle.is_none())
-            {
+            // VH47: a Failed record without a handle is ended at its term like any other (its
+            // unrecorded name, if any, is removed; with none, it is only marked Stopped).
+            if record.phase == WorkloadPhase::Stopped {
                 continue;
             }
             if foreign {
@@ -2962,14 +2977,17 @@ mod tests {
         record.phase = WorkloadPhase::Failed;
         vm_executor.state.store_workload(&record).expect("store");
         assert_eq!(
-            vms_holding_capacity(&vm_executor.state).expect("room"),
+            vms_holding_capacity(&vm_executor.state, &vm_executor.settings.vm_sockets_dir)
+                .expect("room"),
             vec![request.workload_id.clone()]
         );
         record.phase = WorkloadPhase::Stopped;
         vm_executor.state.store_workload(&record).expect("store");
-        assert!(vms_holding_capacity(&vm_executor.state)
-            .expect("room")
-            .is_empty());
+        assert!(
+            vms_holding_capacity(&vm_executor.state, &vm_executor.settings.vm_sockets_dir)
+                .expect("room")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -3190,6 +3208,48 @@ mod tests {
             vec![request.workload_id.clone()]
         );
         assert_eq!(phase(), WorkloadPhase::Stopped);
+    }
+
+    /// VH47: three deploys that failed before any VM existed hold nothing after their term.
+    #[tokio::test]
+    async fn failed_deploys_without_a_vm_hold_nothing_after_their_term() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let sockets = vm_executor.settings.vm_sockets_dir.clone();
+        let state = &vm_executor.state;
+        for _ in 0..3 {
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+            request.lease_end = 1_700_000_000;
+            // A wrong image hash fails the deploy before any VM exists.
+            request.vm_image_sha256 = "0".repeat(64);
+            assert!(vm_executor.deploy(request.clone()).await.is_err());
+            let mut record = state.workload(&request.workload_id).expect("record");
+            record.phase = WorkloadPhase::Failed;
+            record.vm_handle = None;
+            state.store_workload(&record).expect("store");
+        }
+        // No VMM was ever named for them, so they hold no room or disk, term or not.
+        assert!(vms_holding_capacity(state, &sockets)
+            .expect("room")
+            .is_empty());
+
+        vm_executor
+            .enforce_lease_expiry(UNIX_EPOCH + std::time::Duration::from_secs(1_700_001_000))
+            .await
+            .expect("enforce lease expiry");
+
+        assert!(vms_holding_capacity(state, &sockets)
+            .expect("room")
+            .is_empty());
+        assert!(state
+            .workloads()
+            .expect("records")
+            .iter()
+            .filter(|record| record.runtime == WorkloadRuntime::Vm)
+            .all(|record| record.phase == WorkloadPhase::Stopped));
     }
 
     #[tokio::test]
