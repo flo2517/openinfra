@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -513,7 +514,7 @@ func (l *SNIListener) handle(client net.Conn) {
 		if !l.setLease(sc, name, lease) {
 			return
 		}
-		backend, pc, err = l.dialAttempts(gw, dialer, client, sc, name, lease, gen, target)
+		backend, pc, err = l.dialAttempts(gw, dialer, client, sc, name, lease, gen, target, dialer.Deadline)
 		if err == nil {
 			break
 		}
@@ -586,7 +587,7 @@ func withoutLease(cands []uint64, lease uint64) []uint64 {
 // dialAttempts opens one lease: the present digest first, and, on an own name whose renewal kept
 // one, the previous digest once more when the Agent refuses the present one (renewal rule). It
 // returns errOpeningRefused only when every attempt was refused.
-func (l *SNIListener) dialAttempts(gw *Gateway, dialer net.Dialer, client net.Conn, sc *sniConn, name string, lease, gen uint64, target Target) (net.Conn, *proxied, error) {
+func (l *SNIListener) dialAttempts(gw *Gateway, dialer net.Dialer, client net.Conn, sc *sniConn, name string, lease, gen uint64, target Target, budget time.Time) (net.Conn, *proxied, error) {
 	attempts := []Target{target}
 	if sc.rt.own {
 		if prev, prevExpiry, ok := l.ownPreviousDeclaration(name, lease); ok && prevExpiry > l.ownHead() {
@@ -596,12 +597,17 @@ func (l *SNIListener) dialAttempts(gw *Gateway, dialer net.Dialer, client net.Co
 		}
 	}
 	for _, t := range attempts {
-		backend, pc, refused, err := dialOpened(gw, dialer, client, lease, gen, t)
+		backend, pc, refused, err := dialOpened(gw, dialer, client, lease, gen, t, budget)
 		if err == nil {
 			return backend, pc, nil
 		}
 		if !refused {
 			return nil, nil, err
+		}
+		// A silent lease has used its share of the visitor's budget: the other digest would wait
+		// on it again, so the visitor goes on to the next lease at once.
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			break
 		}
 	}
 	return nil, nil, errOpeningRefused
@@ -611,7 +617,7 @@ func (l *SNIListener) dialAttempts(gw *Gateway, dialer net.Dialer, client net.Co
 // signed opening before the ClientHello is forwarded (Amendment 5, section 3). refused reports
 // that the opening failed, the one case a retry with another digest can answer. On error nothing
 // is left open.
-func dialOpened(gw *Gateway, dialer net.Dialer, client net.Conn, lease, gen uint64, t Target) (net.Conn, *proxied, bool, error) {
+func dialOpened(gw *Gateway, dialer net.Dialer, client net.Conn, lease, gen uint64, t Target, budget time.Time) (net.Conn, *proxied, bool, error) {
 	backend, err := dialer.Dial("tcp", t.Endpoint)
 	if err != nil {
 		return nil, nil, false, err
@@ -624,7 +630,12 @@ func dialOpened(gw *Gateway, dialer net.Dialer, client net.Conn, lease, gen uint
 		return nil, nil, false, errors.New("gateway: route withdrawn during the dial")
 	}
 	if t.ContainerPort != 0 {
-		if err := performOpening(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, t.Genesis, lease, t); err != nil {
+		// The answer is due by the visitor's total budget, so a silent lease does not outlast it
+		until := time.Now().Add(OpeningAccept)
+		if budget.Before(until) {
+			until = budget
+		}
+		if err := performOpeningUntil(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, t.Genesis, lease, t, until); err != nil {
 			gw.untrack(pc)
 			backend.Close()
 			return nil, nil, true, err

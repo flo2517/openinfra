@@ -226,6 +226,14 @@ jobs:
       - name: Check the VM range's own table, loaded by the Agent
         run: |
           sudo nft list table inet openinfra_vm_1500000000_1500000063 | grep "meta skuid 1500000000-1500000063"
+      - name: Run the real-nft isolation tests in a network namespace
+        run: |
+          cd provider-agent
+          # Real nft and real processes in a namespace of their own: the tables and the VMM-named
+          # process of these tests never reach the host's rules.
+          env_args=("PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}")
+          sudo unshare -n env "${env_args[@]}" cargo test -p agent-cli -- --ignored real_nft
+          sudo unshare -n env "${env_args[@]}" cargo test -p agent-executor --lib -- --ignored real_nft
       - name: Remove what the Agent-path run left behind
         if: always()
         run: |

@@ -224,7 +224,7 @@ pub fn vm_table_script(first: u32, last: u32) -> String {
 }
 
 /// The range of a VM table name: exactly `openinfra_vm_<first>_<last>` in family inet. The per-slot
-/// guard tables (`openinfra_vm_<slot>` and `openinfra_vm_<slot>_nat`, family ip) do not match.
+/// guard tables (`openinfra_vm_<slot>` and `openinfra_vm_<slot>_nat`, the NAT one in family ip) do not match.
 pub fn vm_table_range(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix(VM_TABLE_PREFIX)?;
     let (first, last) = rest.split_once('_')?;
@@ -402,139 +402,6 @@ impl std::fmt::Display for Cidr {
     }
 }
 
-/// The environment variable that names the file the applied allow list is saved in.
-pub const ALLOW_FILE_ENV: &str = "OPENINFRA_AGENT_ISOLATION_ALLOW_FILE";
-
-/// Where the list the shared table was last applied with is saved, unless the environment says
-/// otherwise. `network-policy apply` writes it; the Agent reads it to load the table again.
-pub fn allow_file() -> std::path::PathBuf {
-    std::env::var(ALLOW_FILE_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/openinfra-vm/isolation-allow.json"))
-}
-
-/// Saves the list a table was applied with: written whole to a file of its own, owner-only, then
-/// renamed into place, so a reader sees the old list or the new one, never a part.
-pub fn save_allow(path: &std::path::Path, allow: &[Cidr]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let text = serde_json::json!({
-        "allow": allow.iter().map(|cidr| cidr.to_string()).collect::<Vec<_>>(),
-    })
-    .to_string();
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("the allow file has no folder"))?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
-}
-
-/// Reads the saved list. The file must be a plain file, owned by `owner` when one is given, and
-/// not writable by group or others: anything else is refused, and the table is not loaded again
-/// with a list nobody can vouch for.
-pub fn load_allow(path: &std::path::Path, owner: Option<u32>) -> Result<Vec<Cidr>, String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("the allow file {} cannot be read: {error}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "the allow file {} is not a plain file",
-            path.display()
-        ));
-    }
-    if let Some(owner) = owner {
-        if meta.uid() != owner {
-            return Err(format!(
-                "the allow file {} is not owned by uid {owner}",
-                path.display()
-            ));
-        }
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!(
-            "the allow file {} is writable by group or others",
-            path.display()
-        ));
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("the allow file {} cannot be read: {error}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("the allow file is not JSON: {error}"))?;
-    let entries = value
-        .get("allow")
-        .and_then(|entries| entries.as_array())
-        .ok_or_else(|| "the allow file has no `allow` list".to_string())?;
-    entries
-        .iter()
-        .map(|entry| {
-            entry
-                .as_str()
-                .ok_or_else(|| "an allow entry is not text".to_string())
-                .and_then(|text| text.parse::<Cidr>())
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod allow_file_tests {
-    use super::*;
-
-    #[test]
-    fn a_saved_list_reads_back_whole() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        let allow: Vec<Cidr> = vec![
-            "10.1.0.0/16".parse().expect("cidr"),
-            "192.168.1.20/32".parse().expect("cidr"),
-        ];
-        save_allow(&path, &allow).expect("save");
-        let back = load_allow(&path, None).expect("load");
-        assert_eq!(
-            back.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
-            vec!["10.1.0.0/16", "192.168.1.20/32"]
-        );
-    }
-
-    #[test]
-    fn a_file_writable_by_others_is_refused() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        save_allow(&path, &[]).expect("save");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).expect("chmod");
-        assert!(load_allow(&path, None).is_err());
-    }
-
-    #[test]
-    fn a_file_that_is_not_the_saved_list_is_refused() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        std::fs::write(&path, "{\"allow\": [\"10.0.0.0/8; flush ruleset\"]}").expect("write");
-        assert!(load_allow(&path, None).is_err());
-        std::fs::write(&path, "not json").expect("write");
-        assert!(load_allow(&path, None).is_err());
-    }
-
-    #[test]
-    fn a_file_with_another_owner_is_refused() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        save_allow(&path, &[]).expect("save");
-        assert!(load_allow(&path, Some(u32::MAX)).is_err());
-    }
-}
-
 #[cfg(test)]
 mod vm_table_tests {
     use super::*;
@@ -564,7 +431,7 @@ mod vm_table_tests {
         assert!(vm_table_names_in("table inet openinfra_isolation\n").is_empty());
     }
 
-    // VH81: the per-slot guards (openinfra_vm_3 and openinfra_vm_3_nat, family ip) are not VM tables.
+    // The per-slot guards (openinfra_vm_3 and openinfra_vm_3_nat, the NAT one in family ip) are not VM tables.
     #[test]
     fn the_guard_tables_are_not_vm_tables() {
         let listing = "table ip openinfra_vm_3\ntable ip openinfra_vm_3_nat\ntable inet openinfra_vm_3_nat\ntable inet openinfra_vm_61000_61063\n";
