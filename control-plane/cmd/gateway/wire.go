@@ -178,6 +178,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			Leases:      gatewaychain.Leases{Chain: chain},
 			Head:        readHead,
 			PresentKey:  gatewaychain.OwnPresentKey(chain),
+			Served:      func(lease uint64) bool { return liveOwn != nil && containsLease(liveOwn.LiveLeases(), lease) },
 			RecordCheck: s.ownRecordCheck,
 			CNAMECheck:  s.ownCNAMECheck,
 			// No live check is wired yet, so the table serves nothing (fail closed).

@@ -26,11 +26,16 @@ type OwnRouteSource struct {
 	// Budget is the most leases read in one refresh. Zero means maxOwnPerRefresh.
 	Budget int
 
-	mu     sync.Mutex
-	cursor int
-	last   map[uint64]gateway.Target
-	number uint64
+	mu       sync.Mutex
+	cursor   int
+	last     map[uint64]gateway.Target
+	lastRead map[uint64]time.Time // when each lease was last read clearly
+	number   uint64
 }
+
+// carryLimit is how long a lease keeps its last target through failed reads: the gateway's own
+// staleness bound, the same 60 seconds the group's routes live by. After it the lease is dropped.
+const carryLimit = gateway.StaleHeadBound
 
 // LastNumber is the finalized block of the last view, for the own-domain expiry check.
 func (s *OwnRouteSource) LastNumber() uint64 {
@@ -67,6 +72,9 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lastRead == nil {
+		s.lastRead = map[uint64]time.Time{}
+	}
 	read := map[uint64]bool{}
 	if n := len(order); n > 0 {
 		start := s.cursor % n
@@ -86,23 +94,42 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	fctx, cancel := context.WithTimeout(ctx, recordBudget)
 	defer cancel()
 	targets := map[uint64]gateway.Target{}
+	// carry keeps a lease's last target while its last clear read is within carryLimit.
+	carry := func(l uint64) {
+		old, ok := s.last[l]
+		if !ok {
+			return
+		}
+		if now.Sub(s.lastRead[l]) > carryLimit {
+			log.Printf("gateway: own-domain lease %d has not been read for %v (limit %v): its route is dropped", l, now.Sub(s.lastRead[l]), carryLimit)
+			delete(s.lastRead, l)
+			return
+		}
+		targets[l] = old
+	}
 	for _, l := range order {
 		if !read[l] {
-			if t, ok := s.last[l]; ok {
-				targets[l] = t
-			}
+			carry(l)
 			continue
 		}
-		t, ok, err := s.readOwn(fctx, head, l, number, want[l], now)
+		t, reason, err := s.readOwn(fctx, head, l, number, want[l], now)
 		if err != nil {
 			log.Printf("gateway: own-domain lease %d not read this refresh, keeps its last route: %v", l, err)
-			if old, ok := s.last[l]; ok {
-				targets[l] = old
-			}
+			carry(l)
 			continue
 		}
-		if ok {
-			targets[l] = t
+		if reason != "" {
+			// A clear answer: the lease is not served (the builder's own rules apply).
+			log.Printf("gateway: own-domain lease %d is not served: %s", l, reason)
+			delete(s.lastRead, l)
+			continue
+		}
+		targets[l] = t
+		s.lastRead[l] = now
+	}
+	for l := range s.lastRead {
+		if _, ok := want[l]; !ok {
+			delete(s.lastRead, l)
 		}
 	}
 	s.last = targets
@@ -110,24 +137,28 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	return gateway.FinalizedView{Number: number, ChainTime: at, Targets: targets}, true, nil
 }
 
-// readOwn reads one own lease. A returned error is a failed read; (false, nil) is a clear answer.
-func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number uint64, account [32]byte, now time.Time) (gateway.Target, bool, error) {
+// readOwn reads one own lease. A returned error is a failed read. A non-empty reason is a clear
+// answer that the lease is not served now; an empty reason with a target is a served lease.
+func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number uint64, account [32]byte, now time.Time) (gateway.Target, string, error) {
 	facts, ok, err := s.Base.Chain.FinalizedLeaseFactsAt(ctx, head, lease)
 	if err != nil {
-		return gateway.Target{}, false, err
+		return gateway.Target{}, "", err
 	}
 	if !ok || !facts.Active || number >= uint64(facts.End) {
-		return gateway.Target{}, false, nil
+		return gateway.Target{}, "the lease is not active on chain at this head", nil
 	}
 	if facts.Consumer != account {
-		return gateway.Target{}, false, nil // not the declaring account's lease at this head
+		return gateway.Target{}, "the lease belongs to another account than the one that declared the name", nil
 	}
 	present, err := s.Base.Chain.PresentKeyAt(ctx, head, facts.Provider)
 	if err != nil {
-		return gateway.Target{}, false, err
+		return gateway.Target{}, "", err
 	}
 	t, ok := s.Base.resolve(ctx, lease, number, facts.Provider, present, now)
-	return t, ok, nil
+	if !ok {
+		return gateway.Target{}, "no verified endpoint record for the lease", nil
+	}
+	return t, "", nil
 }
 
 // fairOrder lists the leases round robin across their accounts: the first lease of every

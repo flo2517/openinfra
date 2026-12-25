@@ -105,3 +105,35 @@ func TestAFailedOwnReadKeepsTheLastTarget(t *testing.T) {
 		t.Fatal("a lease whose read failed was cut at once; it must keep its last target")
 	}
 }
+
+// A lease whose reads keep failing keeps its last target only within the gateway's 60 seconds
+//: after that its route is dropped.
+func TestAFailingOwnLeaseKeepsItsTargetOnlyWithinSixtySeconds(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	clock := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{number: 1000, found: true,
+		facts:   map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Consumer: customer, Active: true, End: 2000}},
+		present: map[[32]byte][32]byte{provider: present}}
+	recs := fakeRecords{wire: map[uint64][]byte{7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000)}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return clock }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer} }}
+	if _, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{}); err != nil {
+		t.Fatalf("first view: %v", err)
+	}
+	chain.chainErr = errors.New("chain unreadable")
+	clock = clock.Add(30 * time.Second)
+	view, _, _ := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if _, ok := view.Targets[7]; !ok {
+		t.Fatal("within sixty seconds of the last clear read, the failing lease must keep its target")
+	}
+	clock = clock.Add(31 * time.Second) // 61 seconds since the last clear read
+	view, _, _ = own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if _, ok := view.Targets[7]; ok {
+		t.Fatal("after sixty seconds without a clear read, the failing lease must be dropped")
+	}
+}
