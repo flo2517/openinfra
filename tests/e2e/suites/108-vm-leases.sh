@@ -80,7 +80,7 @@ sudo -n pkill -f "agent-cl[i] start" || true
 wait_until 30 2 "the VM host's Agent has stopped" no_agent_running \
   || fail "row 4: the VM host's Agent did not stop"
 off_dir="$test_dir/off-agent"
-off_provider="$(E2E_AGENT_WRAPPER= OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" \
+off_provider="$(OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" \
   start_provider_agent "$off_dir" 18109)" \
   || { tail -60 "$off_dir/start.log" >&2 2>/dev/null || true; fail "row 4: the VM-off Agent did not join"; }
 if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
