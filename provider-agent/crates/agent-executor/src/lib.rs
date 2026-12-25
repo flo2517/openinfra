@@ -1715,6 +1715,10 @@ impl BollardEngine {
     }
 
     async fn create_tenant_network(&self, tenant: TenantAccount) -> Result<(), ExecutorError> {
+        // The bridge is chosen from the networks that exist, then created: two creations at once in this
+        // process could choose the same bridge, and Docker refuses the second ("same bridge name").
+        static BRIDGE_CHOICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _choice = BRIDGE_CHOICE.lock().await;
         let used = self
             .list_tenant_networks()
             .await?
