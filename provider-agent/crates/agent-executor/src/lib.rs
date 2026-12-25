@@ -297,6 +297,12 @@ pub trait ContainerEngine: Send + Sync {
     async fn volume_in_use(&self, _name: &str) -> Result<bool, ExecutorError> {
         Ok(true)
     }
+    /// DP124: whether anything other than a stopped managed-database container of this Agent holds the
+    /// volume. Only that stopped holder is removed by the erase, so it does not keep the volume. The default
+    /// is the plain in-use answer.
+    async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+        self.volume_in_use(name).await
+    }
     ///: whether the volume carries this Agent's managed label. The default says no, so nothing is deleted.
     async fn volume_is_managed(&self, _name: &str) -> Result<bool, ExecutorError> {
         Ok(false)
@@ -3106,6 +3112,14 @@ impl ContainerEngine for BollardEngine {
         Ok(!containers.is_empty())
     }
 
+    async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+        let holders = self.volume_holders(name).await?;
+        if holders.is_empty() {
+            return Ok(false);
+        }
+        Ok(plan_volume_holders(&holders).is_err())
+    }
+
     async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
         match self.docker.inspect_volume(name).await {
             Ok(volume) => {
@@ -4885,7 +4899,7 @@ impl DockerExecutor {
     /// Wipes one retained database volume if it is still unused and carries the managed label. Returns `false`
     /// when it keeps the volume.
     async fn wipe_database_volume(&self, volume: &str) -> Result<bool, ExecutorError> {
-        if self.engine.volume_in_use(volume).await? {
+        if self.engine.volume_blocked_for_erase(volume).await? {
             return Ok(false);
         }
         match self.engine.volume_is_managed(volume).await {
@@ -9094,6 +9108,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        // DP124: volumes whose only holder is a stopped database container of this Agent.
+        stopped_database_holders: StdMutex<Vec<String>>,
         // The image pulls in order, and the images whose pull never answers.
         pulls_started: StdMutex<Vec<String>>,
         hanging_pulls: StdMutex<Vec<String>>,
@@ -9666,6 +9682,16 @@ mod tests {
                 .expect("in use lock")
                 .iter()
                 .any(|used| used == name))
+        }
+
+        async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+            let stopped_only = self
+                .stopped_database_holders
+                .lock()
+                .expect("stopped holders lock")
+                .iter()
+                .any(|held| held == name);
+            Ok(!stopped_only && self.volume_in_use(name).await?)
         }
 
         async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
@@ -14610,6 +14636,56 @@ mod tests {
     fn dp21_an_unknown_state_or_id_keeps_the_volume() {
         assert!(plan_volume_holders(&[holder("a", "dead", true)]).is_err());
         assert!(plan_volume_holders(&[holder("", "exited", true)]).is_err());
+    }
+
+    /// DP124: a stopped database container of this Agent left on the volume does not keep it from the
+    /// erase: the erase removes that container, then the volume. Any other holder still keeps it.
+    #[tokio::test]
+    async fn dp124_a_stopped_database_holder_does_not_keep_the_volume() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let volume = "openinfra-volume-dp124".to_string();
+        engine
+            .volumes
+            .lock()
+            .expect("volumes")
+            .insert(volume.clone());
+        engine
+            .volumes_in_use
+            .lock()
+            .expect("in use")
+            .push(volume.clone());
+        engine
+            .stopped_database_holders
+            .lock()
+            .expect("stopped holders")
+            .push(volume.clone());
+        assert!(executor
+            .wipe_database_volume(&volume)
+            .await
+            .expect("the wipe runs"));
+        assert_eq!(
+            engine.removed_volumes.lock().expect("removed").as_slice(),
+            std::slice::from_ref(&volume)
+        );
+
+        let kept = "openinfra-volume-dp124-running".to_string();
+        engine.volumes.lock().expect("volumes").insert(kept.clone());
+        engine
+            .volumes_in_use
+            .lock()
+            .expect("in use")
+            .push(kept.clone());
+        assert!(!executor
+            .wipe_database_volume(&kept)
+            .await
+            .expect("the check runs"));
+        assert!(!engine
+            .removed_volumes
+            .lock()
+            .expect("removed")
+            .contains(&kept));
     }
 
     #[tokio::test]

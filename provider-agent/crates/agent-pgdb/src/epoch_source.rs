@@ -253,7 +253,12 @@ pub(crate) fn fail_after_last_attempt(
             database_id,
             database.tenant,
             true,
-            wall_now + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+            // Counted from the lease's end, as for a dispute: the lease still runs, and the first deadline
+            // written is the one that stays.
+            database
+                .lease_end
+                .map_or(wall_now, |end| end.max(wall_now))
+                .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
         )
         .map_err(|error| format!("the retention is not recorded: {error}"))?;
     for mut record in records {
