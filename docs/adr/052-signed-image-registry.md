@@ -529,3 +529,43 @@ The rule for a pull that someone waits for:
 The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
 
 The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
+## Amendment 2: signer policy in the signed spec, unsigned images, and the enforcement proof (Proposed)
+
+Status: Proposed. Text only; no code depends on it yet. Stage 1 (report-only) is the only stage in code
+after this amendment's first slice. Florian accepts or rejects this amendment; the coordinator brings it.
+
+**Signer policy.** The signer policy is a field of the workload spec, inside the envelope of ADR-045 §3, so
+`spec_hash` commits it and no provider or Control Plane can change it. It names who may sign the image:
+- default: the tenant's own composite key (the tenant that owns the lease). A spec with no policy field gets
+  this default, and only this default, so every spec today means the same thing;
+- optional: named third-party publisher keys, which the tenant lists in the spec. Their trust roots, and any
+  governance-maintained list, are not decided (ADR-052 Q3) and are left for ADR-049. A third-party key
+  is accepted only if the spec names it.
+
+**Unsigned images.** A spec whose policy requires a signature and carries none is refused before any pull,
+with the reason "the spec requires an image signature and carries none". A spec whose policy does not require
+one keeps working as today, so unsigned workloads are unaffected by default. The Agent never accepts a
+signature from a key the spec does not name.
+
+**What the refusal does.** A refusal leaves the lease pending, as the image-layers refusal does today. The
+tenant stops it (or it is abandoned) and gets the deposit and the escrow back. No refusal charges the escrow.
+
+**Report-only (stage 1), for every provider.** The Agent verifies the signature set and records the result
+(valid, unsigned, wrong key, changed digest) in its own log and in the workload status the tenant reads. It
+never refuses or delays a deployment in this stage. It is off by default and is switched on by the provider
+explicitly, the same as the layers switch.
+
+**Enforcement (stage 2), test stack only for v4.0.** Enforcement runs only where the test stack sets it. The
+v4.0 proof is a test-stack suite in which, with enforcement on:
+1. a correctly signed image is pulled and runs;
+2. an unsigned image is refused with the Agent's own reason;
+3. an image signed by a wrong key is refused with the Agent's own reason;
+4. an image changed after signing is refused with the Agent's own reason;
+5. the refused customer gets the deposit and the escrow back (the refund check of suite 114).
+
+**Real providers.** Real providers stay report-only until stage 1 has data on a three-provider network (ADR-052
+stage 1 gate, unchanged). Enforcement on a real provider needs a later decision, not this amendment.
+
+**Open for the security review.** The signed message (`openinfra-image-signature-v1`, the digest, the signer id
+and the scheme id); the policy field's place in the spec envelope; the refusal reason text; that report-only
+cannot delay a deploy.
