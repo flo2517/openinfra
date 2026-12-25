@@ -329,6 +329,15 @@ struct VmDiskMeter {
 
 /// The configured memory and disk written beside a VM when it is created. A missing or
 /// unreadable file bills neither: the loss is bounded and never billed upward.
+/// Whole seconds since this process first asked, from the monotonic clock.
+fn monotonic_seconds() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
 fn read_vm_resources(root: &std::path::Path, handle: &str) -> Option<(u64, u64)> {
     let text = std::fs::read_to_string(root.join(format!("{handle}.resources"))).ok()?;
     let mut fields = text.split_whitespace();
@@ -2102,6 +2111,30 @@ impl Executor for VmExecutor {
             }
             None => (None, None),
         };
+        // A reading counts only while the workload is Running, its VM's key is held by this
+        // workload, and the VM itself says it runs (ADR-078 Amendment 3). A VMM left after its VM
+        // was shut down does not count.
+        let reading = match record.vm_handle.as_deref() {
+            Some(handle) if record.phase == WorkloadPhase::Running => {
+                let key_held = std::fs::read_to_string(cloud_hypervisor::name_file(
+                    &self.settings.vm_sockets_dir,
+                    handle,
+                ))
+                .is_ok_and(|name| name == format!("openinfra-{workload_id}"));
+                let vm_running = match self.engine.inspect(handle).await {
+                    Ok(observation) => observation.running,
+                    Err(_) => false,
+                };
+                if key_held && vm_running {
+                    reading
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        // The span between readings comes from the host's monotonic clock, never the wall clock.
+        let mono = monotonic_seconds();
         let hz = usage::clock_ticks_per_second();
         let resources = match (record.vm_handle.as_deref(), reading) {
             (Some(handle), Some(_)) => read_vm_resources(&self.settings.vm_sockets_dir, handle),
@@ -2145,7 +2178,7 @@ impl Executor for VmExecutor {
                     let memory_bytes = resources.map(|(memory_mb, _)| memory_mb * 1024 * 1024);
                     Some(usage_meter::observe(
                         meters.get(workload_id).copied(),
-                        now,
+                        mono,
                         cpu_ns,
                         memory_bytes,
                     ))
@@ -2156,11 +2189,11 @@ impl Executor for VmExecutor {
             let disk_gb_seconds = match (reading, resources) {
                 (Some(_), Some((_, disk_bytes))) => {
                     let mut meter = disks.get(workload_id).copied().unwrap_or(VmDiskMeter {
-                        sampled_at: now,
+                        sampled_at: mono,
                         ..VmDiskMeter::default()
                     });
-                    let span = u128::from(now.saturating_sub(meter.sampled_at));
-                    meter.sampled_at = now.max(meter.sampled_at);
+                    let span = u128::from(mono.saturating_sub(meter.sampled_at));
+                    meter.sampled_at = mono.max(meter.sampled_at);
                     meter.byte_seconds = meter
                         .byte_seconds
                         .saturating_add(u128::from(disk_bytes).saturating_mul(span));
@@ -2231,6 +2264,26 @@ mod tests {
 
         const MB: u64 = 1024 * 1024;
 
+        /// The test VM says it runs and its workload is Running: the state a live VM is read in.
+        fn mark_running(engine: &FakeVmEngine, vm_executor: &VmExecutor, workload_id: &str) {
+            let mut record = vm_executor.state.workload(workload_id).expect("record");
+            let handle = record.vm_handle.clone().expect("handle");
+            engine.observations.lock().unwrap().insert(
+                handle.clone(),
+                VmObservation {
+                    running: true,
+                    status: "running".to_string(),
+                },
+            );
+            // The key the real engine writes beside the VM when it is created.
+            std::fs::write(
+                cloud_hypervisor::name_file(&vm_executor.settings.vm_sockets_dir, &handle),
+                format!("openinfra-{workload_id}"),
+            )
+            .expect("name file");
+            record.phase = WorkloadPhase::Running;
+            vm_executor.state.store_workload(&record).expect("store");
+        }
         /// Deploys one VM, then asks for a usage statement once per step, with each step's readings.
         async fn usage_samples(
             readings: Vec<Option<usage::VmmReading>>,
@@ -2254,6 +2307,7 @@ mod tests {
                 .expect("deploy");
             let steps = readings.len();
             assert_eq!(egress.len(), steps);
+            mark_running(&engine, &vm_executor, &workload.to_string());
             engine.vmm_readings.lock().unwrap().extend(readings);
             engine.egress_totals.lock().unwrap().extend(egress);
             let mut samples = Vec::new();
@@ -2366,6 +2420,7 @@ mod tests {
             let (_directory, _cache, engine, vm_executor, _key, request) =
                 stale_key_record(WorkloadPhase::Running, true).await;
             own_handle(&vm_executor, &request.workload_id);
+            mark_running(&engine, &vm_executor, request.workload_id.as_str());
             let id = request.workload_id.as_str();
             engine.vmm_readings.lock().unwrap().extend([
                 reading(hz, 10, 2),
@@ -2402,6 +2457,7 @@ mod tests {
             let (_directory, _cache, engine, vm_executor, _key, request) =
                 stale_key_record(WorkloadPhase::Running, true).await;
             own_handle(&vm_executor, &request.workload_id);
+            mark_running(&engine, &vm_executor, request.workload_id.as_str());
             let id = request.workload_id.as_str();
             engine.vmm_readings.lock().unwrap().extend([
                 reading(hz, 10, 2),
