@@ -148,6 +148,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "escrow" {
 		return runEscrow(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "abandon" {
+		return runAbandon(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "database" {
 		return runDatabase(args[1:], os.Stdout, os.Stderr)
 	}
@@ -674,6 +677,7 @@ func run(args []string) error {
 	if result.LeaseID != 0 {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
+		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
 		if *logsFlag {
 			// The lease goes into the record first, so a rerun never pays for a second lease.
 			if err := markLogsLease(logsRecordPath(*workloadID), result.LeaseID); err != nil {

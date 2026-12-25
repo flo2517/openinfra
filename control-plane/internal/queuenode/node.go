@@ -294,6 +294,10 @@ type Node struct {
 	repairLimit repairLimits
 	// presents caches the members' present keys for the repair certificate check (chain reads are bounded).
 	presents presentCache
+	// sourceReads, leaseCache and keyCache bound and keep the chain reads a caller causes (QG199).
+	sourceReads sourceLimits
+	leaseCache  readCache[uint64, leaseAnswer]
+	keyCache    readCache[[32]byte, [32]byte]
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.
@@ -540,6 +544,13 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
+		// QG199: the source's read budget is spent before the lease or the key is read. The repair routes
+		// have their own limits and read only the members' keys, which are kept for a few seconds.
+		if !nodeKeyRoute(path) {
+			if err := n.readAllowed(ctx); err != nil {
+				return nil, err
+			}
+		}
 		// Order (ADR-067, QG200): the lease first, then the key in force, then the signature, then the replay
 		// record. A refused stranger cannot fill the replay log, and an unreadable key is never a fallback.
 		// Q3: the lease is checked before any replay record is written, so a
@@ -548,7 +559,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		if path == PathAppend {
 			// Producers append under a lease they hold; the queue registry (Q1)
 			// will decide which producers a queue accepts.
-			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
+			if _, ok := n.consumerOf(req.LeaseID); !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
 		} else if path == PathRepairAnswer || path == PathRepairRead || path == PathSettledState {
@@ -558,10 +569,12 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		// The signature is checked under the key in force for the account. An account whose key cannot
-		// be read is refused, not checked under the account bytes.
+		// be read is refused, not checked under the account bytes. The repair routes are signed by a node
+		// key, which is not a chain identity: repairCaller ties the account to the certificate's node key,
+		// so they verify under the account's own bytes and read no key (QG219).
 		key := req.Account
-		if n.cfg.AccountKey != nil {
-			k, err := n.cfg.AccountKey(req.Account)
+		if n.cfg.AccountKey != nil && !nodeKeyRoute(path) {
+			k, err := n.keyOf(req.Account)
 			if err != nil {
 				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
 			}
@@ -577,6 +590,11 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		return op(msg, req)
 	}
+}
+
+// nodeKeyRoute reports whether a route is called node to node, signed by a node key.
+func nodeKeyRoute(path string) bool {
+	return path == PathRepairAnswer || path == PathRepairRead || path == PathSettledState
 }
 
 // callerFromContext builds the signed request from the Agent's forwarded
@@ -899,7 +917,7 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 // leaseConsumer enforces E4: the caller must be the lease's consumer on
 // finalized chain state, even when the gate passed.
 func (n *Node) leaseConsumer(req callerauth.Request) error {
-	consumer, ok := n.cfg.Leases.Consumer(req.LeaseID)
+	consumer, ok := n.consumerOf(req.LeaseID)
 	if !ok || consumer != req.Account {
 		return errors.New("caller is not the consumer of this lease")
 	}

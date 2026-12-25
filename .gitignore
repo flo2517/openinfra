@@ -65,6 +65,5 @@ __pycache__/
 
 # Built command binary (a go build of ./cmd/gateway run from control-plane writes here)
 /control-plane/gateway
-
-# Tests write this file into the tool directory; it is never committed.
+# Written by the tenant tests into their package folder.
 control-plane/cmd/tenantctl/logs-record-*.json
