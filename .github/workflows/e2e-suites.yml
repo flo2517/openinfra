@@ -163,6 +163,8 @@ jobs:
       # different value compiles a different cargo line, so the cache never hits.
       # The "Check the node build argument" step below fails when they differ.
       NODE_FEATURES: "fast-governance"
+      # ADR-077: the suites run with image layers on (the Compose default is off, as for a provider).
+      OPENINFRA_TEST_IMAGE_LAYERS: "true"
     timeout-minutes: 240
     steps:
       - name: Check out repository
@@ -514,6 +516,8 @@ jobs:
     env:
       # Same build argument as the single-stack job and deployments/docker-compose.yml.
       NODE_FEATURES: "fast-governance"
+      # ADR-077: the suites run with image layers on (the Compose default is off, as for a provider).
+      OPENINFRA_TEST_IMAGE_LAYERS: "true"
     timeout-minutes: 240
     steps:
       - name: Check out repository
