@@ -1863,11 +1863,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             // declared total capacity, which the Control Plane's old
             // reconciler also took from the join-time report.
             match storage::host_inventory(&inventory_manager, &config) {
-                Ok(inventory) => agent_chain::offer::spawn_offer_loop(
+                Ok(inventory) => agent_chain::offer::spawn_offer_loop_live(
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    inventory_offer(&config, &inventory),
+                    offer_reader(&config, &inventory),
                     Arc::clone(&local_state),
                     config.executor.state_path.clone(),
                     probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
@@ -2207,42 +2207,58 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let vm_state = Arc::clone(&local_state);
         let late = late_vm.clone();
         let vm_option_on = config.executor.vm_enabled;
+        // VH53: the VM executor the lease pass follows. It is replaced in place when the full start
+        // succeeds, so the lease pass runs once, whichever executor is bound.
+        let current_vm: Arc<std::sync::Mutex<Option<Arc<agent_executor::vm::VmExecutor>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let lease_loop_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(async move {
             let mut first = true;
+            let mut stop_only_bound = false;
             loop {
                 if !first {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                 }
                 first = false;
-                let holding = agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir)
-                    .unwrap_or_default();
-                if vm_option_on || !holding.is_empty() {
-                    let connected = if vm_option_on {
-                        agent_executor::vm::VmExecutor::connect(
-                            Arc::clone(&vm_state),
-                            vm_settings.clone(),
-                        )
-                        .await
-                    } else {
-                        agent_executor::vm::VmExecutor::connect_stop_only(
-                            Arc::clone(&vm_state),
-                            vm_settings.clone(),
-                        )
-                        .await
+                // VH54: a state that cannot be read is a failed pass, not "no VM left".
+                let holding =
+                    match agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir) {
+                        Ok(holding) => holding,
+                        Err(error) => {
+                            warn!(%error, "cannot read the VM records; this pass is retried");
+                            continue;
+                        }
                     };
-                    match connected {
-                        Ok(vm) => {
-                            let vm = Arc::new(vm);
-                            late.set(Arc::clone(&vm) as Arc<dyn agent_api::Executor>);
-                            VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
-                            info!("the VM backend is up");
-                            let lease_expiry_vm = Arc::clone(&vm);
-                            tokio::spawn(async move {
-                                loop {
-                                    if let Err(error) = lease_expiry_vm.recheck_lost().await {
+                if !vm_option_on && holding.is_empty() {
+                    // The option is off and no VM is left: nothing to start or to retry.
+                    return;
+                }
+                let start = if vm_option_on {
+                    agent_executor::vm::VmExecutor::connect(
+                        Arc::clone(&vm_state),
+                        vm_settings.clone(),
+                    )
+                    .await
+                } else {
+                    agent_executor::vm::VmExecutor::connect_stop_only(
+                        Arc::clone(&vm_state),
+                        vm_settings.clone(),
+                    )
+                    .await
+                };
+                let bind = |vm: Arc<agent_executor::vm::VmExecutor>| {
+                    late.set(Arc::clone(&vm) as Arc<dyn agent_api::Executor>);
+                    *current_vm.lock().expect("current VM lock") = Some(vm);
+                    if !lease_loop_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let current = Arc::clone(&current_vm);
+                        tokio::spawn(async move {
+                            loop {
+                                let vm = current.lock().expect("current VM lock").clone();
+                                if let Some(vm) = vm {
+                                    if let Err(error) = vm.recheck_lost().await {
                                         error!(%error, "could not look again at the lost VMs");
                                     }
-                                    match lease_expiry_vm
+                                    match vm
                                         .enforce_lease_expiry(std::time::SystemTime::now())
                                         .await
                                     {
@@ -2257,25 +2273,50 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                             error!(%error, "VM lease-expiry enforcement pass failed");
                                         }
                                     }
-                                    tokio::time::sleep(Duration::from_secs(15)).await;
                                 }
-                            });
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                            }
+                        });
+                    }
+                };
+                match start {
+                    Ok(vm) => {
+                        let vm = Arc::new(vm);
+                        let full = vm_option_on;
+                        bind(vm);
+                        if full {
+                            VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+                            info!("the VM backend is up");
+                            // The full executor is bound: the stop-only one, if any, is replaced.
                             return;
                         }
-                        Err(error) => {
-                            error!(
-                                %error,
-                                ?holding,
-                                "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
-                            );
-                            if !holding.is_empty() {
-                                error!(?holding, "these VMs may still run, unmanaged by this Agent until the start succeeds");
+                    }
+                    Err(error) => {
+                        error!(
+                            %error,
+                            ?holding,
+                            "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
+                        );
+                        // VH53: VMs left while the full start fails are still followed: a stop-only
+                        // executor takes their lease ends, and the full start is retried.
+                        if vm_option_on && !holding.is_empty() && !stop_only_bound {
+                            match agent_executor::vm::VmExecutor::connect_stop_only(
+                                Arc::clone(&vm_state),
+                                vm_settings.clone(),
+                            )
+                            .await
+                            {
+                                Ok(vm) => {
+                                    bind(Arc::new(vm));
+                                    stop_only_bound = true;
+                                    warn!(?holding, "the VM start failed: these VMs are followed by a stop-only executor until it succeeds");
+                                }
+                                Err(error) => {
+                                    error!(%error, ?holding, "these VMs may still run, unmanaged by this Agent until the start succeeds");
+                                }
                             }
                         }
                     }
-                } else {
-                    // The option is off and no VM is left: nothing to start or to retry.
-                    return;
                 }
             }
         });
@@ -4157,6 +4198,22 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
+/// VH50: the offer is read at each pass, since the VM backend may start after the Agent did.
+fn offer_reader(
+    config: &AgentConfig,
+    inventory: &agent_inventory::SystemResources,
+) -> impl Fn() -> agent_chain::offer::DesiredOffer + Send + 'static {
+    // Everything but the VM backend's state is fixed for the Agent's life.
+    let base = inventory_offer(config, inventory);
+    let vm_capable = inventory.virtualization_capable && config.executor.vm_enabled;
+    move || {
+        let mut offer = base.clone();
+        offer.virtualization_capable =
+            vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
+        offer
+    }
+}
+
 fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
