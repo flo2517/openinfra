@@ -236,6 +236,8 @@ row5_key_rotation() {
   # accepts the changed key only with the statement kept from before the rotation.
   local rotate_out
   cp "$test_dir/statement" "$test_dir/statement-old" || return 1
+  # provider-key-statement refuses to overwrite: row 2 wrote this file, and the new statement replaces it below.
+  rm -f "$test_dir/statement" || return 1
   stop_log_agent || { log "row 5: the log Agent did not stop before the rotation"; return 1; }
   # The rotation is signed by the provider account, so the account needs fees (as suite 112 does).
   local log_account
