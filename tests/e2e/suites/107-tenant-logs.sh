@@ -124,29 +124,52 @@ row1_submit_with_logs() {
   log "row 1: lease $lease placed, grant copy and lease record saved"
 }
 
-row2_read_logs() {
-  # Needs row 1's lease. Reads it with the reader; a read that is not complete exits 0 unless --strict.
-  local lease
-  lease="$(cat "$test_dir/row1.lease" 2>/dev/null)" || { log "row 2: no lease from row 1"; return 1; }
+# read_logs <out-file> [flags...]: the reader on row 1's lease. Prints nothing; its exit code is the result.
+read_logs() {
+  local out="$1" lease
+  shift
+  lease="$(cat "$test_dir/row1.lease" 2>/dev/null)" || { log "no lease from row 1"; return 1; }
   tenantctl logs --lease "$lease" --record "$test_dir/row1/logs-record-"*.json --chain "$chain" \
     --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
     --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
-    >"$test_dir/row2.out" 2>&1 || { cat "$test_dir/row2.out" >&2; return 1; }
+    "$@" >"$out" 2>&1
+}
+
+row2_read_logs() {
+  # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
+  read_logs "$test_dir/row2.out" || { cat "$test_dir/row2.out" >&2; return 1; }
   grep -q "stdout" "$test_dir/row2.out"
 }
 
 row3_storage_node_down() {
-  log "row 3: not written yet"
-  return 1
+  # Needs row 2. With storage node 3 stopped, the reader still reads the other nodes, names node 3 as
+  # unanswered, and under --strict exits 6 (incomplete). Node 3 is stopped only, and its cleanup stays in place.
+  local pid_file="$test_dir/node-3/agent.pid" pid out="$test_dir/row3.out" rc=0
+  [[ -s "$pid_file" ]] || { log "row 3: storage node 3 has no pid file"; return 1; }
+  pid="$(cat "$pid_file")"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  read_logs "$out" --strict || rc=$?
+  [[ "$rc" == 6 ]] || { cat "$out" >&2; log "row 3: the strict read exited $rc, want 6"; return 1; }
+  grep -q "${nodes[2]%%@*}" "$out" || { cat "$out" >&2; log "row 3: the stopped node is not named"; return 1; }
+  log "row 3: stopped node named, strict read exits 6"
 }
 
 row4_agent_restart() {
-  log "row 4: not written yet"
-  return 1
+  # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
+  "${compose[@]}" restart provider-agent >/dev/null 2>&1 || { log "row 4: could not restart the Agent"; return 1; }
+  sleep 20
+  read_logs "$test_dir/row4.out" || { cat "$test_dir/row4.out" >&2; return 1; }
+  if grep -qi "gap\|lost" "$test_dir/row4.out"; then
+    cat "$test_dir/row4.out" >&2
+    log "row 4: the read after the restart reports a loss"
+    return 1
+  fi
 }
 
 row5_key_rotation() {
-  log "row 5: not written yet"
+  # NOT WRITTEN: the provider key rotation is not driven by this suite yet, so this row fails on purpose.
+  log "row 5: not written yet (the key rotation command is not wired into the suite)"
   return 1
 }
 
