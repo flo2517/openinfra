@@ -18,7 +18,7 @@ import (
 )
 
 // wholeFixture is a lease with one segment, signed in Go: the batches and heads of checkStreams, read whole,
-// against a small chain served over HTTP (SG15, SG115 to SG120).
+// against a small chain served over HTTP.
 type wholeFixture struct {
 	t         *testing.T
 	srv       *httptest.Server
@@ -185,7 +185,7 @@ func TestWholeRunCleanRead(t *testing.T) {
 	}
 }
 
-// SG116: a head that covers past the verified batches is a reason, not an alarm, and the progress stays at the batches.
+// a head that covers past the verified batches is a reason, not an alarm, and the progress stays at the batches.
 func TestWholeRunCutIsAReason(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
@@ -199,7 +199,7 @@ func TestWholeRunCutIsAReason(t *testing.T) {
 	}
 }
 
-// SG116: a head that disagrees with the verified batch at its sequence is a hard error.
+// a head that disagrees with the verified batch at its sequence is a hard error.
 func TestWholeRunOtherLinkIsAHardError(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, _ := f.batch(wholeStdout, 0, 2, "n1:1")
@@ -209,7 +209,7 @@ func TestWholeRunOtherLinkIsAHardError(t *testing.T) {
 	}
 }
 
-// SG116: a signed head the chain does not confirm is a reason with its evidence kept, not a hard alarm.
+// a signed head the chain does not confirm is a reason with its evidence kept, not a hard alarm.
 func TestWholeRunOffChainIsAReasonWithEvidence(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
@@ -227,7 +227,7 @@ func TestWholeRunOffChainIsAReasonWithEvidence(t *testing.T) {
 	}
 }
 
-// SG119: two different heads of one height under the key in force, both on the chain, are a hard error.
+// two different heads of one height under the key in force, both on the chain, are a hard error.
 func TestWholeRunContradictingHeadsAreAHardError(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
@@ -239,7 +239,7 @@ func TestWholeRunContradictingHeadsAreAHardError(t *testing.T) {
 	}
 }
 
-// SG115: a holder that stays silent explains a lower head: a reason, nothing lowered, no alarm.
+// a holder that stays silent explains a lower head: a reason, nothing lowered, no alarm.
 func TestWholeRunSilentHolderIsAReason(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1", "n2:1")
@@ -262,7 +262,7 @@ func TestWholeRunSilentHolderIsAReason(t *testing.T) {
 	}
 }
 
-// SG115: a holder that answers without its head is a rollback: a hard alarm, the progress is kept.
+// a holder that answers without its head is a rollback: a hard alarm, the progress is kept.
 func TestWholeRunHolderAnsweringWithoutItsHeadIsARollback(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1", "n2:1")
@@ -275,7 +275,7 @@ func TestWholeRunHolderAnsweringWithoutItsHeadIsARollback(t *testing.T) {
 	}
 }
 
-// SG115: every holder silent at once is explained; the progress keeps its head and holders.
+// every holder silent at once is explained; the progress keeps its head and holders.
 func TestWholeRunAllHoldersDownIsExplained(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
@@ -296,7 +296,7 @@ func TestWholeRunAllHoldersDownIsExplained(t *testing.T) {
 	}
 }
 
-// SG118: after a rotation, a holder that still serves the saved head under the retired key keeps it: no alarm.
+// after a rotation, a holder that still serves the saved head under the retired key keeps it: no alarm.
 func TestWholeRunRotationKeepsTheSavedHead(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
@@ -308,7 +308,7 @@ func TestWholeRunRotationKeepsTheSavedHead(t *testing.T) {
 	}
 }
 
-// SG120: the folder holds both streams: a stderr head is not counted against stdout.
+// the folder holds both streams: a stderr head is not counted against stdout.
 func TestWholeRunBothStreamsAreReadApart(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	bo, so := f.batch(wholeStdout, 0, 2, "n1:1")

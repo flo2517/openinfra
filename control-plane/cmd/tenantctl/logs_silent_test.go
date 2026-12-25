@@ -19,7 +19,7 @@ func seedHolders(t *testing.T, path string) {
 	}
 }
 
-// SG115: a holder that answers without the head is a rollback: alarm, the file is kept.
+// a holder that answers without the head is a rollback: alarm, the file is kept.
 func TestAHolderThatAnswersWithoutItsHeadIsARollback(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pin.progress")
 	seedHolders(t, path)
@@ -30,7 +30,7 @@ func TestAHolderThatAnswersWithoutItsHeadIsARollback(t *testing.T) {
 	}
 }
 
-// SG115: when every holder is silent, a lower head is explained: no alarm, nothing lowered, the holders named.
+// when every holder is silent, a lower head is explained: no alarm, nothing lowered, the holders named.
 func TestASilentHolderExplainsALowerHeadWithoutAnAlarm(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pin.progress")
 	seedHolders(t, path)
@@ -48,7 +48,7 @@ func TestASilentHolderExplainsALowerHeadWithoutAnAlarm(t *testing.T) {
 	}
 }
 
-// SG113 and SG115: a shorter read while the holders are silent is explained too, and the progress is not lowered.
+// and : a shorter read while the holders are silent is explained too, and the progress is not lowered.
 func TestAShorterReadWhileTheHoldersAreSilentIsNotAnAlarm(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pin.progress")
 	seedHolders(t, path)
@@ -62,7 +62,7 @@ func TestAShorterReadWhileTheHoldersAreSilentIsNotAnAlarm(t *testing.T) {
 	}
 }
 
-// SG115: after silentRunsLimit reads in a row, the customer is told to replace the silent node.
+// after silentRunsLimit reads in a row, the customer is told to replace the silent node.
 func TestALongSilenceAsksForANodeToBeReplaced(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pin.progress")
 	seedHolders(t, path)
@@ -80,7 +80,7 @@ func TestALongSilenceAsksForANodeToBeReplaced(t *testing.T) {
 	}
 }
 
-// SG115: a newer head replaces the holders with the nodes that served it.
+// a newer head replaces the holders with the nodes that served it.
 func TestANewerHeadReplacesTheHolders(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pin.progress")
 	seedHolders(t, path)

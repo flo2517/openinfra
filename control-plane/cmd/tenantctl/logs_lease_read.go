@@ -48,7 +48,7 @@ func providerAccount(text string) ([32]byte, error) {
 func refuseForks(out io.Writer, contents leaseContents) error {
 	var forked []string
 	for _, named := range contents.Names {
-		// Two copies of one head name are one head: the signature is not deterministic (SG114).
+		// Two copies of one head name are one head: the signature is not deterministic.
 		if strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
 			continue
 		}
@@ -64,7 +64,7 @@ func refuseForks(out io.Writer, contents leaseContents) error {
 }
 
 // leaseSignatures is what the signature step needs. It is opened before any copy is read, so each copy
-// is checked as it arrives (SG91): a copy that is not a batch of this lease under a key in force is
+// is checked as it arrives: a copy that is not a batch of this lease under a key in force is
 // thrown away, and its node named.
 type leaseSignatures struct {
 	leaseID        uint64
@@ -107,7 +107,7 @@ func openLeaseSignatures(ctx context.Context, in leaseKeyInputs, rec tenantlogs.
 
 // accept is the check of one copy: it must be a sealed batch whose header names this lease and stream,
 // whose name is the one the Agent gives that header, and whose signature verifies under a key in force
-// or an older one. Anything else is refused, and the copy does not count (SG91, SG92).
+// or an older one. Anything else is refused, and the copy does not count.
 func (sig leaseSignatures) accept(c leaseCopy, data []byte) error {
 	if strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
 		return sig.acceptHead(c, data)
@@ -131,7 +131,7 @@ func (sig leaseSignatures) accept(c leaseCopy, data []byte) error {
 }
 
 // acceptHead is the check of one signed head copy: it must be a head of this lease and chain, under the
-// name the Agent gives it, and signed under a key of the provider (SG96).
+// name the Agent gives it, and signed under a key of the provider.
 func (sig leaseSignatures) acceptHead(c leaseCopy, data []byte) error {
 	h, err := observationbatch.DecodeHead(data)
 	if err != nil {
@@ -161,7 +161,7 @@ func (sig leaseSignatures) acceptHead(c leaseCopy, data []byte) error {
 }
 
 // batchNameMatches checks that a name is observation/<lease>/<stream>/<segment>/<first>.sealed for the
-// header it holds. The Agent never writes an underscore in a name, so one is refused (SG92).
+// header it holds. The Agent never writes an underscore in a name, so one is refused.
 func batchNameMatches(name string, leaseID uint64, h observationbatch.Header) error {
 	if strings.Contains(name, "_") {
 		return errors.New("the name has an underscore, which the Agent never writes")
@@ -190,7 +190,7 @@ func batchCopies(copies []leaseCopy) []leaseCopy {
 }
 
 // writeSealedFolder writes each accepted name's one content as a numbered .sealed file, so no two
-// names can write the same file (SG92). The batch reader reads the folder with its own checks.
+// names can write the same file. The batch reader reads the folder with its own checks.
 func writeSealedFolder(contents leaseContents) (string, error) {
 	dir, err := os.MkdirTemp("", "tenantctl-lease-logs-")
 	if err != nil {
@@ -205,7 +205,7 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 		switch {
 		case strings.HasSuffix(named.Name, observationbatch.HeadSuffix):
 			// The batch reader's head reader parses the flat name of each head: "/" becomes "_" (the
-			// Agent never writes "_" in a name, so this cannot collide). One version is written (SG114).
+			// Agent never writes "_" in a name, so this cannot collide). One version is written.
 			file = strings.ReplaceAll(named.Name, "/", "_")
 		case len(named.Versions) == 1 && strings.HasSuffix(named.Name, ".sealed"):
 			file = fmt.Sprintf("%06d.sealed", n)
@@ -221,12 +221,12 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 	return dir, nil
 }
 
-// headReadLimit is how many head names a read downloads per stream and segment, newest first (SG112): the
+// headReadLimit is how many head names a read downloads per stream and segment, newest first: the
 // bound the batch reader uses when it goes down the names until enough heads verify.
 const headReadLimit = 12
 
 // selectHeadCopies keeps, for each node, the newest head names of each stream and segment, and drops the
-// older ones before any download (SG112, SG117). The limit is per node: one node that lists junk names
+// older ones before any download. The limit is per node: one node that lists junk names
 // cannot push the other nodes' heads out. Batches are not touched.
 func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
 	names := map[string][]string{} // group + node -> head names
@@ -267,16 +267,16 @@ func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
 	return out
 }
 
-// headView is what the nodes served for one stream, checked against the chain (SG115, SG116, SG118, SG119).
+// headView is what the nodes served for one stream, checked against the chain.
 type headView struct {
 	// Heights is the highest head each node served under the key in force, confirmed by the chain.
 	Heights map[string]uint64
 	// Retired is the highest head each node served under a retired key, confirmed by the chain: it can
-	// show a saved head is still there after a rotation, and never sets a new height (SG118).
+	// show a saved head is still there after a rotation, and never sets a new height.
 	Retired map[string]retiredHead
-	// OffChain are the heads under the key in force that the chain does not confirm: signed evidence (SG116).
+	// OffChain are the heads under the key in force that the chain does not confirm: signed evidence.
 	OffChain []offChainHead
-	// Conflicts are heights where two different heads under the key in force are chain-confirmed (SG119).
+	// Conflicts are heights where two different heads under the key in force are chain-confirmed.
 	Conflicts []string
 }
 
@@ -353,7 +353,7 @@ func progressDir(pinPath string) string {
 }
 
 // keepOffChainEvidence writes the bytes of heads the chain does not confirm, so that they can be shown later
-// (SG116). Each file is named by stream, height and the node that served it.
+// . Each file is named by stream, height and the node that served it.
 func keepOffChainEvidence(dir string, leaseID uint64, label string, heads []offChainHead) error {
 	evidence := filepath.Join(dir, fmt.Sprintf("logs-evidence-%d", leaseID))
 	if err := os.MkdirAll(evidence, 0o700); err != nil {
@@ -383,7 +383,7 @@ func verifiesUnderAny(h observationbatch.Head, keys []keyedSigner) bool {
 
 // headGapNodes names the nodes that did not serve a head this run: the nodes that did not answer the
 // listing, and the nodes that listed a head and did not give it. While one is down, the progress is not
-// saved and no rollback is said (SG113).
+// saved and no rollback is said.
 func headGapNodes(contents leaseContents, unanswered []string) []string {
 	set := map[string]bool{}
 	for _, n := range unanswered {
@@ -393,7 +393,7 @@ func headGapNodes(contents leaseContents, unanswered []string) []string {
 		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
 			continue
 		}
-		// A copy that was too large, or failed its check, is not a head the node gave (SG115).
+		// A copy that was too large, or failed its check, is not a head the node gave.
 		for _, list := range [][]string{named.Unserved, named.TooLarge, named.Rejected} {
 			for _, n := range list {
 				set[n] = true
@@ -411,8 +411,8 @@ func headGapNodes(contents leaseContents, unanswered []string) []string {
 // checkStreams runs the batch reader's checks on the accepted contents, stream by stream: the batches
 // (forks, signatures, gaps), then the heads with the same functions `logs` uses (readHeadsKeyed,
 // headsOnChain, reportHeads, applyProgress). Both streams are read before the result is decided. It
-// returns the reasons the read is not complete (SG94). headGaps are the nodes that did not serve a head:
-// while any is down, nothing is saved and no rollback is said (SG113).
+// returns the reasons the read is not complete. headGaps are the nodes that did not serve a head:
+// while any is down, nothing is saved and no rollback is said.
 func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []string) ([]string, error) {
 	if err := refuseForks(os.Stdout, contents); err != nil {
 		return nil, err
@@ -530,7 +530,7 @@ func keepFirst(first, next error) error {
 	return next
 }
 
-// leaseExit is the exit decision for the whole read: under --strict every missing piece is exit 6 (SG94).
+// leaseExit is the exit decision for the whole read: under --strict every missing piece is exit 6.
 // Without --strict the reasons are printed and the read is not an error.
 func leaseExit(out io.Writer, strict bool, reasons []string) error {
 	for _, r := range reasons {

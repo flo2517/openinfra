@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// SG117: the head limit is per node. A node that lists junk names above the honest heads cannot push the
+// the head limit is per node. A node that lists junk names above the honest heads cannot push the
 // other nodes' heads out of the download.
 func TestTwelveJunkNamesOfOneNodeDoNotHideTheOtherNodesHeads(t *testing.T) {
 	const group = "observation/7/stdout/aa"

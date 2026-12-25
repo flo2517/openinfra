@@ -30,16 +30,16 @@ type verifiedPoint struct {
 	FirstSequence uint64 `json:"first_sequence"`
 	LastSequence  uint64 `json:"last_sequence"`
 	LastLinkHex   string `json:"last_link_hex"`
-	// HeadHeight is the highest checked head height seen for this stream (SG18). A later read
+	// HeadHeight is the highest checked head height seen for this stream. A later read
 	// whose newest checked head is lower has lost a head: withheld or rolled back.
 	HeadHeight uint64 `json:"head_height,omitempty"`
-	// Holders are the nodes that served the saved head (SG115). A lower head is explained only when every one
+	// Holders are the nodes that served the saved head. A lower head is explained only when every one
 	// of them is silent in a read; a holder that answers without the head is a rollback.
 	Holders []string `json:"holders,omitempty"`
-	// SilentRuns counts the reads in a row that were explained by silent holders (SG115: after silentRunsLimit,
+	// SilentRuns counts the reads in a row that were explained by silent holders (: after silentRunsLimit,
 	// the customer is told to replace the node).
 	SilentRuns int `json:"silent_runs,omitempty"`
-	// HeadBlockHex is the block hash of the saved head, hex (SG118).
+	// HeadBlockHex is the block hash of the saved head, hex.
 	HeadBlockHex string `json:"head_block_hex,omitempty"`
 }
 
@@ -144,7 +144,7 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 	if prev == nil {
 		return nil
 	}
-	// SG115: a head lower than the saved one, explained by silent holders, is not an alarm; the reads that
+	// a head lower than the saved one, explained by silent holders, is not an alarm; the reads that
 	// would follow from it (shorter, not verifying, the remembered sequence not found) are not alarms either.
 	explained := r.HeadExplained
 	if !explained && !r.Started {
@@ -162,7 +162,7 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 		case !ok && retained:
 			// Retention removed everything up to the remembered point, by design.
 		case !ok && explained:
-			// The batch that holds the remembered sequence may be the one a silent holder kept (SG115).
+			// The batch that holds the remembered sequence may be the one a silent holder kept.
 		case !ok:
 			alerts = append(alerts, fmt.Sprintf("the remembered sequence %d is not in any verified batch", prev.LastSequence))
 		case hex.EncodeToString(link[:]) != prev.LastLinkHex:
@@ -178,7 +178,7 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 	return alerts
 }
 
-// headRegression decides a lower head against the saved holders (SG115). It returns alarms when a holder
+// headRegression decides a lower head against the saved holders. It returns alarms when a holder
 // answered without the head: a rollback or a withheld head. When every holder is silent in this read, the
 // head is explained: nothing is lowered and the holders are named in notes.
 func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, notes []string, kept bool) {
@@ -198,7 +198,7 @@ func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, n
 		if r.NodeHeight[h] >= prev.HeadHeight {
 			continue
 		}
-		// SG118: after a rotation the saved head is still served, under the key that signed it, as a
+		// after a rotation the saved head is still served, under the key that signed it, as a
 		// head the chain confirms; that is the saved head, not a rollback.
 		if rt := r.NodeRetired[h]; prev.HeadBlockHex != "" && rt.Height == prev.HeadHeight &&
 			hex.EncodeToString(rt.Hash[:]) == prev.HeadBlockHex {
@@ -278,7 +278,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 			r.From, prev.FirstSequence, r.From)
 	}
 	if explained && prev != nil && r.Last < prev.LastSequence {
-		// The batches a silent holder kept are not in this read: nothing is lowered (SG115).
+		// The batches a silent holder kept are not in this read: nothing is lowered.
 		return notes, nil
 	}
 	link, ok := linkOf(r.Spans, r.Last)
@@ -300,7 +300,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 			holders = prev.Holders
 			silentRuns = prev.SilentRuns + 1
 		case r.HeadHeight > prev.HeadHeight:
-			// the newer head replaces the holders (SG115)
+			// the newer head replaces the holders
 		case r.HeadHeight == prev.HeadHeight:
 			holders = union(prev.Holders, holders)
 		default:
@@ -332,7 +332,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 }
 
 // prev0HeadBlock is the block hash of the saved head after this read: the newest checked head's when it is
-// at or above the saved height, else the saved one (SG118).
+// at or above the saved height, else the saved one.
 func prev0HeadBlock(prev *verifiedPoint, r logReport) string {
 	if prev == nil || r.HeadHeight >= prev.HeadHeight {
 		if r.HeadBlockHex != "" {
