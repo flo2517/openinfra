@@ -380,3 +380,7 @@ func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint1
 }
 
 func (o ownSNISource) HeadNumber() uint64 { return o.src.LastNumber() }
+
+func (o ownSNISource) PreviousDigest(name string, lease uint64) ([32]byte, uint64, bool) {
+	return o.intake.PreviousDigest(name, lease)
+}

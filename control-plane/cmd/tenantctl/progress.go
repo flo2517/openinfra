@@ -31,6 +31,15 @@ type verifiedPoint struct {
 	// HeadHeight is the highest checked head height seen for this stream (SG18). A later read
 	// whose newest checked head is lower has lost a head: withheld or rolled back.
 	HeadHeight uint64 `json:"head_height,omitempty"`
+	// SilentNodes are the nodes that did not serve their heads in the last saved read, with the head height
+	// the store had when each went silent (SG113, option a). They only mark a gap: the saved height never
+	// goes down, and a later head regression is not an alarm while a node is silent.
+	SilentNodes []silentNode `json:"silent_nodes,omitempty"`
+}
+
+type silentNode struct {
+	Node        string `json:"node"`
+	SinceHeight uint64 `json:"since_height"`
 }
 
 type progressFile struct {
@@ -148,7 +157,9 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 			alerts = append(alerts, fmt.Sprintf("the stream was sealed differently at sequence %d: its batch link is not the one verified before", prev.LastSequence))
 		}
 	}
-	if prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight {
+	// While a node was silent, the newest head may have been on that node: a lower head from the others is a node
+	// that is behind, not a rollback. It is named in the output, and no alarm is raised.
+	if prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight && len(prev.SilentNodes) == 0 {
 		alerts = append(alerts, fmt.Sprintf("the newest checked head is at height %d, but a head at height %d was seen before: a head was withheld or the store rolled back", r.HeadHeight, prev.HeadHeight))
 	}
 	if r.From > prev.FirstSequence && !acceptLaterStart {
@@ -185,8 +196,24 @@ func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r
 		return errors.New("progress: the verified point is not in any batch")
 	}
 	headHeight := r.HeadHeight
-	if prev := findPoint(file, genesisHex, lease, stream); prev != nil && prev.HeadHeight > headHeight {
+	prev := findPoint(file, genesisHex, lease, stream)
+	if prev != nil && prev.HeadHeight > headHeight {
 		headHeight = prev.HeadHeight
+	}
+	var silent []silentNode
+	for _, node := range r.SilentNodes {
+		since := headHeight
+		if prev != nil {
+			for _, old := range prev.SilentNodes {
+				if old.Node == node {
+					since = old.SinceHeight
+				}
+			}
+		}
+		silent = append(silent, silentNode{Node: node, SinceHeight: since})
+	}
+	for _, node := range r.SilentNodes {
+		fmt.Fprintf(stderr, "silent: node %s did not serve its heads; the progress is saved with the others' heads, from height %d\n", node, headHeight)
 	}
 	setPoint(&file, verifiedPoint{
 		GenesisHex:    genesisHex,
@@ -196,6 +223,7 @@ func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r
 		LastSequence:  r.Last,
 		LastLinkHex:   hex.EncodeToString(link[:]),
 		HeadHeight:    headHeight,
+		SilentNodes:   silent,
 	})
 	return writeProgress(path, file)
 }
