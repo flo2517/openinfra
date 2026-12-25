@@ -173,7 +173,7 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 		alerts = append(alerts, fmt.Sprintf("the newest checked head is at height %d, but a head at height %d was seen before: a head was withheld or the store rolled back", r.HeadHeight, prev.HeadHeight))
 	}
 	if r.From > prev.FirstSequence && !acceptLaterStart {
-		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before (pass --accept-later-start if retention removed the old batches)", r.From, prev.FirstSequence))
+		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before (retention may have removed the old batches)", r.From, prev.FirstSequence))
 	}
 	return alerts
 }
@@ -271,7 +271,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 		return nil, exitCodeError{code: 5, msg: "the stream changed since it was last read; the progress file is unchanged"}
 	}
 	if !r.Started {
-		return nil, nil
+		return notes, nil
 	}
 	if prev != nil && acceptLaterStart && r.From > prev.FirstSequence {
 		fmt.Fprintf(stderr, "accepted: the stream starts at sequence %d, after the %d remembered; the verified start moves to %d\n",

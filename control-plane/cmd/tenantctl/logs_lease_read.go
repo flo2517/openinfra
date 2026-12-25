@@ -303,7 +303,7 @@ func serverHeights(contents leaseContents, label string, signers []keyedSigner, 
 		}
 		for _, v := range named.Versions {
 			h, err := observationbatch.DecodeHead(v.Data)
-			if err != nil || h.Genesis != genesis || h.LeaseID != leaseID || h.Stream != stream || !headNameMatches(named.Name, h, stream) {
+			if err != nil || h.Genesis != genesis || h.LeaseID != leaseID || h.Stream != stream || !headNameMatches(flatName(named.Name), h, stream) {
 				continue
 			}
 			if h.Height > finalized {
@@ -546,4 +546,9 @@ func leaseExit(out io.Writer, strict bool, reasons []string) error {
 func mustLeaseProvider(rec tenantlogs.Record) string {
 	lease, _ := rec.Lease()
 	return lease.Provider
+}
+
+// flatName is the name a node's copy has in the reader's folder: the same name with "/" as "_" (writeSealedFolder).
+func flatName(name string) string {
+	return strings.ReplaceAll(name, "/", "_")
 }
