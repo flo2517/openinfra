@@ -75,7 +75,7 @@ db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' |
 [[ -n "$db_lease" ]] || fail "the order does not name its lease (see $work/order.txt)"
 
 log "2. the lease is active; a customer container of the same tenant connects by name, certificate checked"
-wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qi active" \
+wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$' " \
   || fail "the database lease did not become active"
 conn="$work/connect.txt"
 "$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
