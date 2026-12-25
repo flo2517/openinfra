@@ -466,6 +466,29 @@ impl PgDatabaseAdmission {
                 Ok(_) => {}
                 Err(_) => continue,
             }
+            // DP50 / A: the write fence's own record is read here, under the operation lock, right before the
+            // start. A record that says the database must stay stopped starts nothing, and a record that
+            // cannot be read starts nothing either. Only the fence clears the record.
+            match self.state.gate_stopped_ids() {
+                Ok(held) if !held.contains(&id) => {}
+                Ok(_) => {
+                    pass.refused.push((
+                        id.clone(),
+                        "the write fence holds it stopped: it is started only by the fence"
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    pass.refused.push((
+                        id.clone(),
+                        format!(
+                            "the write fence record is not read, so nothing is started: {error}"
+                        ),
+                    ));
+                    continue;
+                }
+            }
             // the write fence must allow writes now.
             if !crate::caller::gate_allows_writes(gate, &id, now_ms) {
                 pass.refused.push((

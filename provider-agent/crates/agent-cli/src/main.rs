@@ -7752,42 +7752,58 @@ async fn managed_database_admission(
         disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
         lease_chain: Some(Arc::clone(verifier)),
     });
-    // the write gate runs over the databases every few seconds, on the shared board. A failed
-    // pass is logged and the next one runs; one failing database does not end the pass.
-    let gate_admission = Arc::clone(&admission);
-    tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let mut memory = agent_pgdb::caller::GateMemory::new();
-        let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            // The write gate first; the start loop then reads the same fence state.
-            // read by the gate after each database's lock, not before the wait for it (DP37).
-            let clock = || started.elapsed().as_millis() as u64;
-            match gate_admission.gate_pass(&mut memory, &clock).await {
-                Ok(pass) => {
-                    for id in &pass.stopped {
-                        warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
+    // DP50: the write fence and the start loop are separate tasks, so a slow or silent chain read in the start
+    // pass cannot delay the fence. The fence publishes its state after each pass; the start pass reads a copy
+    // and, before any start, the fence's own record under the operation lock (A), which is authoritative.
+    let origin = std::time::Instant::now();
+    let fence_state = Arc::new(tokio::sync::Mutex::new(
+        agent_pgdb::caller::GateMemory::new(),
+    ));
+    {
+        let fence_admission = Arc::clone(&admission);
+        let fence_state = Arc::clone(&fence_state);
+        tokio::spawn(async move {
+            let mut memory = agent_pgdb::caller::GateMemory::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // read by the gate after each database's lock, not before the wait for it (DP37).
+                let clock = || origin.elapsed().as_millis() as u64;
+                match fence_admission.gate_pass(&mut memory, &clock).await {
+                    Ok(pass) => {
+                        for id in &pass.stopped {
+                            warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
+                        }
+                        for id in &pass.restarted {
+                            info!(workload = %id, "the write gate started a managed database again");
+                        }
                     }
-                    for id in &pass.restarted {
-                        info!(workload = %id, "the write gate started a managed database again");
-                    }
+                    Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
                 }
-                Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
+                *fence_state.lock().await = memory.clone();
             }
-            // The start loop: restarts a database whose container stopped on its own, after the
-            // fence and the lease check on the finalized chain. A refusal is logged with its reason.
-            let pass = gate_admission
-                .start_pass(&mut start_memory, &memory, started)
-                .await;
-            for id in &pass.started {
-                info!(workload = %id, "the start loop started a managed database again");
+        });
+    }
+    {
+        let start_admission = Arc::clone(&admission);
+        tokio::spawn(async move {
+            let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let fence_copy = fence_state.lock().await.clone();
+                // The start loop: restarts a database whose container stopped on its own, after the
+                // fence record, the fence and the lease check on the finalized chain.
+                let pass = start_admission
+                    .start_pass(&mut start_memory, &fence_copy, origin)
+                    .await;
+                for id in &pass.started {
+                    info!(workload = %id, "the start loop started a managed database again");
+                }
+                for (id, reason) in &pass.refused {
+                    warn!(workload = %id, %reason, "the start loop started nothing");
+                }
             }
-            for (id, reason) in &pass.refused {
-                warn!(workload = %id, %reason, "the start loop started nothing");
-            }
-        }
-    });
+        });
+    }
     Ok(Arc::new(agent_pgdb::epoch_source::GatedAdmission {
         inner: admission,
         gate,
