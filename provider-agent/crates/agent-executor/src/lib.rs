@@ -158,6 +158,10 @@ pub struct ContainerSpec {
     pub network: Option<TenantNetwork>,
     /// No network at all (`network_mode none`): a one-shot setup run of a managed database (ADR-058 first start).
     pub isolated: bool,
+    /// ADR-058 (DP16): the name the container answers to on its tenant network, set only by the
+    /// Agent's managed database path, for a serving container on a tenant network. `None` for
+    /// every other container, so a tenant's workload never gets a name here.
+    pub network_alias: Option<String>,
     pub name: String,
     pub image: String,
     pub labels: HashMap<String, String>,
@@ -1307,9 +1311,16 @@ impl BollardEngine {
                 Err(error) => return Ok(Err(error)),
             }
         }
+        // ADR-058 (DP16): the only endpoint this check lets through is the database's own alias on
+        // its tenant network. Any other endpoint setting is still refused by check_new_container.
+        let networking = if database_alias_matches(&config) {
+            None
+        } else {
+            config.networking_config.as_ref()
+        };
         check_new_container(
             config.host_config.as_ref(),
-            config.networking_config.as_ref(),
+            networking,
             writes,
             &image_volumes,
         )?;
@@ -2185,14 +2196,62 @@ fn disk_probe_script() -> String {
         .to_string()
 }
 
+/// The suffix of a managed database's name on its tenant network (ADR-058 §7).
+pub const DATABASE_ALIAS_SUFFIX: &str = "pgdb.openinfra.internal";
+
+/// True when this create request is a managed database's, on its tenant network, and its only
+/// endpoint setting is the alias the Agent computed from the database's own label. Exact: one
+/// network, one alias, the expected value, and no other endpoint field.
+fn database_alias_matches(config: &Config<String>) -> bool {
+    let labels = config.labels.as_ref();
+    let is_database = labels
+        .and_then(|labels| labels.get("openinfra.kind"))
+        .is_some_and(|kind| kind == "managed-postgres");
+    let Some(workload) = labels.and_then(|labels| labels.get("openinfra.workload")) else {
+        return false;
+    };
+    let Some(network) = config
+        .host_config
+        .as_ref()
+        .and_then(|host| host.network_mode.as_deref())
+    else {
+        return false;
+    };
+    let Some(networking) = config.networking_config.as_ref() else {
+        return false;
+    };
+    let expected = bollard::models::EndpointSettings {
+        aliases: Some(vec![format!("{workload}.{DATABASE_ALIAS_SUFFIX}")]),
+        ..Default::default()
+    };
+    is_database
+        && networking.endpoints_config.len() == 1
+        && networking.endpoints_config.get(network) == Some(&expected)
+}
+
 /// The create request for one workload container.
 fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config<String> {
     // The device request and the visibility variable are set together so
     // they can never name different GPUs.
     host_config.device_requests = gpu_device_requests(&spec.gpu_device_ids);
+    // ADR-058 (DP16): the alias is set on the tenant's own network only, and only when the Agent
+    // named one. It is the single endpoint setting this path ever builds.
+    let networking_config = match (spec.network.as_ref(), spec.network_alias.as_ref()) {
+        (Some(network), Some(alias)) => Some(bollard::container::NetworkingConfig {
+            endpoints_config: HashMap::from([(
+                network.name().to_string(),
+                bollard::models::EndpointSettings {
+                    aliases: Some(vec![alias.clone()]),
+                    ..Default::default()
+                },
+            )]),
+        }),
+        _ => None,
+    };
     Config {
         image: Some(spec.image.clone()),
         labels: Some(spec.labels.clone()),
+        networking_config,
         env: Some(
             std::iter::once(gpu_visibility_env(&spec.gpu_device_ids))
                 .chain(spec.env.iter().cloned())
@@ -5775,6 +5834,7 @@ impl DockerExecutor {
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
+                network_alias: None,
                 name: workload_container_name(&request.workload_id),
                 image: request.image.clone(),
                 labels,
@@ -14908,6 +14968,7 @@ mod tests {
     #[test]
     fn an_assigned_gpu_reaches_the_create_request() {
         let spec = ContainerSpec {
+            network_alias: None,
             name: "w".to_string(),
             image: "busybox:1.36".to_string(),
             labels: HashMap::new(),
@@ -15971,6 +16032,7 @@ mod tests {
             engine = engine.with_probe_image(probe_image);
         }
         let spec = |cmd: Vec<String>| ContainerSpec {
+            network_alias: None,
             gpu_device_ids: Vec::new(),
             network: None,
             name: format!("openinfra-test-{}", Uuid::new_v4()),
@@ -21000,6 +21062,7 @@ mod tests {
         let mut containers = Vec::new();
         for network in [None, Some(own)] {
             let spec = ContainerSpec {
+                network_alias: None,
                 network,
                 gpu_device_ids: Vec::new(),
                 name: format!("openinfra-start-{}", Uuid::new_v4()),
@@ -21085,6 +21148,7 @@ mod tests {
         let _ = docker.remove_image(&image, None, None).await;
         let engine = BollardEngine::connect().expect("connect Docker");
         let spec = ContainerSpec {
+            network_alias: None,
             gpu_device_ids: Vec::new(),
             network: None,
             name: format!("openinfra-test-{}", Uuid::new_v4()),
@@ -21788,6 +21852,7 @@ mod container_config_tests {
     #[test]
     fn every_container_is_created_without_gpu_visibility() {
         let spec = ContainerSpec {
+            network_alias: None,
             gpu_device_ids: Vec::new(),
             network: None,
             name: "w".to_string(),
@@ -21819,6 +21884,7 @@ mod container_config_tests {
     #[test]
     fn a_gpu_environment_and_command_leave_the_host_restrictions_alone() {
         let spec = ContainerSpec {
+            network_alias: None,
             network: None,
             gpu_device_ids: vec!["0".to_string()],
             name: "w".to_string(),
@@ -22896,6 +22962,7 @@ mod run_as_config_tests {
             labels.insert("openinfra.kind".to_string(), kind.to_string());
         }
         ContainerSpec {
+            network_alias: None,
             network: None,
             name: "run-as-test".to_string(),
             image: "example.invalid/image@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
@@ -22915,6 +22982,135 @@ mod run_as_config_tests {
             user: user.map(String::from),
             disk_quota: None,
         }
+    }
+
+    /// A tenant network name the policy covers: the prefix and a 32-byte account in hex.
+    const TENANT_NET: &str = concat!(
+        "openinfra-tenant-",
+        "abababababababababababababababababababababababababababababababab"
+    );
+
+    fn on_tenant() -> HostConfig {
+        HostConfig {
+            network_mode: Some(TENANT_NET.to_string()),
+            ..dropped_all()
+        }
+    }
+
+    /// The one endpoint setting a database may carry: the alias the Agent computed, on its tenant
+    /// network. Set only through the managed database's spec.
+    fn database_on_tenant_network(workload: &str) -> ContainerSpec {
+        let mut spec = spec(Some("managed-postgres"), None);
+        spec.labels
+            .insert("openinfra.workload".to_string(), workload.to_string());
+        spec.network = Some(TenantNetwork::named(TENANT_NET));
+        spec.network_alias = Some(format!("{workload}.{DATABASE_ALIAS_SUFFIX}"));
+        spec
+    }
+
+    /// DP16: the alias is set on the tenant's own network, and only when the Agent named one.
+    #[test]
+    fn dp16_the_alias_is_set_on_the_tenant_network_only() {
+        let config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+        let endpoints = &config.networking_config.as_ref().unwrap().endpoints_config;
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(
+            endpoints.get(TENANT_NET),
+            Some(&bollard::models::EndpointSettings {
+                aliases: Some(vec!["pgdb-1.pgdb.openinfra.internal".to_string()]),
+                ..Default::default()
+            })
+        );
+
+        let mut no_network = database_on_tenant_network("pgdb-1");
+        no_network.network = None;
+        assert!(container_config(&no_network, on_tenant())
+            .networking_config
+            .is_none());
+
+        let mut no_alias = database_on_tenant_network("pgdb-1");
+        no_alias.network_alias = None;
+        assert!(container_config(&no_alias, on_tenant())
+            .networking_config
+            .is_none());
+    }
+
+    /// DP16: the create check lets through exactly the expected alias on the tenant network, and
+    /// nothing else. Each variant below changes one thing and must be refused.
+    #[test]
+    fn dp16_only_the_expected_database_alias_passes_the_create_check() {
+        let config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+        assert!(database_alias_matches(&config), "the expected alias passes");
+
+        let with = |change: &dyn Fn(&mut Config<String>)| {
+            let mut config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+            change(&mut config);
+            database_alias_matches(&config)
+        };
+        // A second endpoint.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config
+                .insert("bridge".to_string(), Default::default());
+        }));
+        // A different alias value.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases =
+                Some(vec!["pgdb-2.pgdb.openinfra.internal".to_string()]);
+        }));
+        // A second alias on the same endpoint.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases = Some(vec![
+                "pgdb-1.pgdb.openinfra.internal".to_string(),
+                "other".to_string(),
+            ]);
+        }));
+        // A fixed address on the endpoint.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().ipam_config =
+                Some(bollard::models::EndpointIpamConfig {
+                    ipv4_address: Some("10.0.0.9".to_string()),
+                    ..Default::default()
+                });
+        }));
+        // The network name in the endpoint is not the network the container joins.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            let settings = nc.endpoints_config.remove(TENANT_NET).unwrap();
+            nc.endpoints_config
+                .insert("openinfra-tenant-y".to_string(), settings);
+        }));
+        // Not a managed database.
+        assert!(!with(&|c| {
+            c.labels
+                .as_mut()
+                .unwrap()
+                .insert("openinfra.kind".to_string(), "workload".to_string());
+        }));
+        // No workload label to compute the expected alias from.
+        assert!(!with(&|c| {
+            c.labels.as_mut().unwrap().remove("openinfra.workload");
+        }));
+    }
+
+    /// DP16: any other endpoint setting is still refused by the create check itself.
+    #[test]
+    fn dp16_any_other_endpoint_setting_is_still_refused() {
+        let config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+        let mut extra = config.networking_config.clone().unwrap();
+        extra
+            .endpoints_config
+            .insert("bridge".to_string(), Default::default());
+        let host = config.host_config.clone();
+        let refused = check_new_container(host.as_ref(), Some(&extra), Writes::Limited, &[])
+            .expect_err("a second network is refused");
+        assert!(
+            format!("{refused}").contains("networks outside its host settings"),
+            "{refused}"
+        );
     }
 
     fn dropped_all() -> HostConfig {

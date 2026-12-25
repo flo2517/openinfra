@@ -606,6 +606,8 @@ fn setup_container_spec(
     let mut setup = container_spec(spec, secrets_dir, network, run_as);
     setup.name = format!("openinfra-pgsetup-{}", spec.workload_id);
     setup.network = None;
+    // The setup run has no network, so it has no name either.
+    setup.network_alias = None;
     setup.isolated = true;
     setup.init_dir = Some(init_dir);
     let mut cmd = vec!["docker-enforce-initdb.sh".to_string()];
@@ -674,11 +676,14 @@ pub fn container_spec(
 ) -> ContainerSpec {
     let mut labels = HashMap::new();
     labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
-    labels.insert(
-        "openinfra.workload".to_string(),
-        database_secret_key(spec.workload_id),
-    );
+    let workload_label = database_secret_key(spec.workload_id);
+    labels.insert("openinfra.workload".to_string(), workload_label.clone());
     ContainerSpec {
+        // ADR-058 (DP16): the database's name on its own tenant network, from its own label.
+        network_alias: Some(format!(
+            "{workload_label}.{}",
+            agent_executor::DATABASE_ALIAS_SUFFIX
+        )),
         // The tenant's own network, from `ContainerEngine::ensure_tenant_network` (ADR-079 §6).
         network: Some(network.clone()),
         name: format!("openinfra-pg-{}", spec.workload_id),

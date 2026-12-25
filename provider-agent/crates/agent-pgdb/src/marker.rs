@@ -66,6 +66,7 @@ fn helper_spec(
     run_as: &str,
 ) -> ContainerSpec {
     ContainerSpec {
+        network_alias: None,
         network: None::<TenantNetwork>,
         isolated: true,
         user: Some(run_as.to_string()),

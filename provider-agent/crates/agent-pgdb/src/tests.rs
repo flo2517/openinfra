@@ -436,6 +436,28 @@ fn identifiers_are_plain_sql_names() {
     assert!(validate_ident("username", "").is_err());
 }
 
+/// DP16: the serving container is named on its tenant network, from its own workload label; the
+/// setup run has no network and so no name.
+#[test]
+fn dp16_the_serving_container_is_named_by_its_label_and_the_setup_run_is_not() {
+    let s = spec();
+    let serving = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
+    let label = serving.labels.get("openinfra.workload").unwrap().clone();
+    assert_eq!(
+        serving.network_alias.as_deref(),
+        Some(format!("{label}.pgdb.openinfra.internal").as_str())
+    );
+    let setup = setup_container_spec(
+        &s,
+        "/tmp/x".into(),
+        std::path::PathBuf::from("/tmp/init"),
+        &granted_network(),
+        "999:999",
+    );
+    assert!(setup.network.is_none());
+    assert!(setup.network_alias.is_none());
+}
+
 #[test]
 fn spec_carries_the_password_path_and_never_the_password() {
     let s = spec();
@@ -5808,6 +5830,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
     let volume = format!("oi-run-setup-{tag}");
     engine.ensure_volume(&volume, None).await.expect("volume");
     let run = |name: &str, cmd: &[&str]| ContainerSpec {
+        network_alias: None,
         network: None,
         isolated: true,
         user: None,
