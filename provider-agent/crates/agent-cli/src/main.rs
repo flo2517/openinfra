@@ -2234,7 +2234,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         tokio::spawn(async move {
             // Consecutive joins again that did not end in a stored certificate.
             let mut rejoin_attempts: u32 = 0;
-            // The one error for a static identity refused before a key rotation: said once, not on every heartbeat.
+            // The one error for a refusal that a join cannot cure while TLS_CERT_FILE is set: said once, not on every
+            // heartbeat, and again for a later refusal once a heartbeat was accepted in between.
             let mut static_identity_reported = false;
             loop {
                 // An expired leaf is not sent to the Control Plane, whose answer would never come back.
@@ -2256,6 +2257,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         // join that stored a certificate the Control Plane then
                         // refuses again must keep backing off.
                         rejoin_attempts = 0;
+                        static_identity_reported = false;
                         heartbeat_disconnect_state.record_success()
                     }
                     Err(error) => {
@@ -2281,15 +2283,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         // holds open. Containers that run are not touched by a join.
                         match rejoin_action(static_identity, &error) {
                             RejoinAction::RefuseStaticIdentity => {
-                                if !static_identity_reported {
-                                    static_identity_reported = true;
-                                    error!(
-                                        "this Agent presents the certificate of TLS_CERT_FILE, which was issued before a key \
-                                         rotation: joining again stores a new certificate that this Agent never presents, so \
-                                         the Agent cannot recover by itself. Unset TLS_CERT_FILE and TLS_KEY_FILE in this \
-                                         Agent's environment and restart it: it then enrols and presents the certificate it \
-                                         stores. The Agent does not join again until then; its containers keep running."
-                                    );
+                                if !std::mem::replace(&mut static_identity_reported, true) {
+                                    error!("{}", static_identity_advice(&heartbeat_state, portal));
                                 }
                             }
                             RejoinAction::JoinAgain => {
@@ -2308,6 +2303,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                 )
                                 .await
                                 {
+                                    Ok(()) if static_identity => {
+                                        info!("joined again: no new certificate is stored while TLS_CERT_FILE is set");
+                                    }
                                     Ok(()) => info!("joined again: the new certificate is stored"),
                                     Err(error) => {
                                         error!(%error, "joining again failed; the next heartbeat asks again");
@@ -4623,11 +4621,26 @@ const PRE_ROTATION_REFUSAL: &str = "issued before a key rotation";
 enum RejoinAction {
     /// Join again by itself: the stored certificate is what the Control Plane refused, and the join stores a new one.
     JoinAgain,
-    /// The Agent presents a static TLS_CERT_FILE identity. A join stores a leaf that this Agent never presents, so joining
-    /// again cannot cure a refusal for a certificate issued before a key rotation: the operator must change the setting.
+    /// TLS_CERT_FILE is set, so a join stores no new certificate, and the next heartbeat presents the refused one again: joining
+    /// again cannot cure a refusal for a certificate issued before a key rotation. The operator must change the setting.
     RefuseStaticIdentity,
     /// Nothing to do about the certificate (a transport fault, or a refusal this Agent does not act on by itself).
     None,
+}
+
+/// What the operator is told when a join cannot cure the refusal because TLS_CERT_FILE is set. A certificate that an earlier
+/// join stored is presented before the one of TLS_CERT_FILE (`control_plane_client_identity`), so the text names the right one.
+fn static_identity_advice(state: &LocalState, portal: Option<[u8; 32]>) -> String {
+    let presented = match state.leaf_certificate_of(portal) {
+        Ok(Some(_)) => "the certificate that an earlier join stored, not the one of TLS_CERT_FILE",
+        _ => "the certificate of TLS_CERT_FILE",
+    };
+    format!(
+        "the Control Plane refuses this Agent's certificate. This Agent presents {presented}, and a join stores no new \
+         certificate while TLS_CERT_FILE is set, so the Agent cannot recover by itself. Unset TLS_CERT_FILE and TLS_KEY_FILE \
+         in this Agent's environment and restart it: it then joins again and presents the certificate it stores. Its \
+         containers keep running, and its heartbeats go on."
+    )
 }
 
 /// Decides the rejoin for one failed heartbeat. The provider's configured identity is never replaced by another one.
@@ -8402,6 +8415,33 @@ mod join_probe_order {
             rejoin_action(true, &refusal),
             RejoinAction::RefuseStaticIdentity
         );
+    }
+
+    #[test]
+    fn the_advice_names_the_certificate_the_agent_really_presents() {
+        use super::{control_plane_client_identity, static_identity_advice};
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::LocalState::open(dir.path().join("state")).unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_none());
+        assert!(static_identity_advice(&state, None)
+            .contains("presents the certificate of TLS_CERT_FILE,"));
+        state
+            .store_leaf_certificate_of(
+                None,
+                &super::LeafCertificate {
+                    private_key_pem: "key".to_string(),
+                    certificate_pem: "certificate".to_string(),
+                    serial: "1".to_string(),
+                    expires_at_unix: 1,
+                },
+            )
+            .unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_some());
+        assert!(static_identity_advice(&state, None).contains("not the one of TLS_CERT_FILE"));
     }
 
     #[test]
