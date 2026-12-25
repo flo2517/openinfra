@@ -22,6 +22,7 @@ package queuenode
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
@@ -109,6 +110,11 @@ type Config struct {
 	// AccountKey returns the key in force for an account at the finalized head: the present key when the
 	// account has rotated, the account itself otherwise. Nil checks the account bytes.
 	AccountKey func(account [32]byte) ([32]byte, error)
+	// ProducerKeyRetired reports whether a producer's classic (Ed25519) key is no longer in force for its account at
+	// the finalized head: it was rotated out, or its account has a different present key. A new entry from such a
+	// producer is refused at once (QG234); stored entries stay readable. An unreadable chain is an error. Nil means
+	// no check, for tests only: the queue node command always sets it.
+	ProducerKeyRetired func(ctx context.Context, classic [32]byte) (bool, error)
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -251,6 +257,48 @@ func admitError(err error) error {
 	return status.Error(codes.PermissionDenied, err.Error())
 }
 
+// limitOrAdmitError keeps a read limit's own code, so the sender retries : a busy chain read is
+// Unavailable and a read budget that is spent is ResourceExhausted. Any other failure maps by admitError.
+func limitOrAdmitError(err error) error {
+	if _, isStatus := status.FromError(err); isStatus {
+		return err
+	}
+	return admitError(err)
+}
+
+// producerKeyInForce refuses a new entry whose producer's classic key is no longer in force (QG234). The classic
+// key is the first 32 bytes of the composite public key. The answer is kept for readCacheTTL, as the caller's key
+// reads are, so a sender pays about one read per window, and a stolen key that was rotated out can write for at
+// most that window. A chain that cannot be read refuses (Unavailable).
+func (n *Node) producerKeyInForce(caller callerauth.Request, compositePub []byte) error {
+	if n.cfg.ProducerKeyRetired == nil {
+		return nil
+	}
+	if len(compositePub) < ed25519.PublicKeySize {
+		return errors.New("producer key is too short")
+	}
+	var classic [32]byte
+	copy(classic[:], compositePub[:ed25519.PublicKeySize])
+	retired, err := n.retiredCache.get(n.cfg.Now(), classic, n.readSlots,
+		func() error { return n.spendRead(caller) },
+		func() (bool, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			r, err := n.cfg.ProducerKeyRetired(ctx, classic)
+			if err != nil {
+				return false, fmt.Errorf("%w: the producer's key cannot be checked: %v", queueregistry.ErrChainUnreadable, err)
+			}
+			return r, nil
+		})
+	if err != nil {
+		return err
+	}
+	if retired {
+		return errors.New("the producer's key is no longer in force for its account; the entry is refused")
+	}
+	return nil
+}
+
 // admitProducer is the Append check: the entry's producer must be listed.
 func (n *Node) admitProducer(queueID, compositePub []byte) error {
 	a, err := n.admit(queueID)
@@ -298,7 +346,9 @@ type Node struct {
 	sourceReads sourceLimits
 	leaseCache  readCache[uint64, leaseAnswer]
 	keyCache    readCache[[32]byte, [32]byte]
-	readSlots   chan struct{}
+	// retiredCache keeps whether a producer's classic key is retired (QG234), read under the same limits.
+	retiredCache readCache[[32]byte, bool]
+	readSlots    chan struct{}
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.
@@ -575,6 +625,10 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		if n.cfg.AccountKey != nil && !nodeKeyRoute(path) {
 			k, err := n.keyOf(req)
 			if err != nil {
+				// Read limits: a read limit keeps its own code, so the sender retries and is not told it was refused.
+				if _, isStatus := status.FromError(err); isStatus {
+					return nil, err
+				}
 				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
 			}
 			key = k
@@ -671,7 +725,7 @@ func frameOf(msg []byte) []byte {
 // doAppend stores the entry. QG218: the caller's account is not passed on here. An append needs only a known
 // lease, so the account is not proven to be the lease's owner, and nothing below uses it. The entry's own
 // producer signature is what the store keeps.
-func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error) {
+func (n *Node) doAppend(msg []byte, caller callerauth.Request) (proto.Message, error) {
 	var b queuev1.AppendRequest
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -694,6 +748,10 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	// E2: a missing or short component fails here.
 	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	// QG234, after the signature: junk that fails it costs no chain read.
+	if err := n.producerKeyInForce(caller, b.CompositePublicKey); err != nil {
+		return nil, limitOrAdmitError(err)
 	}
 	n.gate.Lock()
 	defer n.gate.Unlock()

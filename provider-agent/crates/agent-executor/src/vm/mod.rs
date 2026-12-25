@@ -567,6 +567,14 @@ impl VmExecutor {
                 settings.vm_sockets_dir.display()
             )));
         }
+        // VH86: a VM folder that already exists must be root's, closed to others, and not a link.
+        // A VM being stopped is not refused by it either: it is named, as the overlap is.
+        if let Err(error) = check_vm_folder(&settings.vm_sockets_dir) {
+            if !stop_only {
+                return Err(error);
+            }
+            warn!(%error, "the VM folder is not safe; the VMs left are stopped all the same");
+        }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
         // A VM being stopped is not refused by an overlap or a uid clash; it is named.
         let overlap = network::host_ipv4_networks_outside_own_taps(&subnet)
@@ -879,7 +887,7 @@ impl VmExecutor {
 
     fn check_disk_reservation(&self) -> Result<(), ExecutorError> {
         let dir = self.settings.vm_sockets_dir.as_path();
-        std::fs::create_dir_all(dir)
+        make_vm_folder(dir)
             .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
         // The same count as the room (see vms_holding_capacity).
         let active = vms_holding_capacity(&self.state, dir)?.len() as u64;
@@ -4932,6 +4940,161 @@ fn unsafe_effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// VH86: the VM folder must be safe to hand VM files to. The path is walked from `/`:
+/// every part must be a real directory (no link anywhere, a trailing `/` included), owned by
+/// root, and writable by neither its group nor others. One exception: a sticky parent such as
+/// /tmp may hold the folder, but only when the folder already exists and is root's.
+/// A folder that does not exist yet is made by `make_vm_folder`, with an explicit 0755.
+pub(crate) fn check_vm_folder(folder: &std::path::Path) -> Result<(), ExecutorError> {
+    check_vm_folder_below(folder, std::path::Path::new("/"), 0)
+}
+
+/// The walk of `check_vm_folder`, starting at `from`: the parts above `from` are not checked.
+/// Only the tests start below `/`, because /tmp, where they keep their folders, is sticky.
+/// `owner` is the uid each checked part must belong to: root for the Agent, the test's own
+/// account for the tests, which run as an ordinary user on CI.
+fn check_vm_folder_below(
+    folder: &std::path::Path,
+    from: &std::path::Path,
+    owner: u32,
+) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Component, PathBuf};
+    let refuse = |why: String| {
+        Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: {why}"
+        )))
+    };
+    if !folder.is_absolute() {
+        return refuse(format!(
+            "the VM folder {} is not an absolute path",
+            folder.display()
+        ));
+    }
+    let parts: Vec<Component> = folder.components().collect();
+    // the path as lstat must see it: a trailing / would make lstat follow a link
+    let folder: PathBuf = parts.iter().collect();
+    let folder = folder.as_path();
+    let from_parts = from.components().count();
+    if parts
+        .iter()
+        .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return refuse(format!(
+            "the VM folder {} has a . or .. part",
+            folder.display()
+        ));
+    }
+    // symlink_metadata, not metadata: a link is refused as a link, never followed.
+    let lstat = |path: &std::path::Path| std::fs::symlink_metadata(path);
+    let (_, ancestors) = parts.split_last().expect("an absolute path has a root");
+    // the folder itself: absent (to be made), or a real root-owned directory closed to others
+    let folder_meta = match lstat(folder) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ExecutorError::Engine(format!(
+                "the VM folder {} cannot be checked: {error}",
+                folder.display()
+            )))
+        }
+    };
+    let folder_is_safe = match &folder_meta {
+        None => false,
+        Some(meta) => {
+            if meta.file_type().is_symlink() {
+                return refuse(format!(
+                    "the VM folder {} is a link; use a real folder",
+                    folder.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return refuse(format!(
+                    "the VM folder {} is not a directory",
+                    folder.display()
+                ));
+            }
+            if meta.uid() != owner {
+                return refuse(format!(
+                    "the VM folder {} is owned by uid {}, not uid {owner}",
+                    folder.display(),
+                    meta.uid()
+                ));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return refuse(format!(
+                    "the VM folder {} is writable by its group or others; use mode 0755",
+                    folder.display()
+                ));
+            }
+            true
+        }
+    };
+    // every part above the folder, from / down
+    let mut prefix = PathBuf::new();
+    for (index, part) in ancestors.iter().enumerate() {
+        prefix.push(part);
+        if index + 1 < from_parts {
+            continue;
+        }
+        let meta = match lstat(&prefix) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return refuse(format!(
+                    "the VM folder's parent {} does not exist",
+                    prefix.display()
+                ))
+            }
+            Err(error) => {
+                return Err(ExecutorError::Engine(format!(
+                    "the VM folder's parent {} cannot be checked: {error}",
+                    prefix.display()
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return refuse(format!(
+                "{} is a link on the path to the VM folder",
+                prefix.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return refuse(format!(
+                "{} on the path to the VM folder is not a directory",
+                prefix.display()
+            ));
+        }
+        if meta.uid() != owner {
+            return refuse(format!(
+                "{} on the path to the VM folder is owned by uid {}, not uid {owner}",
+                prefix.display(),
+                meta.uid()
+            ));
+        }
+        let sticky = meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !(sticky && folder_is_safe) {
+            return refuse(format!(
+                "{} on the path to the VM folder is writable by its group or others",
+                prefix.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// VH86: makes the VM folder with an explicit 0755 (not the umask). Its parent must exist:
+/// `check_vm_folder` refuses a missing parent, so none is made here.
+pub(crate) fn make_vm_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o755).create(folder) {
+        // a folder that is already there is kept as it is: connect checked it
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// the VM backend hands each VM's files to the VMM account, which only root can do.
 /// A non-root Agent refuses to start the backend and says which right is missing.
 pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
@@ -4943,6 +5106,172 @@ pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorEr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod vm_folder_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The test's own account: the folders it makes belong to it, root or not.
+    fn me() -> u32 {
+        unsafe_effective_uid()
+    }
+
+    /// A scratch base for one test, made 0755 and removed when the test ends. The walk starts
+    /// here, not at /tmp, which is sticky and writable by others.
+    struct Base(PathBuf);
+    impl Base {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vh86-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Base(dir)
+        }
+        fn folder(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn check(&self, folder: &std::path::Path) -> Result<(), ExecutorError> {
+            check_vm_folder_below(folder, &self.0, me())
+        }
+        fn refused(&self, folder: &std::path::Path, text: &str) {
+            let error = self.check(folder).expect_err("the folder must be refused");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn mode(path: &std::path::Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_under_a_closed_parent_is_allowed_and_made_at_0755() {
+        let base = Base::new("missing");
+        let folder = base.folder("vm-sockets");
+        assert!(base.check(&folder).is_ok());
+        make_vm_folder(&folder).unwrap();
+        let made = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        assert_eq!(made, 0o755);
+    }
+
+    #[test]
+    fn a_missing_parent_is_refused() {
+        let base = Base::new("no-parent");
+        base.refused(&base.folder("gone/vm-sockets"), "does not exist");
+    }
+
+    #[test]
+    fn a_parent_writable_by_others_is_refused() {
+        let base = Base::new("open-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o777);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
+    }
+
+    #[test]
+    fn a_parent_writable_by_its_group_is_refused() {
+        let base = Base::new("group-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o775);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
+    }
+
+    #[test]
+    fn a_folder_writable_by_its_group_is_refused() {
+        let base = Base::new("group-folder");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        mode(&folder, 0o775);
+        base.refused(&folder, "writable by its group or others");
+    }
+
+    #[test]
+    fn a_link_as_the_folder_is_refused_and_not_followed() {
+        let base = Base::new("link");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&link, "is a link");
+    }
+
+    #[test]
+    fn a_link_with_a_trailing_slash_is_refused() {
+        let base = Base::new("link-slash");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&PathBuf::from(format!("{}/", link.display())), "is a link");
+    }
+
+    #[test]
+    fn a_link_in_the_middle_of_the_path_is_refused() {
+        let base = Base::new("link-middle");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("hop");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&link.join("vm-sockets"), "is a link on the path");
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_folder_is_refused() {
+        let base = Base::new("file");
+        let file = base.folder("vm-sockets");
+        std::fs::write(&file, b"x").unwrap();
+        base.refused(&file, "not a directory");
+    }
+
+    #[test]
+    fn a_relative_path_or_a_dot_part_is_refused() {
+        let error = check_vm_folder(std::path::Path::new("vm-sockets")).expect_err("relative");
+        assert!(
+            error.to_string().contains("not an absolute path"),
+            "{error}"
+        );
+        let error = check_vm_folder(std::path::Path::new("/tmp/../etc/vm")).expect_err("dot part");
+        assert!(error.to_string().contains("a . or .. part"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_under_a_sticky_parent_is_allowed_only_when_it_exists_and_is_owned_by_the_owner() {
+        let base = Base::new("sticky");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o1777);
+        let folder = parent.join("vm-sockets");
+        // the parent is sticky: a folder that does not exist yet is refused
+        base.refused(&folder, "writable by its group or others");
+        std::fs::create_dir(&folder).unwrap();
+        mode(&folder, 0o755);
+        assert!(base.check(&folder).is_ok());
+    }
+
+    #[test]
+    fn a_folder_owned_by_another_account_is_refused() {
+        if unsafe_effective_uid() != 0 {
+            return; // handing a folder to another account needs root
+        }
+        let base = Base::new("other-account");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::chown(&folder, Some(1000), None).unwrap();
+        base.refused(&folder, "owned by uid 1000");
+    }
 }
 
 #[cfg(test)]
