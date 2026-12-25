@@ -828,6 +828,7 @@ async fn handle_rotate_key() -> Result<()> {
     let enrolled = config.agent.id.is_some()
         || !config.control_plane.portal_keys.is_empty()
         || config.control_plane.portal_keys_file.is_some()
+        || !config.control_plane.portals.is_empty()
         || state.leaf_certificate()?.is_some();
     anyhow::ensure!(
         rotation_allowed_with_control_plane(enrolled, config.chain.chain_mode),
@@ -2916,10 +2917,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         confirmations: confirmation_submitter.clone(),
         local_state: Arc::clone(&local_state),
         provider_events,
-        // With several Portal keys pinned, a stop names its lease.
+        // With several Portal keys pinned, a stop names its lease; with key
+        // groups, a Portal acts on its account's leases only.
         pinned_portals: Some({
             let portals = portals.clone();
-            Arc::new(move || portals.len())
+            Arc::new(move || portals.snapshot())
         }),
     };
 
