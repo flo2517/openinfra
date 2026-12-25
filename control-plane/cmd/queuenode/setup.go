@@ -111,7 +111,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	store, err := queuestore.Open(queuestore.Config{
 		Enabled: true, Dir: filepath.Clean(s.StoreDir), StateDir: stateDir, Now: time.Now,
 		// Space is freed only after every consumer on the policy's list acks (Amendment 5). The consumers and
-		// the producers come from one read of the admission (QG188); a queue not admitted lists nobody.
+		// the producers come from one read of the admission; a queue not admitted lists nobody.
 		Policy: func(queueID []byte) (consumers, producers [][32]byte) {
 			a, ok := s.Admissions.Admitted(queueID)
 			if !ok {

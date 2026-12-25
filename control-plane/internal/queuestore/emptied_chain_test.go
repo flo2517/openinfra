@@ -8,7 +8,7 @@ import (
 	"github.com/openinfra/network/internal/queueentry"
 )
 
-// QG187: a removed producer's chain, swept to nothing, keeps its tip record and no file. A restart must
+// a removed producer's chain, swept to nothing, keeps its tip record and no file. A restart must
 // keep the replica caught up, and the chain must go on at its tip: sequence 11 is stored, 1 is refused.
 func TestEmptiedUnlistedChainSurvivesRestart(t *testing.T) {
 	dir, state, c := t.TempDir(), t.TempDir(), &clock{time.Unix(1_000_000, 0)}
@@ -67,7 +67,7 @@ func TestEmptiedUnlistedChainSurvivesRestart(t *testing.T) {
 	}
 }
 
-// QG188: when the policy cannot be read, nothing counts as removed. An empty producer list is listed,
+// when the policy cannot be read, nothing counts as removed. An empty producer list is listed,
 // so a listed producer's last segment stays.
 func TestEmptyProducerListFreesNothingTheLastSegment(t *testing.T) {
 	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}

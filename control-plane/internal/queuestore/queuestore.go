@@ -66,8 +66,8 @@ type Config struct {
 	Consumers func(queueID []byte) [][32]byte
 	// Policy reads the queue's consumers and its producers (ShortID of each composite key) in one call, so
 	// both come from the same state. A producer the policy no longer lists takes no entries, so its newest
-	// segment is freed too once acked and past retention (QG162). An empty producer list, or none, means
-	// every chain counts as listed: an unknown policy never frees a segment for that reason (QG188).
+	// segment is freed too once acked and past retention. An empty producer list, or none, means
+	// every chain counts as listed: an unknown policy never frees a segment for that reason.
 	// When Policy is nil, Consumers and Producers are read separately.
 	Policy    func(queueID []byte) (consumers, producers [][32]byte)
 	Producers func(queueID []byte) [][32]byte

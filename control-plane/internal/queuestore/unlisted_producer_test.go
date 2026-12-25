@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// QG162: a producer the policy no longer lists takes no entries, so once its entries are acked and past
+// a producer the policy no longer lists takes no entries, so once its entries are acked and past
 // retention its newest segment is freed as well. A listed producer keeps its newest segment, as before.
 func TestUnlistedProducerNewestSegmentIsFreedAfterRetention(t *testing.T) {
 	for _, listed := range []bool{true, false} {
