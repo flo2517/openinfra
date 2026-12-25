@@ -51,7 +51,7 @@ SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh
 
 # --- the mailbox the grant is put to, and the storage nodes read from -----------
 mailbox=http://127.0.0.1:50195
-"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen 127.0.0.1:50195 --storage-records \
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen 127.0.0.1:50195 --storage-records --log-grants \
   --endpoint-warmup 0 >"$test_dir/mailbox.log" 2>&1 &
 mailbox_pid=$!
 register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
