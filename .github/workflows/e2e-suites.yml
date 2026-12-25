@@ -89,7 +89,7 @@ permissions:
 # ref with different suites run side by side, and only runs asking for the same suites
 # queue behind each other.
 concurrency:
-  group: e2e-suites-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.suites }}-${{ inputs.groups }}
+  group: e2e-suites-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.suites }}-${{ inputs.groups }}-${{ inputs.image_layers }}
   cancel-in-progress: false
 
 jobs:
@@ -194,7 +194,7 @@ jobs:
 
       - name: Print the image layers setting
         run: |
-          echo "image layers setting: OPENINFRA_TEST_IMAGE_LAYERS=${OPENINFRA_TEST_IMAGE_LAYERS} (input image_layers: ${{ inputs.image_layers || 'on' }})"
+          echo "image layers setting: OPENINFRA_TEST_IMAGE_LAYERS=${OPENINFRA_TEST_IMAGE_LAYERS}"
 
       # The suite list is checked against an allowlist before it reaches any
       # shell command: the input is passed through the environment, never
@@ -584,7 +584,7 @@ jobs:
 
       - name: Print the image layers setting
         run: |
-          echo "image layers setting: OPENINFRA_TEST_IMAGE_LAYERS=${OPENINFRA_TEST_IMAGE_LAYERS} (input image_layers: ${{ inputs.image_layers || 'on' }})"
+          echo "image layers setting: OPENINFRA_TEST_IMAGE_LAYERS=${OPENINFRA_TEST_IMAGE_LAYERS}"
 
       - name: Check the node build argument against docker-compose.yml
         run: |
