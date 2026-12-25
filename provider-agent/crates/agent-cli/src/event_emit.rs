@@ -63,8 +63,8 @@ fn entry_account(
 const SILENT_PORTAL_PAUSE: Duration = Duration::from_secs(60);
 
 /// With several Portals: those that did not answer. Their entries are parked at
-/// once meanwhile, so that each does not cost the one event worker a time-out
-/// that the other Portals' entries would wait behind.
+/// once meanwhile, so that each does not cost that Portal's worker a time-out.
+/// The other Portals' entries have workers of their own.
 #[derive(Clone, Default)]
 pub struct SilentPortals(Arc<Mutex<HashMap<[u8; 32], Instant>>>);
 
@@ -158,6 +158,14 @@ impl EventSubmitter for ControlPlaneSubmitter {
         let event_id = self.silent.settle(account, sent, Instant::now())?;
         tracing::debug!(event_id = %event_id, "provider event accepted");
         Ok(())
+    }
+
+    fn lane(&self, subject_id: &[u8]) -> Option<[u8; 32]> {
+        // A workload of no Portal's account is sent nowhere, and waits in the
+        // lane of no Portal.
+        entry_account(&self.config, &self.state, subject_id)
+            .ok()
+            .flatten()
     }
 }
 

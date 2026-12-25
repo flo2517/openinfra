@@ -295,55 +295,61 @@ func runOwnDomain(args []string) error {
 		return runOwnResign(args[1:], os.Stdout)
 	case "withdraw":
 		return runOwnWithdraw(args[1:], os.Stdout)
+	case "withdraw-lease":
+		return runOwnWithdrawLease(args[1:], os.Stdout)
 	case "status":
 		return runOwnStatus(args[1:], os.Stdout)
 	}
-	return fmt.Errorf("unknown own-domain subcommand %q (declare, resign, withdraw, status)", args[0])
+	return fmt.Errorf("unknown own-domain subcommand %q (declare, resign, withdraw, withdraw-lease, status)", args[0])
 }
 
 type ownFlags struct {
-	fs       *flag.FlagSet
-	wallet   *string
-	name     *string
-	genesis  *string
-	gateway  *string
-	intake   *string
-	stateDir *string
-	expiry   *uint64
-	lease    *uint64
-	port     *int
-	account  *string
-	chain    *string
-	trust    *bool
-	dryRun   *bool
-	dns      *string
-	caURI    *string
-	caDomain *string
-	allowCAA *bool
+	fs           *flag.FlagSet
+	wallet       *string
+	name         *string
+	genesis      *string
+	gateway      *string
+	intake       *string
+	stateDir     *string
+	expiry       *uint64
+	lease        *uint64
+	port         *int
+	account      *string
+	chain        *string
+	trust        *bool
+	dryRun       *bool
+	dns          *string
+	caURI        *string
+	caDomain     *string
+	allowCAA     *bool
+	mailbox      *string
+	ingressState *string
 }
 
 func newOwnFlags(cmd string) *ownFlags {
 	fs := flag.NewFlagSet("own-domain "+cmd, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	return &ownFlags{
-		fs:       fs,
-		wallet:   fs.String("wallet", "", "the wallet whose composite key signs the declaration"),
-		name:     fs.String("name", "", "the full name, canonical (lowercase, at least two labels)"),
-		genesis:  fs.String("genesis", "", "the chain's genesis hash, 32 bytes of hex"),
-		gateway:  fs.String("gateway", "", "the gateway's account, 32 bytes of hex"),
-		intake:   fs.String("intake", "", "the gateway's own-domain intake, as a base URL"),
-		stateDir: fs.String("state-dir", "", "the state directory (default: the user's config directory)"),
-		expiry:   fs.Uint64("expiry", 0, "the block the declaration runs to (at most 28800 past the finalized head)"),
-		lease:    fs.Uint64("lease", 0, "the lease the name is served through"),
-		port:     fs.Int("port", 0, "the container port the lease's record declares (1 to 65535)"),
-		account:  fs.String("account", "", "the account, 32 bytes of hex (withdraw without a lease)"),
-		chain:    fs.String("chain", "", "the chain's JSON-RPC endpoint, to read the lease and the present key"),
-		trust:    fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers"),
-		dryRun:   fs.Bool("dry-run", false, "sign and print, but do not send and do not save"),
-		dns:      fs.String("dns", "", "the DNS resolver for the TXT and CAA lookups, host:port (default: the first nameserver in /etc/resolv.conf)"),
-		caURI:    fs.String("ca-account-uri", "", "the customer's account URI at the certificate authority (CAA accounturi)"),
-		caDomain: fs.String("ca-domain", "", "the certificate authority's domain, required for the CAA rule (for example letsencrypt.org)"),
-		allowCAA: fs.Bool("allow-unrestricted-caa", false, "go on although the name's CAA records do not restrict issuance to the customer's account"),
+		fs:           fs,
+		wallet:       fs.String("wallet", "", "the wallet whose composite key signs the declaration"),
+		name:         fs.String("name", "", "the full name, canonical (lowercase, at least two labels)"),
+		genesis:      fs.String("genesis", "", "the chain's genesis hash, 32 bytes of hex"),
+		gateway:      fs.String("gateway", "", "the gateway's account, 32 bytes of hex"),
+		intake:       fs.String("intake", "", "the gateway's own-domain intake, as a base URL"),
+		stateDir:     fs.String("state-dir", "", "the state directory (default: the user's config directory)"),
+		expiry:       fs.Uint64("expiry", 0, "the block the declaration runs to (at most 28800 past the finalized head)"),
+		lease:        fs.Uint64("lease", 0, "the lease the name is served through"),
+		port:         fs.Int("port", 0, "the container port the lease's record declares (1 to 65535)"),
+		account:      fs.String("account", "", "the account, 32 bytes of hex (withdraw without a lease)"),
+		chain:        fs.String("chain", "", "the chain's JSON-RPC endpoint, to read the lease and the present key"),
+		trust:        fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers"),
+		dryRun:       fs.Bool("dry-run", false, "sign and print, but do not send and do not save"),
+		dns:          fs.String("dns", "", "the DNS resolver for the TXT and CAA lookups, host:port (default: the first nameserver in /etc/resolv.conf)"),
+		caURI:        fs.String("ca-account-uri", "", "the customer's account URI at the certificate authority (CAA accounturi)"),
+		caDomain:     fs.String("ca-domain", "", "the certificate authority's domain, required for the CAA rule (for example letsencrypt.org)"),
+		allowCAA:     fs.Bool("allow-unrestricted-caa", false, "go on although the name's CAA records do not restrict issuance to the customer's account"),
+		mailbox:      fs.String("mailbox", "", "the lease's mailbox base URL: with it, declare sends a pair (version 1 to the slot, and the name to the gateway)"),
+		ingressState: fs.String("ingress-state", "", "the file that keeps the lease's slot records (required with --mailbox)"),
 	}
 }
 
@@ -452,7 +458,20 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "not sent (--dry-run or no --intake)")
 		return nil
 	}
-	status, reply, err := postOwnDeclaration(*f.intake, sealed)
+	var status int
+	var reply string
+	if *f.mailbox != "" {
+		if *f.ingressState == "" {
+			return errors.New("--mailbox needs --ingress-state: the file that keeps the lease's slot records")
+		}
+		status, reply, err = pairDeclare(ctx, pairInputs{
+			intake: *f.intake, lease: *f.lease, head: ls.Number, gateway: gateway, port: uint16(*f.port),
+			expiry: *f.expiry, sealed: sealed, statePath: *f.ingressState, mailbox: *f.mailbox,
+			chain: ingressChainFlags{wallet: f.wallet, chainRPC: f.chain, trustRPC: f.trust, genesis: &genesisOptions{Explicit: *f.genesis}},
+		}, out)
+	} else {
+		status, reply, err = postOwnDeclaration(*f.intake, sealed)
+	}
 	if err != nil {
 		return err
 	}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -139,6 +141,31 @@ func TestAVersionOneWithdrawalClosesTheNamesAndKeepsTheFloor(t *testing.T) {
 	}
 }
 
+// The same withdrawal sent again (a rerun of the tool after it settled) is answered 202,
+// and the names stay closed; a different withdrawal at the same revision is still refused.
+func TestTheSameVersionOneWithdrawalTwiceIsSettled(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4000, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	// A rerun of the tool sends the stored bytes again, so the same body is posted twice.
+	withdrawal := pairOf(t, f, name, 3, 100, 3, 5000)
+	for i := 0; i < 2; i++ {
+		if code := postTo(t, in.Handler(), "/v2/pair", withdrawal); code != http.StatusAccepted {
+			t.Fatalf("withdrawal %d: want 202, got %d", i+1, code)
+		}
+	}
+	if _, _, _, ok := in.OwnDeclaration(name, 7); ok {
+		t.Fatal("the name is open after the repeated withdrawal")
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 3, 200, 3, 5000)); code != http.StatusConflict {
+		t.Fatalf("another withdrawal at the same revision: want 409, got %d", code)
+	}
+}
+
 // A renewal with a newer digest keeps the one it replaces, and both survive a restart: a renewal
 // that lands during a restart still finds the digest the Agent may hold.
 func TestBothVersionOneDigestsSurviveARestart(t *testing.T) {
@@ -257,5 +284,69 @@ func TestThePairFeatureNeedsTheGroupAccount(t *testing.T) {
 		Table: f.table, PairEnabled: true})
 	if err == nil {
 		t.Fatal("the pair feature started without the group's account")
+	}
+}
+
+// A renewal keeps the digest it replaced, with its expiry, for the listener's one more dial; a
+// first declaration has none to keep.
+func TestARenewalKeepsThePreviousDigest(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if _, _, ok := in.PreviousDigest(name, 7); ok {
+		t.Fatal("a previous digest before any declaration")
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("first pair: want 204, got %d", code)
+	}
+	in.mu.Lock()
+	first := in.v1[7].Digest
+	in.mu.Unlock()
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4500, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("renewal: want 204, got %d", code)
+	}
+	prev, expiry, ok := in.PreviousDigest(name, 7)
+	if !ok {
+		t.Fatal("the renewal kept no previous digest")
+	}
+	if hex.EncodeToString(prev[:]) != first || expiry != 4000 {
+		t.Fatalf("previous digest %x expiry %d: want %s expiry 4000", prev, expiry, first)
+	}
+}
+
+// A refused pair writes one log line for its lease a minute, not one per request.
+func TestARefusedPairLogsOnceAMinutePerLease(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	in.logPairRefusal(7, "refused")
+	in.logPairRefusal(7, "refused")
+	in.logPairRefusal(8, "refused")
+	if n := strings.Count(buf.String(), "\n"); n != 2 {
+		t.Fatalf("want one line per lease, got %d lines:\n%s", n, buf.String())
+	}
+}
+
+// A pair read from the shared head cache is never answered below the highest head the intake has
+// seen: a renewal one block later is answered, not refused with a 503.
+func TestAPairAfterTheHeadMovedIsNotAnsweredFromACacheBehindIt(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	f.headNum.Store(100)
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, "shop.example.com", 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("first pair at head 100: want 204, got %d", code)
+	}
+	f.headNum.Store(101)
+	// An ordinary request reads the head itself and raises the highest head to 101; the pair's
+	// cache still holds 100.
+	_ = ownPost(t, in.Handler(), f.declaration(t, "other.example.com", 7, 1))
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, "shop.example.com", 2, 4500, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("renewal at head 101 inside the cache window: want 204, got %d", code)
 	}
 }
