@@ -382,6 +382,38 @@ pub fn spawn_storage<G, Fut>(
     publish_records("storage", settings.targets, state_path, genesis, sign);
 }
 
+/// Publishes the signer statement of ADR-052 amendment 2 to the same mailboxes, as `spawn_storage`
+/// does the storage record. Only started when the provider enforces image signers: a provider that
+/// does not enforce publishes nothing. Each statement lives `PUBLISH_LIFETIME_SECS`, and the
+/// publisher's own refresh keeps a fresh one in place.
+pub fn spawn_signer<G, Fut>(
+    settings: Settings,
+    composite: agent_core::composite::CompositeKeyPair,
+    ed25519: [u8; 32],
+    account: [u8; 32],
+    state_path: PathBuf,
+    genesis: G,
+) where
+    G: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<[u8; 32]>> + Send,
+{
+    let path = agent_core::signer_statement::publish_path(&ed25519);
+    let sign = move |chain_genesis: [u8; 32], signed_at: u64| {
+        let statement = agent_core::signer_statement::Statement {
+            genesis: chain_genesis,
+            account,
+            policy_version: agent_core::signer_statement::POLICY_VERSION,
+            issued: signed_at,
+            expires: signed_at + agent_core::signer_statement::PUBLISH_LIFETIME_SECS,
+            enforces: true,
+        };
+        let wire = agent_core::signer_statement::sign_statement(&composite, &statement)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok((path.clone(), wire))
+    };
+    publish_records("signer", settings.targets, state_path, genesis, sign);
+}
+
 /// The publisher itself: `sign` gives the path on a mailbox and the signed
 /// bytes of a record of this `kind`, for a genesis and a `signed_at`.
 fn publish_records<G, Fut, S>(

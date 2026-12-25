@@ -797,6 +797,57 @@ fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<Stri
 
 /// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
 /// address and keeps it in the mailboxes. Nothing is published without it.
+/// ADR-052 amendment 2, stage 2: publishes this provider's signer statement to the mailboxes, while the
+/// provider enforces image signers (OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE=true). Off, nothing is published.
+async fn publish_signer_statement(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let enforcing = std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false);
+    if !enforcing {
+        return Ok(());
+    }
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        tracing::error!(
+            "image signature enforcement is on, but publishing the signer statement needs a chain (chain_mode) and mailboxes: it is NOT published, so tenants will refuse this provider's policies"
+        );
+        return Ok(());
+    };
+    let composite = identity_manager
+        .composite_identity()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut ed25519 = [0u8; 32];
+    ed25519.copy_from_slice(&composite.public_key()[..32]);
+    let account = identity_manager.account().await?;
+    info!("signer statements: published while this provider enforces image signers");
+    let state_path = PathBuf::from(format!(
+        "{}-signer-signed-at",
+        config.executor.state_path.display()
+    ));
+    endpoint_publish::spawn_signer(
+        settings,
+        composite,
+        ed25519,
+        account,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
+}
+
 async fn publish_storage_address(
     config: &AgentConfig,
     identity_manager: &Ed25519IdentityManager,
@@ -3215,6 +3266,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         )
         .await?;
     }
+    publish_signer_statement(
+        &config,
+        &identity_manager,
+        chain_verifier.clone(),
+        published_mailboxes.as_ref(),
+    )
+    .await?;
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
     let functions_settings = config.functions.clone();

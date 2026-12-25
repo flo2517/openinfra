@@ -467,6 +467,8 @@ type Server struct {
 	returns *snapshotReturnRoute
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// signerStatements is nil unless EnableSignerStatements was called (ADR-052 amendment 2).
+	signerStatements *SignerStatementStore
 	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
 	storage *StorageRecordStore
 	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
@@ -522,6 +524,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+		if s.signerStatements != nil {
+			mux.HandleFunc(signerStatementsPathBase, s.signerStatementsHandler)
+		}
 	}
 	if s.storage != nil {
 		mux.HandleFunc(storageRecordsPath, s.storageListHandler)
