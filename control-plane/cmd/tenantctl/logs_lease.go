@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -115,6 +116,9 @@ func reportLeaseListing(out io.Writer, leaseID uint64, nodes int, union tenantlo
 	return nil
 }
 
+// leaseLogStreams are the streams `logs --lease` reads when --stream names none. Metrics are read when asked for.
+var leaseLogStreams = []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr}
+
 // runLogsLease is `tenantctl logs --lease N`.
 func runLogsLease(args []string) error {
 	flags := flag.NewFlagSet("tenantctl logs --lease", flag.ContinueOnError)
@@ -132,11 +136,20 @@ func runLogsLease(args []string) error {
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore")
 	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped)")
+	streamName := flags.String("stream", "", "read one stream only: stdout, stderr or metrics (default: stdout, then stderr)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *leaseID == 0 || *recordPath == "" || *chainRPC == "" || *indexPath == "" || *rootPath == "" || *keyPath == "" {
 		return errors.New("missing required flags: --lease, --record, --chain, --index, --root, --key")
+	}
+	streams := leaseLogStreams
+	if *streamName != "" {
+		stream, err := logStream(*streamName)
+		if err != nil {
+			return err
+		}
+		streams = []observationbatch.Stream{stream}
 	}
 	rec, err := tenantlogs.Load(*recordPath)
 	if err != nil {
@@ -202,7 +215,7 @@ func runLogsLease(args []string) error {
 		return err
 	}
 	reportLeaseContents(os.Stdout, contents)
-	incomplete, streamErr := sig.checkStreams(contents, unanswered)
+	incomplete, streamErr := sig.checkStreams(contents, unanswered, streams...)
 	if streamErr != nil {
 		return streamErr
 	}

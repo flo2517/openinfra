@@ -5879,6 +5879,8 @@ mod start_pass_tests {
         lease: Option<Lease>,
         head: u64,
         fail: bool,
+        /// DP50: a read that never answers, as a silent node does.
+        hang: bool,
     }
 
     #[async_trait]
@@ -5909,6 +5911,9 @@ mod start_pass_tests {
             &self,
             key: &[u8],
         ) -> Result<Option<Vec<u8>>, agent_chain::ChainError> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             if self.fail {
                 return Err(agent_chain::ChainError::NotSynced("reads disabled".into()));
             }
@@ -6074,6 +6079,215 @@ mod start_pass_tests {
             .count()
     }
 
+    /// DP50 / A: the start pass starts nothing while the fence's own record holds the database stopped, and
+    /// starts it again once the fence has cleared the record.
+    #[tokio::test]
+    async fn dp50_a_the_start_pass_starts_nothing_the_fence_record_holds() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        h.state
+            .mark_gate_stop(DATABASE_ID)
+            .expect("the record is written");
+        let mut memory = Default::default();
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+        assert!(pass
+            .refused
+            .iter()
+            .any(|(id, r)| id == DATABASE_ID && r.contains("write fence")));
+
+        h.state
+            .clear_gate_stop(DATABASE_ID)
+            .expect("the fence clears it");
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+    }
+
+    /// DP50: a start pass whose chain read never answers does not hold the fence up: the fence pass finishes
+    /// on time while the start pass is still waiting.
+    #[tokio::test]
+    async fn dp50_b_a_silent_chain_in_the_start_pass_does_not_delay_the_fence() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: true,
+        });
+        let mut fence_memory = crate::caller::GateMemory::new();
+        let clock = || 0u64;
+        let mut start_memory = Default::default();
+        let gate = gate_allowing();
+        let fence = h.admission.gate_pass(&mut fence_memory, &clock);
+        let start = h
+            .admission
+            .start_pass(&mut start_memory, &gate, Instant::now());
+        let (fence, start) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), fence),
+            tokio::time::timeout(Duration::from_millis(300), start)
+        );
+        assert!(fence.expect("the fence pass finishes on time").is_ok());
+        assert!(
+            start.is_err(),
+            "the start pass is still waiting on the silent chain"
+        );
+        assert_eq!(starts(&h.engine), 0);
+    }
+
+    /// DP50 / A, restart: the Agent died after the record was written and before the stop. The container is
+    /// still running when the Agent comes back. The next fence pass stops it, and the record stays.
+    #[tokio::test]
+    async fn dp50_c_a_restart_with_record_and_running_container_is_stopped_by_the_fence() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        h.state
+            .mark_gate_stop(DATABASE_ID)
+            .expect("the record is written before the stop");
+        let mut fence_memory = gate_allowing();
+        // the fence's last observation is far older than its staleness bound: it may not write any more.
+        let later = || 1_000_000u64;
+        h.admission
+            .gate_pass(&mut fence_memory, &later)
+            .await
+            .expect("the fence pass runs");
+        assert_eq!(
+            h.engine
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.as_str() == "stop")
+                .count(),
+            1,
+            "the container is stopped once"
+        );
+        assert!(
+            h.state
+                .gate_stopped_ids()
+                .expect("the record is read")
+                .contains(&DATABASE_ID.to_string()),
+            "the record still says the gate stopped it"
+        );
+    }
+
+    fn writer_read(h: &Harness, epoch: u32, writer: &str, height: u64) {
+        h.admission
+            .board
+            .snapshot_for(DATABASE_ID)
+            .record_finalized(epoch, writer.to_string(), height);
+    }
+
+    fn up_chain() -> LeaseChain {
+        LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        }
+    }
+
+    /// The light client has no genesis hash until it is synced: the read is repeated, not given up.
+    #[tokio::test]
+    async fn dp126_b_the_genesis_hash_is_asked_again_until_the_chain_answers() {
+        let mut asked = 0;
+        let genesis = crate::epoch_source::genesis_when_ready(
+            || {
+                asked += 1;
+                let ready = asked >= 3;
+                async move {
+                    if ready {
+                        Ok([4u8; 32])
+                    } else {
+                        Err("not synced")
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(genesis, [4u8; 32]);
+        assert_eq!(asked, 3);
+    }
+
+    /// A stop that was recorded but not finished does not hold the database for ever: a finalized read that
+    /// names this node clears the record, and the start loop may start the container again.
+    #[tokio::test]
+    async fn dp50_d_a_recorded_stop_that_never_happened_is_cleared_by_a_fresh_read() {
+        let h = harness(up_chain());
+        h.state.mark_gate_stop(DATABASE_ID).expect("recorded");
+        writer_read(&h, 2, "0xagent-a", 5);
+        let mut fence = crate::caller::GateMemory::new();
+        h.admission
+            .gate_pass(&mut fence, &|| 0u64)
+            .await
+            .expect("the pass runs");
+        assert!(h.state.gate_stopped_ids().expect("read").is_empty());
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &fence, Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()], "{pass:?}");
+    }
+
+    /// The record of a stop could not be written but the pause was: the database comes back once the fence
+    /// allows writes.
+    #[tokio::test]
+    async fn dp50_e_a_pause_without_its_record_is_started_again_by_the_fence() {
+        let h = harness(up_chain());
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Fenced;
+        // the harness's end is in the past; the fence restarts only a lease that still runs.
+        record.lease_end = None;
+        h.state.store_workload(&record).expect("paused");
+        writer_read(&h, 2, "0xagent-a", 5);
+        let mut fence = crate::caller::GateMemory::new();
+        let pass = h
+            .admission
+            .gate_pass(&mut fence, &|| 0u64)
+            .await
+            .expect("the pass runs");
+        assert_eq!(pass.restarted, vec![DATABASE_ID.to_string()]);
+    }
+
+    /// Neither the record nor the pause could be written, and the start loop still holds the fence's copy from
+    /// before the refusal: the fence's last answer in memory keeps the database stopped.
+    #[tokio::test]
+    async fn dp50_f_a_refusal_that_could_not_be_written_still_holds_the_database() {
+        let h = harness(up_chain());
+        let old_copy = gate_allowing();
+        let mut fence = gate_allowing();
+        writer_read(&h, 3, "0xagent-b", 5);
+        h.admission
+            .gate_pass(&mut fence, &|| 0u64)
+            .await
+            .expect("the pass runs");
+        // the state both failed writes would have left.
+        h.state.clear_gate_stop(DATABASE_ID).expect("no record");
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Running;
+        h.state.store_workload(&record).expect("no pause");
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &old_copy, Instant::now())
+            .await;
+        assert!(pass.started.is_empty(), "{pass:?}");
+        assert_eq!(starts(&h.engine), 0);
+    }
+
     /// a fence that refuses writes starts nothing, even with an Active lease and a down container.
     #[tokio::test]
     async fn dp49_a_refusing_write_fence_starts_nothing() {
@@ -6081,6 +6295,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut memory = Default::default();
         let pass = h
@@ -6115,6 +6330,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         h.state
             .end_database_retention(DATABASE_ID, Some([1u8; 32]), true, 5_000)
@@ -6142,6 +6358,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: true,
+            hang: false,
         });
         let pass = h
             .admission
@@ -6164,6 +6381,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let pass = h
             .admission
@@ -6181,6 +6399,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         h.state
             .bind_chain([1u8; 32])
@@ -6214,6 +6433,7 @@ mod start_pass_tests {
             }),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut memory = Default::default();
         let started = Instant::now();
@@ -6241,6 +6461,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: true,
+            hang: false,
         });
         let pass = failing
             .admission
@@ -6258,6 +6479,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut memory = Default::default();
         for _ in 0..START_ATTEMPTS {
@@ -6289,6 +6511,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut memory = Default::default();
         for _ in 0..START_ATTEMPTS {
@@ -6321,6 +6544,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         // The database was seen up from the start of the run; the loop's clock is eleven minutes on.
         let mut memory = crate::epoch_source::StartMemory::new();
@@ -6346,6 +6570,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut memory = Default::default();
         for _ in 0..START_ATTEMPTS {
@@ -6396,6 +6621,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut memory = Default::default();
         for _ in 0..START_ATTEMPTS {
@@ -6425,6 +6651,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let guard = h.admission.operations.clone().lock_owned().await;
         let mut stopped = h.state.workload(DATABASE_ID).expect("record");
@@ -6453,6 +6680,7 @@ mod start_pass_tests {
             lease: Some(active_lease(10_000)),
             head: 100,
             fail: false,
+            hang: false,
         });
         let mut retained = h.state.workload(DATABASE_ID).expect("record");
         retained.phase = WorkloadPhase::Retained;

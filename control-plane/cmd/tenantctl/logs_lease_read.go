@@ -500,10 +500,10 @@ func headGapNodes(contents leaseContents, unanswered []string) []string {
 
 // checkStreams runs the batch reader's checks on the accepted contents, stream by stream: the batches
 // (forks, signatures, gaps), then the heads with the same functions `logs` uses (readHeadsKeyed,
-// headsOnChain, reportHeads, applyProgress). Both streams are read before the result is decided. It
+// headsOnChain, reportHeads, applyProgress). All the streams are read before the result is decided. It
 // returns the reasons the read is not complete. headGaps are the nodes that did not serve a head:
 // while any is down, nothing is saved and no rollback is said.
-func (sig leaseSignatures) checkStreams(contents leaseContents, unanswered []string) ([]string, error) {
+func (sig leaseSignatures) checkStreams(contents leaseContents, unanswered []string, streams ...observationbatch.Stream) ([]string, error) {
 	headGaps := headGapNodes(contents, unanswered)
 	if err := refuseForks(os.Stdout, contents); err != nil {
 		return nil, err
@@ -524,7 +524,7 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, unanswered []str
 	}
 	var incomplete []string
 	var hard error
-	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
+	for _, stream := range streams {
 		label, err := streamLabel(stream)
 		if err != nil {
 			return nil, err
@@ -543,6 +543,9 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, unanswered []str
 		if err != nil {
 			hard = keepFirst(hard, err)
 			continue
+		}
+		if stream == observationbatch.StreamMetrics && len(batches) == 0 {
+			metricsReport(os.Stderr, false, time.Time{}, time.Time{})
 		}
 		incomplete = append(incomplete, streamIncomplete(report)...)
 		heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, sig.leaseID, stream, sig.signers[0].composite, sig.genesis, sig.signers[1:])
