@@ -169,13 +169,11 @@ func TestV2SignsTheCounterSoItCannotBeEditedInPlace(t *testing.T) {
 	}
 }
 
-// The statement written by the Rust provider side must verify here, as in TestRustStatementVerifiesInGo. The vector is
-// generated once with OPENINFRA_REGENERATE_STATEMENT_V2_VECTOR=1 and committed. The key in it is a test key.
+// The statement made by the Rust provider side must verify here, with its own fields. The vector is written by the Rust
+// test write_rust_v2_vector (OPENINFRA_REGENERATE_RUST_STATEMENT_V2_VECTOR=1 cargo test -p agent-core) and committed. The
+// key in it is a test key. This is the cross-language check: a Go-made file would prove nothing about the Rust layout.
 func TestRustStatementV2VectorVerifiesInGo(t *testing.T) {
-	const path = "testdata/statement_v2.json"
-	if os.Getenv("OPENINFRA_REGENERATE_STATEMENT_V2_VECTOR") == "1" {
-		writeStatementV2Vector(t, path)
-	}
+	const path = "testdata/statement_v2_rust.json"
 	blob, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read vector: %v", err)
@@ -208,6 +206,15 @@ func TestRustStatementV2VectorVerifiesInGo(t *testing.T) {
 	if _, err := VerifyV2(statement, ChainKey{Present: ed, Rotations: vector.Rotations}, genesis, account); err != nil {
 		t.Fatalf("the Rust statement does not verify in Go: %v", err)
 	}
+}
+
+// writeStatementV2Vector writes the Go side's vector, read by the Rust test the_go_made_v2_vector_verifies_in_rust.
+// It runs only with OPENINFRA_REGENERATE_STATEMENT_V2_VECTOR=1.
+func TestWriteGoStatementV2Vector(t *testing.T) {
+	if os.Getenv("OPENINFRA_REGENERATE_STATEMENT_V2_VECTOR") != "1" {
+		t.Skip("set OPENINFRA_REGENERATE_STATEMENT_V2_VECTOR=1 to write the Go side's vector")
+	}
+	writeStatementV2Vector(t, "testdata/statement_v2_go.json")
 }
 
 func writeStatementV2Vector(t *testing.T, path string) {

@@ -3,8 +3,10 @@ package queuenode
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -238,15 +240,12 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
 	}
-	// QG86: an answer may name a block this replica's own node has not read yet. Wait for the own head to reach
-	// the highest answer, for at most RepairHeadWait; the checker then accepts answers up to two blocks ahead.
-	var top uint64
-	for _, a := range answers {
-		if a.Height > top {
-			top = a.Height
-		}
-	}
-	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < top && time.Now().Before(deadline); {
+	// An answer may name a block this replica's own node has not read yet. Wait for the own head to reach the
+	// W-th lowest answer height among the answers for the same entry, for at most RepairHeadWait; the checker
+	// then accepts answers up to two blocks ahead. One replica that signs a height far ahead cannot make every
+	// entry wait, and one that answers another entry or a very old height does not move the wait.
+	target := waitTarget(answers, r.W, head)
+	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
 		select {
 		case <-ctx.Done():
 			return queuestore.AcceptedRepair{}, ctx.Err()
@@ -312,7 +311,7 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 	return errors.New("no listed producer key matches this entry")
 }
 
-// RepairHeadWait bounds the wait for the own head to reach the highest answer (QG86).
+// RepairHeadWait bounds the wait for the own head to reach the wait target.
 const RepairHeadWait = 6 * time.Second
 
 // errSkipped marks a peer that the round no longer asks (QG108).
@@ -355,4 +354,87 @@ func (r *Repairer) verifyAnswer(a queuestore.RepairAnswer, asked [32]byte) (queu
 		return queuestore.ReplicaRef{}, err
 	}
 	return queuestore.ReplicaRef{Key: a.Key, Provider: asked}, nil
+}
+
+// waitTarget is the height this replica's own head must reach before the answers are judged: the W-th lowest
+// answer height among the answers that can still count together, that is, that name the same entry and are not
+// too old for this head. Zero when no entry has W such answers: waiting would not change the result.
+func waitTarget(answers []queuestore.RepairAnswer, w int, head uint64) uint64 {
+	if w <= 0 {
+		return 0
+	}
+	byHash := map[[32]byte][]uint64{}
+	for _, a := range answers {
+		if a.Height < head && head-a.Height > queuestore.RepairWindowBlocks {
+			continue
+		}
+		byHash[a.EntryHash] = append(byHash[a.EntryHash], a.Height)
+	}
+	var target uint64
+	for _, heights := range byHash {
+		if len(heights) < w {
+			continue
+		}
+		sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+		if target == 0 || heights[w-1] < target {
+			target = heights[w-1]
+		}
+	}
+	return target
+}
+
+// Holders asks every peer whether it holds seq and counts the answers that pass the checks a repair makes.
+// It reads no bodies: the behind check uses it to see whether a quorum is ahead of this replica.
+func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (int, error) {
+	challenge, err := r.Book.Issue()
+	if err != nil {
+		return 0, err
+	}
+	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
+	type reply struct {
+		a     queuestore.RepairAnswer
+		found bool
+		err   error
+	}
+	replies := make([]reply, len(r.Peers))
+	var wg sync.WaitGroup
+	for i, p := range r.Peers {
+		wg.Add(1)
+		go func(i int, p RepairPeer) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout)
+			defer cancel()
+			a, found, err := p.Answer(pctx, q)
+			replies[i] = reply{a: a, found: found, err: err}
+		}(i, p)
+	}
+	wg.Wait()
+	// QG138: an answer counts only when its certificate, its signature over this challenge and its entry
+	// check out, and the peers are counted per entry: the most that agree on one entry is the count.
+	votes := map[[32]byte]map[[32]byte]bool{} // entry hash -> provider accounts that answered it
+	for i, p := range r.Peers {
+		rp := replies[i]
+		if rp.err != nil || !rp.found {
+			continue
+		}
+		a := rp.a
+		if _, err := r.verifyAnswer(a, p.Provider()); err != nil {
+			continue
+		}
+		msg := queuestore.RepairAnswerMessage(r.Genesis, a.Provider, queueID, challenge, a.EntryHash, seq, a.Height)
+		if !ed25519.Verify(ed25519.PublicKey(a.Key[:]), msg, a.Signature) {
+			continue
+		}
+		if votes[a.EntryHash] == nil {
+			votes[a.EntryHash] = map[[32]byte]bool{}
+		}
+		votes[a.EntryHash][a.Provider] = true
+	}
+	held := 0
+	for _, who := range votes {
+		if len(who) > held {
+			held = len(who)
+		}
+	}
+	return held, nil
 }

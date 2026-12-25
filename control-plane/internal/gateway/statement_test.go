@@ -58,7 +58,7 @@ func TestFetchStatementVerifiesAndPinsNothing(t *testing.T) {
 
 	client, server := net.Pipe()
 	go relayStatement(t, server, tr.Key.Public().(ed25519.PublicKey), raw)
-	got, err := FetchStatement(client, tr, 5, time.Now(), genesis, st.Ed25519, fp)
+	got, err := FetchStatement(client, tr, 5, time.Now(), genesis, v2Account, providerkey.ChainKey{Present: st.Ed25519, Rotations: 2}, fp)
 	if err != nil {
 		t.Fatalf("a verified statement must be accepted: %v", err)
 	}
@@ -79,30 +79,56 @@ func TestFetchStatementRefusesWrongKeysAndMissingReplies(t *testing.T) {
 	other[0] = 0x42
 	client, server := net.Pipe()
 	go relayStatement(t, server, tr.Key.Public().(ed25519.PublicKey), raw)
-	if _, err := FetchStatement(client, tr, 5, now, genesis, other, fp); !errors.Is(err, providerkey.ErrNotChainKey) {
+	if _, err := FetchStatement(client, tr, 5, now, genesis, v2Account, providerkey.ChainKey{Present: other, Rotations: 2}, fp); !errors.Is(err, providerkey.ErrNotChainKey) {
 		t.Fatalf("want ErrNotChainKey, got %v", err)
+	}
+
+	// The counter and the account are the chain's too: a statement for an older counter, or for another
+	// account, is refused even when its key is the one in force.
+	client, server = net.Pipe()
+	go relayStatement(t, server, tr.Key.Public().(ed25519.PublicKey), raw)
+	if _, err := FetchStatement(client, tr, 5, now, genesis, v2Account, providerkey.ChainKey{Present: st.Ed25519, Rotations: 3}, fp); !errors.Is(err, providerkey.ErrCounter) {
+		t.Fatalf("want ErrCounter for a counter the chain does not have, got %v", err)
+	}
+	client, server = net.Pipe()
+	go relayStatement(t, server, tr.Key.Public().(ed25519.PublicKey), raw)
+	var otherAccount [32]byte
+	otherAccount[0] = 0x55
+	if _, err := FetchStatement(client, tr, 5, now, genesis, otherAccount, providerkey.ChainKey{Present: st.Ed25519, Rotations: 2}, fp); !errors.Is(err, providerkey.ErrAccount) {
+		t.Fatalf("want ErrAccount, got %v", err)
 	}
 
 	client, server = net.Pipe()
 	go relayStatement(t, server, tr.Key.Public().(ed25519.PublicKey), raw)
 	var wrongFP [32]byte
 	wrongFP[0] = 1
-	if _, err := FetchStatement(client, tr, 5, now, genesis, st.Ed25519, wrongFP); !errors.Is(err, ErrFingerprintMismatch) {
+	if _, err := FetchStatement(client, tr, 5, now, genesis, v2Account, providerkey.ChainKey{Present: st.Ed25519, Rotations: 2}, wrongFP); !errors.Is(err, ErrFingerprintMismatch) {
 		t.Fatalf("a key that does not hash to the record's fingerprint must be refused, got %v", err)
 	}
 
 	client, server = net.Pipe()
 	go relayStatement(t, server, tr.Key.Public().(ed25519.PublicKey), nil)
-	if _, err := FetchStatement(client, tr, 5, now, genesis, st.Ed25519, fp); !errors.Is(err, ErrNoStatement) {
+	if _, err := FetchStatement(client, tr, 5, now, genesis, v2Account, providerkey.ChainKey{Present: st.Ed25519, Rotations: 2}, fp); !errors.Is(err, ErrNoStatement) {
 		t.Fatalf("a refusal must be ErrNoStatement, got %v", err)
 	}
 }
 
 // statementFor2 signs with a composite seed of one repeated byte and returns the composite public key too.
-func statementFor2(t *testing.T, seed byte, genesis [32]byte) (providerkey.Statement, []byte, []byte) {
+// v2Account is the account the version 2 fixtures are made for.
+var v2Account = [32]byte{0x44}
+
+// statementFor2 makes a version 2 statement for the key from seed, at counter 2, for v2Account.
+func statementFor2(t *testing.T, seed byte, genesis [32]byte) (providerkey.StatementV2, []byte, []byte) {
 	t.Helper()
-	st, raw := statementFromSeed(t, bytes.Repeat([]byte{seed}, 64), genesis)
 	k, err := compositesig.NewPrivateKey(compositesig.Composite65, bytes.Repeat([]byte{seed}, 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := providerkey.SignV2(k, genesis, v2Account, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := providerkey.EncodeV2(st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,22 +227,4 @@ func TestPinStoreKeepsEveryAccountUnderParallelFirstSights(t *testing.T) {
 			t.Fatalf("account %d lost its pin under parallel first sights: ok=%v err=%v", i, ok, err)
 		}
 	}
-}
-
-// statementFromSeed signs a statement with a 64-byte composite seed; its first 32 bytes are the Ed25519 seed.
-func statementFromSeed(t *testing.T, seed []byte, genesis [32]byte) (providerkey.Statement, []byte) {
-	t.Helper()
-	k, err := compositesig.NewPrivateKey(compositesig.Composite65, seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := providerkey.Sign(k, genesis)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := providerkey.Encode(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s, raw
 }

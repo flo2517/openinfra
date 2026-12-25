@@ -240,7 +240,7 @@ replicas="$work/replicas.txt"
 } >"$replicas"
 
 policy="$work/policy.txt"
-printf 'owner=%s\nreplication_factor=3\nwrite_quorum=2\nretention_days=7\nmax_receives=3\nproducer=%s\nconsumer=%s\n' \
+printf 'owner=%s\nreplication_factor=3\nwrite_quorum=2\nretention_days=7\nmax_receives=3\nmax_bytes=1048576\nproducer=%s\nconsumer=%s\n' \
   "$tenant_account" "$producer_hex" "$tenant_account" >"$policy"
 # The queue id is derived from the owner and a random nonce (ADR-073 Amendment 3):
 # create prints the id it derived, setup takes the nonce.
