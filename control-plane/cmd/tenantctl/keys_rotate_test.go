@@ -279,3 +279,46 @@ func TestRotationCommandAcrossTwoRotations(t *testing.T) {
 		t.Fatalf("a refused same-key rotation was sent: rotations %d", chain.rotates)
 	}
 }
+
+// A rotation carries each queue's send state to the new keystore's name. Without it, a send with the rotated key
+// finds no state for its queue ("no state for this queue") and the customer's sequence would be lost.
+func TestRotationCarriesQueueStateToTheNewKeystore(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	w0, n1 := write("w0.seed", 0x30), write("n1.seed", 0x31)
+	qid := "ab" + strings.Repeat("cd", 31)
+	state := []byte(`{"queue_id":"` + qid + `","sequence":7}`)
+	oldState := w0 + ".queue-" + qid + ".state"
+	if err := os.WriteFile(oldState, state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := &rotationFakeChain{identity: map[[32]byte][32]byte{}, present: map[[32]byte][32]byte{}}
+	var out bytes.Buffer
+	if err := rotateWith(context.Background(), chain, keysRotateOptions{walletPath: w0, newPath: n1, yes: true,
+		genesis: &genesisOptions{}}, bufio.NewReader(strings.NewReader("")), &out); err != nil {
+		t.Fatalf("rotation: %v\n%s", err, out.String())
+	}
+	// The send's own name for the rotated wallet's queue state.
+	sendState := n1 + ".queue-" + qid + ".state"
+	got, err := os.ReadFile(sendState)
+	if err != nil {
+		t.Fatalf("the rotated key's send finds no state at %s: %v", sendState, err)
+	}
+	if !bytes.Equal(got, state) {
+		t.Fatalf("the carried state differs from the old one: %s", got)
+	}
+	// A state already at the new name is kept.
+	if _, err := carryQueueStates(w0, n1); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := os.ReadFile(sendState)
+	if !bytes.Equal(again, state) {
+		t.Fatal("a state already at the new name must be kept, not overwritten")
+	}
+}
