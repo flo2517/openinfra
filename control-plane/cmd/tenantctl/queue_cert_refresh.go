@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/openinfra/network/internal/queuereplica"
@@ -17,36 +18,50 @@ const replicaCertTimeout = 10 * time.Second
 // replicaCertFetch asks one replica for its current certificate.
 type replicaCertFetch func(ctx context.Context, addr string, provider [32]byte) (queuereplica.Certificate, error)
 
-// refreshReplicaCertificates takes each replica's current certificate from the node . The file a tenant
+// refreshReplicaCertificates takes each replica's current certificate from the node. The file a tenant
 // holds goes stale at the renewal, after seven days at most, so the send would find every replica unavailable.
-// A certificate the node serves is taken when it passes the start's check under the provider's present key and
-// ends later than the file's. A replica that cannot answer keeps its file's certificate: the resolver checks it
-// as before, and the send goes on with the replicas that pass.
+// The node's certificate is what the node serves now, so it is taken whenever it passes the start's check under
+// the provider's present key, whichever of the two ends later: after a key rotation the file's certificate can
+// end later and no longer verify. The reads run at once, so one dead replica does not delay the others
+// . A replica that cannot answer, or whose certificate does not pass, keeps its file's certificate: the
+// resolver checks it as before, and the send goes on with the replicas that pass.
 func refreshReplicaCertificates(ctx context.Context, routes []replicaRoute, genesis [32]byte, fetch replicaCertFetch,
 	presentKey func(ctx context.Context, provider [32]byte) ([32]byte, error), now time.Time, out io.Writer) {
+	type reply struct {
+		c   queuereplica.Certificate
+		err error
+	}
+	replies := make([]reply, len(routes))
+	var wg sync.WaitGroup
+	for i := range routes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c, err := fetch(ctx, routes[i].url, routes[i].entry.Provider)
+			replies[i] = reply{c: c, err: err}
+		}(i)
+	}
+	wg.Wait()
 	for i := range routes {
 		r := &routes[i]
 		name := fmt.Sprintf("%x", r.entry.Provider[:4])
-		c, err := fetch(ctx, r.url, r.entry.Provider)
-		if err != nil {
-			fmt.Fprintf(out, "replica %s: the node's certificate could not be read (%v); the file's is used\n", name, err)
+		if replies[i].err != nil {
+			fmt.Fprintf(out, "replica %s: the node's certificate could not be read (%v); the file's is used\n", name, replies[i].err)
 			continue
 		}
-		if c.NotAfter <= r.entry.Cert.NotAfter {
-			continue
-		}
+		c := replies[i].c
 		key, err := presentKey(ctx, r.entry.Provider)
 		if err != nil {
 			fmt.Fprintf(out, "replica %s: the present key could not be read (%v); the file's certificate is used\n", name, err)
 			continue
 		}
 		if err := queuereplica.Verify(c, genesis, r.entry.Provider, key, now); err != nil {
-			fmt.Fprintf(out, "replica %s: the node's newer certificate is refused (%v); the file's is used\n", name, err)
+			fmt.Fprintf(out, "replica %s: the node's certificate is refused (%v); the file's is used\n", name, err)
 			continue
 		}
 		r.entry.Cert = c
 		r.entry.Key = c.NodeKey
-		fmt.Fprintf(out, "replica %s: the node's certificate is newer and checked; valid until %d\n", name, c.NotAfter)
+		fmt.Fprintf(out, "replica %s: the node's certificate is checked and taken; valid until %d\n", name, c.NotAfter)
 	}
 }
 
