@@ -57,7 +57,7 @@ pub const DRAIN_BOUND: Duration = Duration::from_secs(20);
 /// A running session for one lease.
 pub struct LeaseLogSession {
     /// The next sequence number of each stream (stdout, stderr, metrics). Shared by every container of the
-    /// lease, so the numbers go on across containers and restarts (SG52). Each stream has its own slot,
+    /// lease, so the numbers go on across containers and restarts. Each stream has its own slot,
     /// so one stream never uses up another's numbers or reservations.
     numbers: [AtomicU64; 3],
     /// The highest number each stream may issue, as the marker reserves it (SG52). Held while a
