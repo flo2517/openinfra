@@ -75,7 +75,7 @@ fn vmm_running(range: (u32, u32)) -> Option<bool> {
         }
         match std::fs::read_to_string(entry.path().join("status")) {
             Ok(status) => {
-                if status_uid_in(&status, range) {
+                if counts_as_running(&status, range) {
                     return Some(true);
                 }
             }
@@ -85,6 +85,21 @@ fn vmm_running(range: (u32, u32)) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// A VMM counts when its uid is in the range and it has not exited. A zombie (state Z, or X when
+/// being torn down) keeps its uid but runs nothing: counting it would keep the table for as long
+/// as nothing reaps it, which is for good in a container whose init does not reap.
+fn counts_as_running(status: &str, range: (u32, u32)) -> bool {
+    status_uid_in(status, range) && !status_has_exited(status)
+}
+
+/// Whether the `State:` line of a /proc status says the process has exited (zombie or dead).
+fn status_has_exited(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))
+        .is_some_and(|state| matches!(state.trim_start().chars().next(), Some('Z' | 'X')))
 }
 
 /// Whether the `Uid:` line of a /proc status has a uid in `range`.
@@ -437,5 +452,29 @@ mod tests {
         nft_delete("ip", "openinfra_vm_3");
         nft_delete("ip", "openinfra_vm_3_nat");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exited_vmm_with_a_uid_in_the_range_is_not_running() {
+        let range = (61200, 61263);
+        let live =
+            "Name:\tcloud-hyperviso\nState:\tS (sleeping)\nUid:\t61210\t61210\t61210\t61210\n";
+        let zombie =
+            "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\n";
+        let dead = "Name:\tcloud-hyperviso\nState:\tX (dead)\nUid:\t61210\t61210\t61210\t61210\n";
+        let other = "Name:\tbash\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n";
+        assert!(
+            counts_as_running(live, range),
+            "a live VMM under the range counts"
+        );
+        assert!(!counts_as_running(zombie, range), "a zombie keeps no table");
+        assert!(
+            !counts_as_running(dead, range),
+            "a dead process keeps no table"
+        );
+        assert!(
+            !counts_as_running(other, range),
+            "a process under another uid does not count"
+        );
     }
 }
