@@ -52,7 +52,12 @@ type statementRow struct {
 // not measure storage or ingress, and Docker may give no memory breakdown: such
 // a zero is left out. A zero of CPU or egress is shown when memory was read.
 func periodOf(row statementRow, from time.Time) UsagePeriod {
-	period := UsagePeriod{From: from.UTC(), To: row.at.UTC(), Status: StatusUnavailable}
+	// An Agent with a late clock can date a statement before the one it follows.
+	to := row.at
+	if to.Before(from) {
+		to = from
+	}
+	period := UsagePeriod{From: from.UTC(), To: to.UTC(), Status: StatusUnavailable}
 	if row.invoiceLineID == "" && row.cpu == 0 && row.ram == 0 && row.storage == 0 && row.egress == 0 && row.ingress == 0 {
 		return period
 	}
