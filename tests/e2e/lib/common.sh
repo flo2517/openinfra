@@ -770,6 +770,11 @@ start_provider_agent() {
   fi
 
   eval "$(agent_server_tls_env)"
+  # The sed edits above replace config.yaml as the runner, so it belongs to the runner again: hand it
+  # to root once more, before the wrapped start.
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    sudo chown root:root "$work_dir/config.yaml" || return 1
+  fi
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
   # subshell process to run this pipeline and $! below would be *that*
   # subshell's pid, not agent-cli's -- kill $! would then have nothing to
