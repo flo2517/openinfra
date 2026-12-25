@@ -1902,6 +1902,41 @@ impl LocalState {
         Ok(())
     }
 
+    /// The consumer account of a record of this chain, when it is known.
+    fn record_account(&self, record: &WorkloadRecord) -> Result<Option<[u8; 32]>, LocalStateError> {
+        if !self.is_named(record) {
+            return Ok(None);
+        }
+        match record.tenant {
+            Some(consumer) => Ok(Some(consumer)),
+            None => self.lease_consumer(&record.lease_id),
+        }
+    }
+
+    /// The account a workload is held for, when it is known.
+    pub fn workload_account(&self, workload_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        match self.workload(workload_id) {
+            Ok(record) => self.record_account(&record),
+            Err(LocalStateError::WorkloadNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The workloads of this chain held under leases of `account`. A record
+    /// with no known consumer belongs to no account.
+    pub fn workload_ids_of(
+        &self,
+        account: [u8; 32],
+    ) -> Result<std::collections::HashSet<String>, LocalStateError> {
+        let mut ids = std::collections::HashSet::new();
+        for record in self.workloads()? {
+            if self.record_account(&record)? == Some(account) {
+                ids.insert(record.workload_id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn lease_consumer(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
         account(
             self.lease_consumers

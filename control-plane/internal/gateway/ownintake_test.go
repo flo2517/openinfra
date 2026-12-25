@@ -45,6 +45,7 @@ type ownFixture struct {
 	overHooks  []uint64
 	pairOn     bool
 	statePath  string
+	headNum    atomic.Uint64 // the finalized head the fixture reports; 0 means 100
 }
 
 func newOwnFixture(t *testing.T) *ownFixture {
@@ -78,6 +79,9 @@ func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 		OwnGenesis:    f.genesis,
 		Leases:        f.leases,
 		Head: func(context.Context) (string, uint64, error) {
+			if n := f.headNum.Load(); n != 0 {
+				return "0xhead", n, nil
+			}
 			return "0xhead", 100, nil
 		},
 		CNAMECheck: func(_ context.Context, name string) (bool, bool) {
