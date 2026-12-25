@@ -3894,6 +3894,109 @@ mod caller_tests {
         assert!(state.workload(&id).unwrap().container_id.is_some());
     }
 
+    /// FS16: a retry does not count its own volume against the tenant's cap of four. The tenant holds
+    /// three other volumes and this database's own: the retry is answered as already placed, not refused.
+    #[tokio::test]
+    async fn fs16_a_retry_does_not_count_its_own_volume_against_the_cap() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs16-cap");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([24u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs16a",
+            LEASE_END,
+            [0x24u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_ok(), "{:?}", first.err());
+        for i in 0..3u8 {
+            state
+                .begin_volume_retention(
+                    &format!("pgdb-other-{i}"),
+                    &agent_core::local_state::VolumeRetention {
+                        tenant: tenant.account(),
+                        volume_name: format!("other-{i}"),
+                        retained_until: None,
+                        volume_bytes: 1 << 20,
+                        chain_period_secs: 0,
+                        chain_until: None,
+                    },
+                )
+                .unwrap();
+        }
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs16a",
+            LEASE_END,
+            [0x24u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        if let Err(PgError::Refused(text)) = &second {
+            panic!("a retry counted its own volume against the cap: {text}");
+        }
+    }
+
+    /// FS16: a retry does not need room for a second copy of its own volume. The disk holds exactly the
+    /// one volume the database uses, and the retry is answered as already placed.
+    #[tokio::test]
+    async fn fs16_b_retry_does_not_count_its_own_bytes_against_the_disk() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs16-disk");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([25u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs16b",
+            LEASE_END,
+            [0x25u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_ok(), "{:?}", first.err());
+        let id = crate::database_secret_key(database_key(&tenant, "lease-fs16b"));
+        let own = state
+            .volume_retentions()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| *k == id)
+            .expect("the first placement keeps its volume entry")
+            .1;
+        let mut p = path_on(&state, &e, &a);
+        p.disk_capacity_bytes = own.volume_bytes;
+        let second = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-fs16b",
+            LEASE_END,
+            [0x25u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        if let Err(PgError::Refused(text)) = &second {
+            panic!("a retry counted its own bytes against the disk: {text}");
+        }
+    }
+
     fn wipes(engine: &FakeEngine) -> usize {
         engine
             .calls

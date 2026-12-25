@@ -232,12 +232,15 @@ pub async fn place_with_material(
     // A refused reservation creates nothing.
     // ADR-075 Amendment 1: live and retained volumes of one tenant on this provider, together,
     // at most four. Nothing is created past the cap.
-    let held_by_tenant = path
+    // FS16: this database's own entry, left by an earlier attempt, is not counted against itself.
+    let own_id = crate::database_secret_key(spec.workload_id);
+    let retained = path
         .state
         .volume_retentions()
-        .map_err(|error| PgError::Refused(format!("the volumes are not read: {error}")))?
+        .map_err(|error| PgError::Refused(format!("the volumes are not read: {error}")))?;
+    let held_by_tenant = retained
         .iter()
-        .filter(|(_, entry)| entry.tenant == tenant.account())
+        .filter(|(id, entry)| *id != own_id && entry.tenant == tenant.account())
         .count();
     if held_by_tenant >= MAX_DATABASE_VOLUMES_PER_TENANT {
         return Err(PgError::Refused(
@@ -246,10 +249,17 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
+    // FS16: the bytes this database's own entry holds are not counted against itself either.
+    let own_bytes: i64 = retained
+        .iter()
+        .filter(|(id, _)| *id == own_id)
+        .map(|(_, entry)| entry.volume_bytes.max(0))
+        .sum();
     let held = path
         .state
         .database_volume_bytes_held()
-        .map_err(|error| PgError::Refused(format!("the disk is not read: {error}")))?;
+        .map_err(|error| PgError::Refused(format!("the disk is not read: {error}")))?
+        .saturating_sub(own_bytes);
     if held.saturating_add(spec.disk_limits.volume_bytes) > path.disk_capacity_bytes {
         return Err(PgError::Refused(
             "this Agent's disk does not fit the database's volume beside the volumes it already \
