@@ -83,6 +83,47 @@ fn provider_with_leases(
         .collect()
 }
 
+/// A lease the provider never confirmed (its Agent refused the layers, and nothing started) comes
+/// back in full at the deployment timeout: the tenant's money is what it was before the lease, the
+/// provider gets nothing, and nothing is burned. Anyone may close it once the timeout has passed.
+#[test]
+fn a_refused_unstarted_lease_comes_back_in_full_at_the_timeout() {
+    let (provider, tenant, other) = (id(1), id(2), id(3));
+    chain(&[provider.clone(), tenant.clone(), other.clone()]).execute_with(|| {
+        let leases = provider_with_leases(&provider, &tenant, 1);
+        let tenant_before = Balances::free_balance(&tenant) + Balances::reserved_balance(&tenant);
+        let provider_before = Balances::free_balance(&provider);
+        let issuance_before = Balances::total_issuance();
+
+        // Before the timeout nobody can close it.
+        let abandon = |lease_id| pallet_scheduling::Call::<Runtime>::abandon_unstarted_lease { lease_id };
+        refused_and_charged(
+            &other,
+            abandon(leases[0]),
+            pallet_scheduling::Error::<Runtime>::DeploymentTimeoutNotElapsed,
+        );
+        System::set_block_number(System::block_number() + DeploymentTimeout::get());
+        free(&other, abandon(leases[0]));
+
+        assert_eq!(
+            Balances::free_balance(&tenant) + Balances::reserved_balance(&tenant),
+            tenant_before,
+            "the tenant did not get its whole deposit and escrow back"
+        );
+        assert_eq!(Balances::reserved_balance(&tenant), 0, "money stayed reserved");
+        assert_eq!(
+            Balances::free_balance(&provider),
+            provider_before,
+            "the provider was paid for a lease that never started"
+        );
+        assert_eq!(
+            Balances::total_issuance(),
+            issuance_before,
+            "money was burned on the way back"
+        );
+    });
+}
+
 #[test]
 fn a_providers_duties_are_free_once() {
     let (provider, tenant) = (id(1), id(2));
