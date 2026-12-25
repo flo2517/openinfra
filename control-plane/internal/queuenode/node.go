@@ -22,6 +22,7 @@ package queuenode
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
@@ -109,6 +110,11 @@ type Config struct {
 	// AccountKey returns the key in force for an account at the finalized head: the present key when the
 	// account has rotated, the account itself otherwise. Nil checks the account bytes.
 	AccountKey func(account [32]byte) ([32]byte, error)
+	// ProducerKeyRetired reports whether a producer's classic (Ed25519) key is no longer in force for its account at
+	// the finalized head: it was rotated out, or its account has a different present key. A new entry from such a
+	// producer is refused at once (QG234); stored entries stay readable. An unreadable chain is an error. Nil means
+	// no check, for tests only: the queue node command always sets it.
+	ProducerKeyRetired func(ctx context.Context, classic [32]byte) (bool, error)
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -249,6 +255,29 @@ func admitError(err error) error {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	}
 	return status.Error(codes.PermissionDenied, err.Error())
+}
+
+// producerKeyInForce refuses a new entry whose producer's classic key is no longer in force (QG234). The classic
+// key is the first 32 bytes of the composite public key. A chain that cannot be read refuses (Unavailable).
+func (n *Node) producerKeyInForce(compositePub []byte) error {
+	if n.cfg.ProducerKeyRetired == nil {
+		return nil
+	}
+	if len(compositePub) < ed25519.PublicKeySize {
+		return errors.New("producer key is too short")
+	}
+	var classic [32]byte
+	copy(classic[:], compositePub[:ed25519.PublicKeySize])
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	retired, err := n.cfg.ProducerKeyRetired(ctx, classic)
+	if err != nil {
+		return fmt.Errorf("%w: the producer's key cannot be checked: %v", queueregistry.ErrChainUnreadable, err)
+	}
+	if retired {
+		return errors.New("the producer's key is no longer in force for its account; the entry is refused")
+	}
+	return nil
 }
 
 // admitProducer is the Append check: the entry's producer must be listed.
@@ -677,6 +706,9 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.admitProducer(b.QueueId, b.CompositePublicKey); err != nil {
+		return nil, admitError(err)
+	}
+	if err := n.producerKeyInForce(b.CompositePublicKey); err != nil {
 		return nil, admitError(err)
 	}
 	e, err := entryOf(&b)

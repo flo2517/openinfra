@@ -68,7 +68,9 @@ type fixture struct {
 	signer       *queuereplica.NodeSigner
 	cert         *queuereplica.Certificate
 	node         *Node
-	presentReads int // chain reads of a member's present key (the repair cache test counts them)
+	presentReads int               // chain reads of a member's present key (the repair cache test counts them)
+	retired      map[[32]byte]bool // producer classic keys the chain says are no longer in force (QG234)
+	keyErr       error             // a failing read of those keys
 	conn         *grpc.ClientConn
 	genesis      [32]byte
 	provider     [32]byte
@@ -132,6 +134,12 @@ func (f *fixture) start(t *testing.T) {
 		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
 		Signer: f.signer, Certificate: f.cert,
 		PresentKey: func(_ context.Context, a [32]byte) ([32]byte, error) { f.presentReads++; return a, nil },
+		ProducerKeyRetired: func(_ context.Context, k [32]byte) (bool, error) {
+			if f.keyErr != nil {
+				return false, f.keyErr
+			}
+			return f.retired[k], nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
