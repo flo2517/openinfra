@@ -244,7 +244,6 @@ func (rawCodec) Unmarshal(data []byte, v any) error {
 // message bytes. The default proto codec is equivalent for proto messages.
 func RawCodec() encoding.Codec { return rawCodec{} }
 
-// New validates the config and returns a node that is not yet listening.
 // checkListenAddr refuses an address beyond loopback unless the separate PublicListen option and TLS are both
 // given (ADR-084 Amendment 3, QG123).
 func checkListenAddr(cfg Config) error {
@@ -259,6 +258,7 @@ func checkListenAddr(cfg Config) error {
 	return nil
 }
 
+// New validates the config and returns a node that is not yet listening.
 func New(cfg Config) (*Node, error) {
 	if !cfg.Enabled {
 		return nil, ErrDisabled

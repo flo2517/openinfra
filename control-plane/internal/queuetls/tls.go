@@ -8,9 +8,9 @@
 // certificate is checked instead, against the provider's present key at the checker's finalized head.
 // The handshake's CertificateVerify proves the peer holds the leaf key.
 //
-// Client certificates are optional. A producer or a consumer has no replica certificate and still reaches
-// send, receive and ack. Only the calls between replicas (repair, tips) check the certificate, per call,
-// in the node's own handler. A presented certificate that fails here is refused at the handshake.
+// No client certificate is asked for or checked (QG124). A producer, a consumer or a tenant reaches send,
+// receive and ack with no certificate. The calls between replicas (repair, tips) carry the replica
+// certificate inside their signed messages, and the node's own handler checks it per call.
 package queuetls
 
 import (
