@@ -57,6 +57,17 @@ type producerState struct {
 	// Abandoned keeps entries that no replica can accept any more (ADR-060
 	// Amendment 4), with their bytes, so the abandon can be checked later.
 	Abandoned []pendingSend `json:"abandoned,omitempty"`
+	// Version is the queue's policy version of the last entry this producer had accepted (0 before this field:
+	// version 1). Pins are per version, so an earlier version's entries never make a new version hold entries.
+	Version uint32 `json:"version,omitempty"`
+}
+
+// queueVersion is the policy version the producer's entries were sent under.
+func (st producerState) queueVersion() uint32 {
+	if st.Version == 0 {
+		return 1
+	}
+	return st.Version
 }
 
 type pendingSend struct {
@@ -376,6 +387,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	defer cancel()
 
 	var transport func(context.Context, *queuev1.AppendRequest) (string, error)
+	var sendVersion uint32
 	if quorum {
 		routes, err := loadReplicasFile(*replicasPath)
 		if err != nil {
@@ -392,7 +404,8 @@ func runQueueSend(args []string, out io.Writer) error {
 		if dir == "" {
 			dir = filepath.Dir(*walletPath)
 		}
-		hasEntries, allowNew := quorumPinState(st, *firstSend)
+		hasEntries, allowNew := quorumPinState(st, bundle.Version, *firstSend)
+		sendVersion = bundle.Version
 		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, hasEntries, allowNew,
 			*walletPath, *acceptGenesis, edSeed, genesis, *ttl, time.Now)
 		if err != nil {
@@ -420,15 +433,34 @@ func runQueueSend(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if quorum {
+		if err := recordQueueVersion(statePath, sendVersion); err != nil {
+			return fmt.Errorf("sequence %d was accepted but the queue version is not saved; run again and the node will answer already_stored: %w", seq, err)
+		}
+	}
 	fmt.Fprintf(out, "sequence: %d\nresult: %s\n", seq, result)
 	return nil
 }
 
-// quorumPinState says whether the queue's pin file must already exist (hasEntries), and whether a
-// first version may be pinned now (allowNew). Pins are written before anything is sent, so a pending
-// first entry with no pin file was never sent: it is not a reason to refuse (QG68).
-func quorumPinState(st producerState, firstSend bool) (hasEntries, allowNew bool) {
-	return st.Sequence > 0, firstSend || st.Sequence == 0
+// quorumPinState says whether the queue's pin file must already exist at this version (hasEntries), and whether
+// a version with no pins may take its first pin now (allowNew, only by the explicit --first-send). Entries
+// sent under an earlier version do not count for this one. Pins are written before anything is sent, so a
+// pending first entry with no pin file was never sent: it is not a reason to refuse (QG68).
+func quorumPinState(st producerState, version uint32, firstSend bool) (hasEntries, allowNew bool) {
+	return st.Sequence > 0 && st.queueVersion() == version, firstSend || st.Sequence == 0
+}
+
+// recordQueueVersion saves the queue version of the producer's last accepted entry.
+func recordQueueVersion(statePath string, version uint32) error {
+	st, err := loadProducerState(statePath)
+	if err != nil {
+		return err
+	}
+	if st.Version == version {
+		return nil
+	}
+	st.Version = version
+	return saveProducerState(statePath, st)
 }
 
 // acquireSendLock takes an exclusive, non-blocking lock on the state path's
