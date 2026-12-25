@@ -81,6 +81,12 @@ func runRepair(args []string, out io.Writer) error {
 		return err
 	}
 	defer lock.Close()
+	// QG102: the store folder is locked as well, so a running node is noticed whichever folder is given.
+	storeLock, err := lockStateDir(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer storeLock.Close()
 	genesis, err := hex32(*genesisHex)
 	if err != nil {
 		return fmt.Errorf("--genesis-hex: %w", err)
