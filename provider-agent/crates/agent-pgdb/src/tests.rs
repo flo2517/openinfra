@@ -6157,6 +6157,110 @@ mod start_pass_tests {
         );
     }
 
+    fn writer_read(h: &Harness, epoch: u32, writer: &str, height: u64) {
+        h.admission
+            .board
+            .snapshot_for(DATABASE_ID)
+            .record_finalized(epoch, writer.to_string(), height);
+    }
+
+    fn up_chain() -> LeaseChain {
+        LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        }
+    }
+
+    /// The light client has no genesis hash until it is synced: the read is repeated, not given up.
+    #[tokio::test]
+    async fn dp126_b_the_genesis_hash_is_asked_again_until_the_chain_answers() {
+        let mut asked = 0;
+        let genesis = crate::epoch_source::genesis_when_ready(
+            || {
+                asked += 1;
+                let ready = asked >= 3;
+                async move {
+                    if ready {
+                        Ok([4u8; 32])
+                    } else {
+                        Err("not synced")
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(genesis, [4u8; 32]);
+        assert_eq!(asked, 3);
+    }
+
+    /// A stop that was recorded but not finished does not hold the database for ever: a finalized read that
+    /// names this node clears the record, and the start loop may start the container again.
+    #[tokio::test]
+    async fn dp50_d_a_recorded_stop_that_never_happened_is_cleared_by_a_fresh_read() {
+        let h = harness(up_chain());
+        h.state.mark_gate_stop(DATABASE_ID).expect("recorded");
+        writer_read(&h, 2, "0xagent-a", 5);
+        let mut fence = crate::caller::GateMemory::new();
+        h.admission
+            .gate_pass(&mut fence, &|| 0u64)
+            .await
+            .expect("the pass runs");
+        assert!(h.state.gate_stopped_ids().expect("read").is_empty());
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &fence, Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()], "{pass:?}");
+    }
+
+    /// The record of a stop could not be written but the pause was: the database comes back once the fence
+    /// allows writes.
+    #[tokio::test]
+    async fn dp50_e_a_pause_without_its_record_is_started_again_by_the_fence() {
+        let h = harness(up_chain());
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Fenced;
+        // the harness's end is in the past; the fence restarts only a lease that still runs.
+        record.lease_end = None;
+        h.state.store_workload(&record).expect("paused");
+        writer_read(&h, 2, "0xagent-a", 5);
+        let mut fence = crate::caller::GateMemory::new();
+        let pass = h
+            .admission
+            .gate_pass(&mut fence, &|| 0u64)
+            .await
+            .expect("the pass runs");
+        assert_eq!(pass.restarted, vec![DATABASE_ID.to_string()]);
+    }
+
+    /// Neither the record nor the pause could be written, and the start loop still holds the fence's copy from
+    /// before the refusal: the fence's last answer in memory keeps the database stopped.
+    #[tokio::test]
+    async fn dp50_f_a_refusal_that_could_not_be_written_still_holds_the_database() {
+        let h = harness(up_chain());
+        let old_copy = gate_allowing();
+        let mut fence = gate_allowing();
+        writer_read(&h, 3, "0xagent-b", 5);
+        h.admission
+            .gate_pass(&mut fence, &|| 0u64)
+            .await
+            .expect("the pass runs");
+        // the state both failed writes would have left.
+        h.state.clear_gate_stop(DATABASE_ID).expect("no record");
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Running;
+        h.state.store_workload(&record).expect("no pause");
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &old_copy, Instant::now())
+            .await;
+        assert!(pass.started.is_empty(), "{pass:?}");
+        assert_eq!(starts(&h.engine), 0);
+    }
+
     /// a fence that refuses writes starts nothing, even with an Active lease and a down container.
     #[tokio::test]
     async fn dp49_a_refusing_write_fence_starts_nothing() {
