@@ -26,7 +26,7 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105 108.
           Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
           this workflow sets for the whole run. Suite 90 also puts the Compose
           Agent in pull mode. Suite 105 needs a chain of its own: give it alone,
@@ -100,7 +100,7 @@ jobs:
           DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 108"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -195,7 +195,7 @@ jobs:
           chain_mode: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 108"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -242,6 +242,24 @@ jobs:
           sudo modprobe wireguard
           lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suites 90 and 99 need the module"; exit 1; }
           echo "WireGuard loaded"
+
+      # Suite 108 runs a host Agent with the VM option: /dev/kvm for root, cloud-hypervisor and its
+      # firmware, with the checksums the boot proof checks.
+      - name: Install cloud-hypervisor and its firmware for suite 108
+        if: contains(steps.plan.outputs.names, '108-')
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vm" && cd "$RUNNER_TEMP/vm"
+          curl -fsSL -o cloud-hypervisor https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static
+          curl -fsSL -o hypervisor-fw https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/download/0.5.0/hypervisor-fw
+          echo "ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59  cloud-hypervisor" | sha256sum -c -
+          echo "4a0a1e977368f6b15d2198a216bdedf9a350bf5e5ae07e29e695373ec16ad958  hypervisor-fw" | sha256sum -c -
+          sudo install -m 0755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
+          sudo install -d -m 0755 /usr/local/share/openinfra-vm
+          sudo install -m 0644 hypervisor-fw /usr/local/share/openinfra-vm/hypervisor-fw
+          sudo chmod 0666 /dev/kvm
+          sudo -n test -w /dev/kvm && echo "/dev/kvm is usable by root"
+          /usr/local/bin/cloud-hypervisor --version
 
       # Suite 105 runs its validators on the runner, which reach its Agents by
       # the name the Agents advertise.
@@ -600,7 +618,7 @@ jobs:
           chain_mode: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 108"
           names=()
           for token in $SUITES; do
             case " $allowed " in
