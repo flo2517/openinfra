@@ -2203,15 +2203,19 @@ fn disk_probe_script() -> String {
 /// field is not a tenant input), and only the expected value passes the create check.
 pub const DATABASE_ALIAS_SUFFIX: &str = "pgdb.openinfra.internal";
 
+/// The label with the customer's workload id, which the database's name is made from. `openinfra.workload` on the
+/// same container is the Agent's own key, made from the tenant and the lease: it is never the name.
+pub const DATABASE_NAME_LABEL: &str = "openinfra.database-name";
+
 /// True when this create request is a managed database's, on its tenant network, and its only
-/// endpoint setting is the alias the Agent computed from the database's own label. Exact: one
+/// endpoint setting is the alias of its name label. Exact: one
 /// network, one alias, the expected value, and no other endpoint field.
 fn database_alias_matches(config: &Config<String>) -> bool {
     let labels = config.labels.as_ref();
     let is_database = labels
         .and_then(|labels| labels.get("openinfra.kind"))
         .is_some_and(|kind| kind == "managed-postgres");
-    let Some(workload) = labels.and_then(|labels| labels.get("openinfra.workload")) else {
+    let Some(uuid) = labels.and_then(|labels| labels.get(DATABASE_NAME_LABEL)) else {
         return false;
     };
     let Some(network) = config
@@ -2224,15 +2228,9 @@ fn database_alias_matches(config: &Config<String>) -> bool {
     let Some(networking) = config.networking_config.as_ref() else {
         return false;
     };
-    // DP119: the name is the workload uuid's, in its lower-case hyphenated form, as the certificate
-    // carries it. Anything else (an upper-case or prefixed id) has no expected name, and is refused.
-    let Some(uuid) = workload.strip_prefix("pgdb-") else {
-        return false;
-    };
-    let Ok(parsed) = uuid::Uuid::parse_str(uuid) else {
-        return false;
-    };
-    if parsed.hyphenated().to_string() != uuid {
+    // DP119: the name is the customer's workload uuid, in its lower-case hyphenated form, as the
+    // certificate carries it. Anything else has no expected name, and is refused.
+    if uuid::Uuid::parse_str(uuid).map(|id| id.hyphenated().to_string()) != Ok(uuid.clone()) {
         return false;
     }
     let expected = bollard::models::EndpointSettings {
@@ -23002,8 +23000,8 @@ mod run_as_config_tests {
         }
     }
 
-    /// The database's label: the prefix and the workload uuid, lower-case.
-    const DB: &str = "pgdb-0a1b2c3d-0000-4000-8000-000000000001";
+    /// The customer's workload id: a lower-case uuid.
+    const DB: &str = "0a1b2c3d-0000-4000-8000-000000000001";
 
     /// A tenant network name the policy covers: the prefix and a 32-byte account in hex.
     const TENANT_NET: &str = concat!(
@@ -23022,11 +23020,14 @@ mod run_as_config_tests {
     /// network. Set only through the managed database's spec.
     fn database_on_tenant_network(workload: &str) -> ContainerSpec {
         let mut spec = spec(Some("managed-postgres"), None);
-        let uuid = workload.strip_prefix("pgdb-").unwrap_or(workload);
+        spec.labels.insert(
+            "openinfra.workload".to_string(),
+            "pgdb-ffffffff-0000-4000-8000-00000000000f".to_string(),
+        );
         spec.labels
-            .insert("openinfra.workload".to_string(), workload.to_string());
+            .insert(DATABASE_NAME_LABEL.to_string(), workload.to_string());
         spec.network = Some(TenantNetwork::named(TENANT_NET));
-        spec.network_alias = Some(format!("{uuid}.{DATABASE_ALIAS_SUFFIX}"));
+        spec.network_alias = Some(format!("{workload}.{DATABASE_ALIAS_SUFFIX}"));
         spec
     }
 
@@ -23115,9 +23116,9 @@ mod run_as_config_tests {
                 .unwrap()
                 .insert("openinfra.kind".to_string(), "workload".to_string());
         }));
-        // No workload label to compute the expected alias from.
+        // No name label to compute the expected alias from.
         assert!(!with(&|c| {
-            c.labels.as_mut().unwrap().remove("openinfra.workload");
+            c.labels.as_mut().unwrap().remove(DATABASE_NAME_LABEL);
         }));
     }
 
@@ -23133,8 +23134,7 @@ mod run_as_config_tests {
             let name = case["name"].as_str().unwrap();
             let workload = case["workload_id"].as_str().unwrap();
             let valid = case["valid"].as_bool().unwrap();
-            let label = format!("pgdb-{workload}");
-            let config = container_config(&database_on_tenant_network(&label), on_tenant());
+            let config = container_config(&database_on_tenant_network(workload), on_tenant());
             assert_eq!(
                 database_alias_matches(&config),
                 valid,

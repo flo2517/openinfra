@@ -71,6 +71,9 @@ use crate::Executor;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDatabaseLease {
     pub lease_id: String,
+    /// The workload id the customer signed in the spec: the database's name on its network is made from it, as
+    /// the name in the customer's certificate is.
+    pub workload_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
     /// The finalized lease's resource hash: the commitment of the whole signed spec, database block
@@ -929,6 +932,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // decided only for a spec that passed them, so nothing is created for a refused spec.
         let database_lease = VerifiedDatabaseLease {
             lease_id: lease_id.to_string(),
+            workload_id: request.workload_id.clone(),
             tenant,
             lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
             resource_hash: lease.resource_hash,
