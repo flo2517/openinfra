@@ -87,7 +87,7 @@ chain_spec_path="$test_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$(blockchain_node_peer_id)" \
   || fail "chain spec export failed"
 "${compose[@]}" stop provider-agent >/dev/null 2>&1 || fail "could not stop the Compose Agent"
-register_cleanup "${compose[@]} start provider-agent >/dev/null 2>&1 || true"
+register_cleanup "docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' start provider-agent >/dev/null 2>&1 || true"
 log_dir="$test_dir/log-agent"
 log_pid_file="$test_dir/log-agent.pid"
 register_cleanup "kill \$(cat '$log_pid_file' 2>/dev/null) >/dev/null 2>&1 || true"
