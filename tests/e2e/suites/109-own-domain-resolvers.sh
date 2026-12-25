@@ -121,7 +121,10 @@ log "suite 109 setup passed: the lease is active"
 # --- the own-domain gateway (step 2): its account, registered; its own intake and its three DNS-over-TLS
 # resolvers, the operators named for the gateway's three resolvers, and its check names.
 own_intake_port=$((28195 + off))
-row_result() { echo "ROW $1 $2: $3"; }
+row_result() {
+  echo "ROW $1 $2: $3"
+  case "$3" in FAIL*) suite_rows_failed=1 ;; esac
+}
 gw9_dir="$stack_dir/gw9"
 mkdir -p "$gw9_dir"
 openssl genpkey -algorithm ed25519 -out "$gw9_dir/gw-key.pem" 2>/dev/null
@@ -164,7 +167,7 @@ declare9_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed
   --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
   --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" || true
 txt9="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare9_out" | head -1)"
-if [[ -n "$txt9" ]]; then
+if [[ -n "$txt9" ]] && grep -q 'gateway answered 204' <<<"$declare9_out"; then
   own_publish_txt "_openinfra.$name." "$txt9" || row_result 1 "name proof" "FAIL: could not publish the record of $name on the resolvers"
   r1_check() {
     local addr port srv out ok=0
@@ -181,7 +184,7 @@ if [[ -n "$txt9" ]]; then
     row_result 1 "name proof" "FAIL: the three resolvers do not answer the record of $name"
   fi
 else
-  row_result 1 "name proof" "FAIL: declare printed no record string: $declare9_out"
+  row_result 1 "name proof" "FAIL: the gateway did not accept the declaration (no 204, or no record string): $(head -c 1500 <<<"$declare9_out")"
 fi
 
 # --- row 2: the CAA refusal, and a name with no record is not proven
@@ -192,13 +195,13 @@ caa_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --c
 if [[ "$caa_rc" != 0 ]] && grep -qF -- "--allow-unrestricted-caa" <<<"$caa_out"; then
   row_result 2 "CAA refusal" "PASS: a name with no CAA record is refused without --allow-unrestricted-caa"
 else
-  row_result 2 "CAA refusal" "FAIL: rc=$caa_rc, output: $(head -c 300 <<<"$caa_out")"
+  row_result 2 "CAA refusal" "FAIL: rc=$caa_rc, output: $(head -c 1500 <<<"$caa_out")"
 fi
 unproven_out="$(kdig +tls +tls-ca="$own_ca_file" +tls-hostname="${own_server_names[0]}" "@${own_dot_addrs[0]%:*}" -p "${own_dot_addrs[0]#*:}" "_openinfra.other.$zone" TXT +dnssec 2>&1 || true)"
 if ! grep -q 'v=oi4' <<<"$unproven_out" && grep -q 'status: NXDOMAIN\|ANSWER: 0' <<<"$unproven_out"; then
   row_result 2 "no record" "PASS: other.$zone has no record on DNS, so it is not proven"
 else
-  row_result 2 "no record" "FAIL: DNS answer: $(head -c 300 <<<"$unproven_out")"
+  row_result 2 "no record" "FAIL: DNS answer: $(head -c 1500 <<<"$unproven_out")"
 fi
 
 # --- row 3: the customer's TLS page through the gateway, by its name (the gateway passes TLS through)
@@ -224,7 +227,7 @@ declare9() {
 }
 renew_out="$(declare9 $((expiry9 + 300)))" && renew_rc=0 || renew_rc=$?
 txt_renew="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$renew_out" | head -1)"
-if [[ "$renew_rc" == 0 && -n "$txt_renew" ]]; then
+if [[ "$renew_rc" == 0 && -n "$txt_renew" ]] && grep -q 'gateway answered 204' <<<"$renew_out"; then
   own_publish_txt "_openinfra.$name." "$txt_renew" || row_result 4 renewal "FAIL: could not publish the renewed record of $name"
   if wait_until 150 5 "the TLS page after the renewal" tls_page_ok; then
     row_result 4 renewal "PASS: renewed to a later expiry (record $txt_renew); the page still answers"
@@ -232,7 +235,7 @@ if [[ "$renew_rc" == 0 && -n "$txt_renew" ]]; then
     row_result 4 renewal "FAIL: the page after the renewal is '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
   fi
 else
-  row_result 4 renewal "FAIL: declare rc=$renew_rc, output: $(head -c 300 <<<"$renew_out")"
+  row_result 4 renewal "FAIL: declare rc=$renew_rc, output: $(head -c 1500 <<<"$renew_out")"
 fi
 
 # --- row 5: two leases for one name, one customer. A second replica group of the same tenant (its own
@@ -256,7 +259,7 @@ r5_group_rc=$?
 set -e
 lease2="$(sed -n 's/^lease: *replica 0 -> \([0-9]*\).*/\1/p' "$r5_group_out" | head -1)"
 if [[ "$r5_group_rc" != 0 || ! "$lease2" =~ ^[0-9]+$ || "$lease2" == "$lease" ]]; then
-  row_result 5 "two leases" "FAIL: the second lease was not scheduled (rc=$r5_group_rc): $(head -c 300 "$r5_group_out")"
+  row_result 5 "two leases" "FAIL: the second lease was not scheduled (rc=$r5_group_rc): $(head -c 1500 "$r5_group_out")"
 else
   "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease2" \
     --provider "$agent_account" --max-charge 300 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
@@ -275,8 +278,8 @@ else
     --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
     --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" && l2_rc=0 || l2_rc=$?
   txt_l2="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare_l2_out" | head -1)"
-  if [[ "$l2_rc" != 0 || -z "$txt_l2" ]]; then
-    row_result 5 "two leases" "FAIL: declare on lease $lease2 rc=$l2_rc: $(head -c 300 <<<"$declare_l2_out")"
+  if [[ "$l2_rc" != 0 || -z "$txt_l2" ]] || ! grep -q 'gateway answered 204' <<<"$declare_l2_out"; then
+    row_result 5 "two leases" "FAIL: declare on lease $lease2 rc=$l2_rc: $(head -c 1500 <<<"$declare_l2_out")"
   else
     own_publish_txt "_openinfra.$name." "$txt_l2" || row_result 5 "two leases" "FAIL: could not publish the second record of $name"
     if ! wait_until 150 5 "the page through both leases" tls_page_ok; then
@@ -315,7 +318,7 @@ while True:
       if [[ -z "$dn113_line" ]]; then
         row_result 5 "two leases" "FAIL: with lease 2 silent the page did not come from lease 1 within the budget (body '$tls_body')"
       elif [[ "$wd2_rc" != 0 ]]; then
-        row_result 5 "two leases" "FAIL: withdrawing lease $lease2 failed (rc=$wd2_rc): $(head -c 300 <<<"$wd2_out")"
+        row_result 5 "two leases" "FAIL: withdrawing lease $lease2 failed (rc=$wd2_rc): $(head -c 1500 <<<"$wd2_out")"
       elif ! wait_until 150 5 "the page through lease 1 after lease 2 is withdrawn" tls_page_ok; then
         row_result 5 "two leases" "FAIL: after lease 2 is withdrawn the page is not served by lease 1 ('$tls_body')"
       else
@@ -349,5 +352,8 @@ if [[ "$wd_rc" == 0 ]] && wait_until 150 5 "the page of $own_tls_name to be gone
     row_result 6 withdrawal "FAIL: the page is back after the gateway restart: '$tls_body'"
   fi
 else
-  row_result 6 withdrawal "FAIL: withdraw-lease rc=$wd_rc: $(head -c 300 <<<"$wd_out"); the page body is '$tls_body'"
+  row_result 6 withdrawal "FAIL: withdraw-lease rc=$wd_rc: $(head -c 1500 <<<"$wd_out"); the page body is '$tls_body'"
+fi
+if [[ "${suite_rows_failed:-0}" == 1 ]]; then
+  fail "one or more rows failed (see the ROW lines above)"
 fi
