@@ -347,6 +347,16 @@ mod tests {
             }
         }
         eprintln!("VH80DIAG {label}: processes under 61210 listed: {seen}");
+        for f in ["child.err", "child.out"] {
+            let text =
+                std::fs::read_to_string(dir.join(f)).unwrap_or_else(|e| format!("unreadable: {e}"));
+            eprintln!("VH80DIAG {label}: {f} = {text:?}");
+        }
+        eprintln!(
+            "VH80DIAG {label}: dir listing: {:?}",
+            std::fs::read_dir(dir)
+                .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
     }
 
     fn spawn_vmm(dir: &std::path::Path) -> std::process::Child {
@@ -356,9 +366,21 @@ mod tests {
         let vmm = dir.join("cloud-hypervisor");
         std::fs::copy("/bin/sleep", &vmm).expect("copy");
         std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let err = std::fs::File::create(dir.join("child.err")).expect("err file");
+        let out = std::fs::File::create(dir.join("child.out")).expect("out file");
+        eprintln!(
+            "VH80DIAG sleep binary: {:?}",
+            std::fs::metadata("/bin/sleep").map(|m| (m.len(), m.mode()))
+        );
+        eprintln!(
+            "VH80DIAG copy: {:?}",
+            std::fs::metadata(&vmm).map(|m| (m.len(), m.mode(), m.uid()))
+        );
         Command::new(&vmm)
             .arg("300")
             .uid(VM_UID)
+            .stderr(err)
+            .stdout(out)
             .spawn()
             .expect("spawn the VMM")
     }
