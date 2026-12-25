@@ -17,8 +17,10 @@ import (
 // its Agent listens, the provider's account and the finalized composite key the
 // proof is checked against (GP4: the key comes from chain state, not the Agent).
 type Target struct {
-	Endpoint string
-	Port     uint16 // P: the host port the Agent published for the lease (the record's port)
+	// Rotations is the counter of the provider's key in force, read at the same head as Key. The statement must carry it.
+	Rotations uint64
+	Endpoint  string
+	Port      uint16 // P: the host port the Agent published for the lease (the record's port)
 	// ContainerPort is C, the record's container_port (version 2). Zero for a version 1
 	// record, which names no container and so routes to nothing (ADR-069 Amendment 5 §4).
 	ContainerPort uint16
@@ -414,6 +416,7 @@ func (b *RouteBuilder) challenge(lease uint64, t Target, view FinalizedView) (Ch
 		Nonce:              nonce,
 		Genesis:            t.Genesis,
 		Account:            t.Account,
+		Rotations:          t.Rotations,
 		Lease:              lease,
 		FinalizedBlock:     view.Number,
 		FinalizedBlockHash: view.Hash,

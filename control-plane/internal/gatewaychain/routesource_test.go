@@ -30,6 +30,11 @@ func (f *fakeRouteChain) FinalizedLeaseFactsAt(_ context.Context, _ string, leas
 	return l, ok, f.chainErr
 }
 
+// RotationsAt: the fixtures never rotate a key, so the counter is 0.
+func (f *fakeRouteChain) RotationsAt(_ context.Context, _ string, _ [32]byte) (uint64, error) {
+	return 0, nil
+}
+
 func (f *fakeRouteChain) PresentKeyAt(_ context.Context, _ string, account [32]byte) ([32]byte, error) {
 	if k, ok := f.present[account]; ok {
 		return k, nil

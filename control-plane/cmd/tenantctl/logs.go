@@ -103,27 +103,34 @@ func runLogs(args []string) error {
 	if !found {
 		return fmt.Errorf("lease %d is not on this chain", *leaseID)
 	}
-	chainKey, found, err := client.ProviderEd25519(ctx, lease.Provider)
+	_, found, err = client.ProviderEd25519(ctx, lease.Provider)
 	if err != nil {
 		return fmt.Errorf("read the provider's key: %w", err)
 	}
 	if !found {
 		return fmt.Errorf("provider of lease %d is not registered on this chain", *leaseID)
 	}
+	inForce, err := client.KeyInForce(ctx, lease.Provider)
+	if err != nil {
+		return fmt.Errorf("read the provider's key in force: %w", err)
+	}
 
 	statementBlob, err := os.ReadFile(*statementPath)
 	if err != nil {
 		return fmt.Errorf("read the key statement: %w", err)
 	}
-	statement, err := providerkey.Decode(statementBlob)
+	statement, err := providerkey.DecodeV2(statementBlob)
 	if err != nil {
 		return err
 	}
-	composite, err := providerkey.Verify(statement, chainKey, genesis)
+	composite, err := providerkey.VerifyV2(statement, inForce, genesis, lease.Provider)
 	if err != nil {
 		return fmt.Errorf("key statement: %w", err)
 	}
 	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
+		if errors.Is(err, providerkey.ErrPinChanged) && inForce.Rotations > 0 {
+			return fmt.Errorf("the provider rotated its key, counter %d; pass the accept-changed-key flag only if you accept it: %w", inForce.Rotations, err)
+		}
 		return err
 	}
 

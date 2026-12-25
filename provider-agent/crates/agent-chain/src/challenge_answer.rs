@@ -14,9 +14,10 @@ use agent_core::challenge_gate::{
 };
 use agent_core::composite::CompositeKeyPair;
 use agent_core::endpoint_proof::{self, Challenge};
-use agent_core::provider_key_statement::sign_statement;
+use agent_core::provider_key_statement::sign_statement_v2;
 
 use crate::gateway_registry::read_gateway_entry;
+use crate::rotation::{present_key, rotations_of};
 use crate::relay_link::ChallengeAnswerer;
 use crate::verifier::ChainVerifier;
 
@@ -165,7 +166,16 @@ impl ChallengeAnswerer for GatewayChallenges {
         if !admitted {
             return None;
         }
-        sign_statement(&self.key, &self.genesis).ok()
+        // Version 2 binds the account and the counter. Both are read with the key in force at one finalized
+        // head. An Agent that holds a key the chain no longer has in force has no statement to give.
+        let chain = self.chain.as_ref()?;
+        let own: [u8; 32] = self.key.public_key().get(..32)?.try_into().ok()?;
+        let present = present_key(&**chain, &self.account).await.ok()?;
+        if present != own {
+            return None;
+        }
+        let rotations = rotations_of(&**chain, &self.account).await.ok()?;
+        sign_statement_v2(&self.key, &self.genesis, &self.account, rotations).ok()
     }
 
     async fn answer(
@@ -404,7 +414,7 @@ mod tests {
 mod statement_tests {
     use super::*;
     use agent_core::composite::ParamSet;
-    use agent_core::provider_key_statement::{statement_len, verify_statement};
+    use agent_core::provider_key_statement::{statement_v2_len, verify_statement_v2};
     use ed25519_dalek::{Signature, SigningKey, Verifier};
 
     const VECTOR: &str = include_str!(
@@ -423,16 +433,17 @@ mod statement_tests {
     fn the_vector_statement_has_the_fixed_length_binds_the_genesis_and_verifies() {
         let v = vector();
         let statement = field(&v, "statement_hex");
-        assert_eq!(statement.len(), statement_len());
-        assert_eq!(statement.len(), 5389);
-        assert_eq!(&statement[..32], field(&v, "genesis_hex").as_slice());
+        assert_eq!(statement.len(), statement_v2_len());
+        assert_eq!(statement.len(), 5433);
+        // Version word (4), then genesis (32), account (32), counter (8).
+        assert_eq!(&statement[4..36], field(&v, "genesis_hex").as_slice());
+        assert_eq!(&statement[36..68], field(&v, "account_hex").as_slice());
         let key =
             CompositeKeyPair::from_seed(ParamSet::Composite65, &field(&v, "provider_seed_hex"))
                 .expect("the vector's provider seed");
-        assert_eq!(
-            verify_statement(&statement).expect("the vector verifies"),
-            key.public_key()
-        );
+        let parts = verify_statement_v2(&statement).expect("the vector verifies");
+        assert_eq!(parts.public, key.public_key());
+        assert_eq!(parts.rotations, v["rotations"].as_u64().expect("a counter"));
     }
 
     #[test]
@@ -458,7 +469,7 @@ mod statement_tests {
     fn the_vector_reply_is_a_length_then_the_statement() {
         let v = vector();
         let reply = field(&v, "reply_hex");
-        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]) as usize, 5389);
+        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]) as usize, 5433);
         assert_eq!(&reply[2..], field(&v, "statement_hex").as_slice());
     }
 
@@ -530,5 +541,139 @@ mod statement_tests {
             !statement_expiry_ok(161, 100),
             "an expiry more than 60 s ahead is refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod chain_statement_tests {
+    use super::*;
+    use crate::codec::map_storage_key;
+    use crate::verifier::{ChainError, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo};
+    use agent_core::challenge_gate::{AgentIdentity, DEFAULT_MAX_AGE_BLOCKS};
+    use agent_core::composite::ParamSet;
+    use agent_core::provider_key_statement::verify_statement_v2;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    const GATEWAY: [u8; 32] = [3; 32];
+
+    /// A finalized chain holding only the storage the statement reads.
+    struct KeyChain {
+        storage: HashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for KeyChain {
+        fn source_name(&self) -> &'static str {
+            "statement-test"
+        }
+
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            Ok(FinalizedHead { hash: [7; 32], number: 100 })
+        }
+
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            Ok(RuntimeVersionInfo { spec_version: 14, transaction_version: 7 })
+        }
+
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            Ok(LagStatus {
+                finalized: FinalizedHead { hash: [7; 32], number: 100 },
+                announced: None,
+                finalized_head_stale: None,
+            })
+        }
+
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(self.storage.get(key).cloned())
+        }
+
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            Ok(Vec::new())
+        }
+
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            Ok([1; 32])
+        }
+
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            Ok(0)
+        }
+
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            Err(ChainError::Source("the statement test submits nothing".to_owned()))
+        }
+
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            ExpectedRuntimeVersion { spec_version: 14, transaction_version: 7 }
+        }
+
+        fn max_finality_lag(&self) -> u64 {
+            20
+        }
+
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    /// A chain where `account` has `present` in force after `rotations` changes.
+    fn chain_with(account: [u8; 32], present: [u8; 32], rotations: u32) -> Arc<dyn ChainVerifier> {
+        let mut storage = HashMap::new();
+        storage.insert(map_storage_key("Keys", "CurrentKey", &account), present.to_vec());
+        storage.insert(map_storage_key("Keys", "Rotations", &account), rotations.to_le_bytes().to_vec());
+        Arc::new(KeyChain { storage })
+    }
+
+    fn answerer(chain: Option<Arc<dyn ChainVerifier>>) -> GatewayChallenges {
+        let gate = ChallengeGate::new(
+            AgentIdentity {
+                genesis: [1; 32],
+                account: [2; 32],
+                address: "192.0.2.10:40001".into(),
+                leases: HashSet::from([5]),
+            },
+            0,
+            10,
+            100,
+            DEFAULT_MAX_AGE_BLOCKS,
+            Duration::from_secs(60),
+        );
+        let key = CompositeKeyPair::from_seed(ParamSet::Composite65, &[7u8; 64]).unwrap();
+        GatewayChallenges::new(gate, key, [1; 32], [2; 32], chain)
+    }
+
+    fn own_ed25519() -> [u8; 32] {
+        let key = CompositeKeyPair::from_seed(ParamSet::Composite65, &[7u8; 64]).unwrap();
+        key.public_key()[..32].try_into().unwrap()
+    }
+
+    fn expires() -> u64 {
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        wall + 30
+    }
+
+    #[tokio::test]
+    async fn a_statement_carries_the_account_and_the_counter_in_force() {
+        let answer = answerer(Some(chain_with([2; 32], own_ed25519(), 3)));
+        let statement = answer.statement(5, GATEWAY, expires()).await.expect("a statement");
+        let parts = verify_statement_v2(&statement).expect("version 2 verifies");
+        assert_eq!((parts.genesis, parts.account, parts.rotations), ([1; 32], [2; 32], 3));
+    }
+
+    #[tokio::test]
+    async fn a_key_the_chain_no_longer_has_in_force_gets_no_statement() {
+        let answer = answerer(Some(chain_with([2; 32], [9; 32], 1)));
+        assert!(answer.statement(5, GATEWAY, expires()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn without_a_chain_there_is_no_statement() {
+        assert!(answerer(None).statement(5, GATEWAY, expires()).await.is_none());
     }
 }

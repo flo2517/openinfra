@@ -197,9 +197,13 @@ func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number
 	if err != nil {
 		return gateway.Target{}, "", err
 	}
+	rotations, err := s.Base.Chain.RotationsAt(ctx, head, facts.Provider)
+	if err != nil {
+		return gateway.Target{}, "", err
+	}
 	rctx, cancel := context.WithTimeout(ctx, ownRecordTimeout)
 	defer cancel()
-	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, now)
+	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, rotations, now)
 	if !ok {
 		return gateway.Target{}, "no verified endpoint record for the lease", nil
 	}
