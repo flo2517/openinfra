@@ -14,7 +14,7 @@ import (
 )
 
 // hungPeer is a replica that accepts a call and never answers it. It returns the status gRPC gives for a
-// deadline, not context's error, as the real client does (QG108).
+// deadline, not context's error, as the real client does .
 type hungPeer struct {
 	RepairPeer
 	calls atomic.Int32
@@ -32,7 +32,7 @@ func (h *hungPeer) Read(ctx context.Context, q RepairQuery) ([]RepairBody, error
 	return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded")
 }
 
-// QG108 with the real client's status: a hung replica is asked once in a round, not once per sequence, and
+// With the real client's status: a hung replica is asked once in a round, not once per sequence, and
 // the repair still completes with the other three of four answering.
 func TestHungReplicaIsSkippedForTheRound(t *testing.T) {
 	if testing.Short() {

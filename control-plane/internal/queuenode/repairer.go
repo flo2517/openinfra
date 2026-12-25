@@ -239,11 +239,11 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
 	}
-	// QG86: an answer may name a block this replica's own node has not read yet. Wait for the own head to reach
-	// the highest answer, for at most RepairHeadWait; the checker then accepts answers up to two blocks ahead.
-	// QG122: wait only for the W-th lowest answer height, so one replica that signs a height far ahead cannot
-	// make every entry wait. W answers within reach of the own head are enough.
-	target := waitTarget(answers, r.W)
+	// An answer may name a block this replica's own node has not read yet. Wait for the own head to reach the
+	// W-th lowest answer height among the answers for the same entry, for at most RepairHeadWait; the checker
+	// then accepts answers up to two blocks ahead. One replica that signs a height far ahead cannot make every
+	// entry wait, and one that answers another entry or a very old height does not move the wait.
+	target := waitTarget(answers, r.W, head)
 	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
 		select {
 		case <-ctx.Done():
@@ -310,7 +310,7 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 	return errors.New("no listed producer key matches this entry")
 }
 
-// RepairHeadWait bounds the wait for the own head to reach the highest answer (QG86).
+// RepairHeadWait bounds the wait for the own head to reach the wait target.
 const RepairHeadWait = 6 * time.Second
 
 // errSkipped marks a peer that the round no longer asks (QG108).
@@ -356,15 +356,28 @@ func (r *Repairer) verifyAnswer(a queuestore.RepairAnswer, asked [32]byte) (queu
 }
 
 // waitTarget is the height this replica's own head must reach before the answers are judged: the W-th lowest
-// answer height. With fewer than W answers there is nothing to wait for (the round fails on the count).
-func waitTarget(answers []queuestore.RepairAnswer, w int) uint64 {
-	if w <= 0 || len(answers) < w {
+// answer height among the answers that can still count together, that is, that name the same entry and are not
+// too old for this head. Zero when no entry has W such answers: waiting would not change the result.
+func waitTarget(answers []queuestore.RepairAnswer, w int, head uint64) uint64 {
+	if w <= 0 {
 		return 0
 	}
-	heights := make([]uint64, 0, len(answers))
+	byHash := map[[32]byte][]uint64{}
 	for _, a := range answers {
-		heights = append(heights, a.Height)
+		if a.Height < head && head-a.Height > queuestore.RepairWindowBlocks {
+			continue
+		}
+		byHash[a.EntryHash] = append(byHash[a.EntryHash], a.Height)
 	}
-	sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
-	return heights[w-1]
+	var target uint64
+	for _, heights := range byHash {
+		if len(heights) < w {
+			continue
+		}
+		sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+		if target == 0 || heights[w-1] < target {
+			target = heights[w-1]
+		}
+	}
+	return target
 }

@@ -8,18 +8,18 @@ import (
 	"github.com/openinfra/network/internal/queuestore"
 )
 
-// waitTarget is the W-th lowest answer height: one far-ahead answer does not move it (QG122).
+// waitTarget is the W-th lowest answer height: one far-ahead answer does not move it.
 func TestWaitTargetIgnoresOneFarAheadAnswer(t *testing.T) {
 	answers := []queuestore.RepairAnswer{{Height: 1000}, {Height: 1 << 40}, {Height: 1000}, {Height: 1000}}
-	if got := waitTarget(answers, 3); got != 1000 {
+	if got := waitTarget(answers, 3, 998); got != 1000 {
 		t.Fatalf("wait target %d, want 1000 (the third lowest)", got)
 	}
-	if got := waitTarget(answers[:2], 3); got != 0 {
+	if got := waitTarget(answers[:2], 3, 998); got != 0 {
 		t.Fatalf("fewer than W answers gave a target %d, want 0", got)
 	}
 }
 
-// One replica that signs a height far ahead does not make a repair wait for its own head (QG122).
+// One replica that signs a height far ahead does not make a repair wait for its own head.
 func TestFarAheadReplicaDoesNotSlowTheRepair(t *testing.T) {
 	w := newRepairWorld(t, 3)
 	store := newBehindStore(t)
