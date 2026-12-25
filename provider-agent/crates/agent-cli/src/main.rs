@@ -36,7 +36,7 @@ use agent_core::{
     endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
-    AgentConfig, EndpointScope,
+    AgentConfig, ControlPlaneSettings, EndpointScope,
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
@@ -2433,6 +2433,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // to sign for. Each attestation names a lease that is on chain, so without a
     // chain verifier there is nothing to anchor to and nothing is attested.
     // Off by default: the Agent sends nothing new until the flag is set.
+    let silent_portals = event_emit::SilentPortals::default();
     let provider_events = match (
         provider_events_enabled(),
         config.agent.id.clone(),
@@ -2446,6 +2447,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 local_state.clone(),
                 Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
@@ -2453,6 +2455,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 emitter_settings,
             ),
@@ -3641,7 +3644,8 @@ async fn join_with_state(
     let ((channel, join_binding), join_index) =
         connect_control_plane_with_failover(&config, |url| {
             let join_identity = join_identity.clone();
-            async move { connect_control_plane_for_join(&url, dev, join_identity).await }
+            let settings = &config.control_plane;
+            async move { connect_control_plane_for_join(settings, &url, dev, join_identity).await }
         })
         .await?;
     record_endpoint_success(&config, join_index);
@@ -4733,11 +4737,15 @@ async fn report_heartbeat_with_state(
     let identity_override = control_plane_client_identity(state)?;
     // Connected before the payload is built: what it lists depends on whose
     // address answers (ADR-064 Amendment 2).
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let identity_override = identity_override.clone();
-        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-    })
-    .await?;
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let identity_override = identity_override.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, identity_override).await
+            }
+        })
+        .await?;
     let url = with_pool(config, |pool| pool.url(index).map(str::to_owned)).unwrap_or_default();
     let shown = workloads_shown_to(config, &url, state);
     let is_shown = |id: &str| shown.as_ref().is_none_or(|ids| ids.contains(id));
@@ -4919,11 +4927,15 @@ async fn attempt_renewal(
         current.certificate_pem.clone(),
         current.private_key_pem.clone(),
     ));
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let renewal_identity = renewal_identity.clone();
-        async move { connect_control_plane_with_identity(&url, dev, renewal_identity).await }
-    })
-    .await?;
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let renewal_identity = renewal_identity.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, renewal_identity).await
+            }
+        })
+        .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::RenewCertificateRequest {
@@ -5514,6 +5526,7 @@ where
 /// unaffected either way: both cases still need to verify the Control
 /// Plane's own long-lived server identity against the same CA.
 async fn connect_control_plane_with_identity(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
@@ -5542,8 +5555,7 @@ async fn connect_control_plane_with_identity(
                 fs::read(env::var("TLS_KEY_FILE")?)?,
             ),
         };
-        let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-        let domain = env::var("TLS_SERVER_NAME")?;
+        let (ca, domain) = server_trust(settings, endpoint)?;
         connection = connection.tls_config(
             ClientTlsConfig::new()
                 .identity(Identity::from_pem(certificate, private_key))
@@ -5559,6 +5571,22 @@ async fn connect_control_plane_with_identity(
     Ok(connection.connect().await?)
 }
 
+/// The CA and server name an address is checked against: those of its Portal
+/// (ADR-064 Amendment 2), or the one pair of a single Portal.
+fn server_trust(settings: &ControlPlaneSettings, endpoint: &str) -> Result<(Vec<u8>, String)> {
+    const MAX_CA_BYTES: u64 = 64 * 1024;
+    let (name, ca_file) = match settings.portal_trust(endpoint) {
+        Some((name, ca_file)) => (name.to_string(), ca_file),
+        None if settings.portals.is_empty() => (env::var("TLS_SERVER_NAME")?, None),
+        None => anyhow::bail!("{endpoint} belongs to no Portal of control_plane.portals"),
+    };
+    let ca = match ca_file {
+        Some(path) => agent_core::trusted_file::read_trusted(path, MAX_CA_BYTES)?.into_bytes(),
+        None => fs::read(env::var("TLS_CA_FILE")?)?,
+    };
+    Ok((ca, name))
+}
+
 /// The join's connection (ADR-050 stage 1, RFC 9266). Over `https://` it uses
 /// `channel_binding::BoundTlsConnector`, so the exporter value of the
 /// connection carrying BeginJoin and CompleteJoin is available for the
@@ -5567,13 +5595,14 @@ async fn connect_control_plane_with_identity(
 /// only root, the same client identity, TLS 1.3, the ADR-048 crypto provider).
 /// Any other endpoint (plaintext `--dev`) has no TLS session, hence no binding.
 async fn connect_control_plane_for_join(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
 ) -> Result<(Channel, Option<channel_binding::BindingCell>)> {
     if !endpoint.starts_with("https://") {
         return Ok((
-            connect_control_plane_with_identity(endpoint, dev, identity_override).await?,
+            connect_control_plane_with_identity(settings, endpoint, dev, identity_override).await?,
             None,
         ));
     }
@@ -5586,11 +5615,10 @@ async fn connect_control_plane_for_join(
             fs::read(env::var("TLS_KEY_FILE")?)?,
         ),
     };
-    let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-    let domain = env::var("TLS_SERVER_NAME")?;
+    let (ca, domain) = server_trust(settings, endpoint)?;
     let config = channel_binding::client_config(&ca, &certificate, &private_key)?;
     let server_name = rustls::pki_types::ServerName::try_from(domain)
-        .map_err(|error| anyhow::anyhow!("TLS_SERVER_NAME is not a valid server name: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("not a valid server name: {error}"))?;
     let connector = channel_binding::BoundTlsConnector::new(Arc::new(config), server_name);
     let binding = connector.binding();
     // The connector does the TLS itself, so tonic is given an `http://` URI
@@ -6427,17 +6455,21 @@ mod tests {
 
     #[tokio::test]
     async fn plaintext_endpoint_requires_dev_mode() {
-        let error = connect_control_plane_with_identity("http://127.0.0.1:50051", false, None)
-            .await
-            .expect_err("plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://127.0.0.1:50051", false, None)
+                .await
+                .expect_err("plaintext must be rejected");
         assert!(error.to_string().contains("require --dev"));
     }
 
     #[tokio::test]
     async fn plaintext_endpoint_rejects_non_loopback() {
-        let error = connect_control_plane_with_identity("http://192.0.2.1:50051", true, None)
-            .await
-            .expect_err("non-loopback plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://192.0.2.1:50051", true, None)
+                .await
+                .expect_err("non-loopback plaintext must be rejected");
         assert!(error.to_string().contains("loopback"));
     }
 

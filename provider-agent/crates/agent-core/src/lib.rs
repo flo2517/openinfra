@@ -585,12 +585,44 @@ impl ControlPlaneSettings {
             .map_or(EndpointScope::Nothing, EndpointScope::Account)
     }
 
-    /// With `portals`, each endpoint belongs to exactly one of them.
+    /// The server name and CA file of the Portal an endpoint belongs to.
+    /// `None` without `portals`, or for an endpoint of none.
+    pub fn portal_trust(&self, url: &str) -> Option<(&str, Option<&std::path::Path>)> {
+        let group = self
+            .portals
+            .iter()
+            .find(|group| group.endpoints.iter().any(|named| named == url))?;
+        Some((group.server_name.as_deref()?, group.ca_file.as_deref()))
+    }
+
+    /// With `portals`, each endpoint belongs to exactly one of them, and each
+    /// Portal's certificate carries a name of its own: one that is valid for
+    /// its Portal is then refused on another's address.
     fn validate_ties(&self) -> Result<(), String> {
         if self.portals.is_empty() {
             return Ok(());
         }
         let endpoints = self.endpoint_list();
+        let mut names: Vec<String> = Vec::new();
+        for group in self
+            .portals
+            .iter()
+            .filter(|group| !group.endpoints.is_empty())
+        {
+            let name = group.server_name.as_deref().unwrap_or_default().trim();
+            if name.is_empty() {
+                return Err(
+                    "control_plane.portals: a group with endpoints needs server_name".into(),
+                );
+            }
+            let name = name.to_ascii_lowercase();
+            if names.contains(&name) {
+                return Err(format!(
+                    "control_plane.portals: two groups have the server_name {name}"
+                ));
+            }
+            names.push(name);
+        }
         let mut tied: Vec<&String> = Vec::new();
         for url in self.portals.iter().flat_map(|group| &group.endpoints) {
             if !endpoints.contains(url) {
@@ -1480,6 +1512,8 @@ mod control_plane_settings_tests {
             account: hex::encode([account; 32]),
             keys: vec![hex::encode([account + 10; 32])],
             endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
         };
         let mut s = settings("", &[a, b]);
         assert_eq!(s.endpoint_scope(a), EndpointScope::Everything);
@@ -1489,6 +1523,20 @@ mod control_plane_settings_tests {
         assert_eq!(s.endpoint_scope(a), EndpointScope::Account([1; 32]));
         assert_eq!(s.endpoint_scope(b), EndpointScope::Account([2; 32]));
         assert_eq!(s.endpoint_scope("https://x:1"), EndpointScope::Nothing);
+
+        assert_eq!(s.portal_trust(a), Some(("cp-1", None)));
+        assert_eq!(s.portal_trust(b), Some(("cp-2", None)));
+        assert_eq!(s.portal_trust("https://x:1"), None);
+
+        // Each group with endpoints has a server name of its own.
+        let mut unnamed = group(2, &[b]);
+        unnamed.server_name = None;
+        let mut same = group(2, &[b]);
+        same.server_name = Some("CP-1".to_string());
+        for second in [unnamed, same] {
+            s.portals = vec![group(1, &[a]), second];
+            assert!(s.validate().is_err(), "{:?}", s.portals);
+        }
 
         // A Portal the Agent never contacts names no endpoint.
         s.portals = vec![group(1, &[a, b]), group(2, &[])];

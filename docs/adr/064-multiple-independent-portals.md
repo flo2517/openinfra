@@ -198,6 +198,8 @@ A deployment mounts only volumes that carry its own lease's consumer. This holds
 - The mark that forbids a later deployment of a stopped workload belongs to the pair of lease and workload, not to the workload id alone. With VM workloads switched on, the lease is kept beside the VM's name; until that is built, the Agent refuses to start with several groups and VM workloads on.
 - With several groups, the Agent refuses to start in `chain_mode: off`, or when one key or account is in two groups.
 - **A Portal learns of its own workloads only.** `GetWorkloadStatus` and `GetUsageSummary` follow the same rule. Each group also names its Control Plane addresses among `control_plane.endpoints`, each address in exactly one group. A heartbeat lists only the workloads of the account whose address receives it, and a workload's provider events go to its own account's addresses; a workload with no known consumer, or of no group's account, is listed and sent nowhere. The Agent still heartbeats one address at a time.
+- A group with addresses names the server name their certificate must carry, different from every other group's, and may name the CA that signs it. A certificate that is valid for one Portal is then refused on another's address.
+- A Portal that does not answer a provider event is left alone for a minute, and its entries wait, so that the others' are not held behind it.
 - What a group needs is checked again each time the file is read. Changing between a flat list and groups, or giving an address to another group, needs a restart.
 - **One Portal is unchanged.** A flat list of keys with no account named, as today, is one Portal and keeps the behaviour of Amendment 1.
 

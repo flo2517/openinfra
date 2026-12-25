@@ -15,8 +15,9 @@ use agent_api::providerevents::{
 use agent_core::{local_state::LocalState, AgentConfig, EndpointScope};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// How long one call waits for the Control Plane's answer. Without it, a
 /// Control Plane that keeps the connection open and never answers would hold
@@ -58,18 +59,53 @@ fn entry_account(
     }
 }
 
-/// With several Portals, one that cannot be reached parks its own entries, so
-/// that the others' are not held behind them.
-fn parked_when_grouped<T>(account: Option<[u8; 32]>, result: Result<T>) -> Result<T> {
-    result.map_err(|error| {
-        let refused = error.downcast_ref::<HealableRefusal>().is_some()
-            || error.downcast_ref::<PermanentRefusal>().is_some();
-        if account.is_none() || refused {
-            error
-        } else {
-            anyhow::Error::new(HealableRefusal(format!("{error:#}")))
+/// How long a Portal that did not answer is left alone.
+const SILENT_PORTAL_PAUSE: Duration = Duration::from_secs(60);
+
+/// With several Portals: those that did not answer. Their entries are parked at
+/// once meanwhile, so that each does not cost the one event worker a time-out
+/// that the other Portals' entries would wait behind.
+#[derive(Clone, Default)]
+pub struct SilentPortals(Arc<Mutex<HashMap<[u8; 32], Instant>>>);
+
+impl SilentPortals {
+    fn accounts(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check(&self, account: Option<[u8; 32]>, now: Instant) -> Result<()> {
+        let silent = account.is_some_and(|account| {
+            self.accounts()
+                .get(&account)
+                .is_some_and(|since| now.saturating_duration_since(*since) < SILENT_PORTAL_PAUSE)
+        });
+        if silent {
+            return Err(anyhow::Error::new(HealableRefusal(
+                "this workload's Portal did not answer a moment ago".to_string(),
+            )));
         }
-    })
+        Ok(())
+    }
+
+    /// With several Portals, one that cannot be reached parks its own entries,
+    /// so that the others' are not held behind them.
+    fn settle<T>(&self, account: Option<[u8; 32]>, result: Result<T>, now: Instant) -> Result<T> {
+        let Some(account) = account else {
+            return result;
+        };
+        let unanswered = result.as_ref().err().is_some_and(|error| {
+            error.downcast_ref::<HealableRefusal>().is_none()
+                && error.downcast_ref::<PermanentRefusal>().is_none()
+        });
+        if !unanswered {
+            self.accounts().remove(&account);
+            return result;
+        }
+        self.accounts().insert(account, now);
+        result.map_err(|error| anyhow::Error::new(HealableRefusal(format!("{error:#}"))))
+    }
 }
 
 fn with_deadline<T>(message: T, deadline: Duration) -> tonic::Request<T> {
@@ -86,6 +122,7 @@ pub struct ControlPlaneSubmitter {
     /// The issued leaf certificate lives here, the same source the heartbeat
     /// path uses for its mTLS identity.
     pub state: Arc<LocalState>,
+    pub silent: SilentPortals,
 }
 
 #[async_trait]
@@ -99,16 +136,18 @@ impl EventSubmitter for ControlPlaneSubmitter {
             .context("provider is not joined; no provider id to submit under")?;
         let dev = self.dev;
         let account = entry_account(&self.config, &self.state, &envelope.subject_id)?;
+        self.silent.check(account, Instant::now())?;
         let identity_override = control_plane_client_identity(&self.state)?;
         let sent = async {
-            let (channel, _index) =
-                connect_control_plane_of(&self.config, account, |url| {
-                    let identity_override = identity_override.clone();
-                    async move {
-                        connect_control_plane_with_identity(&url, dev, identity_override).await
-                    }
-                })
-                .await?;
+            let (channel, _index) = connect_control_plane_of(&self.config, account, |url| {
+                let identity_override = identity_override.clone();
+                let settings = &self.config.control_plane;
+                async move {
+                    connect_control_plane_with_identity(settings, &url, dev, identity_override)
+                        .await
+                }
+            })
+            .await?;
             let mut client =
                 controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(
                     channel,
@@ -116,7 +155,7 @@ impl EventSubmitter for ControlPlaneSubmitter {
             submit_envelope(&mut client, &provider_id, envelope, EVENT_CALL_DEADLINE).await
         }
         .await;
-        let event_id = parked_when_grouped(account, sent)?;
+        let event_id = self.silent.settle(account, sent, Instant::now())?;
         tracing::debug!(event_id = %event_id, "provider event accepted");
         Ok(())
     }
@@ -128,13 +167,16 @@ pub struct ControlPlaneHeadSource {
     pub config: AgentConfig,
     pub dev: bool,
     pub state: Arc<LocalState>,
+    pub silent: SilentPortals,
 }
 
 #[async_trait]
 impl ProviderHeadSource for ControlPlaneHeadSource {
     async fn stored_head(&self, subject_id: &[u8]) -> Result<Option<sharedv1::EventEnvelope>> {
         let account = entry_account(&self.config, &self.state, subject_id)?;
-        parked_when_grouped(account, self.read_head(account, subject_id).await)
+        self.silent.check(account, Instant::now())?;
+        let head = self.read_head(account, subject_id).await;
+        self.silent.settle(account, head, Instant::now())
     }
 }
 
@@ -154,7 +196,10 @@ impl ControlPlaneHeadSource {
         let identity_override = control_plane_client_identity(&self.state)?;
         let (channel, _index) = connect_control_plane_of(&self.config, account, |url| {
             let identity_override = identity_override.clone();
-            async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
+            let settings = &self.config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, identity_override).await
+            }
         })
         .await?;
         let mut client =
@@ -384,6 +429,8 @@ mod portal_tests {
             account: hex::encode([account; 32]),
             keys: vec![hex::encode([account + 10; 32])],
             endpoints: vec![url.to_string()],
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
         };
         config.control_plane.portals = vec![group(1, a), group(2, b)];
         let shown = |url| {
@@ -416,15 +463,27 @@ mod portal_tests {
     }
 
     #[test]
-    fn with_several_portals_an_unreachable_one_parks_its_own_entries_only() {
+    fn with_several_portals_a_silent_one_parks_its_own_entries_only() {
+        let silent = SilentPortals::default();
+        let now = Instant::now();
         let failed = || Err::<(), _>(anyhow::anyhow!("unreachable"));
         let parked = |error: anyhow::Error| error.downcast_ref::<HealableRefusal>().is_some();
-        assert!(!parked(parked_when_grouped(None, failed()).unwrap_err()));
-        assert!(parked(
-            parked_when_grouped(Some([1; 32]), failed()).unwrap_err()
-        ));
+        let (a, b) = (Some([1; 32]), Some([2; 32]));
+
+        // One Portal: a transport failure is retried in place, as before.
+        assert!(!parked(silent.settle(None, failed(), now).unwrap_err()));
+        assert!(silent.check(None, now).is_ok());
+
+        // Several: it parks, and that Portal alone is left alone for a while.
+        assert!(parked(silent.settle(a, failed(), now).unwrap_err()));
+        assert!(parked(silent.check(a, now).unwrap_err()));
+        assert!(silent.check(b, now).is_ok());
+        assert!(silent.check(a, now + SILENT_PORTAL_PAUSE).is_ok());
+
+        // A refusal is an answer: it is kept as it is, and ends the pause.
         let refused = Err::<(), _>(anyhow::Error::new(PermanentRefusal("taken".to_string())));
-        let kept = parked_when_grouped(Some([1; 32]), refused).unwrap_err();
+        let kept = silent.settle(a, refused, now).unwrap_err();
         assert!(kept.downcast_ref::<PermanentRefusal>().is_some());
+        assert!(silent.check(a, now).is_ok());
     }
 }

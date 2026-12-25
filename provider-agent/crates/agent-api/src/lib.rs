@@ -2908,6 +2908,8 @@ mod tests {
             account: hex::encode(account),
             keys: vec![hex::encode(key)],
             endpoints: Vec::new(),
+            server_name: None,
+            ca_file: None,
         };
         let keys = PortalKeys::load_with_groups(
             &[],
