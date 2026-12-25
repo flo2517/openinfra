@@ -526,6 +526,18 @@ async fn isolation_status() -> String {
     }
 }
 
+/// ADR-058: whether a managed database is held here (a database record or a retained volume). Fails
+/// closed: when the state cannot be read, the maintenance is kept on.
+fn database_records_held(local_state: &LocalState) -> bool {
+    local_state.workloads().map_or(true, |records| {
+        records
+            .iter()
+            .any(|record| record.workload_id.starts_with("pgdb-"))
+    }) || local_state.volume_retentions().map_or(true, |entries| {
+        entries.iter().any(|(id, _)| id.starts_with("pgdb-"))
+    })
+}
+
 /// ADR-058: the prerequisites the managed database path relies on that the Agent can check itself.
 /// The chain reader is present by construction (the admission takes a verifier).
 async fn database_prerequisites_missing(secrets_dir: &std::path::Path) -> Vec<&'static str> {
@@ -1845,14 +1857,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 .ok()
                 .as_deref(),
         );
-        // ADR-058: the maintenance also runs for a held database with the switch off (fail closed on a read error).
-        let held = local_state.workloads().map_or(true, |records| {
-            records
-                .iter()
-                .any(|record| record.workload_id.starts_with("pgdb-"))
-        }) || local_state.volume_retentions().map_or(true, |entries| {
-            entries.iter().any(|(id, _)| id.starts_with("pgdb-"))
-        });
+        // ADR-058: the maintenance also runs for a held database with the switch off.
+        let held = database_records_held(&local_state);
         if agent_pgdb::epoch_source::database_maintenance_runs(switch, held) {
             match verifier.signing_genesis_hash().await {
                 Ok(genesis) => {
@@ -2885,15 +2891,19 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
                     );
-                    // Managed databases (ADR-058, ADR-075): off by default. Only with the switch
-                    // OPENINFRA_AGENT_MANAGED_DATABASES on is the admission built; without it the delivery
-                    // refuses a database block exactly as before.
-                    if agent_pgdb::epoch_source::managed_databases_switch(
+                    // Managed databases (ADR-058, ADR-075): off by default. With the switch on, new databases
+                    // are admitted (behind the prerequisite gate). With it off, no new one is admitted, but a
+                    // held database keeps its maintenance: the fence, the start loop and the erase run.
+                    let switch = agent_pgdb::epoch_source::managed_databases_switch(
                         std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
                             .ok()
                             .as_deref(),
+                    );
+                    if agent_pgdb::epoch_source::database_maintenance_runs(
+                        switch,
+                        database_records_held(&local_state),
                     ) {
-                        let admission = managed_database_admission(
+                        match managed_database_admission(
                             Arc::clone(&managed_operations),
                             Arc::clone(&managed_executor),
                             &config.executor,
@@ -2903,12 +2913,23 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             pause_gate.clone(),
                             Arc::clone(&epoch_board),
                         )
-                        .await?;
-                        handler = handler.with_database_admission(admission);
-                        warn!(
-                            "managed databases are ON and experimental: a database does not survive a \
-                             host reboot in this build, because its encrypted copy is not in it yet"
-                        );
+                        .await
+                        {
+                            Ok(admission) if switch => {
+                                handler = handler.with_database_admission(admission);
+                                warn!(
+                                    "managed databases are ON and experimental: a database does not survive a \
+                                     host reboot in this build, because its encrypted copy is not in it yet"
+                                );
+                            }
+                            Ok(_) => info!(
+                                "managed databases are off: no new one is admitted; the held ones keep their maintenance"
+                            ),
+                            Err(error) => error!(
+                                %error,
+                                "the managed database path did not start: no new database is admitted, and the held ones are not maintained until this is fixed"
+                            ),
+                        }
                     }
                     // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
                     // attestation switch is on (no emitter, no record).

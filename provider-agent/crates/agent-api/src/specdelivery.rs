@@ -1774,6 +1774,57 @@ mod tests {
         );
     }
 
+    /// ADR-058: an admission that is closed to new databases (a prerequisite is missing).
+    struct ClosedAdmission {
+        admitted: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for ClosedAdmission {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.admitted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(AdmittedDatabase {
+                created_here: true,
+                container_id: "managed-closed".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepting_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_gate_a_closed_gate_refuses_a_new_database_before_anything_is_admitted() {
+        let admission = ClosedAdmission {
+            admitted: std::sync::atomic::AtomicBool::new(false),
+        };
+        let lease = VerifiedDatabaseLease {
+            lease_id: "lease-closed".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x33; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x44; 32],
+        };
+        let block = DatabaseBlock::default();
+        let refused = decide_database_block(Some(&admission), Some(&block), &lease, &[])
+            .await
+            .expect_err("a closed gate must refuse");
+        assert!(refused.contains("prerequisite is missing"), "{refused}");
+        assert!(
+            !admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is admitted while the gate is closed"
+        );
+    }
+
     /// The managed database's admission in the delivery test: it names one container.
     struct FakeAdmission;
 
