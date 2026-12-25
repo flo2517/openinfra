@@ -34,6 +34,10 @@ struct FakeEngine {
     check_exit: std::sync::Mutex<Option<i64>>,
     /// The setup run never exits within its limit while this is set.
     setup_outlives: std::sync::atomic::AtomicBool,
+    /// Setup containers the listing adds to those the fake made: what a crashed Agent left.
+    extra_setup: Mutex<Vec<agent_executor::SetupContainer>>,
+    /// Every container the fake was asked to remove.
+    removed_ids: Mutex<Vec<String>>,
     inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
@@ -288,7 +292,32 @@ impl ContainerEngine for FakeEngine {
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove".into());
+        self.removed_ids.lock().unwrap().push(_id.to_string());
         Ok(())
+    }
+    async fn database_setup_containers(
+        &self,
+    ) -> Result<Vec<agent_executor::SetupContainer>, ExecutorError> {
+        let removed = self.removed_ids.lock().unwrap().clone();
+        let mut found: Vec<agent_executor::SetupContainer> = self
+            .created
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.isolated && s.name.starts_with("openinfra-pgsetup-"))
+            .map(|s| agent_executor::SetupContainer {
+                id: "setup-1".into(),
+                name: s.name.clone(),
+                workload: s
+                    .labels
+                    .get("openinfra.workload")
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+        found.retain(|c| !removed.contains(&c.id));
+        found.extend(self.extra_setup.lock().unwrap().iter().cloned());
+        Ok(found)
     }
     async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         Err(ExecutorError::Engine("not used".into()))
@@ -3557,6 +3586,163 @@ mod caller_tests {
             .iter()
             .filter(|c| c.as_str() == "remove_volume")
             .count()
+    }
+
+    /// The Agent's start after a crash in the middle of a setup: the setup container is still there, its
+    /// record says the setup is unfinished, and its volume holds the data. The leftover is stopped, confirmed,
+    /// and removed. The volume and the record are left as they were.
+    #[tokio::test]
+    async fn a_crash_mid_setup_leaves_a_container_the_start_removes_and_nothing_else() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_outlives.store(true, Ordering::SeqCst);
+        engine.inspect_silent.store(true, Ordering::SeqCst);
+        let st = store("fs11-crash");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-k1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let volumes = engine.volumes.lock().unwrap().clone();
+        let id = crate::database_secret_key(database_key(&tenant, "lease-k1"));
+        // The restart: the Agent can read its containers again and the setup is no longer running.
+        engine.inspect_silent.store(false, Ordering::SeqCst);
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert_eq!(removed, vec!["setup-1".to_string()]);
+        assert_eq!(
+            *engine.volumes.lock().unwrap(),
+            volumes,
+            "the volume is untouched"
+        );
+        assert!(
+            state
+                .setup_record(&id)
+                .unwrap()
+                .is_some_and(|r| !r.complete),
+            "the record is untouched"
+        );
+    }
+
+    /// A setup container with no record of this Agent is left alone.
+    #[tokio::test]
+    async fn a_setup_container_with_no_record_is_left_alone() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let uuid = uuid::Uuid::new_v4();
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "other-1".into(),
+                name: format!("openinfra-pgsetup-{uuid}"),
+                workload: format!("pgdb-{uuid}"),
+            });
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert!(removed.is_empty());
+        assert!(!engine
+            .removed_ids
+            .lock()
+            .unwrap()
+            .contains(&"other-1".to_string()));
+    }
+
+    /// A container whose database completed is not an unfinished setup: it is left alone, and so is one
+    /// whose name does not tie it to its workload.
+    #[tokio::test]
+    async fn a_complete_database_and_a_mismatched_name_are_left_alone() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs11-complete");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-k2",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        let workload = crate::database_secret_key(database_key(&tenant, "lease-k2"));
+        let uuid = database_key(&tenant, "lease-k2").to_string();
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "complete-1".into(),
+                name: format!("openinfra-pgsetup-{uuid}"),
+                workload: workload.clone(),
+            });
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "name-1".into(),
+                name: "openinfra-pgsetup-somethingelse".into(),
+                workload,
+            });
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    /// A setup container that stays running after its stop is kept, and the call refuses.
+    #[tokio::test]
+    async fn a_setup_container_not_confirmed_stopped_is_kept() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let uuid = uuid::Uuid::new_v4();
+        let workload = format!("pgdb-{uuid}");
+        let st = store("fs11-running");
+        let _ = st;
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "stuck-1".into(),
+                name: format!("openinfra-pgsetup-{uuid}"),
+                workload: workload.clone(),
+            });
+        state
+            .note_setup_started(&workload, &TEST_GENESIS, 1)
+            .unwrap();
+        engine.report_running.store(true, Ordering::SeqCst);
+        let result = crate::setup_cleanup::clear_unfinished_setups(&engine, &state).await;
+        match result {
+            Err(PgError::Refused(reason)) => {
+                assert!(reason.contains("confirmed stopped"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|v| v.len())),
+        }
+        assert!(!engine
+            .removed_ids
+            .lock()
+            .unwrap()
+            .contains(&"stuck-1".to_string()));
     }
 
     /// FS12: data with no record that names it is kept. A placement with a new state never creates over it.

@@ -213,6 +213,15 @@ pub struct ContainerObservation {
     pub status: String,
 }
 
+/// A database's one-shot setup container as the engine lists it: its id, its name, and the workload it
+/// was made for (the label every database container carries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupContainer {
+    pub id: String,
+    pub name: String,
+    pub workload: String,
+}
+
 /// #146: one container's cumulative counters, as Docker's stats report them at
 /// the moment of the sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +483,13 @@ pub trait ContainerEngine: Send + Sync {
     /// ADR-034 §3: used by `recover()` to detect drift between a
     /// `WorkloadRecord`'s persisted `volume_mounts` and what actually
     /// exists on this host after an Agent restart.
+    /// The database setup containers on this host. An engine that cannot list them refuses.
+    async fn database_setup_containers(&self) -> Result<Vec<SetupContainer>, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot list the database setup containers".into(),
+        ))
+    }
+
     async fn volume_exists(&self, _name: &str) -> Result<bool, ExecutorError> {
         Err(ExecutorError::Engine(
             "this engine does not support Cinder volumes".to_string(),
@@ -2953,6 +2969,40 @@ impl ContainerEngine for BollardEngine {
             }) => Err(ExecutorError::NotFound(name.to_string())),
             Err(error) => Err(ExecutorError::Engine(error.to_string())),
         }
+    }
+
+    async fn database_setup_containers(&self) -> Result<Vec<SetupContainer>, ExecutorError> {
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec!["openinfra.kind=managed-postgres".to_string()],
+        )]);
+        let containers = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|container| {
+                let labels = container.labels.unwrap_or_default();
+                let name = container
+                    .names
+                    .unwrap_or_default()
+                    .into_iter()
+                    .next()?
+                    .trim_start_matches('/')
+                    .to_string();
+                Some(SetupContainer {
+                    id: container.id?,
+                    name,
+                    workload: labels.get("openinfra.workload")?.clone(),
+                })
+            })
+            .collect())
     }
 
     async fn volume_exists(&self, name: &str) -> Result<bool, ExecutorError> {

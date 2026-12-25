@@ -924,6 +924,7 @@ pub mod first_start;
 pub mod marker;
 pub mod rotate;
 pub mod rules;
+pub mod setup_cleanup;
 mod start_gate;
 pub mod started;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).

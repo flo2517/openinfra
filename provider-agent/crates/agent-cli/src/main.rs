@@ -7157,6 +7157,18 @@ async fn managed_database_admission(
     let engine = agent_executor::BollardEngine::connect_with_gate(pause_gate)
         .map_err(|error| anyhow::anyhow!("connect to Docker for managed databases: {error}"))?
         .with_probe_image(settings.isolation_probe_image.clone());
+    // FS11, the Agent's start: a setup container a crashed Agent left is stopped, confirmed and removed.
+    // A refusal is logged and the start goes on: the database it belonged to stays refused.
+    match agent_pgdb::setup_cleanup::clear_unfinished_setups(&engine, local_state.as_ref()).await {
+        Ok(removed) if !removed.is_empty() => {
+            info!(
+                count = removed.len(),
+                "removed setup containers a crashed Agent left"
+            )
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "leftover database setup containers were not cleared"),
+    }
     let policy = agent_executor::TenantNetworkPolicy::from_settings(settings).map_err(|error| {
         anyhow::anyhow!("the tenant network policy for managed databases: {error}")
     })?;
