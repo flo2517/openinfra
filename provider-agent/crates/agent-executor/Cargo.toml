@@ -54,6 +54,8 @@ webpki-roots = "1"
 test-support = []
 
 [dev-dependencies]
+# ADR-048 Amendment 1 handshake tests (vm/image.rs): a local TLS server with RSA and ECDSA leaves.
+tokio-rustls = "0.26"
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3"
 # The proof of step 2 talks to its own Agent process over gRPC (agent_path_proof.rs).
