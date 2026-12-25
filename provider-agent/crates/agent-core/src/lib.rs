@@ -52,7 +52,7 @@ pub mod trusted_file;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub use portal_keys::{PortalKeyError, PortalKeys};
+pub use portal_keys::{PortalGroup, PortalKeyError, PortalKeys, PortalRight};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -545,12 +545,22 @@ pub struct ControlPlaneSettings {
     /// An optional file with one more such key per line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_keys_file: Option<PathBuf>,
+    /// ADR-064 Amendment 2: several Portals of different owners, each with its
+    /// keys and the chain account that signs its leases. Set this instead of
+    /// `portal_keys` and `portal_keys_file`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portals: Vec<PortalGroup>,
 }
 
 impl ControlPlaneSettings {
-    /// The pinned Portal keys from `portal_keys` and `portal_keys_file`.
+    /// The pinned Portal keys from `portals`, or else from `portal_keys` and
+    /// `portal_keys_file`.
     pub fn load_portal_keys(&self) -> Result<PortalKeys, PortalKeyError> {
-        PortalKeys::load(&self.portal_keys, self.portal_keys_file.as_deref())
+        PortalKeys::load_with_groups(
+            &self.portal_keys,
+            self.portal_keys_file.as_deref(),
+            &self.portals,
+        )
     }
 
     /// The ordered endpoint list the Agent tries. `endpoints` wins when set;
@@ -1034,6 +1044,13 @@ pub struct ExecutorSettings {
     /// ADR-079 §4: the size of each volume the Agent creates, MB.
     #[serde(default = "default_max_disk_mb")]
     pub max_volume_disk_mb: i64,
+    /// The most volumes one deployment may name.
+    #[serde(default = "default_max_volumes_per_deployment")]
+    pub max_volumes_per_deployment: usize,
+    /// The most volumes one consumer account may keep on this Agent. An
+    /// existing volume is still mounted when the account holds more.
+    #[serde(default = "default_max_volumes_per_account")]
+    pub max_volumes_per_account: usize,
     /// ADR-079 §5: **development only.** Runs workloads on a host that
     /// cannot enforce a disk quota. `agent-cli` clears it unless every
     /// Control Plane endpoint is a loopback or private address.
@@ -1091,7 +1108,7 @@ pub struct ExecutorSettings {
     /// socket -- one file per VM, named after its workload_id.
     #[serde(default = "default_vm_sockets_dir")]
     pub vm_sockets_dir: PathBuf,
-    /// VH4: the largest virtual disk a VM may have, in bytes. Each VM is reserved this
+    /// the largest virtual disk a VM may have, in bytes. Each VM is reserved this
     /// much against the free disk before its image is fetched, since a running copy can
     /// grow up to its virtual size. Default 20 GiB; the VM executor refuses a value above
     /// its own hard ceiling.
@@ -1130,7 +1147,7 @@ pub struct ExecutorSettings {
     /// refuses to start unless the operator names a file that exists.
     #[serde(default)]
     pub vm_firmware: Option<PathBuf>,
-    /// VH11: write the guest's serial console to `api.serial.log` in its folder. Off by default:
+    /// write the guest's serial console to `api.serial.log` in its folder. Off by default:
     /// the file has no size limit. The Agent-path proof turns it on.
     #[serde(default)]
     pub vm_serial_log: bool,
@@ -1157,7 +1174,7 @@ fn default_cloud_hypervisor_binary() -> PathBuf {
 }
 
 fn default_vm_sockets_dir() -> PathBuf {
-    // VH2: outside the Agent's state directory, which is root-only, so the VMM account can
+    // outside the Agent's state directory, which is root-only, so the VMM account can
     // reach its own folder.
     PathBuf::from("/var/lib/openinfra-vm")
 }
@@ -1172,6 +1189,14 @@ fn default_setpriv_binary() -> PathBuf {
 
 fn default_max_disk_mb() -> i64 {
     10 * 1024
+}
+
+fn default_max_volumes_per_deployment() -> usize {
+    8
+}
+
+fn default_max_volumes_per_account() -> usize {
+    16
 }
 
 /// busybox 1.37.0 (musl), the multi-platform index digest.
@@ -1200,6 +1225,8 @@ impl Default for ExecutorSettings {
             isolation_probe_image: default_isolation_probe_image(),
             max_container_disk_mb: default_max_disk_mb(),
             max_volume_disk_mb: default_max_disk_mb(),
+            max_volumes_per_deployment: default_max_volumes_per_deployment(),
+            max_volumes_per_account: default_max_volumes_per_account(),
             allow_unenforced_disk_quota_dev: false,
             tenant_networks: false,
             tenant_network_denied_accounts: None,
@@ -1276,6 +1303,7 @@ impl Default for AgentConfig {
                 endpoints: Vec::new(),
                 portal_keys: Vec::new(),
                 portal_keys_file: None,
+                portals: Vec::new(),
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
@@ -1339,6 +1367,7 @@ mod control_plane_settings_tests {
             endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
             portal_keys: Vec::new(),
             portal_keys_file: None,
+            portals: Vec::new(),
         }
     }
 

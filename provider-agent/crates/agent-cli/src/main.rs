@@ -236,6 +236,17 @@ enum Commands {
         #[arg(long)]
         genesis_hex: String,
     },
+    /// Names the account that may mount a volume, for one made before the Agent
+    /// recorded it and that no record of the Agent shows. Run it with the Agent
+    /// stopped.
+    VolumeAccount {
+        /// The volume's UUID.
+        #[arg(long)]
+        volume_id: String,
+        /// The consumer account of the leases that may mount it: 32 bytes, hex.
+        #[arg(long)]
+        account_hex: String,
+    },
     /// ADR-084 amendment 1: writes the replica certificate for this queue node's
     /// key, signed offline by the provider's identity. The provider key never leaves
     /// the Agent; the node loads the file. Refuses to overwrite an existing file.
@@ -812,13 +823,14 @@ async fn handle_rotate_key() -> Result<()> {
         config.agent.id.is_none()
             && config.control_plane.portal_keys.is_empty()
             && config.control_plane.portal_keys_file.is_none()
+            && config.control_plane.portals.is_empty()
             && state.leaf_certificate()?.is_none(),
         "this Agent is set up with a Control Plane, which would not know the new key yet: \
          rotation is not supported there (ADR-049 Amendment 6)"
     );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
-    // RA14 (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
+    // (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
     // a second paid one. A rotation that can no longer land is replaced by a new one below.
     if agent_chain::rotation::finish_unfinished(
         verifier.as_ref(),
@@ -1537,7 +1549,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
-    // RA8, RA13, RA15 (#793): a rotation stopped part way is finished before the identity is loaded, so the
+    // (#793): a rotation stopped part way is finished before the identity is loaded, so the
     // Agent signs with the key in force and goes on in this run. A rotation that can no longer land starts
     // the Agent with the key in force; while it may still land, the start waits for the chain.
     {
@@ -2100,7 +2112,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .with_gpu_devices(enumerated_gpu_refs(
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
-        ));
+        ))
+        // Unreadable at start, no room is offered: no new volume until a restart.
+        .with_offered_disk(match storage::host_inventory(&inventory_manager, &config) {
+            Ok(inventory) => inventory.total_storage_gb.saturating_mul(1 << 30),
+            Err(error) => {
+                warn!(%error, "the offered disk is not known: no new volume is made");
+                0
+            }
+        });
         // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
         let executor = if log_switch {
             executor
@@ -2196,14 +2216,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // KVM-capable host with vm_enabled=false must still never be offered
     // a VM deploy locally, which RoutingExecutor enforces by simply never
     // holding a VmExecutor to route to (see ExecutorError::VmDisabled).
-    // VH43: a VM the Agent cannot manage never takes the containers down with it. With the option
+    // a VM the Agent cannot manage never takes the containers down with it. With the option
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-    // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
+    // the VMs left are listed whatever the option says, so a failed start names them too.
     let holding =
         agent_executor::vm::vms_holding_capacity(&local_state, &config.executor.vm_sockets_dir)?;
-    // VH49: the VM executor is bound when it comes up. Until then, a VM request is refused with its
+    // the VM executor is bound when it comes up. Until then, a VM request is refused with its
     // final reason, and the start is retried at each pass: an isolation table or a firmware that
     // appears after the Agent started is enough to bring the VMs under control.
     let late_vm = agent_executor::LateVmExecutor::default();
@@ -2213,7 +2233,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let vm_state = Arc::clone(&local_state);
         let late = late_vm.clone();
         let vm_option_on = config.executor.vm_enabled;
-        // VH53: the VM executor the lease pass follows. It is replaced in place when the full start
+        // the VM executor the lease pass follows. It is replaced in place when the full start
         // succeeds, so the lease pass runs once, whichever executor is bound.
         let current_vm: Arc<std::sync::Mutex<Option<Arc<agent_executor::vm::VmExecutor>>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -2226,7 +2246,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                 }
                 first = false;
-                // VH54: a state that cannot be read is a failed pass, not "no VM left".
+                // a state that cannot be read is a failed pass, not "no VM left".
                 let holding =
                     match agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir) {
                         Ok(holding) => holding,
@@ -2293,7 +2313,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         let vm = Arc::new(vm);
                         let full = vm_option_on;
                         bind(vm);
-                        // VH55: with the option off, the stop-only executor is bound once and the task ends;
+                        // with the option off, the stop-only executor is bound once and the task ends;
                         // looping would bind a new one every pass beside the lease pass.
                         if full {
                             VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2307,7 +2327,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             ?holding,
                             "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
                         );
-                        // VH53: VMs left while the full start fails are still followed: a stop-only
+                        // VMs left while the full start fails are still followed: a stop-only
                         // executor takes their lease ends, and the full start is retried.
                         if vm_option_on && !holding.is_empty() && !stop_only_bound {
                             match agent_executor::vm::VmExecutor::connect_stop_only(
@@ -2340,11 +2360,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         Vec::new(),
     ));
     let docker_for_resume = Arc::clone(&docker_executor);
-    let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
-        docker_executor,
-        vm_executor,
-        Arc::clone(&local_state),
-    ));
+    let executor: Arc<dyn Executor> = Arc::new(
+        agent_executor::RoutingExecutor::new(
+            docker_executor,
+            vm_executor,
+            Arc::clone(&local_state),
+        )
+        .with_vm_folder(config.executor.vm_sockets_dir.clone()),
+    );
     // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
     // their hold ends (release_payout), within the configured daily fee budget,
     // and closes the escrow of a finished workload that nobody else closed.
@@ -2881,6 +2904,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         confirmations: confirmation_submitter.clone(),
         local_state: Arc::clone(&local_state),
         provider_events,
+        // With several Portal keys pinned, a stop names its lease; with key
+        // groups, a Portal acts on its account's leases only.
+        pinned_portals: Some({
+            let portals = portals.clone();
+            Arc::new(move || portals.snapshot())
+        }),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -4237,7 +4266,7 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
-/// VH50: the offer is read at each pass, since the VM backend may start after the Agent did.
+/// the offer is read at each pass, since the VM backend may start after the Agent did.
 fn offer_reader(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
@@ -4262,7 +4291,7 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        // a VM-capable offer needs the VM option too; the KVM probe alone is not that.
         inventory.virtualization_capable
             && config.executor.vm_enabled
             && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
@@ -4547,6 +4576,25 @@ fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     );
     for (workload_id, lease_id) in pending.workloads {
         println!("  workload {workload_id} (lease {lease_id} of the other chain)");
+    }
+    Ok(())
+}
+
+/// Only a volume that has no account takes one.
+fn give_volume_account(
+    state_path: &std::path::Path,
+    volume_id: &str,
+    account: [u8; 32],
+) -> Result<()> {
+    if volume_id.len() != 36 || uuid::Uuid::parse_str(volume_id).is_err() {
+        anyhow::bail!("--volume-id must be a UUID");
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("could not open the Agent's state (is the Agent stopped?): {error}")
+    })?;
+    let name = agent_core::local_state::docker_volume_name(volume_id);
+    if !state.claim_volume(&name, account)? {
+        anyhow::bail!("{name} already belongs to another account");
     }
     Ok(())
 }
@@ -5068,7 +5116,7 @@ fn resource_capability(
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        // VM-capable only with the VM option on; the KVM probe alone says nothing about it.
         virtualization_capable: inventory.virtualization_capable
             && config.executor.vm_enabled
             && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
@@ -5935,6 +5983,14 @@ async fn main() -> Result<()> {
             .await?
         }
         Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
+        Commands::VolumeAccount {
+            volume_id,
+            account_hex,
+        } => {
+            let account = parse_hex32("--account-hex", &account_hex)?;
+            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            println!("volume {volume_id} now belongs to account {account_hex}");
+        }
         Commands::Pause => handle_pause().await?,
         Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
@@ -6038,6 +6094,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_volume_without_an_account_takes_one() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "6f0e3f0a-0000-4000-8000-000000000000";
+        give_volume_account(directory.path(), id, [1; 32]).expect("no account yet");
+        give_volume_account(directory.path(), id, [1; 32]).expect("the same one");
+        assert!(give_volume_account(directory.path(), id, [2; 32]).is_err());
+        assert!(give_volume_account(directory.path(), "data", [1; 32]).is_err());
+    }
     use std::sync::Mutex;
 
     fn write_spec(dir: &std::path::Path) -> PathBuf {
@@ -7693,6 +7759,6 @@ mod join_probe_order {
     }
 }
 
-/// VH50: set once the VM backend has started. An offer or a capability says VM-capable only with
+/// set once the VM backend has started. An offer or a capability says VM-capable only with
 /// the option on AND this set, so a provider whose backend has not come up says so.
 pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

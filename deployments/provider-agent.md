@@ -18,7 +18,19 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 - `config.yaml` and the key file must belong to the Agent's user or root, and group and others must not be able to write them (`chmod go-w`). Otherwise the Agent refuses to start, or drops its keys while running. Files on a Windows drive mounted in WSL (`/mnt/c`) are writable by everyone by default, so keep them on the Linux file system. An existing `config.yaml` written under a umask such as `002` needs that `chmod go-w` once when upgrading.
 - While the key file is being written in place, a read can catch it half-written; the Agent may then refuse Portals until the next read, a few seconds later. The Control Plane retries a refused deployment.
 - To stop trusting a Portal altogether, remove its key **and** its address from `control_plane.endpoints`: the Portal the Agent heartbeats to supplies the validator list.
-- Every listed Portal has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed.
+- Every key in `portal_keys` has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed. **Portals of different owners on one Agent are not supported yet: do not share an Agent between them.** The work towards it is `control_plane.portals`, which lists each Portal with the chain account that signs its leases:
+
+  ```yaml
+  control_plane:
+    portals:
+      - account: "<64 hex digits>"
+        keys: ["<Portal key>"]
+      - account: "<64 hex digits>"
+        keys: ["<Portal key>"]
+  ```
+
+  A Portal then deploys, stops and deletes volumes only for leases of its account, and none may stop a workload a tenant leased on chain itself. It needs `chain_mode: verify` or `pull`, does not yet work with `executor.vm_enabled`, and cannot be set beside `portal_keys` or `portal_keys_file` ([ADR-064 Amendment 2](../docs/adr/064-multiple-independent-portals.md)).
+- A stop names the workload's lease, and the Agent refuses another one ([ADR-064 Amendment 1](../docs/adr/064-multiple-independent-portals.md)). While it pins several keys, it also refuses a stop that names no lease. So upgrade in this order: the Agents while each pins one key, then the Control Plane, then add the second key (the new key of a rotation included). Do not upgrade an Agent in the middle of a rotation while its Control Plane is older: its stops would be refused.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
 
@@ -98,6 +110,14 @@ it unless every Control Plane endpoint is local.
 
 In a workload, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only: Docker keeps them
 outside the quota. An image that rewrites them at start fails.
+
+## Who may mount a volume
+
+A deployment mounts only volumes that carry its own lease's consumer. The Agent records that account when it creates the volume. For a volume made earlier, it takes it from the leases of the records that mounted it; when no record shows it, the deployment is refused and the Agent's log names the volume.
+
+Volumes are mounted in containers only. A deployment that names a volume with a VM, a function or a database is refused.
+
+One deployment names at most 8 volumes (`executor.max_volumes_per_deployment`), and one consumer account keeps at most 16 on an Agent (`executor.max_volumes_per_account`). A new volume is also refused when all the kept volumes, at `executor.max_volume_disk_mb` each, would not fit the disk the Agent offers. An existing volume is mounted as before.
 
 ## Docker boundary
 

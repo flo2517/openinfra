@@ -259,7 +259,9 @@ func (r *Repairer) RepairRange(ctx context.Context, queueID []byte, producer [32
 	}
 	// The entry at the own tip is checked for a fork with a quorum read of its own, as Repair does.
 	if tip := r.Store.Tip(queueID, producer); from <= tip {
-		if _, err := r.Repair(ctx, queueID, producer, from, from); err != nil {
+		_, err := r.Repair(ctx, queueID, producer, from, from)
+		// The peers swept the own tip: the range goes on from the next sequence, which must chain to it (QG165).
+		if err != nil && !(from == tip && errors.Is(err, ErrNotHeld)) {
 			return rep, err
 		}
 		from++

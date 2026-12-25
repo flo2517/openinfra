@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
@@ -38,18 +39,10 @@ type replicaRef struct {
 func (r *replicaList) String() string { return fmt.Sprint(len(*r)) }
 
 func (r *replicaList) Set(v string) error {
-	at := strings.LastIndex(v, "@")
-	if at < 0 {
-		return errors.New("--replica must be provider-hex@host:port")
+	ref, err := parseReplicaRef(v)
+	if err != nil {
+		return err
 	}
-	var ref replicaRef
-	ref.providerHex = strings.ToLower(v[:at])
-	b, err := hex.DecodeString(ref.providerHex)
-	if err != nil || len(b) != 32 {
-		return errors.New("--replica: the provider must be 32 bytes of hex")
-	}
-	copy(ref.provider[:], b)
-	ref.addr = v[at+1:]
 	host, _, err := net.SplitHostPort(ref.addr)
 	if err != nil {
 		return fmt.Errorf("--replica: %w", err)
@@ -59,6 +52,55 @@ func (r *replicaList) Set(v string) error {
 	}
 	*r = append(*r, ref)
 	return nil
+}
+
+// remoteReplicaList takes replica addresses that need not be on loopback: recover dials those over TLS, checked
+// against the finalized chain (setReplicaDial), so the loopback-only rule does not apply to it.
+type remoteReplicaList replicaList
+
+func (r *remoteReplicaList) String() string { return fmt.Sprint(len(*r)) }
+
+func (r *remoteReplicaList) Set(v string) error {
+	ref, err := parseReplicaRef(v)
+	if err != nil {
+		return err
+	}
+	*r = append(*r, ref)
+	return nil
+}
+
+// parseReplicaRef reads provider-hex@host:port.
+func parseReplicaRef(v string) (replicaRef, error) {
+	at := strings.LastIndex(v, "@")
+	if at < 0 {
+		return replicaRef{}, errors.New("--replica must be provider-hex@host:port")
+	}
+	var ref replicaRef
+	ref.providerHex = strings.ToLower(v[:at])
+	b, err := hex.DecodeString(ref.providerHex)
+	if err != nil || len(b) != 32 {
+		return replicaRef{}, errors.New("--replica: the provider must be 32 bytes of hex")
+	}
+	copy(ref.provider[:], b)
+	ref.addr = v[at+1:]
+	if _, _, err := net.SplitHostPort(ref.addr); err != nil {
+		return replicaRef{}, fmt.Errorf("--replica: %w", err)
+	}
+	return ref, nil
+}
+
+// anyRemote reports whether a replica address is off loopback, which needs the TLS dialer.
+func anyRemote(refs []replicaRef) bool {
+	for _, r := range refs {
+		host, _, err := net.SplitHostPort(r.addr)
+		if err != nil {
+			return true
+		}
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultRecoverTTL is the lifetime of each signed query. It must leave room
@@ -135,8 +177,20 @@ func bindReplicas(policy [][32]byte, flagged replicaList) ([]replicaRef, error) 
 }
 
 // queryReplica asks one replica what it holds (ADR-060 Amendment 4).
-func queryReplica(addr string, q *queuev1.HeldEntryRequest) (*queuev1.HeldEntryResponse, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+// queryReplica asks one replica what it holds. Off loopback the question goes over TLS, checked by the dialer as the
+// resend's calls are; without a dialer an address off loopback is refused, never asked in plaintext (QG178).
+func queryReplica(addr string, provider [32]byte, dial replicaDial, q *queuev1.HeldEntryRequest) (*queuev1.HeldEntryResponse, error) {
+	var creds credentials.TransportCredentials = insecure.NewCredentials()
+	if dial != nil {
+		c, err := dial(addr, provider)
+		if err != nil {
+			return nil, err
+		}
+		creds = c
+	} else if anyRemote([]replicaRef{{addr: addr}}) {
+		return nil, errors.New("refusing to ask a replica off loopback without TLS: no --chain-rpc, so no certificate check")
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, err
 	}
@@ -166,13 +220,17 @@ func runQueueRecover(args []string, out io.Writer) error {
 	chainURL := fs.String("chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	ttl := fs.Duration("ttl", defaultRecoverTTL, "how long each signed request may live (at most 300 seconds)")
-	var addresses replicaList
+	var addresses remoteReplicaList
 	fs.Var(&addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (one per replica; no quorum or list here)")
+	replicasPath := fs.String("replicas-file", "", "the queue's replicas, each with its own lease (as for send); use instead of --replica and --lease-id")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *queueIDHex == "" || *genesisHex == "" || *leaseID == 0 || *bundlePath == "" || *chainURL == "" {
-		return errors.New("missing required flags: --wallet, --queue-id-hex, --genesis-hex, --lease-id, --bundle and --chain-rpc")
+	if *walletPath == "" || *queueIDHex == "" || *genesisHex == "" || (*leaseID == 0 && *replicasPath == "") || *bundlePath == "" || *chainURL == "" {
+		return errors.New("missing required flags: --wallet, --queue-id-hex, --genesis-hex, --lease-id (or --replicas-file), --bundle and --chain-rpc")
+	}
+	if *replicasPath != "" && len(addresses) > 0 {
+		return errors.New("use either --replicas-file or --replica, not both")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
@@ -192,9 +250,27 @@ func runQueueRecover(args []string, out io.Writer) error {
 	if pol.quorum < 1 || pol.quorum > len(pol.replicas) {
 		return fmt.Errorf("refusing: the policy's write quorum %d must satisfy 1 <= W <= %d", pol.quorum, len(pol.replicas))
 	}
-	replicas, err := bindReplicas(pol.replicas, addresses)
-	if err != nil {
-		return fmt.Errorf("refusing: %w", err)
+	var replicas []replicaRef
+	if *replicasPath != "" {
+		routes, err := loadReplicasFile(*replicasPath)
+		if err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
+		replicas, err = bindRoutes(pol.replicas, routes)
+		if err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
+	} else {
+		replicas, err = bindReplicas(pol.replicas, replicaList(addresses))
+		if err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
+	}
+	var dial replicaDial
+	if anyRemote(replicas) {
+		if dial, err = newReplicaDial(*chainURL, genesis, pol.replicas); err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
 	}
 	quorum := pol.quorum
 	statePath := *walletPath + ".queue-" + hex.EncodeToString(queueID) + ".state"
@@ -256,7 +332,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 				return err
 			}
 			q.QuerySignature = sig
-			resp, err := queryReplica(r.addr, q)
+			resp, err := queryReplica(r.addr, r.provider, dial, q)
 			if err != nil {
 				fmt.Fprintf(out, "replica %s: no answer: %v\n", r.providerHex, err)
 				answers = append(answers, queuerecovery.Answer{Replica: r.providerHex, Err: err})
@@ -292,8 +368,12 @@ func runQueueRecover(args []string, out io.Writer) error {
 		case queuerecovery.Resend:
 			for _, name := range d.Nothing {
 				r := byName[name]
+				lease := *leaseID
+				if r.lease != 0 {
+					lease = r.lease
+				}
 				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis, providerHex: r.providerHex,
-					leaseID: *leaseID, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl}
+					leaseID: lease, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial}
 				var resp queuev1.AppendResponse
 				if err := callQueue(f, "Append", &pending, &resp); err != nil {
 					fmt.Fprintf(out, "resend to %s: %v\n", name, err)

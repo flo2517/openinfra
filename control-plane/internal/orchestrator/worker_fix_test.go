@@ -39,7 +39,7 @@ type quickDispatcher struct{}
 func (quickDispatcher) DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error) {
 	return "container", nil
 }
-func (quickDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (quickDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -50,7 +50,7 @@ func (d failingDispatcher) DeployAndConfirm(_ context.Context, _ agentmanager.Re
 	d.failed <- request.WorkloadId
 	return "", errors.New("agent refused the deployment")
 }
-func (failingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (failingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -65,7 +65,7 @@ func (d slowDispatcher) DeployAndConfirm(ctx context.Context, _ agentmanager.Reg
 		return "", ctx.Err()
 	}
 }
-func (slowDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (slowDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -317,7 +317,7 @@ type badIDDispatcher struct{}
 func (badIDDispatcher) DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error) {
 	return "abc\x00def", nil
 }
-func (badIDDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (badIDDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 

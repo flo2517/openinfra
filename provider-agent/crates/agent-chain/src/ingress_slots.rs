@@ -459,7 +459,7 @@ impl SlotFloors {
     }
 }
 
-/// RA10 (#793): a declaration is sealed to the encryption key the gateway read when it was written, and that key
+/// (#793): a declaration is sealed to the encryption key the gateway read when it was written, and that key
 /// may have been replaced since. The current key is tried first, then each replaced key, newest first. Only a
 /// key that does not open the declaration (`SlotError::Open`) moves on to the next one; every other refusal
 /// is final, so a replaced key never changes a verdict that the current key would give.
@@ -826,7 +826,7 @@ pub(crate) mod tests {
         assert!(parse_declaration(&version).is_err());
     }
 
-    /// RA10 (#793): a declaration sealed to the key the Agent held before a rotation is read after it, from the
+    /// (#793): a declaration sealed to the key the Agent held before a rotation is read after it, from the
     /// replaced keys. Only a key that does not open the declaration moves on; a key nobody replaced still refuses.
     #[test]
     fn a_declaration_sealed_before_a_rotation_is_read_with_the_replaced_key() {
