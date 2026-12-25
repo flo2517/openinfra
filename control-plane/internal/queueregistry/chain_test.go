@@ -118,7 +118,7 @@ func TestReaderFeedsAdmission(t *testing.T) {
 	var owner, replicas [32]byte
 	owner[0], replicas[0] = 5, 4
 	queueID := []byte("orders")
-	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
+	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 		Owner: owner, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{{7}}}
 	ph, err := tenantclient.PolicyHash(policy)
 	if err != nil {
