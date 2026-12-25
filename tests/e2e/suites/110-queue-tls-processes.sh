@@ -363,6 +363,154 @@ runc() { # runc <tag> <command...>: runs it and keeps its exit code, stdout and 
 shown() { # shown <tag>: the exit code, stdout and stderr of a runc
   printf 'exit=%s stdout=[%s] stderr=[%s]' "$(cat "$work/$1.rc")" "$(cat "$work/$1.out")" "$(cat "$work/$1.err")"
 }
+# Rows for readers (ADR-060 Amendment 9): reader B joins a queue in use, skips the entries sealed to others, and reads its
+# own; reader A skips B's message and reads its own; B is removed and is refused by name. Every node restarts one at a time
+# with the new bundle, and a send is confirmed at a write quorum during each restart.
+BUNDLE_CUR="$work/bundle.json"
+restart_node() { # index bundle
+  local j="$1" b="$2" d="$work/replica-$1"
+  kill "${node_pids[$j]}" 2>/dev/null && wait "${node_pids[$j]}" 2>/dev/null || true
+  local a=(--enable --chain-rpc "$chain" --listen "127.0.0.1:$((9400 + j))"
+    --store-dir "$d/store" --state-dir "$d/state" --replay-dir "$d/replay"
+    --genesis-hex "$genesis_hex" --provider-hex "$(cat "$work/provider-$j/account")"
+    --bundle "$b" --node-key-file "$d/state/replica.ed25519" --certificate-file "$d/certificate.json")
+  for k in $(seq 1 "$replicas"); do
+    [[ $k -ne $j ]] && a+=(--repair-peer "$(cat "$work/provider-$k/account")=127.0.0.1:$((9400 + k))")
+  done
+  "$queuenode" "${a[@]}" >>"$d/node.log" 2>&1 &
+  node_pids[$j]=$!
+}
+probe_send() { # bundle payload-file: a message to a key no reader holds, so the rolling restart has a send to confirm
+  "$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+    --consumer-key-file "$probe_pub" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+    --bundle-file "$1" --chain "$chain" --payload-file "$2" 2>&1
+}
+roll_nodes() { # bundle: restart each node in turn; the queue must confirm a send at 3 of 5 or more during each restart
+  local b="$1" j n out ok
+  for j in $(seq 1 "$replicas"); do
+    restart_node "$j" "$b"
+    ok=""
+    for n in $(seq 1 30); do
+      out="$(probe_send "$b" "$work/probe.txt" || true)"
+      if grep -Eq "confirmed by [3-5] of 5" <<<"$out"; then ok=yes; break; fi
+      sleep 2
+    done
+    [[ -n "$ok" ]] || fail "during the restart of node $j no send was confirmed at 3 of 5: $out"
+  done
+}
+drain_as() { # label wallet private-file expected-text: read until the expected text opens, skipping entries not sealed to this reader
+  local label="$1" wallet="$2" priv="$3" want="$4" i out text seq hash
+  local skipped=0
+  for i in $(seq 1 80); do
+    out="$("$tenantctl" queue receive --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+      --bundle "$BUNDLE_CUR" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+      --queue-id-hex "$queue_id" --consumer-private-file "$priv" --producer-pub-file "$producer_pub" 2>"$work/$label.err" || true)"
+    if grep -q '"sequence"' <<<"$out"; then
+      text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sys.stdin.read())["plaintext_base64"]).decode())' <<<"$out")"
+      if [[ "$text" == "$want" ]]; then
+        echo "$label skipped $skipped entries and opened its message"
+        return 0
+      fi
+      # An earlier message of this reader's own: it is read and acknowledged in order, as an ordinary reader does.
+      "$tenantctl" queue ack --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+        --bundle "$BUNDLE_CUR" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+        --queue-id-hex "$queue_id" --sequence "$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <<<"$out")" \
+        >"$work/$label-ack.out" 2>&1 || fail "$label ack of its own earlier message failed: $(cat "$work/$label-ack.out")"
+      continue
+    fi
+    seq="$(sed -n 's/.*--skip-unopened --sequence \([0-9]*\) --entry-hash \([0-9a-f]*\).*/\1/p' "$work/$label.err" | tail -1)"
+    hash="$(sed -n 's/.*--skip-unopened --sequence \([0-9]*\) --entry-hash \([0-9a-f]*\).*/\2/p' "$work/$label.err" | tail -1)"
+    [[ -n "$seq" && -n "$hash" ]] || fail "$label: receive neither opened nor named an unopened entry: $(cat "$work/$label.err")"
+    "$tenantctl" queue ack --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+      --bundle "$BUNDLE_CUR" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+      --queue-id-hex "$queue_id" --sequence "$seq" --entry-hash "$hash" --skip-unopened \
+      --consumer-private-file "$priv" --producer-pub-file "$producer_pub" >"$work/$label-skip.out" 2>&1 \
+      || fail "$label skip of sequence $seq failed: $(cat "$work/$label-skip.out")"
+    grep -q "skipped sequence $seq" "$work/$label-skip.out" || fail "$label skip of $seq did not confirm: $(cat "$work/$label-skip.out")"
+    skipped=$((skipped + 1))
+  done
+  fail "$label did not reach its message in 80 receives"
+}
+
+# Setup: reader B and a probe key that no reader holds.
+head -c 32 /dev/urandom >"$work/readerb.key" && chmod 600 "$work/readerb.key"
+"$tenantctl" queue consumer-key --out "$work/readerb-private.key" >"$work/readerb.pub" || fail "reader B consumer key failed"
+"$tenantctl" queue consumer-key --out "$work/probe-private.key" >"$work/probe.pub" || fail "probe consumer key failed"
+probe_pub="$work/probe.pub"
+readerb_account="$("$tenantctl" account --wallet "$work/readerb.key")" || fail "reader B account failed"
+[[ "$readerb_account" =~ ^[0-9a-f]{64}$ ]] || fail "reader B account is not 64 hex: '$readerb_account'"
+echo "reader B joins the queue" >"$work/probe.txt"
+echo "hello from reader B" >"$work/payload-b.txt"
+echo "reader A's own message after B's" >"$work/payload-a.txt"
+echo "reader A after B's removal" >"$work/payload-after.txt"
+
+# Row: add reader B with the new command, sign, and roll every node onto the new bundle.
+if "$tenantctl" queue readers --wallet "$tenant_seed" --chain "$chain" --bundle "$work/bundle.json" \
+     --add "$readerb_account" --yes --out "$work/bundle-b.json" >"$work/readers-add.out" 2>&1 && [[ -s "$work/bundle-b.json" ]]; then
+  report ok readers-add "reader B added with 'queue readers', a new bundle version written"
+else
+  report fail readers-add "$(shown readers-add)"
+  fail "readers add failed: $(cat "$work/readers-add.out")"
+fi
+roll_nodes "$work/bundle-b.json"
+report ok roll-add "every node restarted in turn on the new bundle, and a send was confirmed at 3 of 5 or more during each restart"
+
+# B's message (sealed to B's key) goes after the earlier messages and the probes; A's own message follows it.
+BUNDLE_CUR="$work/bundle-b.json"
+out="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$work/readerb.pub" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle-b.json" --chain "$chain" --payload-file "$work/payload-b.txt" 2>&1)" \
+  || fail "send to reader B failed: $out"
+grep -Eq "confirmed by [3-5] of 5" <<<"$out" || fail "send to reader B was not confirmed at the quorum: $out"
+out="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle-b.json" --chain "$chain" --payload-file "$work/payload-a.txt" 2>&1)" \
+  || fail "send to reader A failed: $out"
+grep -Eq "confirmed by [3-5] of 5" <<<"$out" || fail "send to reader A was not confirmed at the quorum: $out"
+
+# Row: B joins a queue in use. Its first message is one it cannot open: it skips that, and keeps skipping until its own.
+b_text="$(drain_as readerb "$work/readerb.key" "$work/readerb-private.key" "hello from reader B" 2>&1)" \
+  || fail "reader B could not reach its message: $b_text"
+report ok reader-b "$b_text"
+
+# Row: A skips B's message and goes on to its own (sealed to A's key, sent after B's).
+a_text="$(drain_as reader-a "$tenant_seed" "$consumer_private" "reader A's own message after B's" 2>&1)" \
+  || fail "reader A could not reach its message: $a_text"
+report ok reader-a "$a_text"
+
+# Row: remove B with the command and roll every node onto the new bundle, with sends still confirmed during the restarts.
+if "$tenantctl" queue readers --wallet "$tenant_seed" --chain "$chain" --bundle "$work/bundle-b.json" \
+     --remove "$readerb_account" --yes --out "$work/bundle-c.json" >"$work/readers-remove.out" 2>&1 && [[ -s "$work/bundle-c.json" ]]; then
+  report ok readers-remove "reader B removed with 'queue readers', a new bundle version written"
+else
+  report fail readers-remove "$(shown readers-remove)"
+  fail "readers remove failed: $(cat "$work/readers-remove.out")"
+fi
+roll_nodes "$work/bundle-c.json"
+BUNDLE_CUR="$work/bundle-c.json"
+out="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$work/readerb.pub" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle-c.json" --chain "$chain" --payload-file "$work/payload-b.txt" 2>&1)" || true
+grep -Eq "confirmed by [3-5] of 5" <<<"$out" || fail "send to removed reader B's key was not confirmed at the quorum: $out"
+if "$tenantctl" queue receive --wallet "$work/readerb.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+     --bundle "$work/bundle-c.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+     --queue-id-hex "$queue_id" --consumer-private-file "$work/readerb-private.key" --producer-pub-file "$producer_pub" \
+     >"$work/refused-b.out" 2>"$work/refused-b.err"; then
+  fail "removed reader B still received a message"
+fi
+if grep -q "caller is not a listed consumer of this queue" "$work/refused-b.out" "$work/refused-b.err"; then
+  report ok reader-b-removed "removed reader B is refused by the nodes: caller is not a listed consumer of this queue"
+else
+  report fail reader-b-removed "removed reader B was refused, but not by name: $(cat "$work/refused-b.err")"
+fi
+out="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle-c.json" --chain "$chain" --payload-file "$work/payload-after.txt" 2>&1)" || true
+grep -Eq "confirmed by [3-5] of 5" <<<"$out" || fail "send to reader A after the removal was not confirmed: $out"
+a_text="$(drain_as reader-a-after "$tenant_seed" "$consumer_private" "reader A after B's removal" 2>&1)" \
+  || fail "reader A could not reach its message after B's removal: $a_text"
+report ok reader-a-after "$a_text"
+cp "$work/bundle-c.json" "$work/bundle.json"
 rotate_key() { # rotate_key <tag> <from wallet> <to keystore> [extra flags]
   local tag="$1" from="$2" to="$3"; shift 3
   runc "$tag" "$tenantctl" keys rotate --wallet "$from" --new-keystore "$to" --chain "$chain" --genesis "$genesis_hex" --yes "$@"
