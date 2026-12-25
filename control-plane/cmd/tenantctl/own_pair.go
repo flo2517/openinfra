@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -157,14 +158,33 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 	var plan ingressPlan
 	held, ok := pairV1Held(st, gwHex, in.expiry, in.head)
 	renewal := pairHasV1(st, gwHex, in.head)
+	// A renewal saved by an earlier run is sent again, with the same bytes. When it no
+	// longer matches, it is dropped and a new one is signed.
+	reuse, reuseSlot, saved := pairSavedRenewal(st, gwHex)
 	if ok {
 		v1 = held
 		fmt.Fprintln(out, "version 1 held for this lease and gateway covers the expiry: no new version 1 is signed")
+		if st.Renewal != nil {
+			if err := pairSetRenewal(in.statePath, in.lease, nil); err != nil {
+				return 0, "", err
+			}
+		}
 	} else {
-		plan, err = planIngressSend(ctx, in.chain, ingressSend{
-			mailbox: in.mailbox, statePath: in.statePath, lease: in.lease, slot: -1,
-			validFor: validFor, gateway: in.gateway, label: pairLabel, port: in.port, expiry: in.expiry,
-		})
+		sendReuse := (*gateway.IngressDeclaration)(nil)
+		slot := -1
+		if saved {
+			sendReuse, slot = &reuse, reuseSlot
+			renewal = true
+		}
+		plan, err = planPairV1(ctx, in, validFor, sendReuse, slot)
+		if errors.Is(err, errStaleRenewal) {
+			fmt.Fprintf(out, "the saved renewal is dropped: %v\n", err)
+			if err := pairSetRenewal(in.statePath, in.lease, nil); err != nil {
+				return 0, "", err
+			}
+			renewal = pairHasV1(st, gwHex, in.head)
+			plan, err = planPairV1(ctx, in, validFor, nil, -1)
+		}
 		if err != nil {
 			return 0, "", err
 		}
@@ -179,10 +199,17 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 		return 0, "", err
 	}
 	// First declaration: the slot is written first, then the gateway is asked. A renewal, or a
-	// version 1 already held, asks the gateway first.
+	// version 1 already held, asks the gateway first, and the signed renewal is saved before it does.
 	firstDeclaration := !ok && !renewal
 	if firstDeclaration {
 		if err := commitIngressSend(ctx, plan); err != nil {
+			return 0, "", err
+		}
+	}
+	if !ok && !firstDeclaration {
+		if err := pairSetRenewal(in.statePath, in.lease, &ingressRenewal{
+			Key: plan.key, Gateway: gwHex, Declaration: ingressFileOf(plan.signed),
+		}); err != nil {
 			return 0, "", err
 		}
 	}
@@ -195,9 +222,50 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 			return status, reply, err
 		}
 	}
+	if status != http.StatusNoContent && !ok && !firstDeclaration {
+		// The gateway refused the renewal: nothing of it is in force, so it is not sent again.
+		if err := pairSetRenewal(in.statePath, in.lease, nil); err != nil {
+			return status, reply, err
+		}
+	}
 	if status == http.StatusNoContent {
 		fmt.Fprintf(out, "the declaration is valid until about %s (the earliest of the version 1 expiry, the version 2 expiry and the frame's end)\n",
 			pairEarliest(time.Now(), span, validFor).UTC().Format(time.RFC3339))
 	}
 	return status, reply, nil
+}
+
+// planPairV1 plans the version 1 declaration of a pair: a new one, or the saved one sent again.
+func planPairV1(ctx context.Context, in pairInputs, validFor time.Duration, reuse *gateway.IngressDeclaration, slot int) (ingressPlan, error) {
+	return planIngressSend(ctx, in.chain, ingressSend{
+		mailbox: in.mailbox, statePath: in.statePath, lease: in.lease, slot: slot,
+		validFor: validFor, gateway: in.gateway, label: pairLabel, port: in.port, expiry: in.expiry,
+		reuse: reuse,
+	})
+}
+
+// pairSavedRenewal returns the saved renewal of this gateway with its slot, if one is saved.
+func pairSavedRenewal(st ingressState, gatewayHex string) (gateway.IngressDeclaration, int, bool) {
+	if st.Renewal == nil || st.Renewal.Gateway != gatewayHex {
+		return gateway.IngressDeclaration{}, -1, false
+	}
+	d, err := declarationFromFile(st.Renewal.Declaration)
+	if err != nil {
+		return gateway.IngressDeclaration{}, -1, false
+	}
+	slot, err := strconv.Atoi(st.Renewal.Key)
+	if err != nil || slot < 0 || slot >= ingressSlotCount {
+		return gateway.IngressDeclaration{}, -1, false
+	}
+	return d, slot, true
+}
+
+// pairSetRenewal writes the saved renewal of a lease (nil clears it).
+func pairSetRenewal(statePath string, lease uint64, r *ingressRenewal) error {
+	st, err := loadIngressState(statePath, lease)
+	if err != nil {
+		return err
+	}
+	st.Renewal = r
+	return saveIngressState(statePath, st)
 }
