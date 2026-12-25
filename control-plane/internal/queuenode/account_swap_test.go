@@ -66,7 +66,7 @@ func TestLeaseIsCheckedBeforeTheKeyInForce(t *testing.T) {
 	wantCode(t, f.signed(t, PathAck, msg, &resp, f.caller, 9), codes.PermissionDenied, "a stranger's lease")
 }
 
-// QG218: an append on a known lease is accepted from another account with a valid key, because the append needs
+// An append on a known lease is accepted from another account with a valid key, because the append needs
 // only a known lease. The account is not passed into the store, and the record keeps the producer's own
 // signature, not the caller's account. This pins that behaviour, so a later change must make a choice on purpose.
 func TestAppendDoesNotPassTheAccountOn(t *testing.T) {
@@ -91,7 +91,7 @@ func TestAppendDoesNotPassTheAccountOn(t *testing.T) {
 	if signed.Account != other {
 		t.Fatal("the signing account must be the other key")
 	}
-	// The lease 7 belongs to f.account, not to the other account: the append still goes through, as QG218 records.
+	// The lease 7 belongs to f.account, not to the other account: the append still goes through, as the rule for appends says.
 	if err := f.send(t, PathAppend, signed, body, &queuev1.AppendResponse{}); err != nil {
 		t.Fatalf("an append on a known lease is accepted from any valid account: %v", err)
 	}

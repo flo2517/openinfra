@@ -405,7 +405,7 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 	}
 	var headers map[string]string
 	if f.signChainURL != "" {
-		// Rotation-aware: the account and the key in force come from the finalized chain, read before sending (QG200).
+		// Rotation-aware: the account and the key in force come from the finalized chain, read before sending.
 		acct, inForce, err := chainSigningAccount(f.signChainURL, genesis, key)
 		if err != nil {
 			return err

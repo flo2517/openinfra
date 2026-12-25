@@ -540,7 +540,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
-		// Order (ADR-067, QG200): the lease first, then the key in force, then the signature, then the replay
+		// Order (ADR-067): the lease first, then the key in force, then the signature, then the replay
 		// record. A refused stranger cannot fill the replay log, and an unreadable key is never a fallback.
 		// Q3: the lease is checked before any replay record is written, so a
 		// refused stranger cannot fill the replay log. Append needs a known lease;
@@ -648,7 +648,7 @@ func frameOf(msg []byte) []byte {
 	return out
 }
 
-// doAppend stores the entry. QG218: the caller's account is not passed on here. An append needs only a known
+// doAppend stores the entry. The caller's account is not passed on here. An append needs only a known
 // lease, so the account is not proven to be the lease's owner, and nothing below uses it. The entry's own
 // producer signature is what the store keeps.
 func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error) {
