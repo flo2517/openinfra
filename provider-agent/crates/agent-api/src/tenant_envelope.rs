@@ -30,6 +30,7 @@ pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[
     (43, 27),
     (44, 28),
     (45, 29),
+    (46, 29),
 ];
 
 pub const LEASE_RECORD_LEN: usize = 32 + 32 + 32 + 4 + 4 + 1;
@@ -358,7 +359,7 @@ pub fn read_block_for(
         || (tx == 26 && (39..=41).contains(&spec))
         || (tx == 27 && (spec == 42 || spec == 43))
         || (tx == 28 && spec == 44)
-        || (tx == 29 && spec == 45))
+        || (tx == 29 && (spec == 45 || spec == 46)))
     {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
@@ -525,6 +526,7 @@ mod tests {
         assert!(check_runtime(44, 28).is_ok());
         assert!(check_runtime(44, 27).is_err());
         assert!(check_runtime(45, 29).is_ok());
+        assert!(check_runtime(46, 29).is_ok());
         assert!(check_runtime(45, 28).is_err());
         assert!(check_runtime(43, 26).is_err());
     }
@@ -830,6 +832,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 82);
+        assert_eq!(n, 83);
     }
 }

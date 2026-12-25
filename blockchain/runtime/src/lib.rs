@@ -500,7 +500,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // seat counts for the score held (ADR-011 Amendment 3), and an ended lease
     // says why (ADR-045 Amendment 10), in new storage. A lease of create_lease
     // that never started can be closed (ADR-045 Amendment 11). No migration.
-    spec_version: 45,
+    // 45 -> 46, transaction_version stays 29: a ruling that upholds a dispute
+    // sets the provider's score (ADR-018 Amendment 3). No call, event or
+    // storage changes.
+    spec_version: 46,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
