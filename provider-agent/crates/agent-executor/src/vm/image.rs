@@ -152,14 +152,16 @@ impl Default for HttpsImageFetcher {
 impl ImageFetcher for HttpsImageFetcher {
     async fn fetch_to_file(&self, url: &str, dest: &Path) -> Result<String, ExecutorError> {
         let client = self.pinned_client(url).await?;
+        // The customer gets a short message; the full chain of the cause stays in the provider's log.
         let mut response = client.get(url).send().await.map_err(|error| {
-            ExecutorError::Engine(format!("fetching VM image {url}: {}", error_chain(&error)))
+            tracing::warn!(%url, cause = %error_chain(&error), "fetching a VM image failed");
+            ExecutorError::Engine("the VM image could not be fetched".to_string())
         })?;
         if !response.status().is_success() {
-            return Err(ExecutorError::Engine(format!(
-                "fetching VM image {url}: HTTP {}",
-                response.status()
-            )));
+            tracing::warn!(%url, status = %response.status(), "fetching a VM image failed");
+            return Err(ExecutorError::Engine(
+                "the VM image could not be fetched".to_string(),
+            ));
         }
         // Checked before a byte is written: the length the server gives, or
         // the whole limit when it gives none, must fit on the disk.
@@ -562,7 +564,14 @@ mod tests {
             .fetch_to_file(&url, &dest)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("HTTP 302"), "got: {error}");
+        assert!(
+            error.to_string().contains("could not be fetched"),
+            "got: {error}"
+        );
+        assert!(
+            !error.to_string().contains("302"),
+            "the status stays in the provider's log: {error}"
+        );
         assert!(!dest.exists(), "nothing is written for a refused fetch");
     }
 
