@@ -44,6 +44,9 @@ pub async fn clear_unfinished_setups(
         }
         match state.setup_record(&found.workload) {
             Ok(Some(setup)) if !setup.complete => {}
+            // The recovery of a complete setup reads its marker through a helper too. A helper or a listing never
+            // serves, and nothing of this process runs yet, so it goes whatever the record says.
+            Ok(Some(_)) if !found.name.starts_with("openinfra-pgsetup-") => {}
             _ => continue,
         }
         let observed = match engine.inspect(&found.id).await {

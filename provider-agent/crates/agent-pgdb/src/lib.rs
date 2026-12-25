@@ -359,6 +359,10 @@ pub struct PgInstance {
     /// The data volume the container mounts. The start passes it through the
     /// snapshot gate, so a pass that reads the database's data holds its start.
     pub volume_name: String,
+    /// Served again from a volume that was there before. It may hold a customer's data from an earlier run, and its
+    /// new container has not started: a withdraw would take it for a database that never ran and wipe the
+    /// volume, so a delivery that recovers a database never withdraws it.
+    pub recovered: bool,
 }
 
 /// The key a database's record, secret directory and backup are named by: the prefix
@@ -934,12 +938,13 @@ pub(crate) async fn create_database_stepped<'a>(
         volume_name: spec.volume_name.clone(),
         workload_id: spec.workload_id,
     };
-    engine
-        .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
-        .await?;
     let outcome: Result<String, PgError> = async {
-        // the record says "started" before the setup run begins.
+        // the record says "started" before the volume exists: a stop between the two leaves a volume that a
+        // record names, never one that is kept for good because nobody can say what it holds.
         marks.begin()?;
+        engine
+            .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
+            .await?;
         // a setup run can take its whole time limit; the operation lock is not held for it.
         *guard = None;
         let run = run_prepared_setup(engine, store, &prepared).await;
@@ -984,6 +989,7 @@ pub(crate) async fn create_database_stepped<'a>(
             container_id,
             workload_id: spec.workload_id,
             volume_name: spec.volume_name.clone(),
+            recovered: false,
         }),
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.

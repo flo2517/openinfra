@@ -65,6 +65,12 @@ use tracing::{info, warn};
 use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
 
+/// True when the finalized lease is Active at the head: its state is Active and the head is before its end.
+/// Read from the verified spec only, never from the Agent's clock.
+fn lease_is_active(lease: &agent_chain::codec::Lease, head_number: u64) -> bool {
+    lease.state == agent_chain::codec::LeaseState::Active && head_number < u64::from(lease.end)
+}
+
 /// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
 /// tenant (the account that signed the spec) and its end. The tenant's workload id is not part of
 /// it, so an admission can never be keyed by a name the tenant chose.
@@ -73,6 +79,9 @@ pub struct VerifiedDatabaseLease {
     pub lease_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
+    /// The lease is Active on the finalized chain at the head this spec was verified at (DP-narrow:
+    /// a withdrawn database is placed again only under an active lease). Read from the verified spec.
+    pub lease_active: bool,
     /// The finalized lease's resource hash: the commitment of the whole signed spec, database block
     /// included. The database record keeps it, as a workload's verified deploy does.
     pub resource_hash: [u8; 32],
@@ -203,6 +212,11 @@ pub const BLOCK_TIME_MILLIS: u64 = 3_000;
 /// hash covers all of `spec_bytes`) but carries no deploy meaning -- the
 /// hook strips it and decodes the payload.
 pub const SPEC_SALT_LEN: usize = agent_chain::codec::SPEC_SALT_BYTES;
+
+/// DeployRequest field 19: the database block (ADR-058).
+const DATABASE_BLOCK_FIELD: u32 = 19;
+/// The highest sub-field number DatabaseBlock defines (group_id = 13).
+const DATABASE_BLOCK_LAST_FIELD: u32 = 13;
 
 /// Wall-clock unix seconds (0 if the clock is before the epoch).
 pub fn now_unix() -> u64 {
@@ -667,6 +681,24 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // -- DP18 (ADR-058): the generated decoder drops unknown fields, so the database block's
+        // sub-fields are read from the wire bytes. A field the block does not define is refused,
+        // whatever its number, before any branch below reads the block.
+        let database_fields = agent_chain::codec::nested_field_numbers(
+            &spec_bytes[SPEC_SALT_LEN..],
+            DATABASE_BLOCK_FIELD,
+        )
+        .map_err(|error| format!("the spec's database block does not scan as protobuf: {error}"))?;
+        if let Some(unknown) = database_fields
+            .iter()
+            .find(|f| !(1..=DATABASE_BLOCK_LAST_FIELD).contains(*f))
+        {
+            return Err(DeployRefusal::from(format!(
+                "the spec's database block carries field {unknown}, which this Agent does not \
+                 define: the block is refused, not read past it"
+            )));
+        }
+
         // -- IL31: image layers (field 17) are not combined with a function block (field 18) or a
         // database block (field 19). Refused before any branch below, so the layers are never looked
         // at for such a spec, and no fetch or deploy can start from it.
@@ -931,6 +963,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             lease_id: lease_id.to_string(),
             tenant,
             lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+            lease_active: lease_is_active(&lease, head_number),
             resource_hash: lease.resource_hash,
         };
         if let Some(block) = request.database.as_ref() {
@@ -2572,6 +2605,35 @@ mod tests {
         let mut spec = vec![0x5au8; SPEC_SALT_LEN];
         spec.extend_from_slice(&request.encode_to_vec());
         spec
+    }
+
+    /// DP18: a database block whose only sub-field is one the block does not define is refused
+    /// by name, before the database gate reads the block. Raw wire bytes: the spec's payload is the
+    /// request (workload id, image) then field 19 holding just field 14 = 1.
+    #[tokio::test]
+    async fn dp18_a_database_block_with_an_undefined_sub_field_is_refused_by_name() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let request = DeployRequest {
+            workload_id: "tenant-wl-dp18".to_string(),
+            image: format!("registry.example/app@sha256:{}", "e".repeat(64)),
+            ..Default::default()
+        };
+        let mut payload = request.encode_to_vec();
+        // tag 19 wire 2 (0x9a 0x01), length 2, then field 14 varint 1 (0x70 0x01).
+        payload.extend_from_slice(&[0x9a, 0x01, 0x02, 0x70, 0x01]);
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&payload);
+        let refused = handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("an undefined sub-field is refused");
+        assert!(refused.reason().contains("field 14"), "{refused}");
+        assert!(refused.reason().contains("database block"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

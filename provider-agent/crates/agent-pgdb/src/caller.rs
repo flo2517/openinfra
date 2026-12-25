@@ -179,6 +179,7 @@ pub async fn place(
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
+    // The wrapper keeps the rule off: only the admission path, which reads the finalized lease, turns it on.
     place_with_material(
         engine,
         store,
@@ -186,6 +187,7 @@ pub async fn place(
         block,
         lease_id,
         lease_end,
+        false,
         resource_hash,
         tenant,
         now_ms,
@@ -203,6 +205,7 @@ pub async fn place_with_material(
     block: Option<&DatabaseBlock>,
     lease_id: &str,
     lease_end: i64,
+    lease_active: bool,
     resource_hash: [u8; 32],
     tenant: TenantAccount,
     now_ms: u64,
@@ -312,6 +315,7 @@ pub async fn place_with_material(
                 &spec,
                 &record,
                 lease_number(lease_id),
+                lease_active,
             )
             .await?
             {
@@ -473,6 +477,7 @@ async fn recover_unfinished(
     spec: &PgSpec,
     record: &WorkloadRecord,
     lease: u64,
+    lease_active: bool,
 ) -> Result<Recovered, PgError> {
     let state_error = |error: agent_core::local_state::LocalStateError| {
         PgError::Refused(format!("the setup record is not read: {error}"))
@@ -487,18 +492,40 @@ async fn recover_unfinished(
         .workload(&record.workload_id)
         .map_err(state_error)?;
     let stored_container = stored.container_id;
-    // DP20: a database its withdraw ended keeps that phase; a retry is answered as placed, not served again.
-    let withdrawn = stored.phase == WorkloadPhase::Stopped;
+    // Stopped (DP20, FS26): answered as placed, except the narrow rule below.
+    let stopped = stored.phase == WorkloadPhase::Stopped;
+    let stored_lease = stored.lease_id.clone();
+    let setup_record = path
+        .state
+        .setup_record(&record.workload_id)
+        .map_err(state_error)?;
+    if stopped {
+        // DP20, narrow rule: a withdrawn database is placed again only when nothing of it remains, under
+        // the same lease, and that lease is active on the finalized chain. Any doubt is the rule on main:
+        // already placed. FS26: a stopped record whose secret material remains is already placed.
+        let secrets_remain = store
+            .dir_for(&crate::database_secret_key(spec.workload_id))
+            .exists()
+            || store
+                .dir_for(&crate::database_marker_secret_key(spec.workload_id))
+                .exists();
+        let nothing_left = setup_record.is_none()
+            && stored_container.is_none()
+            && !volume_present
+            && !secrets_remain
+            && stored_lease == record.lease_id
+            && lease_active;
+        return if nothing_left {
+            Ok(Recovered::Fresh)
+        } else {
+            Err(PgError::AlreadyPlaced)
+        };
+    }
     let setup =
-        match path
-            .state
-            .setup_record(&record.workload_id)
-            .map_err(state_error)?
-        {
+        match setup_record {
             Some(setup) => setup,
             // FS15 (a): no setup record and no volume, and no serving container stored: nothing was
-            // created for this database, so the placement goes on as a new one. A failed placement whose
-            // data is gone is placed again the same way.
+            // created for this database, so the placement goes on as a new one.
             None if !volume_present && stored_container.is_none() => return Ok(Recovered::Fresh),
             None if volume_present => return Err(PgError::Refused(
                 "a volume exists for this database and no setup record names it: kept, not wiped"
@@ -508,7 +535,7 @@ async fn recover_unfinished(
         };
     // FS15 (b): a completed setup whose serving container id was never stored goes on to the
     // marker check and the serve below. A stored id means the database is already served.
-    if setup.complete && (stored_container.is_some() || withdrawn) {
+    if setup.complete && stored_container.is_some() {
         return Err(PgError::AlreadyPlaced);
     }
     let marker_read = if volume_present {
@@ -584,6 +611,7 @@ async fn recover_unfinished(
                 container_id,
                 workload_id: spec.workload_id,
                 volume_name: spec.volume_name.clone(),
+                recovered: true,
             }))
         }
         FirstStart::Setup { wipe } => {
@@ -774,6 +802,18 @@ pub async fn recheck_write_gate(
     now_ms: u64,
     memory: &mut GateMemory,
 ) -> Result<GatePass, PgError> {
+    recheck_write_gate_with_clock(engine, store, path, &move || now_ms, memory).await
+}
+
+/// The gate pass with the clock given by the caller. The clock is read again after each record's lock,
+/// so the age of an observation counts the wait for the operation lock (DP37).
+pub async fn recheck_write_gate_with_clock(
+    engine: &dyn ContainerEngine,
+    store: &agent_executor::SecretStore,
+    path: &DatabasePath<'_>,
+    clock: &(dyn Fn() -> u64 + Sync),
+    memory: &mut GateMemory,
+) -> Result<GatePass, PgError> {
     use agent_core::local_state::WorkloadPhase;
     let records: Vec<_> = path
         .state
@@ -797,6 +837,8 @@ pub async fn recheck_write_gate(
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // read after the lock: the wait for it is part of the observation's age.
+        let now_ms = clock();
         let mut record = match path.state.workload(&listed.workload_id) {
             Ok(record) => record,
             Err(_) => continue,
