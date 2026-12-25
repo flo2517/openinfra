@@ -95,6 +95,12 @@ sudo -n test -w /dev/kvm || fail "row 0: /dev/kvm is not usable by root"
 [[ -x /usr/local/bin/cloud-hypervisor ]] || fail "row 0: cloud-hypervisor is not installed"
 [[ -f /usr/local/share/openinfra-vm/hypervisor-fw ]] || fail "row 0: the VM firmware is not installed"
 log "row 0: /dev/kvm, cloud-hypervisor and the firmware are in place"
+# The start refuses IPv4 forwarding off (the boot proof turns it on the same way).
+sudo -n sysctl -w net.ipv4.ip_forward=1 >/dev/null || fail "row 0: could not turn IPv4 forwarding on"
+[[ "$(cat /proc/sys/net/ipv4/ip_forward)" == "1" ]] || fail "row 0: IPv4 forwarding is still off"
+# The deploy reserves the disk limit for the VM and for its download: 2 x 8 GiB must fit.
+free_vm_disk="$(df -B1 --output=avail /var/lib 2>/dev/null | tail -1 | tr -d ' ')"
+[[ "${free_vm_disk:-0}" -ge 17179869184 ]] || fail "row 0: less than 16 GiB free under /var/lib for the VM disks (${free_vm_disk:-?} bytes)"
 
 # --- the isolation table, loaded for this Agent's VM range (once, before it starts) -------------
 export OPENINFRA_AGENT_VM_ENABLED=true
@@ -103,6 +109,10 @@ export OPENINFRA_AGENT_MAX_VM_WORKLOADS=2
 export OPENINFRA_AGENT_VM_SUBNET=10.203.0.0/24
 export OPENINFRA_AGENT_VM_ID_RANGE=61000-61063
 export OPENINFRA_AGENT_VM_FIRMWARE=/usr/local/share/openinfra-vm/hypervisor-fw
+# the boot proof sets the serial log too: the guest's own boot lines are the first thing to read
+export OPENINFRA_AGENT_VM_SERIAL_LOG=1
+# the default limit is 20 GiB, reserved in full while an image downloads: this runner keeps 8 GiB
+export OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES=8589934592
 sudo -E "$E2E_BIN_DIR/agent-cli" network-policy apply --allow 10.0.0.0/8 \
   >"$test_dir/policy.out" 2>&1 || { cat "$test_dir/policy.out" >&2; fail "row 0: network-policy apply failed"; }
 log "row 0: the isolation table is loaded for the VM range"
@@ -128,7 +138,7 @@ mailbox_pid=$!
 register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
 
 # --- row 1: one host Agent, VM option on, joined like any provider ------------------------------
-export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_MAX_VM_WORKLOADS,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE"
+export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_MAX_VM_WORKLOADS,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE,OPENINFRA_AGENT_VM_SERIAL_LOG,OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES"
 agent_dir="$test_dir/vm-agent"
 # Pull mode, as suite 110 runs its Agents and as the product defaults to: the Agent publishes its
 # offer on chain and takes its leases from the mailbox the tenant names. Its chain spec is the dev
@@ -192,8 +202,34 @@ log "row 2: the VM is submitted on lease $lease"
 vm_running() {
   sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1
 }
-wait_until 600 15 "the VMM of lease $lease runs" vm_running \
-  || { tail -80 "$agent_dir/start.log" >&2 || true; fail "row 2: no VMM runs for lease $lease"; }
+# The Agent's own words for a refused VM, so the first refusal is seen at once (not after a timeout).
+vm_refusal() {
+  sudo -n grep -E "deploy hook refused|could not start|VM workloads are disabled|reservation refused|not enough free disk|the VM backend is refused|executor refused|VM image is refused" \
+    "$agent_dir/start.log" 2>/dev/null | tail -5 || true
+}
+row2_wait_for_vmm() {
+  local i refusal
+  for i in $(seq 1 40); do
+    vm_running && return 0
+    refusal="$(vm_refusal)"
+    if [[ -n "$refusal" ]]; then
+      echo "row 2: the Agent refused the VM of lease $lease:" >&2
+      echo "$refusal" >&2
+      return 1
+    fi
+    sleep 15
+  done
+  return 1
+}
+if ! row2_wait_for_vmm; then
+  tail -40 "$agent_dir/start.log" >&2 || true
+  log "rows 3 to 3b need the VM: row 4 runs alone after the failure"
+  set +e
+  row4_vms_off
+  row4_rc=$?
+  set -e
+  fail "row 2: no VMM runs for lease $lease (the Agent's reason is above); row 4 rc=$row4_rc"
+fi
 log "row 2: a cloud-hypervisor process runs for the VM"
 
 # --- row 2b: the VM's rule stays in its own table through the watcher's reloads ------------------
