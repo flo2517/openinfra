@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
@@ -109,13 +110,17 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	}
 	store, err := queuestore.Open(queuestore.Config{
 		Enabled: true, Dir: filepath.Clean(s.StoreDir), StateDir: stateDir, Now: time.Now,
-		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
-		Consumers: func(queueID []byte) [][32]byte {
+		// Space is freed only after every consumer on the policy's list acks (Amendment 5). The consumers and
+		// the producers come from one read of the admission; a queue not admitted lists nobody.
+		Policy: func(queueID []byte) (consumers, producers [][32]byte) {
 			a, ok := s.Admissions.Admitted(queueID)
 			if !ok {
-				return nil
+				return nil, nil
 			}
-			return a.Policy.Consumers
+			for _, p := range a.Policy.Producers {
+				producers = append(producers, compositesig.ShortID(p))
+			}
+			return a.Policy.Consumers, producers
 		},
 		BlockHeight: func() uint64 {
 			if h, err := s.Registry.FinalizedHeight(); err == nil {
