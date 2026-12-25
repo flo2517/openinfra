@@ -156,7 +156,6 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 	gwHex := hex.EncodeToString(in.gateway[:])
 	var v1 gateway.IngressDeclaration
 	var plan ingressPlan
-	recordChanged := false
 	held, ok := pairV1Held(st, gwHex, in.expiry, in.head)
 	renewal := pairHasV1(st, gwHex, in.head)
 	// A renewal saved by an earlier run is sent again, with the same bytes. When it no
@@ -178,10 +177,7 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 			renewal = true
 		}
 		plan, err = planPairV1(ctx, in, validFor, sendReuse, slot)
-		// A saved renewal sent again has the same record; only a newly signed one changes it.
-		recordChanged = !saved
 		if errors.Is(err, errStaleRenewal) {
-			recordChanged = true
 			// The saved renewal is replaced by the new one before the gateway is asked, so it is not
 			// cleared here: a failed plan (the mailbox does not answer) keeps it.
 			fmt.Fprintf(out, "the saved renewal is replaced: %v\n", err)
@@ -208,11 +204,6 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 		if err := commitIngressSend(ctx, plan); err != nil {
 			return 0, "", err
 		}
-	}
-	if renewal && !ok && recordChanged {
-		// The gateway accepts a record only once it is published, so the new one goes beside the old
-		// one, and the old one is removed only after the gateway has accepted the declaration.
-		fmt.Fprintln(out, "renewal: publish the new record beside the old one at _openinfra for the name, run this command again until the gateway answers 204, then remove the old record")
 	}
 	if !ok && !firstDeclaration {
 		if err := pairSetRenewal(in.statePath, in.lease, &ingressRenewal{
