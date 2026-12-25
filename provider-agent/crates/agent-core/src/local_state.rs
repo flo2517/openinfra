@@ -75,6 +75,7 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
 const GIVEN_UP_LEASE_TREE: &str = "given-up-lease-workloads-v1";
 const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
+const VOLUME_LIFETIME_TREE: &str = "volume-lifetime-v1";
 const LEASE_CONSUMER_TREE: &str = "lease_consumers";
 /// the key of the VM settings record in the database.
 const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
@@ -805,6 +806,41 @@ pub fn docker_volume_name(volume_id: &str) -> String {
 /// What every name made by [`docker_volume_name`] starts with.
 pub const VOLUME_NAME_PREFIX: &str = "openinfra-volume-";
 
+/// ADR-034 Amendment 1: what the Agent keeps about a named volume's leases, to erase the volume once
+/// the last of them is long over.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeLifetime {
+    /// Every lease that mounted the volume since this is recorded.
+    #[serde(default)]
+    pub leases: Vec<VolumeLease>,
+    /// Set while every lease that mounted it is over.
+    #[serde(default)]
+    pub idle: Option<VolumeDeadline>,
+    /// Set, durably, before the first byte of an erasure goes, to the finalized chain time of the
+    /// decision. From then on the volume is never mounted again, and the erasure is taken up again
+    /// until it is done.
+    #[serde(default)]
+    pub erasing: Option<i64>,
+    /// The same time, once the volume is erased.
+    #[serde(default)]
+    pub erased: Option<i64>,
+}
+
+/// A lease that mounted a volume. A lease number says nothing without its chain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeLease {
+    /// The genesis of the chain the lease is on, when the Agent knew it.
+    pub chain: Option<[u8; 32]>,
+    pub lease_id: String,
+}
+
+/// When an idle volume may be erased: both clocks must have passed, the finalized chain's and the host's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeDeadline {
+    pub chain_until: i64,
+    pub wall_until: i64,
+}
+
 /// A stored account. One of another length is not one: it names nobody.
 fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
     Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
@@ -834,6 +870,7 @@ pub struct LocalState {
     given_up_leases: sled::Tree,
     /// Volume name to the consumer account of the lease it was created under.
     volume_consumers: sled::Tree,
+    volume_lifetimes: sled::Tree,
     /// Lease id to the consumer account a verification read from the chain.
     lease_consumers: sled::Tree,
     payouts: sled::Tree,
@@ -886,6 +923,7 @@ impl LocalState {
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
         let given_up_leases = database.open_tree(GIVEN_UP_LEASE_TREE)?;
         let volume_consumers = database.open_tree(VOLUME_CONSUMER_TREE)?;
+        let volume_lifetimes = database.open_tree(VOLUME_LIFETIME_TREE)?;
         let lease_consumers = database.open_tree(LEASE_CONSUMER_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
@@ -921,6 +959,7 @@ impl LocalState {
             given_up,
             given_up_leases,
             volume_consumers,
+            volume_lifetimes,
             lease_consumers,
             payouts,
             adopted,
@@ -1894,9 +1933,89 @@ impl LocalState {
 
     /// For a deleted volume.
     pub fn forget_volume(&self, volume_name: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.volume_lifetimes.remove(volume_name.as_bytes())?;
+        self.volume_lifetimes.flush()?;
         self.volume_consumers.remove(volume_name.as_bytes())?;
         self.volume_consumers.flush()?;
         Ok(())
+    }
+
+    /// Every volume that has an account, with it.
+    pub fn claimed_volumes(&self) -> Result<Vec<(String, [u8; 32])>, LocalStateError> {
+        let mut volumes = Vec::new();
+        for entry in self.volume_consumers.iter() {
+            let (name, account) = entry?;
+            if let Ok(account) = <[u8; 32]>::try_from(&account[..]) {
+                volumes.push((String::from_utf8_lossy(&name).into_owned(), account));
+            }
+        }
+        Ok(volumes)
+    }
+
+    /// What is kept about the volume's leases; empty for one nothing was recorded about.
+    pub fn volume_lifetime(&self, volume_name: &str) -> Result<VolumeLifetime, LocalStateError> {
+        match self.volume_lifetimes.get(volume_name.as_bytes())? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(VolumeLifetime::default()),
+        }
+    }
+
+    fn store_volume_lifetime(
+        &self,
+        volume_name: &str,
+        lifetime: &VolumeLifetime,
+    ) -> Result<(), LocalStateError> {
+        self.volume_lifetimes
+            .insert(volume_name.as_bytes(), serde_json::to_vec(lifetime)?)?;
+        self.volume_lifetimes.flush()?;
+        Ok(())
+    }
+
+    /// A deployment under `lease_id` is about to mount the volume: it is in use again, and its
+    /// deadline is dropped.
+    pub fn note_volume_lease(
+        &self,
+        volume_name: &str,
+        lease_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let lease = VolumeLease {
+            chain: self.genesis(),
+            lease_id: lease_id.to_string(),
+        };
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut lifetime = self.volume_lifetime(volume_name)?;
+        if !lifetime.leases.contains(&lease) {
+            lifetime.leases.push(lease);
+        }
+        lifetime.idle = None;
+        self.store_volume_lifetime(volume_name, &lifetime)
+    }
+
+    /// Stores `next` only when nothing changed since `seen` was read. Returns whether it did.
+    pub fn replace_volume_lifetime(
+        &self,
+        volume_name: &str,
+        seen: &VolumeLifetime,
+        next: &VolumeLifetime,
+    ) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        if self.volume_lifetime(volume_name)? != *seen {
+            return Ok(false);
+        }
+        if seen != next {
+            self.store_volume_lifetime(volume_name, next)?;
+        }
+        Ok(true)
     }
 
     /// The consumer account of a lease, as a verification read it from the chain.

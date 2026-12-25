@@ -2374,7 +2374,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // DP77: the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
         let executor = match chain_verifier.as_ref() {
             Some(verifier) => executor
-                .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
+                .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier))))
+                // ADR-034 Amendment 1: and the finalized leases, for the unused volumes.
+                .with_finalized_leases(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
             None => executor,
         };
         // A database whose end had no tenant keeps its volume with no entry: each start names it.
@@ -2382,7 +2384,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // Test-only build: the database volumes are kept for 60 seconds, not 7 days. This build is for the
         // host test suite; say so at every start.
         if agent_core::local_state::SHORT_RETENTION_BUILD {
-            warn!("TEST BUILD: database volume retention is 60 seconds (test-short-retention); do not run this build with real tenant data");
+            warn!("TEST BUILD: database volume and unused volume retention is 60 seconds (test-short-retention); do not run this build with real tenant data");
         }
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
@@ -2467,6 +2469,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             tick.tick().await;
             if let Err(error) = sweep_executor.sweep_expired_database_volumes().await {
                 tracing::warn!(%error, "the database volume sweep failed; will retry");
+            }
+            if let Err(error) = sweep_executor.sweep_unused_volumes().await {
+                tracing::warn!(%error, "the sweep of unused volumes failed; will retry");
             }
         }
     });
