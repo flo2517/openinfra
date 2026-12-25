@@ -3129,7 +3129,7 @@ fn report_carried_signatures(lease_id: u64, request: &DeployRequest) {
         digest,
         carried,
         outcomes = outcomes.join("; "),
-        "image signatures (report only, ADR-052 amendment 2): this refuses nothing"
+        "image signatures (report only, ADR-052 amendment 2): this refuses nothing; \"valid\" means the signature matches the key attached to it, it is not a check of who signed"
     );
 }
 
