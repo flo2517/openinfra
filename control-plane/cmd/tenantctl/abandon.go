@@ -92,7 +92,7 @@ func leaseAbandonDecision(state blockchainbridge.UnstartedLeaseState, leaseID ui
 	// returns the deposit and the escrow together and burns nothing. An abandon would leave the escrow
 	// to be claimed later, so it is refused and the stop is named, with the block it is free from.
 	if escrowHeld {
-		return fmt.Errorf("the escrow is still held: run `tenantctl stop --wallet <seed> --chain <rpc> --lease %d` from block %d (finalized head %d); it returns the deposit and the escrow together and burns nothing, and an abandon would leave the escrow to be claimed later",
+		return fmt.Errorf("the escrow is still held: run `tenantctl stop --wallet <seed> --chain <rpc> --lease-id %d` from block %d (finalized head %d); it returns the deposit and the escrow together and burns nothing, and an abandon would leave the escrow to be claimed later",
 			leaseID, blockchainbridge.UnstartedStopFreeBlock(state), state.Head)
 	}
 	due := blockchainbridge.UnstartedAbandonBlock(state)
