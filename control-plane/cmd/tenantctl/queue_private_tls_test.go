@@ -52,22 +52,27 @@ func privateIPv4(t *testing.T) string {
 	return fallback
 }
 
-// freeOn returns an address on host that was free a moment ago.
-func freeOn(t *testing.T, host string) string {
+// freeOnPrivate returns five addresses on host that were free a moment ago.
+func freeOnPrivate(t *testing.T, host string) []string {
 	t.Helper()
-	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-	if err != nil {
-		t.Fatal(err)
+	out := make([]string, 5)
+	for i := range out {
+		l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[i] = l.Addr().String()
+		l.Close()
 	}
-	defer l.Close()
-	return l.Addr().String()
+	return out
 }
 
-// TestQueueOverTLSOnAPrivateAddress runs five queuenode processes on this machine's private interface address, with
-// TLS and good replica certificates, and then one with a wrong certificate. Send, receive, ack and recover all dial
-// the replicas through the TLS dialer; the wrong one is refused and the rest still answer. It runs only when
-// OPENINFRA_TLS_PROCESS_PROOF=1 (the CI workflow sets it): it opens ports on a real interface, so on a developer's
-// machine without the variable it skips.
+// TestQueueOverTLSOnAPrivateAddress runs replicas on this machine's private interface address with TLS, and checks
+// what each client does with the replicas that are not good. Replicas 0, 1 and 2 have good certificates. Replica 3's
+// certificate expires soon after it starts. Replica 4's address is served by a process whose valid certificate is
+// for provider 0, so a client dialing provider 4 must refuse it. Send, receive, ack and recover all dial through the
+// TLS dialer, and each refusal is checked by its reason. The test runs only when OPENINFRA_TLS_PROCESS_PROOF=1 (CI
+// sets it); on a developer's machine without it, it skips. With it set and no private address, it fails.
 func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 	if os.Getenv("OPENINFRA_TLS_PROCESS_PROOF") != "1" {
 		t.Skip("set OPENINFRA_TLS_PROCESS_PROOF=1 to run replicas on a private interface address (CI sets it)")
@@ -144,18 +149,8 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
-	// Each replica gets a node key from init-replica and a certificate that its account key signs. Replica 4's
-	// certificate is signed by another account: a wrong certificate, which must be refused by every client.
-	addrs := make([]string, 5)
-	for i := range addrs {
-		addrs[i] = freeOn(t, host)
-	}
-	nodes := make([]*nodeProcess, 5)
-	certs := make([]map[string]any, 5)
-	nodeKeys := make([][32]byte, 5)
-	var replica4Expiry time.Time
-	for i := range nodes {
-		d := filepath.Join(dir, fmt.Sprintf("n%d", i))
+	// Node keys: one per replica from init-replica, and one for the process that serves replica 4's address.
+	initKey := func(d string) [32]byte {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -167,26 +162,64 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 		if err != nil || len(k) != 32 {
 			t.Fatalf("init-replica printed no node key: %q", out)
 		}
-		copy(nodeKeys[i][:], k)
+		var key [32]byte
+		copy(key[:], k)
+		return key
 	}
-	for i := range nodes {
-		notAfter := uint64(time.Now().Unix()) + 6*86400
-		if i == 4 {
-			// Replica 4's certificate expires soon: it is valid when the node starts, and every client refuses
-			// it once it has expired.
-			notAfter = uint64(time.Now().Unix()) + 90
-			replica4Expiry = time.Unix(int64(notAfter), 0)
-		}
-		c := queuereplica.Certificate{Genesis: genesis, Provider: accounts[i], NodeKey: nodeKeys[i], Purpose: queuereplica.Purpose,
+	// certFor writes the certificate of provider by the key signer signs, for nodeKey, and returns its JSON form.
+	certFor := func(path string, provider [32]byte, signer ed25519.PrivateKey, nodeKey [32]byte, notAfter uint64) map[string]any {
+		c := queuereplica.Certificate{Genesis: genesis, Provider: provider, NodeKey: nodeKey, Purpose: queuereplica.Purpose,
 			IssuedAt: uint64(time.Now().Unix()) - 10, NotAfter: notAfter}
-		copy(c.Signature[:], ed25519.Sign(accountKeys[i], queuereplica.Message(c)))
-		certs[i] = map[string]any{"genesis": h(c.Genesis[:]), "provider": h(c.Provider[:]), "node_key": h(c.NodeKey[:]),
+		copy(c.Signature[:], ed25519.Sign(signer, queuereplica.Message(c)))
+		m := map[string]any{"genesis": h(c.Genesis[:]), "provider": h(c.Provider[:]), "node_key": h(c.NodeKey[:]),
 			"purpose": c.Purpose, "issued_at": c.IssuedAt, "not_after": c.NotAfter, "signature": h(c.Signature[:])}
-		certJSON, _ := json.Marshal(certs[i])
-		d := filepath.Join(dir, fmt.Sprintf("n%d", i))
-		if err := os.WriteFile(d+"/c.json", certJSON, 0o600); err != nil {
+		j, _ := json.Marshal(m)
+		if err := os.WriteFile(path, j, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		return m
+	}
+	nodeDirs := make([]string, 5)
+	nodeKeys := make([][32]byte, 5)
+	certs := make([]map[string]any, 5)
+	var replica3Expiry time.Time
+	for i := range nodeDirs {
+		nodeDirs[i] = filepath.Join(dir, fmt.Sprintf("n%d", i))
+		nodeKeys[i] = initKey(nodeDirs[i])
+		notAfter := uint64(time.Now().Unix()) + 6*86400
+		if i == 3 {
+			// Replica 3's certificate is valid when the node starts; every client refuses it once it has expired.
+			notAfter = uint64(time.Now().Unix()) + 90
+			replica3Expiry = time.Unix(int64(notAfter), 0)
+		}
+		certs[i] = certFor(nodeDirs[i]+"/c.json", accounts[i], accountKeys[i], nodeKeys[i], notAfter)
+	}
+	// The process at replica 4's address: its own node key, and a valid certificate for provider 0.
+	impDir := filepath.Join(dir, "imposter")
+	impKey := initKey(impDir)
+	certFor(impDir+"/c.json", accounts[0], accountKeys[0], impKey, uint64(time.Now().Unix())+6*86400)
+
+	// Nodes on the private address, with cleanup registered before the first start, so a failure midway stops
+	// every process that is already running.
+	nodes := make([]*nodeProcess, 5)
+	imposter := &nodeProcess{dir: impDir}
+	defer func() {
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+			}
+		}
+		imposter.stop()
+	}()
+	for i := range nodes {
+		nodes[i] = &nodeProcess{dir: nodeDirs[i]}
+	}
+
+	// A port can be taken by another process between its pick and the node's bind. A bind failure picks new
+	// ports and starts the set again, up to five times; the assertions do not change.
+	var addrs []string
+	argsFor := func(i int) []string {
+		d := nodes[i].dir
 		args := []string{"--enable", "--listen-public", "--chain-rpc", srv.URL, "--listen", addrs[i],
 			"--store-dir", d + "/store", "--state-dir", d + "/state", "--replay-dir", d + "/replay",
 			"--genesis-hex", h(genesis[:]), "--provider-hex", h(accounts[i][:]), "--bundle", bundle,
@@ -196,14 +229,47 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 				args = append(args, "--repair-peer", h(accounts[j][:])+"="+addrs[j])
 			}
 		}
-		nodes[i] = &nodeProcess{dir: d, args: args}
-		nodes[i].start(t, bin)
+		return args
 	}
-	defer func() {
+	impArgs := func() []string {
+		return []string{"--enable", "--listen-public", "--chain-rpc", srv.URL, "--listen", addrs[4],
+			"--store-dir", impDir + "/store", "--state-dir", impDir + "/state", "--replay-dir", impDir + "/replay",
+			"--genesis-hex", h(genesis[:]), "--provider-hex", h(accounts[0][:]), "--bundle", bundle,
+			"--node-key-file", impDir + "/state/replica.ed25519", "--certificate-file", impDir + "/c.json"}
+	}
+	for attempt := 1; ; attempt++ {
+		addrs = freeOnPrivate(t, host)
+		bound := true
+		for i := range nodes {
+			nodes[i].args = argsFor(i)
+			if err := nodes[i].tryStart(bin); err != nil {
+				if err != errAddrInUse {
+					t.Fatal(err)
+				}
+				bound = false
+				break
+			}
+		}
+		if bound {
+			imposter.args = impArgs()
+			if err := imposter.tryStart(bin); err != nil {
+				if err != errAddrInUse {
+					t.Fatal(err)
+				}
+				bound = false
+			}
+		}
+		if bound {
+			break
+		}
 		for _, n := range nodes {
 			n.stop()
 		}
-	}()
+		imposter.stop()
+		if attempt == 5 {
+			t.Fatal("the replicas could not bind after five sets of ports")
+		}
+	}
 
 	replicasPath := filepath.Join(dir, "replicas.json")
 	var entries []map[string]any
@@ -240,22 +306,30 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 			"--bundle-file", bundle, "--chain", srv.URL, "--payload-file", payloadFile}
 	}
 
-	// First send, before replica 4's certificate expires: all five are confirmed over TLS.
+	// First send, before replica 3's certificate expires: replicas 0 to 3 confirm, and replica 4 is refused because
+	// its valid certificate is for provider 0, not the one dialed.
 	var out bytes.Buffer
 	if err := runQueueSend(append(sendArgs("one"), "--first-send"), &out); err != nil {
 		t.Fatalf("first send over TLS: %v (out %q)", err, out.String())
 	}
-	if !strings.Contains(out.String(), "confirmed by 5 of 5") {
-		t.Fatalf("with all certificates valid the send must be confirmed by 5 of 5: %q", out.String())
+	if !strings.Contains(out.String(), "confirmed by 4 of 5") {
+		t.Fatalf("replicas 0 to 3 must confirm and replica 4 must be refused: %q", out.String())
 	}
-	// Once replica 4's certificate has expired, every client refuses it: the next send is confirmed by four.
-	time.Sleep(time.Until(replica4Expiry) + 3*time.Second)
+	if !strings.Contains(out.String(), "not the one dialed") {
+		t.Fatalf("replica 4 must be refused because its certificate is for another provider: %q", out.String())
+	}
+
+	// After replica 3's certificate has expired, the next send is confirmed by replicas 0, 1 and 2 only.
+	time.Sleep(time.Until(replica3Expiry) + 3*time.Second)
 	var after bytes.Buffer
 	if err := runQueueSend(sendArgs("two"), &after); err != nil {
-		t.Fatalf("send after replica 4's certificate expired: %v (out %q)", err, after.String())
+		t.Fatalf("send after replica 3's certificate expired: %v (out %q)", err, after.String())
 	}
-	if !strings.Contains(after.String(), "confirmed by 4 of 5") {
-		t.Fatalf("an expired certificate must be refused, so the send is confirmed by 4 of 5: %q", after.String())
+	if !strings.Contains(after.String(), "confirmed by 3 of 5") {
+		t.Fatalf("with replica 3 expired the send must be confirmed by 3 of 5: %q", after.String())
+	}
+	if !strings.Contains(after.String(), "outside its validity window") {
+		t.Fatalf("replica 3 must be refused for its expired certificate: %q", after.String())
 	}
 
 	// Receive and ack through the quorum over TLS, with the same replicas file.
@@ -275,13 +349,13 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 		t.Fatalf("ack over TLS: %v", err)
 	}
 
-	// Recover: replicas 1 and 2 go down, so a send reaches two replicas and stays pending. They come back, and
-	// recover asks every replica over TLS, clears the entry and leaves nothing pending.
+	// Recover: replicas 1 and 2 go down, so a send reaches only replica 0 and stays pending. They come back, and
+	// recover asks each replica over TLS, clears the entry and leaves nothing pending.
 	nodes[1].stop()
 	nodes[2].stop()
 	var degraded bytes.Buffer
 	if err := runQueueSend(sendArgs("three"), &degraded); err == nil {
-		t.Fatalf("a send reaching two replicas must not be confirmed: %q", degraded.String())
+		t.Fatalf("a send reaching one replica must not be confirmed: %q", degraded.String())
 	}
 	nodes[1].start(t, bin)
 	nodes[2].start(t, bin)
