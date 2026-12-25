@@ -15,6 +15,7 @@ import (
 
 	"github.com/openinfra/network/internal/challengeframe"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/providerkey"
 )
 
 // fakeAgent answers statement requests and challenges on separate connections, as the relay does.
@@ -88,10 +89,20 @@ type keyPair struct {
 	ed   [32]byte
 }
 
+// probeAccount is the account testChallenge names; the fixtures' statements are made for it, at counter 0.
+var probeAccount = [32]byte{2}
+
 func makeKey(t *testing.T, seed []byte, genesis [32]byte) keyPair {
 	t.Helper()
-	st, raw := statementFromSeed(t, seed, genesis)
 	priv, err := compositesig.NewPrivateKey(compositesig.Composite65, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := providerkey.SignV2(priv, genesis, probeAccount, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := providerkey.EncodeV2(st)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4522,12 +4522,27 @@ async fn handle_replica_certificate(
     Ok(())
 }
 
-fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
+async fn handle_provider_key_statement(
+    genesis_hex: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
     let config = load_config()?;
     let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
-    let statement = agent_core::provider_key_statement::sign_statement(&key, &genesis)?;
+    // Version 2 binds the account and the counter, both read with the key in force at one finalized head.
+    let chain = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    if chain.signing_genesis_hash().await? != genesis {
+        anyhow::bail!("the genesis hash given is not this chain's genesis hash");
+    }
+    let account = chain_account_from_identity(&identity).await?;
+    let own: [u8; 32] = key.public_key()[..32].try_into()?;
+    let (present, rotations) = agent_chain::rotation::key_in_force(&*chain, &account).await?;
+    if present != own {
+        anyhow::bail!("this Agent's key is not the key in force for its account on this chain, so it cannot make a statement");
+    }
+    let statement =
+        agent_core::provider_key_statement::sign_statement_v2(&key, &genesis, &account, rotations)?;
     match out {
         Some(path) => {
             use std::io::Write;
@@ -5803,7 +5818,7 @@ async fn main() -> Result<()> {
         } => handle_init(chain_spec, chain_mode).await?,
         Commands::Doctor => handle_doctor().await?,
         Commands::ProviderKeyStatement { genesis_hex, out } => {
-            handle_provider_key_statement(&genesis_hex, out.as_deref())?
+            handle_provider_key_statement(&genesis_hex, out.as_deref()).await?
         }
         Commands::ReplicaCertificate {
             genesis_hex,

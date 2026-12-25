@@ -32,7 +32,8 @@ type fakeChain struct {
 	noGroup bool
 }
 
-func (f *fakeChain) ReadHead(context.Context) (string, error) { return f.head, nil }
+func (f *fakeChain) ReadHead(context.Context) (string, error)                      { return f.head, nil }
+func (f *fakeChain) RotationsAt(context.Context, string, [32]byte) (uint64, error) { return 0, nil }
 func (f *fakeChain) HeaderNumberAt(context.Context, string) (uint64, error) {
 	return f.number, nil
 }
