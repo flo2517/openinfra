@@ -185,3 +185,20 @@ Status: Proposed. It adds a rule to the "Stop" row of §3.
 A lease id is public on chain. The check therefore catches a stop sent about the wrong lease; it does not authenticate the caller, which the mTLS key pin does (§5).
 
 **Upgrade order.** Update the Control Plane before pinning a second Portal key, including the old and new key of a rotation: an older Control Plane names no lease and its stops are then refused.
+
+## Amendment 2: which Portal may stop a workload (Proposed)
+
+Status: Proposed. Required before Portals of different owners serve the same Agents. Neither part is built yet.
+
+**Workloads a Portal pushed.** The Agent's configuration groups the pinned keys by Portal; a flat list, as today, is one Portal. The workload's record keeps the Portal that sent the deployment, and a stop is taken only from a key of that Portal, or once the finalized lease has ended. Rotating a key is adding the new one to the same Portal's group.
+
+**Workloads with no deploying Portal** (pulled from the chain, or deployed before this rule) keep the rule of Amendment 1. Pull is the default mode, so this covers most workloads: the part above does not by itself make it safe for Portals of different owners to share Agents.
+
+**Design for pulled workloads.** A stop is taken from a Portal that shows the tenant's own signed stop for that lease, or on the chain's word.
+
+- The tenant signs `sha256("openinfra-tenant-stop-v1\0" || genesis_hash || provider || lease_id || keep_data)` with the lease's consumer account, Ed25519 or Sr25519 as in ADR-067. The Agent verifies it against the consumer of the finalized lease.
+- The signature travels in an optional field of `StopRequest` and `StopKeepingDataRequest`. The Control Plane stores what the tenant's client sends with the stop and repeats it on a retry.
+- There is no expiry and no nonce: a lease id is never reused and a stop is not undone, so a replay only repeats the same stop. `keep_data` is signed, so a signature that keeps the data cannot delete it.
+- The chain's word is the end of the finalized lease, which the Agent already acts on for a pulled workload.
+- Consequence: a tenant who only holds an API key, and a Portal cleaning up on its own, cannot stop a pulled workload while its lease is open. They end the lease first.
+- To settle before code: whether a Portal's own cleanup of a failed workload needs a case of its own, and how a tenant who does not use `tenantctl` signs.
