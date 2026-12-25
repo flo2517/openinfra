@@ -1286,7 +1286,9 @@ mod caller_tests {
         use agent_executor::BollardEngine;
         let engine = BollardEngine::connect().unwrap();
         let state = real_state();
-        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        // Its own tenant: the network name follows the tenant, so tests must not share one.
+        let tenant = TenantAccount::from_committed_lease([11u8; 32]);
+        let _ = engine.remove_tenant_network(TenantAccount::from_committed_lease([11u8; 32])).await;
         let (e, a) = (live_epoch(), policy_on());
         let (inst, _fence) = place_real(
             &engine,
@@ -1322,7 +1324,9 @@ mod caller_tests {
         use agent_executor::BollardEngine;
         let engine = BollardEngine::connect().unwrap();
         let state = real_state();
-        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        // Its own tenant, cleared first (see the restart test).
+        let tenant = TenantAccount::from_committed_lease([12u8; 32]);
+        let _ = engine.remove_tenant_network(TenantAccount::from_committed_lease([12u8; 32])).await;
         let (e, a) = (live_epoch(), policy_on());
         let setup_name = format!(
             "openinfra-pgsetup-{}",
