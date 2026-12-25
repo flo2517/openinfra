@@ -4053,6 +4053,81 @@ mod caller_tests {
         );
     }
 
+    /// FS18/FS23: the marker helpers and the diagnostic listing a stopped Agent left are cleared at its start,
+    /// like the setup container, and a helper's labels tie it to its database.
+    #[tokio::test]
+    async fn fs18_leftover_marker_and_diagnostic_containers_are_cleared_at_the_start() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        engine.setup_outlives.store(true, Ordering::SeqCst);
+        engine.inspect_silent.store(true, Ordering::SeqCst);
+        let st = store("fs18");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([26u8; 32]);
+        let _ = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs18",
+            LEASE_END,
+            [0x26u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        let id = crate::database_secret_key(database_key(&tenant, "lease-fs18"));
+        let uuid = id.trim_start_matches("pgdb-").to_string();
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "marker-check-1".into(),
+                name: format!("openinfra-pgmarker-check-{uuid}"),
+                workload: id.clone(),
+            });
+        engine
+            .extra_setup
+            .lock()
+            .unwrap()
+            .push(agent_executor::SetupContainer {
+                id: "diag-1".into(),
+                name: format!("openinfra-pgdiag-{uuid}"),
+                workload: id.clone(),
+            });
+        engine.inspect_silent.store(false, Ordering::SeqCst);
+        let removed = crate::setup_cleanup::clear_unfinished_setups(&engine, &state)
+            .await
+            .expect("cleared");
+        assert!(
+            removed.contains(&"marker-check-1".to_string()),
+            "{removed:?}"
+        );
+        assert!(removed.contains(&"diag-1".to_string()), "{removed:?}");
+    }
+
+    /// FS18: a marker helper names its database in its workload label, so the start can tie it to its record.
+    #[test]
+    fn fs18_a_marker_helper_carries_its_databases_labels() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        let spec = crate::marker::check_spec(
+            "postgres:18",
+            "vol",
+            std::path::PathBuf::from("/tmp/x"),
+            &format!("openinfra-pgmarker-check-{uuid}"),
+            "999:999",
+        );
+        assert_eq!(
+            spec.labels.get("openinfra.kind").map(String::as_str),
+            Some("managed-postgres")
+        );
+        assert_eq!(
+            spec.labels.get("openinfra.workload").map(String::as_str),
+            Some(format!("pgdb-{uuid}").as_str())
+        );
+    }
+
     /// A setup container with no record of this Agent is left alone.
     #[tokio::test]
     async fn a_setup_container_with_no_record_is_left_alone() {
