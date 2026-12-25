@@ -236,6 +236,17 @@ enum Commands {
         #[arg(long)]
         genesis_hex: String,
     },
+    /// Names the account that may mount a volume, for one made before the Agent
+    /// recorded it and that no record of the Agent shows. Run it with the Agent
+    /// stopped.
+    VolumeAccount {
+        /// The volume's UUID.
+        #[arg(long)]
+        volume_id: String,
+        /// The consumer account of the leases that may mount it: 32 bytes, hex.
+        #[arg(long)]
+        account_hex: String,
+    },
     /// ADR-084 amendment 1: writes the replica certificate for this queue node's
     /// key, signed offline by the provider's identity. The provider key never leaves
     /// the Agent; the node loads the file. Refuses to overwrite an existing file.
@@ -4551,6 +4562,25 @@ fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     Ok(())
 }
 
+/// Only a volume that has no account takes one.
+fn give_volume_account(
+    state_path: &std::path::Path,
+    volume_id: &str,
+    account: [u8; 32],
+) -> Result<()> {
+    if volume_id.len() != 36 || uuid::Uuid::parse_str(volume_id).is_err() {
+        anyhow::bail!("--volume-id must be a UUID");
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("could not open the Agent's state (is the Agent stopped?): {error}")
+    })?;
+    let name = agent_core::local_state::docker_volume_name(volume_id);
+    if !state.claim_volume(&name, account)? {
+        anyhow::bail!("{name} already belongs to another account");
+    }
+    Ok(())
+}
+
 fn parse_hex32(flag: &str, value: &str) -> Result<[u8; 32]> {
     let bytes = hex::decode(value.trim_start_matches("0x"))
         .map_err(|error| anyhow::anyhow!("{flag} is not hex: {error}"))?;
@@ -5935,6 +5965,14 @@ async fn main() -> Result<()> {
             .await?
         }
         Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
+        Commands::VolumeAccount {
+            volume_id,
+            account_hex,
+        } => {
+            let account = parse_hex32("--account-hex", &account_hex)?;
+            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            println!("volume {volume_id} now belongs to account {account_hex}");
+        }
         Commands::Pause => handle_pause().await?,
         Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
@@ -6038,6 +6076,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_volume_without_an_account_takes_one() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "6f0e3f0a-0000-4000-8000-000000000000";
+        give_volume_account(directory.path(), id, [1; 32]).expect("no account yet");
+        give_volume_account(directory.path(), id, [1; 32]).expect("the same one");
+        assert!(give_volume_account(directory.path(), id, [2; 32]).is_err());
+        assert!(give_volume_account(directory.path(), "data", [1; 32]).is_err());
+    }
     use std::sync::Mutex;
 
     fn write_spec(dir: &std::path::Path) -> PathBuf {

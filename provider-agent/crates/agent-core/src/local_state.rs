@@ -740,6 +740,20 @@ fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// ADR-034 §1/§7: the Docker named volume backing a Cinder block volume
+/// is named deterministically from the Cinder `volume_id` (always a
+/// UUID -- validated in `DockerExecutor::deployment` before this is ever
+/// called), so repeated calls -- a retried `deploy()`, or a fresh
+/// `ensure_volume` on every deploy that references it -- always resolve
+/// to the exact same Docker volume name for the same Cinder volume,
+/// without a separate mapping table anywhere in this crate. Prefixed to
+/// make it obviously OpenInfra-managed among unrelated Docker volumes on
+/// the same host, the same convention `ContainerSpec::name`'s
+/// `openinfra-{workload_id}` already uses.
+pub fn docker_volume_name(volume_id: &str) -> String {
+    format!("openinfra-volume-{volume_id}")
+}
+
 /// A stored account. One of another length is not one: it names nobody.
 fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
     Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
@@ -1791,13 +1805,16 @@ impl LocalState {
         consumer: [u8; 32],
     ) -> Result<(), LocalStateError> {
         self.lease_consumers
-            .insert(lease_id.as_bytes(), &consumer[..])?;
+            .insert(self.lease_key(lease_id.as_bytes())?, &consumer[..])?;
         self.lease_consumers.flush()?;
         Ok(())
     }
 
     pub fn lease_consumer(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
-        account(self.lease_consumers.get(lease_id.as_bytes())?)
+        account(
+            self.lease_consumers
+                .get(self.lease_key(lease_id.as_bytes())?)?,
+        )
     }
 
     /// Forgets a wait that has not sent anything yet: the workload runs again.

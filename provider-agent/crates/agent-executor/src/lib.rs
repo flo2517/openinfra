@@ -443,19 +443,7 @@ pub trait ContainerEngine: Send + Sync {
     }
 }
 
-/// ADR-034 §1/§7: the Docker named volume backing a Cinder block volume
-/// is named deterministically from the Cinder `volume_id` (always a
-/// UUID -- validated in `DockerExecutor::deployment` before this is ever
-/// called), so repeated calls -- a retried `deploy()`, or a fresh
-/// `ensure_volume` on every deploy that references it -- always resolve
-/// to the exact same Docker volume name for the same Cinder volume,
-/// without a separate mapping table anywhere in this crate. Prefixed to
-/// make it obviously OpenInfra-managed among unrelated Docker volumes on
-/// the same host, the same convention `ContainerSpec::name`'s
-/// `openinfra-{workload_id}` already uses.
-pub fn docker_volume_name(volume_id: &str) -> String {
-    format!("openinfra-volume-{volume_id}")
-}
+pub use agent_core::local_state::docker_volume_name;
 
 /// Container directories a volume may not cover: kernel interfaces, system
 /// configuration and the Agent's own mounts (`/var/run` is the usual alias
@@ -5992,10 +5980,12 @@ impl DockerExecutor {
             // Made before its account was recorded: the leases that mounted it say whose it is.
             let mut recorded = Vec::new();
             for record in self.state.workloads()? {
-                if record
-                    .volume_mounts
-                    .iter()
-                    .any(|used| &used.volume_name == name)
+                // A record of another chain names a lease number that says nothing here.
+                if self.state.is_named(&record)
+                    && record
+                        .volume_mounts
+                        .iter()
+                        .any(|used| &used.volume_name == name)
                 {
                     recorded.push(self.consumer_of(&record.lease_id, record.tenant)?);
                 }
@@ -6003,7 +5993,7 @@ impl DockerExecutor {
             if recorded.is_empty() || recorded.iter().any(|known| *known != Some(consumer)) {
                 warn!(
                     volume = %name,
-                    "volume refused: it was made before its account was recorded, and the records do not show that this lease's account made it"
+                    "volume refused: it was made before its account was recorded, and the records do not show that this lease's account made it. With the Agent stopped, `agent-cli volume-account` names the account"
                 );
                 return Err(refused());
             }
@@ -15762,6 +15752,51 @@ mod tests {
         Executor::deploy(&executor, mounting(&unknown, 9))
             .await
             .expect("with no lease verified, as before");
+    }
+
+    #[tokio::test]
+    async fn a_record_of_another_chain_gives_a_volume_no_account() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let volume_id = Uuid::new_v4().to_string();
+        engine
+            .volumes
+            .lock()
+            .expect("volumes lock")
+            .insert(docker_volume_name(&volume_id));
+        let deployment = |genesis: [u8; 32]| {
+            let state = open_local_state(directory.path());
+            state.bind_chain(genesis).expect("bind");
+            let settings = ExecutorSettings {
+                max_workloads: 8,
+                ..Default::default()
+            };
+            DockerExecutor::with_engine(engine.clone(), state, settings).expect("executor")
+        };
+        {
+            // Lease 5 of the first chain mounted the volume.
+            let executor = deployment([0xaa; 32]);
+            let (mut record, _) = executor
+                .deployment(&mounting(&volume_id, 5))
+                .expect("record");
+            record.phase = WorkloadPhase::Stopped;
+            executor
+                .state
+                .reserve_workload(&record, 8)
+                .expect("reserve");
+            executor
+                .state
+                .note_lease_consumer("5", tenant(1).account())
+                .expect("note");
+        }
+        // Lease 5 of the second chain is somebody else's.
+        let executor = deployment([0xbb; 32]);
+        assert_eq!(executor.state.lease_consumer("5").expect("read"), None);
+        executor
+            .state
+            .note_lease_consumer("5", tenant(2).account())
+            .expect("note");
+        assert_refused(Executor::deploy(&executor, mounting(&volume_id, 5)).await);
     }
 
     #[tokio::test]
