@@ -179,6 +179,25 @@ func effectiveCAA(ctx context.Context, server, name string, query dnsQueryFunc) 
 	return nil, nil
 }
 
+// caaOwnerWith returns the name at which the effective CAA set of name stands: the first name up the
+// labels that holds a CAA record. A name with no record, or a lookup that fails, gives name itself.
+func caaOwnerWith(ctx context.Context, server, name string, query dnsQueryFunc) string {
+	labels := strings.Split(strings.TrimSuffix(name, "."), ".")
+	for i := 0; i < len(labels); i++ {
+		n := strings.Join(labels[i:], ".")
+		answers, err := query(ctx, server, n, typeCAA)
+		if err != nil {
+			return name
+		}
+		for _, a := range answers {
+			if a.Header.Type == typeCAA {
+				return n
+			}
+		}
+	}
+	return name
+}
+
 // checkOwnCAA applies the CAA rule of ADR-082 Amendment 1 to the whole effective set (DN56): a
 // certificate authority may issue as soon as one record allows it, so every issue and issuewild
 // record must be nobody (";") or strict, and at least one strict issue record must exist. It returns
@@ -263,12 +282,14 @@ func ownCAAGate(ctx context.Context, f *ownFlags, name string, out io.Writer) er
 		fmt.Fprintf(out, "CAA: %v. Going on: --allow-unrestricted-caa is set.\n", err)
 		return nil
 	}
+	// The advice names the name where the set really stands, which may be a parent of this name.
+	owner := caaOwnerWith(ctx, server, name, dnsQuery)
 	for _, r := range bad {
-		fmt.Fprintf(out, "remove this CAA record at %s: %s CAA 0 %s \"%s\"\n", name, name, r.Tag, r.Value)
+		fmt.Fprintf(out, "remove this CAA record at %s: %s CAA 0 %s \"%s\"\n", owner, owner, r.Tag, r.Value)
 	}
 	if *f.caDomain != "" && *f.caURI != "" {
 		fmt.Fprintf(out, "add at %s:\n  %s CAA 0 issue \"%s; accounturi=%s; validationmethods=dns-01\"\n  %s CAA 0 issuewild \";\"\n",
-			name, name, *f.caDomain, *f.caURI, name)
+			owner, owner, *f.caDomain, *f.caURI, owner)
 	}
 	fmt.Fprintln(out, "Note: certificate authorities must honour accounturi and validationmethods only from 15 March 2027; check that yours does.")
 	return fmt.Errorf("CAA: %w (pass --allow-unrestricted-caa to go on anyway)", err)
