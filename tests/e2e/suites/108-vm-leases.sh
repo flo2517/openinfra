@@ -87,6 +87,8 @@ if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
   sudo -n nft list tables >&2
   echo "row 4: the shared VM folder (what holds capacity):" >&2
   sudo -n ls -la /var/lib/openinfra-vm >&2 || true
+  echo "row 4: the VM-off Agent's words on its VM tables:" >&2
+  grep -E "VM tables|VM table" "$off_dir/start.log" >&2 || echo "(none in $off_dir/start.log)" >&2
   fail "row 4: a VM table is still loaded after a start with VMs off"
 fi
 log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
@@ -307,6 +309,9 @@ disks_before="$(disk_files)"
 [[ "$disks_before" -ge 1 ]] || fail "row 2e: no VM disk found under $agent_dir before the erase"
 "${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop2.out" 2>&1 \
   || { cat "$test_dir/watcher-stop2.out" >&2; fail "row 2e: could not stop the watcher"; }
+# The whole ruleset is saved first and put back after, so the runner's other tables (Docker's
+# among them) are not left erased for the rows behind this one.
+sudo -n nft list ruleset >"$test_dir/ruleset-before-2e.nft" || fail "row 2e: could not save the ruleset"
 sudo -n nft flush ruleset || fail "row 2e: nft flush ruleset failed"
 erased_at="$(date +%s)"
 wait_until 120 5 "the VMM is shut down after the rules are erased" vmm_gone \
@@ -314,6 +319,8 @@ wait_until 120 5 "the VMM is shut down after the rules are erased" vmm_gone \
 log "row 2e: the VMM was shut down $(( $(date +%s) - erased_at )) s after the rules were erased"
 [[ "$(disk_files)" -ge "$disks_before" ]] || fail "row 2e: a VM disk was removed with the rules"
 grep -q "not loaded" "$agent_dir/start.log" || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the Agent did not say why the VM was stopped (no 'not loaded' message)"; }
+sudo -n nft flush ruleset || fail "row 2e: could not clear the rules before the restore"
+sudo -n nft -f "$test_dir/ruleset-before-2e.nft" || fail "row 2e: could not restore the ruleset"
 start_watcher
 wait_until 60 5 "the shared table is loaded again after the watcher restarts" shared_loaded \
   || fail "row 2e: the watcher did not load the table again"
@@ -343,6 +350,7 @@ log "suite 108 first run: rows 0 to 3 passed"
 log "row 3b: the watcher is late: a VM is submitted with no rules, refused, then started by the retry"
 "${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop3.out" 2>&1 \
   || { cat "$test_dir/watcher-stop3.out" >&2; fail "row 3b: could not stop the watcher"; }
+sudo -n nft list ruleset >"$test_dir/ruleset-before-3b.nft" || fail "row 3b: could not save the ruleset"
 sudo -n nft flush ruleset || fail "row 3b: nft flush ruleset failed"
 refusals_before="$(grep -c "not loaded" "$agent_dir/start.log" || true)"
 workload2="$(uuidgen)"
@@ -370,6 +378,8 @@ wait_until 120 5 "the Agent refuses the VM of lease $lease2 and names the missin
   || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the Agent did not refuse the VM with the missing table named"; }
 vmm_gone || fail "row 3b: a VMM runs while the rules are missing"
 log "row 3b: the VM is refused and the log names the missing table"
+sudo -n nft flush ruleset || fail "row 3b: could not clear the rules before the restore"
+sudo -n nft -f "$test_dir/ruleset-before-3b.nft" || fail "row 3b: could not restore the ruleset"
 start_watcher
 wait_until 60 5 "the shared table is loaded again" shared_loaded || fail "row 3b: the watcher did not load the table again"
 wait_until 240 10 "the retry starts the VM of lease $lease2" vm_running \
