@@ -81,6 +81,15 @@ YAML
 done
 log "three storage nodes are ACTIVE: $(IFS=,; echo "${nodes[*]}")"
 
+# The storage nodes must not take the customer's lease: each one offers its capacity on chain once it can
+# start a workload, and run 51778169643 placed row 1 on storage node 3. Pause them so their offers leave the chain
+# before the log Agent is started; the storage service keeps running. Cleanup withdraws the offers again on exit.
+for i in 1 2 3; do
+  (cd "$test_dir/node-$i" && timeout 240 "$E2E_BIN_DIR/agent-cli" pause) >/dev/null 2>&1 \
+    || fail "storage node $i could not pause, so its offer could take the lease"
+  log "storage node $i paused: no offer on chain"
+done
+
 # --- the log Agent: the customer's workload runs on it (pull mode, the log switch on at its start). The Compose
 # Agent is stopped for this suite, so the lease can only land here; cleanup starts it again.
 chain_spec_path="$test_dir/chain-spec-dev.json"
