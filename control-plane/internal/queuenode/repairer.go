@@ -131,6 +131,11 @@ func (r *Repairer) Repair(ctx context.Context, queueID []byte, producer [32]byte
 			return rep, fmt.Errorf("repair: sequence %d is missing and the next one is %d: hole, not repaired", seq, r.Store.Tip(queueID, producer)+1)
 		}
 		accepted, err := r.fetch(ctx, queueID, producer, seq)
+		// The peers swept this replica's own tip: the chain goes on from the next sequence, which
+		// must chain to the tip or Append refuses it, so no fork gets in.
+		if err != nil && hasLocal && seq == r.Store.Tip(queueID, producer) && errors.Is(err, ErrNotHeld) {
+			continue
+		}
 		if err != nil {
 			return rep, err
 		}
