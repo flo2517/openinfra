@@ -302,7 +302,7 @@ pub enum PgError {
 /// The masked, shortened output of a setup run: lines that could hold a secret are replaced, and each line
 /// and the whole are cut, so a provider's logs never carry a secret or an unbounded text.
 pub(crate) fn masked_tail(output: &str) -> String {
-    const SECRET_WORDS: [&str; 6] = ["password", "secret", "key", "scram", "token", "passwd"];
+    const SECRET_WORDS: [&str; 5] = ["password", "secret", "scram", "token", "passwd"];
     let lines: Vec<String> = output
         .lines()
         .map(|line| {
