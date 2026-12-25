@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // Limits from ADR-071 §1-§2 and the mailbox bound.
@@ -936,9 +937,10 @@ func (s *Store) QueueBytes(queueID []byte) int64 {
 	return s.queues[hex.EncodeToString(queueID)]
 }
 
-// maxRetentionDays caps what a policy may state. The ADR sets a minimum of one day and no maximum; this cap
-// only keeps the duration from overflowing (about 100 years).
-const maxRetentionDays = 36500
+// maxRetentionDays caps what a policy may state: 14 days is the default and the maximum of ADR-060 Q3 and ADR-071
+// section 2. A longer one needs a storage-cost decision and an erasure review first. A bundle that was signed with
+// more is still served, with 14 days as before.
+const maxRetentionDays = tenantclient.MaxRetentionDays
 
 // SetQueueRetentionDays sets how long this replica keeps a queue's acknowledged entries, from the owner's
 // policy (ADR-060 retention). A change applies at the next sweep: a shorter window frees only what every
@@ -947,9 +949,7 @@ func (s *Store) SetQueueRetentionDays(queueID []byte, days uint32) {
 	if days == 0 {
 		return
 	}
-	if days > maxRetentionDays {
-		days = maxRetentionDays
-	}
+	days = min(days, maxRetentionDays)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.retention == nil {
