@@ -7665,7 +7665,7 @@ pub struct RoutingExecutor {
     docker: Arc<dyn Executor>,
     vm: Option<Arc<dyn Executor>>,
     state: Arc<LocalState>,
-    /// The VM folder the Agent is configured with, used when no VM settings are recorded (VH69).
+    /// The VM folder the Agent is configured with, used when no VM settings are recorded.
     vm_folder: std::path::PathBuf,
 }
 
@@ -20466,7 +20466,7 @@ mod routing_tests {
         assert_eq!(docker.stopped.lock().expect("lock").len(), 2);
     }
 
-    /// VH69: with no VM settings recorded, the router looks in the Agent's configured VM folder.
+    /// With no VM settings recorded, the router looks in the Agent's configured VM folder.
     #[tokio::test]
     async fn a_stop_with_no_record_looks_in_the_configured_vm_folder() {
         let directory = tempfile::tempdir().expect("dir");

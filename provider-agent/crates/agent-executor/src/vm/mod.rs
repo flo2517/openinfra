@@ -419,7 +419,7 @@ impl VmExecutor {
         let mut failed = Vec::new();
         for workload_id in held {
             // The guard is looked at without the lock, so a VM's long operation (an image download)
-            // does not hold up the watch (VH68). Only a missing guard is loaded, under the lock, with
+            // does not hold up the watch. Only a missing guard is loaded, under the lock, with
             // the record read again there.
             match self.reload_guard_of(watch, root, &workload_id, false) {
                 Ok(false) => {}
@@ -1448,7 +1448,7 @@ impl VmExecutor {
     }
 
     /// Writes a record that recovery has read, under the operation lock, so that a stop which ran
-    /// meanwhile is not written over (VH67): a record stopped since it was read is left as it is.
+    /// meanwhile is not written over: a record stopped since it was read is left as it is.
     async fn store_recovered(&self, record: &WorkloadRecord) -> Result<(), ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         match self.state.workload(&record.workload_id) {
@@ -3826,7 +3826,7 @@ mod tests {
         );
     }
 
-    /// VH68: a VM's long operation holds the lock; the isolation watch does not wait for it while
+    /// A VM's long operation holds the lock; the isolation watch does not wait for it while
     /// every guard is in place.
     #[tokio::test]
     async fn the_watch_does_not_wait_for_a_vm_operation_when_every_guard_is_in_place() {
@@ -3866,7 +3866,7 @@ mod tests {
         .expect("the pass");
     }
 
-    /// VH67: a record that recovery read before a stop is not written back over that stop.
+    /// A record that recovery read before a stop is not written back over that stop.
     #[tokio::test]
     async fn recovery_does_not_write_a_record_back_over_a_stop() {
         let directory = tempfile::tempdir().expect("dir");
