@@ -592,51 +592,6 @@ async fn create_database(
     }
 }
 
-/// Start only when the fence allows writes now. A refused fence never reaches the engine.
-/// Proof that a database's access file named the tenant network's subnet, as Docker gives it, when the
-/// container was started. Only `prepare_start` makes one, and only `start_checked` takes one, so a start that
-/// does not check the file cannot be written.
-pub struct AccessChecked {
-    container_id: String,
-}
-
-/// Reads the subnet of `container_id` back from Docker now, and makes the access file's backup line name it
-/// (DP103). A file that names another subnet is rewritten, atomically, before the server starts; a network
-/// that was made again with another subnet therefore cannot cut the backups or let another subnet in.
-pub async fn prepare_start(
-    engine: &dyn ContainerEngine,
-    store: &agent_executor::SecretStore,
-    secret_key: &str,
-    container_id: &str,
-) -> Result<AccessChecked, PgError> {
-    let subnet = engine.container_tenant_subnet(container_id).await?;
-    let path = store.dir_for(secret_key).join(HBA_FILE_NAME);
-    let current = std::fs::read_to_string(&path).map_err(|error| {
-        PgError::Refused(format!(
-            "the access file is not read, so nothing is started: {error}"
-        ))
-    })?;
-    let wanted = rules::with_backup_subnet(&current, &subnet)?;
-    if wanted != current {
-        store
-            .rotate(secret_key, HBA_FILE_NAME, wanted.as_bytes())
-            .map_err(PgError::Engine)?;
-    }
-    Ok(AccessChecked {
-        container_id: container_id.to_string(),
-    })
-}
-
-/// Starts the container that `proof` was made for. The only way a database's container is started.
-pub async fn start_checked(
-    engine: &dyn ContainerEngine,
-    proof: AccessChecked,
-    mounts: agent_core::gate::StartMounts<'_>,
-) -> Result<(), PgError> {
-    engine.start(&proof.container_id, mounts).await?;
-    Ok(())
-}
-
 /// Starts a database after the write fence allows it: the access check, then the start.
 pub async fn start(
     engine: &dyn ContainerEngine,
@@ -692,9 +647,11 @@ pub mod caller;
 pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
+mod start_gate;
 pub mod started;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
 pub use rules::{check_start_files, hba_conf, init_sql, server_command};
+pub use start_gate::{prepare_start, start_checked, AccessChecked};
 
 pub mod ca;
 

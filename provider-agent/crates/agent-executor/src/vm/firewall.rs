@@ -48,7 +48,7 @@ pub fn guard_teardown(slot: u32) -> String {
 }
 
 /// Whether the shared isolation table is loaded on this host, with the VMMs' uid rule for this
-/// Agent's own id range (VH23). The VM backend refuses to start without either: the table is loaded
+/// Agent's own id range. The VM backend refuses to start without either: the table is loaded
 /// by another process from its own environment, and without the rule the VMMs are not refused by uid.
 /// What the isolation table is, as the host shows it: the three answers are told apart,
 /// since only one of them means the table really is not there.
@@ -285,7 +285,7 @@ mod tests {
         assert!(name.len() < 16);
     }
 
-    // VH23: the Agent refuses to start unless the loaded table carries this Agent's uid rule.
+    // the Agent refuses to start unless the loaded table carries this Agent's uid rule.
     struct Listing(Vec<u8>, bool);
 
     impl CommandRunner for Listing {

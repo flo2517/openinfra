@@ -77,7 +77,7 @@ pub fn write_seed(path: &Path, files: &[(&str, &[u8])]) -> io::Result<()> {
 }
 
 /// As `write_seed`, and when `owner` is given the file goes to that account through its
-/// descriptor before anything is written (VH10).
+/// descriptor before anything is written.
 pub fn write_seed_for(
     path: &Path,
     files: &[(&str, &[u8])],

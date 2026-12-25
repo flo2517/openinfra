@@ -614,7 +614,7 @@ pub fn spawn_offer_loop(
 }
 
 /// As `spawn_offer_loop`, but the offer is read at each pass: a fact that is only known after the
-/// Agent started (VH50: the VM backend has started) reaches the chain without a restart.
+/// Agent started (the VM backend has started) reaches the chain without a restart.
 pub fn spawn_offer_loop_live(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
