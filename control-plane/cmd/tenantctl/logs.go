@@ -114,54 +114,10 @@ func runLogs(args []string) error {
 	if !found {
 		return fmt.Errorf("provider of lease %d is not registered on this chain", *leaseID)
 	}
-	inForce, err := client.KeyInForce(ctx, lease.Provider)
-	if err != nil {
-		return fmt.Errorf("read the provider's key in force: %w", err)
-	}
-
-	statementBlob, err := os.ReadFile(*statementPath)
-	if err != nil {
-		return fmt.Errorf("read the key statement: %w", err)
-	}
-	statement, err := providerkey.DecodeV2(statementBlob)
+	signers, counter, err := readBatchSigners(ctx, client, lease.Provider, genesis, *statementPath, *pinPath, *oldStatements, *acceptChangedKey)
 	if err != nil {
 		return err
 	}
-	composite, err := providerkey.VerifyV2(statement, inForce, genesis, lease.Provider)
-	if err != nil {
-		return fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
-	}
-	highest, hadPin, err := providerkey.HighestPinnedCounter(*pinPath, genesis, lease.Provider[:])
-	if err != nil {
-		return err
-	}
-	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], statement.Rotations, composite, *acceptChangedKey); err != nil {
-		if errors.Is(err, providerkey.ErrPinChanged) {
-			pinned, _, perr := providerkey.PinnedKey(*pinPath, genesis, lease.Provider[:], statement.Rotations)
-			if perr != nil {
-				return perr
-			}
-			return pinChangedError(pinned, inForce)
-		}
-		return err
-	}
-	// A counter pinned after an earlier one is a rotation, and the tenant is told so.
-	if hadPin && statement.Rotations > highest {
-		fmt.Fprintf(os.Stderr, "the provider rotated its key: counter %d, now pinned\n", statement.Rotations)
-	}
-	// The batches each key counter signed are checked under that counter's pin.
-	signers := []keyedSigner{{composite: composite, counter: statement.Rotations}}
-	for _, text := range strings.Split(*oldStatements, ",") {
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
-		older, err := olderSigner(strings.TrimSpace(text), genesis, lease.Provider, *pinPath, statement.Rotations)
-		if err != nil {
-			return err
-		}
-		signers = append(signers, older)
-	}
-
 	observationKey, err := loadObservationKey(*keystorePath)
 	if err != nil {
 		return err
@@ -194,12 +150,12 @@ func runLogs(args []string) error {
 		reportForks(os.Stderr, forks)
 		return errors.New("the stream forks, and the records of a forked stream are not printed yet: nothing is shown as complete")
 	}
-	report, err := reportSignedLogs(os.Stdout, os.Stderr, observationKey, genesis, batches, statement.Rotations, time.Now(), *raw)
+	report, err := reportSignedLogs(os.Stdout, os.Stderr, observationKey, genesis, batches, counter, time.Now(), *raw)
 	if err != nil {
 		return err
 	}
 	// A head under an earlier counter is counted as retired, not refused.
-	heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, *leaseID, stream, composite, genesis, signers[1:])
+	heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, *leaseID, stream, signers[0].composite, genesis, signers[1:])
 	if err != nil {
 		return err
 	}
@@ -232,7 +188,7 @@ func runLogs(args []string) error {
 		if point := findPoint(file, hex.EncodeToString(genesis[:]), *leaseID, *streamName); point != nil {
 			mustKeep = point.HeadHeight
 		}
-		names, err := oldHeadNames(dir, *leaseID, stream, composite, genesis, rpc, finalized, headsKept, mustKeep)
+		names, err := oldHeadNames(dir, *leaseID, stream, signers[0].composite, genesis, rpc, finalized, headsKept, mustKeep)
 		if err != nil {
 			return err
 		}
@@ -248,7 +204,7 @@ func runLogs(args []string) error {
 	// SG25: the deletion runs only after the progress check passed and was saved, so the alert of
 	// a changed stream is printed before the evidence is removed.
 	if *deleteOldHeads {
-		if err := deleteListedHeads(dir, *leaseID, stream, composite, genesis, deleteNames, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr); err != nil {
+		if err := deleteListedHeads(dir, *leaseID, stream, signers[0].composite, genesis, deleteNames, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr); err != nil {
 			return err
 		}
 	}
@@ -1443,4 +1399,63 @@ func staleStatementError(err error, statementCounter uint64, inForce providerkey
 		return fmt.Errorf("the provider rotated its key after this statement was made (its counter %d, the key in force %d); give the current statement with --statement and this one with --old-statement: %w", statementCounter, inForce.Rotations, err)
 	}
 	return fmt.Errorf("this statement is not from this provider's key on this chain (its counter %d, the chain's %d): %w", statementCounter, inForce.Rotations, err)
+}
+
+// keyInForcer is the chain read the key path needs: the provider's key in force.
+type keyInForcer interface {
+	KeyInForce(ctx context.Context, account [32]byte) (providerkey.ChainKey, error)
+}
+
+// readBatchSigners is the key path the batch readers share: the provider's key statement is verified
+// against the key in force on the chain, pinned per counter, and each older statement the tenant names
+// is verified under its own pin. It returns the signers each batch is checked with.
+func readBatchSigners(ctx context.Context, client keyInForcer, provider, genesis [32]byte, statementPath, pinPath, oldStatements string, acceptChangedKey bool) ([]keyedSigner, uint64, error) {
+	inForce, err := client.KeyInForce(ctx, provider)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read the provider's key in force: %w", err)
+	}
+
+	statementBlob, err := os.ReadFile(statementPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read the key statement: %w", err)
+	}
+	statement, err := providerkey.DecodeV2(statementBlob)
+	if err != nil {
+		return nil, 0, err
+	}
+	composite, err := providerkey.VerifyV2(statement, inForce, genesis, provider)
+	if err != nil {
+		return nil, 0, fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
+	}
+	highest, hadPin, err := providerkey.HighestPinnedCounter(pinPath, genesis, provider[:])
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := providerkey.CheckPin(pinPath, genesis, provider[:], statement.Rotations, composite, acceptChangedKey); err != nil {
+		if errors.Is(err, providerkey.ErrPinChanged) {
+			pinned, _, perr := providerkey.PinnedKey(pinPath, genesis, provider[:], statement.Rotations)
+			if perr != nil {
+				return nil, 0, perr
+			}
+			return nil, 0, pinChangedError(pinned, inForce)
+		}
+		return nil, 0, err
+	}
+	// A counter pinned after an earlier one is a rotation, and the tenant is told so.
+	if hadPin && statement.Rotations > highest {
+		fmt.Fprintf(os.Stderr, "the provider rotated its key: counter %d, now pinned\n", statement.Rotations)
+	}
+	// The batches each key counter signed are checked under that counter's pin.
+	signers := []keyedSigner{{composite: composite, counter: statement.Rotations}}
+	for _, text := range strings.Split(oldStatements, ",") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		older, err := olderSigner(strings.TrimSpace(text), genesis, provider, pinPath, statement.Rotations)
+		if err != nil {
+			return nil, 0, err
+		}
+		signers = append(signers, older)
+	}
+	return signers, statement.Rotations, nil
 }
