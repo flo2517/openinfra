@@ -1213,9 +1213,17 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
     );
     eprintln!("proof: after a flush, the table and VM {vm_table} are back; VMM {vmm} still runs");
 
-    // Reachability after the reload: the saved list is empty, so a fresh guest must still be refused
-    // by the host's own listener, as it was before the flush.
+    // Reachability after the reload, with a positive control: the saved list is empty, so a fresh
+    // guest must be refused by the host's own listener; the same guest, with the gateways of the
+    // first slots on the allow list, must reach it. A dead network would fail the first check
+    // only, so the control is what makes the refusal mean something.
     let _host_listener = TcpListener::bind(("0.0.0.0", HOST_PORT)).expect("host listener");
+    let gateways: Vec<crate::isolation::Cidr> = (0..4)
+        .map(|slot| {
+            let gateway = subnet.addresses_for(slot).expect("slot").gateway;
+            format!("{gateway}/32").parse().expect("a range")
+        })
+        .collect();
     let after_reload = probe_a_fresh_guest(
         &executor,
         &sockets,
@@ -1228,6 +1236,20 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
         after_reload.contains(&format!("host_{HOST_PORT}=blocked")),
         "after a flush and reload the host was reached: {after_reload}"
     );
+    load_isolation_table(&gateways, (uid_first, uid_last));
+    let control = probe_a_fresh_guest(
+        &executor,
+        &sockets,
+        &sha256,
+        "5f0c2a10-0000-4000-8000-000000000013",
+    )
+    .await;
+    eprintln!("proof: control after the reload, {control}");
+    assert!(
+        control.contains(&format!("host_{HOST_PORT}=open")),
+        "the same guest did not reach the allowed listener after the reload: {control}"
+    );
+    load_isolation_table(&[], (uid_first, uid_last));
 
     executor.stop(id).await.expect("stop the VM");
     let left = traces_left(&sockets, id, slot, &key_of(id));
