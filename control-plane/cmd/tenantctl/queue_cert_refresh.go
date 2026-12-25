@@ -83,15 +83,22 @@ func certificateFromResponse(resp *queuev1.ReplicaCertificateResponse) (queuerep
 	return c, nil
 }
 
-// proxyHint names the proxy when a replica's TLS handshake was cut through one. A proxy in HTTPS_PROXY carries the
-// replica dial; one that cuts TLS makes the handshake fail, and the certificate check is then never reached.
+// proxyHint names the proxy when a replica's TLS handshake may have been cut through one. A certificate our own check
+// refused also reads as a failed handshake, so an error that says it was refused or did not verify gets no hint.
 func proxyHint(err error) string {
-	if err == nil || !strings.Contains(err.Error(), "authentication handshake failed") {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "authentication handshake failed") {
+		return ""
+	}
+	if strings.Contains(msg, "refused") || strings.Contains(msg, "verify") || strings.Contains(msg, "queuetls:") {
 		return ""
 	}
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		if os.Getenv(k) != "" {
-			return " (the dial went through the proxy in " + k + ", which cut the TLS handshake; a proxy must pass the replica's TLS through)"
+			return " (the dial goes through the proxy in " + k + "; if that proxy opens TLS, it must pass the replica's through)"
 		}
 	}
 	return ""
