@@ -669,12 +669,9 @@ impl VmExecutor {
             cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary)
                 .await?;
         }
-        let mut executor = Self::with_parts(
-            engine,
-            state,
-            settings,
-            Arc::new(image::HttpsImageFetcher::new()),
-        )?;
+        let image_fetcher =
+            image::HttpsImageFetcher::with_trust_root(settings.vm_image_trust_root.as_deref())?;
+        let mut executor = Self::with_parts(engine, state, settings, Arc::new(image_fetcher))?;
         executor.isolation = Some(IsolationWatch {
             runner: watch_runner,
             ids,
@@ -2363,12 +2360,12 @@ mod tests {
     impl ImageFetcher for FailingImageFetcher {
         async fn fetch_to_file(
             &self,
-            url: &str,
+            _url: &str,
             _dest: &std::path::Path,
         ) -> Result<String, ExecutorError> {
-            Err(ExecutorError::Engine(format!(
-                "fetching VM image {url}: error sending request"
-            )))
+            Err(ExecutorError::Engine(
+                "the VM image could not be fetched".to_string(),
+            ))
         }
     }
 
@@ -2386,7 +2383,7 @@ mod tests {
             .await
             .expect_err("the fetch fails");
         assert!(
-            error.to_string().contains("error sending request"),
+            error.to_string().contains("could not be fetched"),
             "{error}"
         );
         // no VM was created, and nothing under the sockets folder names one

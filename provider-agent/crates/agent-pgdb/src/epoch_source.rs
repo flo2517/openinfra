@@ -550,12 +550,18 @@ impl PgDatabaseAdmission {
     pub async fn gate_pass(
         &self,
         memory: &mut crate::caller::GateMemory,
-        now_ms: u64,
+        clock: &(dyn Fn() -> u64 + Sync),
     ) -> Result<crate::caller::GatePass, crate::PgError> {
         let unused = EpochSnapshot::new();
         let path = self.path(&unused);
-        crate::caller::recheck_write_gate(self.engine.as_ref(), &self.store, &path, now_ms, memory)
-            .await
+        crate::caller::recheck_write_gate_with_clock(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            clock,
+            memory,
+        )
+        .await
     }
 
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
@@ -620,9 +626,9 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         )
         .await
         {
-            // Created by this call.
+            // Created by this call, or served again from the volume it had: only the first is undone on a failure.
             Ok(Some((instance, _))) => Ok(agent_api::specdelivery::AdmittedDatabase {
-                created_here: true,
+                created_here: !instance.recovered,
                 container_id: instance.container_id,
             }),
             // Nothing to place: the block is absent (not reached from a database spec).

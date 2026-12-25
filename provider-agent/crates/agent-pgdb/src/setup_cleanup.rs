@@ -7,6 +7,15 @@ use agent_executor::{ContainerEngine, ExecutorError};
 /// How often a stopped setup container is looked at before it counts as still running.
 const CONFIRM_TRIES: u32 = 30;
 
+/// The names of the containers an unfinished setup can leave: the setup, its diagnostic listing and the
+/// two marker helpers. The longer marker name comes first.
+const SETUP_SIDE_NAMES: [&str; 4] = [
+    "openinfra-pgsetup-",
+    "openinfra-pgdiag-",
+    "openinfra-pgmarker-check-",
+    "openinfra-pgmarker-",
+];
+
 /// Removes the setup containers of unfinished setups that this Agent has records for. A container goes only when
 /// its name and its workload label tie it to a database whose setup record is not complete, and only once it is
 /// confirmed stopped. A serving container, a complete database and every volume are left alone. A container that
@@ -22,14 +31,22 @@ pub async fn clear_unfinished_setups(
     let mut removed = Vec::new();
     for found in containers {
         // Tied to a database by its label and its name, and to this Agent's own record of an unfinished setup.
-        let Some(uuid) = found.workload.strip_prefix("pgdb-") else {
+        // FS18/FS23: the setup, the diagnostic listing and both marker helpers, each named with its database's id.
+        // The longer marker name is tried first, since the shorter one is a prefix of it.
+        let Some(uuid) = SETUP_SIDE_NAMES
+            .iter()
+            .find_map(|prefix| found.name.strip_prefix(prefix))
+        else {
             continue;
         };
-        if found.name != format!("openinfra-pgsetup-{uuid}") {
+        if found.workload != format!("pgdb-{uuid}") {
             continue;
         }
         match state.setup_record(&found.workload) {
             Ok(Some(setup)) if !setup.complete => {}
+            // The recovery of a complete setup reads its marker through a helper too. A helper or a listing never
+            // serves, and nothing of this process runs yet, so it goes whatever the record says.
+            Ok(Some(_)) if !found.name.starts_with("openinfra-pgsetup-") => {}
             _ => continue,
         }
         let observed = match engine.inspect(&found.id).await {

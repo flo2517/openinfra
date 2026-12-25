@@ -56,6 +56,18 @@ pub fn write_spec(
     helper_spec(image, volume, expected_dir, name, script, false, run_as)
 }
 
+/// The labels of a helper of one database: the kind every database container carries, and the workload
+/// label of the database the helper's name names (its name ends in the workload id).
+fn helper_labels(name: &str) -> std::collections::HashMap<String, String> {
+    let uuid = name
+        .trim_start_matches("openinfra-pgmarker-check-")
+        .trim_start_matches("openinfra-pgmarker-");
+    let mut labels = std::collections::HashMap::new();
+    labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
+    labels.insert("openinfra.workload".to_string(), format!("pgdb-{uuid}"));
+    labels
+}
+
 fn helper_spec(
     image: &str,
     volume: &str,
@@ -71,7 +83,9 @@ fn helper_spec(
         user: Some(run_as.to_string()),
         name: name.to_string(),
         image: image.to_string(),
-        labels: Default::default(),
+        // FS18: the helper carries the database's labels, so a helper left by a stopped Agent is listed and
+        // cleared at the start like the setup container is.
+        labels: helper_labels(name),
         memory_bytes: 64 << 20,
         nano_cpus: 500_000_000,
         pids_limit: 64,

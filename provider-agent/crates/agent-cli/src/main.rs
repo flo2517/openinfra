@@ -5685,6 +5685,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_SERIAL_LOG") {
         config.executor.vm_serial_log = matches!(value.as_str(), "1" | "true");
     }
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT") {
+        config.executor.vm_image_trust_root = Some(std::path::PathBuf::from(value));
+    }
     Ok(())
 }
 
@@ -7657,8 +7660,9 @@ async fn managed_database_admission(
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             // The write gate first; the start loop then reads the same fence state.
-            let now_ms = started.elapsed().as_millis() as u64;
-            match gate_admission.gate_pass(&mut memory, now_ms).await {
+            // read by the gate after each database's lock, not before the wait for it (DP37).
+            let clock = || started.elapsed().as_millis() as u64;
+            match gate_admission.gate_pass(&mut memory, &clock).await {
                 Ok(pass) => {
                     for id in &pass.stopped {
                         warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
