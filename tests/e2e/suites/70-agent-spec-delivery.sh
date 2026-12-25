@@ -231,7 +231,11 @@ if [[ "$k9_attested" == "1" ]]; then
 fi
 # Memory has a price in row 1 (below), and the escrow must cover the Agent's
 # minimum at the workload's limits: one second keeps that within the tenant's funds.
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" \
+# Row R1 reads the Agent's own certificate on record, which only an enrolled
+# join gets (ADR-027). The rotation run has no join; the other runs enroll.
+enroll_70=""
+if [[ -z "$rotate_key" ]]; then enroll_70=1; fi
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" E2E_AGENT_ENROLL="$enroll_70" \
   E2E_AGENT_QUICK_STATEMENTS="$rotate_key" \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
