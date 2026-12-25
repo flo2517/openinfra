@@ -64,7 +64,7 @@ func signerPolicyFromFlags(ctx context.Context, client *tenantclient.Client, mod
 	httpc := &http.Client{Timeout: 10 * time.Second}
 	tenantKey := tenantclient.TenantSignerKeyID(signatures[0].PublisherPublicKey)
 	now := uint64(time.Now().Unix())
-	unanswered, err := tenantclient.CheckSignerPolicy(ctx, httpc, policy, tenantKey, providerKey, account, genesis, names, now)
+	unanswered, err := signerPrecheck(ctx, httpc, policy, tenantKey, providerKey, account, genesis, names, now)
 	if err != nil {
 		return nil, err
 	}

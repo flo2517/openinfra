@@ -27,6 +27,10 @@ log "building tenantctl and the mailbox"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
+# The same tool, built with the suite-only tag that skips the pre-payment signer check (rows F and G).
+# A normal build never has it; only this suite passes the tag.
+go build -C "$repo_root/control-plane" -tags e2e_no_signer_precheck -o "$E2E_BIN_DIR/tenantctl-nocheck" ./cmd/tenantctl
+nocheck="$E2E_BIN_DIR/tenantctl-nocheck"
 ensure_chainverify_tool
 
 test_dir="$(mktemp -d)"
@@ -142,7 +146,7 @@ submit_policy() {
   out="$test_dir/submit-$label.out"
   set +e
   mapfile -t policy < <(policy_args "$2" "$3" "$4")
-  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "$mailbox_csv" \
+  "${submit_tool:-$tenantctl}" submit --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "$mailbox_csv" \
     --image "$image" --image-key "$image_key" "${policy[@]}" \
     --workload-id "$(uuidgen)" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
     --zone "$zone_116" --duration-blocks 20000 >"$out" 2>&1
@@ -211,13 +215,40 @@ if lease_d="$(submit_policy D "$tenant_key_id" "$unknown_account" "$mailbox_csv"
 fi
 log "4. row D: a policy for an unregistered provider was refused before payment"
 
+# Row F, the control: the suite-only tool with a correctly signed image really runs.
+submit_tool="$nocheck"
+lease_f="$(submit_policy F "$tenant_key_id" "$agent_account" "$mailbox_csv")" \
+  || fail "row F: the control order (correctly signed) was refused ($test_dir/submit-F.out)"
+workload_f="$(sed -n 's/^workload_id: *//p' "$test_dir/submit-F.out" | head -1 | tr -d '[:space:]')"
+fund_lease "$lease_f" "$agent_account" F
+wait_until 300 5 "row F: the control workload to be RUNNING" \
+  bash -c "[ \"\$(psql_exec \"SELECT state FROM workloads WHERE workload_id='$workload_f';\" | tr -d '[:space:]')\" = RUNNING ]" \
+  || fail "row F: the control workload did not reach RUNNING (see $agent_dir/start.log)"
+log "6. row F: the control with a correctly signed image, sent past the tool's check, runs (RUNNING)"
+
+# Row G: the same suite-only tool sends an order whose policy names another signer than the one that signed.
+# The Agent must refuse it by name, start no container and charge nothing (the escrow is not funded).
+lease_g="$(submit_policy G "$wrong_key_id" "$agent_account" "$mailbox_csv")" \
+  || fail "row G: the suite-only tool did not send the order past its check ($test_dir/submit-G.out)"
+workload_g="$(sed -n 's/^workload_id: *//p' "$test_dir/submit-G.out" | head -1 | tr -d '[:space:]')"
+wait_until 240 5 "row G: the Agent's named refusal" \
+  grep -q "no signature is by a signer the spec names" "$agent_dir/start.log" \
+  || fail "row G: the Agent did not refuse the order by name (see $agent_dir/start.log)"
+state_g="$(psql_exec "SELECT state FROM workloads WHERE workload_id='$workload_g';" | tr -d '[:space:]')"
+[[ "$state_g" != RUNNING ]] || fail "row G: the refused order is RUNNING: a container started"
+submit_tool=""
+log "7. row G: the Agent refused an order that named another signer, by name; no container started; nothing was funded"
+
 # Row E: the provider turns enforcement off and restarts. Its last statement is taken back, so a new order
 # with the policy is refused before payment, whether the statement is withdrawn or says "no".
-kill "$(cat "$agent_dir/agent.pid")" >/dev/null 2>&1 || true
-sleep 3
+old_pid="$(cat "$agent_dir/agent.pid")"
+kill "$old_pid" || fail "row E: could not stop the Agent"
+wait_until 60 1 "row E: the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status"
 unset OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE
-start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "$mailbox_csv" >/dev/null \
-  || fail "row E: the Agent did not restart with enforcement off"
+launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "row E: the Agent did not restart with enforcement off"
+wait_until 120 2 "row E: the restarted Agent to be ready" \
+  grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+  || fail "row E: the restarted Agent never reached its ready state (see $agent_dir/start.log)"
 # The helper truncates start.log on each start, so the restarted log holds only this run's lines.
 wait_until 240 5 "row E: the withdrawal to be published" \
   grep -q "the last statement is taken back" "$agent_dir/start.log" \
@@ -230,4 +261,4 @@ grep -qE 'does not enforce|newest valid statement|no mailbox returned a valid st
   || fail "row E: refused, but not for the enforcement reason (see $test_dir/submit-E.out)"
 log "5. row E: after the switch went off and the Agent restarted, the order with the policy was refused before payment"
 
-log "suite 116-image-signer-policy passed: rows A (RUNNING), B, C, D, E; the stop refund is proven in its own suite and not repeated here"
+log "suite 116-image-signer-policy passed: rows A (RUNNING), B, C, D, F (control, RUNNING), G (live Agent refusal), E (enforcement off, restart); the stop refund is proven in its own suite and not repeated here"
