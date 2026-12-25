@@ -37,7 +37,7 @@ type volumeResponseBody struct {
 	DataRetention string `json:"openinfra:data_retention"`
 }
 
-const dataRetention = "erased by the provider 7 days after the last lease that mounted the volume is over; copy the data out before then"
+const dataRetention = "copy the data out before the lease is stopped or ends; the provider erases it 7 days after the last lease that mounted the volume is over"
 
 func volumeBody(volume Volume) volumeResponseBody {
 	attachments := make([]attachmentBody, 0, 1)

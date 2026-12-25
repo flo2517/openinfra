@@ -17,9 +17,9 @@ This also covers a volume made through the Control Plane's volume API: its answe
 **A volume is erased 7 days after your last lease that mounted it is over**, whether you stopped the
 lease or it reached its end block. The data cannot be recovered.
 
-- **Copy your data out before the 7 days are over.** You cannot choose a new lease's provider yet.
-  A lease that lands on another provider starts with an empty volume of the same id, and the first one
-  is still erased.
+- **Copy your data out before you stop the lease or it ends.** Afterwards you reach the volume only
+  through a new lease on the same provider, and you cannot choose that yet: a lease that lands on
+  another one starts with an empty volume of the same id, and the first one is still erased.
 - A new lease that does land on the same provider and mounts the volume keeps it: the count starts
   again when that lease is over.
 - While a lease that mounted it is still running, it is kept, even if its container is stopped.
