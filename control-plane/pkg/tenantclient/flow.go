@@ -182,6 +182,9 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, fmt.Errorf("%w: lease %d carries %x, this request committed %x",
 			ErrSpecHashMismatch, leaseID, lease.ResourceHash, result.SpecHash)
 	}
+	if err := refuseEndedLease(lease, leaseID); err != nil {
+		return result, err
+	}
 	result.Provider = lease.Provider
 
 	// -- Step 3: the provider's published encryption key (absence = not
@@ -255,4 +258,13 @@ func PutEnvelope(ctx context.Context, client *http.Client, locator string, lease
 	// Drain + close (the mailbox's error bodies are small text).
 	_, _ = io.Copy(io.Discard, response.Body)
 	return response.StatusCode, nil
+}
+
+// refuseEndedLease refuses to deliver an envelope to a lease that has ended. A mailbox answers 409 for such a lease
+// too, so the 409 would read as delivered while nothing runs.
+func refuseEndedLease(lease FinalizedLease, leaseID uint64) error {
+	if lease.State == LeaseStateCompleted || lease.State == 3 || lease.State == 4 {
+		return fmt.Errorf("%w: lease %d (state %d) has ended, so nothing is delivered to it and nothing is sent", ErrLeaseEnded, leaseID, lease.State)
+	}
+	return nil
 }

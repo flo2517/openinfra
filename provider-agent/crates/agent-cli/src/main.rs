@@ -526,6 +526,37 @@ async fn isolation_status() -> String {
     }
 }
 
+/// ADR-058: whether a managed database is held here (a database record or a retained volume). Fails
+/// closed: when the state cannot be read, the maintenance is kept on.
+fn database_records_held(local_state: &LocalState) -> bool {
+    local_state.workloads().map_or(true, |records| {
+        records
+            .iter()
+            .any(|record| record.workload_id.starts_with("pgdb-"))
+    }) || local_state.volume_retentions().map_or(true, |entries| {
+        entries.iter().any(|(id, _)| id.starts_with("pgdb-"))
+    })
+}
+
+/// ADR-058: the prerequisites the managed database path relies on that the Agent can check itself.
+/// The chain reader is present by construction (the admission takes a verifier).
+async fn database_prerequisites_missing(secrets_dir: &std::path::Path) -> Vec<&'static str> {
+    use agent_executor::ContainerEngine;
+    let (disk_quota, isolation) = match probe_engine() {
+        Ok(engine) => (
+            engine.verify_disk_quota().await.is_ok(),
+            engine.verify_isolation().await.is_ok(),
+        ),
+        Err(_) => (false, false),
+    };
+    agent_pgdb::epoch_source::missing_database_prerequisites(
+        true,
+        secrets_dir.is_dir(),
+        disk_quota,
+        isolation,
+    )
+}
+
 async fn own_public_key(identity: &dyn IdentityManager) -> Result<[u8; 32]> {
     let mut key = [0; 32];
     hex::decode_to_slice(identity.get_public_key().await?, &mut key)
@@ -1826,7 +1857,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 .ok()
                 .as_deref(),
         );
-        if switch {
+        // ADR-058: the maintenance also runs for a held database with the switch off.
+        let held = database_records_held(&local_state);
+        if agent_pgdb::epoch_source::database_maintenance_runs(switch, held) {
             match verifier.signing_genesis_hash().await {
                 Ok(genesis) => {
                     let _timer = agent_pgdb::epoch_source::start_epoch_timer(
@@ -2858,15 +2891,19 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
                     );
-                    // Managed databases (ADR-058, ADR-075): off by default. Only with the switch
-                    // OPENINFRA_AGENT_MANAGED_DATABASES on is the admission built; without it the delivery
-                    // refuses a database block exactly as before.
-                    if agent_pgdb::epoch_source::managed_databases_switch(
+                    // Managed databases (ADR-058, ADR-075): off by default. With the switch on, new databases
+                    // are admitted (behind the prerequisite gate). With it off, no new one is admitted, but a
+                    // held database keeps its maintenance: the fence, the start loop and the erase run.
+                    let switch = agent_pgdb::epoch_source::managed_databases_switch(
                         std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
                             .ok()
                             .as_deref(),
+                    );
+                    if agent_pgdb::epoch_source::database_maintenance_runs(
+                        switch,
+                        database_records_held(&local_state),
                     ) {
-                        let admission = managed_database_admission(
+                        match managed_database_admission(
                             Arc::clone(&managed_operations),
                             Arc::clone(&managed_executor),
                             &config.executor,
@@ -2876,12 +2913,23 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             pause_gate.clone(),
                             Arc::clone(&epoch_board),
                         )
-                        .await?;
-                        handler = handler.with_database_admission(admission);
-                        warn!(
-                            "managed databases are ON and experimental: a database does not survive a \
-                             host reboot in this build, because its encrypted copy is not in it yet"
-                        );
+                        .await
+                        {
+                            Ok(admission) if switch => {
+                                handler = handler.with_database_admission(admission);
+                                warn!(
+                                    "managed databases are ON and experimental: a database does not survive a \
+                                     host reboot in this build, because its encrypted copy is not in it yet"
+                                );
+                            }
+                            Ok(_) => info!(
+                                "managed databases are off: no new one is admitted; the held ones keep their maintenance"
+                            ),
+                            Err(error) => error!(
+                                %error,
+                                "the managed database path did not start: no new database is admitted, and the held ones are not maintained until this is fixed"
+                            ),
+                        }
                     }
                     // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
                     // attestation switch is on (no emitter, no record).
@@ -5685,6 +5733,11 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_SERIAL_LOG") {
         config.executor.vm_serial_log = matches!(value.as_str(), "1" | "true");
     }
+    // Empty is unset: compose passes a variable it was not given as an empty one.
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT") {
+        config.executor.vm_image_trust_root =
+            (!value.is_empty()).then(|| std::path::PathBuf::from(value));
+    }
     Ok(())
 }
 
@@ -7590,6 +7643,39 @@ async fn managed_database_admission(
     if let Some(missing) = missing_chown_right() {
         anyhow::bail!("managed databases are on, but this Agent {missing}");
     }
+    // ADR-058: the switch stays on only with every prerequisite present; otherwise the Agent refuses
+    // to start and names what is missing, so databases are never on half-configured.
+    let missing = database_prerequisites_missing(&settings.secrets_dir).await;
+    if !missing.is_empty() {
+        warn!(
+            "managed databases are on, but {} missing: new databases are refused until it is back",
+            missing.join(", ")
+        );
+    }
+    let gate = Arc::new(agent_pgdb::epoch_source::PrerequisiteGate::new(missing));
+    // The check is repeated, so new databases open by themselves once what is missing is back.
+    {
+        let gate = Arc::clone(&gate);
+        let secrets_dir = settings.secrets_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let missing = database_prerequisites_missing(&secrets_dir).await;
+                match gate.update(missing) {
+                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
+                        "new managed databases are refused: {} missing",
+                        names.join(", ")
+                    ),
+                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
+                        info!("new managed databases are accepted again")
+                    }
+                    None => {}
+                }
+            }
+        });
+    }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
@@ -7683,7 +7769,10 @@ async fn managed_database_admission(
             }
         }
     });
-    Ok(admission)
+    Ok(Arc::new(agent_pgdb::epoch_source::GatedAdmission {
+        inner: admission,
+        gate,
+    }))
 }
 
 #[cfg(test)]
@@ -8247,3 +8336,26 @@ mod join_probe_order {
 /// set once the VM backend has started. An offer or a capability says VM-capable only with
 /// the option on AND this set, so a provider whose backend has not come up says so.
 pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod database_hold_tests {
+    use super::database_records_held;
+    use agent_core::local_state::LocalState;
+
+    /// ADR-058: a database whose lease has ended, with only its kept volume left, still counts as held,
+    /// so its maintenance (and with it the erase clock) keeps running with the switch off.
+    #[test]
+    fn dp_a_kept_volume_after_the_lease_end_still_counts_as_held() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        assert!(
+            !database_records_held(&state),
+            "nothing held on a fresh Agent"
+        );
+        let id = "pgdb-00000000-0000-0000-0000-000000000001";
+        state
+            .end_database_retention(id, Some([7; 32]), true, 1_000_000)
+            .expect("the retention is recorded");
+        assert!(database_records_held(&state));
+    }
+}

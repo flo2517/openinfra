@@ -143,7 +143,7 @@ func (f *wholeFixture) run(contents leaseContents, unanswered []string, retired 
 	f.t.Helper()
 	var out bytes.Buffer
 	_ = out
-	return f.sigs(retired).checkStreams(contents, headGapNodes(contents, unanswered))
+	return f.sigs(retired).checkStreams(contents, unanswered)
 }
 
 func (f *wholeFixture) progress() progressFile {
@@ -227,15 +227,15 @@ func TestWholeRunOffChainIsAReasonWithEvidence(t *testing.T) {
 	}
 }
 
-// two different heads of one height under the key in force, both on the chain, are a hard error.
-func TestWholeRunContradictingHeadsAreAHardError(t *testing.T) {
+// two different links for one covered sequence under the key in force, both on the chain, are a hard error.
+func TestWholeRunContradictingLinksAtOneSequenceAreAHardError(t *testing.T) {
 	f := newWholeFixture(t, 100)
 	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
 	link := observationbatch.Link(sealed)
 	a := f.head(f.key, wholeStdout, 90, 2, link, false, "n1:1")
-	c := f.head(f.key, wholeStdout, 90, 1, [32]byte{0xdd}, false, "n2:1")
+	c := f.head(f.key, wholeStdout, 91, 2, [32]byte{0xdd}, false, "n2:1")
 	if _, err := f.run(leaseContents{Names: []namedContents{b, a, c}}, nil, false); err == nil {
-		t.Fatal("two contradicting heads of one height passed")
+		t.Fatal("two links for one covered sequence passed")
 	}
 }
 
@@ -333,3 +333,90 @@ func containsText(list []string, text string) bool {
 }
 
 var _ = os.Stdout
+
+// a head signed again at the same height, or heads covering different sequences at one height, are honest.
+func TestWholeRunHeadsSignedTwiceAtOneHeightAreHonest(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1", "n2:1")
+	link := observationbatch.Link(sealed)
+	first := f.head(f.key, wholeStdout, 90, 2, link, false, "n1:1")
+	again := f.head(f.key, wholeStdout, 90, 2, link, false, "n2:1")
+	if _, err := f.run(leaseContents{Names: []namedContents{b, first, again}}, nil, false); err != nil {
+		t.Fatalf("the same head signed twice alarmed: %v", err)
+	}
+}
+
+func TestWholeRunHeadsCoveringDifferentSequencesAtOneHeightAreHonest(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1", "n2:1")
+	link := observationbatch.Link(sealed)
+	a := f.head(f.key, wholeStdout, 90, 2, link, false, "n1:1")
+	c := f.head(f.key, wholeStdout, 90, 1, [32]byte{0xdd}, false, "n2:1")
+	if _, err := f.run(leaseContents{Names: []namedContents{b, a, c}}, nil, false); err != nil {
+		t.Fatalf("heads covering sequences 2 and 1 at one height alarmed: %v", err)
+	}
+}
+
+// after a rotation the saved head is found among every head the node served under the retired key.
+func TestWholeRunSavedHeadUnderRetiredKeyIsFoundBehindANewerOne(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
+	link := observationbatch.Link(sealed)
+	if _, err := f.run(leaseContents{Names: []namedContents{b, f.head(f.key, wholeStdout, 40, 2, link, false, "n1:1")}}, nil, false); err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	old := f.head(f.retired, wholeStdout, 40, 2, link, false, "n1:1")
+	newer := f.head(f.retired, wholeStdout, 60, 2, link, false, "n1:1")
+	if _, err := f.run(leaseContents{Names: []namedContents{b, old, newer}}, nil, true); err != nil {
+		t.Fatalf("the saved head under the retired key alarmed behind a newer one: %v", err)
+	}
+}
+
+// silent saved holders explain a stream whose batches a newer head's node does not serve.
+func TestWholeRunSilentHoldersExplainANewerHeadElsewhere(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
+	link := observationbatch.Link(sealed)
+	f.run(leaseContents{Names: []namedContents{b, f.head(f.key, wholeStdout, 90, 2, link, false, "n1:1")}}, nil, false)
+	silentHead := f.head(f.key, wholeStdout, 90, 2, link, false)
+	silentHead.Unserved = []string{"n1:1"}
+	silentHead.Versions = nil
+	newer := f.head(f.key, wholeStdout, 95, 2, link, false, "n2:1")
+	incomplete, err := f.run(leaseContents{Names: []namedContents{silentHead, newer}}, nil, false)
+	if err != nil {
+		t.Fatalf("a silent holder with a newer head elsewhere alarmed: %v", err)
+	}
+	if !containsText(incomplete, "holders n1:1 are silent") {
+		t.Fatalf("the silent holder is not named: %v", incomplete)
+	}
+}
+
+// a node that answers with the batches and one junk head name is not silent: its rollback alarms.
+func TestWholeRunJunkHeadNameDoesNotMakeAHolderSilent(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1", "n2:1")
+	link := observationbatch.Link(sealed)
+	f.run(leaseContents{Names: []namedContents{b, f.head(f.key, wholeStdout, 90, 2, link, false, "n1:1")}}, nil, false)
+	junk := namedContents{Name: fmt.Sprintf("observation/7/%s/%x/head-%020d-%020d.head", f.label(wholeStdout), f.seg, 999, 2), Rejected: []string{"n1:1"}}
+	low := f.head(f.key, wholeStdout, 20, 2, link, false, "n2:1")
+	if _, err := f.run(leaseContents{Names: []namedContents{b, junk, low}}, nil, false); err == nil {
+		t.Fatal("a holder that answered with a junk head name was taken for silent")
+	}
+}
+
+// a read with every holder silent and no batch still counts toward the replacement notice.
+func TestWholeRunSilentRunIsSavedWithoutBatches(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.batch(wholeStdout, 0, 2, "n1:1")
+	link := observationbatch.Link(sealed)
+	f.run(leaseContents{Names: []namedContents{b, f.head(f.key, wholeStdout, 90, 2, link, false, "n1:1")}}, nil, false)
+	silentHead := f.head(f.key, wholeStdout, 90, 2, link, false)
+	silentHead.Unserved = []string{"n1:1"}
+	silentHead.Versions = nil
+	if _, err := f.run(leaseContents{Names: []namedContents{silentHead}}, nil, false); err != nil {
+		t.Fatalf("all holders down alarmed: %v", err)
+	}
+	if p := f.point(wholeStdout); p.SilentRuns != 1 {
+		t.Fatalf("the silent run is not saved: %d", p.SilentRuns)
+	}
+}

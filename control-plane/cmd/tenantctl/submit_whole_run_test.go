@@ -65,6 +65,7 @@ func records(t *testing.T, wallet string) []string {
 
 // runs the submit: a stub chain stops it before any payment, so only the refusal and the record matter here.
 func TestAPlainSubmitCanBeRerun(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	wallet := newWallet(t, t.TempDir())
 	for i := 1; i <= 2; i++ {
@@ -73,12 +74,44 @@ func TestAPlainSubmitCanBeRerun(t *testing.T) {
 			t.Fatalf("run %d of a plain submit was refused: %v", i, err)
 		}
 	}
-	if got := records(t, wallet); len(got) != 0 {
-		t.Fatalf("a plain submit wrote records %v: only a submit with --image-key keeps one", got)
+	if got := records(t, wallet); len(got) != 1 {
+		t.Fatalf("a plain submit kept %d records, want one: every submit records its spec before it pays", len(got))
+	}
+}
+
+// A first plain submit records its spec, so a rerun with a changed option is refused before paying.
+func TestAPlainRerunWithAChangedOptionIsRefused(t *testing.T) {
+	t.Chdir(t.TempDir())
+	chain := stubChain(t).URL
+	wallet := newWallet(t, t.TempDir())
+	_ = run(submitArgv(chain, wallet))
+	if err := run(submitArgv(chain, wallet, "--cpu-millicores", "500")); !errors.Is(err, errSubmitSpecChanged) {
+		t.Fatalf("a plain rerun with a changed option: got %v, want errSubmitSpecChanged", err)
+	}
+}
+
+// A second lease stays possible: another workload id is another salt, so another record and another spec.
+func TestAnotherWorkloadIdIsASecondLease(t *testing.T) {
+	t.Chdir(t.TempDir())
+	chain := stubChain(t).URL
+	wallet := newWallet(t, t.TempDir())
+	_ = run(submitArgv(chain, wallet))
+	other := submitArgv(chain, wallet, "--cpu-millicores", "500")
+	for i, a := range other {
+		if a == "11111111-1111-4111-8111-111111111111" {
+			other[i] = "22222222-2222-4222-8222-222222222222"
+		}
+	}
+	if err := run(other); errors.Is(err, errSubmitSpecChanged) {
+		t.Fatalf("a second lease with another workload id was refused: %v", err)
+	}
+	if got := records(t, wallet); len(got) != 2 {
+		t.Fatalf("two workloads kept %d records, want two", len(got))
 	}
 }
 
 func TestASubmitWithTheKeyKeepsOneRecordAndCanBeRerun(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	dir := t.TempDir()
 	wallet := newWallet(t, dir)
@@ -98,6 +131,7 @@ func TestASubmitWithTheKeyKeepsOneRecordAndCanBeRerun(t *testing.T) {
 }
 
 func TestASubmitWithoutTheKeyAfterOneWithItIsRefused(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	dir := t.TempDir()
 	wallet := newWallet(t, dir)
@@ -112,6 +146,7 @@ func TestASubmitWithoutTheKeyAfterOneWithItIsRefused(t *testing.T) {
 }
 
 func TestAChangedFlagAfterASubmitWithTheKeyIsRefused(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	dir := t.TempDir()
 	wallet := newWallet(t, dir)
@@ -128,6 +163,7 @@ func TestAChangedFlagAfterASubmitWithTheKeyIsRefused(t *testing.T) {
 
 // From another folder, with the same wallet, the same record is found.
 func TestAnotherFolderFindsTheSameRecord(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	dir := t.TempDir()
 	wallet := newWallet(t, dir)
@@ -148,6 +184,7 @@ func TestAnotherFolderFindsTheSameRecord(t *testing.T) {
 
 // A symlink to the same wallet finds the same record: the record sits beside the file, not the path.
 func TestASymlinkToTheWalletFindsTheSameRecord(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	dir := t.TempDir()
 	wallet := newWallet(t, dir)
@@ -175,16 +212,24 @@ func TestASymlinkToTheWalletFindsTheSameRecord(t *testing.T) {
 // A plain rerun after a submit with --logs is checked against the record too: a changed flag is refused
 // before paying, and the same flags go on.
 func TestAPlainRerunAfterALogsSubmitIsCheckedAgainstTheRecord(t *testing.T) {
+	t.Chdir(t.TempDir())
 	chain := stubChain(t).URL
 	dir := t.TempDir()
+	t.Chdir(dir)
 	wallet := newWallet(t, dir)
 	logKey := filepath.Join(dir, "storage.key")
 	if err := os.WriteFile(logKey, make([]byte, 32), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writeGrantSeedFor(t, logKey)
+	// A mailbox that serves the log-grant route: the probe answers 405 to its POST, as the route does.
+	route := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "GET, PUT")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	t.Cleanup(route.Close)
 	logs := []string{"--logs", "--salt-hex", strings.Repeat("07", 32), "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000",
-		"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "copy.json")}
+		"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "copy.json"), "--mailboxes", route.URL}
 	t.Setenv(logsSwitchVar, "true")
 	_ = run(submitArgv(chain, wallet, logs...))
 	if len(records(t, wallet)) != 1 {

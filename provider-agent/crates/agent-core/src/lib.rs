@@ -1283,6 +1283,13 @@ pub struct ExecutorSettings {
     /// the file has no size limit. The Agent-path proof turns it on.
     #[serde(default)]
     pub vm_serial_log: bool,
+    /// A PEM file of extra trust roots for the VM image client only, such as a provider's own
+    /// image mirror. None by default: the image client trusts the built-in roots alone. The file
+    /// must be a plain file, owned by root or by the Agent's user and not writable by others, in a
+    /// folder that root owns up to `/`. The mirror must have a public address: the rule against the
+    /// host's own networks stays. The ADR-048 §2 rule (Ed25519) still applies to every chain.
+    #[serde(default)]
+    pub vm_image_trust_root: Option<PathBuf>,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules).
     #[serde(default = "default_vmm_kvm_group")]
@@ -1380,6 +1387,7 @@ impl Default for ExecutorSettings {
             vm_id_range: None,
             vm_firmware: None,
             vm_serial_log: false,
+            vm_image_trust_root: None,
             vmm_kvm_group: default_vmm_kvm_group(),
         }
     }
