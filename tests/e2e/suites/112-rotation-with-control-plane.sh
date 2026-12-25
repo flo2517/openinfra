@@ -250,13 +250,16 @@ certs="$repo_root/deployments/local/certs"
 usage_b_reached() {
   "$E2E_BIN_DIR/killchain" fetch-usage -agent "https://127.0.0.1:${agent_port}" -provider "$agent_chain_account" \
     -workload "$wid_b" -cert "$certs/client.crt" -client-key "$certs/client.key" -ca "$certs/ca.crt" \
-    -summary "$test_dir/usage-b.json" >"$test_dir/usage-b.out" 2>&1 || return 1
+    -summary "$test_dir/usage-b.json" >"$test_dir/usage-b.out" 2>&1 || { echo "fetch-usage exit $?" >>"$test_dir/usage-b.out"; return 1; }
   local charge
   charge="$(summary_charge "$test_dir/usage-b.json")"
   [[ -n "$charge" ]] && (( charge >= 20 ))
 }
 wait_until 240 5 "the Agent's signed usage for $wid_b to be worth 20" usage_b_reached \
-  || { cat "$test_dir/usage-b.json" "$test_dir/usage-b.out" >&2 || true; fail "the Agent's signed usage for $wid_b, after the rotation, never reached 20"; }
+  || { echo "fetch-usage output (exit status last):" >&2; cat "$test_dir/usage-b.out" >&2 || true
+       echo "the rotated Agent's usage and statement lines:" >&2
+       grep -iE "usage|statement|summary|metering" "$agent_dir/start.log" | tail -n 40 >&2 || true
+       fail "the Agent's signed usage for $wid_b, after the rotation, never reached 20"; }
 log "after the rotation: the Agent signed a usage worth $(summary_charge "$test_dir/usage-b.json") for $wid_b"
 
 # -- 7. the old state is refused --------------------------------------------------
