@@ -72,7 +72,7 @@ func TestUnreadableRowsGoThroughTheBoundedRetryPolicy(t *testing.T) {
 
 type failingCompletion struct{ successfulLeases }
 
-func (failingCompletion) EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error) {
+func (failingCompletion) EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, errors.New("lease is not active")
 }
 

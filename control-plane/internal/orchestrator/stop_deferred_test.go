@@ -13,7 +13,7 @@ import (
 // createdLease is a chain that still reads the stopped workload's lease as Created.
 type createdLease struct{ successfulLeases }
 
-func (createdLease) EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error) {
+func (createdLease) EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, fmt.Errorf("%w: lease 1 cannot transition from state 0 to Completed", blockchainbridge.ErrLeaseNotActivated)
 }
 
