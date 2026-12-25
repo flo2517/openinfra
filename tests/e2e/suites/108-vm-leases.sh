@@ -359,6 +359,32 @@ wait_until 300 10 "the escrow of lease $lease to be charged above zero" escrow_c
   || { tail -40 "$agent_dir/start.log" >&2 || true; fail "row 2c: lease $lease was never charged on chain"; }
 log "row 2c: lease $lease was charged on chain: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease")"
 
+# --- row 2c, plausibility: the charge must match what the host measured for this VM ----------
+# The escrow is funded at --price-cpu 1 and --price-ram 1 (per core-second, per MB-second), with
+# storage and network at 0. So the charge is CPU seconds plus RAM MB-seconds. The host measures the
+# VMM's CPU time itself (never the guest), and the RAM term is the configured memory for the window.
+# Bounds: the charge trails the host by at most a sample period, so it is at least half the host's
+# CPU; and it is at most the host's CPU plus the configured memory for the whole window, plus slack.
+# Egress and disk are not on the chain at these prices, so they are not checked here.
+vmm_cpu_seconds() {
+  local pid hz stat
+  pid="$(ps -eo pid=,args= | awk '/cloud-hypervisor/ && !/awk/ {print $1; exit}')"
+  [[ -n "$pid" && -r "/proc/$pid/stat" ]] || return 1
+  hz="$(getconf CLK_TCK)"
+  stat="$(cat "/proc/$pid/stat")"
+  stat="${stat##*) }"
+  # After the command name, field 3 (state) is the first token, so utime (14) is $12 and stime (15) $13.
+  awk -v hz="$hz" '{ printf "%.2f\n", ($12 + $13) / hz }' <<< "$stat"
+}
+row2c_start="$(date +%s)"
+cpu_at_check="$(vmm_cpu_seconds)" || fail "row 2c: the VMM process of lease $lease is not found, so the charge cannot be checked"
+charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null | awk '{print $2}')"
+window_s="$(( $(date +%s) - row2c_start + 60 ))"
+log "row 2c plausibility: charged=$charged_now host_cpu_s=$cpu_at_check window_s=$window_s memory_mb=512"
+awk -v c="$charged_now" -v cpu="$cpu_at_check" -v mem=512 -v w="$window_s" \
+  'BEGIN { lo = cpu / 2; hi = cpu + mem * w + 10; exit !(c >= lo && c <= hi) }' \
+  || fail "row 2c: the charge $charged_now is not plausible for the host's CPU $cpu_at_check s and 512 MB over $window_s s"
+
 # --- row 2d and 2e (VH84): the watcher stopped while a VM runs -------------------------------------
 # The VM host needs a permanent watcher. Stopped with the rules in place, the VM goes on (2d). Stopped
 # with the rules erased (nft flush ruleset), the VM is shut down within about 30 s and its disk is kept,
