@@ -110,12 +110,6 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 			return err
 		}
 		defer lock.Close()
-		// QG102: the store folder is locked too, so a repair with a wrong state folder cannot open this store.
-		storeLock, err := lockStateDir(*storeDir)
-		if err != nil {
-			return err
-		}
-		defer storeLock.Close()
 	}
 	if !*enable {
 		return errors.New("the queue node is disabled; pass --enable to start it")

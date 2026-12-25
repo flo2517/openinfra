@@ -180,10 +180,6 @@ func Open(cfg Config) (*Store, error) {
 		s.Close()
 		return nil, err
 	}
-	if err := s.checkBinding(); err != nil {
-		s.Close()
-		return nil, err
-	}
 	if err := s.checkTips(); err != nil {
 		s.Close()
 		return nil, err
