@@ -458,6 +458,14 @@ jobs:
               echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
               rc=1
             fi
+            # A suite can print a FAIL row and still exit 0: suite 109 did so in run
+            # 51794772843, where its row helper only echoed the rows. A FAIL row is
+            # a failure here, whatever the exit code says. A SKIPPED row is not
+            # checked here: several suites skip rows by design.
+            if grep -qE '(^|[^A-Za-z])FAIL(:|[^A-Za-z]|$)|Row .*FAILED' "$out"; then
+              echo "::error::suite $name printed a FAIL row; a FAIL row fails the suite"
+              rc=1
+            fi
             # Suite 105 skips itself on a chain without fast-challenges, and this
             # run built one: a skip here is a failure.
             if [[ "$name" == 105-* ]] && grep -qF '] SKIPPED:' "$out"; then
@@ -812,6 +820,14 @@ jobs:
             # when a hook (suite 90's or 91's) runs it inside.
             if [[ "${E2E_K9_ATTESTATION:-}" == "1" && "$name" == 70-* ]] && ! grep -qE '^row 1 K9 attested .*: PASS' "$out"; then
               echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
+              rc=1
+            fi
+            # A suite can print a FAIL row and still exit 0: suite 109 did so in run
+            # 51794772843, where its row helper only echoed the rows. A FAIL row is
+            # a failure here, whatever the exit code says. A SKIPPED row is not
+            # checked here: several suites skip rows by design.
+            if grep -qE '(^|[^A-Za-z])FAIL(:|[^A-Za-z]|$)|Row .*FAILED' "$out"; then
+              echo "::error::suite $name printed a FAIL row; a FAIL row fails the suite"
               rc=1
             fi
             # Suite 105 skips itself on a chain without fast-challenges, and this
