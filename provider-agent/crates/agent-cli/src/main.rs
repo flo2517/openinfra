@@ -1245,29 +1245,14 @@ mod image_layers_start_tests {
 
     #[test]
     fn the_layers_default_is_on_only_where_everything_is_configured() {
-        // A provider's own setting always wins.
-        assert_eq!(
-            layers_mirror_default(Some(true), false, false, None).0,
-            true
-        );
-        assert_eq!(
-            layers_mirror_default(Some(false), true, true, Some(1)).0,
-            false
-        );
+        // A provider's own setting always wins, both ways.
+        assert!(layers_mirror_default(Some(true), false, false, None).0);
+        assert!(!layers_mirror_default(Some(false), true, true, Some(1)).0);
         // Unset: on only with a source, the probe and a disk limit.
-        assert_eq!(
-            layers_mirror_default(None, true, true, Some(1 << 30)).0,
-            true
-        );
-        assert_eq!(layers_mirror_default(None, true, true, None).0, false);
-        assert_eq!(
-            layers_mirror_default(None, true, false, Some(1 << 30)).0,
-            false
-        );
-        assert_eq!(
-            layers_mirror_default(None, false, true, Some(1 << 30)).0,
-            false
-        );
+        assert!(layers_mirror_default(None, true, true, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, true, true, None).0);
+        assert!(!layers_mirror_default(None, true, false, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, false, true, Some(1 << 30)).0);
         // The off state from nothing names what to set.
         let (_, state) = layers_mirror_default(None, false, false, None);
         assert!(

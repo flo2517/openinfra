@@ -252,11 +252,19 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
             tenant,
             lease: lease_id,
         };
+        // A layer deploy is admitted only while Docker's disk can be read now: its room is checked
+        // there, so an Agent that cannot read it refuses the deploy with the reason, and admits
+        // again as soon as the disk answers. Workloads already running are not touched here.
         let answer = {
             let mut guard = self
                 .records
                 .write()
                 .map_err(|_| "the image layers records are unavailable".to_string())?;
+            if let Err(reason) = guard.docker_disk_answers() {
+                return Err(agent_chain::delivery::DeployRefusal::Failed(format!(
+                    "the image layers are refused: {reason}; this Agent takes no new deploy with layers until it can read Docker's disk, and a workload already running is not affected"
+                )));
+            }
             guard.fetches().ask(key, std::time::Instant::now())
         };
         match answer {
@@ -735,6 +743,74 @@ mod prepare_download_tests {
     }
 
     #[tokio::test]
+    async fn a_layer_deploy_is_refused_while_docker_disk_cannot_be_read_and_admitted_when_it_can() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fetch = Arc::new(RefusingFetch {
+            downloads: AtomicUsize::new(0),
+        });
+        let docker = bollard::Docker::connect_with_local_defaults().expect("docker client");
+        let records = Arc::new(std::sync::RwLock::new(LeaseLayers::new()));
+        let pull = agent_executor::function_target::DockerFunctionPull::new(
+            docker,
+            Arc::clone(&records),
+            "127.0.0.1:5055".to_string(),
+        );
+        let prepare = OrdinaryImagePrepare::new(
+            fetch.clone(),
+            pull,
+            Arc::clone(&records),
+            "127.0.0.1:5055".to_string(),
+            dir.path().to_path_buf(),
+        );
+        let tenant = TenantAccount::from_committed_lease([2; 32]);
+        let digest = format!("sha256:{}", "b".repeat(64));
+        // Never read: the deploy is refused with the reason, and nothing is downloaded.
+        let unknown = prepare.prepare(tenant, 11, &digest).await;
+        assert!(
+            matches!(
+                &unknown,
+                Err(agent_chain::delivery::DeployRefusal::Failed(reason)) if reason.contains("Docker's disk")
+            ),
+            "an unknown Docker disk must refuse, got {unknown:?}"
+        );
+        // Read at start: the deploy goes on to the fetch, which refuses the image itself.
+        records
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), 0);
+        let reason = settle(&prepare, tenant, 11, &digest).await;
+        assert!(reason.contains("refused"), "{reason}");
+        assert_eq!(fetch.downloads.load(Ordering::SeqCst), 1);
+        // The disk stops answering after start: the next deploy is refused, and no download starts.
+        let other = format!("sha256:{}", "c".repeat(64));
+        records
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().join("unplugged"), 0);
+        let broken = prepare.prepare(tenant, 12, &other).await;
+        assert!(
+            matches!(
+                &broken,
+                Err(agent_chain::delivery::DeployRefusal::Failed(reason)) if reason.contains("cannot be read right now")
+            ),
+            "a disk that stopped answering must refuse, got {broken:?}"
+        );
+        assert_eq!(
+            fetch.downloads.load(Ordering::SeqCst),
+            1,
+            "a refused deploy downloaded"
+        );
+        // It answers again: the next deploy is admitted again.
+        records
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), 0);
+        let back = settle(&prepare, tenant, 12, &other).await;
+        assert!(back.contains("refused"), "{back}");
+        assert_eq!(fetch.downloads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn a_refused_deploy_is_not_downloaded_again_at_a_later_head() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fetch = Arc::new(RefusingFetch {
@@ -750,12 +826,17 @@ mod prepare_download_tests {
         let prepare = OrdinaryImagePrepare::new(
             fetch.clone(),
             pull,
-            records,
+            Arc::clone(&records),
             "127.0.0.1:5055".to_string(),
             dir.path().to_path_buf(),
         );
         let tenant = TenantAccount::from_committed_lease([1; 32]);
         let digest = format!("sha256:{}", "a".repeat(64));
+        // The Docker disk is read at start, as the Agent does before any layer deploy.
+        records
+            .write()
+            .unwrap()
+            .set_docker_root(dir.path().to_path_buf(), 0);
         let first = settle(&prepare, tenant, 9, &digest).await;
         assert!(first.contains("refused"), "{first}");
         prepare.deploy_refused(tenant, 9, Some(first.clone())).await;

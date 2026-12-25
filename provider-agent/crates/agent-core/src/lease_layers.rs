@@ -972,6 +972,18 @@ impl LeaseLayers {
         self.docker_root = Some((root, floor));
     }
 
+    /// Reads Docker's disk right now. Layers are admitted only while this answers: an Agent that
+    /// cannot read the free room must not take a new layer deploy it cannot measure. Read at each
+    /// call, so a disk that comes back is admitted again without a restart.
+    pub fn docker_disk_answers(&self) -> Result<(), String> {
+        let Some(root) = self.docker_root() else {
+            return Err("Docker's data root is not known to this Agent".to_string());
+        };
+        crate::layer_fetch::filesystem_space(root)
+            .map(|_| ())
+            .map_err(|error| format!("Docker's disk cannot be read right now ({error})"))
+    }
+
     /// Counts these digests as in use while a fetch needs them.
     pub fn register_fetch(&mut self, digests: &[Digest]) {
         for digest in digests {
@@ -1152,6 +1164,30 @@ pub fn has_exact_reference(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn docker_disk_is_read_at_each_call_so_a_broken_probe_refuses_and_a_recovered_one_admits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut layers = super::LeaseLayers::new();
+        assert!(layers.docker_disk_answers().is_err(), "no root known");
+        layers.set_docker_root(dir.path().to_path_buf(), 0);
+        assert!(
+            layers.docker_disk_answers().is_ok(),
+            "a readable root admits"
+        );
+        layers.set_docker_root(dir.path().join("gone"), 0);
+        assert!(
+            layers
+                .docker_disk_answers()
+                .is_err_and(|reason| reason.contains("cannot be read right now")),
+            "a root that stopped answering must refuse"
+        );
+        layers.set_docker_root(dir.path().to_path_buf(), 0);
+        assert!(
+            layers.docker_disk_answers().is_ok(),
+            "a recovered root admits again"
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
