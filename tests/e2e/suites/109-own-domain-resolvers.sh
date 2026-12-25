@@ -164,7 +164,7 @@ declare9_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed
   --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" || true
 txt9="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare9_out" | head -1)"
 if [[ -n "$txt9" ]]; then
-  own_publish_txt "_openinfra.$name." "$txt9" || fail "could not publish the record of $name on the resolvers"
+  own_publish_txt "_openinfra.$name." "$txt9" || row_result 1 "name proof" "FAIL: could not publish the record of $name on the resolvers"
   r1_check() {
     local addr port srv out ok=0
     for i in 0 1 2; do
@@ -224,7 +224,7 @@ declare9() {
 renew_out="$(declare9 $((expiry9 + 300)))" && renew_rc=0 || renew_rc=$?
 txt_renew="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$renew_out" | head -1)"
 if [[ "$renew_rc" == 0 && -n "$txt_renew" ]]; then
-  own_publish_txt "_openinfra.$name." "$txt_renew" || fail "could not publish the renewed record of $name"
+  own_publish_txt "_openinfra.$name." "$txt_renew" || row_result 4 renewal "FAIL: could not publish the renewed record of $name"
   if wait_until 150 5 "the TLS page after the renewal" tls_page_ok; then
     row_result 4 renewal "PASS: renewed to a later expiry (record $txt_renew); the page still answers"
   else
@@ -260,8 +260,9 @@ else
   "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease2" \
     --provider "$agent_account" --max-charge 300 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
     --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow2.out" 2>&1 \
-    || fail "the tenant could not fund the escrow of lease $lease2"
-  wait_until 300 5 "lease $lease2 to be Active" lease_is_active "$lease2" || fail "lease $lease2 never became Active"
+    || row_result 5 "two leases" "FAIL: the tenant could not fund the escrow of lease $lease2 (see escrow2.out)"
+  wait_until 300 5 "lease $lease2 to be Active" lease_is_active "$lease2" \
+    || row_result 5 "two leases" "FAIL: lease $lease2 never became Active"
   # The second relay, on the next port, in front of the same Agent socket.
   ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay2_port}" \
       --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay2.log" 2>&1 &
@@ -276,7 +277,7 @@ else
   if [[ "$l2_rc" != 0 || -z "$txt_l2" ]]; then
     row_result 5 "two leases" "FAIL: declare on lease $lease2 rc=$l2_rc: $(head -c 300 <<<"$declare_l2_out")"
   else
-    own_publish_txt "_openinfra.$name." "$txt_l2" || fail "could not publish the second record of $name"
+    own_publish_txt "_openinfra.$name." "$txt_l2" || row_result 5 "two leases" "FAIL: could not publish the second record of $name"
     if ! wait_until 150 5 "the page through both leases" tls_page_ok; then
       row_result 5 "two leases" "FAIL: the page is not served with two leases: '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
     else
@@ -317,7 +318,7 @@ while True:
       elif ! wait_until 150 5 "the page through lease 1 after lease 2 is withdrawn" tls_page_ok; then
         row_result 5 "two leases" "FAIL: after lease 2 is withdrawn the page is not served by lease 1 ('$tls_body')"
       else
-        row_result 5 "two leases" "PASS: name on leases $lease and $lease2 (one customer, two records); $dn113_line; lease $lease2 withdrawn, the page still answers from lease $lease. A non-consumer wallet cannot declare on the lease (refused by tenantctl; the gateway's refusal of another customer's name is covered by its unit test)"
+        row_result 5 "two leases" "PASS: name on leases $lease and $lease2 (one customer, two records); $dn113_line; lease $lease2 withdrawn, the page still answers from lease $lease."
       fi
     fi
   fi
@@ -336,8 +337,9 @@ if [[ "$wd_rc" == 0 ]] && wait_until 150 5 "the page of $own_tls_name to be gone
   kill "$gw9_pid" 2>/dev/null || true
   wait "$gw9_pid" 2>/dev/null || true
   gw9_start
-  wait_until 60 1 "the restarted own-domain gateway's intake" bash -c "exec 3<>/dev/tcp/127.0.0.1/$own_intake_port" \
-    || fail "the restarted own-domain gateway did not listen"
+  if ! wait_until 60 1 "the restarted own-domain gateway's intake" bash -c "exec 3<>/dev/tcp/127.0.0.1/$own_intake_port"; then
+    row_result 6 withdrawal "FAIL: the restarted own-domain gateway did not listen"
+  fi
   # A negative check has no condition to wait for: the page must stay gone for a window after the restart.
   sleep 60
   if tls_page_gone; then
