@@ -472,6 +472,12 @@ holds only ciphertext (§10).
 - **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
   no endpoint carries it yet.
 
+**Who listens.** Items 1 to 4 describe the tenant path through the Agent. The replica set is different: a
+replica is dialed by the tenant client and by its peers at its own address, so when a node serves public addresses
+(`--listen-public`, ADR-084 Amendment 3) it terminates TLS itself. `TENANT_RPCS` does not protect those calls. The
+node's own checks do (the replica certificate, the caller signature, the rate limits), and they must be complete
+before a public port is opened. Until that decision, a replica listens on loopback only.
+
 ## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
 
 **What exists.** `tenantctl queue send` seals the plaintext itself (`internal/queuepayload`): X-Wing HPKE to the consumer's hybrid key, with its own context labels.
