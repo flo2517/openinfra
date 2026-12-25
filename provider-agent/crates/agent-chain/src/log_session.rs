@@ -73,6 +73,9 @@ pub struct LeaseLogSession {
     /// How many of this lease's pumps cannot read their container's logs right now (SG80). While it is
     /// above zero, the lease's signed heads are not issued, so a silent stream is never read as alive.
     unreadable: Arc<AtomicU32>,
+    /// How many metrics samplers cannot read their container right now. It holds the metrics
+    /// heads only: a log pump's silence holds the log heads, and this count holds nothing else.
+    metrics_unreadable: Arc<AtomicU32>,
     running: Vec<Running<Arc<GrantedStore>>>,
     senders: Vec<(Stream, PipelineSender)>,
     ended: bool,
@@ -143,9 +146,12 @@ where
         .collect();
     let restart_now = docker_time_now();
     let unreadable = Arc::new(AtomicU32::new(0));
-    let height = gated_height(Arc::clone(&unreadable), Arc::clone(&spec.height));
+    let metrics_unreadable = Arc::new(AtomicU32::new(0));
+    let log_height = gated_height(Arc::clone(&unreadable), Arc::clone(&spec.height));
+    let metrics_height = gated_height(Arc::clone(&metrics_unreadable), Arc::clone(&spec.height));
     let mut session = LeaseLogSession {
         unreadable,
+        metrics_unreadable,
         numbers: [
             AtomicU64::new(numbers[0]),
             AtomicU64::new(numbers[1]),
@@ -161,20 +167,34 @@ where
         ended: false,
     };
     for stream_writer in writers {
+        let stream = stream_writer.stream;
+        // Metrics come last and may fail alone: the log streams are never ended for them.
+        let height = if stream == Stream::Metrics {
+            Arc::clone(&metrics_height)
+        } else {
+            Arc::clone(&log_height)
+        };
         match spawn_with_heads(
             stream_writer.writer,
             stream_writer.marker,
             spec.lease_id,
-            stream_writer.stream,
+            stream,
             spec.config,
             slots,
-            Arc::clone(&height),
+            height,
         ) {
             Ok(running) => {
-                session
-                    .senders
-                    .push((stream_writer.stream, running.sender.clone()));
+                session.senders.push((stream, running.sender.clone()));
                 session.running.push(running);
+            }
+            Err(error) if stream == Stream::Metrics => {
+                tracing::warn!(%error, "tenant metrics: the stream did not start; the logs go on");
+                session.markers.retain(|(index, _)| *index != 2);
+                session
+                    .restart
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(index, _, _, _)| *index != 2);
             }
             Err(error) => {
                 session.stop();
@@ -241,6 +261,32 @@ impl LeaseLogSession {
         self.unreadable.load(Ordering::SeqCst) > 0
     }
 
+    /// A metrics sampler reports that it cannot read its container right now.
+    pub fn note_metrics_unreadable(&self) {
+        self.metrics_unreadable.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A metrics sampler that reported unreadable reads again.
+    pub fn note_metrics_readable(&self) {
+        let _ = self
+            .metrics_unreadable
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    /// Whether the metrics heads are held because the sampler cannot read its container.
+    pub fn metrics_heads_held(&self) -> bool {
+        self.metrics_unreadable.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether this session has a metrics stream open, so a sampler should feed it.
+    pub fn metrics_open(&self) -> bool {
+        self.senders
+            .iter()
+            .any(|(stream, _)| *stream == Stream::Metrics)
+    }
+
     /// Numbers one line of a stream with the session's next sequence and queues it. Returns the number
     /// given, or `None` for a stream that carries no logs. The number is taken before the queue is tried,
     /// so a line the queue drops leaves a hole the pipeline declares, never a repeat.
@@ -279,6 +325,10 @@ impl LeaseLogSession {
         received_at_ms: u64,
         payload: Vec<u8>,
     ) -> Option<u64> {
+        // Only metrics are numbered without a line's Docker time: a log line needs its position.
+        if stream != Stream::Metrics {
+            return None;
+        }
         let index = stream_index(stream)?;
         let sequence = self.take_number(index)?;
         let record = Record {
@@ -1118,6 +1168,127 @@ mod tests {
         );
         session.stop();
         open_streams(dir.path(), &all, &recipient, &signer).stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offer_numbered_takes_only_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let all = [Stream::Stdout, Stream::Stderr, Stream::Metrics];
+        prepare_streams(dir.path(), &all);
+        let session = open_streams(dir.path(), &all, &recipient, &signer);
+        assert_eq!(
+            session.offer_numbered(Stream::Stdout, 1_000, b"a".to_vec()),
+            None,
+            "a log line needs its Docker time, so it is not numbered here"
+        );
+        assert_eq!(
+            session.issued(Stream::Stdout),
+            0,
+            "the refused line used no number"
+        );
+        assert_eq!(
+            session.offer_numbered(Stream::Metrics, 1_000, b"m".to_vec()),
+            Some(0)
+        );
+        session.stop();
+        open_streams(dir.path(), &all, &recipient, &signer).stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_metrics_stream_that_cannot_start_leaves_the_logs_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let all = [Stream::Stdout, Stream::Stderr, Stream::Metrics];
+        prepare_streams(dir.path(), &all);
+        // Two slots: the log streams take both, so the metrics pipeline cannot start.
+        let slots = PipelineSlots::new(2);
+        let session = start_session(spec(true, true, Accepts), &slots, |store| {
+            all.iter()
+                .map(|&stream| {
+                    let writer = BatchWriter::open(
+                        Arc::clone(&store),
+                        dir.path().join(stream.as_str()),
+                        true,
+                        recipient.clone(),
+                        GENESIS,
+                        Arc::clone(&signer),
+                    )?;
+                    Ok(StreamWriter {
+                        stream,
+                        writer,
+                        marker: dir.path().join(format!("marker-{}", stream.as_str())),
+                    })
+                })
+                .collect()
+        })
+        .expect("the session starts: its logs need no metrics")
+        .expect("logs are on");
+        assert!(!session.metrics_open(), "the metrics stream did not start");
+        assert_eq!(
+            session.offer_numbered(Stream::Metrics, 1_000, b"m".to_vec()),
+            None,
+            "nothing numbers a stream that did not start"
+        );
+        assert_eq!(
+            session.offer_line(Stream::Stdout, 1_000, None, b"a".to_vec()),
+            Some(0),
+            "the log line is still numbered"
+        );
+        session.stop();
+    }
+
+    #[test]
+    fn a_silent_log_pump_holds_only_the_log_heads() {
+        // The gates the session builds for each stream, over the same counts.
+        let log_unreadable = Arc::new(AtomicU32::new(0));
+        let metrics_unreadable = Arc::new(AtomicU32::new(0));
+        let inner: HeightSource = Arc::new(|| Some((120, [7u8; 32])));
+        let log_gate = gated_height(Arc::clone(&log_unreadable), Arc::clone(&inner));
+        let metrics_gate = gated_height(Arc::clone(&metrics_unreadable), Arc::clone(&inner));
+
+        log_unreadable.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            log_gate(),
+            None,
+            "the log heads are held while a pump is silent"
+        );
+        assert!(
+            metrics_gate().is_some(),
+            "a silent log pump does not hold the metrics heads"
+        );
+        log_unreadable.fetch_sub(1, Ordering::SeqCst);
+        assert!(
+            log_gate().is_some(),
+            "the log heads go on once the pump reads again"
+        );
+    }
+
+    #[test]
+    fn a_sampler_that_cannot_read_holds_only_the_metrics_heads() {
+        let log_unreadable = Arc::new(AtomicU32::new(0));
+        let metrics_unreadable = Arc::new(AtomicU32::new(0));
+        let inner: HeightSource = Arc::new(|| Some((120, [7u8; 32])));
+        let log_gate = gated_height(Arc::clone(&log_unreadable), Arc::clone(&inner));
+        let metrics_gate = gated_height(Arc::clone(&metrics_unreadable), Arc::clone(&inner));
+
+        metrics_unreadable.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            metrics_gate(),
+            None,
+            "the metrics heads are held while the sampler is silent"
+        );
+        assert!(
+            log_gate().is_some(),
+            "a sampler that cannot read does not hold the log heads"
+        );
+        metrics_unreadable.fetch_sub(1, Ordering::SeqCst);
+        assert!(
+            metrics_gate().is_some(),
+            "the metrics heads go on once the sampler reads again"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -17,6 +17,7 @@ mod log_sources;
 mod log_starter;
 mod log_wiring;
 mod mesh;
+mod metrics_sampler;
 mod mtls;
 mod network_mailboxes;
 mod network_policy;
@@ -3058,15 +3059,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         operator_ca: config.chain.mailbox_ca_bundles()?,
                     },
                 ));
-                let observer = log_wiring::build_observer(
+                let observer = log_wiring::build_observer(log_wiring::ObserverInputs {
                     sources,
-                    agent_executor::connect_docker()?,
-                    Arc::new(identity_manager.composite_identity()?),
-                    identity_manager.ed25519_seed(),
-                    account,
-                    config.executor.state_path.with_file_name("tenant-logs"),
-                    tokio::runtime::Handle::current(),
-                );
+                    docker: agent_executor::connect_docker()?,
+                    engine: Some(docker_for_resume.engine()),
+                    signer: Arc::new(identity_manager.composite_identity()?),
+                    ed25519_seed: identity_manager.ed25519_seed(),
+                    agent: account,
+                    base_dir: config.executor.state_path.with_file_name("tenant-logs"),
+                    runtime: tokio::runtime::Handle::current(),
+                    metrics: log_wiring::metrics_enabled_from_env(),
+                });
                 log_late.set(Arc::new(observer));
                 // SG78: a container already running at this start is told again, and the observer
                 // gets it now; a remembered call is not told twice (the executor's own record decides).
