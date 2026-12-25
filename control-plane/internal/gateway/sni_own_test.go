@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"io"
 	"net"
 	"sync"
@@ -232,5 +234,118 @@ func TestOwnNameReachesItsLiveLeaseWhenAnotherIsUnreachable(t *testing.T) {
 		if err != nil || got != "live:"+string(raw[:5]) {
 			t.Fatalf("visitor %d: got %q, %v; want the live lease's replica", i, got, err)
 		}
+	}
+}
+
+// A lease that accepts the connection and never answers the opening ends at the visitor's
+// budget, not at the opening's own accept window, so the next lease can be tried in time.
+func TestAnOpeningThatNeverAnswersEndsAtTheBudget(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	go func() {
+		for {
+			c, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+		}
+	}()
+	gw := ownSNIGateway(t, clk, map[uint64]*sniReplica{1: {ln: silent}})
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.cfg.TransportKey = priv
+	client, peer := net.Pipe()
+	t.Cleanup(func() { client.Close(); peer.Close() })
+	target := Target{Endpoint: silent.Addr().String(), ContainerPort: 8080, Digest: [32]byte{1}}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	start := time.Now()
+	_, _, refused, err := dialOpened(gw, dialer, client, 1, 0, target, time.Now().Add(300*time.Millisecond))
+	if err == nil || !refused {
+		t.Fatalf("a silent opening: err %v, refused %v; want a refused opening", err, refused)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the silent opening took %v; the budget was 300ms", took)
+	}
+}
+
+// renewedRoutes is a renewed name: its silent lease carries a container port, so the opening is sent
+// to it and waits, and it has a previous digest the listener would dial once more.
+type renewedRoutes struct {
+	fakeOwnRoutes
+	silent uint64
+}
+
+func (r *renewedRoutes) OwnDeclaration(_ string, lease uint64) ([32]byte, uint16, uint64, bool) {
+	if lease == r.silent {
+		return [32]byte{1}, 8443, ^uint64(0), true
+	}
+	return [32]byte{1}, 0, ^uint64(0), true
+}
+
+func (r *renewedRoutes) PreviousDigest(_ string, lease uint64) ([32]byte, uint64, bool) {
+	if lease == r.silent {
+		return [32]byte{2}, ^uint64(0), true
+	}
+	return [32]byte{}, 0, false
+}
+
+// A renewed name whose silent lease comes first: the visitor is served by the live lease within its
+// budget. The silent lease's previous digest must not wait on the same silence again. Through the
+// listener's handle, with the silent lease's opening really sent.
+func TestRenewedNameWithASilentLeaseReachesTheLiveLease(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	go func() {
+		for {
+			c, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+		}
+	}()
+	live := startSNIReplica(t, "live")
+	gw := ownSNIGateway(t, clk, map[uint64]*sniReplica{1: {ln: silent}, 2: live})
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.cfg.TransportKey = priv
+	gw.targets[1] = Target{Endpoint: silent.Addr().String(), ContainerPort: 8443}
+
+	l := startSNI(t, SNIConfig{})
+	own := &renewedRoutes{silent: 1}
+	own.set("x.example.test", 1, 2)
+	if err := l.SetOwnRoutes(own, gw); err != nil {
+		t.Fatal(err)
+	}
+	// Lease 1 is picked first: the round-robin starts at the lowest lease.
+	raw := clientHelloFor("x.example.test")
+	c, err := net.DialTimeout("tcp", l.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// The visitor waits for the gateway's whole budget and the silent lease's opening, so the client
+	// allows more than sniSend's two seconds.
+	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := c.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, err := io.ReadAtLeast(c, buf, 1)
+	if got := string(buf[:n]); err != nil || got != "live:"+string(raw[:5]) {
+		t.Fatalf("the visitor of a renewed name with a silent lease: got %q, %v; want the live lease's replica", got, err)
 	}
 }
