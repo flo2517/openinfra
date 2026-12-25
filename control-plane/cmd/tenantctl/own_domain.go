@@ -460,7 +460,6 @@ func runOwnDeclare(args []string, out io.Writer) error {
 		}
 		if pending {
 			finishing = true
-			rev = saved.Revision
 			*f.expiry = saved.Expiry
 			fmt.Fprintf(out, "a renewal for expiry %d is saved: finishing it before a new expiry\n", saved.Expiry)
 		}
