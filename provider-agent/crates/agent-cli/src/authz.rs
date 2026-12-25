@@ -13,7 +13,7 @@ use agent_core::callerauth::{
     CallerVerifier, FailureLimiter, FinalizedLeases, PolicyError, SourceKey, NONCE_LEN,
 };
 use agent_core::invocation_service::VerifiedTenant;
-use agent_core::{AgentConfig, ChainMode, PortalKeys};
+use agent_core::{AgentConfig, ChainMode, PortalKeys, PortalRight};
 use anyhow::{Context as _, Result};
 use http_body::{Body, Frame};
 #[cfg(test)]
@@ -78,8 +78,29 @@ pub fn startup_portal_keys(config: &AgentConfig) -> Result<PortalKeys> {
         }
         warn!("no Portal key is configured: every Portal RPC will be refused. To accept a Portal, {HOW}");
     }
+    if portals.is_grouped() {
+        if config.chain.chain_mode == ChainMode::Off {
+            anyhow::bail!(
+                "control_plane.portals needs chain.chain_mode verify or pull: the account of a \
+                 lease is read from the chain"
+            );
+        }
+        if config.executor.vm_enabled {
+            anyhow::bail!(
+                "control_plane.portals cannot be used with VM workloads yet: turn \
+                 executor.vm_enabled off"
+            );
+        }
+    }
     for key in portals.iter() {
-        info!(portal_key = %fingerprint(key), "Portal key pinned");
+        match portals.right_of(key) {
+            PortalRight::Account(account) => info!(
+                portal_key = %fingerprint(key),
+                account = %hex::encode(account),
+                "Portal key pinned"
+            ),
+            _ => info!(portal_key = %fingerprint(key), "Portal key pinned"),
+        }
     }
     Ok(portals)
 }
@@ -1012,6 +1033,25 @@ mod tests {
         config.chain.chain_mode = chain_mode;
         config.control_plane.portal_keys = portal_keys.iter().map(|k| k.to_string()).collect();
         config
+    }
+
+    #[test]
+    fn key_groups_need_a_chain_and_no_vm_workloads() {
+        let grouped = |mode| {
+            let mut config = config(mode, &[]);
+            config.control_plane.portals = vec![agent_core::PortalGroup {
+                account: hex::encode([1; 32]),
+                keys: vec![hex::encode([2; 32])],
+            }];
+            config
+        };
+        assert!(startup_portal_keys(&grouped(ChainMode::Off)).is_err());
+        assert!(startup_portal_keys(&grouped(ChainMode::Verify))
+            .unwrap()
+            .is_grouped());
+        let mut with_vms = grouped(ChainMode::Pull);
+        with_vms.executor.vm_enabled = true;
+        assert!(startup_portal_keys(&with_vms).is_err());
     }
 
     #[test]
