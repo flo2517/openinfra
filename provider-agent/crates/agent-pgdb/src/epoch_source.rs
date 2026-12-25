@@ -560,6 +560,7 @@ impl PgDatabaseAdmission {
 
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
         crate::caller::DatabasePath {
+            genesis: self.genesis,
             me: self.me.clone(),
             enabled: self.enabled,
             container_bytes: self.container_bytes,

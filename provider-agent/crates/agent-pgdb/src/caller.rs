@@ -36,6 +36,8 @@ pub struct DatabasePath<'a> {
     /// `now_ms`, a monotonic clock, so a clock set back cannot keep an old writer writing.
     pub wall_unix: i64,
     pub epochs: &'a dyn EpochReader,
+    /// The chain's genesis hash: a setup record and a marker carry it (FS4).
+    pub genesis: [u8; 32],
     /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
     pub board: Option<&'a crate::epoch_source::EpochBoard>,
     /// DP27: the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
@@ -311,6 +313,18 @@ pub async fn place_with_material(
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
     // FS9/FS10: the setup run is outside the operation lock; back under it, the state is read again.
     let recheck = || recheck_under_lock(path, &key, &observed);
+    // The record and the marker carry a 64-bit lease: the first eight bytes of the lease id's SHA-256.
+    let lease_number: u64 = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(lease_id.as_bytes());
+        u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+    };
+    let marks = CallerMarks {
+        state: path.state,
+        workload: key.to_string(),
+        genesis: path.genesis,
+        lease: lease_number,
+    };
     match crate::provision_with_material_stepped(
         engine,
         store,
@@ -321,6 +335,7 @@ pub async fn place_with_material(
         path.operations,
         &mut guard,
         &recheck,
+        &marks,
     )
     .await
     {
@@ -830,4 +845,28 @@ fn recheck_under_lock(
         ));
     }
     Ok(())
+}
+
+/// The setup record of one database, in the Agent's local state (FS3, FS4).
+struct CallerMarks<'a> {
+    state: &'a agent_core::local_state::LocalState,
+    workload: String,
+    genesis: [u8; 32],
+    lease: u64,
+}
+
+impl crate::SetupMarks for CallerMarks<'_> {
+    fn begin(&self) -> Result<(), PgError> {
+        self.state
+            .note_setup_started(&self.workload, &self.genesis, self.lease)
+            .map_err(|error| PgError::Refused(format!("the setup is not recorded: {error}")))
+    }
+    fn expected_marker(&self) -> Vec<u8> {
+        crate::marker::expected_bytes(&self.genesis, self.lease)
+    }
+    fn complete(&self) -> Result<(), PgError> {
+        self.state
+            .note_setup_complete(&self.workload, &self.genesis, self.lease)
+            .map_err(|error| PgError::Refused(format!("the setup is not completed: {error}")))
+    }
 }

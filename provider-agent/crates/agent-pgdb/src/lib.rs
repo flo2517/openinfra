@@ -381,6 +381,30 @@ pub async fn run_setup(
     }
 }
 
+/// The Agent's record of a setup (FS3, FS4): begun before the setup run, completed after the marker is on
+/// disk. The expected marker bytes are the genesis and the lease. `NoMarks` is for a create with no local state.
+pub trait SetupMarks: Sync {
+    fn begin(&self) -> Result<(), PgError>;
+    fn expected_marker(&self) -> Vec<u8>;
+    fn complete(&self) -> Result<(), PgError>;
+}
+
+/// No record is kept: the create path with no local state (tests, and callers that keep their own).
+pub struct NoMarks;
+
+impl SetupMarks for NoMarks {
+    fn begin(&self) -> Result<(), PgError> {
+        Ok(())
+    }
+    fn expected_marker(&self) -> Vec<u8> {
+        // Sixty-four zero bytes: the marker of no genesis and no lease. Production never uses NoMarks.
+        vec![0u8; 64]
+    }
+    fn complete(&self) -> Result<(), PgError> {
+        Ok(())
+    }
+}
+
 /// What a database holds once its volume exists and before its setup run (FS9): nothing is started.
 pub struct PreparedDatabase {
     pub setup: ContainerSpec,
@@ -419,12 +443,13 @@ pub async fn provision_with_material_stepped<'a>(
     lock: Option<&'a tokio::sync::Mutex<()>>,
     guard: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
     recheck: &(dyn Fn() -> Result<(), PgError> + Sync),
+    marks: &dyn SetupMarks,
 ) -> Result<PgInstance, PgError> {
     validate_image(&spec.image)?;
     validate_ident("username", &spec.username)?;
     validate_ident("database", &spec.database)?;
     create_database_stepped(
-        engine, store, spec, password, placement, material, lock, guard, recheck,
+        engine, store, spec, password, placement, material, lock, guard, recheck, marks,
     )
     .await
 }
@@ -454,6 +479,11 @@ fn setup_container_spec(
     cmd.extend(server_command());
     setup.cmd = cmd;
     setup
+}
+
+/// The key of a database's expected-marker folder, used by its marker helper only.
+pub fn database_marker_secret_key(workload: Uuid) -> String {
+    format!("pgdb-marker-{workload}")
 }
 
 /// The key the init folder of a database is named by (DP113, design point 1): its own secret
@@ -659,6 +689,7 @@ async fn create_database(
         None,
         &mut no_lock,
         &|| Ok(()),
+        &NoMarks,
     )
     .await
 }
@@ -677,6 +708,7 @@ pub(crate) async fn create_database_stepped<'a>(
     lock: Option<&'a tokio::sync::Mutex<()>>,
     guard: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
     recheck: &(dyn Fn() -> Result<(), PgError> + Sync),
+    marks: &dyn SetupMarks,
 ) -> Result<PgInstance, PgError> {
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
@@ -770,6 +802,8 @@ pub(crate) async fn create_database_stepped<'a>(
         .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
         .await?;
     let outcome: Result<String, PgError> = async {
+        // FS3: the record says "started" before the setup run begins.
+        marks.begin()?;
         // FS9: a setup run can take its whole time limit; the operation lock is not held for it.
         *guard = None;
         let run = run_prepared_setup(engine, store, &prepared).await;
@@ -779,6 +813,32 @@ pub(crate) async fn create_database_stepped<'a>(
         }
         run?;
         recheck()?;
+        // FS5/FS3: the marker goes on the volume, then the record says "complete". Only then is anything served.
+        let expected = marker::expected_bytes_for(&marks.expected_marker());
+        let expected_dir = store
+            .materialize_with(
+                &database_marker_secret_key(spec.workload_id),
+                &[SecretFile {
+                    name: marker::EXPECTED_NAME.to_string(),
+                    value: expected,
+                }],
+                &[],
+            )
+            .map_err(PgError::Engine)?;
+        let write = marker::write_spec(
+            &spec.image,
+            &spec.volume_name,
+            expected_dir,
+            &format!("openinfra-pgmarker-{}", spec.workload_id),
+        );
+        let written = marker::write(engine, &write, &spec.volume_name).await;
+        let _ = store.erase(&database_marker_secret_key(spec.workload_id));
+        if !written? {
+            return Err(PgError::Refused(
+                "the completion marker was not written: nothing is served".into(),
+            ));
+        }
+        marks.complete()?;
         finish_prepared(engine, &prepared).await
     }
     .await;

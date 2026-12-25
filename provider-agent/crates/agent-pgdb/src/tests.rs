@@ -11,6 +11,8 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// The exit status the marker helper reports (0 unless a test sets another).
+    marker_exit: std::sync::atomic::AtomicI64,
     /// The operation lock a test watches: whether it is free is recorded when the setup run waits.
     probe_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     lock_free_during_setup: std::sync::atomic::AtomicBool,
@@ -92,9 +94,14 @@ impl ContainerEngine for FakeEngine {
         _timeout: std::time::Duration,
     ) -> Result<Option<i64>, ExecutorError> {
         self.calls.lock().unwrap().push("wait_setup".into());
-        if let Some(lock) = self.probe_lock.as_ref() {
+        if let (Some(lock), true) = (self.probe_lock.as_ref(), _id.starts_with("setup")) {
             self.lock_free_during_setup
                 .store(lock.try_lock().is_ok(), std::sync::atomic::Ordering::SeqCst);
+        }
+        if _id.starts_with("marker") {
+            return Ok(Some(
+                self.marker_exit.load(std::sync::atomic::Ordering::SeqCst),
+            ));
         }
         Ok(Some(
             self.setup_exit.load(std::sync::atomic::Ordering::SeqCst),
@@ -129,8 +136,11 @@ impl ContainerEngine for FakeEngine {
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         // The one-shot setup run is its own call and id, so the server's calls read as before.
+        let marker = spec.name.contains("pgmarker");
         self.calls.lock().unwrap().push(
-            if spec.isolated {
+            if marker {
+                "create_marker"
+            } else if spec.isolated {
                 "create_setup"
             } else {
                 "create"
@@ -142,25 +152,33 @@ impl ContainerEngine for FakeEngine {
             let sql = std::fs::read_to_string(dir.join(INIT_FILE_NAME)).unwrap_or_default();
             *self.setup_sql.lock().unwrap() = Some(sql);
         }
-        Ok(if spec.isolated { "setup-1" } else { "c-1" }.into())
+        Ok(if marker {
+            "marker-1"
+        } else if spec.isolated {
+            "setup-1"
+        } else {
+            "c-1"
+        }
+        .into())
     }
     async fn start(
         &self,
         _id: &str,
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
+        let helper = _id.starts_with("setup") || _id.starts_with("marker");
         self.calls.lock().unwrap().push(
-            if _id.starts_with("setup") {
+            if _id.starts_with("marker") {
+                "start_marker"
+            } else if _id.starts_with("setup") {
                 "start_setup"
             } else {
                 "start"
             }
             .into(),
         );
-        // A setup run mounts the volume but is not a start of the database (it never serves).
-        if let (false, agent_core::gate::StartMounts::Volumes(names)) =
-            (_id.starts_with("setup"), _mounts)
-        {
+        // A helper mounts the volume but is not a start of the database (it never serves).
+        if let (false, agent_core::gate::StartMounts::Volumes(names)) = (helper, _mounts) {
             self.start_mounts
                 .lock()
                 .unwrap()
@@ -171,7 +189,7 @@ impl ContainerEngine for FakeEngine {
                 "the groups could not be applied".into(),
             ));
         }
-        if !_id.starts_with("setup") {
+        if !helper {
             self.calls.lock().unwrap().push("start_ok".into());
         }
         Ok(())
@@ -536,6 +554,10 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
             "ensure_tenant_network",
             "create_setup",
             "start_setup",
+            "wait_setup",
+            "remove",
+            "create_marker",
+            "start_marker",
             "wait_setup",
             "remove",
             "create",
@@ -1208,6 +1230,7 @@ mod caller_tests {
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
+            genesis: TEST_GENESIS,
             me: "agent-a".into(),
             enabled,
             container_bytes: 1 << 30,
@@ -1278,6 +1301,7 @@ mod caller_tests {
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
+            genesis: TEST_GENESIS,
             me: "agent-a".into(),
             enabled: true,
             container_bytes: 1 << 30,
@@ -1939,6 +1963,7 @@ mod caller_tests {
         let (e, a) = (live_epoch(), policy_on());
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &e, &a)
         };
@@ -1980,6 +2005,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2048,6 +2074,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2091,6 +2118,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &other,
             state,
             ..path(true, &other, &a)
@@ -2119,6 +2147,7 @@ mod caller_tests {
         let state = fresh_state();
         let mut memory = HashMap::new();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2150,6 +2179,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &theirs,
             state,
             ..path(true, &theirs, &a)
@@ -2181,6 +2211,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2205,6 +2236,7 @@ mod caller_tests {
         assert_eq!(ok, GatePass::default());
         let none = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &none,
             state,
             ..path(true, &none, &a)
@@ -2233,6 +2265,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2261,6 +2294,7 @@ mod caller_tests {
         // Reads fail; still inside the bound, nothing stops.
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2305,6 +2339,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             ..path(true, &back, &a)
@@ -2340,6 +2375,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2363,6 +2399,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2380,6 +2417,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             ..path(true, &back, &a)
@@ -2405,6 +2443,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2435,6 +2474,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2455,6 +2495,7 @@ mod caller_tests {
                 finalized_height: 11 + step,
             }));
             let rn = DatabasePath {
+                genesis: TEST_GENESIS,
                 epochs: &next,
                 state,
                 ..path(true, &next, &a)
@@ -2491,6 +2532,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2523,6 +2565,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2539,6 +2582,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let rn = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &next,
             state,
             ..path(true, &next, &a)
@@ -2593,6 +2637,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2616,6 +2661,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2645,6 +2691,7 @@ mod caller_tests {
                 finalized_height: 11 + step,
             }));
             let rn = DatabasePath {
+                genesis: TEST_GENESIS,
                 epochs: &next,
                 state,
                 ..path(true, &next, &a)
@@ -2672,6 +2719,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2695,6 +2743,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2711,6 +2760,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             ..path(true, &back, &a)
@@ -2757,6 +2807,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2817,6 +2868,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2840,6 +2892,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2854,6 +2907,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             wall_unix: LEASE_END + 1,
@@ -2878,6 +2932,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2905,6 +2960,7 @@ mod caller_tests {
             finalized_height: 9,
         }));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &behind,
             state,
             ..path(true, &behind, &a)
@@ -2926,6 +2982,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -2949,6 +3006,7 @@ mod caller_tests {
             .expect("ok");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
@@ -2964,6 +3022,7 @@ mod caller_tests {
             finalized_height: 11,
         }));
         let r = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &back,
             state,
             operations: Some(&lock),
@@ -3004,6 +3063,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -3035,6 +3095,7 @@ mod caller_tests {
         state.store_workload(&before).expect("stored");
         let mut memory = HashMap::new();
         let mine_ok = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &mine,
             ..path(true, &mine, &a)
         };
@@ -3044,12 +3105,14 @@ mod caller_tests {
             .expect("verified");
         let down = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &down,
             state,
             ..path(true, &down, &a)
         };
         let lock = tokio::sync::Mutex::new(());
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             operations: Some(&lock),
             ..q
         };
@@ -3083,6 +3146,7 @@ mod caller_tests {
         let state = fresh_state();
         let lock = tokio::sync::Mutex::new(());
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             operations: Some(&lock),
             ..path(true, &mine, &a)
@@ -3124,6 +3188,7 @@ mod caller_tests {
         let a = policy_on();
         let state = fresh_state();
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state,
             ..path(true, &mine, &a)
         };
@@ -3143,6 +3208,7 @@ mod caller_tests {
         .expect("placed");
         let none = Epoch(Err(()));
         let q = DatabasePath {
+            genesis: TEST_GENESIS,
             epochs: &none,
             state,
             ..path(true, &none, &a)
@@ -3243,6 +3309,7 @@ mod caller_tests {
         let dir = std::env::temp_dir().join(format!("pgdb-restart-{}", Uuid::new_v4()));
         let state = LocalState::open(&dir).expect("state");
         let p = DatabasePath {
+            genesis: TEST_GENESIS,
             state: &state,
             ..path(true, &e, &a)
         };
@@ -3430,6 +3497,7 @@ fn real_tenant_files(password: &str) -> Vec<SecretFile> {
 }
 
 /// The tenant's three files, as the sealed spec carries them.
+const TEST_GENESIS: [u8; 32] = [7u8; 32];
 const TENANT_VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$c3RvcmVkLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=:c2VydmVyLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=";
 
 fn tenant_files() -> Vec<SecretFile> {
@@ -4147,8 +4215,8 @@ async fn provision_runs_the_setup_with_no_network_then_serves_on_the_tenant_netw
     let created = engine.created.lock().unwrap();
     assert_eq!(
         created.len(),
-        2,
-        "one setup run, then the serving container"
+        3,
+        "one setup run, the marker helper, then the serving container"
     );
     assert!(
         created[0].isolated && created[0].network.is_none(),
@@ -4159,11 +4227,15 @@ async fn provision_runs_the_setup_with_no_network_then_serves_on_the_tenant_netw
         "the setup run mounts the init folder"
     );
     assert!(
-        created[1].init_dir.is_none(),
+        created[1].isolated && created[1].name.contains("pgmarker"),
+        "the marker helper is isolated"
+    );
+    assert!(
+        created[2].init_dir.is_none(),
         "the serving container never mounts the init folder"
     );
-    assert!(!created[1].isolated);
-    assert!(created[1].network.is_some());
+    assert!(!created[2].isolated);
+    assert!(created[2].network.is_some());
     let sql = engine
         .setup_sql
         .lock()
@@ -4565,6 +4637,7 @@ async fn a_recheck_that_refuses_after_the_setup_serves_nothing_and_the_lock_come
         Some(&lock),
         &mut guard,
         &refuse,
+        &crate::NoMarks,
     )
     .await;
     assert!(result.is_err(), "a refusing recheck refuses the database");
@@ -4599,6 +4672,7 @@ async fn the_setup_run_is_outside_the_lock() {
         Some(&*lock),
         &mut guard,
         &|| Ok(()),
+        &crate::NoMarks,
     )
     .await;
     assert!(result.is_ok(), "{result:?}");
@@ -4609,4 +4683,426 @@ async fn the_setup_run_is_outside_the_lock() {
         "the lock is free during the setup run"
     );
     assert!(guard.is_some(), "the lock is held again at the end");
+}
+
+/// Records the setup record's calls in order, as the placement makes them.
+#[derive(Default)]
+struct OrderMarks(Mutex<Vec<String>>);
+
+impl crate::SetupMarks for OrderMarks {
+    fn begin(&self) -> Result<(), PgError> {
+        self.0.lock().unwrap().push("begin".into());
+        Ok(())
+    }
+    fn expected_marker(&self) -> Vec<u8> {
+        vec![5u8; 64]
+    }
+    fn complete(&self) -> Result<(), PgError> {
+        self.0.lock().unwrap().push("complete".into());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_record_begins_before_the_setup_and_completes_only_after_the_marker() {
+    // FS3/FS5: begin, then the setup run, then the marker, then complete, then the serving container.
+    let engine = FakeEngine::default();
+    let st = store("marks-ok");
+    let marks = OrderMarks::default();
+    let mut no_lock = None;
+    provision_with_material_stepped(
+        &engine,
+        &st,
+        &spec(),
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+        &marks,
+    )
+    .await
+    .expect("the database is made");
+    assert_eq!(
+        *marks.0.lock().unwrap(),
+        vec!["begin".to_string(), "complete".to_string()]
+    );
+    let calls = engine.calls.lock().unwrap().clone();
+    let marker_at = calls
+        .iter()
+        .position(|c| c == "create_marker")
+        .expect("the marker helper ran");
+    let serve_at = calls
+        .iter()
+        .rposition(|c| c == "create")
+        .expect("the serving container");
+    assert!(
+        marker_at < serve_at,
+        "the marker is written before the serving container"
+    );
+}
+
+#[tokio::test]
+async fn a_marker_that_is_not_written_completes_nothing_and_serves_nothing() {
+    // A crash or a refusal between the setup and the marker: the record stays "started", nothing is served.
+    let engine = FakeEngine::default();
+    engine
+        .marker_exit
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let st = store("marks-fail");
+    let marks = OrderMarks::default();
+    let mut no_lock = None;
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &spec(),
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+        &marks,
+    )
+    .await;
+    assert!(result.is_err(), "no marker, no database");
+    assert_eq!(
+        *marks.0.lock().unwrap(),
+        vec!["begin".to_string()],
+        "the record is never completed"
+    );
+    assert_eq!(
+        engine.created.lock().unwrap().len(),
+        2,
+        "the setup run and the marker helper only"
+    );
+}
+
+#[tokio::test]
+async fn a_setup_that_fails_leaves_the_record_started_and_no_marker() {
+    let engine = FakeEngine::default();
+    engine
+        .setup_exit
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let st = store("marks-setup-fail");
+    let marks = OrderMarks::default();
+    let mut no_lock = None;
+    let result = provision_with_material_stepped(
+        &engine,
+        &st,
+        &spec(),
+        "pw-secret-value",
+        &good_placement(),
+        &tenant_files(),
+        None,
+        &mut no_lock,
+        &|| Ok(()),
+        &marks,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(*marks.0.lock().unwrap(), vec!["begin".to_string()]);
+    assert!(
+        !engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "create_marker"),
+        "no marker helper after a failed setup"
+    );
+}
+
+/// Step 5 (first-start design): the serving container of the pinned image, started with the Agent's own server
+/// command and access file, accepts the tenant over TLS with its password, refuses a wrong password, refuses a
+/// plain connection, and refuses the admin. Needs dockerd, the pinned image and openssl.
+/// `cargo test -p agent-pgdb serving_login_over_tls -- --ignored`.
+#[test]
+#[ignore = "needs dockerd, the pinned image and openssl"]
+fn serving_login_over_tls_through_the_access_file() {
+    use std::process::Command;
+    const IMAGE: &str =
+        "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579";
+    fn docker(args: &[&str]) -> (bool, String) {
+        let out = Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker runs");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string(),
+        )
+    }
+    struct Cleanup(Vec<String>, Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for c in &self.0 {
+                let _ = Command::new("docker").args(["rm", "-f", c]).output();
+            }
+            for v in &self.1 {
+                let _ = Command::new("docker")
+                    .args(["volume", "rm", "-f", v])
+                    .output();
+            }
+        }
+    }
+    let tag = Uuid::new_v4().simple().to_string();
+    let serve = format!("oi-tls-{tag}");
+    let setup = format!("oi-tls-setup-{tag}");
+    let probe = format!("oi-tls-probe-{tag}");
+    let volume = format!("oi-tls-data-{tag}");
+    let _cleanup = Cleanup(
+        vec![serve.clone(), setup.clone(), probe.clone()],
+        vec![volume.clone()],
+    );
+
+    // 1. A verifier for the tenant's password, made by the same image.
+    let (ok, _) = docker(&[
+        "run",
+        "-d",
+        "--name",
+        &probe,
+        "-e",
+        "POSTGRES_PASSWORD=tenant-probe-pw",
+        IMAGE,
+    ]);
+    assert!(ok, "the probe starts");
+    let mut verifier = String::new();
+    for _ in 0..60 {
+        let (ok, text) = docker(&[
+            "exec",
+            &probe,
+            "psql",
+            "-U",
+            "postgres",
+            "-tAc",
+            "SELECT rolpassword FROM pg_authid WHERE rolname = 'postgres'",
+        ]);
+        if ok && text.starts_with("SCRAM-SHA-256$") {
+            verifier = text;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(verifier.starts_with("SCRAM-SHA-256$"));
+    let _ = docker(&["rm", "-f", &probe]);
+
+    // 2. The server certificate (self-signed, for the test), the admin's password, the access file.
+    let pki = std::env::temp_dir().join(format!("oi-tls-{tag}"));
+    std::fs::create_dir_all(&pki).unwrap();
+    let openssl = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .current_dir(&pki)
+            .output()
+            .expect("openssl runs");
+        assert!(
+            out.status.success(),
+            "openssl {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        "key.pem",
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-x509",
+        "-key",
+        "key.pem",
+        "-out",
+        "cert.pem",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=tenant",
+    ]);
+    let cert = std::fs::read(pki.join("cert.pem")).unwrap();
+    let key = std::fs::read(pki.join("key.pem")).unwrap();
+    let (_, bridge) = docker(&[
+        "network",
+        "inspect",
+        "bridge",
+        "-f",
+        "{{(index .IPAM.Config 0).Subnet}}",
+    ]);
+    let st = store("tls-login");
+    let sql = rules::init_sql("tenantdb", "tenant_app", &verifier).expect("init sql");
+    let init_dir = st
+        .materialize_with(
+            &database_init_secret_key(Uuid::new_v4()),
+            &[SecretFile {
+                name: rules::INIT_FILE_NAME.to_string(),
+                value: sql.into_bytes(),
+            }],
+            &[],
+        )
+        .expect("init folder");
+    let uid = 999; // the image's postgres user
+    let secrets_dir = st
+        .materialize_with(
+            &database_secret_key(Uuid::new_v4()),
+            &[
+                SecretFile {
+                    name: PASSWORD_SECRET_NAME.to_string(),
+                    value: b"admin-unused-pw".to_vec(),
+                },
+                SecretFile {
+                    name: SERVER_CERT_NAME.to_string(),
+                    value: cert.clone(),
+                },
+                SecretFile {
+                    name: SERVER_KEY_NAME.to_string(),
+                    value: key,
+                },
+                SecretFile {
+                    name: rules::DATABASE_CA_NAME.to_string(),
+                    value: cert,
+                },
+                SecretFile {
+                    name: HBA_FILE_NAME.to_string(),
+                    value: rules::hba_conf("tenantdb", "tenant_app", bridge.trim())
+                        .expect("hba")
+                        .into_bytes(),
+                },
+            ],
+            &[(
+                SERVER_KEY_NAME,
+                agent_executor::secret_store::FileMode {
+                    mode: 0o400,
+                    owner: Some(uid),
+                },
+            )],
+        )
+        .expect("secret folder");
+    let vol_mount = format!("{volume}:{DATA_DIR}");
+    let secret_mount = format!("{}:{SECRETS_MOUNT_PATH}:ro", secrets_dir.display());
+    let base_env = vec![
+        "-e".to_string(),
+        format!("POSTGRES_USER={ADMIN_USER}"),
+        "-e".to_string(),
+        format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
+        "-e".to_string(),
+        "POSTGRES_DB=postgres".to_string(),
+        "-e".to_string(),
+        format!("PGDATA={PGDATA}"),
+    ];
+
+    // 3. The one-shot setup, then the serving container with the Agent's own server command.
+    let mut run = vec![
+        "run".to_string(),
+        "--name".into(),
+        setup.clone(),
+        "--network".into(),
+        "none".into(),
+        "-v".into(),
+        vol_mount.clone(),
+        "-v".into(),
+        secret_mount.clone(),
+        "-v".into(),
+        format!(
+            "{}:{}:ro",
+            init_dir.display(),
+            agent_executor::INIT_SCRIPTS_MOUNT_PATH
+        ),
+    ];
+    run.extend(base_env.clone());
+    run.extend([
+        IMAGE.into(),
+        "docker-enforce-initdb.sh".into(),
+        "postgres".into(),
+    ]);
+    let run: Vec<&str> = run.iter().map(String::as_str).collect();
+    let _ = docker(&run);
+    assert_eq!(
+        docker(&["inspect", "-f", "{{.State.ExitCode}}", &setup]).1,
+        "0",
+        "the setup exits 0"
+    );
+
+    let mut serving = vec![
+        "run".to_string(),
+        "-d".into(),
+        "--name".into(),
+        serve.clone(),
+        "-v".into(),
+        vol_mount.clone(),
+        "-v".into(),
+        secret_mount.clone(),
+    ];
+    serving.extend(base_env);
+    serving.push(IMAGE.into());
+    serving.extend(server_command());
+    let serving: Vec<&str> = serving.iter().map(String::as_str).collect();
+    let (ok, text) = docker(&serving);
+    assert!(ok, "the database serves: {text}");
+    let mut ready = false;
+    for _ in 0..90 {
+        if docker(&[
+            "exec",
+            &serve,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+        ])
+        .0
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(ready, "the server answers");
+    let (_, ip) = docker(&[
+        "inspect",
+        "-f",
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+        &serve,
+    ]);
+    let host = format!("host={} port=5432 dbname=tenantdb", ip.trim());
+    let login = |user: &str, password: &str, sslmode: &str| {
+        docker(&[
+            "exec",
+            "-e",
+            &format!("PGPASSWORD={password}"),
+            &serve,
+            "psql",
+            &format!("{host} user={user} sslmode={sslmode}"),
+            "-tAc",
+            "SELECT 1",
+        ])
+    };
+    // 4. The tenant over TLS with its password.
+    let (ok, text) = login("tenant_app", "tenant-probe-pw", "require");
+    assert!(ok && text == "1", "the tenant logs in over TLS: {text}");
+    // 5. A wrong password, a plain connection, and the admin are all refused.
+    assert!(
+        !login("tenant_app", "not-the-password", "require").0,
+        "a wrong password is refused"
+    );
+    assert!(
+        !login("tenant_app", "tenant-probe-pw", "disable").0,
+        "a plain connection is refused"
+    );
+    assert!(
+        !login(ADMIN_USER, "admin-unused-pw", "require").0,
+        "the admin cannot log in"
+    );
+    let _ = std::fs::remove_dir_all(&pki);
 }

@@ -55,6 +55,10 @@ pub fn is_secret_key(id: &str) -> bool {
     if let Some(rest) = id.strip_prefix("pgdb-init-") {
         return Uuid::parse_str(rest).is_ok();
     }
+    // `pgdb-marker-<uuid>` holds the expected marker bytes of a database's helper (first-start design).
+    if let Some(rest) = id.strip_prefix("pgdb-marker-") {
+        return Uuid::parse_str(rest).is_ok();
+    }
     if let Some(rest) = id.strip_prefix("pgdb-") {
         return Uuid::parse_str(rest).is_ok();
     }

@@ -139,6 +139,11 @@ pub fn expected_bytes(genesis: &[u8; 32], lease: u64) -> Vec<u8> {
     marker_bytes(genesis, lease).to_vec()
 }
 
+/// The expected bytes as the caller gives them (the genesis and lease already packed).
+pub fn expected_bytes_for(packed: &[u8]) -> Vec<u8> {
+    packed.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
