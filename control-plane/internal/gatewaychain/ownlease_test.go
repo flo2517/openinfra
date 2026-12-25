@@ -292,7 +292,7 @@ func (s *slowRecords) Fetch(ctx context.Context, lease, block uint64, accept fun
 }
 
 // An honest lease that ran out of time once is read again, and is served within two refreshes
-// after that, while sixteen silent leases of the same account keep running (DN86).
+// after that, while sixteen silent leases of the same account keep running.
 func TestAHonestLeaseThatTimedOutOnceIsServedAgain(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	genesis := [32]byte{0x6e}
@@ -336,7 +336,7 @@ func TestAHonestLeaseThatTimedOutOnceIsServedAgain(t *testing.T) {
 }
 
 // Two accounts, each with silent leases among its honest ones: every honest lease of both is
-// served within eight refreshes (DN86).
+// served within eight refreshes.
 func TestSilentLeasesOfTwoAccountsDoNotKeepTheHonestOnesOut(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	genesis := [32]byte{0x6e}
