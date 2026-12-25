@@ -223,6 +223,12 @@ type logReport struct {
 	NodeHeight map[string]uint64
 	// HeadExplained is set by the progress check when the head regression is explained by silent holders.
 	HeadExplained bool
+	// HeadKept is set when a holder still serves the saved head under a retired key (SG118).
+	HeadKept bool
+	// NodeRetired is the highest head each node served under a retired key, confirmed by the chain (SG118).
+	NodeRetired map[string]retiredHead
+	// HeadBlockHex is the block hash of the newest checked head, hex (SG118).
+	HeadBlockHex string
 	// Gaps are the ranges every verified batch declared as not recorded, in order.
 	Gaps []observationbatch.Gap
 	// Spans are the verified batches, with their links, for the progress check.
@@ -519,6 +525,10 @@ func readHeadsKeyed(dir string, leaseID uint64, stream observationbatch.Stream, 
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("read the batches directory: %w", err)
 	}
+	label, err := streamLabel(stream)
+	if err != nil {
+		return nil, 0, 0, err
+	}
 	type candidate struct {
 		name   string
 		height uint64
@@ -529,6 +539,10 @@ func readHeadsKeyed(dir string, leaseID uint64, stream observationbatch.Stream, 
 			continue
 		}
 		name := entry.Name()
+		// SG120: the folder holds both streams; a head of the other stream is not this stream's.
+		if !strings.HasPrefix(name, streamFlatPrefix(leaseID, label)) {
+			continue
+		}
 		var height uint64
 		group := name
 		if m := headHeightInName.FindStringSubmatchIndex(name); m != nil {
@@ -815,22 +829,47 @@ func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalize
 // reportHeads says what the newest verified head shows (SG4). It never says the stream is
 // complete: a head shows the Agent was alive and what it had recorded, and nothing more.
 func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, found logReport, finalized uint64) {
+	lines, _, _ := headFindings(heads, refused, 0, found, finalized)
+	for _, line := range lines {
+		fmt.Fprintln(report, line)
+	}
+}
+
+// headFindings says what the heads show (SG4), and returns the findings the read must act on: reasons that
+// keep the read from being complete (SG116), and hard errors where the provider's own signatures contradict
+// each other (SG116, SG119). The off-chain heads are counted apart from the ones that did not verify: their
+// signature is good, the chain they disagree with is read through one endpoint (SG116).
+func headFindings(heads []observationbatch.Head, refused, offChain int, found logReport, finalized uint64) (lines, reasons, hard []string) {
+	say := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	reason := func(format string, args ...any) {
+		text := fmt.Sprintf(format, args...)
+		lines = append(lines, text)
+		reasons = append(reasons, text)
+	}
 	if refused > 0 {
-		fmt.Fprintf(report, "%d signed head(s) did not verify and are not used\n", refused)
+		say("%d signed head(s) did not verify and are not used", refused)
+	}
+	if offChain > 0 {
+		reason("%d signed head(s) are signed but not the block of the chain at their height: refused, and their bytes are kept as evidence", offChain)
 	}
 	if len(heads) == 0 {
-		fmt.Fprintln(report, "no signed head is readable: a stream writes its start head when it starts (SG18), so this is a stream that never started, or a head that is withheld; nothing is shown as current")
-		return
+		if found.Started {
+			reason("no signed head is readable although batches verified: the head is withheld or missing")
+		} else {
+			say("no signed head is readable: a stream writes its start head when it starts (SG18), so this is a stream that never started, or a head that is withheld; nothing is shown as current")
+		}
+		return lines, reasons, hard
 	}
-	// SG18: two verified heads of one segment that disagree at one sequence are proof, whatever
-	// the newest one says.
+	// SG18: two verified heads of one segment that disagree at one sequence are proof, whatever the newest says.
 	for i := range heads {
 		for j := i + 1; j < len(heads); j++ {
 			a, b := heads[i], heads[j]
 			if a.Segment == b.Segment && a.Covered != nil && b.Covered != nil &&
 				a.Covered.LastSequence == b.Covered.LastSequence && a.Covered.Link != b.Covered.Link {
-				fmt.Fprintf(report, "two signed heads of segment %x disagree at sequence %d (heights %d and %d): the provider's record was changed\n",
+				text := fmt.Sprintf("two signed heads of segment %x disagree at sequence %d (heights %d and %d): the provider's record was changed",
 					a.Segment, a.Covered.LastSequence, a.Height, b.Height)
+				hard = append(hard, text)
+				lines = append(lines, text)
 			}
 		}
 	}
@@ -841,31 +880,34 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		}
 	}
 	if newest.Height > finalized {
-		fmt.Fprintf(report, "the newest head is at finalized height %d, ahead of the reader's %d: its age is unknown\n", newest.Height, finalized)
+		say("the newest head is at finalized height %d, ahead of the reader's %d: its age is unknown", newest.Height, finalized)
 	} else if age := finalized - newest.Height; age > observationbatch.HeadMaxAgeBlocks {
-		fmt.Fprintf(report, "the newest head is %d finalized blocks old (limit %d): the Agent may have stopped or the head is withheld\n", age, observationbatch.HeadMaxAgeBlocks)
+		reason("the newest head is %d finalized blocks old (limit %d): the Agent may have stopped or the head is withheld", age, observationbatch.HeadMaxAgeBlocks)
 	} else {
-		fmt.Fprintf(report, "the newest head is %d finalized blocks old\n", age)
+		say("the newest head is %d finalized blocks old", age)
 	}
 	if newest.Covered == nil {
-		fmt.Fprintf(report, "the stream started at height %d and has recorded no batch: silent, which is not the same as no head\n", newest.Height)
-		return
+		say("the stream started at height %d and has recorded no batch: silent, which is not the same as no head", newest.Height)
+		return lines, reasons, hard
 	}
 	if len(found.Spans) == 0 {
-		fmt.Fprintf(report, "a signed head covers sequence %d, but no batch verified: records are missing from the reader's view\n", newest.Covered.LastSequence)
-		return
+		reason("a signed head covers sequence %d, but no batch verified: records are missing from the reader's view", newest.Covered.LastSequence)
+		return lines, reasons, hard
 	}
 	last := found.Spans[len(found.Spans)-1]
 	switch {
 	case newest.Covered.LastSequence > found.Last:
-		fmt.Fprintf(report, "a signed head covers sequence %d, the reader verified only through %d: the tail is not verified\n", newest.Covered.LastSequence, found.Last)
+		reason("a signed head covers sequence %d, the reader verified only through %d: the tail is not verified", newest.Covered.LastSequence, found.Last)
 	case newest.Covered.LastSequence == found.Last && newest.Covered.Link != last.Link:
-		fmt.Fprintf(report, "a signed head covers sequence %d with a different link than the verified batch: the batches and the head disagree\n", found.Last)
+		text := fmt.Sprintf("a signed head covers sequence %d with a different link than the verified batch: the batches and the head disagree", found.Last)
+		hard = append(hard, text)
+		lines = append(lines, text)
 	case newest.Covered.LastSequence == found.Last:
-		fmt.Fprintf(report, "the newest head covers the newest verified batch (sequence %d)\n", found.Last)
+		say("the newest head covers the newest verified batch (sequence %d)", found.Last)
 	default:
-		fmt.Fprintf(report, "the newest head covers sequence %d, older than the newest verified batch (%d)\n", newest.Covered.LastSequence, found.Last)
+		say("the newest head covers sequence %d, older than the newest verified batch (%d)", newest.Covered.LastSequence, found.Last)
 	}
+	return lines, reasons, hard
 }
 
 // ForkConsent names one fork the operator accepts (SG6): the sequence two batches start at and
@@ -1463,4 +1505,29 @@ func readBatchSigners(ctx context.Context, client keyInForcer, provider, genesis
 		signers = append(signers, older)
 	}
 	return signers, statement.Rotations, nil
+}
+
+// retiredHead is a head under a retired key that the chain confirms: its height and block hash.
+type retiredHead struct {
+	Height uint64
+	Hash   [32]byte
+}
+
+// newestBlockHex is the block hash of the newest of the heads, hex, or empty when there is none.
+func newestBlockHex(heads []observationbatch.Head) string {
+	var best *observationbatch.Head
+	for i := range heads {
+		if best == nil || heads[i].Height > best.Height {
+			best = &heads[i]
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return hex.EncodeToString(best.BlockHash[:])
+}
+
+// streamFlatPrefix is the start of the flat name of a stream's files in the reader's folder (SG120).
+func streamFlatPrefix(leaseID uint64, label string) string {
+	return fmt.Sprintf("observation_%d_%s_", leaseID, label)
 }

@@ -111,7 +111,7 @@ func TestReportHeadsNeverSaysComplete(t *testing.T) {
 func TestReadHeadsRefusesAnotherGenesis(t *testing.T) {
 	blob, pub := headRustVector(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "head.head"), blob, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "observation_42_stdout_x_head.head"), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0x01))

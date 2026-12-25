@@ -267,38 +267,118 @@ func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
 	return out
 }
 
-// serverHeights is the highest head of a stream each node served in this read, counting only heads that verify
-// under the key in force, name the stream and lease, and are on the chain (SG115). Heads above the finalized
-// height are not counted: their block cannot be checked yet.
-func serverHeights(contents leaseContents, label string, signer []byte, genesis [32]byte, leaseID uint64, stream observationbatch.Stream, finalized uint64, rpc queueregistry.RPC) (map[string]uint64, error) {
-	out := map[string]uint64{}
+// headView is what the nodes served for one stream, checked against the chain (SG115, SG116, SG118, SG119).
+type headView struct {
+	// Heights is the highest head each node served under the key in force, confirmed by the chain.
+	Heights map[string]uint64
+	// Retired is the highest head each node served under a retired key, confirmed by the chain: it can
+	// show a saved head is still there after a rotation, and never sets a new height (SG118).
+	Retired map[string]retiredHead
+	// OffChain are the heads under the key in force that the chain does not confirm: signed evidence (SG116).
+	OffChain []offChainHead
+	// Conflicts are heights where two different heads under the key in force are chain-confirmed (SG119).
+	Conflicts []string
+}
+
+// offChainHead is a head the chain does not confirm, kept with the nodes that served it.
+type offChainHead struct {
+	Name   string
+	Height uint64
+	Data   []byte
+	Nodes  []string
+}
+
+// serverHeights reads what the nodes served for one stream: the heads under the key in force and under
+// retired keys, checked against the chain. Heads above the finalized height cannot be checked yet and are
+// not counted.
+func serverHeights(contents leaseContents, label string, signers []keyedSigner, genesis [32]byte, leaseID uint64, stream observationbatch.Stream, finalized uint64, rpc queueregistry.RPC) (headView, error) {
+	view := headView{Heights: map[string]uint64{}, Retired: map[string]retiredHead{}}
+	if len(signers) == 0 {
+		return view, nil
+	}
+	byHeight := map[uint64]map[string]bool{}
 	for _, named := range contents.Names {
 		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) || strings.Split(named.Name, "/")[2] != label {
 			continue
 		}
 		for _, v := range named.Versions {
 			h, err := observationbatch.DecodeHead(v.Data)
-			if err != nil || observationbatch.VerifyHead(signer, h) != nil || h.Genesis != genesis || h.LeaseID != leaseID || h.Stream != stream {
+			if err != nil || h.Genesis != genesis || h.LeaseID != leaseID || h.Stream != stream || !headNameMatches(named.Name, h, stream) {
 				continue
 			}
-			if !headNameMatches(named.Name, h, stream) || h.Height > finalized {
+			if h.Height > finalized {
+				continue
+			}
+			under := observationbatch.VerifyHead(signers[0].composite, h) == nil
+			if !under && !verifiesUnderAny(h, signers[1:]) {
 				continue
 			}
 			ok, err := headOnChain(rpc, h)
 			if err != nil {
-				return nil, err
+				return view, err
 			}
 			if !ok {
+				if under {
+					view.OffChain = append(view.OffChain, offChainHead{Name: named.Name, Height: h.Height, Data: v.Data, Nodes: v.Nodes})
+				}
 				continue
 			}
 			for _, node := range v.Nodes {
-				if h.Height > out[node] {
-					out[node] = h.Height
+				if under {
+					if h.Height > view.Heights[node] {
+						view.Heights[node] = h.Height
+					}
+					if byHeight[h.Height] == nil {
+						byHeight[h.Height] = map[string]bool{}
+					}
+					byHeight[h.Height][string(v.Data)] = true
+				} else if h.Height > view.Retired[node].Height {
+					view.Retired[node] = retiredHead{Height: h.Height, Hash: h.BlockHash}
 				}
 			}
 		}
 	}
-	return out, nil
+	for height, set := range byHeight {
+		if len(set) > 1 {
+			view.Conflicts = append(view.Conflicts, fmt.Sprintf("the provider signed two different heads at height %d under the key in force, and the chain confirms both: its record was changed", height))
+		}
+	}
+	return view, nil
+}
+
+// verifiesUnderAny reports whether a head verifies under one of the keys of earlier counters.
+// progressDir is the directory of the progress file and the evidence.
+func progressDir(pinPath string) string {
+	return filepath.Dir(filepath.Clean(pinPath))
+}
+
+// keepOffChainEvidence writes the bytes of heads the chain does not confirm, so that they can be shown later
+// (SG116). Each file is named by stream, height and the node that served it.
+func keepOffChainEvidence(dir string, leaseID uint64, label string, heads []offChainHead) error {
+	evidence := filepath.Join(dir, fmt.Sprintf("logs-evidence-%d", leaseID))
+	if err := os.MkdirAll(evidence, 0o700); err != nil {
+		return fmt.Errorf("keep the evidence in %s: %w", evidence, err)
+	}
+	for _, h := range heads {
+		node := "unknown"
+		if len(h.Nodes) > 0 {
+			node = strings.NewReplacer(":", "_", "/", "_").Replace(h.Nodes[0])
+		}
+		name := filepath.Join(evidence, fmt.Sprintf("%s-off-chain-%020d-%s.head", label, h.Height, node))
+		if err := os.WriteFile(name, h.Data, 0o600); err != nil {
+			return fmt.Errorf("keep the evidence %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func verifiesUnderAny(h observationbatch.Head, keys []keyedSigner) bool {
+	for _, k := range keys {
+		if observationbatch.VerifyHead(k.composite, h) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // headGapNodes names the nodes that did not serve a head this run: the nodes that did not answer the
@@ -386,20 +466,36 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []strin
 		if retiredHeads > 0 {
 			fmt.Fprintf(os.Stderr, "%d signed head(s) under a key that is no longer in force are not used: no later key confirms the batches they cover\n", retiredHeads)
 		}
-		if len(heads) > 0 || retiredHeads == 0 {
-			reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
-		}
 		report.HeadHeight = newestHeight(heads)
-		if len(headGaps) > 0 {
-			incomplete = append(incomplete, fmt.Sprintf("%s: the nodes did not serve their heads: %s; progress is saved with the others' heads and the nodes are named", label, strings.Join(headGaps, ", ")))
-		}
-		report.SilentNodes = headGaps
-		nodeHeight, err := serverHeights(contents, label, sig.signers[0].composite, sig.genesis, sig.leaseID, stream, finalized, rpc)
+		report.HeadBlockHex = newestBlockHex(heads)
+		view, err := serverHeights(contents, label, sig.signers, sig.genesis, sig.leaseID, stream, finalized, rpc)
 		if err != nil {
 			hard = keepFirst(hard, err)
 			continue
 		}
-		report.NodeHeight = nodeHeight
+		farAhead := offChain - len(view.OffChain)
+		if farAhead < 0 {
+			farAhead = 0
+		}
+		lines, reasons, findHard := headFindings(heads, refusedHeads+farAhead, len(view.OffChain), report, finalized)
+		for _, line := range lines {
+			fmt.Fprintln(os.Stdout, line)
+		}
+		incomplete = append(incomplete, reasons...)
+		for _, text := range append(findHard, view.Conflicts...) {
+			hard = keepFirst(hard, errors.New(text))
+		}
+		if len(view.OffChain) > 0 {
+			if err := keepOffChainEvidence(progressDir(sig.in.pinPath), sig.leaseID, label, view.OffChain); err != nil {
+				hard = keepFirst(hard, err)
+			}
+		}
+		report.NodeHeight = view.Heights
+		report.NodeRetired = view.Retired
+		if len(headGaps) > 0 {
+			incomplete = append(incomplete, fmt.Sprintf("%s: the nodes did not serve their heads: %s; progress is saved with the others' heads and the nodes are named", label, strings.Join(headGaps, ", ")))
+		}
+		report.SilentNodes = headGaps
 		notes, err := applyProgressNotes(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr)
 		for _, note := range notes {
 			incomplete = append(incomplete, label+": "+note)

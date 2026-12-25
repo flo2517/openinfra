@@ -39,6 +39,8 @@ type verifiedPoint struct {
 	// SilentRuns counts the reads in a row that were explained by silent holders (SG115: after silentRunsLimit,
 	// the customer is told to replace the node).
 	SilentRuns int `json:"silent_runs,omitempty"`
+	// HeadBlockHex is the block hash of the saved head, hex (SG118).
+	HeadBlockHex string `json:"head_block_hex,omitempty"`
 }
 
 // silentRunsLimit is how many reads in a row one silent holder may explain before the customer is told to
@@ -167,7 +169,7 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 			alerts = append(alerts, fmt.Sprintf("the stream was sealed differently at sequence %d: its batch link is not the one verified before", prev.LastSequence))
 		}
 	}
-	if !explained && prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight {
+	if !explained && !r.HeadKept && prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight {
 		alerts = append(alerts, fmt.Sprintf("the newest checked head is at height %d, but a head at height %d was seen before: a head was withheld or the store rolled back", r.HeadHeight, prev.HeadHeight))
 	}
 	if r.From > prev.FirstSequence && !acceptLaterStart {
@@ -179,9 +181,9 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 // headRegression decides a lower head against the saved holders (SG115). It returns alarms when a holder
 // answered without the head: a rollback or a withheld head. When every holder is silent in this read, the
 // head is explained: nothing is lowered and the holders are named in notes.
-func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, notes []string) {
+func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, notes []string, kept bool) {
 	if prev == nil || prev.HeadHeight == 0 || len(prev.Holders) == 0 || r.HeadHeight >= prev.HeadHeight {
-		return false, nil, nil
+		return false, nil, nil, false
 	}
 	silent := map[string]bool{}
 	for _, n := range r.SilentNodes {
@@ -193,15 +195,22 @@ func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, n
 			quiet = append(quiet, h)
 			continue
 		}
-		if r.NodeHeight[h] < prev.HeadHeight {
-			return false, []string{fmt.Sprintf("holder %s answered without its head at height %d: the store rolled back or withheld it", h, prev.HeadHeight)}, nil
+		if r.NodeHeight[h] >= prev.HeadHeight {
+			continue
 		}
+		// SG118: after a rotation the saved head is still served, under the key that signed it, as a
+		// head the chain confirms; that is the saved head, not a rollback.
+		if rt := r.NodeRetired[h]; prev.HeadBlockHex != "" && rt.Height == prev.HeadHeight &&
+			hex.EncodeToString(rt.Hash[:]) == prev.HeadBlockHex {
+			return false, nil, []string{fmt.Sprintf("the saved head at height %d is still served by %s under a retired key", prev.HeadHeight, h)}, true
+		}
+		return false, []string{fmt.Sprintf("holder %s answered without its head at height %d: the store rolled back or withheld it", h, prev.HeadHeight)}, nil, false
 	}
 	if len(quiet) != len(prev.Holders) {
-		return false, nil, nil
+		return false, nil, nil, false
 	}
 	notes = append(notes, fmt.Sprintf("the head at height %d is not seen: holders %s are silent; nothing is lowered", prev.HeadHeight, strings.Join(quiet, ", ")))
-	return true, nil, notes
+	return true, nil, notes, false
 }
 
 // holdersAt names the nodes whose verified head reaches the height.
@@ -245,7 +254,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 	}
 	genesisHex := hex.EncodeToString(genesis[:])
 	prev := findPoint(file, genesisHex, lease, stream)
-	explained, alarms, notes := headRegression(prev, r)
+	explained, alarms, notes, kept := headRegression(prev, r)
 	if len(alarms) > 0 {
 		for _, a := range alarms {
 			fmt.Fprintf(stderr, "ALERT: %s\n", a)
@@ -253,6 +262,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 		return nil, exitCodeError{code: 5, msg: "the stream changed since it was last read; the progress file is unchanged"}
 	}
 	r.HeadExplained = explained
+	r.HeadKept = kept
 	alerts := progressAlerts(prev, r, acceptLaterStart)
 	if len(alerts) > 0 {
 		for _, a := range alerts {
@@ -302,6 +312,7 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 			notes = append(notes, fmt.Sprintf("node %s has been silent for %d reads: replace it", h, silentRuns))
 		}
 	}
+	blockHex := prev0HeadBlock(prev, r)
 	setPoint(&file, verifiedPoint{
 		GenesisHex:    genesisHex,
 		LeaseID:       lease,
@@ -312,9 +323,25 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 		HeadHeight:    headHeight,
 		Holders:       holders,
 		SilentRuns:    silentRuns,
+		HeadBlockHex:  blockHex,
 	})
 	if err := writeProgress(path, file); err != nil {
 		return nil, err
 	}
 	return notes, nil
+}
+
+// prev0HeadBlock is the block hash of the saved head after this read: the newest checked head's when it is
+// at or above the saved height, else the saved one (SG118).
+func prev0HeadBlock(prev *verifiedPoint, r logReport) string {
+	if prev == nil || r.HeadHeight >= prev.HeadHeight {
+		if r.HeadBlockHex != "" {
+			return r.HeadBlockHex
+		}
+		if prev != nil {
+			return prev.HeadBlockHex
+		}
+		return ""
+	}
+	return prev.HeadBlockHex
 }
