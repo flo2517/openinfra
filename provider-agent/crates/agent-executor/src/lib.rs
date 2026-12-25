@@ -653,6 +653,9 @@ pub trait FinalizedLeases: Send + Sync {
     /// Whether lease `lease_id` of `consumer` is over at the finalized head. `None` when that
     /// cannot be said: the chain was not read, has no such lease, or names another account.
     async fn lease_over(&self, lease_id: u64, consumer: [u8; 32]) -> Option<bool>;
+    /// Block 0 of the chain these answers come from, asked now: the chain behind an address can
+    /// be another one than at the start.
+    async fn genesis(&self) -> Option<[u8; 32]>;
 }
 
 /// DP22: a volume whose deadline has passed is deleted by the sweep; a deadline is set here and nowhere else
@@ -4119,45 +4122,58 @@ impl DockerExecutor {
 
     /// The sweep with the host's time given by the caller.
     pub async fn sweep_unused_volumes_at(&self, wall_now: i64) -> Result<Vec<String>> {
-        let (Some(clock), Some(leases)) = (self.chain_clock.clone(), self.finalized_leases.clone())
-        else {
-            return Ok(Vec::new());
-        };
-        let Some(chain_now) = clock.finalized_unix().await else {
-            return Ok(Vec::new());
+        let chain = match (&self.chain_clock, &self.finalized_leases) {
+            (Some(clock), Some(leases)) => clock
+                .finalized_unix()
+                .await
+                .map(|now| (now, leases.clone())),
+            _ => None,
         };
         let mut erased = Vec::new();
         for (name, consumer) in self.state.claimed_volumes()? {
             if !name.starts_with(VOLUME_NAME_PREFIX) {
                 continue;
             }
-            match self
-                .sweep_volume(&name, consumer, chain_now, wall_now, leases.as_ref())
-                .await
-            {
+            let chain = chain.as_ref().map(|(now, leases)| (*now, leases.as_ref()));
+            match self.sweep_volume(&name, consumer, chain, wall_now).await {
                 Ok(true) => erased.push(name),
                 Ok(false) => {}
                 Err(error) => {
-                    warn!(volume = %name, %error, "the volume could not be looked at; it is kept");
+                    warn!(volume = %name, %error, "the volume could not be swept; it is tried again");
                 }
             }
         }
         Ok(erased)
     }
 
-    /// One volume of the sweep. `true` when it was erased.
+    /// One volume of the sweep, with the finalized chain's time and leases when they can be read.
+    /// `true` when it was erased.
     async fn sweep_volume(
         &self,
         name: &str,
         consumer: [u8; 32],
-        chain_now: i64,
+        chain: Option<(i64, &dyn FinalizedLeases)>,
         wall_now: i64,
-        leases: &dyn FinalizedLeases,
     ) -> Result<bool> {
         let seen = self.state.volume_lifetime(name)?;
         if seen.erased.is_some() {
             return Ok(false);
         }
+        if seen.erasing.is_some() {
+            // Decided already, and the volume may be half gone: taken up again whatever the
+            // chain, the leases and the clocks say now.
+            let deletion = {
+                let _guard = self.operation_lock.lock().await;
+                if self.volume_is_held(name)? {
+                    return Ok(false);
+                }
+                VolumeDeletion::begin(&self.deleting_volumes, name)?
+            };
+            return self.erase_volume(name, consumer, seen, deletion).await;
+        }
+        let Some((chain_now, leases)) = chain else {
+            return Ok(false);
+        };
         let mut next = seen.clone();
         next.idle = None;
         if self.volume_is_held(name)? {
@@ -4183,6 +4199,9 @@ impl DockerExecutor {
         }
         let retention = agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
         let Some(deadline) = seen.idle else {
+            if !self.same_chain(leases).await {
+                return Ok(false);
+            }
             next.idle = Some(VolumeDeadline {
                 chain_until: chain_now.saturating_add(retention),
                 wall_until: wall_now.saturating_add(retention),
@@ -4195,40 +4214,96 @@ impl DockerExecutor {
         if deadline.chain_until > chain_now || deadline.wall_until > wall_now {
             return Ok(false);
         }
-        if !self.engine.volume_exists(name).await? {
+        if !self.engine.volume_exists(name).await? || !self.may_erase(name).await? {
             return Ok(false);
         }
-        let deletion = {
+        // Asked after the leases were read, so that they were read from this chain.
+        if !self.same_chain(leases).await {
+            return Ok(false);
+        }
+        let (deletion, erasing) = {
             // Under the deploy/stop lock: nothing took the volume while the chain was read.
             let _guard = self.operation_lock.lock().await;
             if self.volume_is_held(name)? || self.state.volume_lifetime(name)? != seen {
                 return Ok(false);
             }
-            VolumeDeletion::begin(&self.deleting_volumes, name)?
+            let deletion = VolumeDeletion::begin(&self.deleting_volumes, name)?;
+            let mut erasing = seen.clone();
+            erasing.erasing = Some(chain_now);
+            // Stored before the first byte goes: from here the volume is refused whatever
+            // happens next, and the erasure is finished.
+            if !self.state.replace_volume_lifetime(name, &seen, &erasing)? {
+                return Ok(false);
+            }
+            (deletion, erasing)
         };
+        info!(volume = %name, leases = ?mounted_by, "erasing the volume, seven days after its last lease");
+        self.erase_volume(name, consumer, erasing, deletion).await
+    }
+
+    /// Erases a volume whose record says it is being erased, and records that it is done.
+    async fn erase_volume(
+        &self,
+        name: &str,
+        consumer: [u8; 32],
+        erasing: VolumeLifetime,
+        deletion: VolumeDeletion,
+    ) -> Result<bool> {
         // Its own task, as a tenant's delete: a cancelled caller must not release the name
         // while the wipe is still running.
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
         let volume = name.to_string();
-        tokio::spawn(async move {
+        let lifetime = erasing.clone();
+        let done = tokio::spawn(async move {
             let _deletion = deletion;
-            engine.remove_volume_securely(&volume).await?;
-            let mut done = seen.clone();
-            done.erased = Some(chain_now);
-            state.replace_volume_lifetime(&volume, &seen, &done)?;
-            Ok::<(), ExecutorError>(())
+            // One that is gone already was removed just before the Agent stopped.
+            if engine.volume_exists(&volume).await? {
+                if engine.volume_in_use(&volume).await?
+                    || !engine.volume_is_managed(&volume).await?
+                {
+                    return Ok(false);
+                }
+                match engine.remove_volume_securely(&volume).await {
+                    Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut done = lifetime.clone();
+            done.erased = done.erasing.take();
+            Ok::<bool, ExecutorError>(state.replace_volume_lifetime(&volume, &lifetime, &done)?)
         })
         .await
         .map_err(|error| ExecutorError::Engine(format!("volume erasure task failed: {error}")))??;
-        info!(
-            volume = %name,
-            consumer = %hex::encode(consumer),
-            leases = ?mounted_by,
-            chain_time = chain_now,
-            "volume erased, seven days after its last lease"
-        );
-        Ok(true)
+        if done {
+            info!(
+                volume = %name,
+                consumer = %hex::encode(consumer),
+                chain_time = erasing.erasing,
+                "volume erased, seven days after its last lease"
+            );
+        } else {
+            warn!(volume = %name, "the erasure of the volume is not finished; it is tried again");
+        }
+        Ok(done)
+    }
+
+    /// Docker's word on a volume, asked as for a database volume: no container names it and the
+    /// Agent made it. Any doubt keeps it.
+    async fn may_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+        Ok(!self.engine.volume_in_use(name).await? && self.engine.volume_is_managed(name).await?)
+    }
+
+    /// Whether the leases are still read from the chain the Agent started on.
+    async fn same_chain(&self, leases: &dyn FinalizedLeases) -> bool {
+        let same = match (self.state.genesis(), leases.genesis().await) {
+            (Some(started_on), Some(now)) => started_on == now,
+            _ => false,
+        };
+        if !same {
+            warn!("the chain cannot be confirmed as the one the Agent started on; no volume is counted or erased");
+        }
+        same
     }
 
     /// The leases that mounted the volume, from what was noted and from the records that name
@@ -6291,9 +6366,15 @@ impl DockerExecutor {
         for mount in mounts {
             let name = &mount.volume_name;
             // Never mounted again as an empty volume of the same name.
-            if self.state.volume_lifetime(name)?.erased.is_some() {
+            let lifetime = self.state.volume_lifetime(name)?;
+            if lifetime.erased.is_some() || lifetime.erasing.is_some() {
+                let was = if lifetime.erased.is_some() {
+                    "was"
+                } else {
+                    "is being"
+                };
                 return Err(ExecutorError::InvalidRequest(format!(
-                    "{name} was erased seven days after its last lease; delete it and create a new one"
+                    "{name} {was} erased seven days after its last lease; delete it and create a new one"
                 )));
             }
             let refused = || {
@@ -8692,6 +8773,8 @@ mod tests {
         fail_remove: std::sync::atomic::AtomicBool,
         // Set to make remove_workload_volumes() fail.
         fail_volumes: std::sync::atomic::AtomicBool,
+        // Set to make remove_volume_securely() fail partway, leaving the volume there.
+        fail_wipe: std::sync::atomic::AtomicBool,
         // The containers that ran to a clean end.
         clean_exits: StdMutex<std::collections::HashSet<String>>,
     }
@@ -9182,6 +9265,9 @@ mod tests {
         }
 
         async fn remove_volume_securely(&self, name: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_wipe) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
             self.volumes.lock().expect("volumes lock").remove(name);
             self.removed_volumes
                 .lock()
@@ -16097,7 +16183,10 @@ mod tests {
 
     /// Finalized leases as the test sets them: over, not over, or (absent) unreadable.
     #[derive(Default)]
-    struct FakeLeases(std::sync::Mutex<HashMap<u64, bool>>);
+    struct FakeLeases(
+        std::sync::Mutex<HashMap<u64, bool>>,
+        std::sync::Mutex<Option<[u8; 32]>>,
+    );
 
     impl FakeLeases {
         fn set(&self, lease: u64, over: bool) {
@@ -16106,12 +16195,19 @@ mod tests {
         fn unreadable(&self, lease: u64) {
             self.0.lock().expect("leases lock").remove(&lease);
         }
+        /// The chain that answers from now on; `None` when block 0 cannot be read.
+        fn answer_from(&self, genesis: Option<u8>) {
+            *self.1.lock().expect("genesis lock") = genesis.map(|byte| [byte; 32]);
+        }
     }
 
     #[async_trait]
     impl FinalizedLeases for FakeLeases {
         async fn lease_over(&self, lease_id: u64, _consumer: [u8; 32]) -> Option<bool> {
             self.0.lock().expect("leases lock").get(&lease_id).copied()
+        }
+        async fn genesis(&self) -> Option<[u8; 32]> {
+            *self.1.lock().expect("genesis lock")
         }
     }
 
@@ -16138,6 +16234,7 @@ mod tests {
             leases: Arc<FakeLeases>,
             genesis: u8,
         ) -> DockerExecutor {
+            leases.answer_from(Some(genesis));
             let executor = executor(engine, path, 8)
                 .with_chain_clock(clock)
                 .with_finalized_leases(leases);
@@ -16355,6 +16452,121 @@ mod tests {
         assert_eq!(unused.sweep(3 * WEEK, 3 * WEEK).await, 0);
         assert_eq!(unused.sweep(5 * WEEK, 5 * WEEK).await, 0);
         assert!(unused.exists());
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_is_cut_is_finished_and_the_volume_is_never_mounted_again() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        set(&unused.engine.fail_wipe, true);
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 0);
+        assert!(unused.exists(), "half wiped, as far as anyone knows");
+
+        // Refused at once, and after a restart.
+        let unused = unused.restart(0xaa);
+        unused.leases.set(2, false);
+        let error =
+            Executor::deploy_for_tenant(&unused.executor, mounting(&unused.volume, 2), tenant(1))
+                .await
+                .expect_err("being erased");
+        assert!(error.to_string().contains("is being erased"), "{error}");
+
+        // Finished whatever the chain says now, even when it cannot be read.
+        set(&unused.engine.fail_wipe, false);
+        unused.clock.set(None);
+        let erased = unused
+            .executor
+            .sweep_unused_volumes_at(WALL)
+            .await
+            .expect("sweep");
+        assert_eq!(erased, [docker_volume_name(&unused.volume)]);
+        assert!(!unused.exists());
+        let lifetime = unused
+            .executor
+            .state
+            .volume_lifetime(&docker_volume_name(&unused.volume))
+            .expect("lifetime");
+        assert_eq!(
+            (lifetime.erasing, lifetime.erased),
+            (None, Some(CHAIN + WEEK))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_volume_gone_while_being_erased_is_recorded_as_erased() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        set(&unused.engine.fail_wipe, true);
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 0);
+        // Docker removed it, and the Agent stopped before it could say so.
+        let name = docker_volume_name(&unused.volume);
+        unused.engine.volumes.lock().expect("lock").remove(&name);
+        let unused = unused.restart(0xaa);
+
+        let error =
+            Executor::deploy_for_tenant(&unused.executor, mounting(&unused.volume, 2), tenant(1))
+                .await
+                .expect_err("being erased");
+        assert!(error.to_string().contains("erased"), "{error}");
+        assert!(!unused.exists(), "no empty volume under the old name");
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 1);
+        assert!(unused
+            .executor
+            .state
+            .volume_lifetime(&name)
+            .expect("lifetime")
+            .erased
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_volume_docker_says_is_in_use_is_not_touched() {
+        let unused = Unused::after_lease_one().await;
+        assert_eq!(unused.sweep(0, 0).await, 0);
+        let name = docker_volume_name(&unused.volume);
+        // A container the Agent's records don't know of.
+        unused
+            .engine
+            .volumes_in_use
+            .lock()
+            .expect("lock")
+            .push(name.clone());
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 0);
+        assert!(unused.exists());
+        assert!(unused
+            .engine
+            .removed_volumes
+            .lock()
+            .expect("lock")
+            .is_empty());
+        let lifetime = unused
+            .executor
+            .state
+            .volume_lifetime(&name)
+            .expect("lifetime");
+        assert_eq!(lifetime.erasing, None, "nothing was started");
+
+        unused.engine.volumes_in_use.lock().expect("lock").clear();
+        assert_eq!(unused.sweep(WEEK, WEEK).await, 1);
+    }
+
+    #[tokio::test]
+    async fn another_chain_behind_the_same_address_counts_and_erases_nothing() {
+        let unused = Unused::after_lease_one().await;
+        // The node was started on a new chain while the Agent runs, or block 0 cannot be read.
+        for answering in [Some(0xbb), None] {
+            unused.leases.answer_from(answering);
+            assert_eq!(unused.sweep(0, 0).await, 0);
+            assert_eq!(unused.sweep(2 * WEEK, 2 * WEEK).await, 0);
+        }
+        // Counted on the right chain only, and not erased on another.
+        unused.leases.answer_from(Some(0xaa));
+        assert_eq!(unused.sweep(3 * WEEK, 3 * WEEK).await, 0, "starts here");
+        unused.leases.answer_from(Some(0xbb));
+        assert_eq!(unused.sweep(5 * WEEK, 5 * WEEK).await, 0);
+        assert!(unused.exists());
+        unused.leases.answer_from(Some(0xaa));
+        assert_eq!(unused.sweep(5 * WEEK, 5 * WEEK).await, 1);
     }
 
     #[tokio::test]

@@ -479,10 +479,17 @@ On each Agent:
 - **A new lease** that mounts the volume before the end drops the count. A new one starts when that lease is over.
 - **Nothing is erased on doubt.** No chain reading, a lease the chain does not show, a lease of another account or
   of another chain, or a volume no lease is known to have mounted: the volume is kept. An Agent with `chain_mode:
-  off` erases nothing.
-- **Erasure** is that of §6, and the Agent logs it with the volume, the account and the leases.
-- **After it**, a deployment that names the volume is refused, so that a tenant never gets an empty volume in the
-  place of their data without being told. Deleting the volume frees its name.
+  off` erases nothing. Before it starts a count and before it erases, the Agent reads block 0 again and checks
+  that the chain is the one it started on.
+- **Docker is asked first.** A volume that a container names, or that the Agent's label is not on, is kept.
+- **Erasure** is that of §6, and the Agent logs it with the volume, the account and the leases. That it has begun
+  is stored before the first byte goes. An erasure that is cut, by a restart or by Docker refusing the removal, is
+  finished at a later pass, whatever the leases and the chain say by then.
+- **From the moment it begins**, a deployment that names the volume is refused, so that a tenant never gets an
+  emptied or a partly erased volume in the place of their data without being told. Deleting the volume frees its
+  name.
+- **The customer is told** by `tenantctl` when a lease mounts a volume, when they stop a lease and when they read
+  its status, and in [the volume guide](../guides/volumes.md). The volume API's responses don't say it.
 
 The period is the same for every Portal and is not a setting. On an Agent that is upgraded, a volume whose leases
 are already over starts its seven days at the first pass after the upgrade. The Control Plane is not told of an

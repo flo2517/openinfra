@@ -34,6 +34,10 @@ impl FinalizedLeases for ChainTimeClock {
         let lease = self.0.read_lease(lease_id).await.ok()??;
         over(&lease, consumer, head.number)
     }
+
+    async fn genesis(&self) -> Option<[u8; 32]> {
+        self.0.current_genesis_hash().await.ok()
+    }
 }
 
 fn over(lease: &Lease, consumer: [u8; 32], head: u64) -> Option<bool> {

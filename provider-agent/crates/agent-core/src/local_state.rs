@@ -816,7 +816,12 @@ pub struct VolumeLifetime {
     /// Set while every lease that mounted it is over.
     #[serde(default)]
     pub idle: Option<VolumeDeadline>,
-    /// The finalized chain time (Unix seconds) at which the Agent erased it.
+    /// Set, durably, before the first byte of an erasure goes, to the finalized chain time of the
+    /// decision. From then on the volume is never mounted again, and the erasure is taken up again
+    /// until it is done.
+    #[serde(default)]
+    pub erasing: Option<i64>,
+    /// The same time, once the volume is erased.
     #[serde(default)]
     pub erased: Option<i64>,
 }
