@@ -1,15 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
 	"time"
 
+	"google.golang.org/grpc/credentials"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueconsume"
+	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queuetls"
+	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -337,6 +346,9 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
 	replicas, err := src.replicasFor(pol.replicas)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
@@ -439,6 +451,9 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
 	replicas, err := src.replicasFor(pol.replicas)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
@@ -471,4 +486,57 @@ func markQuorum(recPath string, queueBytes []byte, producer [32]byte) error {
 	}
 	rec.Quorum = true
 	return saveConsumerRecord(recPath, rec)
+}
+
+// replicaDial is the transport for one replica of the confirmed policy.
+type replicaDial func(addr string, provider [32]byte) (credentials.TransportCredentials, error)
+
+// newReplicaDial builds the dialer for a quorum read or ack: TLS off loopback, with the replica's certificate checked
+// under the provider's present key at the finalized head and the policy's replica set, exactly as send checks it.
+func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (replicaDial, error) {
+	endpoints, err := tenantclient.ParseEndpoints(chainURL)
+	if err != nil {
+		return nil, fmt.Errorf("--chain-rpc: %w", err)
+	}
+	if err := checkChainTrust(endpoints, false, os.Stderr); err != nil {
+		return nil, err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return nil, err
+	}
+	reader := queuequorum.RegistrarReader{R: reg}
+	presentKeyAt := func(ctx context.Context, p [32]byte) ([32]byte, error) {
+		head, err := reader.R.ReadHead(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return reader.R.PresentKeyAt(ctx, head, p)
+	}
+	return func(addr string, provider [32]byte) (credentials.TransportCredentials, error) {
+		p := provider
+		return replicaCredentials(addr, queuetls.Expect{
+			Genesis: genesis, ReplicaSet: replicaSet, Provider: &p,
+			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(context.Background(), x) },
+			Now:        time.Now,
+		})
+	}, nil
+}
+
+// setReplicaDial makes the quorum's calls TLS to every replica off loopback, checked as send checks them.
+func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) error {
+	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
+	if err != nil {
+		return err
+	}
+	dial, err := newReplicaDial(src.chainURL, genesis, replicaSet)
+	if err != nil {
+		return err
+	}
+	f.dial = dial
+	return nil
 }
