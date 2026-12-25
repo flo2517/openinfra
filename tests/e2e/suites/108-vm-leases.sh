@@ -70,11 +70,25 @@ dump_isolation() {
   nft list table inet openinfra_isolation 2>&1 | sed 's/^/  /' || true
 }
 
+# no_agent_running: true once no host Agent is left (rows 3b and 4 use it)
+no_agent_running() { ! sudo pgrep -f "agent-cl[i] start" >/dev/null 2>&1; }
+
 # --- row 4: with VMs off and no VMM running, a start removes this host's VM tables -------------
 # A function, so it also runs after a row 2 failure: it needs no VM to have started.
 row4_vms_off() {
 sudo -n pkill -f "agent-cl[i] start" || true
-no_agent_running() { ! sudo pgrep -f "agent-cl[i] start" >/dev/null 2>&1; }
+wait_until 30 2 "the VM host's Agent has stopped" no_agent_running \
+  || fail "row 4: the VM host's Agent did not stop"
+off_dir="$test_dir/off-agent"
+off_provider="$(E2E_AGENT_WRAPPER= OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" \
+  start_provider_agent "$off_dir" 18109)" \
+  || { tail -60 "$off_dir/start.log" >&2 2>/dev/null || true; fail "row 4: the VM-off Agent did not join"; }
+if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
+  sudo -n nft list tables >&2
+  fail "row 4: a VM table is still loaded after a start with VMs off"
+fi
+log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
+}
 
 # --- row 0: the prerequisites of a VM host ------------------------------------------------------
 sudo -n test -w /dev/kvm || fail "row 0: /dev/kvm is not usable by root"
@@ -327,18 +341,5 @@ stop3b_rc=$?
 set -e
 [[ "$stop3b_rc" == "0" ]] || { cat "$test_dir/tenant-stop-3b.out" >&2; fail "row 3b: the stop of lease $lease2 did not complete"; }
 wait_until 300 10 "no VMM is left after lease $lease2" vmm_gone || fail "row 3b: a VMM is still running after the stop"
-
-wait_until 30 2 "the VM host's Agent has stopped" no_agent_running \
-  || fail "row 4: the VM host's Agent did not stop"
-off_dir="$test_dir/off-agent"
-off_provider="$(E2E_AGENT_WRAPPER= OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" \
-  start_provider_agent "$off_dir" 18109)" \
-  || { tail -60 "$off_dir/start.log" >&2 2>/dev/null || true; fail "row 4: the VM-off Agent did not join"; }
-if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
-  sudo -n nft list tables >&2
-  fail "row 4: a VM table is still loaded after a start with VMs off"
-fi
-log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
-}
 
 row4_vms_off
