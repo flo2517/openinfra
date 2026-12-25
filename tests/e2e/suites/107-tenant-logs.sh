@@ -201,7 +201,7 @@ read_logs() {
   lease="$(cat "$test_dir/row1.lease" 2>/dev/null)" || { log "no lease from row 1"; return 1; }
   local record
   record="$(compgen -G "$test_dir/logs-lease-*-$lease.json" | head -n 1)"
-  "$tenantctl" logs --lease "$lease" --record "$record" --chain "$chain" \
+  printf '%s\n' suite-107-passphrase | "$tenantctl" logs --lease "$lease" --record "$record" --chain "$chain" \
     --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
     --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
     "$@" >"$out" 2>&1
@@ -331,7 +331,7 @@ row6_read_with_control_plane_stopped() {
 read_metrics() {
   local lease="$1" out="$2" record
   record="$(compgen -G "$test_dir/logs-lease-*-$lease.json" | head -n 1)"
-  "$tenantctl" logs --lease "$lease" --stream metrics --record "$record" --chain "$chain" \
+  printf '%s\n' suite-107-passphrase | "$tenantctl" logs --lease "$lease" --stream metrics --record "$record" --chain "$chain" \
     --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
     --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
     >"$out" 2>&1
