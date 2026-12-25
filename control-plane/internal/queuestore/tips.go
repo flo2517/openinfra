@@ -249,6 +249,11 @@ func (s *Store) checkTips() error {
 			}
 			return s.markLost()
 		}
+		// An emptied chain whose next segment file is empty or torn: the store holds no record of it, but the
+		// tip record says it was emptied (first = seq + 1). It goes back to its tip, and the file is kept.
+		if c.tipSeq == 0 && c.firstSeq <= 1 && r.first == r.seq+1 && r.seq > 0 {
+			c.firstSeq, c.tipSeq, c.tipHash = r.first, r.seq, r.hash
+		}
 		if c.tipSeq < r.seq {
 			return s.markLost() // the chain is shorter than its tip
 		}
