@@ -3092,7 +3092,12 @@ fn report_carried_signatures(request: &DeployRequest) {
     let carried: Vec<(&[u8], &[u8])> = request
         .image_signatures
         .iter()
-        .map(|sig| (sig.publisher_public_key.as_slice(), sig.signature.as_slice()))
+        .map(|sig| {
+            (
+                sig.publisher_public_key.as_slice(),
+                sig.signature.as_slice(),
+            )
+        })
         .collect();
     for (index, outcome) in agent_core::image_signature::report_signatures(digest, &carried)
         .into_iter()

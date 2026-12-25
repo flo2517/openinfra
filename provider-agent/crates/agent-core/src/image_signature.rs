@@ -108,8 +108,12 @@ impl SignatureReport {
     pub fn label(self) -> &'static str {
         match self {
             Self::Valid => "valid",
-            Self::DoesNotVerify => "does not verify (wrong key, or the digest changed after signing)",
-            Self::UnsupportedKey => "unsupported key (only composite Ed25519 + ML-DSA-65 is accepted)",
+            Self::DoesNotVerify => {
+                "does not verify (wrong key, or the digest changed after signing)"
+            }
+            Self::UnsupportedKey => {
+                "unsupported key (only composite Ed25519 + ML-DSA-65 is accepted)"
+            }
         }
     }
 }
@@ -119,11 +123,13 @@ impl SignatureReport {
 pub fn report_signatures(digest: &str, carried: &[(&[u8], &[u8])]) -> Vec<SignatureReport> {
     carried
         .iter()
-        .map(|(key, signature)| match verify_image_signature(key, digest, signature) {
-            Ok(()) => SignatureReport::Valid,
-            Err(ImageSignatureError::UnsupportedKey) => SignatureReport::UnsupportedKey,
-            Err(_) => SignatureReport::DoesNotVerify,
-        })
+        .map(
+            |(key, signature)| match verify_image_signature(key, digest, signature) {
+                Ok(()) => SignatureReport::Valid,
+                Err(ImageSignatureError::UnsupportedKey) => SignatureReport::UnsupportedKey,
+                Err(_) => SignatureReport::DoesNotVerify,
+            },
+        )
         .collect()
 }
 
@@ -289,5 +295,4 @@ mod cross_language_tests {
             Err(ImageSignatureError::InvalidSignature)
         );
     }
-
 }
