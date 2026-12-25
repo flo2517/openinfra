@@ -66,12 +66,10 @@ func (r *certReloader) reload() error {
 		r.stamp = stamp
 		return fmt.Errorf("certificate file: %w", err)
 	}
-	// the same check as the start, under the provider's present key at the finalized head.
+	// The same check as the start, under the provider's present key at the finalized head. A refusal here
+	// depends on the key and the clock, not on the file alone, so the file is not stamped: it is checked again
+	// on the next period.
 	if err := r.verify(rc); err != nil {
-		if errors.Is(err, errKeyUnread) {
-			return err // not stamped: tried again
-		}
-		r.stamp = stamp
 		return err
 	}
 	leaf, err := queuetls.Leaf(r.signer.PrivateKey(), rc)
@@ -96,12 +94,20 @@ func (r *certReloader) reload() error {
 func certReloadLoop(r *certReloader, every time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	lastRefusal := ""
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			if err := r.reload(); err != nil {
+			err := r.reload()
+			if err == nil {
+				lastRefusal = ""
+				continue
+			}
+			// A refusal is logged when its reason changes, not on every period.
+			if msg := err.Error(); msg != lastRefusal {
+				lastRefusal = msg
 				r.logf("queuenode: certificate renewal refused, keeping the current certificate: %v", err)
 			}
 		}
