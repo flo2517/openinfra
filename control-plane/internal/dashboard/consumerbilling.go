@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,6 +93,57 @@ func (s *Server) acceptedMeteringEpoch(ctx context.Context) (*string, error) {
 	}
 	date := start.UTC().Format(time.RFC3339)
 	return &date, nil
+}
+
+// myWorkloadUsage says, span by span, what was read of one of the caller's
+// workloads (ADR-078 §5): a measured span with its counters, or
+// metering_unavailable with no figure. Another consumer's workload is a 404.
+func (s *Server) myWorkloadUsage(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	user, ok := userFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	if s.metering == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "usage unavailable"})
+		return
+	}
+	workloadID := r.PathValue("workload_id")
+	if _, err := uuid.Parse(workloadID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workload_id must be a UUID"})
+		return
+	}
+	var after uint64
+	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+		parsed, err := strconv.ParseUint(cursor, 10, 63)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cursor must be a next_cursor"})
+			return
+		}
+		after = parsed
+	}
+	limit := boundedQueryInt(r.URL.Query(), "limit", 100, 1, 500)
+	periods, next, err := s.metering.UsageTimelineFor(ctx, user.UserID, workloadID, after, limit, time.Now())
+	if errors.Is(err, metering.ErrWorkloadNotOwned) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "workload not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "usage unavailable"})
+		return
+	}
+	epoch, err := s.acceptedMeteringEpoch(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "usage unavailable"})
+		return
+	}
+	cursor := ""
+	if next > 0 {
+		cursor = strconv.FormatUint(next, 10)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"periods": periods, "next_cursor": cursor, "metering_epoch": epoch})
 }
 
 // myInvoiceLine returns one of the caller's invoice lines. Another consumer's
