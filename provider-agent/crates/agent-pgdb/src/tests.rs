@@ -3797,6 +3797,103 @@ mod caller_tests {
         assert!(setup.complete, "the record completes after the marker");
     }
 
+    /// FS15 (a): the Agent stopped after the placement's record was reserved and before its setup record
+    /// was written. The record holds no container and there is no volume: the placement goes on as a new one.
+    #[tokio::test]
+    async fn fs15_a_a_placement_with_no_setup_record_and_no_volume_is_placed_as_new() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs15-a");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([22u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs15a",
+            LEASE_END,
+            [0x22u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_ok(), "{:?}", first.err());
+        // The crash state: the record is reserved with no container id, and no setup record is written.
+        let id = crate::database_secret_key(database_key(&tenant, "lease-fs15a"));
+        let mut rec = state.workload(&id).unwrap();
+        rec.container_id = None;
+        state.store_workload(&rec).unwrap();
+        state.forget_setup_record(&id).unwrap();
+        // ... and the crash came before the volume was created, so there is none.
+        let volume = super::super::caller::database_volume_name(&id);
+        engine.volumes.lock().unwrap().retain(|v| v != &volume);
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs15a",
+            LEASE_END,
+            [0x22u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "a reserved placement with nothing created is placed again: {:?}",
+            second.err()
+        );
+        assert!(state.workload(&id).unwrap().container_id.is_some());
+    }
+
+    /// FS15 (b): the Agent stopped after the setup completed and before the serving container's id was
+    /// stored. The database is served on the next start, and nothing is refused for ever.
+    #[tokio::test]
+    async fn fs15_b_a_completed_setup_without_a_stored_serving_id_is_served_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs15-b");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([23u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs15b",
+            LEASE_END,
+            [0x23u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_ok(), "{:?}", first.err());
+        let id = crate::database_secret_key(database_key(&tenant, "lease-fs15b"));
+        let mut rec = state.workload(&id).unwrap();
+        rec.container_id = None;
+        state.store_workload(&rec).unwrap();
+        let second = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-fs15b",
+            LEASE_END,
+            [0x23u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "a completed setup with no stored serving id is served: {:?}",
+            second.err()
+        );
+        assert!(state.workload(&id).unwrap().container_id.is_some());
+    }
+
     fn wipes(engine: &FakeEngine) -> usize {
         engine
             .calls

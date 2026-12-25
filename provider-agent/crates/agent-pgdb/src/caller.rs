@@ -274,11 +274,6 @@ pub async fn place_with_material(
             ));
         }
     }
-    // A failed placement is placed again as new when its data is gone; read before the reservation rewrites it.
-    let was_failed = matches!(
-        path.state.workload(&record.workload_id).map(|r| r.phase),
-        Ok(WorkloadPhase::Failed)
-    );
     // a volume that exists for a database no record names is kept; nothing is created over it.
     if path.state.workload(&record.workload_id).is_err()
         && engine
@@ -307,7 +302,6 @@ pub async fn place_with_material(
                 &spec,
                 &record,
                 lease_number(lease_id),
-                was_failed,
             )
             .await?
             {
@@ -463,7 +457,6 @@ async fn recover_unfinished(
     spec: &PgSpec,
     record: &WorkloadRecord,
     lease: u64,
-    was_failed: bool,
 ) -> Result<Recovered, PgError> {
     let state_error = |error: agent_core::local_state::LocalStateError| {
         PgError::Refused(format!("the setup record is not read: {error}"))
@@ -472,6 +465,12 @@ async fn recover_unfinished(
         .volume_exists(&spec.volume_name)
         .await
         .map_err(PgError::Engine)?;
+    // The container id as the Agent stored it. The record passed in is the new one, with no id yet.
+    let stored_container = path
+        .state
+        .workload(&record.workload_id)
+        .map_err(state_error)?
+        .container_id;
     let setup =
         match path
             .state
@@ -479,15 +478,19 @@ async fn recover_unfinished(
             .map_err(state_error)?
         {
             Some(setup) => setup,
-            // A failed placement whose data is gone has nothing to keep: it is placed again as new.
-            None if was_failed && !volume_present => return Ok(Recovered::Fresh),
+            // FS15 (a): no setup record and no volume, and no serving container stored: nothing was
+            // created for this database, so the placement goes on as a new one. A failed placement whose
+            // data is gone is placed again the same way.
+            None if !volume_present && stored_container.is_none() => return Ok(Recovered::Fresh),
             None if volume_present => return Err(PgError::Refused(
                 "a volume exists for this database and no setup record names it: kept, not wiped"
                     .into(),
             )),
             None => return Err(PgError::AlreadyPlaced),
         };
-    if setup.complete {
+    // FS15 (b): a completed setup whose serving container id was never stored goes on to the
+    // marker check and the serve below. A stored id means the database is already served.
+    if setup.complete && stored_container.is_some() {
         return Err(PgError::AlreadyPlaced);
     }
     let marker_read = if volume_present {
@@ -547,6 +550,17 @@ async fn recover_unfinished(
                 .map_err(PgError::Engine)?;
             let run_as = crate::database_run_as(engine, &spec.image).await?;
             let serving = crate::container_spec(spec, secrets_dir, &network, &run_as);
+            // FS15 (b): a serving container of this name left by an earlier serve that never stored its id
+            // would refuse the create for ever, so it is removed first.
+            for found in engine
+                .database_setup_containers()
+                .await
+                .map_err(PgError::Engine)?
+            {
+                if found.name == serving.name {
+                    engine.remove(&found.id).await.map_err(PgError::Engine)?;
+                }
+            }
             let container_id = engine.create(&serving).await.map_err(PgError::Engine)?;
             Ok(Recovered::Served(PgInstance {
                 container_id,
