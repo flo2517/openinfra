@@ -103,3 +103,70 @@ func TestAnUnusableListServesNothing(t *testing.T) {
 		t.Fatalf("a stale list must not serve a statement: %v", err)
 	}
 }
+
+// A rotated provider keeps one place in the store, and a full store gives up its expired statements first.
+func TestAFullStoreGivesUpExpiredStatementsAndAccountsKeepOnePlace(t *testing.T) {
+	now := uint64(1000)
+	k, ed, s := signerFixture(t, func() uint64 { return now })
+	if err := s.Put(enc(t, k, ed, 900, 1500), ed); err != nil {
+		t.Fatal(err)
+	}
+	// The account now signs with another key: its statement takes the old one's place, though issued earlier.
+	next, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nextEd [32]byte
+	copy(nextEd[:], next.PublicKey()[:32])
+	entry := s.endpoints.providers[ed]
+	entry.Present, entry.Rotations = nextEd, entry.Rotations+1
+	s.endpoints.providers[ed] = entry
+	s.endpoints.presentOf = map[[32]byte][32]byte{nextEd: ed}
+	if err := s.Put(enc(t, k, ed, 950, 1500), ed); err == nil {
+		t.Fatal("a statement under the old key must be refused")
+	}
+	if _, err := s.Get(nextEd); !errors.Is(err, ErrSignerNotServed) {
+		t.Fatalf("the old key's statement must not be served for the new key: %v", err)
+	}
+	if err := s.Put(enc(t, next, ed, 890, 1500), nextEd); err != nil || len(s.held) != 1 {
+		t.Fatalf("the new key's statement must take the account's place: %v, %d held", err, len(s.held))
+	}
+	delete(s.held, ed)
+	for i := range MaxSignerStatements {
+		s.held[[32]byte{1, byte(i), byte(i >> 8)}] = heldStatement{expires: 1001}
+	}
+	wire := enc(t, next, ed, 890, 1500)
+	if err := s.Put(wire, nextEd); !errors.Is(err, ErrSignerFull) {
+		t.Fatalf("a store full of valid statements refuses: %v", err)
+	}
+	now = 1001
+	if err := s.Put(wire, nextEd); err != nil || len(s.held) != 1 {
+		t.Fatalf("expired statements must make room: %v, %d held", err, len(s.held))
+	}
+}
+
+// A provider that stops enforcing replaces its valid statement with one that says so.
+func TestAStatementCanBeTakenBack(t *testing.T) {
+	now := uint64(1000)
+	k, ed, s := signerFixture(t, func() uint64 { return now })
+	if err := s.Put(enc(t, k, ed, 900, 1500), ed); err != nil {
+		t.Fatal(err)
+	}
+	no, err := signerstatement.Encode(k, signerstatement.Statement{
+		Genesis: epGenesis, Account: ed, PolicyVersion: signerstatement.PolicyVersion, Issued: 950, Expires: 1500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(no, ed); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := signerstatement.Verify(ed[:], epGenesis, ed, now, got)
+	if err != nil || st.Enforces {
+		t.Fatalf("the reader must see that the provider no longer enforces: %+v, %v", st, err)
+	}
+}

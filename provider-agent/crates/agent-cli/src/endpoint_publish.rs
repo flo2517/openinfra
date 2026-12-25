@@ -229,6 +229,17 @@ fn read_last_signed(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Whether a record signed at `signed_at` is `sign_again` seconds old or more.
+fn sign_again_due(sign_again: Option<u64>, signed_at: Option<u64>, now: u64) -> bool {
+    matches!((sign_again, signed_at), (Some(age), Some(at)) if now.saturating_sub(at) >= age)
+}
+
+/// Whether this Agent signed a statement at most `lifetime` seconds ago, by the publisher's saved
+/// signed_at: such a statement may still be served.
+pub fn signed_within(state_path: &Path, lifetime: u64) -> bool {
+    read_last_signed(state_path).is_some_and(|at| unix_now().saturating_sub(at) < lifetime)
+}
+
 /// Saves the signed_at through a temporary file beside it, so a crash leaves the
 /// old value or the new one, never a torn one (PB6: the name is `<path>.tmp`).
 fn write_last_signed(path: &Path, signed_at: u64) -> Result<()> {
@@ -350,7 +361,14 @@ pub fn spawn<G, Fut>(
         )?;
         Ok((format!("/endpoint-records/{}", hex::encode(provider)), wire))
     };
-    publish_records("endpoint", settings.targets, state_path, genesis, sign);
+    publish_records(
+        "endpoint",
+        settings.targets,
+        state_path,
+        None,
+        genesis,
+        sign,
+    );
 }
 
 /// Publishes the storage node record of ADR-068 Amendment 3 to the same
@@ -379,18 +397,20 @@ pub fn spawn_storage<G, Fut>(
         };
         Ok((path.clone(), record.sign(&key)?))
     };
-    publish_records("storage", settings.targets, state_path, genesis, sign);
+    publish_records("storage", settings.targets, state_path, None, genesis, sign);
 }
 
 /// Publishes the signer statement of ADR-052 amendment 2 to the same mailboxes, as `spawn_storage`
 /// does the storage record. Only started when the provider enforces image signers: a provider that
-/// does not enforce publishes nothing. Each statement lives `PUBLISH_LIFETIME_SECS`, and the
-/// publisher's own refresh keeps a fresh one in place.
+/// does not enforce publishes nothing, or takes back a statement that is still valid (`enforces`
+/// false). Each statement lives `PUBLISH_LIFETIME_SECS` and is signed again at half of it, so a
+/// mailbox always holds one that is in force.
 pub fn spawn_signer<G, Fut>(
     settings: Settings,
     composite: agent_core::composite::CompositeKeyPair,
     ed25519: [u8; 32],
     account: [u8; 32],
+    enforces: bool,
     state_path: PathBuf,
     genesis: G,
 ) where
@@ -403,23 +423,33 @@ pub fn spawn_signer<G, Fut>(
             genesis: chain_genesis,
             account,
             policy_version: agent_core::signer_statement::POLICY_VERSION,
-            issued: signed_at,
+            // A reader refuses a statement issued after its own time: leave room for clocks that differ.
+            issued: signed_at.saturating_sub(MAX_FUTURE_SKEW_SECS),
             expires: signed_at + agent_core::signer_statement::PUBLISH_LIFETIME_SECS,
-            enforces: true,
+            enforces,
         };
         let wire = agent_core::signer_statement::sign_statement(&composite, &statement)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok((path.clone(), wire))
     };
-    publish_records("signer", settings.targets, state_path, genesis, sign);
+    publish_records(
+        "signer",
+        settings.targets,
+        state_path,
+        Some(agent_core::signer_statement::PUBLISH_LIFETIME_SECS / 2),
+        genesis,
+        sign,
+    );
 }
 
 /// The publisher itself: `sign` gives the path on a mailbox and the signed
-/// bytes of a record of this `kind`, for a genesis and a `signed_at`.
+/// bytes of a record of this `kind`, for a genesis and a `signed_at`. `sign_again` is for a record
+/// that lives less than an endpoint record: how old it may get before a new one is signed.
 fn publish_records<G, Fut, S>(
     kind: &'static str,
     targets: Vec<Target>,
     state_path: PathBuf,
+    sign_again: Option<u64>,
     genesis: G,
     sign: S,
 ) where
@@ -442,8 +472,9 @@ fn publish_records<G, Fut, S>(
                 held.as_ref()
                     .and_then(|h| h.mailboxes.iter().map(|m| m.accepted).min().flatten()),
                 now,
-                // The served key is fixed for this process (PB2): a change needs a restart.
-                false,
+                // The served key is fixed for this process (PB2): a change needs a restart. A
+                // short-lived record is signed again on its own, shorter rule.
+                sign_again_due(sign_again, held.as_ref().map(|h| h.signed_at), now),
             );
             if action == PublishAction::Wait {
                 continue;
@@ -595,6 +626,36 @@ mod tests {
             let _ = seen_tx.send(request);
         });
         (port, seen_rx)
+    }
+
+    #[test]
+    fn a_short_lived_record_is_signed_again_before_it_expires() {
+        let life = agent_core::signer_statement::PUBLISH_LIFETIME_SECS;
+        let again = Some(life / 2);
+        assert!(!sign_again_due(again, None, 5000));
+        assert!(!sign_again_due(again, Some(5000), 5000 + life / 2 - 1));
+        assert!(sign_again_due(again, Some(5000), 5000 + life / 2));
+        assert!(!sign_again_due(None, Some(5000), 5000 + life));
+        assert_eq!(
+            publisher::next_action(
+                Some(5000),
+                Some(5000 + life / 2 - 1),
+                5000 + life / 2,
+                sign_again_due(again, Some(5000), 5000 + life / 2)
+            ),
+            PublishAction::Sign
+        );
+    }
+
+    #[test]
+    fn only_a_statement_that_may_still_be_served_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer-signed-at");
+        assert!(!signed_within(&path, 1800), "never published");
+        write_last_signed(&path, unix_now() - 60).unwrap();
+        assert!(signed_within(&path, 1800));
+        write_last_signed(&path, unix_now() - 1800).unwrap();
+        assert!(!signed_within(&path, 1800), "it has expired");
     }
 
     /// ADR-049 Amendment 6: after a rotation the identity seed holds the new

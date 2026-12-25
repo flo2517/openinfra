@@ -17,14 +17,14 @@ import (
 //	PUT /signer-statements/{provider_public_key_hex}   body: the signed statement
 //	GET /signer-statements/{provider_public_key_hex}   body: the newest unexpired statement
 //
-// It follows the endpoint record route: one statement per provider key, admitted only for a key the
-// provider list has in force, refused before storage unless its signature verifies under that key, and
+// It follows the endpoint record route: one statement per provider account, admitted only for the
+// key the provider list has in force, refused before storage unless its signature verifies under that key, and
 // it shares the endpoint route's per-source PUT budget. A newer issued replaces the held one; an older
 // or equal one is refused (409), except that the identical bytes again are accepted (204). An expired
 // statement is never served, so a reader sees "does not enforce" instead of a stale yes.
 const (
 	signerStatementsPathBase = "/signer-statements/"
-	// MaxSignerStatements bounds the store: one statement per provider key.
+	// MaxSignerStatements bounds the store: one statement per provider account.
 	MaxSignerStatements = 4096
 )
 
@@ -36,12 +36,13 @@ var (
 )
 
 type heldStatement struct {
+	signer  [32]byte
 	wire    []byte
 	issued  uint64
 	expires uint64
 }
 
-// SignerStatementStore keeps the newest signer statement per provider key.
+// SignerStatementStore keeps the newest signer statement per provider account.
 type SignerStatementStore struct {
 	mu        sync.Mutex
 	genesis   [32]byte
@@ -69,23 +70,34 @@ func (s *SignerStatementStore) Put(wire []byte, key [32]byte) error {
 	if err != nil {
 		return err
 	}
-	st, err := signerstatement.Verify(key[:], s.genesis, account, s.now(), wire)
+	now := s.now()
+	st, err := signerstatement.Verify(key[:], s.genesis, account, now, wire)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if held, ok := s.held[key]; ok {
+	held, ok := s.held[account]
+	if ok && held.signer == key {
 		if held.issued == st.Issued && bytes.Equal(held.wire, wire) {
 			return nil
 		}
 		if st.Issued <= held.issued {
 			return ErrSignerStale
 		}
-	} else if len(s.held) >= MaxSignerStatements {
-		return ErrSignerFull
 	}
-	s.held[key] = heldStatement{wire: append([]byte(nil), wire...), issued: st.Issued, expires: st.Expires}
+	if !ok && len(s.held) >= MaxSignerStatements {
+		// A full store first gives up its expired statements, as the endpoint store does.
+		for other, old := range s.held {
+			if now >= old.expires {
+				delete(s.held, other)
+			}
+		}
+		if len(s.held) >= MaxSignerStatements {
+			return ErrSignerFull
+		}
+	}
+	s.held[account] = heldStatement{signer: key, wire: append([]byte(nil), wire...), issued: st.Issued, expires: st.Expires}
 	return nil
 }
 
@@ -94,13 +106,14 @@ func (s *SignerStatementStore) Get(key [32]byte) ([]byte, error) {
 	if !s.endpoints.ListUsable() {
 		return nil, ErrRegistryDown
 	}
-	if _, err := s.endpoints.AdmitKey(key); err != nil {
+	account, err := s.endpoints.AdmitKey(key)
+	if err != nil {
 		return nil, ErrSignerNotServed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	held, ok := s.held[key]
-	if !ok || s.now() >= held.expires {
+	held, ok := s.held[account]
+	if !ok || held.signer != key || s.now() >= held.expires {
 		return nil, ErrSignerNotServed
 	}
 	return append([]byte(nil), held.wire...), nil
@@ -172,7 +185,7 @@ func writeSignerError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusInsufficientStorage, err.Error())
 	case errors.Is(err, ErrTooManyPuts):
 		writeError(w, http.StatusTooManyRequests, err.Error())
-	case errors.Is(err, signerstatement.ErrSig), errors.Is(err, ErrProviderUnknown), errors.Is(err, ErrProviderNotLive):
+	case errors.Is(err, signerstatement.ErrSig), errors.Is(err, signerstatement.ErrKey), errors.Is(err, ErrProviderUnknown), errors.Is(err, ErrProviderNotLive):
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, signerstatement.ErrBinding), errors.Is(err, signerstatement.ErrVersion),
 		errors.Is(err, signerstatement.ErrLifetime), errors.Is(err, signerstatement.ErrExpired),

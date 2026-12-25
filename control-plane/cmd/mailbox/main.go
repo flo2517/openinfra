@@ -128,6 +128,10 @@ func run(args []string) error {
 		return errors.New("--tls-cert and --tls-key need --tls-listen: nothing would be served over TLS")
 	}
 
+	if *signerStatements && !*endpointRecords {
+		return errors.New("--signer-statements needs --endpoint-records: it admits the same provider keys")
+	}
+
 	logger := slog.Default()
 	rpc, err := blockchainbridge.NewRPCClient(*chainEndpoint, &http.Client{Timeout: 10 * time.Second})
 	if err != nil {
