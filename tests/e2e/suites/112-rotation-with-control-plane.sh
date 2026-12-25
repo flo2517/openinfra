@@ -194,7 +194,11 @@ log "$rotate_out"
 launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "the Agent did not start after the rotation"
 wait_until 300 3 "the Agent to join again by itself and have its heartbeat accepted" \
   bash -c "grep -q 'joining again' '$agent_dir/start.log' && grep -q 'heartbeat accepted' '$agent_dir/start.log'" \
-  || fail "the rotated Agent did not join again and get a heartbeat accepted (see $agent_dir/start.log)"
+  || { echo "the rotated Agent's log, join and heartbeat lines:" >&2
+       grep -iE 'join|heartbeat|refus|reject|error|warn|key|certificate' "$agent_dir/start.log" | tail -n 60 >&2 || true
+       echo "the rotated Agent's log, last 120 lines:" >&2
+       tail -n 120 "$agent_dir/start.log" >&2 || true
+       fail "the rotated Agent did not join again and get a heartbeat accepted (see $agent_dir/start.log)"; }
 log "the rotated Agent joined again by itself and its heartbeat is accepted"
 
 # -- 5. the lease from before the rotation is still followed ------------------------
