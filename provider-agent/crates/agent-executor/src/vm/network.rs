@@ -85,7 +85,7 @@ impl VmSubnet {
         })
     }
 
-    /// VH12: true for one of the Agent's own VM taps (the name a VM key gives) whose network lies
+    /// true for one of the Agent's own VM taps (the name a VM key gives) whose network lies
     /// inside this subnet, which is the only place such a tap can be.
     fn holds_own_tap(&self, name: &str, network: Ipv4Addr, prefix: u8) -> bool {
         super::cloud_hypervisor::is_vm_key(name)
@@ -176,7 +176,7 @@ pub fn host_ipv4_networks() -> Result<Vec<(Ipv4Addr, u8)>, ExecutorError> {
         .collect())
 }
 
-/// VH12: the host's networks, except the Agent's own VM taps inside `subnet`. A tap outlives the
+/// the host's networks, except the Agent's own VM taps inside `subnet`. A tap outlives the
 /// Agent that made it, so a restarted Agent finds its own taps in the subnet they were cut from.
 pub fn host_ipv4_networks_outside_own_taps(
     subnet: &VmSubnet,

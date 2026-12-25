@@ -104,7 +104,7 @@ pub fn create_new_no_follow(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// fchown and fchmod on an open file or folder: the hand-off by descriptor (VH10).
+/// fchown and fchmod on an open file or folder: the hand-off by descriptor.
 pub fn hand_over_fd(file: &File, uid: u32, gid: u32, mode: u32) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd as _;
     let fd = file.as_raw_fd();

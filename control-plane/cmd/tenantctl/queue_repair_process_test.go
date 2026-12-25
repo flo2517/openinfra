@@ -334,8 +334,8 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	// Receive and ack through the quorum, from the same replicas file as the send: each replica is asked with its
 	// own lease. The consumer is the wallet's account (listed in the policy) and opens the entry with its key pair.
 	producerShort := compositesig.ShortID(prodPub)
-	quorumArgs := []string{"--wallet", wallet, "--agent", "127.0.0.1:1", "--genesis-hex", h(genesis[:]),
-		"--provider-hex", h(accounts[0][:]), "--queue-id-hex", h(b.QueueID),
+	// With --replicas-file the file names each replica's address, provider and lease: no --agent or --provider-hex.
+	quorumArgs := []string{"--wallet", wallet, "--genesis-hex", h(genesis[:]), "--queue-id-hex", h(b.QueueID),
 		"--producer-hex", h(producerShort[:]), "--bundle", bundle, "--chain-rpc", srv.URL, "--replicas-file", replicasPath}
 	var recv bytes.Buffer
 	if err := runQueueReceive(append(append([]string{}, quorumArgs...),
