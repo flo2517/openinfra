@@ -1668,6 +1668,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // ADR-077 storage source inputs, taken before the verifier and identity move below.
     let layer_verifier = chain_verifier.clone();
     let layer_seed = identity_manager.ed25519_seed();
+    let image_layers_folder = image_layers_dir.clone();
     let image_layers =
         start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
     // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
@@ -2169,6 +2170,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
+        }
+        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed.
+        if image_layers.is_none() {
+            let freed = executor
+                .free_layers_left_by_switch_off(&image_layers_folder)
+                .await;
+            if freed > 0 {
+                info!(
+                    freed,
+                    "image layers are off: freed the layers kept while they were on"
+                );
+            }
         }
         // IL40 fallback: a Docker disk below floor + four ordinary pulls + one image is a warning, not a refusal.
         if let Some(needed) = executor
