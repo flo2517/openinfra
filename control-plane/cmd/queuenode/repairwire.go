@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
+	"github.com/openinfra/network/internal/queuetls"
 )
 
 // repairWiring is what a repairer needs from the program: the replica sets from the owners'
@@ -29,6 +31,10 @@ type repairWiring struct {
 	presentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 	head       func() (uint64, error)
 	clients    map[[32]byte]*queuenode.GRPCPeer
+	// tlsLeaf and tlsSet are the node's TLS material for peers off loopback (ADR-084 Amendment 3): the leaf
+	// the node presents, and the union of the replica sets its bundles name. Nil when the node has no key.
+	tlsLeaf *tls.Certificate
+	tlsSet  [][32]byte
 }
 
 // parsePeers reads --repair-peer flags: provider_hex=host:port.
@@ -43,10 +49,8 @@ func parsePeers(list []string) (map[[32]byte]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("--repair-peer %q: %w", v, err)
 		}
-		// QG104: until TLS is in (ADR-084 amendment 3), a peer must be on a local address.
-		if !localAddress(addr) {
-			return nil, fmt.Errorf("--repair-peer %q: the address is not local; repair over the network waits for TLS (ADR-084 amendment 3)", v)
-		}
+		// A peer off loopback is reached over TLS 1.3 only (ADR-084 Amendment 3); repairer() refuses it without
+		// the node's TLS material.
 		out[p] = addr
 	}
 	return out, nil
@@ -104,7 +108,22 @@ func (w *repairWiring) client(p [32]byte, addr string) (*queuenode.GRPCPeer, err
 	if c, ok := w.clients[p]; ok {
 		return c, nil
 	}
-	c, err := queuenode.DialGRPCPeer(addr, p, w.signer.PrivateKey(), w.genesis)
+	var c *queuenode.GRPCPeer
+	var err error
+	if localAddress(addr) {
+		c, err = queuenode.DialGRPCPeer(addr, p, w.signer.PrivateKey(), w.genesis)
+	} else {
+		if w.tlsLeaf == nil {
+			return nil, fmt.Errorf("repair peer %s: an address off loopback needs the node's key and replica certificate (TLS)", addr)
+		}
+		pp := p
+		creds := queuetls.NewCredentials(w.tlsLeaf, queuetls.Expect{
+			Genesis: w.genesis, ReplicaSet: w.tlsSet, Provider: &pp,
+			PresentKey: func(k [32]byte) ([32]byte, error) { return w.presentKey(context.Background(), k) },
+			Now:        time.Now,
+		}, 0)
+		c, err = queuenode.DialGRPCPeerTLS(addr, p, w.signer.PrivateKey(), w.genesis, creds)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -143,4 +162,39 @@ func localAddress(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// nodeTLS builds the node's TLS material from its node key and replica certificate (ADR-084 Amendment 3):
+// the listener's configuration, the leaf the node presents to other replicas, and the union of the
+// replica sets its bundles name. The handshake checks a peer's replica certificate against that union;
+// the repair handler still checks the queue's own set per call. Nil values when there is no key.
+func nodeTLS(signer *queuereplica.NodeSigner, certRaw []byte, genesis [32]byte, bundles map[string]*queueregistry.Bundle,
+	presentKey func(context.Context, [32]byte) ([32]byte, error)) (*tls.Config, *tls.Certificate, [][32]byte, error) {
+	if signer == nil || len(certRaw) == 0 {
+		return nil, nil, nil, nil
+	}
+	rc, err := queuereplica.ParseCertificate(certRaw)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("--certificate-file: %w", err)
+	}
+	leaf, err := queuetls.Leaf(signer.PrivateKey(), rc)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var set [][32]byte
+	seen := map[[32]byte]bool{}
+	for _, b := range bundles {
+		for _, p := range b.Replicas {
+			if !seen[p] {
+				seen[p] = true
+				set = append(set, p)
+			}
+		}
+	}
+	e := queuetls.Expect{
+		Genesis: genesis, ReplicaSet: set,
+		PresentKey: func(p [32]byte) ([32]byte, error) { return presentKey(context.Background(), p) },
+		Now:        time.Now,
+	}
+	return queuetls.ServerConfig(leaf, e), &leaf, set, nil
 }

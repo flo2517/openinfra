@@ -23,6 +23,7 @@ package queuenode
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -90,10 +91,13 @@ type LeaseChecker interface {
 type Config struct {
 	// Enabled must be true for Start to bind anything (E6).
 	Enabled bool
-	// ListenAddr must be a loopback address such as 127.0.0.1:0.
+	// ListenAddr is a loopback address such as 127.0.0.1:0, served in plain TCP. Any other address needs TLS
+	// (ADR-084 Amendment 3): TLS must then be set.
 	ListenAddr string
-	Store      *queuestore.Store
-	Leases     LeaseChecker
+	// TLS is the listener's TLS 1.3 configuration (queuetls.ServerConfig). Nil on loopback.
+	TLS    *tls.Config
+	Store  *queuestore.Store
+	Leases LeaseChecker
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -278,7 +282,7 @@ func New(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("queuenode: listen address: %w", err)
 	}
 	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
+	if (ip == nil || !ip.IsLoopback()) && cfg.TLS == nil {
 		return nil, ErrNotLoopback
 	}
 	if cfg.ReplayDir == "" {
@@ -303,6 +307,11 @@ func (n *Node) Start() error {
 	ln, err := net.Listen("tcp", n.cfg.ListenAddr)
 	if err != nil {
 		return err
+	}
+	// Plain TCP on loopback, TLS 1.3 everywhere else (ADR-084 Amendment 3). A node given TLS material
+	// serves it only off loopback, so local tools and tests keep their plain connection.
+	if n.cfg.TLS != nil && !loopbackListen(n.cfg.ListenAddr) {
+		ln = tls.NewListener(ln, n.cfg.TLS)
 	}
 	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
 	srv.RegisterService(n.serviceDesc(), n)
@@ -792,4 +801,14 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
 	return &queuev1.DeadLettersResponse{Sequences: n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account)}, nil
+}
+
+// loopbackListen reports whether addr is a loopback address (plain TCP is allowed there).
+func loopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
