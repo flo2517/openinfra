@@ -30,6 +30,10 @@ test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 E2E_BIN_DIR="${E2E_BIN_DIR:-$(mktemp -d)}"
 export E2E_BIN_DIR
+# The managed database switch needs CAP_CHOWN for the Agent (it hands a server key to the image's user), and the
+# runner is not root: give the Agent binary that one capability, as suite 93's runner allows with sudo.
+sudo setcap cap_chown+ep "$E2E_BIN_DIR/agent-cli" || fail "cannot give the Agent CAP_CHOWN (managed databases need it)"
+getcap "$E2E_BIN_DIR/agent-cli" | grep -q cap_chown || fail "the Agent binary does not carry CAP_CHOWN"
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
 tenantctl="$E2E_BIN_DIR/tenantctl"
