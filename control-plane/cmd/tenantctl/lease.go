@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
@@ -80,6 +81,12 @@ func runStatus(args []string) error {
 	fmt.Printf("provider:     %x\n", lease.Provider)
 	fmt.Printf("start_block:  %d\n", lease.Start)
 	fmt.Printf("end_block:    %d\n", lease.End)
+	if lease.State == 0 {
+		// A lease that has not started: say what it means and the free way out, from the chain.
+		if state, err := blockchainbridge.ReadUnstartedLease(ctx, client.RPC(), *leaseID); err == nil {
+			printNotStartedAdvice(state, *leaseID, *chainRPC)
+		}
+	}
 	return nil
 }
 

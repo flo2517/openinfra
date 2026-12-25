@@ -162,7 +162,7 @@ func (c *gatedConn) Close() error {
 
 func sourceOf(c net.Conn) string {
 	if a, ok := c.RemoteAddr().(*net.TCPAddr); ok {
-		return a.IP.String()
+		return sourceKey(a.IP)
 	}
 	return c.RemoteAddr().String()
 }

@@ -72,6 +72,8 @@ type Request struct {
 	ExpiresAt uint64 // unix seconds
 	BodyHash  [32]byte
 	Signature []byte // scheme tag || signature
+	// Source is the caller's address as the server saw it. The server sets it; it is not signed or read from the wire.
+	Source string
 }
 
 func validMethod(method string) error {
