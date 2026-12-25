@@ -1845,7 +1845,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 .ok()
                 .as_deref(),
         );
-        if switch {
+        // ADR-058: the maintenance also runs for a held database with the switch off (fail closed on a read error).
+        let held = local_state.workloads().map_or(true, |records| {
+            records
+                .iter()
+                .any(|record| record.workload_id.starts_with("pgdb-"))
+        }) || local_state.volume_retentions().map_or(true, |entries| {
+            entries.iter().any(|(id, _)| id.starts_with("pgdb-"))
+        });
+        if agent_pgdb::epoch_source::database_maintenance_runs(switch, held) {
             match verifier.signing_genesis_hash().await {
                 Ok(genesis) => {
                     let _timer = agent_pgdb::epoch_source::start_epoch_timer(
@@ -7613,10 +7621,34 @@ async fn managed_database_admission(
     // to start and names what is missing, so databases are never on half-configured.
     let missing = database_prerequisites_missing(&settings.secrets_dir).await;
     if !missing.is_empty() {
-        anyhow::bail!(
-            "managed databases are on, but {} missing: turn the switch off or fix it",
+        warn!(
+            "managed databases are on, but {} missing: new databases are refused until it is back",
             missing.join(", ")
         );
+    }
+    let gate = Arc::new(agent_pgdb::epoch_source::PrerequisiteGate::new(missing));
+    // The check is repeated, so new databases open by themselves once what is missing is back.
+    {
+        let gate = Arc::clone(&gate);
+        let secrets_dir = settings.secrets_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let missing = database_prerequisites_missing(&secrets_dir).await;
+                match gate.update(missing) {
+                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
+                        "new managed databases are refused: {} missing",
+                        names.join(", ")
+                    ),
+                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
+                        info!("new managed databases are accepted again")
+                    }
+                    None => {}
+                }
+            }
+        });
     }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
@@ -7711,7 +7743,10 @@ async fn managed_database_admission(
             }
         }
     });
-    Ok(admission)
+    Ok(Arc::new(agent_pgdb::epoch_source::GatedAdmission {
+        inner: admission,
+        gate,
+    }))
 }
 
 #[cfg(test)]

@@ -109,6 +109,12 @@ pub trait DatabaseAdmission: Send + Sync {
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
     /// is stopped and its volume is removed, or it is refused if it cannot be undone.
     async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
+
+    /// Whether new databases are accepted now (ADR-058: a missing prerequisite closes it). Only new
+    /// placements look at this; databases already held keep their admit, withdraw and erase paths.
+    fn accepting_new(&self) -> bool {
+        true
+    }
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
@@ -131,6 +137,11 @@ pub async fn decide_database_block(
         (None, Some(_)) => Err(
             "this spec carries a managed database block (ADR-058): the database path is not \
              enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+        (Some(admission), Some(_)) if !admission.accepting_new() => Err(
+            "new managed databases are refused while a prerequisite is missing (ADR-058): nothing \
+             was created"
                 .into(),
         ),
         (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await.map(Some),
