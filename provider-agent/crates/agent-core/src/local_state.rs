@@ -99,6 +99,9 @@ const CREATED_TREE: &str = "database-container-created-v1";
 /// The mesh role of a container, from the signed spec at its deploy (ADR-058 Amendment 6, point 6). Key = workload id;
 /// value = one byte (see `MeshRoleRecord`). A record without a value predates the role.
 const MESH_ROLE_TREE: &str = "mesh-role-v1";
+/// A managed database whose first start completed on this Agent. Key = workload id. Read from disk each pass,
+/// so a restarted Agent keeps the flag and its server stays ready only if this record is there.
+const DATABASE_STARTED_TREE: &str = "database-started-v1";
 /// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
 const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
@@ -804,6 +807,7 @@ pub struct LocalState {
     retention: sled::Tree,
     created: sled::Tree,
     mesh_roles: sled::Tree,
+    database_started: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
@@ -850,6 +854,7 @@ impl LocalState {
         let retention = database.open_tree(RETENTION_TREE)?;
         let created = database.open_tree(CREATED_TREE)?;
         let mesh_roles = database.open_tree(MESH_ROLE_TREE)?;
+        let database_started = database.open_tree(DATABASE_STARTED_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
@@ -882,6 +887,7 @@ impl LocalState {
             retention,
             created,
             mesh_roles,
+            database_started,
             unowned,
             gate_stops,
             group_claims,
@@ -2136,6 +2142,23 @@ impl LocalState {
             .insert(workload_id.as_bytes(), &[role.byte()][..])?;
         self.mesh_roles.flush()?;
         Ok(())
+    }
+
+    /// Records that a managed database's first start completed.
+    pub fn note_database_started(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.database_started
+            .insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.database_started.flush()?;
+        Ok(())
+    }
+
+    /// Whether a managed database's first start completed on this Agent, as the disk holds it now.
+    pub fn database_started(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        match self.database_started.get(workload_id.as_bytes())? {
+            None => Ok(false),
+            Some(bytes) if bytes.as_ref() == [1u8] => Ok(true),
+            Some(_) => Err(LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
     }
 
     /// The stored mesh role. `Ok(None)` for a record written before roles existed; `Err` when the stored
@@ -4580,5 +4603,46 @@ mod end_retention_tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         )
+    }
+}
+
+#[cfg(test)]
+mod mesh_role_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_role_and_the_first_start_survive_a_reopen() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "0b5e3f2a-0000-4000-8000-000000000042";
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            assert_eq!(state.mesh_role(id).expect("read"), None);
+            assert!(!state.database_started(id).expect("read"));
+            state
+                .set_mesh_role(id, MeshRoleRecord::DatabaseServer)
+                .expect("write role");
+            state.note_database_started(id).expect("note start");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen state");
+        assert_eq!(
+            state.mesh_role(id).expect("read"),
+            Some(MeshRoleRecord::DatabaseServer)
+        );
+        assert!(state.database_started(id).expect("read"));
+    }
+
+    #[test]
+    fn an_unreadable_stored_role_is_an_error_not_a_role() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "0b5e3f2a-0000-4000-8000-000000000043";
+        let state = LocalState::open(directory.path()).expect("open state");
+        state
+            .mesh_roles
+            .insert(id.as_bytes(), &[9u8][..])
+            .expect("insert");
+        assert!(matches!(
+            state.mesh_role(id),
+            Err(LocalStateError::CorruptMeshRole(_))
+        ));
     }
 }

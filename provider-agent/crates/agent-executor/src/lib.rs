@@ -4993,6 +4993,18 @@ impl DockerExecutor {
         }
     }
 
+    /// Records the mesh role of a deploy, from its signed spec: a managed database (field 19) or an ordinary workload
+    /// (ADR-058 Amendment 6, point 6).
+    fn record_mesh_role(&self, request: &DeployRequest, workload_id: &str) -> Result<()> {
+        let role = if request.database.is_some() {
+            agent_core::local_state::MeshRoleRecord::DatabaseServer
+        } else {
+            agent_core::local_state::MeshRoleRecord::Workload
+        };
+        self.state.set_mesh_role(workload_id, role)?;
+        Ok(())
+    }
+
     fn deployment(
         &self,
         request: &DeployRequest,
@@ -5961,6 +5973,7 @@ impl DockerExecutor {
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.record_mesh_role(&request, &candidate.workload_id)?;
         let mut record = self.state.workload(&candidate.workload_id)?;
         // One workload is one tenant's: its network is never another's.
         if record
@@ -6273,6 +6286,9 @@ impl DockerExecutor {
         }
         record.phase = WorkloadPhase::Running;
         self.save_workload(record)?;
+        if agent_core::local_state::is_database_record_id(&record.workload_id) {
+            self.state.note_database_started(&record.workload_id)?;
+        }
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
         Ok(())
     }
@@ -7016,6 +7032,7 @@ impl DockerExecutor {
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.record_mesh_role(request, &candidate.workload_id)?;
         let record = self.state.workload(&workload_id)?;
         if record.container_id.is_some()
             || matches!(
@@ -7314,6 +7331,7 @@ impl Executor for DockerExecutor {
         candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
         self.state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
+        self.record_mesh_role(request, &candidate.workload_id)?;
         self.state
             .attach_database_container(&candidate.workload_id, container_id)?;
         Ok(())

@@ -1287,3 +1287,59 @@ async fn a_lease_of_unknown_role_is_never_attached() {
         .iter()
         .any(|r| matches!(r, Request::Attach { .. })));
 }
+
+#[tokio::test]
+async fn a_database_server_is_attached_again_after_a_container_restart() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    world.pass(&mut controller).await;
+    let attaches = |requests: &[Request]| {
+        requests
+            .iter()
+            .filter(|r| matches!(r, Request::Attach { .. }))
+            .count()
+    };
+    // The fake's log is taken by each read: this read is the first pass's, and only the next pass is counted.
+    let first = attaches(&world.fake.requests());
+    assert_eq!(first, 1);
+
+    // The server's container was restarted: a new container id. The old interface goes and the new one comes up.
+    let restarted = LocalLease {
+        container_id: "eeeeeeeeeeee".into(),
+        ..database_lease(MeshRole::DatabaseServer { ready: true })
+    };
+    controller.reconcile(&[restarted], world.at(10)).await;
+    let requests = world.fake.requests();
+    assert_eq!(attaches(&requests), 1);
+    assert!(requests.iter().any(|r| matches!(r, Request::Detach { .. })));
+}
+
+#[tokio::test]
+async fn a_database_server_is_attached_again_after_an_agent_restart_while_ready() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let lease = database_lease(MeshRole::DatabaseServer { ready: true });
+    controller.reconcile(&[lease], world.at(0)).await;
+    drop(controller);
+
+    // A restarted Agent reads the ready flag from disk; with it, the server joins again.
+    let mut restarted = world.controller(51820..=51821);
+    let lease = database_lease(MeshRole::DatabaseServer { ready: true });
+    let reports = restarted.reconcile(&[lease], world.at(20)).await;
+    assert!(!matches!(reports[&OWN], Report::Refused));
+}
+
+#[tokio::test]
+async fn a_database_server_is_not_attached_after_an_agent_restart_until_its_flag_is_read() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let lease = database_lease(MeshRole::DatabaseServer { ready: true });
+    controller.reconcile(&[lease], world.at(0)).await;
+    drop(controller);
+
+    // The flag is not on disk after the restart: the server stays out, and nothing else is attached.
+    let mut restarted = world.controller(51820..=51821);
+    let lease = database_lease(MeshRole::DatabaseServer { ready: false });
+    let reports = restarted.reconcile(&[lease], world.at(20)).await;
+    assert_eq!(reports[&OWN], Report::Refused);
+}
