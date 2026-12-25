@@ -23,6 +23,9 @@ var ErrRepairGap = errors.New("repair: the sequence after this replica's tip is 
 // known and the round must not conclude that the replica is up to date.
 var ErrRepairUndecided = errors.New("repair: no quorum answered for the top of the chain; not concluded up to date")
 
+// RepairLowerTries bounds how often a round moves its top down when the quorum does not agree on it.
+const RepairLowerTries = 8
+
 // RepairProbeBudget bounds the probes one round may send. Each probe asks every peer once.
 const RepairProbeBudget = 32
 
@@ -34,24 +37,32 @@ const (
 	probeAbsent                      // at least W peers answered that they do not hold it
 )
 
-// probe asks every peer for its answer to one sequence, under a fresh challenge. It reads no body. A
-// "neither" result is unknown, and it moves a search down rather than ending it.
+// probe asks every peer for its answer to one sequence, under a fresh challenge. It reads no body. An answer
+// counts only when its certificate verifies (verifyAnswer) and its signature covers this challenge and sequence
+// (CheckRepairAnswer). "Held" needs W distinct providers that vote for the same entry hash: one lying replica
+// that claims to hold everything adds no vote. "Not held" needs W peers that answer so. Anything else is
+// unknown, which moves a search down rather than ending it.
 func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (probeVerdict, error) {
 	challenge, err := r.Book.Issue()
 	if err != nil {
 		return probeUnknown, err
 	}
+	head, err := r.Head()
+	if err != nil {
+		return probeUnknown, fmt.Errorf("repair: finalized height: %w", err)
+	}
 	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge,
 		ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	type reply struct {
-		held, absent bool
+		a     queuestore.RepairAnswer
+		found bool
+		err   error
 	}
 	replies := make([]reply, len(r.Peers))
-	errs := make([]error, len(r.Peers))
 	var wg sync.WaitGroup
 	for i, p := range r.Peers {
 		if r.slow[p.Name()] {
-			errs[i] = errSkipped
+			replies[i] = reply{err: errSkipped}
 			continue
 		}
 		wg.Add(1)
@@ -60,41 +71,56 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 			pctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout)
 			defer cancel()
 			a, found, err := p.Answer(pctx, q)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			if !found {
-				replies[i].absent = true
-				return
-			}
-			if _, err := r.verifyAnswer(a, p.Provider()); err != nil {
-				errs[i] = err
-				return
-			}
-			replies[i].held = true
+			replies[i] = reply{a: a, found: found, err: err}
 		}(i, p)
 	}
 	wg.Wait()
-	held, absent := 0, 0
+	type votes struct {
+		keys, providers map[[32]byte]bool
+	}
+	byHash := map[[32]byte]*votes{}
+	absent := 0
 	for i, p := range r.Peers {
-		if errors.Is(errs[i], context.DeadlineExceeded) || status.Code(errs[i]) == codes.DeadlineExceeded {
+		rp := replies[i]
+		if errors.Is(rp.err, context.DeadlineExceeded) || status.Code(rp.err) == codes.DeadlineExceeded {
 			if r.slow == nil {
 				r.slow = map[string]bool{}
 			}
 			r.slow[p.Name()] = true
 		}
-		switch {
-		case replies[i].held:
-			held++
-		case replies[i].absent:
+		if rp.err == nil && !rp.found {
 			absent++
+			continue
+		}
+		if rp.err != nil || !rp.found {
+			continue
+		}
+		member, err := r.verifyAnswer(rp.a, p.Provider())
+		if err != nil {
+			continue
+		}
+		check := queuestore.RepairCheck{Genesis: r.Genesis, Self: r.Self, QueueID: queueID, Producer: producer,
+			Challenge: challenge, Sequence: seq, Head: head, ReplicaSet: []queuestore.ReplicaRef{member}, W: r.W}
+		if err := queuestore.CheckRepairAnswer(check, rp.a); err != nil {
+			continue
+		}
+		v := byHash[rp.a.EntryHash]
+		if v == nil {
+			v = &votes{keys: map[[32]byte]bool{}, providers: map[[32]byte]bool{}}
+			byHash[rp.a.EntryHash] = v
+		}
+		if v.keys[rp.a.Key] || v.providers[rp.a.Provider] {
+			continue
+		}
+		v.keys[rp.a.Key] = true
+		v.providers[rp.a.Provider] = true
+	}
+	for _, v := range byHash {
+		if len(v.providers) >= r.W {
+			return probeHeld, nil
 		}
 	}
-	switch {
-	case held >= r.W:
-		return probeHeld, nil
-	case absent >= r.W:
+	if absent >= r.W {
 		return probeAbsent, nil
 	}
 	return probeUnknown, nil
@@ -192,10 +218,24 @@ func (r *Repairer) RepairRange(ctx context.Context, queueID []byte, producer [32
 	if from > to {
 		return rep, nil
 	}
-	top, err := r.fetch(ctx, queueID, producer, to)
-	if err != nil {
-		return rep, err
+	// A top the quorum does not agree on is not the end of the repair: the range goes lower, by steps that
+	// double, for at most RepairLowerTries tries.
+	cut, step := to, uint64(1)
+	var top queuestore.AcceptedRepair
+	var err error
+	for tries := 1; ; tries++ {
+		top, err = r.fetch(ctx, queueID, producer, cut)
+		if err == nil {
+			break
+		}
+		if tries >= RepairLowerTries || cut < from+step {
+			return rep, err
+		}
+		cut -= step
+		step *= 2
 	}
+	to = cut
+	rep.To = to
 	bodies, err := r.readLinked(ctx, queueID, producer, from, to, top)
 	if err != nil {
 		return rep, err
@@ -214,7 +254,12 @@ func (r *Repairer) RepairRange(ctx context.Context, queueID []byte, producer [32
 }
 
 func (r *Repairer) storeOne(e queueentry.Entry, sig, ct []byte, rep *RepairReport) error {
-	if err := r.Store.Append(e, sig, ct); err != nil {
+	err := r.Store.Append(e, sig, ct)
+	if errors.Is(err, queuestore.ErrAlreadyStored) {
+		// A normal send stored the entry while the range was read: it is held, and the round goes on.
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	rep.Stored++
@@ -226,11 +271,21 @@ func (r *Repairer) storeOne(e queueentry.Entry, sig, ct []byte, rep *RepairRepor
 func (r *Repairer) readLinked(ctx context.Context, queueID []byte, producer [32]byte, from, to uint64,
 	top queuestore.AcceptedRepair) ([]RepairBody, error) {
 	var lastErr error
+	absent := 0 // peers that said the first sequence of the range is not held
 	for _, p := range r.Peers {
 		if r.slow[p.Name()] {
 			continue
 		}
 		bodies, err := r.readRange(ctx, p, queueID, producer, from, int(to-from))
+		var gone repairAbsent
+		if errors.As(err, &gone) {
+			// a peer that removed the entry by retention says so. With W of them agreeing, the gap is
+			// reported and nothing is skipped.
+			absent++
+			if absent >= r.W {
+				return nil, fmt.Errorf("%w (sequence %d)", ErrRepairGap, gone.seq)
+			}
+		}
 		if err != nil {
 			lastErr = err
 			continue
@@ -245,6 +300,16 @@ func (r *Repairer) readLinked(ctx context.Context, queueID []byte, producer [32]
 		lastErr = errors.New("no peer to read from")
 	}
 	return nil, fmt.Errorf("repair: entries %d to %d are not read from any peer that links to the agreed top: %w", from, to-1, lastErr)
+}
+
+// repairAbsent is a peer's answer that it holds no entry at a sequence the range needs.
+type repairAbsent struct {
+	seq  uint64
+	peer string
+}
+
+func (e repairAbsent) Error() string {
+	return fmt.Sprintf("peer %s holds no entry at sequence %d", e.peer, e.seq)
 }
 
 // readRange reads n entries from `from` in pages, each under a fresh challenge. A page is bounded by RepairReadMaxBytes.
@@ -263,10 +328,17 @@ func (r *Repairer) readRange(ctx context.Context, p RepairPeer, queueID []byte, 
 		page, err := p.Read(pctx, q)
 		cancel()
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded {
+				// a peer that hangs on a read is skipped for the rest of the round.
+				if r.slow == nil {
+					r.slow = map[string]bool{}
+				}
+				r.slow[p.Name()] = true
+			}
 			return nil, fmt.Errorf("peer %s: read from sequence %d: %w", p.Name(), seq, err)
 		}
 		if len(page) == 0 {
-			return nil, fmt.Errorf("peer %s gave no entries from sequence %d", p.Name(), seq)
+			return nil, repairAbsent{seq: seq, peer: p.Name()}
 		}
 		for _, b := range page {
 			if len(out) == n {

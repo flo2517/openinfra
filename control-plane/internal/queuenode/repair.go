@@ -151,7 +151,9 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	copy(pk[:], b.ProducerKey)
 	copy(challenge[:], b.Challenge)
 	st, err := n.cfg.Store.Get(b.QueueId, pk, b.Sequence)
-	if errors.Is(err, queuestore.ErrNotFound) {
+	// An entry removed by retention is not held: the answer says so, as it does for one never stored. An error
+	// here would count as no answer, and a gap below the kept entries would never be reported.
+	if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
 		return &queuev1.RepairAnswerResponse{Found: false}, nil
 	}
 	if err != nil {
@@ -208,7 +210,7 @@ func (n *Node) doRepairRead(msg []byte, caller callerauth.Request) (proto.Messag
 	total := 0
 	for seq := b.FromSequence; len(out.Bodies) < maxEntries; seq++ {
 		st, err := n.cfg.Store.Get(b.QueueId, pk, seq)
-		if errors.Is(err, queuestore.ErrNotFound) {
+		if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
 			break
 		}
 		if err != nil {

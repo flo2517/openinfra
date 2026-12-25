@@ -44,7 +44,7 @@ func (p *testPeer) Answer(_ context.Context, q RepairQuery) (queuestore.RepairAn
 		return *p.replay, true, nil
 	}
 	st, err := p.store.Get(q.QueueID, q.Producer, q.Sequence)
-	if errors.Is(err, queuestore.ErrNotFound) {
+	if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
 		return queuestore.RepairAnswer{}, false, nil
 	}
 	if err != nil {
@@ -66,7 +66,7 @@ func (p *testPeer) Read(_ context.Context, q RepairQuery) ([]RepairBody, error) 
 	var out []RepairBody
 	for seq := q.Sequence; len(out) < int(q.MaxEntries); seq++ {
 		st, err := p.store.Get(q.QueueID, q.Producer, seq)
-		if errors.Is(err, queuestore.ErrNotFound) {
+		if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
 			break
 		}
 		if err != nil {
