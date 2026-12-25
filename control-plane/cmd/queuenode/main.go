@@ -191,6 +191,14 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	var wiring *repairWiring
 	// ADR-084 Amendment 3: the node's TLS material, from its key and replica certificate. A listener off
 	// loopback is refused without it (node.New), and a peer off loopback is dialed with it.
+	// The certificate file's stamp is taken before its first read, so a replacement during the start is taken
+	// at the next round and not counted as loaded.
+	var certStart fileStamp
+	if *certFile != "" {
+		if certStart, err = certFileStamp(*certFile); err != nil {
+			return err
+		}
+	}
 	signerAll, certAll, err := loadWiringFiles(*nodeKeyFile, *certFile)
 	if err != nil {
 		return err
@@ -286,6 +294,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
 			logf:   func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 			verify: verify}
+		rl.markLoadedAt(certStart)
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop

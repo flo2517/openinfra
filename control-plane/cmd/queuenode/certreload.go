@@ -28,6 +28,8 @@ type certReloader struct {
 	wiring *repairWiring // nil when the node does not repair
 	tls    *tlsState
 	stamp  fileStamp
+	// loaded is set once a certificate is in force: the first one is logged as loaded, later ones as renewed.
+	loaded bool
 	logf   func(format string, args ...any)
 	// verify is the start's check of a certificate under the provider's present key. It must be set.
 	verify func(c queuereplica.Certificate) error
@@ -86,8 +88,31 @@ func (r *certReloader) reload() error {
 	if r.wiring != nil {
 		r.wiring.setCert(raw)
 	}
-	r.logf("queuenode: replica certificate renewed, valid until %d", rc.NotAfter)
+	if r.loaded {
+		r.logf("queuenode: replica certificate renewed, valid until %d", rc.NotAfter)
+	} else {
+		r.logf("queuenode: replica certificate loaded, valid until %d", rc.NotAfter)
+	}
+	r.loaded = true
 	return nil
+}
+
+// certFileStamp is the stamp of a certificate file now. The start takes it before the first read of the
+// file, so a replacement made during the start differs from the stamp and is taken at the next round.
+func certFileStamp(path string) (fileStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}, fmt.Errorf("certificate file: %w", err)
+	}
+	return fileStamp{mod: info.ModTime(), size: info.Size()}, nil
+}
+
+// markLoadedAt records that the certificate at startup was read from the file as it was at stamp: the first
+// periodic check takes the file again only when it has changed since then, and a later change is logged as a
+// renewal.
+func (r *certReloader) markLoadedAt(stamp fileStamp) {
+	r.stamp = stamp
+	r.loaded = true
 }
 
 // certReloadLoop runs reload every interval until stop closes.
