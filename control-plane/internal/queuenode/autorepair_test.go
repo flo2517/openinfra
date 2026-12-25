@@ -168,3 +168,28 @@ func TestAutoRepairStopsForGoodWhenNoQuorumHoldsTheSequence(t *testing.T) {
 		t.Fatal("the stop was not reported")
 	}
 }
+
+// QG107: a start-up walk is not cut at the first round's end. With 70 entries held by the peers and a
+// walk started at tip 0 + 64, the replica must reach 70 and stop only when nothing is held past it.
+func TestStartupWalkContinuesPastOneRound(t *testing.T) {
+	w, a, logs := autoFixture(t, 70)
+	a.NoteOpen(w.queueID, w.producerKey(), RepairRoundEntries)
+	for i := 0; i < 10 && a.Pending() > 0; i++ {
+		a.Step(context.Background())
+	}
+	if got := a.Store.Tip(w.queueID, w.producerKey()); got != 70 {
+		t.Fatalf("tip %d after the start-up walk, want 70", got)
+	}
+	if a.Pending() != 0 {
+		t.Fatal("walk still pending after the chain ended")
+	}
+	ended := false
+	for _, l := range *logs {
+		if strings.Contains(l, "no quorum holds it") {
+			ended = true
+		}
+	}
+	if !ended {
+		t.Fatal("the walk did not end on not held")
+	}
+}

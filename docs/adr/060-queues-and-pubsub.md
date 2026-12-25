@@ -525,6 +525,13 @@ Status: **Proposed**. Nothing merges on it, and no code for it is written yet, u
 
 **Why there is no copy route past the deadline.** A replica that holds the entry could copy it to the others. The copy would need a proof that it was stored before the deadline. The only proof available is one replica's signed statement of the height at which it stored the entry, and a single lying replica can make that statement. Other replicas would then accept an entry past its deadline on one node's word. So this amendment does not allow a copy past the deadline. The cost is that an entry held by fewer than W replicas after its deadline stays under quorum, and its durability is the operator's problem until a separate design exists.
 
+**Exception for a freeze's carry-over (ADR-084 Amendment 4, step 2).** The rule above is lifted for one case only: a replica
+frozen for replacing a lost replica (ADR-084 Amendment 4) may copy an entry past its deadline to the survivors, so that the
+history is kept. The copy is marked as copied past its deadline, and it is delivered with the note that it expired. The copy
+confirms nothing: no node accepts a new append for it, and a confirmation under the old version is not counted after the freeze
+(ADR-084 Amendment 4, "Rules added before acceptance"). The owner abandons nothing silently; an entry left under quorum after
+its deadline is reported as before. Outside a freeze, the rule above stands unchanged.
+
 **Way out for a stuck producer.** The owner publishes a new policy version with a fresh producer key, through the setup bundle (ADR-073 Amendment 1) and an on-chain commitment update. The new key starts a new chain at sequence 1, with the zero predecessor hash, so the stuck chain never blocks the queue. The old chain stays readable up to its last entry held by a quorum of replicas, and a consumer reads it up to that point. The old producer key is not listed in the new policy, so the node refuses its appends after the admission renews. Nothing is copied and no deadline is extended.
 
 **What a consumer does with an under-quorum entry.** An entry held by fewer than W replicas may appear at some replicas and not others. The consumer treats it as not delivered: it does not open it, does not acknowledge it, and does not advance its record past the last entry that a quorum holds. A consumer that opened it before learning it was under quorum has already recorded a delivery; it must not ack that sequence, and it reports the sequence so the owner can see it. Receiving from one replica is not enough to call an entry delivered.

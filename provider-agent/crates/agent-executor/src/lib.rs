@@ -7532,12 +7532,24 @@ impl Executor for RoutingExecutor {
 
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         match agent_api::proto::Runtime::try_from(req.runtime) {
-            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            // With the VM option off, a signed VM is refused with its reason and is never tried as a
+            // container.
+            Ok(agent_api::proto::Runtime::Vm) => match self.vm {
+                Some(_) => Ok(()),
+                None => Err(ExecutorError::VmDisabled.into()),
+            },
             _ => self.docker.check_deploy(req).await,
         }
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        // VH47: VmDisabled is final for this Agent's configuration; a retry changes nothing.
+        if matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ) {
+            return true;
+        }
         self.docker.refused_for_good(error)
     }
 
@@ -19898,6 +19910,38 @@ mod routing_tests {
         }
         assert_eq!(docker.deployed.lock().expect("lock").len(), 2);
         assert!(vm.deployed.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_the_vm_option_off_is_refused_at_check_and_never_a_container() {
+        // A signed VM on an Agent with the VM option off is refused at the check with VmDisabled,
+        // and no container path runs it. The Agent still retries the deploy as it did before.
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let router = Arc::new(RoutingExecutor::new(docker.clone(), None, state));
+        let request = vm_request(&Uuid::new_v4().to_string());
+
+        let checked = router.check_deploy(&request).await;
+        let error = checked.expect_err("the check refuses a VM with the option off");
+        assert!(matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ));
+
+        let finish = Arc::clone(&router).begin_deploy(request).await;
+        let refused = finish.await;
+        assert!(matches!(
+            refused
+                .err()
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<ExecutorError>()),
+            Some(ExecutorError::VmDisabled)
+        ));
+        assert!(
+            docker.deployed.lock().expect("lock").is_empty(),
+            "never tried as a container"
+        );
     }
 
     #[tokio::test]

@@ -655,3 +655,46 @@ func (g *Gateway) pickTarget() (uint64, Target, uint64, error) {
 	}
 	return lease, t, g.gen[lease], nil
 }
+
+// LiveLeases returns the leases this gateway routes now: proven by a passing observation and
+// inside the group's freshness rules. It is read under the gateway's lock.
+func (g *Gateway) LiveLeases() []uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	live, err := g.table.Route(g.cfg.Group)
+	if err != nil {
+		return nil
+	}
+	return live
+}
+
+// pickOwnAmong returns the next routable lease of cands on this gateway: a lease the gateway
+// routes now, among the name's proven leases. The own-domain gateway holds only own leases.
+func (g *Gateway) pickOwnAmong(cands []uint64) (uint64, Target, uint64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	live, err := g.table.Route(g.cfg.Group)
+	if err != nil {
+		return 0, Target{}, 0, err
+	}
+	want := map[uint64]bool{}
+	for _, c := range cands {
+		want[c] = true
+	}
+	var mine []uint64
+	for _, l := range live {
+		if want[l] {
+			mine = append(mine, l)
+		}
+	}
+	if len(mine) == 0 {
+		return 0, Target{}, 0, replicaroute.ErrNoRoutableReplica
+	}
+	lease := mine[g.next%uint64(len(mine))]
+	g.next++
+	t, ok := g.targets[lease]
+	if !ok {
+		t = Target{Endpoint: g.cfg.Endpoints[lease]}
+	}
+	return lease, t, g.gen[lease], nil
+}

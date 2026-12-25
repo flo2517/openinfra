@@ -139,6 +139,10 @@ func (in *OwnIntake) statusOf(name string, lease uint64, active bool, number uin
 		ans.State, ans.Reason = "closed", "nothing kept: withdrawn, ended, refused, or the string is not seen yet"
 	case cur.Expiry <= number:
 		ans.State, ans.Reason = "closed", "the declaration has expired"
+	case cur.State.Routed == cur.H && !in.Verified(name, lease):
+		ans.State, ans.Reason = "waiting", "open from before this start: it is served once a check in this run agrees on it"
+	case cur.State.Routed == cur.H && in.cfg.Served != nil && !in.cfg.Served(lease):
+		ans.State, ans.Reason = "waiting", "open, but the gateway does not route its lease now: the record, the probe or the expiry check is not passing"
 	case cur.State.Routed == cur.H:
 		ans.State, ans.Reason = "open", "the name is served through this lease"
 	case cur.KeyChanged != 0:

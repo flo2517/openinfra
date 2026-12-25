@@ -1941,6 +1941,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let heartbeat_state = Arc::clone(&local_state);
     let heartbeat_allowlist = validator_allowlist.clone();
     let heartbeat_disconnect_state = disconnect_state.clone();
+    let heartbeat_chain = chain_verifier.clone();
     tokio::spawn(async move {
         // Consecutive joins again that did not end in a stored certificate.
         let mut rejoin_attempts: u32 = 0;
@@ -1987,7 +1988,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             "the Control Plane refused this Agent's certificate: joining again"
                         );
                         tokio::time::sleep(delay).await;
-                        match join_with_state(dev, Some(heartbeat_state.as_ref())).await {
+                        match join_with_state(
+                            dev,
+                            Some(heartbeat_state.as_ref()),
+                            heartbeat_chain.clone(),
+                        )
+                        .await
+                        {
                             Ok(()) => info!("joined again: the new certificate is stored"),
                             Err(error) => {
                                 error!(%error, "joining again failed; the next heartbeat asks again");
@@ -2184,11 +2191,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-    let holding = if config.executor.vm_enabled {
-        Vec::new()
-    } else {
-        agent_executor::vm::vms_holding_capacity(&local_state)?
-    };
+    // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
+    let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
     let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
         || !holding.is_empty()
     {
@@ -3465,13 +3469,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    join_with_state(dev, None).await
+    join_with_state(dev, None, None).await
 }
 
 /// The join. A daemon that already holds the state open passes its handle in
 ///: a second open is refused while that lock is held, and the issued
 /// leaf then goes into the daemon's own state, where the heartbeat reads it.
-async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<()> {
+async fn join_with_state(
+    dev: bool,
+    open_state: Option<&LocalState>,
+    daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+) -> Result<()> {
     let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -3584,7 +3592,9 @@ async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<(
 
     // The join reads its genesis, key in force and counter from this Agent's own chain in every chain mode; the
     // Control Plane's answer is never a source (formats §3). The verifier is built on first use inside the loop.
-    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = None;
+    // A join that runs inside the daemon reuses the daemon's light client: a second one walks from genesis
+    // again, up to 600 s per try, while the heartbeat loop waits. A join with no daemon builds its own.
+    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = daemon_chain;
     // The join always sends a TLS key (formats §3).
     let join_tls_key = join_tls_public_key(bootstrap.as_ref())?;
     let own_key: [u8; 32] = public_key
@@ -4138,7 +4148,8 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        inventory.virtualization_capable,
+        // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        inventory.virtualization_capable && config.executor.vm_enabled,
     );
     // Offer GPUs only if this Agent would actually pass them through.
     if !config.executor.gpu_passthrough {
@@ -4926,7 +4937,8 @@ fn resource_capability(
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        virtualization_capable: inventory.virtualization_capable,
+        // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        virtualization_capable: inventory.virtualization_capable && config.executor.vm_enabled,
         // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
         // Sent only as enumerated by the Agent; a discovery error is logged and
         // sent as zero devices (fail closed), never as a guess.
