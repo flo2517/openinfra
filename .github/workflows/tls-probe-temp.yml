@@ -1,6 +1,7 @@
 name: TLS probe (temporary)
 on:
-  workflow_dispatch: {}
+  push:
+    branches: [claude/tls-probe-temp]
 permissions:
   contents: read
 jobs:
