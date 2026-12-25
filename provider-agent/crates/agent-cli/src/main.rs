@@ -5474,9 +5474,14 @@ fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()>
 
 /// Writes the id a join returned. A join retries for minutes, so the file is
 /// read again here: writing back what was read at its start would undo an edit
-/// the operator made meanwhile, such as `chain_mode`.
+/// the operator made meanwhile, such as `chain_mode`. A file that already
+/// names the id is not written: an Agent with several Portals may join them
+/// again at the same moment, and those joins share one temporary file.
 fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
     let mut config = parse_config(&fs::read_to_string(path)?)?;
+    if config.agent.id.as_deref() == Some(provider_id) {
+        return Ok(());
+    }
     config.agent.id = Some(provider_id.to_string());
     persist_config_at(path, &config)
 }
@@ -6401,6 +6406,21 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             edited.replacen("id: null", "id: ab", 1)
         );
+    }
+
+    #[test]
+    fn a_join_that_returns_the_recorded_id_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+        // A comment would be lost by any write of the file.
+        let recorded = fs::read_to_string(&path).unwrap() + "# kept\n";
+        fs::write(&path, &recorded).unwrap();
+
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), recorded);
     }
 
     /// A missing or invalid chain spec fails at init, never at first start,
