@@ -732,7 +732,7 @@ pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
 
 /// Fields whose absence from an old Agent would silently drop a block (ADR-045 Amendment 6):
 /// 17 (image layers), 18 (serverless function block), 19 (database block).
-pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19, 20];
+pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[14, 17, 18, 19, 20];
 
 /// The commitment of a spec (ADR-045 Amendment 6). The domain is chosen from the spec's own
 /// top-level fields: v3 when any must-understand field is present, v2 otherwise. Only the

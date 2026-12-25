@@ -22343,6 +22343,7 @@ mod routing_tests {
 
     fn container_request(workload_id: &str, runtime: i32) -> DeployRequest {
         DeployRequest {
+            image_signer_policy: None,
             tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
@@ -22376,6 +22377,7 @@ mod routing_tests {
 
     fn vm_request(workload_id: &str) -> DeployRequest {
         DeployRequest {
+            image_signer_policy: None,
             tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
