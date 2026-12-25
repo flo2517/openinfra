@@ -41,6 +41,8 @@ require_stack_up
 MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
 export MDB_PG18_IMAGE
 mdb_require_digest "$MDB_PG18_IMAGE"
+# The pinned image is pulled here: the workflow fetches only the compose images as shared images.
+docker pull -q "$MDB_PG18_IMAGE" >/dev/null || fail "the pinned PostgreSQL 18 image cannot be pulled"
 chain="${E2E_CHAIN:-ws://127.0.0.1:9944}"
 
 log "building tenantctl"
