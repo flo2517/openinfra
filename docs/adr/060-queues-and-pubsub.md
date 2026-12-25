@@ -707,8 +707,9 @@ older bundle, which states no size, is refused at admission with a clear message
 Each node has two settings of its own: the most it accepts for one queue, and the most for all queues together, counting what it
 has promised. It admits a queue only if both hold once it is added, and it says no at admission, before the first entry is
 stored (`ResourceExhausted`, naming the limit). A lower size from a later bundle stops new entries only; it never deletes
-unacknowledged entries. A raised size needs room in the node's total. A node that does not have room for a queue it already
-serves refuses to start with that queue named, rather than fail later in the middle of its life.
+unacknowledged entries. A raised size needs room in the node's total. At start-up, a node that does not have room for one queue refuses that queue by name and does not serve it; it serves the
+others. A queue it already holds and is lowered below its entries stays open for reads and acknowledgements, and new entries
+to it are refused.
 
 A replica that is full does not vote in a send: a send needs its write quorum W of durable confirmations, and it never counts
 fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
