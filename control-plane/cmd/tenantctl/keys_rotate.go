@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -184,7 +185,10 @@ type keysRotateOptions struct {
 	walletPath string
 	newPath    string
 	yes        bool
-	genesis    *genesisOptions
+	// abandonPending lifts the refusal for a pending queue send and for an unreadable queue state file. It changes
+	// no file: the pending entry stays as it is, and nothing is sent under its sequence again (QG237).
+	abandonPending bool
+	genesis        *genesisOptions
 }
 
 func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
@@ -193,6 +197,7 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	newPath := flags.String("new-keystore", "", "where the new keystore goes; an existing file is read back and used")
 	chain := flags.String("chain", "", "the chain's JSON-RPC URL")
 	yes := flags.Bool("yes", false, "confirm the cost without a prompt")
+	abandonPending := flags.Bool("abandon-pending", false, "rotate while a queue send is pending, or while a queue state file cannot be read: nothing is changed or sent for them (use after a theft)")
 	genesisOpts := genesisFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -211,7 +216,8 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	return rotateWith(ctx, liveRotationChain{rpc: rpc, reg: reg}, keysRotateOptions{
-		walletPath: *walletPath, newPath: *newPath, yes: *yes, genesis: genesisOpts,
+		abandonPending: *abandonPending,
+		walletPath:     *walletPath, newPath: *newPath, yes: *yes, genesis: genesisOpts,
 	}, in, out)
 }
 
@@ -277,6 +283,37 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	balance, err := chain.FreeBalance(ctx, account)
 	if err != nil {
 		return fmt.Errorf("read the free balance: %w", err)
+	}
+	// A pending queue send is signed by the key being replaced. Rotating under it would leave a send the new key
+	// cannot finish, so the rotation waits for it to be stored, unless the owner says otherwise.
+	// A pending queue send is signed by the key being replaced. Nothing is changed for it here: the refusal says how
+	// to proceed, and --abandon-pending only lifts the refusal (QG237). The state files are not written by this step.
+	pending, corrupt, err := pendingQueueSends(opts.walletPath)
+	if err != nil {
+		return err
+	}
+	if len(corrupt) > 0 && !opts.abandonPending {
+		return fmt.Errorf("a queue state file cannot be read (%s): not rotating. Set the damaged file aside (move it, do not delete it), or pass --abandon-pending to rotate anyway",
+			strings.Join(corrupt, ", "))
+	}
+	if len(corrupt) > 0 {
+		fmt.Fprintf(out, "skipped %d unreadable queue state file(s) because --abandon-pending was given: %s\n", len(corrupt), strings.Join(corrupt, ", "))
+	}
+	if len(pending) > 0 && !opts.abandonPending {
+		return fmt.Errorf("a queue send is pending for %s (sequence %s): not rotating. Run `tenantctl queue recover` or `tenantctl queue send` for that queue until it is stored, then rotate. If the key is stolen and time matters, pass --abandon-pending: the pending entry is not changed and is not sent again by this command",
+			strings.Join(pending.queues(), ", "), pending.sequences())
+	}
+	queues, err := queueStates(opts.walletPath)
+	if err != nil {
+		return err
+	}
+	if len(queues) > 0 {
+		fmt.Fprintf(out, "this key sends to %d queue(s): %s. After the rotation this key cannot send to them; the new key cannot send to them either until the queue's policy lists it (a new policy version, not built yet).\n",
+			len(queues), strings.Join(queues, ", "))
+	}
+	fmt.Fprintln(out, "finish any interrupted command first: rerunning it after the rotation would pay twice.")
+	if len(pending) > 0 && opts.abandonPending {
+		fmt.Fprintf(out, "a pending queue send (sequence %s) is left as it is; it was not sent again, and it will not be sent by this command.\n", pending.sequences())
 	}
 	fmt.Fprint(out, rotationCostText(balance))
 	if !opts.yes && !confirm(in, out) {
@@ -392,4 +429,75 @@ func writeRotationMarker(newPath string, m rotationMarker) error {
 		return err
 	}
 	return f.Close()
+}
+
+// pendingQueue names one queue whose send is pending in the wallet's state.
+type pendingQueue struct {
+	queue    string
+	sequence uint64
+}
+
+type pendingSends []pendingQueue
+
+func (p pendingSends) queues() []string {
+	out := make([]string, 0, len(p))
+	for _, s := range p {
+		out = append(out, s.queue)
+	}
+	return out
+}
+
+func (p pendingSends) sequences() string {
+	parts := make([]string, 0, len(p))
+	for _, s := range p {
+		parts = append(parts, fmt.Sprint(s.sequence))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// pendingQueueSends lists the queues whose send state holds a pending entry, and the state files it cannot read.
+// The state files are the wallet's own: <wallet>.queue-<id>.state, the name a send looks for.
+func pendingQueueSends(walletPath string) (pendingSends, []string, error) {
+	dir := filepath.Dir(walletPath)
+	base := filepath.Base(walletPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out pendingSends
+	var corrupt []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
+			continue
+		}
+		st, err := loadProducerState(filepath.Join(dir, name))
+		if err != nil {
+			corrupt = append(corrupt, name)
+			continue
+		}
+		if st.Pending != nil {
+			out = append(out, pendingQueue{queue: strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), ".state"), sequence: st.Pending.Sequence})
+		}
+	}
+	return out, corrupt, nil
+}
+
+// queueStates lists the queues this wallet has send state for.
+func queueStates(walletPath string) ([]string, error) {
+	dir := filepath.Dir(walletPath)
+	base := filepath.Base(walletPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
+			continue
+		}
+		out = append(out, strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), ".state"))
+	}
+	return out, nil
 }
