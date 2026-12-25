@@ -85,6 +85,7 @@ func testProvider() agentmanager.SchedulableProvider {
 		RegisteredProvider: agentmanager.RegisteredProvider{
 			ProviderID:    "provider-1",
 			AgentEndpoint: "https://agent:50052",
+			Account:       make([]byte, 32),
 			PublicKey:     make([]byte, 32),
 		},
 		Capabilities: &sharedv1.ResourceCapability{
