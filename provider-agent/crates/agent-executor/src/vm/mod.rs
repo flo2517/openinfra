@@ -5086,7 +5086,13 @@ fn check_vm_folder_below(
 /// `check_vm_folder` refuses a missing parent, so none is made here.
 pub(crate) fn make_vm_folder(folder: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new().mode(0o755).create(folder)
+    match std::fs::DirBuilder::new().mode(0o755).create(folder) {
+        // a folder that is already there is kept as it is: connect checked it
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// the VM backend hands each VM's files to the VMM account, which only root can do.
