@@ -1,0 +1,223 @@
+package gatewaychain
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+)
+
+// An own-domain lease is read at the pinned head: it must belong to the declaring account, be
+// active, and carry a record that verifies. Any other lease is left out.
+func TestAnOwnLeaseNeedsTheDeclaringAccountAndAVerifiedRecord(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	other := [32]byte{0x42}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{
+		number: 1000, found: true,
+		facts: map[uint64]blockchainbridge.LeaseFacts{
+			7: {Provider: provider, Consumer: customer, Active: true, End: 2000}, // the declaring account's
+			8: {Provider: provider, Consumer: other, Active: true, End: 2000},    // someone else's
+		},
+		present: map[[32]byte][32]byte{provider: present},
+	}
+	recs := fakeRecords{wire: map[uint64][]byte{
+		7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000),
+		8: signedRecord(t, priv, genesis, provider, 8, "8.8.4.4:8443", 1_798_000_000),
+	}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer, 8: customer} }}
+	view, found, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil || !found {
+		t.Fatalf("own view: found %v err %v", found, err)
+	}
+	if _, ok := view.Targets[7]; !ok || len(view.Targets) != 1 {
+		t.Fatalf("want lease 7 only (lease 8 belongs to another account): %v", view.Targets)
+	}
+}
+
+// One account's many leases cannot keep another account's lease out of the reads. The
+// account with 65 leases and the one with a single lease are read in turn, so the single one is
+// in the first refresh's view.
+func TestOneAccountsLeasesDoNotKeepAnotherOut(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	big := [32]byte{0x41}
+	small := [32]byte{0x42}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	for l := uint64(1); l <= 65; l++ {
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: big, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = big
+	}
+	facts[100] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: small, Active: true, End: 2000}
+	recs.wire[100] = signedRecord(t, priv, genesis, provider, 100, "8.8.4.4:8443", 1_798_000_000)
+	want[100] = small
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }, Budget: 64}
+	view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil {
+		t.Fatalf("own view: %v", err)
+	}
+	if _, ok := view.Targets[100]; !ok {
+		t.Fatal("the other account's lease was not read in the first refresh")
+	}
+}
+
+// A lease whose read fails keeps its last target; it is not cut at once.
+func TestAFailedOwnReadKeepsTheLastTarget(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{number: 1000, found: true,
+		facts:   map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Consumer: customer, Active: true, End: 2000}},
+		present: map[[32]byte][32]byte{provider: present}}
+	recs := fakeRecords{wire: map[uint64][]byte{7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000)}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer} }}
+	if _, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{}); err != nil {
+		t.Fatalf("first view: %v", err)
+	}
+	chain.chainErr = errors.New("chain unreadable for this lease")
+	view, found, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil || !found {
+		t.Fatalf("second view: found %v err %v", found, err)
+	}
+	if _, ok := view.Targets[7]; !ok {
+		t.Fatal("a lease whose read failed was cut at once; it must keep its last target")
+	}
+}
+
+// A lease whose reads keep failing keeps its last target only within the gateway's 60 seconds
+// : after that its route is dropped.
+func TestAFailingOwnLeaseKeepsItsTargetOnlyWithinSixtySeconds(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	clock := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{number: 1000, found: true,
+		facts:   map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Consumer: customer, Active: true, End: 2000}},
+		present: map[[32]byte][32]byte{provider: present}}
+	recs := fakeRecords{wire: map[uint64][]byte{7: signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_000)}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return clock }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return map[uint64][32]byte{7: customer} }}
+	if _, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{}); err != nil {
+		t.Fatalf("first view: %v", err)
+	}
+	chain.chainErr = errors.New("chain unreadable")
+	clock = clock.Add(30 * time.Second)
+	view, _, _ := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if _, ok := view.Targets[7]; !ok {
+		t.Fatal("within sixty seconds of the last clear read, the failing lease must keep its target")
+	}
+	clock = clock.Add(31 * time.Second) // 61 seconds since the last clear read
+	view, _, _ = own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if _, ok := view.Targets[7]; ok {
+		t.Fatal("after sixty seconds without a clear read, the failing lease must be dropped")
+	}
+}
+
+// silentRecords answers like fakeRecords, except that the silent leases' reads never return until
+// their context ends: one mailbox that hangs.
+type silentRecords struct {
+	fakeRecords
+	silent map[uint64]bool
+}
+
+func (s silentRecords) Fetch(ctx context.Context, lease, block uint64, accept func([]byte) (uint64, bool)) ([]byte, error) {
+	if s.silent[lease] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.fakeRecords.Fetch(ctx, lease, block, accept)
+}
+
+// One record that never answers costs only its own slot: the other leases of the refresh are
+// still read and the silent lease is read again later without holding the others back.
+func TestOneSilentRecordDoesNotCutTheOtherLeases(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	for l := uint64(1); l <= 10; l++ {
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: customer, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = customer
+	}
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: silentRecords{fakeRecords: recs, silent: map[uint64]bool{1: true}}, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }}
+	view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+	if err != nil {
+		t.Fatalf("own view: %v", err)
+	}
+	for l := uint64(2); l <= 10; l++ {
+		if _, ok := view.Targets[l]; !ok {
+			t.Fatalf("lease %d was cut by the silent record of lease 1: served %v", l, view.Targets)
+		}
+	}
+}
+
+// The cursor moves past the leases a refresh actually reached with a small budget, every
+// lease of a large account is read within a few refreshes, none is planned and then skipped for ever.
+func TestTheCursorReachesEveryOwnLeaseInTurn(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	for l := uint64(1); l <= 40; l++ {
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: customer, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = customer
+	}
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }, Budget: 8}
+	seen := map[uint64]bool{}
+	for i := 0; i < 5; i++ {
+		view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+		if err != nil {
+			t.Fatalf("own view %d: %v", i, err)
+		}
+		for l := range view.Targets {
+			seen[l] = true
+		}
+	}
+	if len(seen) != 40 {
+		t.Fatalf("after 5 refreshes of 8 the cursor reached %d of 40 leases", len(seen))
+	}
+}

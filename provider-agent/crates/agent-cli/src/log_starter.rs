@@ -889,14 +889,23 @@ mod tests {
         dir: &std::path::Path,
         putter: P,
     ) -> LeaseLogSession {
+        let signer = Arc::new(
+            CompositeKeyPair::generate(agent_core::composite::ParamSet::Composite65).unwrap(),
+        );
+        pump_session_signed(dir, putter, signer)
+    }
+
+    /// The same session, signing its batches with `signer`.
+    fn pump_session_signed<P: agent_chain::granted_store::Putter + 'static>(
+        dir: &std::path::Path,
+        putter: P,
+        signer: Arc<CompositeKeyPair>,
+    ) -> LeaseLogSession {
         use agent_chain::granted_store::{Backoff, Expiry};
         use agent_chain::log_session::{start_session, SessionSpec, StreamWriter};
         use agent_chain::observation_chain::BatchWriter;
         use agent_chain::observation_pipeline::PipelineSlots;
         let (recipient, _secret) = agent_chain::hybridkem::generate_keypair().unwrap();
-        let signer = Arc::new(
-            CompositeKeyPair::generate(agent_core::composite::ParamSet::Composite65).unwrap(),
-        );
         let slots = PipelineSlots::new(4);
         for (stream, name) in [(Stream::Stdout, "stdout"), (Stream::Stderr, "stderr")] {
             agent_chain::observation_chain::create_stream(&dir.join(name), 42, stream).unwrap();
@@ -1131,6 +1140,81 @@ mod tests {
         .await;
         assert_eq!(session.issued(Stream::Stdout), 1, "a gap on stdout");
         assert_eq!(session.issued(Stream::Stderr), 1, "a gap on stderr");
+    }
+
+    /// Keeps every object the granted store puts, by name.
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<(String, Vec<u8>)>>);
+
+    #[async_trait::async_trait]
+    impl agent_chain::granted_store::Putter for Capture {
+        async fn put_object(
+            &self,
+            name: &str,
+            bytes: &[u8],
+        ) -> Result<(), agent_storage::client::GrantedRefusal> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((name.to_string(), bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// A line from a container comes out as a batch that verifies under the composite key the session
+    /// signs with, and under no other key (ADR-053 §2; the real container is suite 107).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_verifies_under_the_session_key_only() {
+        use agent_chain::observation_chain::decode_sealed;
+        use agent_chain::observation_seal::check_sealed;
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(
+            CompositeKeyPair::generate(agent_core::composite::ParamSet::Composite65).unwrap(),
+        );
+        let other =
+            CompositeKeyPair::generate(agent_core::composite::ParamSet::Composite65).unwrap();
+        let capture = Arc::new(Capture::default());
+        let session = pump_session_signed(dir.path(), Arc::clone(&capture), Arc::clone(&signer));
+        let lines: Vec<i64> = (1..=4).collect();
+        let open = |since: i64| tokio_stream::iter(docker_lines(&lines, since));
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
+        // The batches are written by the store's drain: wait for the sealed objects.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let sealed = loop {
+            let found: Vec<Vec<u8>> = capture
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(name, _)| name.ends_with(".sealed"))
+                .map(|(_, bytes)| bytes.clone())
+                .collect();
+            if !found.is_empty() || std::time::Instant::now() > deadline {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(!sealed.is_empty(), "a sealed batch was stored");
+        for bytes in &sealed {
+            let batch = decode_sealed(bytes).expect("a sealed batch decodes");
+            assert!(
+                check_sealed(&signer.public_key(), &batch).is_ok(),
+                "the batch verifies under the session's key"
+            );
+            assert!(
+                check_sealed(&other.public_key(), &batch).is_err(),
+                "it fails under another key"
+            );
+        }
     }
 
     /// Failed reopens declare no loss (SG66): ten refused attempts, then the rest of the log, give

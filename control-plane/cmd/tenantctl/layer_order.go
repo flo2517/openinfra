@@ -212,11 +212,24 @@ func entryCount(ordered []imagelayers.Layer) (int64, error) {
 	return total, nil
 }
 
-// entriesWarning is the line publish prints when the image holds more entries than the Agent accepts,
-// or "". Such an image is refused on the provider.
+// entriesWarning is the line publish prints when the image holds more entries than half the Agent's
+// limit, or "". The Agent counts every 512-byte header, long-name and PAX ones included; Go's reader
+// hides the last two, so the count here can run low. Warning from half the limit covers that gap.
+// A provider can raise its limit (OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES), so the text says "may".
 func entriesWarning(entries int64) string {
-	if entries <= maxImageEntries {
+	if entries <= maxImageEntries/2 {
 		return ""
 	}
-	return fmt.Sprintf("warning: the image holds %d tar entries. An Agent refuses an image above %d, so a provider will refuse this image: merge the small files into fewer layers.", entries, maxImageEntries)
+	return fmt.Sprintf("warning: the image holds %d tar entries (about). An Agent refuses an image above %d entries unless its provider raised the limit, so a provider may refuse this image: merge the small files into fewer layers.", entries, maxImageEntries)
+}
+
+// entriesNote is the publish line about the image's tar entries: a warning above the limit, or a
+// note that they could not be counted. The count is a warning, not a check, so publish goes on:
+// a layer that is not a tar archive is counted as unreadable, and the Agent refuses it on its own.
+func entriesNote(ordered []imagelayers.Layer) string {
+	entries, err := entryCount(ordered)
+	if err != nil {
+		return fmt.Sprintf("note: the tar entries were not counted: %v", err)
+	}
+	return entriesWarning(entries)
 }

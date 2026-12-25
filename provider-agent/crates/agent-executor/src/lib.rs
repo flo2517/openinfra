@@ -1039,7 +1039,9 @@ fn parse_security_group_rule(
 // which this dispatches to `connect_with_http_defaults()`
 // (bollard.rs's own doc comment: "sourced from the DOCKER_HOST
 // environment variable") instead.
-fn connect_docker() -> Result<Docker, bollard::errors::Error> {
+/// The Docker client the executor uses. The log path uses the same one: bollard's local defaults
+/// ignore a DOCKER_HOST that names a socket proxy (SG80).
+pub fn connect_docker() -> Result<Docker, bollard::errors::Error> {
     let uses_tcp = std::env::var("DOCKER_HOST")
         .map(|host| host.starts_with("tcp://") || host.starts_with("http://"))
         .unwrap_or(false);
@@ -1548,6 +1550,11 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
         }
     }
     Ok(())
+}
+
+/// The sysctls of a customer container. A customer container never routes packets.
+fn forwarding_sysctls() -> HashMap<String, String> {
+    HashMap::from([("net.ipv4.ip_forward".to_string(), "0".to_string())])
 }
 
 impl BollardEngine {
@@ -2250,6 +2257,8 @@ impl ContainerEngine for BollardEngine {
             }
         }
         let host_config = HostConfig {
+            // A customer container never routes packets.
+            sysctls: Some(forwarding_sysctls()),
             log_config: Some(bollard::models::HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
                 config: Some(HashMap::from([
@@ -7530,12 +7539,24 @@ impl Executor for RoutingExecutor {
 
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         match agent_api::proto::Runtime::try_from(req.runtime) {
-            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            // With the VM option off, a signed VM is refused with its reason and is never tried as a
+            // container.
+            Ok(agent_api::proto::Runtime::Vm) => match self.vm {
+                Some(_) => Ok(()),
+                None => Err(ExecutorError::VmDisabled.into()),
+            },
             _ => self.docker.check_deploy(req).await,
         }
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        // VH47: VmDisabled is final for this Agent's configuration; a retry changes nothing.
+        if matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ) {
+            return true;
+        }
         self.docker.refused_for_good(error)
     }
 
@@ -7692,6 +7713,16 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_customer_container_has_forwarding_off() {
+        let sysctls = super::forwarding_sysctls();
+        assert_eq!(
+            sysctls.get("net.ipv4.ip_forward").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(sysctls.len(), 1);
+    }
+
     use super::*;
     use agent_api::proto::ResourceLimits;
     use std::fs;
@@ -10914,12 +10945,20 @@ mod tests {
             .find(|(id, _)| id == &database)
             .map(|(_, entry)| entry)
             .expect("retention");
-        assert_eq!(
-            entry.chain_period_secs,
-            retention_secs(),
-            "a disputed database gets the full chain period"
-        );
+        // The chain's period is at least the full retention, and reaches the host's deadline too.
         let deadline = entry.retained_until.expect("deadline");
+        assert!(
+            entry.chain_period_secs >= retention_secs(),
+            "a disputed database gets less than the full chain period"
+        );
+        let host_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        assert!(
+            entry.chain_period_secs >= deadline - host_now - 60,
+            "the chain period stops before the host's deadline"
+        );
         assert!(
             deadline >= now_unix() + 3_600 + retention_secs() - 60,
             "the deadline is not counted from the lease's end"
@@ -12684,6 +12723,30 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(log[1], format!("ended {workload}"));
+    }
+
+    #[tokio::test]
+    async fn a_container_running_before_the_observer_is_installed_is_told_once_on_resume() {
+        // SG78: a container already running when the Agent starts was deployed before the log
+        // observer existed. Installing it and resuming tells it once, and resuming again tells nothing new.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let plain = executor(engine.clone(), directory.path(), 2);
+        let request = numbered_request("45");
+        let workload = request.workload_id.clone();
+        plain.deploy(request).await.expect("deploy");
+        // The state is locked by one executor at a time: the restart is a new executor on the same state.
+        drop(plain);
+
+        let told = Arc::new(Told::default());
+        let installed = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        installed.resume_observer().expect("resume");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 1, "the running container is told once: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 45 ")),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
@@ -19864,6 +19927,38 @@ mod routing_tests {
         }
         assert_eq!(docker.deployed.lock().expect("lock").len(), 2);
         assert!(vm.deployed.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_the_vm_option_off_is_refused_at_check_and_never_a_container() {
+        // A signed VM on an Agent with the VM option off is refused at the check with VmDisabled,
+        // and no container path runs it. The Agent still retries the deploy as it did before.
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let router = Arc::new(RoutingExecutor::new(docker.clone(), None, state));
+        let request = vm_request(&Uuid::new_v4().to_string());
+
+        let checked = router.check_deploy(&request).await;
+        let error = checked.expect_err("the check refuses a VM with the option off");
+        assert!(matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ));
+
+        let finish = Arc::clone(&router).begin_deploy(request).await;
+        let refused = finish.await;
+        assert!(matches!(
+            refused
+                .err()
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<ExecutorError>()),
+            Some(ExecutorError::VmDisabled)
+        ));
+        assert!(
+            docker.deployed.lock().expect("lock").is_empty(),
+            "never tried as a container"
+        );
     }
 
     #[tokio::test]

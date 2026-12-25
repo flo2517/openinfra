@@ -232,10 +232,20 @@ func TestAnImageAboveTheEntryLimitIsWarnedAbout(t *testing.T) {
 	saved := maxImageEntries
 	maxImageEntries = 4
 	defer func() { maxImageEntries = saved }()
-	if w := entriesWarning(entries); !strings.Contains(w, "5 tar entries") || !strings.Contains(w, "will refuse") {
+	if w := entriesWarning(entries); !strings.Contains(w, "5 tar entries") || !strings.Contains(w, "may refuse") {
 		t.Fatalf("five entries above a limit of four must be warned about, got %q", w)
 	}
-	if w := entriesWarning(4); w != "" {
-		t.Fatalf("an image at the limit is not warned about, got %q", w)
+	if w := entriesWarning(2); w != "" {
+		t.Fatalf("an image at half the limit is not warned about, got %q", w)
+	}
+}
+
+func TestAnUncountableLayerDoesNotStopPublish(t *testing.T) {
+	dir := t.TempDir()
+	// A gzip stream of bytes that are not a tar archive (the layers of suite 96 are like this).
+	layer, _ := writeGzipLayer(t, dir, "random", []byte("not a tar archive at all, just bytes"), 1)
+	note := entriesNote([]imagelayers.Layer{layer})
+	if !strings.HasPrefix(note, "note: the tar entries were not counted") {
+		t.Fatalf("an unreadable layer must give a note, not an error, got %q", note)
 	}
 }
