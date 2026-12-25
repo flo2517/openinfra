@@ -159,8 +159,10 @@ log "own-domain gateway $gw9_account listens on its own intake 127.0.0.1:$own_in
 # record is published here and the same declaration is run again, until the gateway answers 204. The output of
 # the last run is in declare_last_out.
 declare_last_out=""
+declare_saw_202=0
 declare_until_204() {
   local tries=0 rc out txt
+  declare_saw_202=0
   while (( tries < 10 )); do
     tries=$((tries + 1))
     out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
@@ -173,6 +175,7 @@ declare_until_204() {
     if { [[ "$rc" == 0 ]] || [[ "$rc" == 8 ]]; } && grep -q 'gateway answered 202' <<<"$out"; then
       txt="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$out" | head -1)"
       [[ -n "$txt" ]] || return 1
+      declare_saw_202=$((declare_saw_202 + 1))
       own_publish_txt "_openinfra.$name." "$txt" || return 1
       sleep 5
       continue
@@ -204,7 +207,7 @@ if [[ -n "$txt9" ]] && grep -q 'gateway answered 204' <<<"$declare9_out"; then
     [[ "$ok" == 3 ]]
   }
   if wait_until 60 2 "the three resolvers to answer the record of $name" r1_check; then
-    row_result 1 "name proof" "PASS: $name declared, record $txt9 answered by all three resolvers (validated)"
+    row_result 1 "name proof" "PASS: $name declared, record $txt9 answered by all three resolvers (validated); the gateway answered 202 $declare_saw_202 time(s) before 204"
   else
     row_result 1 "name proof" "FAIL: the three resolvers do not answer the record of $name"
   fi
