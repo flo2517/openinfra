@@ -174,7 +174,7 @@ text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sy
 row receive "PASS: sequence $seq came back opened with the sent payload"
 ack_out="$("$tenantctl" queue ack --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
-  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" --sequence "$seq" 2>&1)" \
+  --queue-id-hex "$queue_id" --sequence "$seq" 2>&1)" \
   || fail "ack failed: $ack_out"
 grep -q "acknowledged sequence $seq" <<<"$ack_out" || fail "ack did not confirm sequence $seq: $ack_out"
 row ack "PASS: sequence $seq acknowledged"
