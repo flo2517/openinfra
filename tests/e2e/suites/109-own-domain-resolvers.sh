@@ -148,7 +148,7 @@ gw9_log="$stack_dir/gateway9.log"
 gw9_start() {
   "$stack_dir/gateway" --enable --chain "$chain_rpc" --account "$gw9_account" --transport-key "$gw9_dir/transport.seed" \
     --consumer "$tenant_account" --commitment "$commitment" --mailbox "$mailbox_url" \
-    --own-domain --own-addr "127.0.0.1:$own_intake_port" --own-suffix "$zone" \
+    --own-domain --own-addr "127.0.0.1:$own_intake_port" --own-suffix "gateway.$zone" \
     --own-pair --own-group-consumer "$op_account" \
     --own-dot "127.0.0.1:8530@${own_server_names[0]}" --own-dot "127.0.0.2:8531@${own_server_names[1]}" --own-dot "127.0.0.3:8532@${own_server_names[2]}" \
     --own-operator "127.0.0.1=op-alpha" --own-operator "127.0.0.2=op-beta" --own-operator "127.0.0.3=op-gamma" \
@@ -419,6 +419,52 @@ else
     row_result 7 "operator group" "PASS: a pair for the operator's own lease $op_lease is refused with 409"
   else
     row_result 7 "operator group" "FAIL: a pair for the operator's lease $op_lease was not refused with 409 (rc=$op_decl_rc): $(head -c 1500 <<<"$op_declare_out")"
+  fi
+fi
+# --- row 8 (last): the opposite case. A name under the gateway's own suffix is refused once its record is
+# seen (the name table's suffix rule), with the reason in the gateway's log. A third group of the tenant.
+r8_out="$stack_dir/group3.out"
+r8_workload="$(uuidgen)"
+set +e
+"$stack_dir/tenantctl" schedule-group \
+  --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "$mailbox_url" \
+  --image "$tls_image" --replicas 1 --workload-ids "$r8_workload" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$agent_zone" --duration-blocks 20000 --wait-secs 120 >"$r8_out" 2>&1
+r8_rc=$?
+set -e
+lease3="$(sed -n 's/^lease: *replica 0 -> \([0-9]*\).*/\1/p' "$r8_out" | head -1)"
+r8_name="under.gateway.$zone"
+r8_state="$stack_dir/own-ingress-r8.json"
+r8_declare() {
+  "$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
+    --mailbox "$mailbox_url" --ingress-state "$r8_state" --intake "$own_intake9" --lease "$lease3" \
+    --name "$r8_name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
+    --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$stack_dir/own-r8-state" 2>&1
+}
+if [[ "$r8_rc" != 0 || ! "$lease3" =~ ^[0-9]+$ ]]; then
+  row_result 8 "suffix refusal" "FAIL: the third group was not scheduled (rc=$r8_rc): $(head -c 1500 "$r8_out")"
+elif ! "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease3" \
+    --provider "$agent_account" --max-charge 300 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
+    --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow3.out" 2>&1; then
+  row_result 8 "suffix refusal" "FAIL: the tenant could not fund the escrow of lease $lease3 (see escrow3.out)"
+elif ! wait_until 300 5 "lease $lease3 to be Active" lease_is_active "$lease3"; then
+  row_result 8 "suffix refusal" "FAIL: lease $lease3 never became Active"
+else
+  r8_1="$(r8_declare)" && r8_rc1=0 || r8_rc1=$?
+  r8_txt="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$r8_1" | head -1)"
+  if [[ "$r8_rc1" == 8 || "$r8_rc1" == 0 ]] && grep -q 'gateway answered 202' <<<"$r8_1" && [[ -n "$r8_txt" ]]; then
+    own_publish_txt "_openinfra.$r8_name." "$r8_txt" || row_result 8 "suffix refusal" "FAIL: could not publish the record of $r8_name"
+    sleep 5
+    r8_2="$(r8_declare)" && r8_rc2=0 || r8_rc2=$?
+    if [[ "$r8_rc2" != 0 ]] && grep -q 'did not accept the declaration (409)' <<<"$r8_2" \
+        && grep -q "refused for lease $lease3: the name table refused the declaration: ownname: the name is under the gateway's own suffix" "$gw9_log"; then
+      row_result 8 "suffix refusal" "PASS: $r8_name under the gateway's own suffix is 202, then 409 with the suffix reason in the gateway log"
+    else
+      row_result 8 "suffix refusal" "FAIL: second call rc=$r8_rc2, output: $(head -c 1500 <<<"$r8_2"); gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
+    fi
+  else
+    row_result 8 "suffix refusal" "FAIL: first call was not 202 (rc=$r8_rc1): $(head -c 1500 <<<"$r8_1")"
   fi
 fi
 if [[ "${suite_rows_failed:-0}" == 1 ]]; then
