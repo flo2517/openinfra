@@ -947,12 +947,14 @@ impl CloudHypervisorEngine {
         }
         match std::fs::remove_dir_all(folder) {
             Ok(()) => {
+                let _ = std::fs::remove_file(resources_file(root, &name));
                 let _ = std::fs::remove_file(name_file(root, &name));
                 if !slot_kept {
                     let _ = std::fs::remove_file(&slot_path);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(resources_file(root, &name));
                 let _ = std::fs::remove_file(name_file(root, &name));
                 if !slot_kept {
                     let _ = std::fs::remove_file(&slot_path);
@@ -1258,6 +1260,11 @@ pub(crate) fn name_file(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{key}.name"))
 }
 
+/// The file with the sizes a VM is billed for (ADR-078 Amendment 3). It goes with the name.
+pub(crate) fn resources_file(root: &Path, key: &str) -> PathBuf {
+    root.join(format!("{key}.resources"))
+}
+
 /// WK10: the handle of a VM is its folder's name, its key.
 fn vm_handle_of(socket_path: &Path) -> String {
     socket_path
@@ -1484,6 +1491,7 @@ impl VmEngine for CloudHypervisorEngine {
                     if error.kind() == std::io::ErrorKind::NotFound
                         && !self.sockets_dir.join(handle).exists() =>
                 {
+                    let _ = std::fs::remove_file(resources_file(&self.sockets_dir, handle));
                     let _ = std::fs::remove_file(name_file(&self.sockets_dir, handle));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
